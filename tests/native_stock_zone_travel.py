@@ -7,6 +7,7 @@ from hashlib import sha256
 import math
 import os
 import re
+import sys
 import time
 import uuid
 from unittest.mock import patch
@@ -2911,13 +2912,17 @@ async def stock_host_prop_fixture(fixture, action):
     if action != 94:
         assert len(rows) == 2, raw
         return
-    assert len(rows) == 17 and all(value in {"0", "1"} for value in (*rows[8:12], rows[13])), raw
+    assert len(rows) == 27 and all(value in {"0", "1"} for value in (*rows[8:12], rows[13])), raw
+    position_rotation = tuple(map(float, rows[17:23]))
+    assert all(math.isfinite(value) for value in position_rotation), raw
+    network = dict(location=position_rotation[:3], rotation=position_rotation[3:],
+                   sleeping=rows[23] == "1", physics=rows[24] == "1", dormancy=int(rows[25]), awake=int(rows[26]))
     values = tuple(map(float, rows[2:8]))
     velocity = tuple(map(float, rows[14:17]))
     assert all(math.isfinite(value) for value in (*values, *velocity)) and rows[12] in {"0", "1", "2", "3"}, raw
     return dict(actor=rows[1], location=values[:3], rotation=values[3:], held=rows[8] == "1",
                 replicated=rows[9] == "1", movement=rows[10] == "1", local_grip=rows[11] == "1",
-                role=int(rows[12]), owned=rows[13] == "1", velocity=velocity)
+                role=int(rows[12]), owned=rows[13] == "1", velocity=velocity, network=network)
 
 
 def stock_prop_enrolled_and_free(pose, *, host):
@@ -3048,8 +3053,18 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
 
     await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
-    settled = await observe_host_prop_settlement(
-        shared, fixture, identity, "dropped", "The guest's body after the host released it")
+    try:
+        settled = await observe_host_prop_settlement(
+            shared, fixture, identity, "dropped", "The guest's body after the host released it")
+    finally:
+        failure = sys.exception()
+        try:
+            pose = await stock_host_prop_fixture(fixture, 94)
+            runtime.write_json(shared / "a-stock-host-prop-release-network.json", {**identity, "pose": pose})
+        except (AssertionError, RuntimeError, TimeoutError, OSError) as capture_error:
+            if failure is None:
+                raise
+            failure.add_note(f"Could not capture the guest's final prop movement: {capture_error!r}")
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
         **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed, "dropped": settled,

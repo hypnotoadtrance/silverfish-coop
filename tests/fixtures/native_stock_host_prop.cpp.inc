@@ -88,6 +88,33 @@ namespace
         return true;
     }
 
+    std::string stock_host_prop_network_pose(U::AActor* actor, U::UObject* mesh)
+    {
+        auto* movement = field<U::FStructProperty>(actor, STR("ReplicatedMovement"));
+        auto* type = movement ? movement->GetStruct().Get() : nullptr;
+        if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.RepMovement"))) return {};
+        auto* location = U::CastField<U::FStructProperty>(type->GetPropertyByNameInChain(STR("Location")));
+        auto* rotation = U::CastField<U::FStructProperty>(type->GetPropertyByNameInChain(STR("Rotation")));
+        auto* sleeping = U::CastField<U::FBoolProperty>(type->GetPropertyByNameInChain(STR("bSimulatedPhysicSleep")));
+        auto* physical = U::CastField<U::FBoolProperty>(type->GetPropertyByNameInChain(STR("bRepPhysics")));
+        auto* dormancy = field<U::FByteProperty>(actor, STR("NetDormancy"));
+        if (!location || !rotation || !sleeping || !physical ||
+            location->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+            rotation->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator")) ||
+            location->GetSize() != sizeof(FixtureVector) || rotation->GetSize() != sizeof(FixtureVector)) return {};
+        const auto* row = movement->ContainerPtrToValuePtr<void>(actor);
+        FixtureVector p{}, r{};
+        std::memcpy(p.data(), location->ContainerPtrToValuePtr<void>(row), sizeof(p));
+        std::memcpy(r.data(), rotation->ContainerPtrToValuePtr<void>(row), sizeof(r));
+        const auto awake = silverfish::weather_reflection::read_bool(mesh,
+            STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
+        return std::format("\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{}\t{}\t{}\t{}",
+            p[0], p[1], p[2], r[0], r[1], r[2], sleeping->GetPropertyValueInContainer(row) ? 1 : 0,
+            physical->GetPropertyValueInContainer(row) ? 1 : 0,
+            dormancy ? int(dormancy->GetPropertyValueInContainer(actor)) : -1,
+            awake ? (*awake ? 1 : 0) : -1);
+    }
+
     std::string stock_host_prop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -133,7 +160,7 @@ namespace
                 label, (*center)[0], (*center)[1], (*center)[2], (*angles)[0], (*angles)[1], (*angles)[2],
                 *held_flag ? 1 : 0, *replicates ? 1 : 0, *movement ? 1 : 0, held_here ? 1 : 0,
                 local_role->GetPropertyValueInContainer(actor), owned ? 1 : 0,
-                (*velocity)[0], (*velocity)[1], (*velocity)[2]);
+                (*velocity)[0], (*velocity)[1], (*velocity)[2]) + stock_host_prop_network_pose(actor, mesh);
         }
 
         const auto roster = session::observe_host_roster(world, host_prop_map, controller, pawn, 1);
