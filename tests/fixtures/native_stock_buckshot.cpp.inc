@@ -16,6 +16,94 @@ namespace
         bool hyperball{};
     } stock_buckshot_loadout;
 
+    StockIdentityWitness stock_hyperball_target;
+
+    U::AActor* bound_hyperball_target(U::UWorld* world, Role role)
+    {
+        const auto& witness = stock_hyperball_target;
+        auto* actor = U::Cast<U::AActor>(witness.actor.Get());
+        const auto number = stock_identity_number(witness.key);
+        if (witness.world.Get() != world || !number || witness.retirement_requested ||
+            !stock_identity_actor(actor, world, role == Role::host ? 3 : 1)) return nullptr;
+        return npc_identity::resolve_resident_npc(world, witness.key) == actor ||
+            npc_identity::resolve_resident_corpse(world, number) == actor ? actor : nullptr;
+    }
+
+    std::string hyperball_target_fixture(const Seat& seat, U::UWorld* world, Role role,
+        U::AActor* original, std::string_view action, std::string_view key)
+    {
+        auto& witness = stock_hyperball_target;
+        if (witness.world.Get() != world)
+        {
+            witness = {};
+            witness.world = world;
+        }
+        const bool host = role == Role::host;
+        auto* actor = U::Cast<U::AActor>(witness.actor.Get());
+        if (action == "target-retire" && host && key.empty())
+        {
+            if (!witness.spawned) return "stock-hyperball-target-retired";
+            if (!witness.retirement_requested)
+            {
+                if (actor == original || !stock_identity_actor(actor, world, 3) ||
+                    (!witness.key.empty() && bound_hyperball_target(world, role) != actor))
+                    return "stock_hyperball_target_retirement_scope";
+                witness.retirement_requested = true;
+                actor->K2_DestroyActor();
+            }
+        }
+        else if (action == "target-observe-retired" && !host && !key.empty() && witness.key == key)
+        {
+            witness.retirement_requested = true;
+        }
+        else if (action == "target-ready" && host && key.empty() && !witness.retirement_requested)
+        {
+            if (!witness.spawned) return stock_identity_spawn(seat, world, witness);
+        }
+        else if (action == "target-observe" && !host && !key.empty() && !witness.retirement_requested)
+        {
+            if (!stock_identity_number(key) || key == stock_identity_witness.key ||
+                (!witness.key.empty() && witness.key != key))
+                return "stock_hyperball_target_identity_changed";
+            actor = npc_identity::resolve_resident_npc(world, key);
+            if (!actor) return "stock_hyperball_target_waiting_replica";
+            if (witness.actor.Get() && witness.actor.Get() != actor) return "stock_hyperball_target_identity_changed";
+        }
+        else return "stock_hyperball_target_wrong_action";
+
+        if (witness.retirement_requested)
+        {
+            const auto number = stock_identity_number(witness.key);
+            const auto marker = number ? stock_identity_markers(world, number) : std::optional<StockIdentityMarkers>{};
+            if ((number && (!marker || marker->count || npc_identity::resolve_resident_npc(world, witness.key) ||
+                           npc_identity::resolve_resident_corpse(world, number))) ||
+                stock_identity_actor(U::Cast<U::AActor>(witness.actor.Get()), world, host ? 3 : 1))
+                return "stock_hyperball_target_waiting_retirement";
+            return "stock-hyperball-target-retired";
+        }
+
+        if (actor == original || !stock_identity_actor(actor, world, host ? 3 : 1))
+            return "stock_hyperball_target_actor_unavailable";
+        const auto resolved_key = npc_identity::resident_npc_key(world, actor);
+        const auto number = stock_identity_number(resolved_key);
+        if (!number) return "stock_hyperball_target_waiting_marker";
+        const auto marker = stock_identity_markers(world, number);
+        if (!marker || !marker->count) return "stock_hyperball_target_waiting_marker";
+        if (resolved_key == stock_identity_witness.key || (!key.empty() && resolved_key != key) ||
+            marker->count != 1 || !stock_actor(marker->actor, world, host ? 3 : 1) ||
+            object_field(marker->actor, STR("Owner")) != actor ||
+            npc_identity::resolve_resident_npc(world, resolved_key) != actor)
+            return "stock_hyperball_target_identity_changed";
+        auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+        const double hp = health ? health->GetPropertyValueInContainer(actor) : 0.;
+        if (!std::isfinite(hp) || hp <= 0. || !bool_field(actor, STR("Alive"), true))
+            return std::format("stock_hyperball_target_not_alive\t{:.8f}", hp);
+        witness.actor = actor;
+        witness.key = resolved_key;
+        witness.spawned = true;
+        return std::format("stock-hyperball-target\t{}\t{:.8f}", resolved_key, hp);
+    }
+
     std::string stock_buckshot_fixture(const Seat& seat, Role role, U::AActor* target, std::string_view verb)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -33,6 +121,13 @@ namespace
         action.remove_prefix((hyperball ? hyperball_prefix : buckshot_prefix).size());
         const auto weapon = hyperball ? stock_hyperball_weapon : stock_buckshot_weapon;
         auto arguments = split == verb.npos ? std::string_view{} : verb.substr(split + 1);
+        if (hyperball)
+        {
+            if (action.starts_with("target-"))
+                return hyperball_target_fixture(seat, world, role, target, action, arguments);
+            target = bound_hyperball_target(world, role);
+            if (!target) return "stock_hyperball_target_binding_lost";
+        }
         auto* pawn = local;
         if (host)
         {
@@ -160,8 +255,14 @@ namespace
             pellet->GetPathName() != (hyperball ? stock_hyperball_pellet : stock_buckshot_pellet))
             return "stock_buckshot_fixture_loaded_stock_round_unavailable";
         if (action == "read") return std::format("stock-buckshot-magazine\t{}\t{}\t{}", rounds, index, rounds);
-        if (action != "fire" || rounds != stock_buckshot_shells || !bool_field(target, STR("Alive"), true))
-            return "stock_buckshot_fixture_wrong_action";
+        if (action != "fire") return "stock_buckshot_fixture_wrong_action";
+        if (rounds != stock_buckshot_shells) return std::format("stock_buckshot_fixture_fire_magazine\t{}", rounds);
+        if (!bool_field(target, STR("Alive"), true))
+        {
+            auto* health = field<U::FDoubleProperty>(target, STR("Health"));
+            return std::format("stock_buckshot_fixture_fire_target_not_alive\t{:.8f}",
+                health ? health->GetPropertyValueInContainer(target) : 0.);
+        }
         const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(
             pawn, save, arguments, target, hyperball);
         if (!shot.accepted) return std::string{shot.message};

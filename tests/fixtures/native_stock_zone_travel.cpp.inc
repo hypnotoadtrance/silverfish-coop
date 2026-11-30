@@ -8,6 +8,7 @@
 #include "loot_escrow.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
+#include "zone_exit.hpp"
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
 #endif
@@ -1051,9 +1052,28 @@ namespace
         return std::format("stock-weather-siren\t{}\t3", RC::to_utf8_string(horn->GetPathName()));
     }
 
-    U::AActor* stock_weather_spawn(U::UWorld* world, U::AActor* context, U::UClass* type,
-        const U::FVector& location, std::uint8_t collision, auto initialize, U::AActor* owner = nullptr)
+    bool stock_fixture_stream_level(U::AActor* actor, U::UWorld* world)
     {
+        if (!live(actor) || !bool_field(actor, STR("bActorIsBeingDestroyed"), false)) return false;
+        auto* level = actor->GetLevel();
+        return live(level) && actor->GetOuterPrivate() == level && level != object_field(world, STR("PersistentLevel")) &&
+            silverfish::native_zone::visible_actor_level(actor, world);
+    }
+
+    bool stock_fixture_stream_actor(U::AActor* actor, U::UWorld* world, int expected_role)
+    {
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        return role && role->GetPropertyValueInContainer(actor) == expected_role && stock_fixture_stream_level(actor, world);
+    }
+
+    U::AActor* stock_weather_spawn(U::UWorld* world, U::AActor* context, U::UClass* type,
+        const U::FVector& location, std::uint8_t collision, auto initialize, U::AActor* owner = nullptr,
+        std::string_view* diagnostic = nullptr)
+    {
+        const auto refused = [&](std::string_view reason) -> U::AActor* {
+            if (diagnostic) *diagnostic = reason;
+            return nullptr;
+        };
         auto* statics = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* begin = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass"));
         auto* finish = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:FinishSpawningActor"));
@@ -1072,12 +1092,15 @@ namespace
         if (!live(context) || context->GetWorld() != world || !type || !actor_class || !type->IsChildOf(actor_class) ||
             !verified_spawn(begin, 7, 0x90, 0x88) || !verified_spawn(finish, 4, 0x80, 0x78) ||
             !spawn_type || spawn_type->GetOffset_Internal() != 8 || spawn_type->GetMetaClass().Get() != actor_class)
-            return nullptr;
+            return refused("stock_deferred_spawn_schema_unavailable");
+        U::FWeakObjectPtr owner_level;
         if (owner)
         {
             auto* spawn_owner = field<U::FObjectProperty>(begin, STR("Owner"));
-            if (!stock_actor(owner, world, 3) || !spawn_owner || spawn_owner->GetOffset_Internal() != 0x78 ||
-                spawn_owner->GetPropertyClass().Get() != actor_class) return nullptr;
+            if (!stock_fixture_stream_actor(owner, world, 3)) return refused("stock_deferred_spawn_owner_scope_unavailable");
+            if (!spawn_owner || spawn_owner->GetOffset_Internal() != 0x78 || spawn_owner->GetPropertyClass().Get() != actor_class)
+                return refused("stock_deferred_spawn_owner_parameter_unavailable");
+            owner_level = owner->GetLevel();
         }
         struct Spawn
         {
@@ -1099,14 +1122,23 @@ namespace
         };
         static_assert(offsetof(Spawn, actor) == 0x88 && offsetof(Finish, result) == 0x78);
         statics->ProcessEvent(begin, &spawn);
-        if (!live(spawn.actor) || spawn.actor->GetClassPrivate() != type || spawn.actor->GetWorld() != world)
-            return nullptr;
+        if (!live(spawn.actor) || spawn.actor->GetClassPrivate() != type) return refused("stock_deferred_spawn_no_actor");
+        const auto same_level = [&] {
+            return owner ? spawn.actor->GetLevel() == owner_level.Get() && stock_fixture_stream_level(spawn.actor, world)
+                         : spawn.actor->GetWorld() == world;
+        };
+        if (!same_level())
+        {
+            if (owner && (stock_actor(spawn.actor, world, 3) || stock_fixture_stream_actor(spawn.actor, world, 3)))
+                spawn.actor->K2_DestroyActor();
+            return refused("stock_deferred_spawn_wrong_level");
+        }
         const U::FWeakObjectPtr pending{spawn.actor};
         Finish end{spawn.actor, spawn.transform};
         if (initialize(spawn.actor)) statics->ProcessEvent(finish, &end);
         if (end.result == spawn.actor) return end.result;
-        if (pending.Get() == spawn.actor && spawn.actor->GetWorld() == world) spawn.actor->K2_DestroyActor();
-        return nullptr;
+        if (pending.Get() == spawn.actor && same_level()) spawn.actor->K2_DestroyActor();
+        return refused("stock_deferred_spawn_finish_unavailable");
     }
 
     std::optional<FixtureVector> stock_weather_fixture_impact(U::AActor* local, U::AActor* peer)
@@ -1212,8 +1244,10 @@ namespace
         const U::FVector spawn_point{(*impact)[0], (*impact)[1], (*impact)[2] + 80};
         // Match Rain_BP's deferred bolt. The stock BeginPlay traces the impact
         // and supplies its authored burst. Both admitted players are clear of it.
-        auto* spawned = stock_weather_spawn(roster->world, local, type, spawn_point, 2, [](U::AActor*) { return true; });
-        if (!spawned) return "stock_weather_fixture_bolt_spawning_unverified";
+        std::string_view spawn_failure;
+        auto* spawned = stock_weather_spawn(roster->world, local, type, spawn_point, 2, [](U::AActor*) { return true; },
+                                            nullptr, &spawn_failure);
+        if (!spawned) return std::format("stock_weather_fixture_bolt_spawning_unverified\t{}", spawn_failure);
         return std::format("stock-weather-bolt\t{:.7f}\t{:.7f}\t{:.7f}", (*impact)[0], (*impact)[1], (*impact)[2]);
     }
 

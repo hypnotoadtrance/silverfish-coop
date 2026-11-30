@@ -125,7 +125,8 @@ namespace
         return positions;
     }
 
-    std::string stock_identity_spawn(const Seat& seat, U::UWorld* world)
+    std::string stock_identity_spawn(const Seat& seat, U::UWorld* world,
+        StockIdentityWitness& witness = stock_identity_witness)
     {
         auto* type = load_fixture_item_class(stock_identity_npc_type, stock_identity_npc_asset);
         if (!type || !type->IsChildOf(find<U::UClass>(STR("/Script/Engine.Character"))))
@@ -170,8 +171,8 @@ namespace
         }
         movement->ProcessEvent(disable, nullptr);
         if (controller) controller->ProcessEvent(stop, nullptr);
-        stock_identity_witness.actor = actor;
-        stock_identity_witness.spawned = true;
+        witness.actor = actor;
+        witness.spawned = true;
         return "stock_npc_identity_waiting_marker";
     }
 

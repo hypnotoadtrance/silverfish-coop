@@ -188,13 +188,13 @@ async def verify_guest_case(shared, fixture, client, identity, key, case):
     assert fingerprint(client.bridge.process.profile) == before
 
 
-async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, case):
+async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, case, *, target_key=None):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     health_before = await target_health(fixture, key, case)
     assert health_before[0] > 0 and health_before[1], health_before
     guid = uuid.uuid4().hex.upper()
-    target = f"npc:{int(key[-4:], 16)}"
+    target = f"npc:{int((target_key or key)[-4:], 16)}"
     try:
         assert await action(fixture, key, case, "seed", f"{guid}|{pawn}", host=True) == "stock-buckshot-seeded"
         witness(shared, identity, key, case.path("b", "staged"), guid=guid)
@@ -242,14 +242,51 @@ async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, c
                 replayed=replayed, checkpoint_unchanged=True)
 
 
+def hyperball_target(raw, original):
+    fields = raw.split("\t")
+    assert len(fields) == 3 and fields[0] == "stock-hyperball-target", raw
+    target_key, health = fields[1], float(fields[2])
+    assert (len(target_key) == len(original) and target_key[:-4] == original[:-4] and target_key != original
+            and 0 < int(target_key[-4:], 16) <= 0xFFFF and math.isfinite(health) and health > 0), raw
+    return target_key, health
+
+
 async def verify_guest(shared, fixture, client, identity, key):
     require_prior_shot(shared, identity)
-    for case in (BUCKSHOT, HYPERBALL):
-        await verify_guest_case(shared, fixture, client, identity, key, case)
+    await verify_guest_case(shared, fixture, client, identity, key, BUCKSHOT)
+    ready = await receive(shared, identity, key, "b-stock-hyperball-target")
+    target_key, health = hyperball_target(await action(fixture, key, HYPERBALL, "target-observe", ready["target_key"],
+        retry=("stock_hyperball_target_waiting_replica", "stock_hyperball_target_waiting_marker")), key)
+    assert target_key == ready["target_key"], ready
+    witness(shared, identity, key, "a-stock-hyperball-target-observed", target_key=target_key, guest_health=health)
+    await verify_guest_case(shared, fixture, client, identity, key, HYPERBALL)
+    retired = await receive(shared, identity, key, "b-stock-hyperball-target-retired")
+    assert retired["target_key"] == target_key, retired
+    assert await action(fixture, key, HYPERBALL, "target-observe-retired", target_key,
+        retry=("stock_hyperball_target_waiting_retirement",)) == "stock-hyperball-target-retired"
+    witness(shared, identity, key, "a-stock-hyperball-target-retired", target_key=target_key)
 
 
 async def verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint):
     require_prior_shot(shared, identity)
     buckshot = await verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, BUCKSHOT)
-    hyperball = await verify_host_case(shared, fixture, host, engine, identity, pawn, key, checkpoint, HYPERBALL)
+    target_key = None
+    try:
+        target_key, host_health = hyperball_target(await action(fixture, key, HYPERBALL, "target-ready", host=True,
+            retry=("stock_npc_identity_waiting_marker", "stock_npc_identity_waiting_roster",
+                   "stock_hyperball_target_waiting_marker")), key)
+        witness(shared, identity, key, "b-stock-hyperball-target", target_key=target_key, host_health=host_health)
+        observed = await receive(shared, identity, key, "a-stock-hyperball-target-observed")
+        assert observed["target_key"] == target_key and observed["guest_health"] > 0, observed
+        hyperball = await verify_host_case(
+            shared, fixture, host, engine, identity, pawn, key, checkpoint, HYPERBALL, target_key=target_key)
+    finally:
+        assert await action(fixture, key, HYPERBALL, "target-retire", host=True,
+            retry=("stock_hyperball_target_waiting_retirement",)) == "stock-hyperball-target-retired"
+        if target_key:
+            witness(shared, identity, key, "b-stock-hyperball-target-retired", target_key=target_key)
+    retired = await receive(shared, identity, key, "a-stock-hyperball-target-retired")
+    assert retired["target_key"] == target_key, retired
+    hyperball.update(target_key=target_key, initial_host_health=host_health, initial_guest_health=observed["guest_health"],
+                     target_retired_on_both=True)
     witness(shared, identity, key, PROOF.removesuffix(".json"), **buckshot, hyperball=hyperball)

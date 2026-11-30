@@ -485,11 +485,17 @@ namespace
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
         if (streamed) anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
 #endif
-        if (!stock_actor(anchor, world, 3) || !anchor->HasAnyFlags(U::RF_WasLoaded) ||
-            (streamed ? anchor->GetLevel() == object_field(world, STR("PersistentLevel")) ||
-                        !silverfish::native_zone::visible_actor_level(anchor, world)
-                      : anchor->GetPathName() != path || silverfish::shared_loot::authored_crate_world(anchor) != world))
-            return "runtime_crate_fixture_anchor_unavailable";
+        if (!live(anchor) || !anchor->HasAnyFlags(U::RF_WasLoaded)) return "runtime_crate_fixture_authored_anchor_unavailable";
+        if (streamed)
+        {
+            if (!stock_fixture_stream_level(anchor, world)) return "runtime_crate_fixture_anchor_stream_level_unavailable";
+            auto* role = field<U::FByteProperty>(anchor, STR("Role"));
+            if (!role || role->GetPropertyValueInContainer(anchor) != 3)
+                return "runtime_crate_fixture_anchor_stream_authority_unavailable";
+        }
+        else if (!stock_actor(anchor, world, 3) || anchor->GetPathName() != path ||
+            silverfish::shared_loot::authored_crate_world(anchor) != world)
+            return "runtime_crate_fixture_anchor_persistent_scope_unavailable";
         auto* box = object_field(anchor, streamed ? STR("Box_Knob") : STR("Box"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != anchor)
             return "runtime_crate_fixture_anchor_box_unavailable";
@@ -522,6 +528,7 @@ namespace
         // ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding.
         constexpr std::uint8_t safe_spawn = 3;
         unsigned floors{}, spawns{};
+        std::string_view spawn_failure = "none";
         for (const auto turn : turns)
         {
             const auto angle = bearing + turn * std::numbers::pi / 180.;
@@ -531,7 +538,10 @@ namespace
             ++floors;
             const double z = *support + 2.;
             auto* crate = stock_weather_spawn(world, pawn, type, U::FVector{x, y, z}, safe_spawn,
-                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); }, streamed ? anchor : nullptr);
+                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); },
+                streamed ? anchor : nullptr, &spawn_failure);
+            if (streamed && !crate && spawn_failure != "stock_deferred_spawn_no_actor")
+                return "runtime_crate_fixture_stream_spawn:" + std::string{spawn_failure};
             if (!live(crate)) continue;
             ++spawns;
             if (streamed && (crate->GetLevel() != anchor->GetLevel() || crate->GetOuterPrivate() != anchor->GetLevel() ||
@@ -542,7 +552,13 @@ namespace
             }
             const auto actual = crate->K2_GetActorLocation();
             auto* spawned_box = object_field(crate, STR("Box"));
-            if (stock_actor(crate, world, 3) && crate->GetClassPrivate() == type && crate->GetLevel() == anchor->GetLevel() &&
+            const bool scope = streamed ? stock_fixture_stream_actor(crate, world, 3) : stock_actor(crate, world, 3);
+            if (streamed && !scope)
+            {
+                crate->K2_DestroyActor();
+                return "runtime_crate_fixture_spawn_stream_authority_unavailable";
+            }
+            if (scope && crate->GetClassPrivate() == type && crate->GetLevel() == anchor->GetLevel() &&
                 !crate->HasAnyFlags(U::RF_WasLoaded) && bool_field(crate, STR("Looted"), false) &&
                 exact(spawned_box, stock_box_type) && spawned_box->GetOuterPrivate() == crate &&
                 std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - z) <= 28.)
@@ -552,9 +568,9 @@ namespace
                 return std::format("runtime-crate-spawned\t{}\t{:.6f}\t{:.6f}\t{:.6f}",
                     RC::to_utf8_string(crate->GetFullName()), actual.X(), actual.Y(), actual.Z());
             }
-            if (crate->GetWorld() == world && crate->GetClassPrivate() == type) crate->K2_DestroyActor();
+            if (scope && crate->GetClassPrivate() == type) crate->K2_DestroyActor();
         }
-        return std::format("runtime_crate_fixture_spawn_unverified:floor={},spawns={}", floors, spawns);
+        return std::format("runtime_crate_fixture_spawn_unverified:floor={},spawns={},last={}", floors, spawns, spawn_failure);
     }
 
     std::string stock_runtime_crate_probe(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -580,7 +596,10 @@ namespace
         if (verb == "destroy" && host && argument.empty())
         {
             auto* crate = U::Cast<U::AActor>(staged.crate.Get());
-            if (!stock_actor(crate, world, 3) || crate->HasAnyFlags(U::RF_WasLoaded)) return "runtime-crate-already-absent";
+            if (!live(crate)) return "runtime-crate-already-absent";
+            const bool scope = map == stock_crossroads_crate_map ? stock_fixture_stream_actor(crate, world, 3)
+                                                               : stock_actor(crate, world, 3);
+            if (!scope || crate->HasAnyFlags(U::RF_WasLoaded)) return "runtime_crate_fixture_destroy_scope_unavailable";
             crate->K2_DestroyActor();
             staged.crate.Reset();
             return "runtime-crate-destroyed";
@@ -624,7 +643,10 @@ namespace
         auto* crate = silverfish::shared_loot::find_resident_crate(world, argument);
         if (verb == "identify" && host)
             return crate && staged.crate.Get() == crate ? "runtime-crate-identified" : "runtime-crate-unidentified";
-        if (!stock_actor(crate, world, host ? 3 : 1) || crate->HasAnyFlags(U::RF_WasLoaded))
+        auto* actor = U::Cast<U::AActor>(crate);
+        const bool scope = map == stock_crossroads_crate_map ? stock_fixture_stream_actor(actor, world, host ? 3 : 1)
+                                                           : stock_actor(actor, world, host ? 3 : 1);
+        if (!scope || crate->HasAnyFlags(U::RF_WasLoaded))
             return "runtime-crate-unidentified";
         if (verb == "observe")
             return bool_field(crate, STR("Looted"), true) ? "runtime-crate-exhausted" : "runtime-crate-ready";
