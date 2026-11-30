@@ -5847,8 +5847,13 @@ namespace
                     fields[2], fields[3], fields[4], fields[5], exact ? "accepted" : "unavailable"});
                 if (exact)
                     for (const auto crate : fields.subspan(6))
-                        if (loot::resident_crate_replenished(world, stock, crate))
-                            append_loot_columns(output, {"native-loot-replenished", crate});
+                    {
+                        using State = loot::CrateReplenishment;
+                        const auto state = loot::resident_crate_replenishment(world, stock, crate);
+                        const auto status = state == State::replenished ? "replenished" :
+                            state == State::retained ? "retained" : "unavailable";
+                        append_loot_columns(output, {"stock-crate", crate, status});
+                    }
             }
             else if (opening)
             {

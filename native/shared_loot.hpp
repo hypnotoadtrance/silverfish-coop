@@ -65,7 +65,9 @@ namespace silverfish::shared_loot
     std::string resident_crate_press_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* box);
     std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name);
-    bool resident_crate_replenished(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical, std::string_view exact_name);
+    enum class CrateReplenishment { unavailable, retained, replenished };
+    CrateReplenishment resident_crate_replenishment(
+        RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical, std::string_view exact_name);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
         ResidentOpenPhases* phases = nullptr);
