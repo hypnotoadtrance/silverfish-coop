@@ -185,15 +185,36 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     stage = "initial_title"
 
     async def neutral(after=0):
+        last = None
+        missing = 0
+
         def observed():
+            nonlocal last, missing
             frame = title.bridge.snapshot()
-            if (frame and _isolated_stock_title(frame, saved) and frame.get(NEUTRAL) is True
+            if not frame:
+                missing += 1
+                return None
+            last = frame
+            if (_isolated_stock_title(frame, saved) and frame.get(NEUTRAL) is True
                     and frame.get("save_scope") is None and frame["sequence"] > after
                     and all(not frame.get(key) for key in ROLE.values())):
                 assert title.bridge.status_source == "memory" and title.bridge.local_bridge is None
                 return frame["sequence"]
             return None
-        return await wait_for(observed, f"{replica} neutral native stock title", timeout=18)
+
+        try:
+            return await wait_for(observed, f"{replica} neutral native stock title", timeout=18)
+        except AssertionError:
+            runtime.write_json(shared / f"{replica}-stock-title-timeout.json", {
+                "pid": pid, "stage": stage, "after_sequence": after, "missing_observations": missing,
+                "source": title.bridge.status_source, "local_bridge": title.bridge.local_bridge is not None,
+                "resident_status": title.bridge.resident_status is not None,
+                "last": {key: last.get(key) for key in ("state", "map", "sequence", NEUTRAL, *ROLE.values())}
+                if last else None,
+                "last_stock_title": bool(last and _isolated_stock_title(last, saved)),
+                "last_scoped": bool(last and last.get("save_scope")),
+            })
+            raise
 
     try:
         initial = await neutral()
