@@ -6768,6 +6768,7 @@ class Client:
         self.weapon_shot_playback = native_weapon_fire_view.Playback()
         self.loot_motion_playback = native_stock_enemy_drops.MotionPlayback()
         self.snapshot_request: asyncio.Task[tuple[dict, float]] | None = None
+        self.gameplay_change_wakeup: asyncio.TimerHandle | None = None
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
         self.last_sprint_sent = None
@@ -8031,18 +8032,46 @@ class Client:
     def gameplay_snapshot_ready(self) -> bool:
         return self.snapshot_request is not None and self.snapshot_request.done()
 
-    def gameplay_change_ready(self) -> bool:
-        return (self.snapshot_request is None and isinstance(self.transport, link.ClientLink)
+    def _gameplay_change_deadline(self) -> float | None:
+        if (not self.stopping and isinstance(self.transport, link.ClientLink)
                 and self.zone_epoch is not None and not self.needs_travel and not self.server_transitioning
                 and self.last_game.get("state") == "connected" and self.last_game.get("map") == self.expected_zone
-                and time.monotonic() >= self.last_snapshot_started + _GAMEPLAY_CHANGE_INTERVAL
-                and self.transport.gameplay_changed(self.zone_epoch))
+                and self.transport.gameplay_changed(self.zone_epoch)):
+            return self.last_snapshot_started + _GAMEPLAY_CHANGE_INTERVAL
+        return None
+
+    def gameplay_change_ready(self) -> bool:
+        if self.snapshot_request is not None:
+            return False
+        deadline = self._gameplay_change_deadline()
+        return deadline is not None and time.monotonic() >= deadline
+
+    def _cancel_gameplay_change_wakeup(self) -> None:
+        if self.gameplay_change_wakeup is not None:
+            self.gameplay_change_wakeup.cancel()
+            self.gameplay_change_wakeup = None
+
+    def _wake_at_gameplay_change_deadline(self) -> None:
+        self.gameplay_change_wakeup = None
+        self.wake_for_gameplay_change()
 
     def wake_for_gameplay_change(self) -> None:
-        if self.gameplay_change_ready():
-            self.bridge.wake_guest_update()
+        deadline = self._gameplay_change_deadline()
+        if deadline is None:
+            return
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            self._cancel_gameplay_change_wakeup()
+            if self.snapshot_request is None:
+                self.bridge.wake_guest_update()
+        elif self.gameplay_change_wakeup is None:
+            # Keep the snapshot interval even if the hint arrives before it.
+            # Recheck the visit and request state at the deadline.
+            self.gameplay_change_wakeup = asyncio.get_running_loop().call_later(
+                delay, self._wake_at_gameplay_change_deadline)
 
     async def cancel_gameplay_snapshot(self) -> None:
+        self._cancel_gameplay_change_wakeup()
         if self.snapshot_request is not None:
             pending, self.snapshot_request = self.snapshot_request, None
             pending.cancel()
@@ -8143,6 +8172,7 @@ class Client:
                                    ahead_ms=round(max(0., self.next_snapshot - now) * 1000, 1))
         if active and isinstance(self.transport, link.ClientLink) and self.transport.gameplay_changed(self.zone_epoch):
             self.transport.consume_gameplay_change()
+        self._cancel_gameplay_change_wakeup()
         self.last_snapshot_started = now
         self.next_snapshot = now + 0.5
         request = {"action": "snapshot"}
@@ -9758,6 +9788,7 @@ class Client:
             if isinstance(self.transport, link.ClientLink):
                 self.transport.set_gameplay_change_handler(None)
                 self.transport.set_drop_pose_handler(None)
+            self._cancel_gameplay_change_wakeup()
             input_tasks = (interact, crates, crate_lids, cues, cue_capture, combat, world_loot)
             for task in input_tasks:
                 if task is not None:

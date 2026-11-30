@@ -2753,6 +2753,57 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(client.gameplay_change_ready())
             self.assertEqual(client.next_snapshot, 100.65)
 
+    async def test_world_change_wakes_at_the_snapshot_deadline_without_starting_a_request(self):
+        request = AsyncMock()
+        client = self.guest(request)
+        transport = client.transport = Mock(spec=service.link.ClientLink)
+        transport.request = request
+        epoch = "a" * 32
+        transport.gameplay_changed.side_effect = lambda visit: visit == epoch
+        client.zone_epoch, client.expected_zone = epoch, OBSERVATORY
+        client.last_game = {"state": "connected", "map": OBSERVATORY}
+        client.last_snapshot_started = 100.0
+        clock = Mock(return_value=100.030)
+        timer = Mock()
+        loop = asyncio.get_running_loop()
+
+        with (patch.object(service, "time", SimpleNamespace(monotonic=clock)),
+              patch.object(loop, "call_later", return_value=timer) as later):
+            pending = client.snapshot_request = loop.create_future()
+            client.wake_for_gameplay_change()
+            client.wake_for_gameplay_change()
+            later.assert_called_once()
+            delay, wake = later.call_args.args
+            self.assertAlmostEqual(delay, .020)
+            self.assertFalse(client.gameplay_change_ready())
+            client.bridge.wake_guest_update.assert_not_called()
+
+            pending.set_result(({}, 100.040))
+            client.snapshot_request = None
+            clock.return_value = 100.050
+            wake()
+            client.bridge.wake_guest_update.assert_called_once_with()
+            self.assertTrue(client.gameplay_change_ready())
+            request.assert_not_called()
+
+            # A queued wake rechecks the visit at the deadline.
+            client.last_snapshot_started = 200.0
+            clock.return_value = 200.030
+            client.wake_for_gameplay_change()
+            client.zone_epoch = "b" * 32
+            clock.return_value = 200.050
+            later.call_args.args[1]()
+            client.bridge.wake_guest_update.assert_called_once_with()
+            self.assertFalse(client.gameplay_change_ready())
+
+            # Bridge teardown and disconnect use the snapshot cancellation path.
+            client.zone_epoch = epoch
+            client.last_snapshot_started = 300.0
+            clock.return_value = 300.030
+            client.wake_for_gameplay_change()
+            await client.cancel_gameplay_snapshot()
+            timer.cancel.assert_called_once_with()
+
     def test_host_coalesces_interaction_and_loot_motion_changes_in_their_visit(self):
         host = service.Host.__new__(service.Host)
         host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
