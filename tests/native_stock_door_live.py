@@ -45,7 +45,7 @@ def same_visit(row, identity):
         identity["session"], identity["visit"], CROSSROADS)
 
 
-async def run_optional(shared, identity, side, run, *, name="door", area=CROSSROADS, timeout=57):
+async def run_optional(shared, identity, side, run, *, name="door", area=CROSSROADS, timeout=57, requires=None):
     """Record an independent result, then let both seats resume the zone proof."""
     other = {"a": "b", "b": "a"}[side]
     path = shared / f"{side}-stock-{name}-outcome.json"
@@ -54,6 +54,15 @@ async def run_optional(shared, identity, side, run, *, name="door", area=CROSSRO
     def matches(row):
         return (row.get("session"), row.get("visit"), row.get("map")) == (
             identity["session"], identity["visit"], area)
+
+    if requires:
+        prior = [shared / f"{seat}-stock-{requires}-outcome.json" for seat in ("a", "b")]
+        receipts = [runtime.read_json(path, limit=16_384) for path in prior if path.is_file()]
+        if len(receipts) != len(prior) or not all(matches(row) and row.get("verified") is True for row in receipts):
+            run.close()
+            runtime.write_json(path, {**identity, "verified": False, "blocked_by": requires})
+            await message(peer_path, matches, timeout=12)
+            return
 
     own = asyncio.create_task(run)
     peer = asyncio.create_task(message(peer_path, lambda row: matches(row) and not row["verified"], timeout=timeout + 8))

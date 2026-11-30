@@ -2848,12 +2848,12 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key),
-                           name="npc-ballistic", area=OBSERVATORY)
+                           name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
         if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1":
             from ._native_stock_buckshot_proof_fixture import verify_guest
 
             await run_optional(shared, identity, "a", verify_guest(shared, fixture, client, identity, key),
-                               name="buckshot", area=OBSERVATORY, timeout=32)
+                               name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -2882,13 +2882,13 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key),
-                           name="npc-ballistic", area=OBSERVATORY)
+                           name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
         if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1":
             from ._native_stock_buckshot_proof_fixture import verify_host
 
             await run_optional(shared, identity, "b",
                                verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint),
-                               name="buckshot", area=OBSERVATORY, timeout=32)
+                               name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
@@ -3664,9 +3664,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="reload-switch", area=OBSERVATORY)
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_shot(shared, fixture, client, identity),
-                               name="shot", area=OBSERVATORY)
+                               name="shot", area=OBSERVATORY, requires="reload")
             await run_optional(shared, identity, "a", prove_guest_shot_contact(shared, fixture, client, identity),
-                               name="shot-contact", area=OBSERVATORY)
+                               name="shot-contact", area=OBSERVATORY, requires="shot")
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -4416,10 +4416,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="reload-switch", area=OBSERVATORY)
         if os.environ.get(STOCK_FIRE_FLAG) == "1":
             await run_optional(shared, guest, "b", prove_host_shot(shared, engine, host, guest, character, pawn, checkpoint),
-                               name="shot", area=OBSERVATORY)
+                               name="shot", area=OBSERVATORY, requires="reload")
             await run_optional(shared, guest, "b",
                                prove_host_shot_contact(shared, fixture, engine, host, guest, character, pawn, checkpoint),
-                               name="shot-contact", area=OBSERVATORY)
+                               name="shot-contact", area=OBSERVATORY, requires="shot")
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
