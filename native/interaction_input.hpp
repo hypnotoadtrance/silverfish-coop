@@ -32,7 +32,7 @@ namespace silverfish::native_interaction_input
         bool placed_loose_pickup{};
         bool broker_station{};
         std::string_view broker_offer;
-        bool host_crate{}, host_crate_published{};
+        bool host_crate{}, host_crate_published{}, host_vehicle_pry{};
     };
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
     bool configure_resident_host_interaction(const session_observation::Snapshot& snapshot, std::string_view scope);
@@ -41,6 +41,7 @@ namespace silverfish::native_interaction_input
     std::optional<std::uint64_t> reserve_resident_interaction_sequence();
     bool consume_resident_interaction(std::uint64_t sequence);
     bool record_resident_host_crate_press(RC::Unreal::UObject* pawn, RC::Unreal::UObject* box, RC::Unreal::FFrame* frame);
+    bool record_resident_host_vehicle_pry(RC::Unreal::UObject* pawn, RC::Unreal::UObject* box);
     void mark_resident_host_crate_published(std::uint64_t sequence);
 
     enum class SewerInput { enter, response, offer };

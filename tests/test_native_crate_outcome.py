@@ -10,7 +10,7 @@ from tools.silverfish import link, native_crate_outcome as transfer, native_gues
 from tools.silverfish import native_loot, native_world_loot, party, runtime, service
 from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT
 from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_state, split_crate_input_outcomes
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
 STREAM_LEVEL = "/Game/Classes/Maps/Maps_Dungeons/CoopCrateDock.Tut_Dock_P:PersistentLevel"
@@ -247,6 +247,31 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), reply)
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
+
+    async def test_resident_vehicle_projects_only_the_host_lid_and_open_lock(self):
+        crate = next(name for name, area in native_loot.CRATES.items()
+                     if area == CROSSROADS and name.startswith("Loot_Car_02_BP_C "))
+        # The host-only authoritative route does not turn guest reports into supported trunk rolls.
+        self.assertFalse(transfer.supported(crate, CROSSROADS, resident=True))
+        game = {"state": "connected", "map": CROSSROADS, "pawns": {"local": {"name": "guest pawn"}}}
+        frame = {**game, "native_loot_crates": {crate: {"state": "exhausted", "map": CROSSROADS,
+                                                     "crate": crate, "lid_roll": 89.0}}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            frame, {**frame, native_loot.VEHICLE_LOCKS: {crate: False}},
+        ]))
+        projection = native_world_loot.ResidentCrateProjection()
+        roll = {"map": CROSSROADS, "crate": crate}
+        for invalid in (None, 93.0):
+            self.assertIs(await projection.sync(bridge, game, {crate: dict(roll, lid_roll=invalid)}, "scope"), game)
+        bridge.command.assert_not_awaited()
+        rolls = {crate: dict(roll, lid_roll=89.0)}
+        with self.assertRaisesRegex(RuntimeError, "trunk lock"):
+            await projection.sync(bridge, game, rolls, "scope")
+        reply = await projection.sync(bridge, game, rolls, "scope")
+        self.assertEqual(reply[native_loot.VEHICLE_LOCKS], {crate: False})
+        self.assertEqual(bridge.command.await_count, 2)
+        bridge.command.assert_awaited_with("native-resident-crate-project", CROSSROADS, "scope", crate, "89.0",
+                                          timeout=1, update_status=False, skip_if_busy=True)
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)

@@ -278,7 +278,7 @@ namespace
         bool placed_loose_pickup{};
         bool broker_station{};
         std::string_view broker_offer;
-        bool host_crate{}, host_crate_published{};
+        bool host_crate{}, host_crate_published{}, host_vehicle_pry{};
     };
 
     struct ResidentInteraction
@@ -4079,7 +4079,8 @@ namespace silverfish::native_interaction_input
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
-            press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published};
+            press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published,
+            press.host_vehicle_pry};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)
@@ -4107,20 +4108,34 @@ namespace silverfish::native_interaction_input
             record_loose_pickup(component, Clock::now());
     }
 
-    bool record_resident_host_crate_press(Unreal::UObject* pawn, Unreal::UObject* box, Unreal::FFrame* frame)
+    static bool record_host_crate(Unreal::UObject* pawn, Unreal::UObject* box, bool vehicle_pry)
     {
-        if (!resident.binding.host || !live(box) || !resident_stock_interact_caller(pawn, frame) ||
-            !resident_loose_pickup_active(pawn)) return false;
+        if (!resident.binding.host || !live(box) || !resident_loose_pickup_active(pawn)) return false;
         const auto now = Clock::now();
         prune_resident_presses(now);
-        if (auto* pending = pending_loose_pickup(box); pending && pending->host_crate) return true;
+        if (auto* pending = pending_loose_pickup(box); pending && pending->host_crate)
+            return pending->host_vehicle_pry == vehicle_pry;
         if (resident.count == pending_limit || resident_sequence == max_sequence) return false;
         auto& press = resident.receipts[(resident.first + resident.count) % pending_limit];
-        press = {.sequence = ++resident_sequence, .expires = now + receipt_lifetime, .focus = box, .host_crate = true};
+        press = {.sequence = ++resident_sequence, .expires = now + receipt_lifetime, .focus = box,
+                 .host_crate = true, .host_vehicle_pry = vehicle_pry};
         ++resident.count;
-        resident.event_press = {};
-        resident.event_stock_interact = false;
+        if (!vehicle_pry)
+        {
+            resident.event_press = {};
+            resident.event_stock_interact = false;
+        }
         return true;
+    }
+
+    bool record_resident_host_crate_press(Unreal::UObject* pawn, Unreal::UObject* box, Unreal::FFrame* frame)
+    {
+        return resident_stock_interact_caller(pawn, frame) && record_host_crate(pawn, box, false);
+    }
+
+    bool record_resident_host_vehicle_pry(Unreal::UObject* pawn, Unreal::UObject* box)
+    {
+        return record_host_crate(pawn, box, true);
     }
 
     void mark_resident_host_crate_published(std::uint64_t sequence)

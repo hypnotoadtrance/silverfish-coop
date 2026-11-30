@@ -211,8 +211,14 @@ class ResidentCrateProjection:
         if not ready:
             return game
         crate = next((name for name in ready if name > self.cursor), ready[0])
+        lid = native_loot.random_lid(crate) if native_loot.resident_vehicle(crate, area) else None
+        angle = rolls[crate].get(lid[0]) if lid else None
+        if lid and not native_loot.valid_lid_angle(lid, angle):
+            self.cursor = crate
+            return game
+        presentation = (str(angle),) if lid else ()
         try:
-            reply = await bridge.command("native-resident-crate-project", area, scope, crate,
+            reply = await bridge.command("native-resident-crate-project", area, scope, crate, *presentation,
                                          timeout=1, update_status=False, skip_if_busy=True)
         except LocalCommandNotSubmitted:
             return game
@@ -227,7 +233,9 @@ class ResidentCrateProjection:
         if (reply.get("state"), reply.get("map"), reply.get("pawns", {}).get("local", {}).get("name")) != (
                 "connected", area, pawn):
             raise RuntimeError("The stock crate projection changed the local seat")
-        native_loot._verify_opened(reply, area, crate, None, None)
+        native_loot._verify_opened(reply, area, crate, lid, angle)
+        if lid and reply.get(native_loot.VEHICLE_LOCKS, {}).get(crate) is not False:
+            raise RuntimeError("The stock trunk lock did not match its exhausted projection")
         if crate in native_loot.CRATES:
             self.projected.add(crate)
             self.retry.pop(crate, None)

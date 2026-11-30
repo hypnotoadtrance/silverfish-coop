@@ -553,6 +553,11 @@ namespace
         const auto now = Clock::now();
         // Stock input qualifies the live target even before the background crate scan reaches it.
         if (!ready_profile(crate, world)) return;
+        namespace input = silverfish::native_interaction_input;
+        const bool resident_host = local.host && input::is_resident_pawn(local.pawn, true);
+        const auto* family = profile->stock_class;
+        const bool vehicle = !profile->runtime_id && !profile->discovery_index &&
+            (family == &silverfish::authored_loot::car_01 || family == &silverfish::authored_loot::car_02);
 
         if (script)
         {
@@ -563,6 +568,22 @@ namespace
             arm_scope(active, crate, world, local, now);
             const auto point = entry->GetPropertyValueInContainer(args);
             const auto& stock = *profile->stock_class;
+            if (resident_host && vehicle)
+            {
+                if (point == stock.pry_entry && sequence < max_sequence &&
+                    boolean(crate, STR("Locked"), false) && boolean(crate, STR("Looted"), false))
+                {
+                    auto* box = stock_box(crate);
+                    if (loot::is_known_resident_crate_press(world, box, true) &&
+                        input::record_resident_host_vehicle_pry(local.pawn, box))
+                    {
+                        call.PreventOriginalFunctionCall();
+                        if (call.OriginalFunctionCallPrevented()) record_interaction(active, index, now, true);
+                    }
+                }
+                // An uncaptured vehicle input and its stock continuation can still run normally.
+                return;
+            }
             if (silverfish::electronic_locker::is_electronic(*profile))
             {
                 if (point == silverfish::electronic_locker::power_signal_entry && !local.host)
@@ -600,12 +621,19 @@ namespace
             else if (point == profile->stock_class->input_entry) call.PreventOriginalFunctionCall();
             return;
         }
+        const bool exact_press = pawn == local.pawn && boolean(crate, STR("Looted"), false) &&
+            boolean(pawn, STR("Holding_Interact"), true) && hit && hit == stock_box(crate) &&
+            object(pawn, STR("InteractionTarget_Component")) == hit;
+        if (resident_host && vehicle && pawn == local.pawn)
+        {
+            if (exact_press && loot::is_known_resident_crate_press(world, hit, true) &&
+                input::record_resident_host_crate_press(pawn, hit, frame))
+                call.PreventOriginalFunctionCall();
+            return;
+        }
         call.PreventOriginalFunctionCall();
-        if (!call.OriginalFunctionCallPrevented() || pawn != local.pawn ||
-            !boolean(crate, STR("Looted"), false) || !boolean(pawn, STR("Holding_Interact"), true) ||
-            !hit || hit != stock_box(crate) || object(pawn, STR("InteractionTarget_Component")) != hit) return;
-        namespace input = silverfish::native_interaction_input;
-        if (local.host && input::is_resident_pawn(pawn, true))
+        if (!call.OriginalFunctionCallPrevented() || !exact_press) return;
+        if (resident_host)
         {
             if (loot::is_known_resident_crate_press(world, hit))
                 input::record_resident_host_crate_press(pawn, hit, frame);

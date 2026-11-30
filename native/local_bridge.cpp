@@ -4190,6 +4190,7 @@ namespace
                 if (observation->roster && !scope.empty() && scope == observation->scope)
                 {
                     loot::append_resident_runtime_crates(frame, connection, session::Seat::host, scope);
+                    loot::append_resident_host_vehicle_lid(frame, connection.world);
                     namespace mindcore = silverfish::native_mindcore;
                     namespace carry = silverfish::native_mindcore_carry;
                     append_resident_scientist_progress(frame, observation->map, save);
@@ -5428,7 +5429,7 @@ namespace
         const auto press = door_input::peek_resident_interaction();
         if (!press || press->sequence != *serial || !press->host_crate || !press->host_crate_published ||
             press->pawn != roster.pawn || party_view::downed(roster.world, roster.pawn) ||
-            loot::resident_crate_press_name(roster.world, press->component) != crate_name)
+            loot::resident_crate_press_name(roster.world, press->component, true) != crate_name)
             return refuse("native_loot_host_press_scope_unavailable");
 
         auto* instance = resident_game_instance(roster.world);
@@ -5546,7 +5547,7 @@ namespace
             owner = guests::find_live(roster, stock, scope, character, pawn);
             claimant = member->pawn;
         }
-        auto* crate = loot::find_resident_crate(roster.world, crate_name);
+        auto* crate = loot::find_resident_crate(roster.world, crate_name, true);
         if (!owner || !claimant || !crate) return {false, "native_loot_claim_visit_unavailable"};
 
         const auto entry = find_resident_escrow(slot);
@@ -5771,7 +5772,7 @@ namespace
         const bool adopting = action == NativeCommand::resident_crate_adopt;
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
-        const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5
+        const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
             : replenishment ? size >= 7 && size <= 14
             : adopting ? size >= 6 && size <= 27 && (size - 6) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
@@ -5809,7 +5810,8 @@ namespace
             if (tail.starts_with("ack\t")) tail.remove_prefix(tail.find('\n') + 1);
             const auto requested = split_fixed_fields<4>(fields[3], '@');
             const auto crate = fields[4];
-            const auto observation = active && area == fields[2] && requested
+            const auto vehicle_roll = size == 6 ? title_number<double>(fields[5]) : std::nullopt;
+            const auto observation = active && area == fields[2] && requested && (size == 5 || vehicle_roll)
                 ? guest::observe_ordinary(world, std::nullopt) : std::nullopt;
             const auto* connection = observation && observation->phase == session::Phase::connected && observation->connection
                 ? &*observation->connection : nullptr;
@@ -5817,7 +5819,7 @@ namespace
             const bool applied = visit && !connection->pawns.empty() &&
                 *requested == std::array{visit->session, visit->visit, visit->scope, std::string_view{connection->pawns.front().name}} &&
                 tail.starts_with("session\tclient\tconnected\t" + area + "\t") &&
-                loot::project_resident_crate(world, connection->pawns.front().actor, crate);
+                loot::project_resident_crate(world, connection->pawns.front().actor, crate, vehicle_roll);
             observe_resident_ack(fields[0], applied ? save::TitleResult{true, true, "stock crate projected"}
                 : save::TitleResult{false, false, "native_loot_crate_input_scope_unavailable"});
             append_loot_columns(output, {"schema", "1"});
@@ -5828,7 +5830,8 @@ namespace
             {
                 const auto prefix = "native-loot-crate-state\t" + std::string{crate} + "\t";
                 const auto pos = output.find(prefix);
-                const auto row = prefix + "exhausted\t0\t-\t-\n";
+                const auto row = prefix + (vehicle_roll ?
+                    std::format("exhausted\t0\t0\t{:.6f}\n", *vehicle_roll) : "exhausted\t0\t-\t-\n");
                 if (pos == output.npos) output.append(row);
                 else output.replace(pos, output.find('\n', pos) - pos + 1, row);
             }
@@ -8389,7 +8392,7 @@ namespace
             if (press->host_crate)
             {
                 if (press->host_crate_published) break;
-                const auto crate = loot::resident_crate_press_name(connection.world, press->component);
+                const auto crate = loot::resident_crate_press_name(connection.world, press->component, true);
                 if (!crate.empty())
                 {
                     std::string row{"native-resident-crate-host\t"};

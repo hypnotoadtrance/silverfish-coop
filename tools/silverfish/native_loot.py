@@ -811,12 +811,13 @@ def _same_lid_angle(lid, row, expected):
 async def _settled_native_lid(bridge, opening, crate, lid):
     area, sequence = opening["map"], opening["sequence"]
     owner = opening.get("pawns", {}).get("local", {}).get("name")
+    scope = opening.get("save_scope")
     stable_angle, stable_since = None, 0.0
 
     def settled(snapshot):
         nonlocal sequence, stable_angle, stable_since
         if (snapshot.get("state"), snapshot.get("map"), snapshot.get("pawns", {}).get("local", {}).get("name")) != (
-                "hosting", area, owner) or snapshot.get("sequence", 0) <= sequence:
+                "hosting", area, owner) or snapshot.get("save_scope") != scope or snapshot.get("sequence", 0) <= sequence:
             return False
         sequence = snapshot["sequence"]
         row = snapshot.get("native_loot_crates", {}).get(crate, {})
@@ -1132,6 +1133,10 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
     return dict(inventory_guid=inventory_guid, stack_merge=dict(amount=amount, before=before, after=after))
 
 
+def resident_vehicle(crate, area):
+    return bool(area) and CRATES.get(crate) == area and crate.partition(" ")[0] in {"Loot_Car_01_BP_C", "Loot_Car_02_BP_C"}
+
+
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,
                   fixture_nonempty: bool = False, pried: bool = False, tool_receipt=None,
                   power_sequence: int | None = None, defer_save: bool = False, resident: bool = False,
@@ -1201,7 +1206,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     if resident or resident_open:
         from .native_crate_outcome import supported
 
-        if not supported(crate, area, resident=True):
+        if not supported(crate, area, resident=True) and not resident_vehicle(crate, area):
             raise party.RuleError("native_loot_scope_unavailable")
     if pried and (action != "open" or (character != "host" and tool_receipt is None) or fixture_nonempty or not lockable_container(crate, area)):
         raise party.RuleError("native_loot_pry_receipt_unavailable")
@@ -1383,7 +1388,12 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             if runtime_crate(crate):
                 roll["runtime_visit"] = host.zone_epoch
             if lid := random_lid(crate):
-                settled = await _settled_native_lid(bridge, snapshot, crate, lid)
+                # The compact resident open receipt carries stock outcome only. The
+                # authoritative game frame identifies the baseline for lid readback.
+                opening = host.last_game if resident_open else snapshot
+                settled = await _settled_native_lid(bridge, opening, crate, lid)
+                if resident_open and host.zone_epoch != epoch:
+                    raise RuntimeError("The stock trunk visit changed before lid settlement")
                 roll[lid[0]] = settled["native_loot_crates"][crate][lid[0]]
                 host.last_game, host.last_seen = settled, time.monotonic()
             if memory_escrow:

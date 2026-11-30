@@ -803,6 +803,52 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 host.checkpoint_native.assert_not_awaited()
                 self.assertEqual(list(native_host_save.directory(self.root).glob("*.sav")), [])
 
+    async def test_resident_host_trunk_keeps_stock_lock_refusal_and_publishes_exact_lid(self):
+        for family in ("Loot_Car_01_BP_C", "Loot_Car_02_BP_C"):
+            with self.subTest(family=family):
+                crate = next(name for name, area in CRATES.items()
+                             if area == CROSSROADS and name.startswith(f"{family} "))
+                host = self.host(CROSSROADS)
+                host.resident_native_host = True
+                host.zone_epoch = "e" * 32
+                opening = host.last_game = self.game(CROSSROADS, sequence=15, save_scope="f" * 32)
+                locked = True
+
+                async def open_crate(action, pawn, target, slot, memory, press, area, *, timeout):
+                    self.assertEqual((action, pawn, target, memory, press, area),
+                                     ("native-loot-open", PAWN, crate, "memory-escrow", "8", CROSSROADS))
+                    return {"state": "hosting", "map": area, native_loot.OPEN_REPLY_BYTES: 200, "native_loot": {
+                        "action": "open", "map": area, "pawn": pawn, "crate": target,
+                        "status": "stock_vehicle_locked" if locked else "opened",
+                        "escrow_slot": "-" if locked else slot, "ok": not locked, "invoked": not locked,
+                        "looted": not locked, "memory_escrow": not locked, "trait_calls": 0 if locked else 1,
+                        "items": [], "item_count": 0, "lucky_looter": False, "trait_source": "none",
+                    }}
+
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=open_crate))
+                with self.assertRaisesRegex(party.RuleError, "stock_vehicle_locked"):
+                    await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                              defer_save=True, resident_press=8)
+                self.assertNotIn(crate, host.party[native_loot.STATE_KEY])
+                self.assertFalse(host.native_checkpoint_unsafe)
+
+                locked = False
+                angle = 88.0
+                frame = self.game(CROSSROADS, sequence=20, save_scope="f" * 32,
+                                  native_loot_crates={crate: {"map": CROSSROADS, "crate": crate,
+                                                              "state": "exhausted", "lid_roll": angle}})
+                with patch.object(native_loot, "_settled_native_lid", AsyncMock(return_value=frame)) as settle:
+                    accepted = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                         defer_save=True, resident_press=8)
+                    replay = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                       defer_save=True, resident_press=8)
+                settle.assert_awaited_once_with(bridge, opening, crate, random_lid(crate))
+                self.assertEqual(replay, accepted)
+                self.assertEqual(accepted["native_loot_roll"]["lid_roll"], angle)
+                self.assertEqual(bridge.command.await_count, 2)
+                self.assertTrue(host.party[native_loot.STATE_KEY][crate]["escrow"]["pending"])
+                host.checkpoint_native.assert_not_awaited()
+
     async def test_resident_host_claim_uses_selected_stock_save_once_without_guest_grant(self):
         area = CROSSROADS
         item = {**ITEM, "ammo": -1, "transform": {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}}
