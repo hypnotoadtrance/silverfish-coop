@@ -9244,10 +9244,13 @@ class Client:
             return
         gameplay = self.gameplay
         rolls = gameplay.get(native_loot.STATE_KEY, {})
+        local_crates = ()
         if self.provisional_crate_rolls:
             scope = self.stock_interaction_scope()
-            rolls = {**{crate: roll for crate, (visit, roll, _) in self.provisional_crate_rolls.items()
-                        if visit == scope}, **rolls}
+            local_rolls = {crate: roll for crate, (visit, roll, _) in self.provisional_crate_rolls.items()
+                           if visit == scope and crate not in rolls}
+            local_crates = local_rolls.keys()
+            rolls = {**local_rolls, **rolls}
         motion = self.loot_motion_playback.frame(
             motion_packets, area, zone, active=active and version >= 1, now=time.monotonic(),
         )
@@ -9267,7 +9270,8 @@ class Client:
                     self.bridge, game, stock, generation, zone, active=fresh, timing=timing, resident=metadata,
                     player_drops=drops, mushroom_frame=gameplay.get(native_mushrooms.KEY),
                     resident_drop_actors={key: row["local_actor"] for key, row in drops.items() if "local_actor" in row},
-                    resident_drop_motion={key: row["moving"] for key, row in drops.items() if "moving" in row})
+                    resident_drop_motion={key: row["moving"] for key, row in drops.items() if "moving" in row},
+                    local_crates=local_crates)
             else:
                 snapshot = await self.world_loot.sync(
                     self.bridge, game, rolls, generation, zone, active=fresh,

@@ -192,7 +192,7 @@ class ResidentCrateProjection:
         self.vehicle_rolls = {}
         self.retry = {}
 
-    async def sync(self, bridge, game, rolls, scope):
+    async def sync(self, bridge, game, rolls, scope, *, local_crates=()):
         if scope != self.scope:
             self.reset(scope)
         area = game["map"]
@@ -213,10 +213,11 @@ class ResidentCrateProjection:
                 if crate in self.retry and self.retry[crate][2] != generation:
                     del self.retry[crate]
                 return now >= self.retry.get(crate, (0.,))[0]
-            # The ordinary native status enumerates runtime markers. A placed
-            # crate has no marker, so qualify its exact actor in the command.
-            return (crate in native_loot.CRATES and "|" not in crate and crate not in self.projected
-                    and now >= self.retry.get(crate, (0., 0.))[0])
+            # The local stock roll already opened this placed crate. Let its
+            # items appear while the report is pending. Runtime markers and
+            # vehicle lids still require their own readback above.
+            return (crate in native_loot.CRATES and "|" not in crate and crate not in local_crates
+                    and crate not in self.projected and now >= self.retry.get(crate, (0., 0.))[0])
 
         ready = sorted(crate for crate in native_loot.rolls_in_area(rolls, area) if needs_projection(crate))
         if not ready:
@@ -512,7 +513,7 @@ class Projection:
     async def sync(self, bridge, game, rolls, generation, zone, *, active, enemy_frame=None, enemy_rolls=None,
                    player_drops=None, stock_enemy_drops=None, mushroom_frame=None, enemy_motion=None, carried=None,
                    quest_package=None, preview_visit=None, timing=None, resident=None,
-                   resident_drop_motion=None, resident_drop_actors=None):
+                   resident_drop_motion=None, resident_drop_actors=None, local_crates=()):
         phase = game.get("state")
         if phase not in {"hosting", "connected"} or not isinstance(zone, str):
             self.previous = None
@@ -531,7 +532,7 @@ class Projection:
             if not metadata or metadata[1:] != (zone, game.get("save_scope"), pawn):
                 return game
             if phase == "connected" and active and rolls:
-                game = await self._resident_crates.sync(bridge, game, rolls, resident)
+                game = await self._resident_crates.sync(bridge, game, rolls, resident, local_crates=local_crates)
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
             self.retired.clear()

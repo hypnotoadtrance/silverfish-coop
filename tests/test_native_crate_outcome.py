@@ -353,6 +353,8 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
         rolls = {recorded: {"map": OBSERVATORY, "crate": recorded}}
         projection = native_world_loot.ResidentCrateProjection()
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope", local_crates={recorded}), game)
+        bridge.command.assert_not_awaited()
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), reply)
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
@@ -552,8 +554,6 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.loot_motion_playback = SimpleNamespace(frame=lambda *args, **kwargs: None)
         client.stack_drop_projection = SimpleNamespace(admission=0)
         client.world_loot = native_world_loot.Projection()
-        client.world_loot._resident_crates.reset(metadata)
-        client.world_loot._resident_crates.projected.add(self.crate)
         settling = asyncio.get_running_loop().create_future()
         client.provisional_crate_rolls = {self.crate: (scope, roll, settling)}
 
