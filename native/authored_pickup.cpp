@@ -726,6 +726,13 @@ namespace
             && boolean(actor, STR("bReplicateMovement"), true) && boolean(actor, STR("bHidden"), true);
     }
 
+    const U::FMulticastScriptDelegate* pickup_delegate(U::UObject* actor)
+    {
+        auto* property = field<U::FMulticastInlineDelegateProperty>(actor, STR("Item_PickedUp"));
+        return property && property->GetSize() == sizeof(U::FMulticastScriptDelegate)
+            ? property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor) : nullptr;
+    }
+
     const char* generic_payload_fault(U::UObject* actor, bool cash, bool allow_pickup_listener = false)
     {
         auto* base = find<U::UClass>(base_class);
@@ -739,9 +746,8 @@ namespace
         auto* item_type = field<U::FByteProperty>(actor, STR("ItemType"));
         if (!item_type || item_type->GetPropertyValueInContainer(actor) > 11 || !loose_respawn_mode(actor))
             return "unqualified_item_type_or_respawn";
-        auto* pickup = field<U::FMulticastInlineDelegateProperty>(actor, STR("Item_PickedUp"));
-        if (!pickup || pickup->GetSize() != sizeof(U::FMulticastScriptDelegate)
-            || (!allow_pickup_listener && pickup->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor)->IsBound()))
+        const auto* pickup = pickup_delegate(actor);
+        if (!pickup || (!allow_pickup_listener && pickup->IsBound()))
             return "custom_pickup_delegate";
         auto* type = actor->GetClassPrivate();
         if (type->GetFunctionByNameInChain(U::FName{STR("SendInteractionToActor")}) !=
@@ -1347,13 +1353,14 @@ namespace
         }
         else if (actor->GetWorld() != world) return false;
         const bool cash = silverfish::stock_cash::is_family(item->GetClassPrivate());
-        const bool callback = pickup_listener(item) != nullptr;
-        if (generic_payload_fault(item, cash, callback)) return false;
+        // Visibility still needs to reconcile after a listener retires or changes itself.
+        // The input and commit paths independently qualify the live callback.
+        if (generic_payload_fault(item, cash, !cash)) return false;
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (mode < 0 || !type || (streamed && (mode == 0 || callback || (cash && mode != 2)))) return false;
-        if (!callback && quest && !quest->GetPropertyValueInContainer(item).IsNone())
+        if (mode < 0 || !type || (streamed && (mode == 0 || (cash && mode != 2)))) return false;
+        if (quest && !quest->GetPropertyValueInContainer(item).IsNone() && !pickup_listener(item))
             return !streamed && resident_authored_quest_id(world, item).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
         // Stock categories 2 to 5 can take the auto-equip branch. This path
@@ -1813,6 +1820,44 @@ namespace
         if (profile == profiles.end()) return nullptr;
         const auto match = std::ranges::find(pickup_listeners, profile->source, &PickupListener::source);
         return match != pickup_listeners.end() && exact(actor, profile->item_class) ? &*match : nullptr;
+    }
+
+    U::UFunction* local_pickup_function(const U::FScriptDelegate& binding, U::UObject* level, bool host)
+    {
+        auto* receiver = binding.GetUObject();
+        if (!live(level) || !live(receiver)) return nullptr;
+        auto* owner = U::Cast<U::AActor>(receiver);
+        if (!owner)
+        {
+            auto* component = find<U::UClass>(STR("/Script/Engine.ActorComponent"));
+            if (component && receiver->IsA(component)) owner = U::Cast<U::AActor>(receiver->GetOuterPrivate());
+        }
+        if (!live(owner) || owner->GetLevel() != level || owner->GetOuterPrivate() != level ||
+            (!owner->HasAnyFlags(U::RF_WasLoaded) && owner != object(level, STR("LevelScriptActor"))) ||
+            boolean(owner, STR("bActorIsBeingDestroyed"), true) || (host && role(owner) != 3)) return nullptr;
+        auto* function = receiver->GetFunctionByNameInChain(binding.GetFunctionName());
+        return live(function) && !function->GetNumParms() && !function->GetParmsSize() &&
+            !function->GetReturnProperty() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)
+            ? function : nullptr;
+    }
+
+    bool inspect_pickup_callbacks(U::AActor* actor, bool host, std::vector<U::FScriptDelegate>* bindings = nullptr)
+    {
+        const auto* delegate = pickup_delegate(actor);
+        if (!delegate) return false;
+        if (!delegate->IsBound()) return true;
+        auto* property = field<U::FMulticastInlineDelegateProperty>(actor, STR("Item_PickedUp"));
+        auto* signature = find<U::UFunction>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:Item_PickedUp__DelegateSignature"));
+        if (!signature || property->GetSignatureFunction().Get() != signature ||
+            signature->GetNumParms() || signature->GetParmsSize() || signature->GetReturnProperty()) return false;
+        auto* level = actor->GetLevel();
+        for (const auto& binding : delegate->InvocationList)
+        {
+            if (binding.GetFunctionName().IsNone() || !live(binding.GetUObject())) continue;
+            if (!local_pickup_function(binding, level, host)) return false;
+            if (bindings) bindings->push_back(binding);
+        }
+        return true;
     }
 
     struct PickupBroadcast
@@ -4446,8 +4491,12 @@ namespace silverfish::native_authored_pickup
             preview_for(world, source->actor) == resident_previews.end())) return {};
         const auto quest_drop = qualified_drop_profile(world, source->actor);
         const bool authored_quest = !quest_drop && resident_authored_quest_id(world, source->actor).has_value();
-        if (ordinary_persistent && (source->source.contains('|') || quest_drop || authored_quest || pickup_listener(source->actor) ||
+        const auto* delegate = pickup_delegate(source->actor);
+        const bool scripted = delegate && delegate->IsBound();
+        const auto* listener = scripted || ordinary_persistent ? pickup_listener(source->actor) : nullptr;
+        if (ordinary_persistent && (source->source.contains('|') || quest_drop || authored_quest || scripted || listener ||
             silverfish::stock_cash::is_family(source->actor->GetClassPrivate()))) return {};
+        if (scripted && !listener && !inspect_pickup_callbacks(static_cast<U::AActor*>(source->actor), false)) return {};
         if (quest_drop)
         {
             const auto& placement = resident_quest_placement;
@@ -4542,11 +4591,15 @@ namespace silverfish::native_authored_pickup
         const auto* listener = pickup_listener(actor);
         auto* callback_host = listener ? object(instance, STR("As Player FP")) : nullptr;
         const U::FWeakObjectPtr saved_callback_host{callback_host};
+        const U::FWeakObjectPtr callback_level{static_cast<U::AActor*>(actor)->GetLevel()};
+        std::vector<U::FScriptDelegate> callbacks;
         if (listener)
         {
             const auto [accepted, status] = run_stock_pickup_callback(actor, callback_host, world, *listener, false);
             if (!accepted) return {false, status};
         }
+        else if (!inspect_pickup_callbacks(static_cast<U::AActor*>(actor), true, &callbacks))
+            return {false, "native_placed_pickup_callback_scope_unavailable"};
 
         resident_wallet::detail::Flags flags;
         U::UFunction* mark{};
@@ -4700,6 +4753,41 @@ namespace silverfish::native_authored_pickup
                     RC::Output::send<RC::LogLevel::Warning>(
                         STR("[SilverfishCoopNative] Stock pickup callback {} for {}\n"),
                         RC::to_generic_string(status), RC::to_generic_string(listener->source));
+            }
+            else if (!callbacks.empty())
+            {
+                // Dispatch the local bindings after the inventory and world claim succeed.
+                // A retry only returns the stored receipt, even if a script changes the level.
+                const auto publish = [&] {
+                    if (!same_save()) return false;
+                    const auto* current = pickup_delegate(saved_actor.Get());
+                    if (!current) return false;
+                    auto planned = callbacks.begin();
+                    for (const auto& entry : current->InvocationList)
+                    {
+                        if (entry.GetFunctionName().IsNone() || !live(entry.GetUObject())) continue;
+                        if (planned == callbacks.end() || planned->GetUObject() != entry.GetUObject() ||
+                            planned->GetFunctionName() != entry.GetFunctionName()) return false;
+                        ++planned;
+                    }
+                    if (planned != callbacks.end()) return false;
+                    try
+                    {
+                        for (const auto& binding : callbacks)
+                        {
+                            if (!same_save()) return false;
+                            auto* callback = local_pickup_function(binding, callback_level.Get(), true);
+                            if (!callback) return false;
+                            binding.GetUObject()->ProcessEvent(callback, nullptr);
+                        }
+                    }
+                    catch (const std::exception&) { return false; }
+                    return true;
+                };
+                if (!publish())
+                    RC::Output::send<RC::LogLevel::Warning>(
+                        STR("[SilverfishCoopNative] Placed pickup callback could not finish for {}\n"),
+                        RC::to_generic_string(binding->source));
             }
         }
         return receipt;
