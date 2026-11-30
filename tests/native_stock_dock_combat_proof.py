@@ -21,7 +21,6 @@ WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
 FIGHT_TIMEOUT = 115
-HOST_HURT_WAIT = .75
 GUEST_HURT_WAIT = 2.5
 
 
@@ -95,11 +94,17 @@ async def approach(fixture, verb, pawn):
     return point
 
 
+def scoped_guest_position(client, identity):
+    if client.stock_interaction_scope() == (identity["session"], identity["visit"], DOCK, identity["pawn"]):
+        position = client.last_game["pawns"]["local"].get("location")
+        if position and len(position) == 3 and all(map(math.isfinite, position)):
+            return position
+    return None
+
+
 async def guest_position(client, identity, point):
     def near():
-        if client.stock_interaction_scope() != (identity["session"], identity["visit"], DOCK, identity["pawn"]):
-            return None
-        position = client.last_game["pawns"]["local"].get("location")
+        position = scoped_guest_position(client, identity)
         return position if position and math.dist(position, point) < 70 else None
 
     return await wait_for(near, "the guest's stock Dock approach", timeout=6)
@@ -127,42 +132,56 @@ def host_hurt_cues(host, identity, pawn):
     return [cue for cue in frame["cues"] if cue[-1] < native_damage_feedback.PSYCHE] if frame else []
 
 
+async def watch_host_hurt(host, identity, pawn, previous, cues):
+    while True:
+        for serial, amount, x, y, z, mask in host_hurt_cues(host, identity, pawn):
+            if serial not in previous and len(cues) < native_damage_feedback.STATUS_LIMIT:
+                cues.setdefault(serial, {"serial": serial, "amount": amount, "direction": [x, y, z], "sound_mask": mask})
+        await asyncio.sleep(.05)
+
+
 def record_hurt(shared, side, identity, result):
     record(shared, f"{side}-stock-dock-hurt", identity, **result)
     record(shared, f"{side}-stock-dock-hurt-outcome", identity, **result)
 
 
-async def guest_hurt_witness(fixture, client, identity, first, retaliation, previous_hurt):
+async def guest_hurt_witness(fixture, client, identity, first, corpse, retaliation, previous_hurt):
     scope = (identity["session"], identity["visit"], DOCK, identity["pawn"])
     result = {"verified": False, "retaliation": retaliation, "local_pawn": identity["pawn"]}
-    cue = retaliation.get("cue")
-    if cue:
+    cues = {cue["serial"]: cue for cue in retaliation["cues"]}
+    if cues:
         def played():
             if (client.stock_interaction_scope() != scope
                     or client.hurt_playback.scope != (*scope, identity["scope"])):
                 return None
-            return next((event for event in worker_events(client.control)
-                         if event.get("event") == "native_guest_hurt_played"
-                         and event.get("generation") == client.control.generation
-                         and event.get("serial") == cue["serial"] and cue["serial"] not in previous_hurt
-                         and math.isclose(event.get("damage", 0.), cue["amount"], abs_tol=.02)), None)
+            for event in worker_events(client.control):
+                serial = event.get("serial")
+                if (event.get("event") == "native_guest_hurt_played"
+                        and event.get("generation") == client.control.generation
+                        and serial not in previous_hurt and (cue := cues.get(serial))
+                        and math.isclose(event.get("damage", 0.), cue["amount"], abs_tol=.02)):
+                    return event
+            return None
 
         try:
-            result["feedback"] = await wait_for(played, "the stock retaliation's exact guest playback serial",
+            result["feedback"] = await wait_for(played, "guest playback of an exact captured stock retaliation cue",
                                                 timeout=GUEST_HURT_WAIT)
+            result["matched_host_cue"] = cues[result["feedback"]["serial"]]
         except AssertionError:
-            result["error"] = f"No guest playback of host hurt cue {cue['serial']} ({cue['amount']} damage)"
+            expected = ", ".join(f"{serial} ({cue['amount']} damage)" for serial, cue in cues.items())
+            result["error"] = f"No scoped guest playback of recorded host hurt cues {expected}"
     else:
         result["error"] = retaliation["error"]
 
-    try:
-        async with asyncio.timeout(1.5):
-            observed = await read_worker(fixture)
-        result["player_health"] = observed["guest_health"]
-    except (AssertionError, RuntimeError, TimeoutError) as error:
-        result["local_health_error"] = f"Guest stock health readback was unavailable: {error}"
-    if (not result.get("local_health_error")
-            and (client.stock_interaction_scope() != scope or result["player_health"] >= first["guest_health"])):
+    result["player_health"] = corpse["guest_health"]
+    if client.stock_interaction_scope() == scope and result["player_health"] >= first["guest_health"]:
+        try:
+            observed = await wait_worker(fixture, lambda row: row["guest_health"] < first["guest_health"],
+                                         "the guest's stock retaliation health debit", timeout=1.5)
+            result["player_health"] = observed["guest_health"]
+        except (AssertionError, RuntimeError, TimeoutError) as error:
+            result["local_health_error"] = f"Guest stock health debit was unavailable: {error}"
+    if client.stock_interaction_scope() != scope:
         result["local_health_error"] = "The same local guest save did not show the stock retaliation health debit"
     if result.get("local_health_error"):
         result.setdefault("error", result["local_health_error"])
@@ -199,15 +218,19 @@ async def guest_fight(shared, fixture, client, identity):
 
     ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
     assert ready["guid"] == guid
-    await guest_position(client, identity, ready["position"])
+    position = await guest_position(client, identity, ready["position"])
     first = await wait_worker(fixture, lambda row: row["alive"] and not row["corpse"], "live worker replica")
     previous_hurt = {row["serial"] for row in worker_events(client.control)
                      if row.get("event") == "native_guest_hurt_played"}
     record(shared, "a-stock-dock-combat-loaded", identity, loadout=own, worker=first)
 
-    position = ready["position"]
+    retreat = None
     for index in range(1, rounds + 1):
-        await guest_position(client, identity, position)
+        if index > 1:
+            # The host qualified the retreat lane. The stock trigger checks the actual
+            # current sight and muzzle path, including movement after that placement.
+            position = await wait_for(lambda: scoped_guest_position(client, identity),
+                                      "the current local guest pose before the stock follow-up shot", timeout=2)
         raw = await fixture_reply(fixture, 195, f"fire|{guid}", retry=(
             b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
             b"native_resident_shot_fixture_input_busy",
@@ -217,13 +240,11 @@ async def guest_fight(shared, fixture, client, identity):
         _, sequence, mag_before, remaining = row
         assert (int(mag_before), int(remaining)) == (rounds - index + 1, rounds - index), raw
         sequence = int(sequence)
-        record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining))
+        record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining),
+               guest_position=position, host_retreat=retreat)
         reply = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
         assert reply["shot"] == sequence, reply
-        proof, sample, position = reply["contact"], reply["worker"], reply.get("next_position", position)
-        if index == 1:
-            hurt = await guest_hurt_witness(fixture, client, identity, first, reply["retaliation"], previous_hurt)
-            record_hurt(shared, "a", identity, hurt)
+        proof, sample, retreat = reply["contact"], reply["worker"], reply.get("next_position")
         if proof["effect"] == "defeated":
             break
     else:
@@ -235,6 +256,10 @@ async def guest_fight(shared, fixture, client, identity):
     replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], report)
     assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
     record(shared, "a-stock-dock-kill-replayed", identity, corpse=corpse, receipt=proof)
+
+    retaliation = await witness(shared, "b-stock-dock-hurt", identity)
+    hurt = await guest_hurt_witness(fixture, client, identity, first, corpse, retaliation, previous_hurt)
+    record_hurt(shared, "a", identity, hurt)
 
     announced = await witness(shared, "b-stock-dock-loot", identity, timeout=18)
     drop = announced["drop"]
@@ -282,68 +307,54 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     initial = await read_worker(fixture)
     assert initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest"), initial
     prior_cues = {cue[0] for cue in host_hurt_cues(host, identity, pawn)}
-    record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
-    await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
-
-    def fresh_cue():
-        return min((cue for cue in host_hurt_cues(host, identity, pawn) if cue[0] not in prior_cues),
-                   key=lambda cue: cue[0], default=None)
-
-    history = []
-    for index in range(1, rounds + 1):
-        submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
-        shot = submitted["shot"]
-        proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
-                               "the exact guest projectile's delivered worker hit", timeout=7)
-        assert proof["status"] == "applied"
-        defeated = proof["effect"] == "defeated"
-        if index == 1:
-            assert not defeated, "The first projectile left no live worker to retaliate"
-            cue = None
-
-            def retaliated(row):
-                nonlocal cue
-                cue = cue or fresh_cue()
-                return (row["guest_hits"] > 0 and row["target"] == row["credit"] == "guest"
-                        and row["hit_after"] < row["hit_before"])
-
-            current = await wait_worker(fixture, retaliated,
-                                        "live retaliation from the exact worker against the detached guest", timeout=13)
-            if cue is None:
-                try:
-                    cue = await wait_for(fresh_cue, "a native hurt cue filtered to the authority's exact guest",
-                                         timeout=HOST_HURT_WAIT)
-                except AssertionError:
-                    pass
-            retaliation = {"verified": cue is not None, "host_guest_pawn": pawn, "cue": None,
-                           "stock_health": [current["hit_before"], current["hit_after"]]}
-            if cue:
-                serial, amount, x, y, z, mask = cue
-                retaliation["cue"] = {"serial": serial, "amount": amount, "direction": [x, y, z], "sound_mask": mask}
+    cues, history = {}, []
+    strike = None
+    monitor = asyncio.create_task(watch_host_hurt(host, identity, pawn, prior_cues, cues))
+    try:
+        record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
+        await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
+        for index in range(1, rounds + 1):
+            submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
+            shot = submitted["shot"]
+            proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
+                                   "the exact guest projectile's delivered worker hit", timeout=7)
+            assert proof["status"] == "applied"
+            defeated = proof["effect"] == "defeated"
+            if index == 1:
+                assert not defeated, "The first projectile left no live worker to retaliate"
+                current = await wait_worker(fixture, lambda row: row["guest_hits"] > 0
+                                            and row["target"] == row["credit"] == "guest"
+                                            and row["hit_after"] < row["hit_before"],
+                                            "live retaliation from the exact worker against the detached guest", timeout=13)
+                strike = [current["hit_before"], current["hit_after"]]
+            elif defeated:
+                current = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] > 0,
+                                            "the authoritative worker's stock corpse")
             else:
-                retaliation["error"] = "No fresh native host hurt cue for the stock worker strike on the bound guest"
-            record_hurt(shared, "b", identity, retaliation)
-        elif defeated:
-            current = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] > 0,
-                                        "the authoritative worker's stock corpse")
+                current = await read_worker(fixture)
+            assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
+            assert current["host_health"] == initial["host_health"], current
+            assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
+            row = dict(shot=shot, contact=proof, worker=current)
+            if not defeated:
+                row["next_position"] = await approach(fixture, "retreat", pawn)
+            record(shared, f"b-stock-dock-shot-{index}", identity, **row)
+            history.append(row)
+            if defeated:
+                break
         else:
-            current = await read_worker(fixture)
-        assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
-        assert current["host_health"] == initial["host_health"], current
-        assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
-        row = dict(shot=shot, contact=proof, worker=current)
-        if index == 1:
-            row["retaliation"] = retaliation
-        if not defeated:
-            row["next_position"] = await approach(fixture, "retreat", pawn)
-        record(shared, f"b-stock-dock-shot-{index}", identity, **row)
-        history.append(row)
-        if defeated:
-            break
-    else:
-        raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
+            raise AssertionError(f"The pinned stock worker survived the guest's {rounds}-round magazine")
+        repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+        retaliation = {"verified": bool(strike and cues), "host_guest_pawn": pawn,
+                       "cues": [cues[serial] for serial in sorted(cues)], "stock_health": strike}
+        if not retaliation["verified"]:
+            retaliation["error"] = ("No fresh native host hurt cue for the stock worker strike on the bound guest"
+                                    if strike else "The exact worker's stock retaliation did not complete")
+        record_hurt(shared, "b", identity, retaliation)
     hurt = await witness(shared, "a-stock-dock-hurt", identity)
-    repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
     assert repeated["receipt"] == proof and repeated["corpse"]["corpse"] == current["corpse"]
     after_replay = await read_worker(fixture)
     assert (after_replay["health"], after_replay["corpse"], after_replay["alive"]) == (
