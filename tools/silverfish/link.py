@@ -142,7 +142,7 @@ LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
 _COMPRESSED_FRAGMENT = 1 << 15
 _COMPRESS_GAME_MINIMUM = 256
-_GAME_ACK_DELAY = 0.004
+_GAME_ACK_DELAY = 0.008
 STATE_INTERVAL = 1 / 20
 # Unreal fragments always declare a nonzero size. The reserved headers carry
 # small application datagrams on the same authenticated connection.
