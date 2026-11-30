@@ -292,7 +292,12 @@
         if (now >= registry.next_sample)
         {
             registry.next_sample = now + std::chrono::milliseconds(50);
-            if (!registry.censused && (!host || connection.clients))
+            if (host && !connection.clients)
+            {
+                // The next guest can arrive after pending births in the empty lobby have expired.
+                registry.censused = false;
+            }
+            else if (!registry.censused)
             {
                 std::vector<Unreal::AActor*> actors;
                 auto* type = static_cast<Unreal::UClass*>(host ? registry.base.Get() : registry.marker_type.Get());
