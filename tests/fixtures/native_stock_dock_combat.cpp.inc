@@ -1,0 +1,304 @@
+// Appended to the isolated stock Pause translation unit when the Dock check is requested.
+#include "campaign_npc.hpp"
+#include "stock_prop_motion.hpp"
+
+namespace
+{
+    constexpr std::string_view dock_combat_map = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P";
+    constexpr auto dock_combat_worker = STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:"
+        "PersistentLevel.NPC_Survivor_Worker_C_2");
+    constexpr char dock_combat_flag[] = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF";
+
+    bool stock_dock_combat_fixture_enabled()
+    {
+        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
+    }
+
+    struct DockCombatWatch
+    {
+        U::FWeakObjectPtr world, driver, host, canonical, guest, detached, worker;
+        U::FWeakObjectPtr damage, spawn, item;
+        U::FObjectProperty* instigator{};
+        std::vector<U::FObjectProperty*> spawned_items;
+        Clock::time_point expires;
+        U::FFrame *damage_frame{}, *spawn_frame{};
+        double worker_baseline{}, damage_before{}, hit_before{}, hit_after{};
+        unsigned retaliations{}, host_hits{};
+        std::vector<std::string> drops;
+
+        bool current() const
+        {
+            auto* remote = guest.Get();
+            auto* owner = host.Get();
+            auto* stock = worker.Get();
+            auto* profile = detached.Get();
+            auto* transport = driver.Get();
+            return Clock::now() < expires && live(owner) && live(remote) && live(stock) && live(profile) && live(transport) &&
+                owner->GetWorld() == world.Get() && remote->GetWorld() == world.Get() &&
+                stock->GetWorld() == world.Get() && object_field(remote, STR("Save")) == profile &&
+                live(canonical.Get()) && object_field(owner, STR("Save")) == canonical.Get() &&
+                object_field(world.Get(), STR("NetDriver")) == transport;
+        }
+    } dock_combat_watch;
+
+    std::optional<double> dock_player_health(U::UObject* pawn)
+    {
+        auto* save = object_field(pawn, STR("Save"));
+        auto* hp = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+        if (!hp) return {};
+        const auto current = hp->GetPropertyValueInContainer(save);
+        return std::isfinite(current) && current >= 0. && current <= 10000. ? std::optional{current} : std::nullopt;
+    }
+
+    void dock_combat_pre(Iteration& call, U::UObject* context, U::FFrame& frame, void*)
+    {
+        auto& watch = dock_combat_watch;
+        auto* node = frame.Node();
+        if (call.OriginalFunctionCallPrevented() || !node || !watch.world.Get()) return;
+        if (node == watch.spawn.Get() && context == watch.worker.Get() && watch.current() && frame.Locals() &&
+            !watch.spawn_frame && bool_field(context, STR("Alive"), false) &&
+            object_field(context, STR("LastDamagedMe")) == watch.guest.Get())
+        {
+            watch.spawn_frame = &frame;
+            return;
+        }
+        if (node != watch.damage.Get() || watch.damage_frame ||
+            (context != watch.guest.Get() && context != watch.host.Get()) || !watch.current() || !frame.Locals()) return;
+        auto* worker = watch.worker.Get();
+        if (watch.instigator->GetObjectPropertyValue(watch.instigator->ContainerPtrToValuePtr<void>(
+                frame.Locals())) != worker || object_field(worker, STR("CombatTarget")) != context ||
+            object_field(worker, STR("LastDamagedMe")) != watch.guest.Get()) return;
+        const auto hp = dock_player_health(context);
+        auto* enemy_health = field<U::FDoubleProperty>(worker, STR("Health"));
+        if (!hp || *hp <= 0. || !enemy_health || enemy_health->GetPropertyValueInContainer(worker) >= watch.worker_baseline)
+            return;
+        watch.damage_before = *hp;
+        watch.damage_frame = &frame;
+    }
+
+    void dock_combat_post(Iteration& call, U::UObject* context, U::FFrame& frame, void*)
+    {
+        auto& watch = dock_combat_watch;
+        if (watch.spawn_frame == &frame)
+        {
+            watch.spawn_frame = nullptr;
+            return;
+        }
+        if (watch.damage_frame != &frame) return;
+        watch.damage_frame = nullptr;
+        const auto hp = dock_player_health(context);
+        if (call.OriginalFunctionCallPrevented() || !watch.current() || !hp || *hp >= watch.damage_before) return;
+        if (context == watch.guest.Get())
+        {
+            if (watch.retaliations++ == 0)
+            {
+                watch.hit_before = watch.damage_before;
+                watch.hit_after = *hp;
+            }
+        }
+        else if (context == watch.host.Get())
+            ++watch.host_hits;
+    }
+
+    void dock_combat_drop_begin(Iteration& call, U::AActor* actor)
+    {
+        auto& watch = dock_combat_watch;
+        auto* item = U::Cast<U::UClass>(watch.item.Get());
+        if (!watch.spawn_frame || call.OriginalFunctionCallPrevented() || !live(actor) ||
+            actor->HasAnyFlags(U::RF_WasLoaded) || actor->GetWorld() != watch.world.Get() || !item || !actor->IsA(item) ||
+            watch.drops.size() >= 8 || !watch.current()) return;
+        auto* locals = watch.spawn_frame->Locals();
+        if (locals && std::ranges::any_of(watch.spawned_items, [=](auto* member) {
+            return member->GetObjectPropertyValue(member->ContainerPtrToValuePtr<void>(locals)) == actor;
+        }))
+        {
+            auto name = RC::to_utf8_string(actor->GetFullName());
+            if (std::ranges::find(watch.drops, name) == watch.drops.end()) watch.drops.push_back(std::move(name));
+        }
+    }
+
+    bool dock_combat_watch_start(U::UWorld* world, U::AActor* host, U::AActor* guest, U::AActor* worker, double health)
+    {
+        auto* damage = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage"));
+        auto* spawn = find<U::UFunction>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:SpawnLoot"));
+        auto* instigator = field<U::FObjectProperty>(damage, STR("Instigator"));
+        auto* item = find<U::UClass>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
+        auto* detached = object_field(guest, STR("Save"));
+        if (!damage || damage->GetNumParms() != 7 || damage->GetReturnProperty() ||
+            !instigator || !instigator->HasAnyPropertyFlags(U::CPF_Parm) || instigator->GetOffset_Internal() != 0x150 ||
+            !spawn || spawn->GetNumParms() || spawn->GetReturnProperty() || spawn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            !item || !exact(detached, stock_merchant_save) || detached == object_field(host, STR("Save"))) return false;
+
+        std::vector<U::FObjectProperty*> members;
+        constexpr std::wstring_view prefix = STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue");
+        for (auto* property : U::TFieldRange<U::FProperty>(spawn, U::EFieldIterationFlags::None))
+        {
+            const auto name = property->GetFName().ToString();
+            auto* candidate = U::CastField<U::FObjectProperty>(property);
+            if (candidate && std::wstring_view{name}.starts_with(prefix) &&
+                !property->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm))
+                members.push_back(candidate);
+        }
+        if (members.empty() || members.size() > 8) return false;
+        static const std::array callbacks{
+            Hooks::RegisterProcessLocalScriptFunctionPreCallback(dock_combat_pre,
+                {false, false, STR("SilverfishPrivateDockCombat"), STR("Qualify the exact Dock damage and loot source")}),
+            Hooks::RegisterProcessLocalScriptFunctionPostCallback(dock_combat_post,
+                {false, false, STR("SilverfishPrivateDockCombat"), STR("Observe the stock Dock damage result")}),
+            Hooks::RegisterBeginPlayPostCallback(dock_combat_drop_begin,
+                {false, false, STR("SilverfishPrivateDockCombat"), STR("Identify the worker's stock loot births")}),
+        };
+        if (std::ranges::find(callbacks, Hooks::ERROR_ID) != callbacks.end()) return false;
+        DockCombatWatch next;
+        next.world = world;
+        next.driver = object_field(world, STR("NetDriver"));
+        next.host = host;
+        next.canonical = object_field(host, STR("Save"));
+        next.guest = guest;
+        next.worker = worker;
+        next.detached = detached;
+        next.damage = damage;
+        next.spawn = spawn;
+        next.item = item;
+        next.instigator = instigator;
+        next.spawned_items = std::move(members);
+        next.worker_baseline = health;
+        next.expires = Clock::now() + std::chrono::seconds{105};
+        if (!next.current()) return false;
+        dock_combat_watch = std::move(next);
+        return true;
+    }
+
+    std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* save = object_field(pawn, STR("Save"));
+        auto* controller = seat.controller.Get();
+        const bool host = role == Role::host;
+        if (!stock_dock_combat_fixture_enabled() || !world || session::world_package(world) != dock_combat_map ||
+            !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
+            !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
+            object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
+            return "dock_fixture_wrong_seat";
+        const auto request_text = std::string_view{request.pawn};
+        const auto divider = request_text.find('|');
+        const auto verb = request_text.substr(0, divider);
+        const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        auto* worker = find<U::AActor>(dock_combat_worker);
+        auto* base = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
+        auto* actor_role = field<U::FByteProperty>(worker, STR("Role"));
+        auto* alive = field<U::FBoolProperty>(worker, STR("Alive"));
+        auto* enemy_health = field<U::FDoubleProperty>(worker, STR("Health"));
+        const bool exact_worker = live(worker) && worker->GetPathName() == dock_combat_worker &&
+            worker->GetWorld() == world && worker->HasAnyFlags(U::RF_WasLoaded) && base && worker->IsA(base) &&
+            actor_role && actor_role->GetPropertyValueInContainer(worker) == (host ? 3 : 1) &&
+            bool_field(worker, STR("bActorIsBeingDestroyed"), false) && alive && enemy_health;
+        if (request.action == 196 && (verb == "read" || verb == "press"))
+        {
+            auto* loot = stock_drop_actor(world, argument);
+            if (!loot || !loot->GetActorEnableCollision() || !bool_field(loot, STR("bHidden"), false))
+                return "dock_fixture_drop_absent";
+            if (verb == "read") return "dock_fixture_drop_visible";
+            auto* box = object_field(loot, STR("Box"));
+            const auto point = zone_fixture_vector(box, host_prop_location);
+            if (host || !point || box->GetOuterPrivate() != loot) return "dock_fixture_drop_focus_unavailable";
+            const auto initial = pawn->K2_GetActorLocation();
+            const auto facing = pawn->K2_GetActorRotation();
+            std::size_t lane{};
+            for (unsigned attempt = 0; attempt != 4; ++attempt)
+            {
+                if (!stock_merchant_approach(seat, pawn, loot, *point, attempt != 0, lane)) break;
+                const auto result = silverfish::stock_door_fixture::press(pawn, box, *point, dock_combat_flag);
+                if (result == "stock_interact_pressed") return std::string{result};
+                if (result != "door_fixture_stock_focus_missed_exact_knob" && result != "door_fixture_guest_not_at_knob")
+                {
+                    pawn->K2_TeleportTo(initial, facing);
+                    return std::string{result};
+                }
+            }
+            pawn->K2_TeleportTo(initial, facing);
+            return "dock_fixture_drop_focus_unavailable";
+        }
+        if (!exact_worker) return "dock_fixture_waiting_worker";
+        const auto location = worker->K2_GetActorLocation();
+        const auto health = enemy_health->GetPropertyValueInContainer(worker);
+        if (!std::isfinite(health) || health < -10000. || health > 10000.) return "dock_fixture_worker_health_unavailable";
+        const bool living = alive->GetPropertyValueInContainer(worker);
+        if (request.action == 194 && verb == "sample")
+        {
+            auto& watch = dock_combat_watch;
+            auto* peer = host ? watch.guest.Get() : pawn;
+            auto* target = object_field(worker, STR("CombatTarget"));
+            auto* credit = object_field(worker, STR("LastDamagedMe"));
+            const auto local_health = dock_player_health(peer);
+            const auto host_health = host ? dock_player_health(pawn) : std::optional{0.};
+            if (!local_health || !host_health || (host && (!watch.current() || watch.worker.Get() != worker)))
+                return "dock_fixture_waiting_watch";
+            const auto label = [&](auto* actor) {
+                return !actor ? "-" : actor == peer ? "guest" : actor == pawn && host ? "host" : "other";
+            };
+            auto result = std::format("stock-dock-sample\t{}\t{}\t{}\t{:.6f}\t{}\t{}\t{:.6f}\t{:.6f}\t{}\t{}"
+                "\t{:.6f}\t{:.6f}\t{:.4f}\t{:.4f}\t{:.4f}",
+                RC::to_utf8_string(worker->GetPathName()), living ? 1 : 0,
+                silverfish::campaign_npc::resident_corpse_number(world, worker), health, label(target), label(credit),
+                *local_health, *host_health, host ? watch.retaliations : 0, host ? watch.host_hits : 0,
+                host ? watch.hit_before : 0., host ? watch.hit_after : 0., location.X(), location.Y(), location.Z());
+            if (host)
+                for (const auto& drop : watch.drops) result.append("\t").append(drop);
+            return result;
+        }
+        if (!living) return "dock_fixture_worker_already_dead";
+        if (!host && request.action == 195 && verb == "fire")
+        {
+            const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, argument, worker);
+            if (!shot.accepted) return std::string{shot.message};
+            return std::format("stock-dock-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
+        }
+        if (!host || request.action != 193 || (verb != "stage" && verb != "retreat"))
+            return "dock_fixture_action_unavailable";
+        const auto roster = session::observe_host_roster(world, dock_combat_map, controller, pawn, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1) return "dock_fixture_waiting_detached_guest";
+        const auto& remote = roster.roster->guests.front();
+        auto* peer = remote.pawn;
+        auto* detached = object_field(peer, STR("Save"));
+        if (remote.state != session::RosterMemberState::ready || remote.pawn_name != argument ||
+            !stock_actor(peer, world, 3) || !bool_field(peer, STR("Dead"), false) ||
+            !exact(detached, stock_merchant_save) || detached == save)
+            return "dock_fixture_waiting_detached_guest";
+        auto& watch = dock_combat_watch;
+        const bool stage = verb == "stage";
+        if (stage ? (watch.world.Get() == world || object_field(worker, STR("CombatTarget")) ||
+                     !live(object_field(worker, STR("Controller"))))
+                  : (!watch.current() || watch.guest.Get() != peer || watch.worker.Get() != worker))
+            return "dock_fixture_worker_or_watch_busy";
+        const auto host_point = pawn->K2_GetActorLocation();
+        if (std::hypot(host_point.X() - location.X(), host_point.Y() - location.Y()) < 1500.)
+            return "dock_fixture_host_too_close";
+        auto* capsule = object_field(peer, STR("CapsuleComponent"));
+        melee_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+        auto* half_size = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+        CrateFixtureFloor floor;
+        if (!half_size || !floor.qualified()) return "dock_fixture_floor_schema_unavailable";
+        height.invoke(capsule);
+        const auto half = half_size->GetPropertyValueInContainer(height.data.data());
+        if (!std::isfinite(half) || half < 20.f || half > 150.f) return "dock_fixture_capsule_unavailable";
+        const auto old = peer->K2_GetActorLocation();
+        const auto rotation = peer->K2_GetActorRotation();
+        for (unsigned index = 0; index < 12; ++index)
+        {
+            const auto angle = static_cast<double>(index) * std::numbers::pi / 6.;
+            const auto x = location.X() + 350. * std::cos(angle), y = location.Y() + 350. * std::sin(angle);
+            const auto z = floor.ground(peer, pawn, worker, x, y, location.Z() + 100., location.Z() - 175.);
+            if (!z || (!stage && std::hypot(x - old.X(), y - old.Y()) < 100.) ||
+                !peer->K2_TeleportTo({x, y, *z + half + 3.}, rotation)) continue;
+            const auto actual = peer->K2_GetActorLocation();
+            if (std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - (*z + half + 3.)) <= 25. &&
+                stock_fixture_publish_guest_pose(seat, peer) &&
+                (!stage || dock_combat_watch_start(world, pawn, peer, worker, health)))
+                return std::format("stock-dock-approach\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
+            if (!stock_fixture_restore_guest_pose(seat, peer, old, rotation)) return "dock_fixture_stage_restore_failed";
+        }
+        return "dock_fixture_no_floor_lane";
+    }
+}

@@ -6,6 +6,7 @@
 #include "resident_party_view.hpp"
 #include "stock_rest.hpp"
 #include "weather_reflection.hpp"
+#include "../tests/fixtures/native_stock_collection_witness.hpp"
 
 #include <set>
 #include <span>
@@ -22,7 +23,7 @@ namespace
     constexpr std::string_view stock_party_crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr std::string_view stock_party_observatory_bed = "SavePoint_BP_C_3-Observitory_P-";
     constexpr auto stock_party_pawn = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
-    constexpr auto stock_party_save = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
+    constexpr auto stock_party_save = silverfish::fixture::stock_collection_witness::stock_save_class;
 
     bool stock_party_fixture_enabled()
     {
@@ -339,25 +340,16 @@ namespace
         }
         if (action != "arm" || stock_party_wipe_collection) return "stock_party_wipe_collection_arguments";
 
-        namespace reflection = silverfish::weather_reflection;
-        auto* factory = reflection::find(STR("/Script/Engine.Default__GameplayStatics"));
-        auto* system = reflection::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
-        auto* type = reflection::find<U::UClass>(stock_party_save);
-        reflection::Call create{factory, STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"), 2, 16, true};
-        reflection::Call collect{system, STR("/Script/Engine.KismetSystemLibrary:CollectGarbage"), 0, 0, true};
-        auto* kind = create.param<U::FClassProperty>(STR("SaveGameClass"), 0, sizeof(void*));
-        if (!collect.target || !type || !kind ||
-            kind->GetMetaClass().Get() != reflection::find<U::UClass>(STR("/Script/Engine.SaveGame")) ||
-            !create.object(STR("ReturnValue"), sizeof(void*), STR("/Script/Engine.SaveGame"), true))
-            return "stock_party_wipe_collection_schema";
-        create.copy_at(0, type);
-        create.invoke(factory);
-        auto* sentinel = create.output(sizeof(void*));
-        if (!live(sentinel) || sentinel->GetClassPrivate() != type || sentinel->IsRootSet())
-            return "stock_party_wipe_collection_sentinel";
+        namespace collection = silverfish::fixture::stock_collection_witness;
+        collection::QualifiedCollection collect;
+        if (!collect) return "stock_party_wipe_collection_schema";
+        U::FWeakObjectPtr sentinel;
+        const auto result = collection::make_sentinel(sentinel);
+        if (result == collection::SentinelResult::schema) return "stock_party_wipe_collection_schema";
+        if (result != collection::SentinelResult::ready) return "stock_party_wipe_collection_sentinel";
         // This unreferenced SaveGame must die while the wipe's frozen saves remain usable.
         stock_party_wipe_collection.emplace(StockPartyWipeCollection{world, save, sentinel});
-        collect.invoke(system);
+        collect.request();
         return "stock-party-wipe-collection-queued";
     }
 

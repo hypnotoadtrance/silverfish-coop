@@ -8,6 +8,9 @@
 #include "loot_escrow.hpp"
 #include "local_bridge.hpp"
 #include "session_observation.hpp"
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+#include "../tests/fixtures/native_stock_collection_witness.hpp"
+#endif
 
 #include <algorithm>
 #include <charconv>
@@ -56,6 +59,7 @@ namespace
     {
         std::string_view map;
         const U::TCHAR *actor, *spawn;
+        const U::TCHAR *entrance{STR("Obsv_Etr")}, *spawn_tag{STR("Obsv_Etr")};
     };
     constexpr std::array stock_overlaps{
         StockOverlap{"/Game/Classes/Maps/Maps_OverWorld/Observitory_P", STR("Level_Exit_BP_C_1"),
@@ -63,6 +67,16 @@ namespace
         StockOverlap{"/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", STR("Level_Exit_BP_C_2"),
                      STR("LevelExit_Spawn_BP_C_2")},
     };
+#ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
+    bool stock_dock_combat_fixture_enabled();
+    std::string stock_dock_combat_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+    constexpr std::array stock_dock_overlaps{
+        StockOverlap{"/Game/Classes/Maps/Maps_OverWorld/Observitory_P", STR("Level_Exit_BP_C_213"),
+                     STR("LevelExit_Spawn_BP_C_213"), STR("Obs_Dock"), STR("Obs_Docke")},
+        StockOverlap{"/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P", STR("Level_Exit_BP_C_1"),
+                     STR("LevelExit_Spawn_BP_C_1"), STR("Obs_Dock"), STR("Obs_Dock")},
+    };
+#endif
     std::mutex zone_fixture_mutex;
     std::optional<ZoneFixtureRequest> zone_fixture_request;
     std::uint64_t zone_fixture_serial{}, zone_fixture_completed{};
@@ -115,7 +129,16 @@ namespace
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const auto map = session::world_package(world);
         const StockOverlap* route{};
-        for (const auto& candidate : stock_overlaps)
+        unsigned step = request.action;
+        std::span<const StockOverlap> candidates{stock_overlaps};
+#ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
+        if (step >= 190 && step <= 192 && stock_dock_combat_fixture_enabled())
+        {
+            candidates = stock_dock_overlaps;
+            step -= 188;
+        }
+#endif
+        for (const auto& candidate : candidates)
             if (candidate.map == map) route = &candidate;
         if (!route) return "zone_fixture_wrong_stock_map";
         auto* local = static_cast<U::AActor*>(seat.pawn.Get());
@@ -141,8 +164,8 @@ namespace
         if (!tag || !marker_tag) return "zone_fixture_stock_tag_schema";
         const auto& exit_entrance = tag->GetPropertyValueInContainer(exit);
         const auto& spawn_entrance = marker_tag->GetPropertyValueInContainer(marker);
-        if (std::wstring_view{*exit_entrance} != STR("Obsv_Etr")) return "zone_fixture_stock_exit_tag_mismatch";
-        if (std::wstring_view{*spawn_entrance} != STR("Obsv_Etr")) return "zone_fixture_stock_spawn_tag_mismatch";
+        if (std::wstring_view{*exit_entrance} != route->entrance) return "zone_fixture_stock_exit_tag_mismatch";
+        if (std::wstring_view{*spawn_entrance} != route->spawn_tag) return "zone_fixture_stock_spawn_tag_mismatch";
         auto* box = object_field(exit, STR("Box"));
         auto* arrow = object_field(marker, STR("Arrow"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != exit ||
@@ -182,10 +205,10 @@ namespace
                 force_net->HasAnyFunctionFlags(U::FUNC_Native))
                 pawn->ProcessEvent(force_net, nullptr);
         };
-        auto* pawn = request.action == 2 ? guest : local;
+        auto* pawn = step == 2 ? guest : local;
         auto original = pawn->K2_GetActorLocation();
         const auto facing = pawn->K2_GetActorRotation();
-        if (request.action == 4)
+        if (step == 4)
         {
             const auto target = point(std::max(0., depth - 135.), lateral, original.GetZ());
             // Use the same stock teleport as the approach fixture. Its real component
@@ -195,7 +218,7 @@ namespace
             force_update(local);
             return "stock_overlap_entered";
         }
-        const double preferred = request.action == 2 ? -220. : 0.;
+        const double preferred = step == 2 ? -220. : 0.;
         for (const double offset : {preferred, preferred + 125., preferred - 125.})
         {
             const auto target = point(depth + 210., std::clamp(lateral + offset, -approach, approach), z);
@@ -1623,6 +1646,13 @@ namespace
                     sample->longest_frame_between_cycles, sample->longest_frame_viewport_cycles,
                     sample->longest_frame_title_engine_us, sample->longest_frame_title_between_us,
                     sample->longest_frame_title_engine_cycles, sample->longest_frame_title_between_cycles);
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+                if (const auto& collection = sample->natural_collection; collection)
+                    row += std::format("\tstock-gc\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", collection->observed_frames,
+                        collection->last_live_us, collection->first_stale_us, collection->frame_sequence,
+                        collection->frame_begin_us, collection->engine_begin_us, collection->engine_end_us,
+                        collection->frame_end_us);
+#endif
                 if (const auto& dispatch = sample->script_dispatch; dispatch)
                 {
                     row += std::format("\tscript-dispatch\t{}\t{}\t{}\t{}\t{}\t{}\t{}", dispatch->complete_frames,
@@ -1655,6 +1685,43 @@ namespace
         unsigned walk_input_ticks{};
     };
     std::optional<CrossroadsFrameSample> crossroads_frame_sample;
+
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+    struct CrossroadsCollectionControl
+    {
+        Seat seat;
+        Lease lease;
+        U::FWeakObjectPtr sentinel;
+        Clock::time_point expires;
+    };
+    std::optional<CrossroadsCollectionControl> crossroads_collection_control;
+
+    std::string crossroads_collection_control_action(const Seat& seat, const Lease& lease, bool read)
+    {
+        if (crossroads_frame_sample) return "stock_crossroads_gc_control_sample_active";
+        if (auto& active = crossroads_collection_control; active &&
+            (Clock::now() >= active->expires || active->lease.role != lease.role ||
+             active->lease.native_scene != lease.native_scene || !active->seat.current(lease))) active.reset();
+        if (read)
+        {
+            if (!crossroads_collection_control) return "stock_crossroads_gc_control_inactive";
+            if (!crossroads_collection_control->sentinel.IsStale(false, false))
+                return "stock-crossroads-gc-control-waiting";
+            crossroads_collection_control.reset();
+            return "stock-crossroads-gc-control-collected";
+        }
+        if (crossroads_collection_control) return "stock_crossroads_gc_control_already_armed";
+        namespace collection = silverfish::fixture::stock_collection_witness;
+        collection::QualifiedCollection collect;
+        U::FWeakObjectPtr sentinel;
+        if (!collect || collection::make_sentinel(sentinel) != collection::SentinelResult::ready ||
+            sentinel.IsStale(false, false)) return "stock_crossroads_gc_control_unavailable";
+        crossroads_collection_control.emplace(CrossroadsCollectionControl{
+            seat, lease, sentinel, Clock::now() + std::chrono::seconds{8}});
+        collect.request();
+        return "stock-crossroads-gc-control-queued";
+    }
+#endif
 
     void drive_crossroads_walk(CrossroadsFrameSample& sample, Clock::time_point now)
     {
@@ -1696,7 +1763,16 @@ namespace
         auto mode = TickMode::frame;
         if (request.pawn == "blueprint") mode = TickMode::script_dispatch;
         else if (request.pawn == "blueprint-unfiltered") mode = TickMode::script_dispatch_unfiltered;
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        else if (request.pawn == "gc-control-arm" || request.pawn == "gc-control-read")
+            return crossroads_collection_control_action(seat, lease, request.pawn == "gc-control-read");
+        else if (request.pawn == "gc") mode = TickMode::natural_collection;
+#endif
         else if (!request.pawn.empty() && !walk) return "stock_crossroads_frame_sample_invalid_mode";
+#ifdef SILVERFISH_PRIVATE_NATURAL_GC
+        if (crossroads_collection_control && Clock::now() < crossroads_collection_control->expires)
+            return "stock_crossroads_frame_sample_gc_control_active";
+#endif
         const auto now = Clock::now();
         CrossroadsFrameSample sample{seat, lease, now + std::chrono::milliseconds{300}, now + std::chrono::seconds{12}, walk};
         if (walk && lease.role == Role::client)
@@ -1868,6 +1944,11 @@ namespace
                 lease->token == request->token && native_scene->identity.role == lease->role &&
                 native_scene->seat.current(*lease))
             {
+#ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
+                if (request->action >= 193 && request->action <= 196 && stock_dock_combat_fixture_enabled())
+                    result = stock_dock_combat_fixture_run(native_scene->seat, *request, lease->role);
+                else
+#endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
                 if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
                     result = stock_power_fixture_run(native_scene->seat, *request);
@@ -1999,6 +2080,9 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     const char* token, unsigned action, const char* pawn)
 {
     bool action_enabled = action >= 1 && action <= 4;
+#ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
+    action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
+#endif
     action_enabled |= action >= 152 && action <= 153 && crossroads_frame_fixture_enabled();
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
     action_enabled |= action >= 5 && action <= 8 && stock_door_fixture_enabled();

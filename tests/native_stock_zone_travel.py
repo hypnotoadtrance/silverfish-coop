@@ -63,7 +63,9 @@ STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
 CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 CROSSROADS_STATUS_MEMORY_TRIAL = False
 CROSSROADS_BLUEPRINT_TIMING_TRIAL = False
-CROSSROADS_TIMING_TIMEOUT = 26 + 18 * CROSSROADS_STATUS_MEMORY_TRIAL + 48 * CROSSROADS_BLUEPRINT_TIMING_TRIAL
+CROSSROADS_NATURAL_COLLECTION_TRIAL = False
+CROSSROADS_TIMING_TIMEOUT = (26 + 18 * CROSSROADS_STATUS_MEMORY_TRIAL
+                             + 48 * CROSSROADS_BLUEPRINT_TIMING_TRIAL + 27 * CROSSROADS_NATURAL_COLLECTION_TRIAL)
 PARTY_RECOVERY_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"
 WIPE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_WIPE_TRAVEL_PROOF"
 STORM_ROOT = "/Game/Classes/Weather/Storms/"
@@ -459,6 +461,67 @@ async def sample_crossroads_transport(shared, fixture, worker, identity, side):
         for index, mode in enumerate(modes, 1):
             await _sample_crossroads_transport_window(shared, fixture, worker, identity, side,
                                                      mode=mode, trial_index=index)
+    if CROSSROADS_NATURAL_COLLECTION_TRIAL:
+        await _sample_crossroads_transport_window(shared, fixture, worker, identity, side, mode="gc")
+        await _crossroads_collection_control(shared, fixture, identity, side)
+
+
+async def _crossroads_collection_control(shared, fixture, identity, side):
+    peer = "b" if side == "a" else "a"
+    scope = {key: identity[key] for key in ("pid", "session", "visit", "map")}
+
+    def matched(row):
+        return row.get("verified") is True and all(row.get(key) == value for key, value in scope.items())
+
+    # Both rendered windows must have stopped before either process requests collection.
+    await message(shared / f"{peer}-stock-crossroads-gc-proof.json", matched, timeout=8)
+    queued = await _crossroads_frame_action(fixture, 152, "gc-control-arm")
+    assert queued == b"stock-crossroads-gc-control-queued", queued
+    async with asyncio.timeout(8):
+        while True:
+            receipt = await _crossroads_frame_action(fixture, 152, "gc-control-read")
+            if receipt != b"stock-crossroads-gc-control-waiting":
+                break
+            await asyncio.sleep(.075)
+    assert receipt == b"stock-crossroads-gc-control-collected", receipt
+    runtime.write_json(shared / f"{side}-stock-crossroads-gc-control.json",
+                       {**scope, "native_pid": os.getpid(), "verified": True,
+                        "outside_timed_window": True, "same_stock_save_witness": True})
+    await message(shared / f"{peer}-stock-crossroads-gc-control.json", matched, timeout=8)
+
+
+def _crossroads_collection_timing(values, intervals, first_begin, last_end, longest_sequence):
+    assert values[0] == "stock-gc", values
+    observed, live, stale, sequence, begin, engine_begin, engine_end, end = map(int, values[1:])
+    assert 0 <= observed <= intervals and 0 <= live <= last_end and 0 <= stale <= last_end, values
+    assert not stale or live <= stale, values
+    result = {"observed_frames": observed, "last_live_us": live or None, "first_stale_us": stale or None}
+    if sequence:
+        assert 1 <= sequence <= intervals and observed and stale, values
+        assert first_begin <= begin <= engine_begin <= engine_end <= end <= last_end, values
+        assert begin <= live <= stale <= end, values
+        if stale <= engine_begin:
+            phase = "before_engine_tick"
+        elif live >= engine_end:
+            phase = "between_engine_ticks"
+        elif engine_begin <= live and stale <= engine_end:
+            phase = "engine_tick"
+        else:
+            phase = "across_phase_boundary"
+        result.update(state="frame_qualified", phase=phase, frame_sequence=sequence,
+                      frame_begin_us=begin, engine_begin_us=engine_begin, engine_end_us=engine_end,
+                      frame_end_us=end, longest_frame=sequence == longest_sequence)
+    else:
+        assert not any((begin, engine_begin, engine_end, end)), values
+        if not stale:
+            assert observed == intervals and live == last_end, values
+            result["state"] = "alive_through_last_frame"
+        elif not live:
+            assert stale <= first_begin and observed == 0, values
+            result["state"] = "stale_before_first_complete_frame"
+        else:
+            result["state"] = "qualification_gap"
+    return result
 
 
 def _crossroads_blueprint_timing(values, intervals, frame_sequence, max_engine, frame_engine):
@@ -494,6 +557,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
     from tools.silverfish import control as control_module
 
     walk, blueprint = mode == "walk", mode.startswith("blueprint")
+    natural_collection = mode == "gc"
     guest = side == "a"
     transport = worker.transport if guest else worker.relay
     assert isinstance(transport, link.ClientLink if guest else link.HostLink)
@@ -660,7 +724,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         if frame_error is not None:
             raise frame_error
         tag, *values = interval_frame.decode("ascii").split("\t")
-        count = 33 if walk else 53 if blueprint else 31
+        count = 33 if walk else 53 if blueprint else 40 if natural_collection else 31
         assert tag == "stock-crossroads-frame-sample" and len(values) == count, interval_frame
         (intervals, p50, p99, longest, max_pre, max_engine, viewport_frames, engine, between, resident, dispatch,
          crate_roll, crate_receipt) = map(int, values[:13])
@@ -701,6 +765,9 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
             result["walk_input_ticks"] = input_ticks = int(values[32])
             moved = 50 <= distance <= 450 and input_ticks >= 10 if guest else distance == input_ticks == 0
             assert moved, interval_frame
+        if natural_collection:
+            result["engine_tick"]["natural_collection"] = _crossroads_collection_timing(
+                values[31:], intervals, first_begin, last_end, sequence)
         if blueprint:
             result["engine_tick"]["script_dispatch"] = _crossroads_blueprint_timing(
                 values[31:], intervals, sequence, max_engine, engine)
@@ -711,7 +778,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         frame_error = error
     finally:
         runtime.write_json(shared / f"{side}-stock-crossroads-{proof}-proof.json", result)
-    if CROSSROADS_STATUS_MEMORY_TRIAL and not walk and not blueprint:
+    if CROSSROADS_STATUS_MEMORY_TRIAL and not mode:
         comparison = await collect(memory_trial=True)
         runtime.write_json(shared / f"{side}-stock-crossroads-status-memory-proof.json", comparison)
     if frame_error is not None:
@@ -3385,6 +3452,10 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", late_melee(), name="melee", area=identity["map"], timeout=140)
         assert_stock_melee_player_cleanup(shared, "a")
+    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") == "1":
+        from ._native_stock_dock_combat_proof_fixture import guest as prove_dock_combat
+
+        identity = await prove_dock_combat(shared, fixture, client, identity, role_frame)
     return identity
 
 
@@ -4105,4 +4176,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", late_melee(), name="melee", area=guest["map"], timeout=140)
         assert_stock_melee_player_cleanup(shared, "b")
+    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") == "1":
+        from ._native_stock_dock_combat_proof_fixture import host as prove_dock_combat
+
+        pawn = await prove_dock_combat(shared, fixture, engine, host, identity, guest, pawn, checkpoint, bound)
     return pawn

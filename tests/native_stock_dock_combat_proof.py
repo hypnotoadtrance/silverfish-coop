@@ -1,0 +1,384 @@
+"""Exercise the same authored Dock worker and its real stock loot in a two-seat native run."""
+
+import asyncio
+import math
+import uuid
+
+from tools.silverfish import (
+    native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
+)
+from tools.silverfish.authored_routes import AUTHORED_ROUTES
+from tools.silverfish.content_paths import named_actor
+from tools.silverfish.travel import OBSERVATORY
+
+from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
+from ._native_stock_door_live_fixture import run_optional
+
+
+FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF"
+DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
+WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
+ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
+    source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
+FIGHT_TIMEOUT = 115
+
+
+def record(shared, label, identity, **fields):
+    runtime.write_json(shared / f"{label}.json", {**identity, **fields})
+
+
+async def witness(shared, label, identity, timeout=10):
+    def matches(row):
+        return (row.get("session"), row.get("character"), row.get("visit"), row.get("map")) == (
+            identity["session"], identity["character"], identity["visit"], identity["map"])
+
+    return await message(shared / f"{label}.json", matches, timeout=timeout)
+
+
+async def fixture_reply(fixture, action, argument, *, retry=(), timeout=8):
+    last = b""
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                last = await fixture.action(action, argument)
+                if last != b"zone_fixture_pause_lease_unavailable" and not last.startswith(retry):
+                    return last
+                await asyncio.sleep(.075)
+    except TimeoutError as error:
+        raise AssertionError(f"Dock stock action {action} failed with last reply {last!r}") from error
+
+
+async def read_worker(fixture):
+    raw = await fixture_reply(fixture, 194, "sample", retry=(b"dock_fixture_waiting_",))
+    row = raw.decode("utf-8").split("\t")
+    assert len(row) >= 16 and row[:2] == ["stock-dock-sample", WORKER] and row[2] in {"0", "1"}, row
+    numbers = tuple(float(value) for value in (row[4], *row[7:9], *row[11:16]))
+    assert all(map(math.isfinite, numbers)) and all(value in ("-", "guest", "host", "other") for value in row[5:7])
+    health, guest, host, before, after, *position = numbers
+    return {"actor": row[1], "alive": row[2] == "1", "corpse": int(row[3]), "health": health,
+            "target": row[5], "credit": row[6], "guest_health": guest, "host_health": host,
+            "guest_hits": int(row[9]), "host_hits": int(row[10]), "hit_before": before, "hit_after": after,
+            "position": position, "drops": row[16:]}
+
+
+async def wait_worker(fixture, check, description, *, timeout=8):
+    last = None
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                last = await read_worker(fixture)
+                if check(last):
+                    return last
+                await asyncio.sleep(.10)
+    except TimeoutError as error:
+        raise AssertionError(f"No {description}. Last Dock worker readback was {last!r}") from error
+
+
+async def approach(fixture, verb, pawn):
+    reply = await fixture_reply(fixture, 193, f"{verb}|{pawn}", retry=(b"dock_fixture_waiting_",))
+    tag, *values = reply.decode("ascii").split("\t")
+    assert tag == "stock-dock-approach" and len(values) == 3, reply
+    point = tuple(map(float, values))
+    assert all(map(math.isfinite, point)), reply
+    return point
+
+
+async def guest_position(client, identity, point):
+    def near():
+        if client.stock_interaction_scope() != (identity["session"], identity["visit"], DOCK, identity["pawn"]):
+            return None
+        position = client.last_game["pawns"]["local"].get("location")
+        return position if position and math.dist(position, point) < 70 else None
+
+    return await wait_for(near, "the guest's stock Dock approach", timeout=6)
+
+
+def contact_for(host, identity, pawn, shot, guid):
+    visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+    if not visit or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+            identity["session"], identity["visit"], DOCK, pawn):
+        return None
+    for _, reply in receipts.values():
+        proof = reply.get(native_resident_combat.ContactInput.result_key)
+        if proof and proof["contact"].startswith(f"{shot}|{guid}|{WORKER}|"):
+            return proof
+    return None
+
+
+async def drop_visibility(fixture, actor, visible):
+    expected = b"dock_fixture_drop_visible" if visible else b"dock_fixture_drop_absent"
+    try:
+        async with asyncio.timeout(9):
+            while (last := await fixture_reply(fixture, 196, f"read|{actor}")) != expected:
+                assert last in {b"dock_fixture_drop_visible", b"dock_fixture_drop_absent"}, last
+                await asyncio.sleep(.10)
+    except TimeoutError as error:
+        raise AssertionError(f"The exact Dock drop visibility did not become {visible}: {actor}") from error
+
+
+async def guest_fight(shared, fixture, client, identity):
+    from ._native_stock_zone_travel_fixture import observe_guest_sidearm, quick_slot_row
+
+    before = fingerprint(client.bridge.process.profile)
+    ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
+    guid = ready["guid"]
+    quick_slot_row(await fixture.action(15, guid), guid, selected=False)
+    assert await fixture.action(16, guid) == b"stock_sidearm_started"
+    selected = await observe_guest_sidearm(fixture, client, identity, guid)
+    await guest_position(client, identity, ready["position"])
+    first = await wait_worker(fixture, lambda row: row["alive"] and not row["corpse"], "live worker replica")
+    previous_hurt = {row["serial"] for row in worker_events(client.control)
+                     if row.get("event") == "native_guest_hurt_played"}
+    record(shared, "a-stock-dock-combat-loaded", identity, selected=selected, worker=first)
+
+    position = ready["position"]
+    for index in range(1, 8):
+        await guest_position(client, identity, position)
+        raw = await fixture_reply(fixture, 195, f"fire|{guid}", retry=(
+            b"native_resident_shot_fixture_target_lane_unavailable", b"native_guest_primary_fixture_scope_unavailable",
+        ))
+        tag, sequence, rounds, remaining = raw.decode("ascii").split("\t")
+        assert tag == "stock-dock-shot" and (int(rounds), int(remaining)) == (8 - index, 7 - index), raw
+        sequence = int(sequence)
+        record(shared, f"a-stock-dock-shot-{index}", identity, shot=sequence, remaining=int(remaining))
+        reply = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
+        assert reply["shot"] == sequence, reply
+        proof, sample, position = reply["contact"], reply["worker"], reply.get("next_position", position)
+        if index == 1:
+            damage = sample["hit_before"] - sample["hit_after"]
+            hurt = await wait_for(lambda: next((event for event in worker_events(client.control)
+                                                if event.get("event") == "native_guest_hurt_played"
+                                                and event.get("serial") not in previous_hurt
+                                                and math.isclose(event.get("damage", 0.), damage, abs_tol=.02)), None),
+                                  "the guest hurt cue for the exact stock retaliation", timeout=9)
+            observed = await read_worker(fixture)
+            assert observed["guest_health"] < first["guest_health"], (first, observed, hurt)
+            record(shared, "a-stock-dock-hurt", identity, feedback=hurt, player_health=observed["guest_health"])
+        if proof["effect"] == "defeated":
+            break
+    else:
+        raise AssertionError("The pinned stock worker survived the guest's seven-round magazine")
+
+    corpse = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] == sample["corpse"],
+                               "the same stock worker and ragdoll marker on the guest")
+    report = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
+    replay = await client.gameplay_action(native_resident_combat.CONTACT, proof["operation_id"], report)
+    assert replay[native_resident_combat.ContactInput.result_key] == proof, replay
+    record(shared, "a-stock-dock-kill-replayed", identity, corpse=corpse, receipt=proof)
+
+    announced = await witness(shared, "b-stock-dock-loot", identity, timeout=18)
+    drop = announced["drop"]
+    item_id = native_world_loot.player_drop_identity(drop["drop_id"])
+
+    def projected():
+        row = client.last_game.get(native_world_loot.KEY, {}).get(item_id)
+        if (row and client.stock_interaction_scope() == (identity["session"], identity["visit"], DOCK, identity["pawn"])
+                and (row.get("epoch"), row.get("map"), row.get("pawn"), row.get("class_path"))
+                == (client.world_loot.epoch, DOCK, identity["pawn"], drop["class_path"])):
+            return row
+        return None
+
+    item = await wait_for(projected, "the exact worker's projected stock loot", timeout=8)
+    await drop_visibility(fixture, item["actor"], True)
+    pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
+        b"door_fixture_guest_input_not_ready", b"door_fixture_stock_input_not_ready",
+    ))
+    assert pressed == b"stock_interact_pressed", pressed
+    claim = (await witness(shared, "b-stock-dock-loot-claimed", identity, timeout=15))["claim"]
+    assert claim["drop_id"] == drop["drop_id"]
+    await drop_visibility(fixture, item["actor"], False)
+    row = await fixture_reply(fixture, 133, claim["inventory_guid"], retry=(b"stock_reload_fixture_row_missing",))
+    assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
+                                       drop["class_path"].encode("ascii")], row[:300]
+    assert fingerprint(client.bridge.process.profile) == before
+    record(shared, "a-stock-dock-combat-proof", identity, verified=True, corpse=corpse,
+           loot={"actor": item["actor"], "claimed": claim}, no_save=True)
+
+
+async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
+    from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged, quick_slot_arguments, quick_slot_row
+
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    character = identity["character"]
+    guid = uuid.uuid4().hex.upper()
+    quick_slot_row(await fixture.action(15, quick_slot_arguments(host, character, pawn, guid)), guid, selected=False)
+    position = await approach(fixture, "stage", pawn)
+    initial = await read_worker(fixture)
+    assert initial["alive"] and initial["health"] > 0 and initial["target"] in ("-", "guest"), initial
+    record(shared, "b-stock-dock-combat-ready", identity, position=position, guid=guid, worker=initial)
+    await witness(shared, "a-stock-dock-combat-loaded", identity, timeout=20)
+    history = []
+    for index in range(1, 8):
+        submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
+        shot = submitted["shot"]
+        proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
+                               "the exact guest projectile's delivered worker hit", timeout=7)
+        assert proof["status"] == "applied"
+        defeated = proof["effect"] == "defeated"
+        if index == 1:
+            assert not defeated, "The first projectile left no live worker to retaliate"
+            current = await wait_worker(fixture, lambda row: row["guest_hits"] > 0 and row["target"] == "guest"
+                                        and row["credit"] == "guest" and row["hit_after"] < row["hit_before"],
+                                        "live retaliation from the exact worker against the detached guest", timeout=13)
+        elif defeated:
+            current = await wait_worker(fixture, lambda row: not row["alive"] and row["corpse"] > 0,
+                                        "the authoritative worker's stock corpse")
+        else:
+            current = await read_worker(fixture)
+        assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
+        assert current["host_health"] == initial["host_health"], current
+        assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
+        row = dict(shot=shot, contact=proof, worker=current)
+        if not defeated:
+            row["next_position"] = await approach(fixture, "retreat", pawn)
+        record(shared, f"b-stock-dock-shot-{index}", identity, **row)
+        history.append(row)
+        if defeated:
+            break
+    else:
+        raise AssertionError("The pinned stock worker survived the guest's seven-round magazine")
+    hurt = await witness(shared, "a-stock-dock-hurt", identity)
+    repeated = await witness(shared, "a-stock-dock-kill-replayed", identity, timeout=18)
+    assert repeated["receipt"] == proof and repeated["corpse"]["corpse"] == current["corpse"]
+    after_replay = await read_worker(fixture)
+    assert (after_replay["health"], after_replay["corpse"], after_replay["alive"]) == (
+        current["health"], current["corpse"], False), (current, after_replay)
+
+    def born_here():
+        for row in worker_events(host.control):
+            if (row.get("event") == "native_resident_inventory_drop_published" and row.get("map") == DOCK
+                    and row.get("actor") in after_replay["drops"]):
+                evidence = host.party.get(native_guest_drop_record.STATE, {}).get(row["drop_id"], {})
+                if evidence.get("enemy") is True and evidence.get("claim_id") is None:
+                    return row
+        return None
+
+    drop = await wait_for(born_here, "the killed worker's exact stock loot adoption", timeout=12)
+    await drop_visibility(fixture, drop["actor"], True)
+    record(shared, "b-stock-dock-loot", identity, source=WORKER, drop=drop)
+    claim = await wait_for(lambda: next((row for row in worker_events(host.control)
+                                         if row.get("event") == "native_resident_inventory_drop_claimed"
+                                         and row.get("drop_id") == drop["drop_id"]), None),
+                           "the guest's stock pickup of the exact worker loot", timeout=14)
+    assert (claim["claimed_by"], claim["guid"], claim["class_path"]) == (character, drop["guid"], drop["class_path"])
+    assert drop["drop_id"] not in host.party.get(native_guest_drop_record.STATE, {})
+    await drop_visibility(fixture, drop["actor"], False)
+    payload = await engine.bridge.capture_guest_inventory(identity["session"], identity["visit"], DOCK, character, pawn)
+    grant = [parts for row in payload.splitlines() if (parts := row.split(b"\t", 5))[:2] == [b"item", b"backpack"]
+             and parts[3] == claim["inventory_guid"].encode("ascii")]
+    assert len(grant) == 1 and grant[0][4] == claim["class_path"].encode("ascii"), grant
+    record(shared, "b-stock-dock-loot-claimed", identity, claim=claim)
+    guest = await witness(shared, "a-stock-dock-combat-proof", identity, timeout=15)
+    assert guest["verified"] and guest["loot"]["claimed"] == claim
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+    record(shared, "b-stock-dock-combat-proof", identity, verified=True, worker=WORKER, shots=history,
+           hurt=hurt, corpse=after_replay, replay=repeated, loot={"source": WORKER, "birth": drop, "claim": claim},
+           host_pid=engine.pid, host_guest_pawn=pawn, checkpoint_unchanged=True)
+
+
+def actor_scope(row, source, route):
+    return (row.get("session"), row.get("character"), row.get("source_visit"), row.get("map")) == (
+        source["session"], source["character"], source["visit"], route.destination)
+
+
+async def guest_leg(shared, client, identity, route, role_frame, label):
+    notice = await message(shared / f"b-stock-dock-{label}.json",
+                           lambda row: actor_scope(row, identity, route), timeout=58)
+    if notice.get("skipped"):
+        return None
+    target = (identity["session"], notice["visit"])
+
+    def arrived():
+        frame = client.last_game
+        pawn = frame.get("pawns", {}).get("local", {}).get("name")
+        if ((client.host_session, client.zone_epoch) == target and notice["visit"] != identity["visit"]
+                and client.stock_interaction_scope() == (*target, route.destination, pawn)
+                and named_actor(route.destination, pawn, "Player_FP_C") and pawn != identity["pawn"]):
+            return frame
+        return None
+
+    frame = await wait_for(arrived, f"the guest's independent stock Dock {label} arrival", timeout=38)
+    updated = {**identity, "visit": notice["visit"], "map": route.destination, "pawn": frame["pawns"]["local"]["name"],
+               "sequence": role_frame(frame, "guest", client.bridge, area=route.destination)}
+    record(shared, f"a-stock-dock-{label}", updated, source_visit=identity["visit"])
+    return updated
+
+
+async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn, route, checkpoint, bound, label):
+    revision = checkpoint(engine)["revision"]
+    driver = host.last_game["native_roster"]["driver"]
+    start = host.control.generation, host.zone_epoch
+    try:
+        for step in (190, 191):
+            staged = await fixture_reply(fixture, step, pawn)
+            assert staged == b"stock_approach_positioned", (route, step, staged)
+    except (AssertionError, RuntimeError, TimeoutError) as error:
+        if label == "entry" and (host.control.generation, host.zone_epoch) == start:
+            record(shared, f"b-stock-dock-{label}", identity, map=route.destination,
+                   source_visit=identity["visit"], skipped=True, error=repr(error))
+            return None
+        raise
+    crossed = await fixture_reply(fixture, 192, pawn)
+    assert crossed == b"stock_overlap_entered", (route, crossed)
+
+    def departure():
+        return next((row for row in worker_events(host.control) if
+                     (row.get("event"), row.get("source"), row.get("destination"), row.get("actor"),
+                      row.get("entrance")) == (
+                         "native_authored_zone_request", route.source, route.destination, route.actor, route.entrance)), None)
+
+    event = await wait_for(departure, f"the stock Dock {label} overlap request", timeout=45)
+    result = event["result"]
+    visit = result["travel_epoch"]
+    assert event["kind"] == "overlap" and result["ok"] and result["revision"] > revision and visit != start[1], event
+    assert (result["map"], host.control.generation, host.zone_epoch) == (route.destination, start[0], visit), event
+    committed = checkpoint(engine)
+    assert committed["revision"] >= result["revision"] and committed["world"]["map"] == route.destination
+    saved = character_state(committed, identity["character"])["native_guest_save"]
+    native_host_save.guest_record(host.native_profile, saved, identity["character"])
+    updated = {**identity, "visit": visit, "map": route.destination}
+    record(shared, f"b-stock-dock-{label}", updated, source_visit=identity["visit"], checkpoint_revision=committed["revision"])
+    remote = await witness(shared, f"a-stock-dock-{label}", updated, timeout=42)
+
+    def rebound():
+        frame = host.last_game
+        replica = bound()
+        readback = frame.get("native_guest_save_member_frames", {}).get(replica, {})
+        if ((frame.get("map"), frame.get("save_scope"), host.zone_epoch, frame.get("remote_clients")) ==
+                (route.destination, host_identity["scope"], visit, 1) and replica != pawn
+                and frame.get("native_roster", {}).get("driver") != driver
+                and readback.get("slot") == saved["slot"] and readback.get("state") == "restored"
+                and readback.get("pawn") == replica and named_actor(route.destination, replica, "Player_FP_C")):
+            return replica
+        return None
+
+    new_pawn = await wait_for(rebound, f"the independent host mirror in the Dock {label} visit", timeout=21)
+    record(shared, f"b-stock-dock-{label}-bound", remote, host_pid=engine.pid, host_guest_pawn=new_pawn,
+           old_driver=driver, new_driver=host.last_game["native_roster"]["driver"],
+           checkpoint_revision=committed["revision"])
+    return remote, new_pawn
+
+
+async def guest(shared, fixture, client, identity, role_frame):
+    current = await guest_leg(shared, client, identity, ROUTES[0], role_frame, "entry")
+    if current is None:
+        record(shared, "a-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
+        return identity
+    await run_optional(shared, current, "a", guest_fight(shared, fixture, client, current),
+                       name="dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    return await guest_leg(shared, client, current, ROUTES[1], role_frame, "return")
+
+
+async def host(shared, fixture, engine, worker, host_identity, identity, pawn, checkpoint, bound):
+    arrived = await host_leg(shared, fixture, engine, worker, host_identity, identity, pawn, ROUTES[0],
+                             checkpoint, bound, "entry")
+    if arrived is None:
+        record(shared, "b-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
+        return pawn
+    current, current_pawn = arrived
+    await run_optional(shared, current, "b", host_fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
+                       name="dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    _, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
+                                      ROUTES[1], checkpoint, bound, "return")
+    return returned_pawn

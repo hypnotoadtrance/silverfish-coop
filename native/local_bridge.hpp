@@ -31,7 +31,13 @@ namespace silverfish::local_bridge
         std::optional<IsolatedScriptFrame> longest_frame, longest_engine_frame;
     };
 
-    enum class IsolatedTickMode { frame, script_dispatch, script_dispatch_unfiltered };
+    enum class IsolatedTickMode { frame, script_dispatch, script_dispatch_unfiltered, natural_collection };
+
+    struct IsolatedCollectionSample
+    {
+        std::int64_t observed_frames{}, last_live_us{}, first_stale_us{};
+        std::int64_t frame_sequence{}, frame_begin_us{}, engine_begin_us{}, engine_end_us{}, frame_end_us{};
+    };
 
     struct IsolatedTickSample
     {
@@ -49,6 +55,7 @@ namespace silverfish::local_bridge
         std::int64_t longest_frame_title_engine_us, longest_frame_title_between_us;
         std::uint64_t longest_frame_title_engine_cycles, longest_frame_title_between_cycles;
         std::optional<IsolatedScriptSample> script_dispatch;
+        std::optional<IsolatedCollectionSample> natural_collection;
     };
     bool start_isolated_tick_sample(IsolatedTickMode mode = IsolatedTickMode::frame);
     std::optional<IsolatedTickSample> finish_isolated_tick_sample();
