@@ -399,15 +399,16 @@ async def streamed_runtime_crate(shared, controller, stream, worker, identity, a
     from . import _native_stock_crate_live_fixture as crates
 
     level = actor.split(" ", 1)[1].rsplit(".", 1)[0]
-    if host:
-        engine, character, pawn, checkpoint = host
-        await crates.run_optional(shared, identity, "b", crates.host_runtime(
-            shared, controller, engine, worker, identity, character, pawn, checkpoint, level=level),
-            name="streamed-runtime-crate", area=CROSSROADS)
-    else:
-        await crates.run_optional(shared, identity, "a", crates.guest_runtime(
-            shared, controller, worker, identity, stream=stream, level=level),
-            name="streamed-runtime-crate", area=CROSSROADS)
+    for cabinet, name in ((False, "streamed-runtime-crate"), (True, "streamed-runtime-small-cabinet")):
+        if host:
+            engine, character, pawn, checkpoint = host
+            side = "b"
+            run = crates.host_runtime(shared, controller, engine, worker, identity, character, pawn, checkpoint,
+                                      level=level, cabinet=cabinet)
+        else:
+            side = "a"
+            run = crates.guest_runtime(shared, controller, worker, identity, stream=stream, level=level, cabinet=cabinet)
+        await crates.run_optional(shared, identity, side, run, name=name, area=CROSSROADS)
 
 
 async def guest_streamed(shared, controller, client, identity):

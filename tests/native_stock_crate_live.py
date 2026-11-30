@@ -24,6 +24,9 @@ FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 CLAIM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_CLAIM_PROOF"
 RUNTIME_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF"
 RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C runtime:"
+RUNTIME_SMALL_CABINET = (
+    "LootCabnet_Small_BP_C /Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C runtime:"
+)
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
 COMPLETE = "b-stock-crate-proof.json"
@@ -520,7 +523,9 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
 
 
 def select_claim(roll):
-    item = min(roll["items"], key=lambda candidate: candidate["class_path"] in native_loot.CASH_RANGES)
+    cabinet = roll["crate"].startswith(RUNTIME_SMALL_CABINET)
+    item = min(roll["items"], key=lambda candidate: (candidate["class_path"] in native_loot.CASH_RANGES,
+                                                     candidate["transform"]["position"][2] if cabinet else 0))
     return item, native_world_loot.crate_identity(roll["id"], item["guid"])
 
 
@@ -616,8 +621,8 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
     async with sample_guest_ticks(fixture) as sample:
         if pre_hide_focus:
             pressed = await streamed_runtime_pickup_focus(
-                shared, fixture, client, identity, roll, "after-show", before=pre_hide_focus)
-            assert pressed, f"The restored Toolbox item did not receive stock Interact from {pre_hide_focus!r}"
+                shared, fixture, client, identity, roll, "after-show", before=pre_hide_focus, stem=stem)
+            assert pressed, f"The restored container item did not receive stock Interact from {pre_hide_focus!r}"
             requested, input_source = pressed["requested_unix"], "interact"
         elif native_loot.runtime_crate(crate):
             requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"], stem)
@@ -692,7 +697,7 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     return evidence
 
 
-async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll):
+async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll, stem):
     expected = {native_world_loot.crate_identity(roll["id"], item["guid"]): item["guid"] for item in roll["items"]}
     observed_states = set()
 
@@ -718,7 +723,7 @@ async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, l
                    "expected_pickups": expected, "visible_pickups": {
                        guid: {"id": item, "actor": pickup_rows[item].get("actor")}
                        for item, guid in expected.items() if item in pickup_rows}}
-        path = shared / "a-stock-streamed-runtime-crate-post-show-timeout.json"
+        path = shared / f"a-{stem}-post-show-timeout.json"
         try:
             async with asyncio.timeout(2):
                 raw = await fixture.action(197, f"stream-observe|{crate}")
@@ -731,7 +736,8 @@ async def wait_streamed_runtime_loot(shared, fixture, client, identity, crate, l
         raise
 
 
-async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, phase, before=None):
+async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, phase, before=None,
+                                        *, stem="stock-streamed-runtime-crate"):
     item, projected = select_claim(roll)
     scope = (identity["session"], identity["visit"], identity["map"], identity["pawn"])
     projection_epoch = client.world_loot.epoch
@@ -809,17 +815,60 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
         except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
             witness["native_observation_error"] = str(error)
         finally:
-            runtime.write_json(shared / f"a-stock-streamed-runtime-crate-focus-{phase}.json", witness)
+            runtime.write_json(shared / f"a-{stem}-focus-{phase}.json", witness)
     return selected
 
 
-async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None):
-    stem = "stock-streamed-runtime-crate" if stream else "stock-runtime-crate"
+def runtime_case(level, cabinet):
+    if cabinet:
+        assert level
+        return "stock-streamed-runtime-small-cabinet", RUNTIME_SMALL_CABINET
+    return ("stock-streamed-runtime-crate" if level else "stock-runtime-crate"), RUNTIME_TOOLBOX
+
+
+async def stock_small_cabinet_pose(fixture, crate):
+    raw = (await fixture.action(197, f"cabinet-doors|{crate}")).decode("ascii", errors="backslashreplace")
+    fields = raw.split("\t")
+    assert len(fields) == 5 and fields[0] == "runtime-crate-cabinet-doors", raw
+    left_pos, left_rotation, right_pos, right_rotation = [list(map(float, row.split(","))) for row in fields[1:]]
+    assert all(len(row) == 3 and all(map(math.isfinite, row))
+               for row in (left_pos, left_rotation, right_pos, right_rotation)), raw
+    return {"left": {"position": left_pos, "rotation": left_rotation},
+            "right": {"position": right_pos, "rotation": right_rotation}}
+
+
+def small_cabinet_doors_open(doors):
+    return all(math.dist(doors[door]["position"], location) <= .5
+               and all(abs(math.remainder(observed - expected, 360)) <= 1.5
+                       for observed, expected in zip(doors[door]["rotation"], rotation, strict=True))
+               for door, location, rotation in (("left", (-49, 23, 68), (0, 95, 0)),
+                                                ("right", (49, 23, 68), (0, -95, 0))))
+
+
+async def wait_for_small_cabinet_doors(fixture, crate):
+    pose = None
+    try:
+        async with asyncio.timeout(3):
+            while True:
+                pose = await stock_small_cabinet_pose(fixture, crate)
+                if small_cabinet_doors_open(pose):
+                    return pose
+                await asyncio.sleep(.08)
+    except TimeoutError as error:
+        raise AssertionError(f"The two stock cabinet doors did not reach their open poses: {pose!r}") from error
+
+
+async def guest_runtime(shared, fixture, client, identity, *, stream=None, level=None, cabinet=False):
+    stem, crate_prefix = runtime_case(level, cabinet)
     area = identity["map"]
     initial = fingerprint(client.bridge.process.profile)
+    if cabinet:
+        await stream.request_level("show", b"streamed-door-show-queued")
+        visible = await stream.visible_actor()
+        assert visible.split(" ", 1)[1].rsplit(".", 1)[0] == level, visible
     staged = await wait_message(shared, f"b-{stem}-born.json", identity, timeout=10)
     crate = staged["crate"]
-    assert crate.startswith(RUNTIME_TOOLBOX) and native_loot.crate_area(crate) == area, crate
+    assert crate.startswith(crate_prefix) and native_loot.crate_area(crate) == area, crate
     assert crate.partition("|")[2] == (level or ""), crate
     if stream:
         nearby = await wait_message(shared, f"b-{stem}-relevant.json", identity)
@@ -829,6 +878,11 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
                    "the exact native runtime crate owner reference", timeout=8)
     observed = await fixture.action(197, f"observe|{crate}")
     assert observed == b"runtime-crate-ready", observed
+    doors = {}
+    if cabinet:
+        assert await fixture.action(197, f"cabinet-chance|{crate}") == b"runtime-crate-cabinet-chance\t1.0"
+        doors["closed"] = await stock_small_cabinet_pose(fixture, crate)
+        assert not small_cabinet_doors_open(doors["closed"]), doors
     runtime.write_json(shared / f"a-{stem}-ready.json", {**identity, "crate": crate})
     native_action = client.gameplay_action
     request = None
@@ -870,8 +924,10 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll, "projected": sorted(projected)})
     focus_before = None
     if stream:
-        focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide")
-        assert focus_before, "The Toolbox item had no exact stock pickup focus before hiding the level"
+        if cabinet:
+            doors["open"] = await wait_for_small_cabinet_doors(fixture, crate)
+        focus_before = await streamed_runtime_pickup_focus(shared, fixture, client, identity, roll, "before-hide", stem=stem)
+        assert focus_before, f"The {stem} item had no exact stock pickup focus before hiding the level"
         away = await wait_message(shared, f"b-{stem}-hide-ready.json", identity)
         await await_stock_guest_prop_approach(client, away["position"], identity=identity, tolerance=35,
                                               label="a safe pose outside the streamed crate level")
@@ -888,7 +944,9 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
         stage = await wait_message(shared, f"b-{stem}-claim-stage.json", identity)
         await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
                                               label="the same streamed crate pickup approach")
-        await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll)
+        await wait_streamed_runtime_loot(shared, fixture, client, identity, crate, level, roll, stem)
+        if cabinet:
+            doors["restored"] = await wait_for_small_cabinet_doors(fixture, crate)
         runtime.write_json(shared / f"a-{stem}-shown.json", {**identity, "crate": crate, "roll": roll})
     claim = await guest_claim(shared, fixture, client, identity, stem=stem, roll=roll, pre_hide_focus=focus_before)
     await wait_message(shared, f"b-{stem}-retired.json", identity)
@@ -903,10 +961,15 @@ async def guest_runtime(shared, fixture, client, identity, *, stream=None, level
     else:
         raise AssertionError("A retired runtime crate accepted another report")
     assert fingerprint(client.bridge.process.profile) == initial
+    inventory = {}
+    if cabinet:
+        assert claim["input_source"] == "interact" and native_loot.valid_guid(claim["applied"]["guid"]), claim
+        inventory = {"inventory_guid": claim["applied"]["guid"], "inventory_sha256": claim["inventory_sha256"]}
     runtime.write_json(shared / f"a-{stem}-proof.json", {
         **identity, "verified": True, "roll": roll, "projected": sorted(projected), "stale_report_refused": True,
         "claim_operation": claim["claim_operation"], "pid": client.bridge.process.pid, "pickup_input": claim["input_source"],
         **({"same_roll_after_hide": True, "level": level} if stream else {}),
+        **({"doors": doors, "fixture_spawn_chance": 1.0, **inventory} if cabinet else {}),
     })
 
 
@@ -919,18 +982,19 @@ async def runtime_crate_stage(fixture, pawn, verb="stage"):
     return position
 
 
-async def host_runtime(shared, fixture, engine, worker, identity, character, pawn, checkpoint, *, level=None):
-    stem = "stock-streamed-runtime-crate" if level else "stock-runtime-crate"
+async def host_runtime(shared, fixture, engine, worker, identity, character, pawn, checkpoint, *, level=None, cabinet=False):
+    stem, crate_prefix = runtime_case(level, cabinet)
     area = identity["map"]
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    spawned = (await fixture.action(197, "spawn|stream" if level else "spawn")).decode("ascii", errors="backslashreplace")
+    spawn = "spawn|stream-small-cabinet" if cabinet else "spawn|stream" if level else "spawn"
+    spawned = (await fixture.action(197, spawn)).decode("ascii", errors="backslashreplace")
     runtime.write_json(shared / f"b-{stem}-spawn.json", {**identity, "result": spawned})
     assert spawned.startswith("runtime-crate-spawned\t"), spawned
     try:
         _, spawned_actor, *xyz = spawned.split("\t")
         prefix = f"{level}." if level else f"{area}."
-        assert spawned_actor.startswith(f"Loot_ToolBox_BP_C {prefix}") and len(xyz) == 3, spawned
+        assert spawned_actor.startswith(f"{crate_prefix.split()[0]} {prefix}") and len(xyz) == 3, spawned
         spawned_position = list(map(float, xyz))
         assert all(map(math.isfinite, spawned_position)), spawned
         observations = {}
@@ -939,7 +1003,7 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
                 crate = None
                 while crate is None:
                     for name in worker.last_game.get("native_loot_crates", {}):
-                        if (not name.startswith(RUNTIME_TOOLBOX) or native_loot.crate_area(name) != area
+                        if (not name.startswith(crate_prefix) or native_loot.crate_area(name) != area
                                 or name.partition("|")[2] != (level or "")):
                             continue
                         result = await fixture.action(197, f"identify|{name}")
@@ -950,9 +1014,14 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
                     if crate is None:
                         await asyncio.sleep(.07)
         except TimeoutError as error:
-            error.add_note(f"Runtime toolbox {spawned_actor} never bound to its native owner reference: {observations!r}")
+            error.add_note(f"Runtime container {spawned_actor} never bound to its native owner reference: {observations!r}")
             raise
         assert crate not in worker.party.get(native_loot.STATE_KEY, {}), crate
+        doors = {}
+        if cabinet:
+            assert await fixture.action(197, f"cabinet-chance|{crate}") == b"runtime-crate-cabinet-chance\t1.0"
+            doors["closed"] = await stock_small_cabinet_pose(fixture, crate)
+            assert not small_cabinet_doors_open(doors["closed"]), doors
         runtime.write_json(shared / f"b-{stem}-born.json", {
             **identity, "crate": crate, "spawned_actor": spawned_actor, "spawned_position": spawned_position,
         })
@@ -978,6 +1047,8 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         assert crate not in native_loot.checkpoint_party(worker.party).get(native_loot.STATE_KEY, {}), crate
         observed = await fixture.action(197, f"observe|{crate}")
         assert observed == b"runtime-crate-exhausted", observed
+        if cabinet:
+            doors["open"] = await wait_for_small_cabinet_doors(fixture, crate)
         runtime.write_json(shared / f"b-{stem}-adopted.json", {**identity, "roll": roll})
         guest = await wait_message(shared, f"a-{stem}-adopted.json", identity)
         assert guest["roll"] == roll and len(guest["projected"]) == len(roll["items"]), guest
@@ -1012,10 +1083,17 @@ async def host_runtime(shared, fixture, engine, worker, identity, character, paw
         assert destroyed in (b"runtime-crate-destroyed", b"runtime-crate-already-absent"), destroyed
         assert restored in (b"runtime-crate-restored", b"runtime-crate-not-staged"), restored
     assert finished["verified"] and finished["stale_report_refused"] and finished["roll"] == roll, finished
+    if cabinet:
+        assert all(small_cabinet_doors_open(finished["doors"][phase]) for phase in ("open", "restored")), finished
+        assert finished["fixture_spawn_chance"] == 1.0
+        assert (finished["inventory_guid"], finished["inventory_sha256"]) == (
+            claim["inventory_guid"], claim["inventory_sha256"]), (finished, claim)
     assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
     runtime.write_json(shared / f"b-{stem}-proof.json", {
         **identity, "verified": True, "roll": roll, "checkpoint_unchanged": True,
         "retired": True, "stale_report_refused": True, "guest": finished,
         "claim_operation": claim["claim"]["operation_id"], "pid": engine.pid,
         **({"same_roll_after_hide": True, "level": level} if level else {}),
+        **({"doors": doors, "fixture_spawn_chance": 1.0, "inventory_guid": claim["inventory_guid"],
+            "inventory_sha256": claim["inventory_sha256"]} if cabinet else {}),
     })

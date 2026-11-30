@@ -452,6 +452,48 @@ namespace
         std::optional<std::pair<U::FVector, U::FRotator>> open_approach;
     } runtime_crate_fixture;
 
+    bool runtime_fixture_class(U::UObject* actor)
+    {
+        return exact(actor, silverfish::authored_loot::toolbox.actor_class) ||
+            exact(actor, silverfish::authored_loot::small_cabinet.actor_class);
+    }
+
+    std::string stock_small_cabinet_doors(U::UObject* cabinet)
+    {
+        if (!exact(cabinet, silverfish::authored_loot::small_cabinet.actor_class))
+            return "runtime_crate_fixture_cabinet_actor_unavailable";
+        constexpr std::array door_names{
+            STR("SM_Prop_Cabinet_Small_Door_01"), STR("SM_Prop_Cabinet_Small_Door_02")};
+        auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        auto* rotator = find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator"));
+        const auto* pitch = field<U::FDoubleProperty>(rotator, STR("Pitch"));
+        const auto* yaw = field<U::FDoubleProperty>(rotator, STR("Yaw"));
+        const auto* roll = field<U::FDoubleProperty>(rotator, STR("Roll"));
+        if (!pitch || pitch->GetOffset_Internal() != 0 || !yaw || yaw->GetOffset_Internal() != sizeof(double) ||
+            !roll || roll->GetOffset_Internal() != 2 * sizeof(double))
+            return "runtime_crate_fixture_cabinet_rotation_schema_unavailable";
+        std::string report{"runtime-crate-cabinet-doors"};
+        for (const auto* name : door_names)
+        {
+            auto* door = object_field(cabinet, name);
+            auto* location = field<U::FStructProperty>(door, STR("RelativeLocation"));
+            auto* rotation = field<U::FStructProperty>(door, STR("RelativeRotation"));
+            FixtureVector offset{}, angles{};
+            if (!exact(door, STR("/Script/Engine.StaticMeshComponent")) || door->GetOuterPrivate() != cabinet ||
+                !location || !rotation || !vector || !rotator || location->GetStruct().Get() != vector ||
+                rotation->GetStruct().Get() != rotator || location->GetSize() != sizeof(offset) ||
+                rotation->GetSize() != sizeof(angles)) return "runtime_crate_fixture_cabinet_door_schema_unavailable";
+            std::memcpy(offset.data(), location->ContainerPtrToValuePtr<void>(door), sizeof(offset));
+            std::memcpy(angles.data(), rotation->ContainerPtrToValuePtr<void>(door), sizeof(angles));
+            if (!std::ranges::all_of(offset, [](double value) { return std::isfinite(value); }) ||
+                !std::ranges::all_of(angles, [](double value) { return std::isfinite(value); }))
+                return "runtime_crate_fixture_cabinet_door_pose_unavailable";
+            report.append(std::format("\t{:.3f},{:.3f},{:.3f}\t{:.3f},{:.3f},{:.3f}",
+                offset[0], offset[1], offset[2], angles[0], angles[1], angles[2]));
+        }
+        return report;
+    }
+
     std::string stock_runtime_crate_pickup(const Seat& seat, const ZoneFixtureRequest& request, U::UWorld* world,
         U::AActor* pawn, std::string_view verb, std::string_view name)
     {
@@ -502,7 +544,7 @@ namespace
     }
 
     std::string spawn_runtime_crate_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn,
-        std::string_view map, bool streamed)
+        std::string_view map, bool streamed, bool cabinet)
     {
         const auto path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
         auto* anchor = !streamed ? U::Cast<U::AActor>(find<U::UObject>(path.c_str())) : nullptr;
@@ -536,13 +578,16 @@ namespace
         auto* peer = roster.roster->guests.front().pawn;
         if (!stock_actor(peer, world, 3)) return "runtime_crate_fixture_spawn_guest_unavailable";
 
-        // The Toolbox guarantees stock loot on both seats using its class default.
-        auto* type = load_fixture_item_class(silverfish::authored_loot::toolbox.actor_class,
-            STR("/Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP"));
+        const auto& family = cabinet ? silverfish::authored_loot::small_cabinet : silverfish::authored_loot::toolbox;
+        auto* type = load_fixture_item_class(family.actor_class, cabinet
+            ? STR("/Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP")
+            : STR("/Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP"));
         auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
         if (!defaults || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
-            !bool_field(defaults, STR("GuaranteeSpawn"), true))
-            return "runtime_crate_fixture_stock_toolbox_defaults_unavailable";
+            !field<U::FBoolProperty>(defaults, STR("GuaranteeSpawn")))
+            return "runtime_crate_fixture_stock_container_defaults_unavailable";
+        const bool guarantee = bool_field(defaults, STR("GuaranteeSpawn"), true);
+        if (!cabinet && !guarantee) return "runtime_crate_fixture_stock_toolbox_defaults_unavailable";
 
         CrateFixtureFloor floor;
         if (!floor.qualified()) return "runtime_crate_fixture_spawn_floor_schema_unavailable";
@@ -562,7 +607,7 @@ namespace
             ++floors;
             const double z = *support + 2.;
             auto* crate = stock_weather_spawn(world, pawn, type, U::FVector{x, y, z}, safe_spawn,
-                [](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), true); },
+                [guarantee](U::AActor* pending) { return bool_field(pending, STR("GuaranteeSpawn"), guarantee); },
                 streamed ? anchor : nullptr, &spawn_failure);
             if (streamed && !crate && spawn_failure != "stock_deferred_spawn_no_actor")
                 return "runtime_crate_fixture_stream_spawn:" + std::string{spawn_failure};
@@ -623,6 +668,8 @@ namespace
         };
         auto* resolved = silverfish::shared_loot::find_resident_crate(world, crate);
         auto report = std::format("runtime-crate-stream-observation\t{}\tresolved={}", level_path, full_name(resolved));
+        if (exact(resolved, silverfish::authored_loot::small_cabinet.actor_class))
+            report.append("\n").append(stock_small_cabinet_doors(resolved));
         std::vector<U::AActor*> actors;
         if (auto* type = find<U::UClass>(silverfish::authored_loot::toolbox.actor_class))
         {
@@ -694,9 +741,10 @@ namespace
             return readback_streamed_runtime_crate(seat, world, argument);
         if (!host && (verb.starts_with("pickup-") || verb.starts_with("nearby-")))
             return stock_runtime_crate_pickup(seat, request, world, pawn, verb, argument);
+        const bool cabinet = argument == "stream-small-cabinet";
         if (verb == "spawn" && host && !staged.world.Get() &&
-            (map == stock_crate_map ? argument.empty() : argument == "stream"))
-            return spawn_runtime_crate_fixture(seat, world, pawn, map, argument == "stream");
+            (map == stock_crate_map ? argument.empty() : argument == "stream" || cabinet))
+            return spawn_runtime_crate_fixture(seat, world, pawn, map, map == stock_crossroads_crate_map, cabinet);
         if (verb == "destroy" && host && argument.empty())
         {
             auto* crate = U::Cast<U::AActor>(staged.crate.Get());
@@ -719,10 +767,15 @@ namespace
                 return "runtime_crate_fixture_owner_changed";
             if (verb == "restore" || verb == "restore-stream")
             {
-                if (!staged.guest.Get()) return "runtime-crate-not-staged";
+                if (!staged.guest.Get())
+                {
+                    if (verb == "restore" && !live(staged.crate.Get())) staged = {};
+                    return "runtime-crate-not-staged";
+                }
                 if (staged.guest.Get() != guest || !stock_fixture_restore_guest_pose(seat, guest, staged.original, staged.facing))
                     return "runtime_crate_fixture_restore_unverified";
                 const auto actual = guest->K2_GetActorLocation();
+                if (verb == "restore" && !live(staged.crate.Get())) staged = {};
                 return verb == "restore" ? "runtime-crate-restored" :
                     std::format("runtime-crate-restored\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
             }
@@ -732,7 +785,7 @@ namespace
             {
                 if (map != stock_crossroads_crate_map || !staged.open_approach || staged.guest.Get() != guest ||
                     !stock_fixture_stream_actor(crate, world, 3) || crate->GetLevel() != staged.level.Get() ||
-                    crate->HasAnyFlags(U::RF_WasLoaded) || !exact(crate, silverfish::authored_loot::toolbox.actor_class) ||
+                    crate->HasAnyFlags(U::RF_WasLoaded) || !runtime_fixture_class(crate) ||
                     !bool_field(crate, STR("Looted"), true)) return "runtime_crate_fixture_claim_stage_scope_unavailable";
                 if (live(box))
                 {
@@ -779,6 +832,33 @@ namespace
                                                            : stock_actor(actor, world, host ? 3 : 1);
         if (!scope || crate->HasAnyFlags(U::RF_WasLoaded))
             return "runtime-crate-unidentified";
+        if (verb == "cabinet-doors") return stock_small_cabinet_doors(crate);
+        if (verb == "cabinet-chance")
+        {
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+            auto* anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
+            if (map != stock_crossroads_crate_map || !exact(crate, silverfish::authored_loot::small_cabinet.actor_class) ||
+                (host && crate != staged.crate.Get()) || !stock_fixture_stream_level(anchor, world) ||
+                actor->GetLevel() != anchor->GetLevel() || !bool_field(crate, STR("Looted"), false))
+                return "runtime_crate_fixture_cabinet_chance_scope_unavailable";
+            auto* chance = field<U::FDoubleProperty>(crate, STR("SpawnChance_Item"));
+            auto* defaults = crate->GetClassPrivate()->GetClassDefaultObject().Get();
+            auto* spawned = field<U::FIntProperty>(crate, STR("SpawnedValue"));
+            if (!chance || chance->GetArrayDim() != 1 || chance->GetSize() != sizeof(double) || !defaults ||
+                !defaults->HasAnyFlags(U::RF_ClassDefaultObject) || defaults->GetClassPrivate() != crate->GetClassPrivate() ||
+                field<U::FDoubleProperty>(defaults, STR("SpawnChance_Item")) != chance ||
+                chance->GetPropertyValueInContainer(defaults) != .2 || !spawned || spawned->GetPropertyValueInContainer(crate))
+                return "runtime_crate_fixture_cabinet_chance_schema_unavailable";
+            const auto previous = chance->GetPropertyValueInContainer(crate);
+            if (previous != .2 && previous != 1.) return "runtime_crate_fixture_cabinet_chance_preimage_changed";
+            // Ensure a stock roll for the isolated proof. The class default, tables and spawned item rows remain stock.
+            chance->SetPropertyValueInContainer(crate, 1.);
+            return chance->GetPropertyValueInContainer(crate) == 1. ? "runtime-crate-cabinet-chance\t1.0"
+                : "runtime_crate_fixture_cabinet_chance_readback_unverified";
+#else
+            return "runtime_crate_fixture_cabinet_chance_scope_unavailable";
+#endif
+        }
         if (verb == "observe")
             return bool_field(crate, STR("Looted"), true) ? "runtime-crate-exhausted" : "runtime-crate-ready";
         if (verb != "press" || host || !bool_field(crate, STR("Looted"), false))
