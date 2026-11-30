@@ -1,0 +1,30 @@
+--- a/UE4SS/src/UE4SSProgram.cpp
++++ b/UE4SS/src/UE4SSProgram.cpp
+@@ -68,6 +68,11 @@
+ 
+ #include <FilesystemWatcher.hpp>
+ 
++namespace RC::Unreal
++{
++    bool RunHashTableSelfTestFromEngineTick(bool& Done);
++}
++
+ namespace RC
+ {
+     // Commented out because this system (turn off hotkeys when in-game console is open) it doesn't work properly.
+@@ -903,13 +908,9 @@
+                 Unreal::Hook::RegisterEngineTickPostCallback(
+                         [](auto&, ...) {
+                             static bool Done = false;
+-                            if (!Done)
++                            if (!Done && Unreal::RunHashTableSelfTestFromEngineTick(Done))
+                             {
+-                                Done = true;
+-                                if (Unreal::FUObjectHashTables::RunSelfTest())
+-                                {
+-                                    Unreal::UnrealInitializer::RetireUObjectArrayCache();
+-                                }
++                                Unreal::UnrealInitializer::RetireUObjectArrayCache();
+                             }
+                         },
+                         {false, false, STR("UE4SS"), STR("HashTableSelfTest")});

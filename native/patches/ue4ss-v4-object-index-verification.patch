@@ -1,0 +1,480 @@
+--- a/src/UObjectHashTables.cpp
++++ b/src/UObjectHashTables.cpp
+@@ -13,6 +13,9 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <compare>
++#include <memory>
++#include <utility>
+ #include <cstdlib>
+ #include <vector>
+ 
+@@ -30,10 +33,56 @@
+     enum class ESelfTestState
+     {
+         NotRun,
++        PendingActorRetry,
+         Passed,
+         Failed,
+     };
+-    static ESelfTestState GSelfTestState = ESelfTestState::NotRun;
++    static std::atomic<ESelfTestState> GSelfTestState{ESelfTestState::NotRun};
++
++    struct FActorProbeRetry
++    {
++        using Clock = std::chrono::steady_clock;
++        enum class ETick { Wait, Check, Expired };
++        static constexpr auto Interval = std::chrono::milliseconds{150};
++        static constexpr auto Window = std::chrono::milliseconds{750};
++        static constexpr unsigned AdditionalLimit = 3;
++
++        Clock::time_point Deadline{};
++        Clock::time_point NextCheck{};
++        unsigned AdditionalChecks = 0;
++
++        void Start(Clock::time_point Now)
++        {
++            Deadline = Now + Window;
++            AdditionalChecks = 0;
++        }
++
++        bool Schedule(Clock::time_point Now)
++        {
++            if (AdditionalChecks >= AdditionalLimit || Now + Interval >= Deadline)
++            {
++                return false;
++            }
++            NextCheck = Now + Interval;
++            return true;
++        }
++
++        ETick Tick(Clock::time_point Now) const
++        {
++            if (Expired(Now) || AdditionalChecks >= AdditionalLimit)
++            {
++                return ETick::Expired;
++            }
++            return Now >= NextCheck ? ETick::Check : ETick::Wait;
++        }
++
++        bool Expired(Clock::time_point Now) const
++        {
++            return Now >= Deadline;
++        }
++    };
++    static FActorProbeRetry GActorProbeRetry;
++    static thread_local bool GHashSelfTestCalledFromEngineTick = false;
+     static std::atomic<PointerHashAlgorithm> GDetectedPointerHash{PointerHashAlgorithm::Auto};
+ 
+     PointerHashAlgorithm GetObjectHashTablePointerHashAlgorithm()
+@@ -84,7 +133,7 @@
+ 
+     bool FUObjectHashTables::IsAvailable()
+     {
+-        return IsConfigured() && GSelfTestState == ESelfTestState::Passed;
++        return IsConfigured() && GSelfTestState.load(std::memory_order_acquire) == ESelfTestState::Passed;
+     }
+ 
+     // FCriticalSection is a CRITICAL_SECTION on Windows in every supported version, and it is the first member
+@@ -111,10 +160,15 @@
+             }
+ 
+             // Objects can be created or destroyed by the game while the two passes run, allow a little drift
++            static bool MatchingCounts(int32 HashCount, int32 ArrayCount)
++            {
++                const int32 Tolerance = std::max(2, ArrayCount / 100);
++                return HashCount > 0 && std::abs(HashCount - ArrayCount) <= Tolerance;
++            }
++
+             void CompareCounts(const CharType* What, int32 HashCount, double HashMs, int32 ArrayCount, double ArrayMs)
+             {
+-                const int32 Tolerance = std::max(2, ArrayCount / 100);
+-                const bool Ok = HashCount > 0 && std::abs(HashCount - ArrayCount) <= Tolerance;
++                const bool Ok = MatchingCounts(HashCount, ArrayCount);
+                 Output::send<LogLevel::Normal>(STR("[HashTables] {}: hash {} in {:.3f} ms, array {} in {:.3f} ms{}\n"), What, HashCount, HashMs, ArrayCount, ArrayMs, Ok ? STR("") : STR("  MISMATCH"));
+                 Failed |= !Ok;
+             }
+@@ -242,12 +296,37 @@
+ 
+     namespace
+     {
++        struct FIndexedCount
++        {
++            int32 Live = 0;
++            int32 Unreachable = 0;
++            int32 Invalid = 0;
++
++            void Add(UObjectBase* Object)
++            {
++                const FUObjectItem* Item = Object ? Object->GetObjectItem() : nullptr;
++                if (!Item || Item->GetUObject() != Object)
++                {
++                    ++Invalid;
++                }
++                else if (Item->IsUnreachable())
++                {
++                    // ForEachUObject skips this same object-array flag.
++                    ++Unreachable;
++                }
++                else
++                {
++                    ++Live;
++                }
++            }
++        };
++
+         struct FHashProbe
+         {
+             int32 NumClasses = 0;
+-            int32 UClassCount = 0;
+-            int32 ActorDerivedCount = 0;
+-            int32 OuterCount = 0;
++            FIndexedCount UClassCount{};
++            FIndexedCount ActorDerivedCount{};
++            FIndexedCount OuterCount{};
+             UObject* CorePackage = nullptr;
+             UObject* ObjectClass = nullptr;
+         };
+@@ -268,12 +347,12 @@
+             __try
+             {
+                 Out.NumClasses = Tables.NumClassEntries();
+-                Tables.ForEachObjectOfClass(ClassClass, [&](UObjectBase*) { ++Out.UClassCount; });
+-                Tables.ForEachObjectOfClassIncludingDerived(ActorClass, [&](UObjectBase*) { ++Out.ActorDerivedCount; });
++                Tables.ForEachObjectOfClass(ClassClass, [&](UObjectBase* Object) { Out.UClassCount.Add(Object); });
++                Tables.ForEachObjectOfClassIncludingDerived(ActorClass, [&](UObjectBase* Object) { Out.ActorDerivedCount.Add(Object); });
+                 Out.CorePackage = Tables.StaticFindObjectFastNoLock(nullptr, nullptr, CoreName);
+                 if (CorePackageFromArray)
+                 {
+-                    Tables.ForEachObjectWithOuter(CorePackageFromArray, [&](UObjectBase*) { ++Out.OuterCount; });
++                    Tables.ForEachObjectWithOuter(CorePackageFromArray, [&](UObjectBase* Object) { Out.OuterCount.Add(Object); });
+                     Out.ObjectClass = Tables.StaticFindObjectFastNoLock(nullptr, CorePackageFromArray, ObjectName);
+                 }
+                 return true;
+@@ -282,6 +361,187 @@
+             {
+                 return false;
+             }
++        }
++
++        struct FActorSlot
++        {
++            int32 Index{};
++            uintptr_t Address{};
++            auto operator<=>(const FActorSlot&) const = default;
++        };
++
++        struct FActorMembership
++        {
++            static constexpr size_t Capacity = 8192;
++            std::array<FActorSlot, Capacity> Slots;
++            size_t Count = 0;
++            size_t UniqueSlots = 0;
++            size_t UniquePairs = 0;
++            size_t Invalid = 0;
++            size_t Unreachable = 0;
++            size_t NonActor = 0;
++            size_t Overflow = 0;
++
++            void Add(UObjectBase* Object, UClass* VerifyActorClass = nullptr)
++            {
++                const int32 Index = Object ? Object->GetInternalIndex() : -1;
++                const FUObjectItem* Item = FUObjectArray::IndexToObject(Index);
++                if (!Item || Item->GetUObject() != Object)
++                {
++                    ++Invalid;
++                    return;
++                }
++                if (Item->IsUnreachable())
++                {
++                    ++Unreachable;
++                    return;
++                }
++                if (VerifyActorClass && !static_cast<UObject*>(Object)->IsA(VerifyActorClass))
++                {
++                    ++NonActor;
++                }
++                if (Count == Slots.size())
++                {
++                    ++Overflow;
++                    return;
++                }
++                Slots[Count++] = {Index, reinterpret_cast<uintptr_t>(Object)};
++            }
++
++            void Summarize()
++            {
++                auto End = Slots.begin() + Count;
++                std::sort(Slots.begin(), End);
++                for (auto It = Slots.begin(); It != End; ++It)
++                {
++                    if (It == Slots.begin() || It->Index != (It - 1)->Index)
++                    {
++                        ++UniqueSlots;
++                    }
++                }
++                UniquePairs = std::unique(Slots.begin(), End) - Slots.begin();
++            }
++        };
++
++        struct FActorDifference
++        {
++            size_t Count = 0;
++            std::array<FActorSlot, 4> First{};
++        };
++
++        FActorDifference ActorDifference(const FActorMembership& From, const FActorMembership& To)
++        {
++            FActorDifference Difference{};
++            for (size_t Index = 0; Index < From.UniquePairs; ++Index)
++            {
++                const auto& Slot = From.Slots[Index];
++                if (!std::binary_search(To.Slots.begin(), To.Slots.begin() + To.UniquePairs, Slot))
++                {
++                    if (Difference.Count < Difference.First.size())
++                    {
++                        Difference.First[Difference.Count] = Slot;
++                    }
++                    ++Difference.Count;
++                }
++            }
++            return Difference;
++        }
++
++        void CaptureActorMembership(const FUObjectHashTables& Tables,
++                                    UClass* ActorClass,
++                                    bool ReadHashTable,
++                                    FActorMembership& Out)
++        {
++            if (ReadHashTable)
++            {
++                Tables.ForEachObjectOfClassIncludingDerived(ActorClass, [&](UObjectBase* Object) {
++                    Out.Add(Object, ActorClass);
++                });
++            }
++            else
++            {
++                UObjectGlobals::ForEachUObject([&](UObject* Object, int32, int32) {
++                    if (Object->IsA(ActorClass))
++                    {
++                        Out.Add(Object);
++                    }
++                    return LoopAction::Continue;
++                });
++            }
++        }
++
++        // Keep the original acceptance result. This second pass only samples an actor-only mismatch.
++        // No hash table lock is taken across a guarded walk.
++        bool CaptureActorMembershipGuarded(const FUObjectHashTables& Tables,
++                                           UClass* ActorClass,
++                                           bool ReadHashTable,
++                                           FActorMembership& Out)
++        {
++            __try
++            {
++                CaptureActorMembership(Tables, ActorClass, ReadHashTable, Out);
++                return true;
++            }
++            __except (EXCEPTION_EXECUTE_HANDLER)
++            {
++                return false;
++            }
++        }
++
++        void LogActorDifference(const CharType* Label, const FActorMembership& From, const FActorMembership& To)
++        {
++            const auto Difference = ActorDifference(From, To);
++            Output::send<LogLevel::Normal>(STR("[HashTables] Actor membership {}: {}\n"), Label, Difference.Count);
++            for (size_t Index = 0; Index < std::min(Difference.Count, Difference.First.size()); ++Index)
++            {
++                const auto& Slot = Difference.First[Index];
++                Output::send<LogLevel::Normal>(STR("[HashTables] Actor membership {} witness: slot={} ptr={:#x}\n"),
++                                               Label, Slot.Index, Slot.Address);
++            }
++        }
++
++        void DiagnoseActorMembership(const FUObjectHashTables& Tables, UClass* ActorClass)
++        {
++            std::unique_ptr<FActorMembership[]> Samples{new (std::nothrow) FActorMembership[3]};
++            if (!Samples)
++            {
++                Output::send<LogLevel::Warning>(STR("[HashTables] Actor membership diagnostic could not allocate samples\n"));
++                return;
++            }
++
++            auto& Before = Samples[0];
++            auto& Hash = Samples[1];
++            auto& After = Samples[2];
++            if (!CaptureActorMembershipGuarded(Tables, ActorClass, false, Before) ||
++                !CaptureActorMembershipGuarded(Tables, ActorClass, true, Hash) ||
++                !CaptureActorMembershipGuarded(Tables, ActorClass, false, After))
++            {
++                Output::send<LogLevel::Warning>(STR("[HashTables] Actor membership diagnostic faulted; no membership comparison\n"));
++                return;
++            }
++
++            const auto Log = [](const CharType* Label, FActorMembership& Sample) {
++                Sample.Summarize();
++                Output::send<LogLevel::Normal>(
++                        STR("[HashTables] Actor membership {}: entries={} unique_slots={} unique_pairs={} duplicate_slots={} "
++                            "duplicate_pairs={} non_IsA={} unreachable={} invalid={} overflow={}\n"),
++                        Label, Sample.Count, Sample.UniqueSlots, Sample.UniquePairs, Sample.Count - Sample.UniqueSlots,
++                        Sample.Count - Sample.UniquePairs, Sample.NonActor, Sample.Unreachable, Sample.Invalid, Sample.Overflow);
++            };
++            Log(STR("array_before"), Before);
++            Log(STR("hash"), Hash);
++            Log(STR("array_after"), After);
++            if (Before.Overflow || Hash.Overflow || After.Overflow || Before.Invalid || Hash.Invalid || After.Invalid)
++            {
++                Output::send<LogLevel::Warning>(STR("[HashTables] Actor membership diagnostic incomplete; no membership comparison\n"));
++                return;
++            }
++            LogActorDifference(STR("hash_only_vs_before"), Hash, Before);
++            LogActorDifference(STR("hash_only_vs_after"), Hash, After);
++            LogActorDifference(STR("before_only_vs_hash"), Before, Hash);
++            LogActorDifference(STR("after_only_vs_hash"), After, Hash);
++            LogActorDifference(STR("before_only_vs_after"), Before, After);
++            LogActorDifference(STR("after_only_vs_before"), After, Before);
+         }
+     }
+ 
+@@ -290,6 +550,12 @@
+     // getters cache; the self test then checks it against a GUObjectArray scan.
+     void FUObjectHashTables::ApplyNonShippingBucketShift()
+     {
++        static bool Applied = false;
++        if (Applied)
++        {
++            return;
++        }
++        Applied = true;
+         // Member name and number of TBucketMaps before it, in offset order.
+         static const std::pair<const CharType*, int32> PrecedingBuckets[] = {
+             {STR("Hash"), 0},
+@@ -315,9 +581,13 @@
+ 
+     bool FUObjectHashTables::RunSelfTest()
+     {
+-        if (GSelfTestState != ESelfTestState::NotRun)
+-        {
+-            return GSelfTestState == ESelfTestState::Passed;
++        // Consume the private callback marker on entry. Direct calls retain the one-shot behavior.
++        const bool FromEngineTick = std::exchange(GHashSelfTestCalledFromEngineTick, false);
++        const auto State = GSelfTestState.load(std::memory_order_acquire);
++        const bool Retrying = FromEngineTick && State == ESelfTestState::PendingActorRetry;
++        if (State != ESelfTestState::NotRun && !Retrying)
++        {
++            return State == ESelfTestState::Passed;
+         }
+         if (!IsConfigured())
+         {
+@@ -332,7 +602,7 @@
+         const FUObjectHashTables& Tables = Get();
+ 
+         // Correct the dumped shipping offsets for a non-shipping 5.0+ build before any getter caches them
+-        if (Version::NonShipping && Version::IsAtLeast(5, 0))
++        if (!Retrying && Version::NonShipping && Version::IsAtLeast(5, 0))
+         {
+             ApplyNonShippingBucketShift();
+             Output::send<LogLevel::Normal>(STR("[HashTables] Non-shipping build: shifted TBucketMap members for the ReadOnlyLock field\n"));
+@@ -435,9 +705,15 @@
+         }
+ 
+         FSelfTest Test{};
+-        Test.CompareCounts(STR("UClass instances"), Probe.UClassCount, HashMs, ArrayUClass, ArrayMs);
+-        Test.CompareCounts(STR("AActor instances including derived"), Probe.ActorDerivedCount, HashMs, ArrayActor, ArrayMs);
+-        Test.CompareCounts(STR("Objects with outer /Script/CoreUObject"), Probe.OuterCount, HashMs, ArrayOuter, ArrayMs);
++        Test.CompareCounts(STR("UClass instances"), Probe.UClassCount.Live, HashMs, ArrayUClass, ArrayMs);
++        Test.CompareCounts(STR("Objects with outer /Script/CoreUObject"), Probe.OuterCount.Live, HashMs, ArrayOuter, ArrayMs);
++        const auto Invalid = Probe.UClassCount.Invalid + Probe.ActorDerivedCount.Invalid + Probe.OuterCount.Invalid;
++        Output::send<LogLevel::Normal>(STR("[HashTables] Compared live entries. Unreachable class/actor/outer entries: {}/{}/{}; invalid entries: {}\n"),
++                                       Probe.UClassCount.Unreachable, Probe.ActorDerivedCount.Unreachable, Probe.OuterCount.Unreachable, Invalid);
++        if (Invalid != 0)
++        {
++            Test.Failed = true;
++        }
+         Test.CompareObjects(STR("Package /Script/CoreUObject"), Probe.CorePackage, CorePackage, HashMs, ArrayMs);
+         Test.CompareObjects(STR("Class /Script/CoreUObject.Object"), Probe.ObjectClass, ArrayObjectClass, HashMs, ArrayMs);
+ 
+@@ -447,15 +723,79 @@
+             Test.Failed = true;
+         }
+ 
++
++        const bool ActorOnlyMismatch = !Test.Failed && !FSelfTest::MatchingCounts(Probe.ActorDerivedCount.Live, ArrayActor);
++        const bool RetryableActorMismatch = ActorOnlyMismatch && Probe.ActorDerivedCount.Live > 0 && ArrayActor > 0;
++        Test.CompareCounts(STR("AActor instances including derived"), Probe.ActorDerivedCount.Live, HashMs, ArrayActor, ArrayMs);
+         if (Test.Failed)
+         {
++            if (ActorOnlyMismatch)
++            {
++                if (!Retrying)
++                {
++                    if (FromEngineTick && RetryableActorMismatch)
++                    {
++                        GActorProbeRetry.Start(Clock::now());
++                    }
++                    DiagnoseActorMembership(Tables, ActorClass);
++                }
++                if (FromEngineTick && RetryableActorMismatch && GActorProbeRetry.Schedule(Clock::now()))
++                {
++                    GSelfTestState = ESelfTestState::PendingActorRetry;
++                    Output::send<LogLevel::Warning>(
++                            STR("[HashTables] Actor-only count mismatch; waiting for EngineTick recheck {}/{}. "
++                                "Object lookups remain on GUObjectArray\n"),
++                            GActorProbeRetry.AdditionalChecks + 1, FActorProbeRetry::AdditionalLimit);
++                    return false;
++                }
++            }
+             GSelfTestState = ESelfTestState::Failed;
+             Output::send<LogLevel::Error>(STR("[HashTables] Self test failed, object lookups fall back to GUObjectArray\n"));
+             return false;
+         }
++        if (Retrying && GActorProbeRetry.Expired(Clock::now()))
++        {
++            GSelfTestState = ESelfTestState::Failed;
++            Output::send<LogLevel::Warning>(STR("[HashTables] EngineTick recheck window expired, keeping GUObjectArray\n"));
++            return false;
++        }
+         GSelfTestState = ESelfTestState::Passed;
+         Output::send<LogLevel::Normal>(STR("[HashTables] Self test passed ({} classes with instances)\n"), Probe.NumClasses);
+         return true;
++    }
++
++    // Called by UE4SSProgram's existing game-thread hook.
++    bool RunHashTableSelfTestFromEngineTick(bool& Done)
++    {
++        const auto State = GSelfTestState.load(std::memory_order_acquire);
++        if (State == ESelfTestState::PendingActorRetry)
++        {
++            switch (GActorProbeRetry.Tick(FActorProbeRetry::Clock::now()))
++            {
++            case FActorProbeRetry::ETick::Wait:
++                return false;
++            case FActorProbeRetry::ETick::Expired:
++                GSelfTestState = ESelfTestState::Failed;
++                Done = true;
++                Output::send<LogLevel::Warning>(STR("[HashTables] EngineTick recheck window expired, keeping GUObjectArray\n"));
++                return false;
++            case FActorProbeRetry::ETick::Check:
++                ++GActorProbeRetry.AdditionalChecks;
++                Output::send<LogLevel::Normal>(STR("[HashTables] EngineTick full recheck {}/{}\n"),
++                                               GActorProbeRetry.AdditionalChecks, FActorProbeRetry::AdditionalLimit);
++                break;
++            }
++        }
++        else if (State != ESelfTestState::NotRun)
++        {
++            Done = true;
++            return State == ESelfTestState::Passed;
++        }
++
++        GHashSelfTestCalledFromEngineTick = true;
++        const bool Passed = FUObjectHashTables::RunSelfTest();
++        Done = GSelfTestState.load(std::memory_order_acquire) != ESelfTestState::PendingActorRetry;
++        return Passed;
+     }
+ 
+     bool FUObjectHashTables::HasPackageMaps()

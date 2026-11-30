@@ -16,8 +16,8 @@ from .resident_install import _GAME_BUILD
 
 
 _SHIPPING_SHA256 = "1d7a6642748f8682798828d649d0fd8b855b92608f30e7428d12bdc6a290a454"
-# UE4SS v4.0.0 plus native/patches/ue4ss-v4-object-index-liveness.patch.
-_OBJECT_INDEX_LOADER_SHA256 = "a73e86a3560b660988efc4b227449e596561108511dd15602df9b48bbfc11d66"
+# UE4SS v4.0.0 plus the two object-index patches in native/patches.
+_OBJECT_INDEX_LOADER_SHA256 = "c904db9223a810afc407964fc853467de2d287b92fcbb0d9dcb2874565b3d9eb"
 _BINARIES = runtime.SHIPPING.parent
 _MODS = _BINARIES / "ue4ss" / "Mods"
 _EMBEDDED = _MODS / install_stage.MOD
