@@ -17,6 +17,8 @@ DROP_UPDATES = "gameplay_resident_drop_updates"
 FIELD_UPDATES = "gameplay_field_updates"
 SCENE_FIELD_UPDATES = "gameplay_scene_field_updates"
 SCENE_FIELD_LEVEL = 2
+COMPACT_DELTAS = "gameplay_compact_deltas"
+COMPACT_DELTA_LEVEL = 3
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
 WORLD_SECTION = "host_world"
@@ -24,6 +26,7 @@ _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _MAX_PEERS = 16
+_DELTA_CAPABILITIES = (ROW_UPDATES, WORLD_UPDATES, PLACEMENT_UPDATES, DROP_UPDATES, FIELD_UPDATES)
 _TABLES = {
     WORLD_SECTION: None,
     _PLACEMENT_SECTION: "items",
@@ -196,15 +199,16 @@ class HostSnapshots:
     def encode(self, guest: str, character: str, base: object, reply: dict, *,
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
-        reply[ROW_UPDATES] = True
-        reply[WORLD_UPDATES] = True
-        reply[PLACEMENT_UPDATES] = True
-        reply[DROP_UPDATES] = True
-        reply[FIELD_UPDATES] = True
-        if base != "" and not _revision(base):
+        valid_base = base == "" or _revision(base)
+        compact = valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
+        if not compact:
+            reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
+        if not valid_base:
             # Advertise support without keeping a baseline for a legacy guest.
             reply[REVISION] = ""
             return reply
+        if compact:
+            row_updates = world_updates = placement_updates = drop_updates = True
         current = reply["gameplay"]
         scope = _scope(reply)
         key = guest, character
@@ -226,7 +230,7 @@ class HostSnapshots:
                     if patch := _row_patch(section, old[section], changed[section]):
                         rows[section] = patch
                         del changed[section]
-            scene_updates = type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
+            scene_updates = compact or type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
             fields = {}
             if row_updates and world_updates and (field_updates is True or scene_updates):
                 fields = _extract_fields(old, changed, rows, scene_updates=scene_updates)
@@ -244,7 +248,10 @@ class HostSnapshots:
         if "gameplay" in reply:
             # Extended field support is anchored to a full baseline. The legacy
             # boolean and field paths stay available for earlier peers.
+            if compact:
+                reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
             reply[SCENE_FIELD_UPDATES] = True
+            reply[COMPACT_DELTAS] = True
         revision = reply[REVISION] = uuid.uuid4().hex
         latest = _Snapshot(revision, scope, _copy_frame(current) if cached is None else cached)
         # Interactions can cancel an in-flight reply. Keep the acknowledged
@@ -269,6 +276,24 @@ class ClientSnapshots:
         self.drop_updates = False
         self.field_updates = False
         self.scene_field_updates = False
+        self.compact_deltas = False
+
+    def _read_capabilities(self, reply, *, delta=False):
+        if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
+            # Scope and acknowledged revision were already verified by _delta.
+            return
+        self.row_updates = reply.get(ROW_UPDATES) is True
+        self.world_updates = self.row_updates and reply.get(WORLD_UPDATES) is True
+        self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
+        self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
+        self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
+        self.scene_field_updates = self.field_updates and (
+            self.scene_field_updates if delta else reply.get(SCENE_FIELD_UPDATES) is True
+        )
+        self.compact_deltas = (
+            not delta and self.scene_field_updates and self.placement_updates and self.drop_updates
+            and reply.get(COMPACT_DELTAS) is True
+        )
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -328,22 +353,11 @@ class ClientSnapshots:
         if _revision(revision):
             self._confirmed = _Snapshot(revision, scope, gameplay)
             self.base = revision
-            self.row_updates = reply.get(ROW_UPDATES) is True
-            self.world_updates = self.row_updates and reply.get(WORLD_UPDATES) is True
-            self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
-            self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
-            self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
-            self.scene_field_updates = self.field_updates and (
-                self.scene_field_updates if DELTA in reply else reply.get(SCENE_FIELD_UPDATES) is True
-            )
+            self._read_capabilities(reply, delta=DELTA in reply)
             # Local optimistic actions can edit the displayed view before the next snapshot.
             return _copy_frame(gameplay)
         self.clear()
         if revision == "":
             self.base = ""
-            self.row_updates = reply.get(ROW_UPDATES) is True
-            self.world_updates = self.row_updates and reply.get(WORLD_UPDATES) is True
-            self.placement_updates = self.row_updates and reply.get(PLACEMENT_UPDATES) is True
-            self.drop_updates = self.row_updates and reply.get(DROP_UPDATES) is True
-            self.field_updates = self.world_updates and reply.get(FIELD_UPDATES) is True
+            self._read_capabilities(reply)
         return gameplay

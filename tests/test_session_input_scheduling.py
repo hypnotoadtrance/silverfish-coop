@@ -679,6 +679,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         await refresh()
         self.assertEqual(replies[-1][gameplay_snapshot.REVISION], "")
         await refresh()
+        self.assertTrue(replies[-1][gameplay_snapshot.COMPACT_DELTAS])
         client.gameplay["actors"]["door"] = True  # Optimistic local projection.
         gameplay["host_world"]["clock"] = 9
         del gameplay["cue"]
@@ -695,17 +696,20 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await refresh()
             self.assertEqual(replies[-1][gameplay_snapshot.BASE], base)
             self.assertEqual(client.gameplay_snapshots.base, base)
+            self.assertNotIn(gameplay_snapshot.ROW_UPDATES, replies[-1])
 
         await refresh()
         self.assertEqual(replies[-1][gameplay_snapshot.BASE], base)
         self.assertIn(gameplay_snapshot.DELTA, replies[-1])
         self.assertEqual(client.gameplay, gameplay)
+        self.assertTrue(client.gameplay_snapshots.compact_deltas)
         recovered_size = len(service.link._encode_response(replies[-1], snapshot=True))
 
         client.gameplay_snapshots.base = "f" * 32
         await refresh()
         self.assertIn("gameplay", replies[-1])
         self.assertEqual(client.gameplay, gameplay)
+        self.assertTrue(replies[-1][gameplay_snapshot.ROW_UPDATES])
         refresh_size = len(service.link._encode_response(replies[-1], snapshot=True))
         self.assertLess(recovered_size, refresh_size / 2)
 
@@ -713,6 +717,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         await refresh()
         self.assertIn("gameplay", replies[-1])
         self.assertTrue(client.needs_travel)
+        self.assertTrue(replies[-1][gameplay_snapshot.COMPACT_DELTAS])
 
     async def test_snapshot_sends_only_changed_actor_rows_to_a_capable_client(self):
         area = OBSERVATORY
@@ -769,6 +774,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.COMPACT_DELTA_LEVEL)
+        self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
+        self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
         self.assertEqual(patch[gameplay_snapshot.ROW_CHANGES], {
             native_stock_door.KEY: {
@@ -846,6 +854,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         del items[removed]
         items[moved]["transform"]["position"][2] += 85.5
         await refresh()
+        self.assertNotIn(gameplay_snapshot.PLACEMENT_UPDATES, requests[-1])
         delta = replies[-1][gameplay_snapshot.DELTA]
         self.assertEqual(delta[gameplay_snapshot.ROW_CHANGES][loose.QUEST_FRAME],
                          {"changed": {moved: items[moved]}, "removed": [removed]})
@@ -952,6 +961,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         older_host_reply = replies[-1].copy()
         older_host_reply.pop(snapshot.DROP_UPDATES)
         reader.read(older_host_reply)
+        self.assertFalse(reader.compact_deltas)
 
         legacy_request = {"action": "snapshot", snapshot.BASE: "", snapshot.ROW_UPDATES: True}
         legacy = service.Host.guest_request(host, "legacy", legacy_request)
@@ -963,6 +973,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         drops[claimed].update(claim_id="b" * 32, claimed_by="host")
         del drops[claimed]["escrow"]
         await refresh()
+        self.assertNotIn(snapshot.DROP_UPDATES, requests[-1])
         compact = replies[-1]
         expected = stock_drops.view(host, "guest")
         delta = compact[snapshot.DELTA]
@@ -1044,7 +1055,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.SCENE_FIELD_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.COMPACT_DELTA_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1119,6 +1130,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         latest, compact = refresh("new", client.base, snapshot.SCENE_FIELD_LEVEL)
         legacy, full_scene = refresh("old", older_client.base, True)
         self.assertNotIn("native_scene", legacy[snapshot.DELTA][snapshot.FIELD_CHANGES])
+        self.assertIs(legacy[snapshot.FIELD_UPDATES], True)
         self.assertEqual(client.read(latest), gameplay)
         self.assertEqual(older_client.read(legacy), gameplay)
         self.assertTrue(client.scene_field_updates)

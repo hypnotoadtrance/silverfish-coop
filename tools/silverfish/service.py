@@ -8024,18 +8024,21 @@ class Client:
             request.update({"zone_epoch": voting[0], native_map_preflight.VOTE: [voting[1], voting[2]]})
         if self.gameplay_snapshots.base is not None:
             request[gameplay_snapshot.BASE] = self.gameplay_snapshots.base
-            if self.gameplay_snapshots.row_updates:
-                request[gameplay_snapshot.ROW_UPDATES] = True
-            if self.gameplay_snapshots.world_updates:
-                request[gameplay_snapshot.WORLD_UPDATES] = True
-            if self.gameplay_snapshots.placement_updates:
-                request[gameplay_snapshot.PLACEMENT_UPDATES] = True
-            if self.gameplay_snapshots.drop_updates:
-                request[gameplay_snapshot.DROP_UPDATES] = True
-            if self.gameplay_snapshots.field_updates:
-                request[gameplay_snapshot.FIELD_UPDATES] = (
-                    gameplay_snapshot.SCENE_FIELD_LEVEL if self.gameplay_snapshots.scene_field_updates else True
-                )
+            if self.gameplay_snapshots.compact_deltas:
+                request[gameplay_snapshot.FIELD_UPDATES] = gameplay_snapshot.COMPACT_DELTA_LEVEL
+            else:
+                if self.gameplay_snapshots.row_updates:
+                    request[gameplay_snapshot.ROW_UPDATES] = True
+                if self.gameplay_snapshots.world_updates:
+                    request[gameplay_snapshot.WORLD_UPDATES] = True
+                if self.gameplay_snapshots.placement_updates:
+                    request[gameplay_snapshot.PLACEMENT_UPDATES] = True
+                if self.gameplay_snapshots.drop_updates:
+                    request[gameplay_snapshot.DROP_UPDATES] = True
+                if self.gameplay_snapshots.field_updates:
+                    request[gameplay_snapshot.FIELD_UPDATES] = (
+                        gameplay_snapshot.SCENE_FIELD_LEVEL if self.gameplay_snapshots.scene_field_updates else True
+                    )
         if active:
             if events and (not resident or voice_changed):
                 request.update(voice_events=events, zone_epoch=self.zone_epoch)
