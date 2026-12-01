@@ -84,7 +84,7 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 ## Compatibility with game updates and content mods
 
-Stock-style data and interactions have shared co-op paths. Custom scripts, quest callbacks, and new actor behavior can require additional integration. For a content mod report, include its name and version, the map or quest, and the first step where the two seats differ.
+Stock-style data and interactions have shared co-op paths. On `rc-df22fac`, the shared board path dispatches qualified authored turn-in callbacks after the host verifies the payout. The isolated pair observed one callback and one payout after replay. Custom quest schemas and journal templates that exist only at runtime still need additional integration. For a content mod report, include its name and version, the map or quest, and the first step where the two seats differ.
 
 ## Report a bug
 
