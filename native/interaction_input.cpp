@@ -1671,6 +1671,26 @@ namespace
         return std::isfinite(distance) && distance <= reach * reach;
     }
 
+    std::optional<bool> revive_line_of_sight(Unreal::UObject* controller, Unreal::UObject* casualty,
+                                           const Unreal::FVector& eye)
+    {
+        namespace reflected = silverfish::weather_reflection;
+        constexpr auto path = STR("/Script/Engine.Controller:LineOfSightTo");
+        constexpr std::size_t viewpoint = sizeof(void*), alternate = viewpoint + sizeof(Unreal::FVector);
+        constexpr auto result = alternate + 1;
+        auto* function = reflected::find<Unreal::UFunction>(path);
+        if (!function) return {};
+        reflected::Call sight{controller, path, 4, function->GetParmsSize()};
+        auto* visible = sight.param<Unreal::FBoolProperty>(STR("ReturnValue"), result, 1, true);
+        if (!visible || !sight.object(STR("Other"), 0, STR("/Script/Engine.Actor")) ||
+            !sight.structure(STR("ViewPoint"), viewpoint, sizeof(eye), STR("/Script/CoreUObject.Vector")) ||
+            !sight.set_bool(STR("bAlternateChecks"), alternate, false)) return {};
+        sight.copy_at(0, casualty);
+        sight.copy_at(viewpoint, eye);
+        sight.invoke(controller);
+        return visible->GetPropertyValueInContainer(sight.data.data());
+    }
+
     Unreal::UObject* resident_revive_peer(Unreal::UObject* pawn, Unreal::UObject* held_target = nullptr,
                                         std::string_view* reason = nullptr)
     {
@@ -1702,7 +1722,7 @@ namespace
             return resident_revive_in_reach(pawn, peer) &&
                 observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(peer));
         };
-        if (auto* exact = focus ? focus : look; exact && (!held_target || held_target == exact) &&
+        if (auto* exact = focus ? focus : look; exact && !held_target &&
             std::ranges::any_of(candidates, [exact](const auto& peer) { return peer.Get() == exact; }))
             return eligible(exact) ? exact : missed("focused-pawn-ineligible");
         if (focus && !held_target) return missed("interactable-in-focus");
@@ -1722,6 +1742,21 @@ namespace
         Vector eye, forward;
         std::memcpy(&eye, view.data.data(), sizeof(Vector));
         std::memcpy(&forward, facing.data.data(), sizeof(Vector));
+        // A held casualty can stop blocking the stock interaction ray when its
+        // replicated pose changes. Use the controller's visibility test to
+        // keep that exact target while the camera still points towards it.
+        if (held_target && eligible(held_target))
+        {
+            const auto point = static_cast<Unreal::AActor*>(held_target)->K2_GetActorLocation();
+            const Vector delta{point.X() - eye.X(), point.Y() - eye.Y(), point.Z() + 18. - eye.Z()};
+            const double depth = delta.X() * forward.X() + delta.Y() * forward.Y() + delta.Z() * forward.Z();
+            constexpr double hold_cone = .939692621; // 20 degrees.
+            if (!(depth > 0 && depth > std::hypot(delta.X(), delta.Y(), delta.Z()) * hold_cone))
+                return missed("held-casualty-out-of-view");
+            if (const auto visible = revive_line_of_sight(controller, held_target, eye))
+                return *visible ? held_target : missed("held-casualty-obscured");
+            if (look == held_target || focus == held_target) return held_target;
+        }
         double limit = 250.;
         if (live(look))
         {
@@ -1820,12 +1855,13 @@ namespace
             cancel_revive_hold();
             return;
         }
-        if (resident_revive_peer(pawn, casualty) != casualty)
+        std::string_view reason;
+        if (resident_revive_peer(pawn, casualty, &reason) != casualty)
         {
             // Let a transient stock trace miss settle. Finish only on a frame that sees the same casualty.
             if (now - resident.revive_last_focus >= std::chrono::milliseconds{150})
             {
-                revive_fixture_status("aim-lost");
+                revive_fixture_status(reason.empty() ? "aim-lost" : reason);
                 cancel_revive_hold();
             }
             return;

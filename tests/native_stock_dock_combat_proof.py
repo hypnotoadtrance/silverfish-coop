@@ -231,8 +231,10 @@ async def record_stock_ragdoll(shared, side, identity, fixture):
     return result
 
 
-async def approach(fixture, verb, pawn):
+async def approach(fixture, verb, pawn, *, allow_defeated=False):
     reply = await fixture_reply(fixture, 193, f"{verb}|{pawn}", retry=(b"dock_fixture_waiting_",))
+    if allow_defeated and reply == b"dock_fixture_worker_already_dead":
+        return None
     tag, *values = reply.decode("ascii").split("\t")
     assert tag == "stock-dock-approach" and len(values) == 3, reply
     point = tuple(map(float, values))
@@ -348,7 +350,11 @@ async def host_shotgun(shared, fixture, engine, host, identity, pawn, checkpoint
         contacts.append(contact)
         dead = not current["alive"]
         if not dead and index == 1:
-            position = await approach(fixture, "retreat", pawn)
+            position = await approach(fixture, "retreat", pawn, allow_defeated=True)
+            if position is None:
+                current = await wait_worker(fixture, lambda row: not row["alive"] and row["credit"] == "guest",
+                                            "a credited worker defeat while preparing the second shot")
+                dead = True
         record(shared, f"b-stock-dock-shotgun-{index}", identity, dead=dead, position=None if dead else position)
         last = current
         if dead:
