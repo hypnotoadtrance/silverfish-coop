@@ -96,24 +96,25 @@ namespace
         U::FWeakObjectPtr actor;
         std::optional<RestingPose> latest;
         Clock::time_point next_check{};
-        unsigned checks{};
+        unsigned retries{};
+        bool clear_motion{};
     };
     struct GuestPlacedProps
     {
         AuthoredProps index;
         U::FWeakObjectPtr server;
-        std::deque<GuestPlacedProp> bodies;
+        std::deque<std::shared_ptr<GuestPlacedProp>> bodies;
     } guest_placed;
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
     {
         U::FWeakObjectPtr viewer;
-        std::array<U::FWeakObjectPtr, guest_placed_per_observation> actors;
+        std::array<std::shared_ptr<GuestPlacedProp>, guest_placed_per_observation> bodies;
         std::size_t count{};
     };
     thread_local GuestRestWork guest_rest_work;
-    constexpr unsigned resting_pose_checks = 5;
-    constexpr auto resting_pose_check_period = std::chrono::milliseconds{250};
+    constexpr unsigned resting_pose_retries = 4;
+    constexpr auto resting_pose_retry_period = std::chrono::milliseconds{50};
     constexpr auto settled_pose_check_period = std::chrono::seconds{2};
     constexpr auto guest_placed_budget = std::chrono::microseconds{750};
 
@@ -443,7 +444,7 @@ namespace
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
     }
 
-    RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose)
+    RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose, bool clear_motion)
     {
         const U::FWeakObjectPtr lifetime{actor}, body{root};
         auto& [position, rotation] = pose;
@@ -475,9 +476,14 @@ namespace
         engine::Call sleep{root, STR("/Script/Engine.PrimitiveComponent:PutRigidBodyToSleep"), 1, bone};
         if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty())
             return RestingReplicaResult::sleep_unavailable;
-        silverfish::physics_body::VelocityWriter velocity{root};
-        if (!velocity.qualified()) return RestingReplicaResult::velocity_unavailable;
-        if (!velocity.apply({}, {})) return RestingReplicaResult::body_unavailable;
+        // Try the engine's sleep request first. Clear residual motion only
+        // if a later post-physics sample still finds the aligned body awake.
+        if (clear_motion)
+        {
+            silverfish::physics_body::VelocityWriter velocity{root};
+            if (!velocity.qualified()) return RestingReplicaResult::velocity_unavailable;
+            if (!velocity.apply({}, {})) return RestingReplicaResult::body_unavailable;
+        }
         if (lifetime.Get() != actor || body.Get() != root || object_field(actor, STR("RootComponent")) != root)
             return RestingReplicaResult::body_unavailable;
         sleep.copy_at(0, U::FName{});
@@ -485,25 +491,24 @@ namespace
         return RestingReplicaResult::sleep_requested;
     }
 
-    void check_guest_placed_prop(GuestPlacedProp& entry, U::AActor* actor, Clock::time_point now)
+    void check_guest_placed_prop(const std::shared_ptr<GuestPlacedProp>& entry, U::AActor* actor, Clock::time_point now)
     {
         const auto pose = flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt;
-        if (pose != entry.latest)
+        if (pose != entry->latest)
         {
-            entry.latest = pose;
-            entry.checks = pose ? resting_pose_checks : 0;
-            entry.next_check = now;
+            entry->latest = pose;
+            entry->retries = 0;
+            entry->clear_motion = false;
+            entry->next_check = now;
         }
-        if (!pose || now < entry.next_check || guest_rest_work.count >= guest_rest_work.actors.size()) return;
-        entry.next_check = now + (entry.checks ? resting_pose_check_period : settled_pose_check_period);
-        if (entry.checks) --entry.checks;
-        guest_rest_work.actors[guest_rest_work.count++] = actor;
+        if (pose && now >= entry->next_check && guest_rest_work.count < guest_rest_work.bodies.size())
+            guest_rest_work.bodies[guest_rest_work.count++] = entry;
     }
 }
 
 namespace silverfish::native_stock_prop_motion
 {
-    RestingReplicaResult settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    RestingReplicaResult settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor, bool clear_motion)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
             !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true)
@@ -511,7 +516,7 @@ namespace silverfish::native_stock_prop_motion
         auto* root = prop_root(actor, world, false);
         if (!unheld_replica(viewer, actor, root)) return RestingReplicaResult::ineligible;
         const auto pose = read_resting_pose(actor);
-        return pose ? apply_resting_pose(actor, root, *pose) : RestingReplicaResult::no_sleeping_pose;
+        return pose ? apply_resting_pose(actor, root, *pose, clear_motion) : RestingReplicaResult::no_sleeping_pose;
     }
 
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)
@@ -535,7 +540,7 @@ namespace silverfish::native_stock_prop_motion
             index.next_levels = now + std::chrono::milliseconds{250};
             if (discover_authored_props(snapshot.world, index))
                 std::erase_if(guest_placed.bodies, [&](const auto& entry) {
-                    auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+                    auto* actor = static_cast<U::AActor*>(entry->actor.Get());
                     return !live(actor) || std::ranges::none_of(index.levels, [&](const auto& level) {
                         return actor->GetLevel() == level.Get();
                     });
@@ -548,7 +553,7 @@ namespace silverfish::native_stock_prop_motion
             index.pending.pop_front();
             // Loaded actors can gain their replica role after the host opens
             // their channels. Requalify the role and root before any correction.
-            if (live(candidate.Get())) guest_placed.bodies.push_back({candidate});
+            if (live(candidate.Get())) guest_placed.bodies.push_back(std::make_shared<GuestPlacedProp>(candidate));
             if (Clock::now() >= cutoff) break;
         }
         guest_rest_work.viewer = snapshot.pawns.front().actor;
@@ -557,7 +562,7 @@ namespace silverfish::native_stock_prop_motion
         {
             auto entry = std::move(guest_placed.bodies.front());
             guest_placed.bodies.pop_front();
-            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            auto* actor = static_cast<U::AActor*>(entry->actor.Get());
             if (!live(actor)) continue;
             check_guest_placed_prop(entry, actor, now);
             guest_placed.bodies.push_back(std::move(entry));
@@ -585,7 +590,23 @@ namespace silverfish::native_stock_prop_motion
         // physics updates and any changes in custody have been processed.
         const auto cutoff = Clock::now() + guest_placed_budget;
         for (std::size_t i = 0; i < work.count && Clock::now() < cutoff; ++i)
-            (void)settle_placed_replica(world, viewer, work.actors[i].Get());
+        {
+            auto& entry = *work.bodies[i];
+            const auto result = settle_placed_replica(world, viewer, entry.actor.Get(), entry.clear_motion);
+            const bool pending = result == RestingReplicaResult::pose_corrected || result == RestingReplicaResult::sleep_requested;
+            if (pending && entry.retries < resting_pose_retries)
+            {
+                ++entry.retries;
+                entry.clear_motion = result == RestingReplicaResult::sleep_requested;
+                entry.next_check = Clock::now() + resting_pose_retry_period;
+            }
+            else
+            {
+                entry.retries = 0;
+                entry.clear_motion = false;
+                entry.next_check = Clock::now() + settled_pose_check_period;
+            }
+        }
     }
 
     void clear_ordinary_guest()

@@ -3174,6 +3174,20 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
                 failure.add_note(f"Could not diagnose the guest's resting prop: {capture_error!r}")
     assert effect[0] == "stock-host-prop-rest-observed" and int(effect[1]) > 0, effect
     assert settled_unheld["network"]["sleeping"] and settled_unheld["network"]["awake"] == 0, settled_unheld
+    # Let the initial checks expire and wake only the guest's aligned body.
+    await asyncio.sleep(2.25)
+    assert await fixture.action(94, "rest-wake") == b"stock-host-prop-woke"
+    started = time.monotonic()
+    resettled = await settled_stock_host_prop(
+        fixture, host=False, label="The aligned guest body after a late local wake",
+        accepts=lambda pose: pose["network"]["sleeping"] and pose["network"]["awake"] == 0
+        and stock_prop_pose_matches(pose, settled_unheld, distance=4, angle=4), timeout=5,
+    )
+    for key in ("location", "rotation"):
+        assert resettled["network"][key] == settled_unheld["network"][key], resettled
+    runtime.write_json(shared / "a-stock-host-prop-late-wake.json", {
+        **identity, "verified": True, "pose": resettled, "settled_ms": round((time.monotonic() - started) * 1000),
+    })
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-unheld.json", {
         **identity, "verified": True, "input": unheld["input"], "origin": origin, "pose": settled_unheld,

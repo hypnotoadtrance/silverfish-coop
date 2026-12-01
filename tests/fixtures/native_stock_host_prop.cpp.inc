@@ -163,7 +163,8 @@ namespace
         const bool rest_probe = !host && request.action == 94 &&
             (request.pawn == "rest-arm" || request.pawn == "rest-observe");
         const bool diagnose = !host && request.action == 94 && request.pawn == "rest-diagnose";
-        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && request.pawn != "local") ||
+        const bool wake = !host && request.action == 94 && request.pawn == "rest-wake";
+        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && !wake && request.pawn != "local") ||
             session::world_package(world) != host_prop_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
@@ -194,6 +195,20 @@ namespace
         const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
         if (rest_probe) return stock_host_prop_rest_probe(world, actor, request.pawn == "rest-arm");
+        if (wake)
+        {
+            namespace physics = silverfish::weather_reflection;
+            constexpr auto bone = sizeof(U::FName);
+            constexpr auto awake = STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake");
+            physics::Call method{mesh, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
+            if (*held_flag || owned || held_here || local_role->GetPropertyValueInContainer(actor) != 1 ||
+                !*movement || physics::read_bool(mesh, awake) != false ||
+                !method.param<U::FNameProperty>(STR("BoneName"), 0, bone) || method.target->GetReturnProperty())
+                return "stock_host_prop_fixture_wake_unavailable";
+            method.copy_at(0, U::FName{});
+            method.invoke(mesh);
+            return physics::read_bool(mesh, awake) == true ? "stock-host-prop-woke" : "stock_host_prop_fixture_wake_unverified";
+        }
         if (diagnose)
         {
             using silverfish::native_stock_prop_motion::RestingReplicaResult;
