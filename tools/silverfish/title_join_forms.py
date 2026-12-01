@@ -16,6 +16,7 @@ class TitleSteamJoin(Protocol):
     async def public_lobbies(self) -> tuple[PublicLobby, ...]: ...
     async def open_lobby(self, lobby: int) -> SteamRoute: ...
     async def take_invite(self) -> SteamRoute | None: ...
+    def route_available(self, route: SteamRoute) -> bool: ...
     async def cancel_title_route(self, route: SteamRoute) -> None: ...
 
 
@@ -115,6 +116,19 @@ class JoinForms:
             route, self._route = self._route, None
             await self._steam.cancel_title_route(route)
 
+    def _steam_route_closed(self):
+        return self._route is not None and not self._steam.route_available(self._route)
+
+    async def _recover_closed_lobby(self):
+        await self._cancel_steam_route()
+        self._settings.disarm_native()
+        self._settings.begin_native(self._offer)
+        self._catalogue = self._character = self._retry_creation = None
+        note = "This Steam lobby is no longer available."
+        if self._action == "steam-public":
+            return await self._search(note)
+        return self._show("join-steam-unavailable", "Join via Steam", (_BACK,), note=note, focus="back")
+
     def _show(self, name, heading, choices, *, fields=(), note="", focus=""):
         self._page = Page(name, heading, tuple(choices), fields=fields, note=note, focus=focus)
         return self._page
@@ -165,6 +179,8 @@ class JoinForms:
         self._settings.rebind_native(self._offer, generation, self._catalogue.import_id)
         self._offer = generation
         self._creator_active = False
+        if self._steam_route_closed():
+            return await self._recover_closed_lobby()
         if character is None:
             return self._catalogue_page(focus="new-character")
         return await self._create_character(attempt, character)
@@ -176,12 +192,16 @@ class JoinForms:
                 self._offer, self._catalogue.import_id, attempt, character
             )
         except _DraftError as error:
+            if self._steam_route_closed():
+                return await self._recover_closed_lobby()
             reason = str(error)
             if reason in {"catalog_unavailable", "catalog_invalid"}:
                 self._retry_creation = (attempt, character)
                 return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
                                             focus="retry-create")
             return self._catalogue_page("Could not create this character.", focus="new-character")
+        if self._steam_route_closed():
+            return await self._recover_closed_lobby()
         self._index = 0
         return self._catalogue_page()
 
@@ -196,7 +216,7 @@ class JoinForms:
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
                           focus=choices[0].key if choices else "refresh")
 
-    async def _search(self):
+    async def _search(self, note=""):
         self._lobbies = ()
         self._lobbies_expires = 0.0
         self._index = 0
@@ -205,7 +225,7 @@ class JoinForms:
         except (OSError, RuntimeError, ValueError):
             return self._lobby_page("Could not load public lobbies.")
         self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
-        return self._lobby_page("" if self._lobbies else "No public lobbies found.")
+        return self._lobby_page(note or ("" if self._lobbies else "No public lobbies found."))
 
     async def _open_lobby(self, key):
         row = next(row for row in self._lobbies if key == f"lobby-{row.lobby}")
@@ -216,9 +236,9 @@ class JoinForms:
         try:
             self._route = await self._steam.open_lobby(row.lobby)
         except SteamBuildMismatch:
-            return self._lobby_page("The lobby is running an incompatible build.")
+            return await self._search("The lobby is running an incompatible build.")
         except (OSError, RuntimeError, ValueError):
-            return self._lobby_page("Could not join this Steam lobby.")
+            return await self._search("Could not join this Steam lobby.")
         return await self._connect()
 
     async def _connect(self, password=""):
@@ -228,19 +248,23 @@ class JoinForms:
         self._catalogue = None
         try:
             self._catalogue = await self._settings.connect_native(self._offer, address, port, password, fingerprint)
-        except direct_ip.HostTrustRequired as trust:
-            if route:
-                return self._retry("Could not verify this Steam lobby's identity.")
-            self._fingerprint = trust.fingerprint
-            heading = "Host identity changed" if trust.changed else "Trust this host?"
-            note = f"Only continue if you expect this host. Fingerprint {trust.fingerprint}"
-            return self._show("join-trust", heading, (Choice("trust", "Trust and connect"), _BACK),
-                              note=note, focus="back")
-        except _DraftError as error:
+        except (direct_ip.HostTrustRequired, _DraftError) as error:
+            if self._steam_route_closed():
+                return await self._recover_closed_lobby()
+            if isinstance(error, direct_ip.HostTrustRequired):
+                if route:
+                    return self._retry("Could not verify this Steam lobby's identity.")
+                self._fingerprint = error.fingerprint
+                heading = "Host identity changed" if error.changed else "Trust this host?"
+                note = f"Only continue if you expect this host. Fingerprint {error.fingerprint}"
+                return self._show("join-trust", heading, (Choice("trust", "Trust and connect"), _BACK),
+                                  note=note, focus="back")
             reason = str(error)
             if reason in _PASSWORD_FAILURES:
                 return self._password(_PASSWORD_FAILURES[reason])
             return self._retry(_FAILURES.get(reason, "Could not retrieve the character catalogue."))
+        if self._steam_route_closed():
+            return await self._recover_closed_lobby()
         self._index = 0
         return self._catalogue_page()
 
@@ -268,6 +292,8 @@ class JoinForms:
         screen = self._page.name
         if key == "back":
             return await self._back(screen)
+        if self._steam_route_closed():
+            return await self._recover_closed_lobby()
         if key in {"previous", "next"}:
             self._index += -1 if key == "previous" else 1
             return self._lobby_page() if screen == "join-steam-public" else self._catalogue_page()

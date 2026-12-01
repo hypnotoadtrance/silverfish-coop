@@ -163,6 +163,10 @@ class _TitleSteamJoin:
             lobby = self._ready_invite()
             return None if lobby is None else await self._join(lobby)
 
+    def route_available(self, route: SteamRoute) -> bool:
+        session = self._session
+        return not session.pump.done() and session._route_for(route.host, route.port) is route
+
     async def cancel_title_route(self, route: SteamRoute) -> None:
         session = self._session
         async with session._lock:

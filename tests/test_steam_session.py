@@ -18,11 +18,11 @@ from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_ENTER, _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST,
-    _HEADER, _MAGIC,
+    _HEADER, _MAGIC, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_join_forms import JoinForms
-from tools.silverfish.title_join_settings import TitleJoinSettings
+from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
 from tools.silverfish.travel import OBSERVATORY
 
@@ -495,6 +495,47 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(guest.transport.lobby, LOBBY)
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        settings = Mock(spec=TitleJoinSettings)
+        character = "b" * 32
+        settings.connect_native = AsyncMock(
+            return_value=NativeJoinCatalog("c" * 32, ((character, "Public Scout"),), None, "")
+        )
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        lobby_key = f"lobby-{LOBBY}"
+        listing = await forms.open("steam-public")
+        self.assertEqual(listing.focus, lobby_key)
+        marker = self.platform.metadata[_PUBLIC_KEY]
+
+        def close_during_join(lobby):
+            del self.platform.metadata[_PUBLIC_KEY]
+            guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", lobby, 0, 0, 2), 26))
+            return 26
+
+        with patch.object(guest_api, "join_lobby", side_effect=close_during_join):
+            unavailable = await forms.handle(lobby_key, {})
+        self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
+        self.assertNotIn(lobby_key, {item.key for item in unavailable.choices})
+        self.assertIsNone(guest.transport.lobby)
+        settings.connect_native.assert_not_awaited()
+
+        self.platform.metadata[_PUBLIC_KEY] = marker
+        await forms.handle("refresh", {})
+        catalogue = await forms.handle(lobby_key, {})
+        self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
+        self.assertEqual((await forms.handle(f"character-{character}", {})).name, "join-confirm")
+        guest.transport.leave()
+        del self.platform.metadata[_PUBLIC_KEY]
+        unavailable = await forms.handle("confirm", {})
+        self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
+        self.assertIsNone(guest._route)
+        settings.disarm_native.assert_called_once_with()
+        settings.connect_native.assert_awaited_once()
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
         host_api, host, host_bridge = await self.start(HOST)
