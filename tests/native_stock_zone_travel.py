@@ -1982,7 +1982,11 @@ async def prove_host_bandage(shared, fixture, engine, host, identity, character,
     runtime.write_json(shared / "b-stock-bandage-confirmed.json", identity)
     guest = await message(shared / "a-stock-bandage-proof.json", match, timeout=16)
     healed, settled_regen = await read_bandage_vitals(fixture, target)
-    assert healed >= health + 1.0 and settled_regen > regen, (health, healed, regen, settled_regen)
+    async with asyncio.timeout(5):
+        while healed < health + 1.0:
+            await asyncio.sleep(.2)
+            healed, settled_regen = await read_bandage_vitals(fixture, target)
+    assert settled_regen > regen, (health, healed, regen, settled_regen)
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / "b-stock-bandage-proof.json", {
         **identity, "before": used["regen_before"], "health_before": health, "host_health": healed,

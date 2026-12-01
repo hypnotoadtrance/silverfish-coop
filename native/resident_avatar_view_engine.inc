@@ -176,6 +176,16 @@
         return call.name(STR("InSocketName"), name) && call.bool_result();
     }
 
+    bool attach_component(U::UObject* child, U::UObject* parent, U::FName socket,
+        std::uint8_t location_rule = 2, std::uint8_t rotation_rule = 2, std::uint8_t scale_rule = 0)
+    {
+        Call attach{child, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
+        return attach.object(STR("Parent"), parent) && attach.name(STR("SocketName"), socket) &&
+            attach.byte(STR("LocationRule"), location_rule) && attach.byte(STR("RotationRule"), rotation_rule) &&
+            attach.byte(STR("ScaleRule"), scale_rule) && attach.boolean(STR("bWeldSimulatedBodies"), false) &&
+            attach.bool_result() && reflect::object_field(child, STR("AttachParent")) == parent;
+    }
+
     U::UObject* bind_component(U::AActor* pawn, U::UObject* parent, const U::TCHAR* kind, U::FName socket)
     {
         auto* type = reflect::find<U::UClass>(kind);
@@ -203,12 +213,7 @@
         if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) || !mobility.run() ||
             (kind != scene_class && !visibility(child, false)) || !finish.run())
             return fail();
-        Call attach{child, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
-        if (!attach.object(STR("Parent"), parent) || !attach.name(STR("SocketName"), socket) ||
-            !attach.byte(STR("LocationRule"), 2) || !attach.byte(STR("RotationRule"), 2) ||
-            !attach.byte(STR("ScaleRule"), 0) || !attach.boolean(STR("bWeldSimulatedBodies"), false) ||
-            !attach.bool_result() || reflect::object_field(child, STR("AttachParent")) != parent)
-            return fail();
+        if (!attach_component(child, parent, socket)) return fail();
         return child;
     }
 
@@ -245,21 +250,18 @@
             field->GetStruct().Get() == reflect::find<U::UScriptStruct>(type) ? field->ContainerPtrToValuePtr<Value>(component) : nullptr;
     }
 
-    Vector rotate_vector(const Vector& vector, const Vector& axis, double w)
+    Vector rotate(const Vector& vector, const Vector& rotation, bool inverse = false)
     {
+        const auto q = U::FRotator{rotation[0], rotation[1], rotation[2]}.Quaternion();
+        const double sign = inverse ? -1. : 1.;
+        const Vector axis{q.GetX() * sign, q.GetY() * sign, q.GetZ() * sign};
         const auto cross = [](const Vector& a, const Vector& b) {
             return Vector{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
         };
         const auto t = cross(axis, vector);
         const auto u = cross(axis, t);
-        return {vector[0] + 2*(w*t[0] + u[0]), vector[1] + 2*(w*t[1] + u[1]), vector[2] + 2*(w*t[2] + u[2])};
-    }
-
-    Vector rotate(const Vector& vector, const Vector& rotation, bool inverse = false)
-    {
-        const auto q = U::FRotator{rotation[0], rotation[1], rotation[2]}.Quaternion();
-        const double sign = inverse ? -1. : 1.;
-        return rotate_vector(vector, {q.GetX() * sign, q.GetY() * sign, q.GetZ() * sign}, q.GetW());
+        return {vector[0] + 2*(q.GetW()*t[0] + u[0]),
+            vector[1] + 2*(q.GetW()*t[1] + u[1]), vector[2] + 2*(q.GetW()*t[2] + u[2])};
     }
 
     std::optional<Transform> socket_transform(U::UObject* component, U::FName socket, std::uint8_t space)
@@ -267,27 +269,6 @@
         Call query{component, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
         if (!query.name(STR("InSocketName"), socket) || !query.byte(STR("TransformSpace"), space)) return {};
         return query.structure_result<Transform>(transform_type);
-    }
-
-    std::optional<Vector> head_mesh_offset(U::UObject* body, U::FName bone, U::FName helmet)
-    {
-        Call location{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
-        if (!location.name(STR("InSocketName"), bone)) return {};
-        const auto neck = location.structure_result<Vector>(vector_type);
-        const auto origin = socket_transform(body, helmet, 0);
-        if (!neck || !origin) return {};
-        const Vector scale{origin->Scale3D.X, origin->Scale3D.Y, origin->Scale3D.Z};
-        if (!std::ranges::all_of(scale, [](double value) { return std::isfinite(value) && std::abs(value) > .000001; }))
-            return {};
-        const Vector displacement{origin->Translation.X - (*neck)[0], origin->Translation.Y - (*neck)[1],
-            origin->Translation.Z - (*neck)[2]};
-        if (!std::ranges::all_of(displacement, [](double value) { return std::isfinite(value) && std::abs(value) < 50.; }))
-            return {};
-        const auto& q = origin->Rotation;
-        auto offset = rotate_vector(displacement, {-q.X, -q.Y, -q.Z}, q.W);
-        for (std::size_t i = 0; i < offset.size(); ++i) offset[i] /= scale[i];
-        return std::ranges::all_of(offset, [](double value) { return std::isfinite(value) && std::abs(value) < 5000.; }) ?
-            std::optional{offset} : std::nullopt;
     }
 
     bool center_body(U::AActor* pawn, U::UObject* anchor, U::UObject* body)

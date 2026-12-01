@@ -392,18 +392,23 @@ namespace
     {
         const U::FName helmet{STR("HelmetSocket"), U::FNAME_Find};
         if (helmet.IsNone() || !has_socket(body, helmet)) return false;
+        auto* head = entry.head.Get();
+        auto* old_pivot = entry.head_pivot.Get();
+        if (head && old_pivot && reflect::object_field(head, STR("AttachParent")) == old_pivot)
+            attach_component(head, body, helmet);
+        if (!set_part(entry.head, pawn, body, helmet, mesh, false)) return false;
+        head = entry.head.Get();
+        destroy(entry.head_pivot, pawn);
+
         const U::FName neck{STR("Head"), U::FNAME_Find};
         Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
         if (!neck.IsNone() && index.name(STR("BoneName"), neck) && index.int_result() >= 0)
         {
-            if (const auto offset = head_mesh_offset(body, neck, helmet))
-            {
-                auto* pivot = entry.head_pivot.Get();
-                if (!pivot) entry.head_pivot = pivot = bind_component(pawn, body, scene_class, neck);
-                // The mesh is authored at HelmetSocket. Aim rotates its offset around the animated neck.
-                if (pivot && set_part(entry.head, pawn, pivot, U::FName{}, mesh, false) &&
-                    set_relative(entry.head.Get(), *offset)) return true;
-            }
+            auto* pivot = bind_component(pawn, body, scene_class, helmet);
+            entry.head_pivot = pivot;
+            // UE computes the mesh's authored offset when we reparent it to the neck.
+            if (pivot && attach_component(pivot, body, neck, 2, 1, 0) &&
+                attach_component(head, pivot, U::FName{}, 1, 1, 1)) return true;
         }
         const bool attached = set_part(entry.head, pawn, body, helmet, mesh, false);
         destroy(entry.head_pivot, pawn);
