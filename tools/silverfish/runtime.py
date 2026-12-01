@@ -5105,12 +5105,7 @@ class Bridge:
         header = request.encode("utf-8")
         barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE,
                                 native_resident_sewer.SETTLE)
-        if action == native_stock_quest_journal.PROJECT and catalog_body is not None:
-            if (self.local_bridge is None or len(arguments) != 3 or arguments[2] != "body"
-                    or not native_stock_quest_journal.valid_body(catalog_body)):
-                raise ValueError("Invalid native quest journal body")
-            limits = None
-        elif barter_view:
+        if barter_view:
             body_limit = native_resident_sewer.MAX_BODY if action == native_resident_sewer.SETTLE else native_resident_barter_guest.MAX_BODY
             if (self.local_bridge is None or not isinstance(catalog_body, bytes)
                     or not 0 < len(catalog_body) <= body_limit
@@ -5155,6 +5150,10 @@ class Bridge:
                     or catalog_body and (not catalog_body.endswith(b"\n") or not _GUEST_UI_BYTES.fullmatch(catalog_body))):
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
+        elif action == native_stock_quest_journal.PROJECT and catalog_body is not None:
+            if (self.local_bridge is None or len(arguments) != 3 or arguments[2] != "body"
+                    or not native_stock_quest_journal.valid_body(catalog_body)):
+                raise ValueError("Invalid native quest journal body")
         elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS and action != MATRIX_STOCK:
             raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:

@@ -126,6 +126,24 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                         catalog_body=(payload + "\n").encode("ascii"))
         self.assertEqual(client.bridge.command.await_args_list, [expected, expected])
 
+    async def test_bridge_dispatches_journal_catalog_in_memory(self):
+        body = b"Jmr_CrossRoads|1|3\n"
+
+        async def reply(payload, timeout):
+            header, catalog = payload.split(b"\n", 1)
+            nonce, *fields = header.decode("ascii").split("\t")
+            self.assertEqual(fields, [journal.PROJECT, VISIT, OBSERVATORY, "body"])
+            self.assertEqual(catalog, body)
+            return projected(QUESTS[0], nonce=nonce)
+
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
+        response = await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "body", catalog_body=body)
+        self.assertEqual(response[journal.KEY]["rows"], {"Jmr_CrossRoads": [1, 3]})
+        with self.assertRaisesRegex(ValueError, "Invalid native quest journal body"):
+            await bridge.command(journal.PROJECT, VISIT, OBSERVATORY, "different-marker", catalog_body=body)
+        bridge.local_bridge.command.assert_awaited_once()
+
     async def test_guest_applies_once_per_current_visit_and_ignores_stale_host_frame(self):
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [1, 3]}}
         scope = Mock(return_value=(NONCE, VISIT, OBSERVATORY, "a" * 32))
