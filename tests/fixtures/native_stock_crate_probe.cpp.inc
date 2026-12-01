@@ -505,7 +505,7 @@ namespace
             return std::string(silverfish::stock_door_fixture::press(pawn, box, *center, stock_crate_flag));
         if (!host || extra == target.npos) return "stock-trunk-press-unavailable";
         const auto argument = target.substr(extra + 1);
-        if (verb == "trunk-stage" || (verb == "trunk-stage-host" && side_access))
+        if (verb == "trunk-stage")
         {
             const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
             if (same_stage || !roster.roster || roster.roster->guests.size() != 1 ||
@@ -524,12 +524,9 @@ namespace
             stock_trunk_approach = {world, seat.driver, pawn, peer.pawn, peer.connection,
                 pawn->K2_GetActorLocation(), peer.pawn->K2_GetActorLocation(),
                 pawn->K2_GetActorRotation(), peer.pawn->K2_GetActorRotation()};
-            if (verb == "trunk-stage")
-            {
-                const auto staged = stock_crate_approach(peer.pawn, pawn, crate, box, *center, false, {}, {}, side_access);
-                if (staged != "stock_crate_approach_positioned") return staged;
-                if (!stock_fixture_publish_guest_pose(seat, peer.pawn)) return "stock-trunk-guest-position-unavailable";
-            }
+            const auto staged = stock_crate_approach(peer.pawn, pawn, crate, box, *center, false, {}, {}, side_access);
+            if (staged != "stock_crate_approach_positioned") return staged;
+            if (!stock_fixture_publish_guest_pose(seat, peer.pawn)) return "stock-trunk-guest-position-unavailable";
             const auto position = peer.pawn->K2_GetActorLocation();
             const auto origin = stock_trunk_approach.guest_position;
             return std::format("stock-trunk-staged\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}\t{:.6f}",
