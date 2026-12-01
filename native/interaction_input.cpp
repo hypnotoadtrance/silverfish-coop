@@ -4156,12 +4156,15 @@ namespace silverfish::native_interaction_input
             subsystem->ProcessEvent(function, &action);
             return true;
         }
-        auto* raw = input<Unreal::FStructProperty>(function, STR("RawValue"), 8);
-        auto* modifiers = input<Unreal::FArrayProperty>(function, STR("Modifiers"), 0x28);
-        auto* triggers = input<Unreal::FArrayProperty>(function, STR("Triggers"), 0x38);
+        auto* raw = field<Unreal::FStructProperty>(function, STR("RawValue"));
+        auto* modifiers = field<Unreal::FArrayProperty>(function, STR("Modifiers"));
+        auto* triggers = field<Unreal::FArrayProperty>(function, STR("Triggers"));
         ValueFactory factory;
         if (function->GetNumParms() != 4 || function->GetParmsSize() != 0x48 || !raw || raw->GetSize() != 0x20 ||
-            !modifiers || !triggers || !factory.bind(action, raw->GetStruct().Get())) return false;
+            !raw->HasAnyPropertyFlags(Unreal::CPF_Parm) || raw->GetOffset_Internal() != 8 ||
+            !modifiers || modifiers->GetOffset_Internal() != 0x28 ||
+            !triggers || triggers->GetOffset_Internal() != 0x38 ||
+            !factory.bind(action, raw->GetStruct().Get(), 1)) return false;
         alignas(std::max_align_t) std::array<std::byte, 0x40> generated{};
         alignas(std::max_align_t) std::array<std::byte, 0x48> arguments{};
         StructParameter made(factory.output, generated.data());
