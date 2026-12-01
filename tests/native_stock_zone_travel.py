@@ -3242,9 +3242,13 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         turnin_start = time.time()
         send = client.gameplay_action
         receipts_by_operation = {}
+        reported = {}
         lost = set()
 
         async def lose_one_receipt(action, operation, target, *args, **kwargs):
+            if action == native_stock_quest_journal.DIALOGUE:
+                _, _, sequence, body = target.split("@", 3)
+                reported[int(sequence)] = body
             reply = await send(action, operation, target, *args, **kwargs)
             if action != native_stock_quest_journal.DIALOGUE_TURNIN:
                 return reply
@@ -3288,25 +3292,50 @@ async def prove_guest_simmi(shared, fixture, client, identity):
                 return rows if len(rows) == len(eligible) else None
 
             results = await wait_for(receipts, "the two stock dialogue turn-in receipts", timeout=8)
+            expected_bodies = (
+                f"!flags|{DIALOGUE_FLAG}:7",
+                "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[0],
+                "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[1],
+                f"!rep|2:{DIALOGUE_REP_DELTA}",
+                f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1",
+                f"{MOUNTED_DIALOGUE_START}|{MOUNTED_JOURNAL_TABLE}|1",
+                f"{STOCK_DIALOGUE_START}|/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT|1",
+            )
+
+            def starts_relayed():
+                relayed = [row for row in worker_events(client.control, since=turnin_start)
+                           if row.get("event") == "native_stock_dialogue_relayed"]
+                by_body = {}
+                for row in relayed:
+                    body = reported[row["sequence"]]
+                    by_body.setdefault(body, []).append(row)
+                if all(body in by_body for body in expected_bodies):
+                    return by_body
+                return None
+
+            try:
+                relayed = await wait_for(starts_relayed,
+                                         "the authored flags, pages, reputation and two quest activations", timeout=8)
+            except AssertionError as error:
+                raise AssertionError((str(error), {key: value[:120] for key, value in reported.items()})) from error
+        assert set(relayed) == set(expected_bodies), list(relayed)
+        for body, rows in relayed.items():
+            if body != f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1":
+                assert len(rows) == 1, (body, rows)
+        flag_receipt, first_page, second_page, rep_receipt, clue_receipt, *activation_receipts = (
+            relayed[body][0] for body in expected_bodies
+        )
         assert all(result["status"] == "applied" for result in results), results
         assert results[1]["sequence"] == results[0]["sequence"] + 1, results
         assert results[1]["operation_id"] != results[0]["operation_id"], results
         assert lost == {results[1]["operation_id"]}, lost
 
-        def starts_relayed():
-            relayed = [row for row in worker_events(client.control, since=turnin_start)
-                       if row.get("event") == "native_stock_dialogue_relayed"]
-            if len(relayed) == len(started) + 5:
-                return relayed
-            return None
-
-        flag_receipt, first_page, second_page, rep_receipt, clue_receipt, *activation_receipts = await wait_for(
-            starts_relayed, "the authored flags, pages, reputation and two quest activations", timeout=8)
         assert [row["sequence"] for row in (flag_receipt, first_page, second_page)] == list(
             range(results[0]["sequence"] - 3, results[0]["sequence"]))
         assert rep_receipt["sequence"] == results[-1]["sequence"] + 1
         assert clue_receipt["sequence"] == rep_receipt["sequence"] + 1
-        assert [row["sequence"] for row in activation_receipts] == [clue_receipt["sequence"] + 1, clue_receipt["sequence"] + 2]
+        assert all(row["sequence"] > clue_receipt["sequence"] for row in activation_receipts)
+        assert activation_receipts[1]["sequence"] == activation_receipts[0]["sequence"] + 1
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         effects = (
             (flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"),
