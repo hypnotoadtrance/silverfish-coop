@@ -1734,9 +1734,11 @@ namespace
         if (!live(camera) || reflected::owner(camera) != pawn) return missed("camera-unavailable");
         reflected::Call view{camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(Vector)};
         reflected::Call facing{camera, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1, sizeof(Vector)};
-        constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
-        if (!view.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type) ||
-            !facing.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type)) return missed("camera-schema");
+        auto* vector_type = reflected::find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+        auto* location = view.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Vector), true);
+        auto* direction = facing.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Vector), true);
+        if (!vector_type || !location || location->GetStruct().Get() != vector_type ||
+            !direction || direction->GetStruct().Get() != vector_type) return missed("camera-schema");
         view.invoke(camera);
         facing.invoke(camera);
         Vector eye, forward;
