@@ -278,9 +278,9 @@ class QualifiedRuntimeDepartureTests(unittest.TestCase):
         host.disconnected(guest["guest_id"])
         self.assertEqual(host.admit(replacement), parked)
         host.last_game = snapshot(4, second)
-        self.assertEqual(host.members.observe(host.last_game).reason, "known_connection_missing")
-        self.assertEqual(host.members.forget_departed(guest["guest_id"], host.last_game).state, "released")
+        self.assertEqual(host.members.observe(host.last_game).state, "idle")
         self.assertIsNone(member.binding)
+        self.assertTrue(host.enrollment.departure_current(member.guest_id, member.character_id, host.last_game))
         self.assertTrue(member.in_grace(time.monotonic()))
 
         host.last_seen = time.monotonic() - 10

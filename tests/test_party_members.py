@@ -191,6 +191,48 @@ class PartyMembersTests(unittest.TestCase):
         self.assertEqual(self.party.expire(after_departure), (first.member,))
         self.assertIs(self.party.get(second.member.guest_id), second.member)
 
+    def test_departure_during_reconnect_grace_keeps_another_guest_enrollment(self):
+        first, second = self.enroll_two()
+        third = self.admit(self.third, snapshot(3, self.one, self.two))
+        lease = first.member.lease_id
+        second_binding = second.member.binding
+        self.party.disconnect(first.member.guest_id)
+        self.now += 8
+        incoming = connection(3)
+        settled = snapshot(4, self.two, incoming)
+
+        enrolled = self.party.observe(settled)
+
+        self.assertEqual((enrolled.state, enrolled.reservation), ("bound", third.enrollment.reservation))
+        self.assertEqual(enrolled.assignment.connection_id, "c3")
+        self.assertEqual(second.member.binding, second_binding)
+        self.assertIsNone(first.member.binding)
+        self.assertEqual(first.member.lease_id, lease)
+        self.assertTrue(self.party.enrollment.departure_current(first.member.guest_id, first.member.character_id, settled))
+        self.assertEqual(self.party.expire(settled), ())
+
+        returned = self.admit(self.first, settled)
+        self.assertTrue(returned.resumed)
+        self.assertEqual(returned.member.lease_id, lease)
+        rebound = self.party.observe(snapshot(5, self.two, incoming, connection(4)))
+        self.assertEqual((rebound.state, rebound.assignment.connection_id), ("bound", "c4"))
+        self.assertEqual(second.member.binding, second_binding)
+
+    def test_reused_controller_does_not_count_as_a_disconnected_seat_departure(self):
+        first = self.enroll_first()
+        second = self.admit(self.second, snapshot(2, self.one))
+        binding = first.member.binding
+        self.party.disconnect(first.member.guest_id)
+        reused = dict(self.two, controller=self.one["controller"])
+        changed = snapshot(3, reused)
+
+        result = self.party.observe(changed)
+
+        self.assertEqual((result.state, result.reason), ("aborted", "known_connection_missing"))
+        self.assertEqual(result.reservation, second.enrollment.reservation)
+        self.assertEqual(first.member.binding, binding)
+        self.assertFalse(self.party.enrollment.departure_current(first.member.guest_id, first.member.character_id, changed))
+
     def test_unbound_expired_guest_waits_for_stock_handshake_to_leave(self):
         first = self.admit(self.first, snapshot(1))
         joining = dict(self.one, state="joining", pawn=None)

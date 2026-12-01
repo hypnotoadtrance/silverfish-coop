@@ -234,15 +234,14 @@ class RosterEnrollment:
         self._departures.pop(guest_id, None)
         return EnrollmentResult("reserved", "ready_for_relay", reservation)
 
-    def observe(self, game: dict | None, *, expired_guests: frozenset[str] = frozenset()) -> EnrollmentResult:
-        """Bind only the sole new ready connection with the original baseline intact."""
+    def observe(self, game: dict | None, *, disconnected_guests: frozenset[str] = frozenset()) -> EnrollmentResult:
+        """Bind the sole new connection after accounting for verified departures."""
         current = self._current(game)
         if isinstance(current, EnrollmentResult):
             return current
-        for guest_id in expired_guests:
-            binding = self._assignments.get(guest_id)
-            if binding and binding.connection_id not in current.connections:
-                del self._assignments[guest_id]
+        for guest_id in disconnected_guests:
+            if binding := self._assignments.get(guest_id):
+                self._retire_absent(binding, current)
         pending = self._pending
         known, problem = self._baseline(current)
         if problem:
@@ -294,11 +293,23 @@ class RosterEnrollment:
         binding = self._assignments.get(guest_id)
         if binding is None:
             return EnrollmentResult("blocked", "unknown_guest")
-        if binding.connection_id in current.connections:
+        if not self._retire_absent(binding, current):
             return EnrollmentResult("blocked", "connection_still_present")
-        del self._assignments[guest_id]
-        self._departures[guest_id] = _Departure(binding, current.sequence, current.map)
         return EnrollmentResult("released", "connection_departed", assignment=binding)
+
+    @staticmethod
+    def _identity_present(binding: Assignment, current: _Census) -> bool:
+        return binding.connection_id in current.connections or any(
+            row.name == binding.connection or row.controller == binding.controller or row.pawn == binding.pawn
+            for row in current.connections.values()
+        )
+
+    def _retire_absent(self, binding: Assignment, current: _Census) -> bool:
+        if self._identity_present(binding, current):
+            return False
+        del self._assignments[binding.guest_id]
+        self._departures[binding.guest_id] = _Departure(binding, current.sequence, current.map)
+        return True
 
     def departure_current(self, guest_id: str, character_id: str, game: dict | None) -> bool:
         """Require a qualified current census on the same driver as the departed pawn."""
@@ -314,9 +325,7 @@ class RosterEnrollment:
                 or (current.driver, current.map, character_id) != (binding.driver, departure.map, binding.character_id)):
             return False
         known, problem = self._baseline(current)
-        return (not problem and current.connections.keys() == known and binding.connection_id not in known
-                and not any(row.name == binding.connection or row.controller == binding.controller or row.pawn == binding.pawn
-                            for row in current.connections.values()))
+        return not problem and current.connections.keys() == known and not self._identity_present(binding, current)
 
     def clear_departure(self, guest_id: str) -> None:
         self._departures.pop(guest_id, None)

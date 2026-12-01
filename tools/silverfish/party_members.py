@@ -241,7 +241,10 @@ class PartyMembers:
         return result
 
     def observe(self, game: dict | None) -> EnrollmentResult:
-        result = self.enrollment.observe(game, expired_guests=frozenset(member.guest_id for member in self.expired()))
+        # A disconnected seat can disappear while an independent guest is still joining.
+        # Keep its reserved lease and settle its departure against the same qualified census.
+        disconnected = frozenset(member.guest_id for member in self.members if member.disconnected_at is not None)
+        result = self.enrollment.observe(game, disconnected_guests=disconnected)
         self._sync_bindings()
         if result.state in ("idle", "bound", "pending"):
             self._last_census = _census(game)

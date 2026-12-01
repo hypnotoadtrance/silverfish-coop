@@ -17,6 +17,7 @@ from tools.silverfish import (
 )
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
+from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
     _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _MAGIC, _PUBLIC_KEY,
@@ -27,6 +28,7 @@ from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSet
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
 from tools.silverfish.travel import OBSERVATORY
 
+from tests.test_party_members import connection as native_connection, snapshot as native_census
 from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, VERSION, Platform
 from tests.test_title_handoff import ready as stock_title
 
@@ -497,7 +499,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
 
-    async def test_catalogue_reopens_after_a_guest_transport_disappears(self):
+    async def test_guest_transport_loss_reopens_catalogue_and_admits_a_fresh_runtime(self):
         self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 3.5))
         _, host, _ = await self.start(HOST, native_title=True)
         _, guest, mailbox = await self.start(GUEST, native_title=True)
@@ -506,10 +508,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         campaign = self.directory / "campaign"
         store = self.enterContext(CampaignStore(campaign))
         control = self.enterContext(Control(self.directory / "host-run", resident=True))
-        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
-                                 native_backend=None, native_events=False, native_guest=False)
-        authority.last_game = {"state": "hosting", "map": OBSERVATORY}
-        authority.last_seen = time.monotonic()
+        authority = MultiHost(store, control, BUILD, identity, "127.0.0.1", 0, False, None, max_guests=3,
+                              native_backend="cpp", native_events=True, native_guest=True, verify_native_roster=True,
+                              persist_native_guest=True, native_profile=object())
+        authority.observe_host_frame(native_census(1, map_name=OBSERVATORY))
         enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
                                           steam_profile=host.transport.peer_profile)
         server = await link.start_host(
@@ -517,6 +519,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             authority.admit, authority.disconnected, on_request=authority.guest_request, enroll=enrollment,
         )
         self.addAsyncCleanup(server.close)
+        authority.relay = server
         gameplay = await link.start_client()
         self.addAsyncCleanup(gameplay.close)
         settings = TitleJoinSettings(self.directory, mailbox, direct_profile=mailbox,
@@ -538,6 +541,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 player = service.Client(Mock(), gameplay, invite, Mock(), allowed_maps=frozenset({OBSERVATORY}))
                 self.assertEqual((await player.connect())["character_id"], character)
                 self.assertTrue(server.connected(guest_id))
+                authority.observe_host_frame(native_census(2, native_connection(1), map_name=OBSERVATORY))
+                original = authority.members.observe(authority.last_game).assignment
+                authority.members.mark_ready(guest_id, original)
+                lease_id = authority.members.get(guest_id).lease_id
+                previous_endpoint = server.guest_endpoint(guest_id)
                 revision = store.status()["revision"]
                 lost = gameplay._protocol
                 self.enterContext(patch.object(lost, "datagram_received", return_value=None))
@@ -552,6 +560,36 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 reserved, = store.status()["leases"]
                 self.assertEqual((reserved["character_id"], reserved["state"]), (character, "reserved"))
                 self.assertEqual((host.transport.lobby, guest.transport.lobby), (LOBBY, LOBBY))
+
+                replacement = await link.start_client()
+                self.addAsyncCleanup(replacement.close)
+                self.assertNotEqual(replacement.runtime_id, gameplay.runtime_id)
+                selected = settings.resolve(generation, opened.import_id, character).session(character)
+                returning = service.Client(Mock(), replacement, selected, Mock(), allowed_maps=frozenset({OBSERVATORY}))
+                join = asyncio.create_task(returning.connect(queue=True))
+                try:
+                    await self.ready(lambda: guest_id in authority.guest_runtime_replacements)
+                    self.assertFalse(join.done())
+                    self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
+
+                    authority.observe_host_frame(native_census(3, map_name=OBSERVATORY))
+                    self.assertEqual(authority.members.observe(authority.last_game).state, "idle")
+                    result = await asyncio.wait_for(join, 6)
+                finally:
+                    if not join.done():
+                        join.cancel()
+                        await asyncio.gather(join, return_exceptions=True)
+                self.assertEqual((result["character_id"], result["resumed"], returning.host_session),
+                                 (character, True, control.generation))
+                self.assertEqual(authority.members.get(guest_id).lease_id, lease_id)
+                self.assertNotEqual(server.guest_endpoint(guest_id), previous_endpoint)
+                self.assertTrue(server.connected(guest_id))
+                authority.observe_host_frame(native_census(4, native_connection(2), map_name=OBSERVATORY))
+                rebound = authority.members.observe(authority.last_game).assignment
+                self.assertEqual((rebound.character_id, rebound.connection_id), (character, "c2"))
+                self.assertNotEqual(rebound.pawn, original.pawn)
+                self.assertEqual(store.status()["revision"], revision)
+                self.assertFalse(authority.stopping)
 
     async def test_public_lobby_reopens_the_same_campaign_after_a_host_interruption(self):
         host_api, host, _ = await self.start(HOST, native_title=True)
