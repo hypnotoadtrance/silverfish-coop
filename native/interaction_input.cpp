@@ -2149,7 +2149,7 @@ namespace
                 live(pawn) && pawn->HasAnyFlags(Unreal::RF_WasLoaded) &&
                 function == find<Unreal::UFunction>(STR("/Script/Engine.Actor:OnRep_ReplicatedMovement")) &&
                 Clock::now() < binding.expires && live_scope(binding) && resident_visit_matches())
-                silverfish::native_stock_prop_motion::settle_placed_replica(
+                silverfish::native_stock_prop_motion::note_guest_prop_movement(
                     static_cast<Unreal::UWorld*>(binding.world.Get()), binding.pawn.Get(), pawn);
             return;
         }

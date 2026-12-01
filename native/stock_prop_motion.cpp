@@ -25,6 +25,7 @@
 #include <deque>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -491,9 +492,9 @@ namespace
         return RestingReplicaResult::sleep_requested;
     }
 
-    void check_guest_placed_prop(const std::shared_ptr<GuestPlacedProp>& entry, U::AActor* actor, Clock::time_point now)
+    void queue_guest_rest(const std::shared_ptr<GuestPlacedProp>& entry, std::optional<RestingPose> pose,
+                          Clock::time_point now)
     {
-        const auto pose = flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt;
         if (pose != entry->latest)
         {
             entry->latest = pose;
@@ -501,8 +502,11 @@ namespace
             entry->clear_motion = false;
             entry->next_check = now;
         }
-        if (pose && now >= entry->next_check && guest_rest_work.count < guest_rest_work.bodies.size())
-            guest_rest_work.bodies[guest_rest_work.count++] = entry;
+        auto& work = guest_rest_work;
+        if (!pose || now < entry->next_check || work.count == work.bodies.size()) return;
+        const auto pending = std::span{work.bodies.data(), work.count};
+        if (std::ranges::find(pending, entry) == pending.end())
+            work.bodies[work.count++] = entry;
     }
 }
 
@@ -564,9 +568,25 @@ namespace silverfish::native_stock_prop_motion
             guest_placed.bodies.pop_front();
             auto* actor = static_cast<U::AActor*>(entry->actor.Get());
             if (!live(actor)) continue;
-            check_guest_placed_prop(entry, actor, now);
+            queue_guest_rest(entry,
+                flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt, now);
             guest_placed.bodies.push_back(std::move(entry));
         }
+    }
+
+    void note_guest_prop_movement(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
+            guest_placed.index.world.Get() != world || guest_rest_work.count == guest_rest_work.bodies.size() ||
+            flag(actor, STR("bReplicateMovement")) != true) return;
+        const auto pose = read_resting_pose(actor);
+        if (!pose) return;
+        const auto found = std::ranges::find_if(guest_placed.bodies, [&](const auto& entry) {
+            return entry->actor.Get() == actor;
+        });
+        if (found == guest_placed.bodies.end()) return;
+        guest_rest_work.viewer = viewer;
+        queue_guest_rest(*found, pose, Clock::now());
     }
 
     bool guest_rests_pending()
