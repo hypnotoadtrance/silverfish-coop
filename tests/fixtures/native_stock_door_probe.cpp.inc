@@ -16,15 +16,13 @@ namespace
     constexpr std::string_view sliding_door_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view sliding_door_actor =
         "Door_Metal_Sliding_01_BP_C /Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:PersistentLevel.Door_Metal_Sliding_01_BP_C_1";
-    constexpr auto sliding_door_flag = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_DOOR_PROOF";
     std::string stock_streamed_door_setup(const Seat&, std::string_view);
     U::UObject* stock_streamed_door_actor(const Seat&);
     bool stock_fixture_restore_guest_pose(const Seat&, U::AActor*, const U::FVector&, const U::FRotator&);
 
     bool stock_door_fixture_enabled()
     {
-        static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF") ||
-            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_DOOR_PROOF");
+        static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF");
         return allowed;
     }
 
@@ -167,8 +165,7 @@ namespace
             }
             const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host
                                                   : silverfish::stock_door_fixture::press;
-            return std::string(press(pawn, knob, pose->knob_location,
-                sliding ? sliding_door_flag : "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
+            return std::string(press(pawn, knob, pose->knob_location, "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
         }
         if ((request.action == 5 || request.action == 8) && role == Role::host)
         {

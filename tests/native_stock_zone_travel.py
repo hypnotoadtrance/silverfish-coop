@@ -35,7 +35,6 @@ from ._native_resident_host_detached_save_fixture import (
 
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
 STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
-STOCK_OBSERVATORY_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_DOOR_PROOF"
 STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
@@ -3709,7 +3708,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     before = expected = await local_inventory(fixture, name)
     identity = {**identity, "map": OBSERVATORY, "inventory": before}
     runtime.write_json(shared / "a-travel-0.json", identity)
-    if os.environ.get(STOCK_OBSERVATORY_DOOR_FLAG) == "1":
+    if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
 
         await doors.run_optional(shared, identity, "a", doors.observatory_slider(shared, fixture, identity),
@@ -4399,7 +4398,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
-    if os.environ.get(STOCK_OBSERVATORY_DOOR_FLAG) == "1":
+    if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
 
         await doors.run_optional(shared, guest, "b", doors.observatory_slider(shared, fixture, guest,
