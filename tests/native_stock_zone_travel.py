@@ -859,7 +859,9 @@ async def prove_stock_authored_containers(shared, fixture, worker, profile, iden
     from ._native_stock_door_live_fixture import run_optional
 
     for leaf, opener, name in (("LootLocker_Small_BP_C_2", "a", "unlocked-locker"),
-                               ("Loot_Dumpster_BP_C_1", "b", "dumpster")):
+                               ("Loot_Dumpster_BP_C_1", "b", "dumpster"),
+                               ("LootLocker_Small_BP_C_3", "b", "host-unlocked-locker"),
+                               ("Loot_Dumpster_BP_C_3", "a", "guest-dumpster")):
         await run_optional(shared, identity, side, prove_stock_container(
             shared, fixture, worker, profile, identity, side, leaf, opener), name=name, timeout=56)
 

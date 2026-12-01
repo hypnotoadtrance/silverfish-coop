@@ -1421,6 +1421,8 @@ async def stock_trunk_view(fixture, leaf, *, vehicle=True):
 async def prove_stock_container(shared, fixture, worker, profile, identity, side, leaf, opener):
     stem = f"stock-container-{leaf}"
     before_files = fingerprint(profile)
+    if leaf.startswith("LootLocker_Small_BP_C_"):
+        assert await fixture.action(9, f"trunk-prepare-unlocked|{leaf}") == b"stock-locker-staged-unlocked"
     before = await stock_trunk_view(fixture, leaf, vehicle=False)
     crate = before["crate"]
     assert not before["looted"] and not before["locked"] and before["collision"] in {1, 3}, before
@@ -1428,12 +1430,13 @@ async def prove_stock_container(shared, fixture, worker, profile, identity, side
     peer = "a" if side == "b" else "b"
     ready = await wait_message(shared, f"{peer}-{stem}-ready.json", identity)
     assert ready["crate"] == crate, (crate, ready)
-    stage_attempted = False
+    stage_attempted = staged = False
     try:
         if side == "b":
             stage_attempted = True
             raw = (await fixture.action(9, f"trunk-stage|{leaf}|{identity['pawn']}")).decode("ascii").split("\t")
             assert len(raw) == 7 and raw[0] == "stock-trunk-staged", raw
+            staged = True
             runtime.write_json(shared / f"b-{stem}-stage.json", {**identity, "position": list(map(float, raw[1:4]))})
             await wait_message(shared, f"a-{stem}-staged.json", identity)
         else:
@@ -1487,7 +1490,8 @@ async def prove_stock_container(shared, fixture, worker, profile, identity, side
         assert observed["roll"] == roll, (roll, observed)
     finally:
         if stage_attempted:
-            await fixture.action(9, "trunk-restore")
+            restored = await fixture.action(9, "trunk-restore")
+            assert not staged or restored.startswith(b"stock-trunk-restored\t"), restored
 
 
 async def stock_trunk_opened(fixture, leaf, roll):

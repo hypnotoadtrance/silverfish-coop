@@ -447,7 +447,7 @@ namespace
         if (leaf == "StaticMeshActor_1937") type = &car_02;
         else if (leaf == "StaticMeshActor_488" || leaf == "Loot_Car_01_BP_C_1" ||
                  leaf == "Loot_Car_01_BP_C_3" || leaf == "Loot_Car_01_BP_C_5") type = &car_01;
-        else if (leaf == "Loot_Dumpster_BP_C_1") type = &dumpster;
+        else if (leaf == "Loot_Dumpster_BP_C_1" || leaf == "Loot_Dumpster_BP_C_3") type = &dumpster;
         else if (leaf == "LootLocker_Small_BP_C_2" || leaf == "LootLocker_Small_BP_C_3") type = &small_locker;
         if (!type) return "stock-trunk-unknown-placement";
         const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(leaf).c_str();
@@ -462,13 +462,18 @@ namespace
         auto* lid = object_field(crate, STR("SM_Prop_Cabinet_Small_Door_01"));
         auto* angles = field<U::FStructProperty>(lid, STR("RelativeRotation"));
         auto* box = object_field(crate, STR("Box"));
-        if (!locked || !looted || !exact(lid, STR("/Script/Engine.StaticMeshComponent")) ||
+        if ((!locked && type != &dumpster) || !looted || !exact(lid, STR("/Script/Engine.StaticMeshComponent")) ||
             lid->GetOuterPrivate() != crate || !angles || angles->GetSize() != sizeof(U::FRotator) ||
             angles->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Rotator")))
             return "stock-trunk-state-schema-unavailable";
 
         const bool opened = looted->GetPropertyValueInContainer(crate);
-        const bool secured = locked->GetPropertyValueInContainer(crate);
+        const bool secured = locked && locked->GetPropertyValueInContainer(crate);
+        if (verb == "trunk-prepare-unlocked" && extra == target.npos && type == &small_locker && !opened)
+        {
+            locked->SetPropertyValueInContainer(crate, false);
+            return locked->GetPropertyValueInContainer(crate) ? "stock-locker-staging-unverified" : "stock-locker-staged-unlocked";
+        }
         auto* box_type = find<U::UClass>(stock_box_type);
         if (!box_type) return "stock-trunk-box-schema-unavailable";
         const auto boxes = static_cast<U::AActor*>(crate)->K2_GetComponentsByClass(box_type);
