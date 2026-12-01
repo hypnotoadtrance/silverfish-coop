@@ -4,7 +4,9 @@
 #include "enemy_loot_registry.hpp"
 #include "guest_join.hpp"
 #include "guest_regen.hpp"
+#include "save_scope.hpp"
 #include "session_observation.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
@@ -46,6 +48,7 @@ namespace
     namespace cqc = silverfish::enemy_loot_profiles;
     namespace melee = silverfish::native_guest_melee;
     namespace guest_join = silverfish::native_guest_join;
+    namespace prop_motion = silverfish::native_stock_prop_motion;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = H::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
@@ -351,11 +354,13 @@ namespace
         Vector origin{}, direction{}, impact{};
         U::UObject* first{};
         U::FName bone{};
+        unsigned runtime_reference{};
     };
 
     std::optional<int> player_contact_id(U::UObject* pawn);
     bool placed_destructible(U::UObject* candidate, U::UWorld* world);
     bool placed_physics_prop(U::UObject* candidate, U::UWorld* world);
+    bool physics_prop_target(U::UObject* candidate);
 
     std::optional<TraceProof> local_pawn_contact(U::UObject* weapon, U::UObject* pawn, const SweepHit& hit,
         const Vector& origin, const Vector& end, const Vector& direction, float width)
@@ -408,7 +413,7 @@ namespace
     std::optional<TraceProof> stock_trace(U::UObject* pipe, U::UObject* pawn, U::UObject* enemy,
                                           std::string_view* refusal = nullptr, TraceDiagnostic* diagnostic = nullptr,
                                           double reach = sweep_range, float sweep_width = sweep_radius,
-                                          bool local_contact = false)
+                                          bool local_contact = false, bool runtime_props = false)
     {
         const auto reject = [&](std::string_view reason) -> std::optional<TraceProof> {
             if (refusal) *refusal = reason;
@@ -508,13 +513,20 @@ namespace
                 const bool overlap = hit.penetrating->GetPropertyValueInContainer(row);
                 if (!component && overlap) component = hit.component->GetPropertyValueInContainer(row).Get();
                 auto* target = live(component) ? component->GetOuterPrivate() : nullptr;
+                const bool prop_mesh = live(target) && object(target, STR("PropMesh")) == component;
+                unsigned runtime_reference{};
+                if (runtime_props && prop_mesh && !target->HasAnyFlags(U::RF_WasLoaded) && physics_prop_target(target))
+                {
+                    auto* connection = object(object(world, STR("NetDriver")), STR("ServerConnection"));
+                    runtime_reference = prop_motion::guest_runtime_reference(world, connection, target);
+                }
                 if (live(target) && target != pawn && (player_contact_id(target) ||
                     (npc && target->IsA(npc) && boolean(target, STR("Alive"), true)) || placed_destructible(target, world) ||
-                    (placed_physics_prop(target, world) && object(target, STR("PropMesh")) == component)))
+                    (prop_mesh && (runtime_reference || placed_physics_prop(target, world)))))
                 {
                     const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
                     if (impact) return accept_local(TraceProof{*origin, *direction, *impact, component,
-                        hit.bone->GetPropertyValueInContainer(row)});
+                        hit.bone->GetPropertyValueInContainer(row), runtime_reference});
                 }
                 continue;
             }
@@ -945,8 +957,19 @@ namespace
             silverfish::campaign_npc::is_actor_in_visible_world(actor, world);
     }
 
-    U::UObject* reported_melee_target(std::string_view identity, U::UWorld* world)
+    U::UObject* reported_melee_target(std::string_view identity, U::UWorld* world, bool resident)
     {
+        if (resident && identity.starts_with("runtime:"))
+        {
+            const auto serial = identity.substr(std::string_view{"runtime:"}.size());
+            if (serial.empty() || serial.size() > 5 || serial.front() == '0') return nullptr;
+            unsigned reference{};
+            const auto end = serial.data() + serial.size();
+            const auto [last, error] = std::from_chars(serial.data(), end, reference);
+            if (error != std::errc{} || last != end || !reference || reference > 65535) return nullptr;
+            auto* actor = prop_motion::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);
+            return physics_prop_target(actor) ? actor : nullptr;
+        }
         if (identity.starts_with(player_identity_prefix))
             return melee::player_contact_target(identity, world);
         if (auto* target = silverfish::native_guest_item::shared_npc_target(identity, world)) return target;
@@ -1558,13 +1581,14 @@ namespace
         attack.animation = animation;
         attack.contact = frame.Node();
         auto selected = stock_attack(attack, frame.Locals()) ?
-            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius, local) : std::nullopt;
+            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius, local, resident) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
-            identity = melee::player_contact_identity(receiver);
+            identity = selected->runtime_reference ? std::format("runtime:{}", selected->runtime_reference)
+                                                   : melee::player_contact_identity(receiver);
             if (identity.empty()) identity = silverfish::native_guest_item::shared_contact_identity(receiver);
             if (identity.empty()) status = "contact_identity_unavailable";
             if (local && !identity.empty())
@@ -2445,7 +2469,7 @@ namespace
         if (object(game, STR("SaveSlot_Ref")) != canonical ||
             !silverfish::native_guest_regen::qualifies_detached_guest(pawn, save, canonical) ||
             !melee::ordinary_world(world)) return {"reported_contact_guest"};
-        auto* target = reported_melee_target(report.identity, world);
+        auto* target = reported_melee_target(report.identity, world, report.bone.has_value());
         std::string_view refusal = "reported_contact_target";
         if (!target || !combat_target(target, world, true, pawn, &refusal))
         {
@@ -2454,7 +2478,7 @@ namespace
         }
         const bool player = report.identity.starts_with(player_identity_prefix);
         const bool destructible = !player && placed_destructible(target, world);
-        const bool prop = !player && !destructible && placed_physics_prop(target, world);
+        const bool prop = !player && !destructible && physics_prop_target(target);
         auto* call = combat_damage(target, destructible, prop, player);
         auto* damage = parameter<U::FStructProperty>(call, STR("Damage"));
         auto* hit = parameter<U::FStructProperty>(call, STR("Hit"));
@@ -2686,7 +2710,8 @@ U::UObject* melee::fixture_first_combo_contact(U::UObject* pawn, U::UObject* wea
     swing.animation = object(weapon, STR("As Melee Wep Anim BP"));
     swing.contact = local_function(weapon, find<U::UClass>(master_path), STR("Contact"), 1);
     if (!stock_attack(swing)) return nullptr;
-    const auto trace = stock_trace(weapon, pawn, nullptr, nullptr, nullptr, swing.range, swing.radius, true);
+    const auto trace = stock_trace(weapon, pawn, nullptr, nullptr, nullptr, swing.range, swing.radius, true,
+        resident_contacts.current());
     return trace ? trace->first : nullptr;
 }
 

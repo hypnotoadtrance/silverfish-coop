@@ -25,6 +25,15 @@ DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    def test_resident_melee_accepts_bounded_runtime_prop_references(self):
+        guid, hit = MELEE_CONTACT.replace(TARGET, "runtime:65535").rsplit(";", 1)[0].split("|")
+        body = f"{guid}|{hit};-"
+        self.assertEqual(combat.parse_body(combat.MELEE, body, 1), (guid, f"{hit};-"))
+        self.assertFalse(combat.native_guest_melee.contact_payload(hit))
+        for invalid in ("runtime:0", "runtime:01", "runtime:65536", "runtime:+1", "runtime:1.0"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                combat.parse_body(combat.MELEE, body.replace("runtime:65535", invalid), 1)
+
     def test_two_stock_events_use_the_same_scoped_fifo(self):
         def wire(action, sequence, payload):
             fields = action, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, str(sequence), payload

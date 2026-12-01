@@ -95,8 +95,10 @@ def player_identity(value: str) -> bool:
     return re.fullmatch(r"player:(?:0|[1-9][0-9]{0,9})", value) is not None and int(value[7:]) <= 2_147_483_647
 
 
-def contact_identity(value):
+def contact_identity(value, *, resident=False):
     if re.fullmatch(r"npc:[1-9][0-9]{0,4}", value) and int(value[4:]) <= 65535:
+        return True
+    if resident and re.fullmatch(r"runtime:[1-9][0-9]{0,4}", value) and int(value[8:]) <= 65535:
         return True
     if player_identity(value):
         return True
@@ -113,7 +115,7 @@ def contact_payload(payload, *, resident=False):
         bone = fields.pop()
         if bone != "-" and (not re.fullmatch(r"[ -~]{1,127}", bone) or any(ch in bone for ch in "|@")):
             return False
-    if not contact_identity(fields[0]) or not re.fullmatch(r"[A-Za-z0-9_]{1,127}", fields[1]):
+    if not contact_identity(fields[0], resident=resident) or not re.fullmatch(r"[A-Za-z0-9_]{1,127}", fields[1]):
         return False
     if any(not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", value) for value in fields[2:]):
         return False
