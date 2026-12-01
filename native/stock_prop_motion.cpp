@@ -105,6 +105,8 @@ namespace
         AuthoredProps index;
         U::FWeakObjectPtr server;
         std::deque<std::shared_ptr<GuestPlacedProp>> bodies;
+        // The round-robin queue owns entries. The index only routes notifications.
+        std::unordered_map<U::UObject*, std::weak_ptr<GuestPlacedProp>> by_actor;
     } guest_placed;
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
@@ -543,12 +545,22 @@ namespace silverfish::native_stock_prop_motion
         {
             index.next_levels = now + std::chrono::milliseconds{250};
             if (discover_authored_props(snapshot.world, index))
-                std::erase_if(guest_placed.bodies, [&](const auto& entry) {
-                    auto* actor = static_cast<U::AActor*>(entry->actor.Get());
+            {
+                const auto departed = [&](U::UObject* object) {
+                    auto* actor = static_cast<U::AActor*>(object);
                     return !live(actor) || std::ranges::none_of(index.levels, [&](const auto& level) {
                         return actor->GetLevel() == level.Get();
                     });
+                };
+                std::erase_if(guest_placed.bodies, [&](const auto& entry) {
+                    return departed(entry->actor.Get());
                 });
+                std::erase_if(guest_placed.by_actor, [&](const auto& entry) {
+                    const auto body = entry.second.lock();
+                    auto* actor = body ? body->actor.Get() : nullptr;
+                    return actor != entry.first || departed(actor);
+                });
+            }
         }
         const auto cutoff = Clock::now() + guest_placed_budget;
         for (std::size_t i = 0; i < guest_placed_per_observation && !index.pending.empty(); ++i)
@@ -557,7 +569,17 @@ namespace silverfish::native_stock_prop_motion
             index.pending.pop_front();
             // Loaded actors can gain their replica role after the host opens
             // their channels. Requalify the role and root before any correction.
-            if (live(candidate.Get())) guest_placed.bodies.push_back(std::make_shared<GuestPlacedProp>(candidate));
+            if (auto* actor = candidate.Get(); live(actor))
+            {
+                const auto found = guest_placed.by_actor.find(actor);
+                const auto previous = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
+                if (!previous || previous->actor.Get() != actor)
+                {
+                    auto entry = std::make_shared<GuestPlacedProp>(candidate);
+                    guest_placed.by_actor.insert_or_assign(actor, entry);
+                    guest_placed.bodies.push_back(std::move(entry));
+                }
+            }
             if (Clock::now() >= cutoff) break;
         }
         guest_rest_work.viewer = snapshot.pawns.front().actor;
@@ -577,21 +599,21 @@ namespace silverfish::native_stock_prop_motion
     void note_guest_prop_movement(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
-            guest_placed.index.world.Get() != world || guest_rest_work.count == guest_rest_work.bodies.size() ||
+            guest_placed.index.world.Get() != world || guest_rest_work.count == guest_rest_work.bodies.size()) return;
+        const auto found = guest_placed.by_actor.find(actor);
+        const auto entry = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
+        // An actor address can be reused before the next level census.
+        if (!entry || entry->actor.Get() != actor ||
             flag(actor, STR("bReplicateMovement")) != true) return;
         const auto pose = read_resting_pose(actor);
         if (!pose) return;
-        const auto found = std::ranges::find_if(guest_placed.bodies, [&](const auto& entry) {
-            return entry->actor.Get() == actor;
-        });
-        if (found == guest_placed.bodies.end()) return;
         const auto now = Clock::now();
         // A new stock sleep notification can report the same quantized pose
         // after motion. Give it a check without waiting for the periodic scan.
         // If a correction is already retrying, keep its physics cadence.
-        if (!(*found)->retries) (*found)->next_check = now;
+        if (!entry->retries) entry->next_check = now;
         guest_rest_work.viewer = viewer;
-        queue_guest_rest(*found, pose, now);
+        queue_guest_rest(entry, pose, now);
     }
 
     bool guest_rests_pending()
