@@ -13,13 +13,18 @@ namespace
     constexpr std::string_view stock_door_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr std::string_view stock_door_actor =
         "Door_Metal_01_Window_BP_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1";
+    constexpr std::string_view sliding_door_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+    constexpr std::string_view sliding_door_actor =
+        "Door_Metal_Sliding_01_BP_C /Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:PersistentLevel.Door_Metal_Sliding_01_BP_C_1";
+    constexpr auto sliding_door_flag = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_DOOR_PROOF";
     std::string stock_streamed_door_setup(const Seat&, std::string_view);
     U::UObject* stock_streamed_door_actor(const Seat&);
     bool stock_fixture_restore_guest_pose(const Seat&, U::AActor*, const U::FVector&, const U::FRotator&);
 
     bool stock_door_fixture_enabled()
     {
-        static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF");
+        static const bool allowed = enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF") ||
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_DOOR_PROOF");
         return allowed;
     }
 
@@ -29,7 +34,7 @@ namespace
         U::FWeakObjectPtr world, pawn, panel;
         std::uint8_t channel{};
     };
-    std::array<std::optional<DoorFixtureRay>, 2> stock_door_rays;
+    std::array<std::optional<DoorFixtureRay>, 3> stock_door_rays;
 
     struct StreamDoorApproach
     {
@@ -100,17 +105,21 @@ namespace
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
-        if (session::world_package(world) != stock_door_map || !bool_field(pawn, STR("Dead"), false))
+        auto argument = std::string_view{request.pawn};
+        const bool sliding = argument.starts_with("slide|");
+        if (sliding) argument.remove_prefix(6);
+        const auto map = sliding ? sliding_door_map : stock_door_map;
+        if (session::world_package(world) != map || !bool_field(pawn, STR("Dead"), false))
             return "door_fixture_wrong_stock_world";
         const silverfish::native_stock_door::Seat stock{
             world, seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
-        auto argument = std::string_view{request.pawn};
         const bool streamed = argument.starts_with("stream-");
+        if (streamed && sliding) return "door_fixture_wrong_stock_world";
         if (streamed) argument.remove_prefix(7);
         if (streamed && request.action == 7 &&
             (argument == "load" || argument == "loaded" || argument == "show" || argument == "hide" || argument == "unload"))
             return stock_streamed_door_setup(seat, argument);
-        if (streamed && argument == "restore")
+        if ((streamed || sliding) && argument == "restore")
         {
             if (role != Role::host) return "door_fixture_wrong_role";
             for (auto& saved : stream_door_approaches)
@@ -126,10 +135,12 @@ namespace
             return "door_fixture_stream_restored";
         }
         auto* door = streamed ? stock_streamed_door_actor(seat) : find<U::UObject>(
-            (world->GetPathName() + STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1")).c_str());
+            (world->GetPathName() + (sliding ? STR(":PersistentLevel.Door_Metal_Sliding_01_BP_C_1") :
+                STR(":PersistentLevel.Door_Metal_01_Window_BP_C_1"))).c_str());
         if (!live(door)) return "door_fixture_placed_actor_absent";
         const auto full_name = RC::to_utf8_string(door->GetFullName());
-        if (!streamed && full_name != stock_door_actor) return "door_fixture_placed_actor_name:" + full_name;
+        if (!streamed && full_name != (sliding ? sliding_door_actor : stock_door_actor))
+            return "door_fixture_placed_actor_name:" + full_name;
         const auto identity = streamed ? "stream:" + full_name : full_name;
         std::string_view diagnostic;
         const auto pose = silverfish::native_stock_door::read(stock, identity, &diagnostic);
@@ -141,6 +152,12 @@ namespace
         auto* panel = object_field(door, STR("DoorMesh"));
         if (!live(knob) || !live(panel) || knob->GetOuterPrivate() != door || panel->GetOuterPrivate() != door)
             return "door_fixture_exact_components_unavailable";
+        const auto panel_normal = [&]() -> std::optional<FixtureVector> {
+            if (!sliding) return door_fixture_normal(*pose);
+            const auto bearing = static_cast<U::AActor*>(door)->K2_GetActorRotation().GetYaw() * std::numbers::pi / 180.;
+            if (!std::isfinite(bearing)) return {};
+            return FixtureVector{std::cos(bearing), std::sin(bearing), 0.};
+        };
         if (request.action == 6)
         {
             if (argument == "close-baseline")
@@ -150,7 +167,8 @@ namespace
             }
             const auto press = role == Role::host ? silverfish::stock_door_fixture::press_host
                                                   : silverfish::stock_door_fixture::press;
-            return std::string(press(pawn, knob, pose->knob_location, "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
+            return std::string(press(pawn, knob, pose->knob_location,
+                sliding ? sliding_door_flag : "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"));
         }
         if ((request.action == 5 || request.action == 8) && role == Role::host)
         {
@@ -162,19 +180,19 @@ namespace
             auto* approaching = pawn;
             if (argument != RC::to_utf8_string(pawn->GetFullName()))
             {
-                const auto roster = session::observe_host_roster(world, stock_door_map, stock.controller, pawn, 1);
+                const auto roster = session::observe_host_roster(world, map, stock.controller, pawn, 1);
                 if (!roster.roster || roster.roster->guests.size() != 1) return "door_fixture_roster_unavailable";
                 const auto& peer = roster.roster->guests.front();
                 approaching = peer.pawn;
                 if (!approaching || peer.state != session::RosterMemberState::ready || peer.pawn_name != argument ||
                     !bool_field(approaching, STR("Dead"), false)) return "door_fixture_guest_not_exact";
             }
-            const auto normal = door_fixture_normal(*pose);
+            const auto normal = panel_normal();
             if (!normal) return "door_fixture_hinge_axes_unavailable";
             const double distance = request.action == 5 ? 128. : -128.;
             const auto& point = pose->knob_location;
             const U::FVector where{point[0] + distance * (*normal)[0], point[1] + distance * (*normal)[1], point[2]};
-            if (streamed)
+            if (streamed || sliding)
             {
                 auto& saved = stream_door_approaches[approaching == pawn ? 0 : 1];
                 if (saved.world.Get() != world)
@@ -192,7 +210,7 @@ namespace
             return "stock_door_approach_positioned";
         }
         if (request.action != 7) return "door_fixture_wrong_role";
-        auto& stock_door_ray = stock_door_rays[streamed ? 1 : 0];
+        auto& stock_door_ray = stock_door_rays[sliding ? 2 : (streamed ? 1 : 0)];
         if (stock_door_ray && stock_door_ray->panel.Get() != panel) stock_door_ray.reset();
         if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
         {
@@ -200,7 +218,7 @@ namespace
             stock_door_ray.reset();
             const auto& h = pose->panel_location;
             const auto& k = pose->knob_location;
-            const auto normal = door_fixture_normal(*pose);
+            const auto normal = panel_normal();
             if (!normal)
                 return std::format("door_fixture_closed_axis_unavailable\t{:.4f}\t{:.4f}",
                     k[0] - h[0], k[1] - h[1]);
@@ -236,6 +254,9 @@ namespace
             pose->open ? 1 : 0, *hit ? 1 : 0, pose->collision,
             pose->rotation[0], pose->rotation[1], pose->rotation[2],
             pose->knob_location[0], pose->knob_location[1], pose->knob_location[2]);
+        if (sliding)
+            result.append(std::format("\t{:.4f}\t{:.4f}\t{:.4f}",
+                pose->panel_location[0], pose->panel_location[1], pose->panel_location[2]));
         if (role == Role::client && argument == "preview")
             result.append("\n").append(silverfish::stock_door_fixture::preview_sample(stock, identity));
         return result;

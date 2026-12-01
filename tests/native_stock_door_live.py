@@ -9,7 +9,7 @@ import traceback
 import uuid
 
 from tools.silverfish import native_stock_door, runtime
-from tools.silverfish.travel import CROSSROADS
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import message, wait_for
 
@@ -116,6 +116,82 @@ def same_hinge(left, right):
         right["open"], right["ray_hits_panel"], right["collision"]), (left, right)
     assert math.dist(left["rotation"], right["rotation"]) < 1.5, (left, right)
     assert math.dist(left["knob"], right["knob"]) < 5, (left, right)
+
+
+async def slide_sample(fixture, opens):
+    result = b""
+    try:
+        async with asyncio.timeout(9):
+            while True:
+                result = await fixture.action(7, "slide|")
+                fields = result.split(b"\t")
+                if len(fields) == 13 and fields[:3] == [b"door", b"1" if opens else b"0", b"0" if opens else b"1"]:
+                    pose = hinge_sample(b"\t".join(fields[:10]), opens)
+                    pose["panel"] = tuple(map(float, fields[10:]))
+                    assert all(math.isfinite(value) for value in pose["panel"]), result
+                    return pose
+                await asyncio.sleep(.07)
+    except TimeoutError as error:
+        raise AssertionError(f"Observatory sliding door did not settle open={opens}. Last readback was {result!r}") from error
+
+
+async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
+    side, other = ("b", "a") if host_pawn else ("a", "b")
+
+    def record(label, **values):
+        runtime.write_json(shared / f"{side}-observatory-slide-{label}.json", {**identity, **values})
+
+    async def read(label):
+        return await message(shared / f"{other}-observatory-slide-{label}.json",
+                             lambda row: all(row.get(key) == identity[key] for key in ("session", "visit", "map")), timeout=13)
+
+    async def agree(label, state, baseline):
+        measured = await slide_sample(fixture, state)
+        record(label, pose=measured)
+        remote = (await read(label))["pose"]
+        same_hinge(measured, remote)
+        assert math.dist(measured["panel"], remote["panel"]) < 5, (measured, remote)
+        if baseline is not None:
+            distance = math.dist(measured["panel"], baseline["panel"])
+            assert abs(distance - (155 if state else 0)) < 5, (distance, measured, baseline)
+        return measured
+
+    baseline = await agree("closed", False, None)
+    try:
+        for actor in ("b", "a"):
+            for state in (True, False):
+                step = f"{actor}-{int(state)}"
+                result = "door_fixture_position_unavailable"
+                for approach in (5, 8):
+                    stage = f"{step}-stage-{approach}"
+                    if host_pawn:
+                        pawn = host_pawn if actor == "b" else identity["pawn"]
+                        reply = await fixture.action(approach, f"slide|{pawn}")
+                        ready = reply == APPROACH
+                        record(stage, ready=ready, reply=reply.decode("utf-8"))
+                    else:
+                        ready = (await read(stage))["ready"]
+                    if not ready:
+                        continue
+                    press = f"{stage}-pressed"
+                    if side == actor:
+                        for _ in range(12):
+                            reply = await fixture.action(6, "slide|")
+                            if reply not in RETRY:
+                                break
+                            await asyncio.sleep(.1)
+                        result = reply.decode("utf-8")
+                        record(press, reply=result)
+                    else:
+                        result = (await read(press))["reply"]
+                    if result == PRESSED.decode("ascii"):
+                        break
+                assert result == PRESSED.decode("ascii"), (step, result)
+                await agree(step, state, baseline)
+    finally:
+        if host_pawn:
+            restored = await fixture.action(7, "slide|restore")
+            assert restored == b"door_fixture_stream_restored", restored
 
 
 async def first_preview(fixture, before, opens, started):
