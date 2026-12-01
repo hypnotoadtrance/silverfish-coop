@@ -2198,7 +2198,12 @@ async def prove_guest_cooked_meal(shared, fixture, client, identity):
     settled = await wait_for(lambda: (rows := outcomes()) and rows[0],
                              "the native guest cooking pot receipt", timeout=10)
     assert settled["event"] == "native_guest_cooked_meal", settled
-    assert abs(settled["cooked_meal"]["food"] - current[0]) < .6, settled
+    if abs(settled["cooked_meal"]["food"] - current[0]) >= .6:
+        runtime.write_json(shared / "a-stock-cooked-meal-mismatch.json", {
+            **identity, "seeded": local, "before": before, "after": after,
+            "receipt": settled["cooked_meal"], "live_after_receipt": cook_state(await fixture.action(56))[0],
+        })
+        raise AssertionError((before, after, settled))
     _, empty_before, empty_after, remaining = (await fixture.action(55, "empty")).decode("ascii").split("\t")
     assert empty_before == empty_after and float(remaining) == 0, (empty_before, empty_after, remaining)
     await asyncio.sleep(.45)
