@@ -404,7 +404,23 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                     runtime.write_json(shared / f"a-{stem}-press-{side}.json",
                                        {**identity, "result": pressed.decode("ascii")})
                     if pressed == PRESSED:
-                        rolled = await wait_for(lambda: local_roll(client.control, crate), "the exact stock local crate roll")
+                        try:
+                            rolled = await wait_for(lambda: local_roll(client.control, crate),
+                                                    "the exact stock local crate roll", timeout=5 if cabinet else 12)
+                        except AssertionError:
+                            if cabinet:
+                                _, _, _, sequence, known, inventory_ready, opened = attempts[-1].split("\t")
+                                diagnostic = {"sequence": sequence, "known": known, "inventory_ready": inventory_ready,
+                                              "opened_on_press": opened}
+                                try:
+                                    result = await client.bridge.command(native_crate_outcome.LOCAL_ROLL, crate, sequence,
+                                                                        timeout=2, update_status=False)
+                                    diagnostic["roll_available"] = result.get("outcome") is not None
+                                except (OSError, RuntimeError, ValueError) as error:
+                                    diagnostic["roll_read_error"] = str(error)
+                                diagnostic["current_crate"] = (await fixture.action(9)).decode("ascii")
+                                runtime.write_json(shared / f"a-{stem}-missing-roll.json", {**identity, **diagnostic})
+                            raise
                         sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
                         if cabinet:
                             assert rolled["item_count"] > 0, ("The cabinet must roll loot for the pickup check", rolled)

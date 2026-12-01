@@ -1381,7 +1381,12 @@ namespace
                 std::array<std::string, 2> focus{"-", "-"};
                 const auto result = silverfish::stock_door_fixture::press_with_exact_focus(
                     pawn, box, *point, stock_crate_flag, focus);
-                return std::format("{}\t{}\t{}", result, focus[0], focus[1]);
+                const auto pending = silverfish::native_interaction_input::peek_resident_interaction();
+                const auto sequence = pending && pending->pawn == pawn && pending->component == box ? pending->sequence : 0;
+                return std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}", result, focus[0], focus[1], sequence,
+                    silverfish::shared_loot::is_known_resident_crate_press(world, box, true),
+                    silverfish::native_guest_item::inventory_bootstrap_ready(object_field(pawn, STR("Save"))),
+                    bool_field(crate, STR("Looted"), true));
             }
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
             if (crossroads && request.crate_submit_us)
