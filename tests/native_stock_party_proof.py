@@ -76,9 +76,17 @@ async def _revive_hold(fixture, action, pawn, *, duration=5.4):
                     await asyncio.sleep(.1)
         except TimeoutError as error:
             raise AssertionError(f"Stock Enhanced Input did not start the revive hold. Last state was {status!r}") from error
-        await asyncio.sleep(duration)
-        expected = "completed" if duration >= 5. else "holding"
-        assert await _action(fixture, action, "observe-revive") == ["stock-party-revive-status", expected]
+        deadline = asyncio.get_running_loop().time() + duration
+        while True:
+            status = await _action(fixture, action, "observe-revive")
+            if status == ["stock-party-revive-status", "completed"]:
+                assert duration >= 5., status
+                break
+            assert status == ["stock-party-revive-status", "holding"], status
+            if (remaining := deadline - asyncio.get_running_loop().time()) <= 0:
+                assert duration < 5., status
+                break
+            await asyncio.sleep(min(.2, remaining))
     finally:
         released = await _action(fixture, action, "release-revive")
         assert released == ["stock-party-revive-released"], released
@@ -234,7 +242,7 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     host_health = max(1., float(host.last_game["pawns"]["local"]["max_health"]) * .10)
     try:
         reverse = await wait_for(lambda: receipts("revive", "host"), "the guest's stock revive of the host", timeout=16)
-    except (AssertionError, TimeoutError):
+    except (AssertionError, TimeoutError, asyncio.CancelledError):
         # Keep later checks independent if the guest's input fails to revive.
         injury = host.resident_party.casualties["host"].serial
         restored = host.resident_party.revive(host, character, uuid.uuid4().hex, host.zone_epoch, "host", injury)
