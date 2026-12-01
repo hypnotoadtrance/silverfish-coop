@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -17,8 +18,8 @@ from tools.silverfish import (
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.steam_transport import (
-    SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_ENTER, _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST,
-    _HEADER, _MAGIC, _PUBLIC_KEY,
+    SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
+    _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _MAGIC, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_join_forms import JoinForms
@@ -495,6 +496,94 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(guest.transport.lobby, LOBBY)
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_public_lobby_reopens_the_same_campaign_after_a_host_interruption(self):
+        host_api, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        campaign = self.directory / "campaign"
+        profile = self.directory / "guest-profile"
+        profile.mkdir()
+        identity = direct_ip.resident_host_identity(self.directory, campaign)
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+
+        @asynccontextmanager
+        async def public_host(lobby):
+            def create_lobby(*, access):
+                host_api.lobby_access = access
+                self.platform.members.add(HOST)
+                host_api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, lobby), 25))
+                return 25
+
+            recovered_identity = direct_ip.resident_host_identity(self.directory, campaign)
+            self.assertEqual(recovered_identity.certificate_pem, identity.certificate_pem)
+            with CampaignStore(campaign) as store, Control(self.directory / "host-run", resident=True) as control:
+                authority = service.Host(store, control, BUILD, recovered_identity, "127.0.0.1", 0, False, None,
+                                         native_backend=None, native_events=False, native_guest=False)
+                authority.last_game = {"state": "hosting", "map": OBSERVATORY}
+                authority.last_seen = time.monotonic()
+                enrollment = direct_ip.Enrollment(store, recovered_identity, BUILD, service.PROTOCOL,
+                                                  {"native_zones": True}, "", steam_profile=host.transport.peer_profile)
+                server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, recovered_identity,
+                                               authority.admit, authority.disconnected,
+                                               on_request=authority.guest_request, enroll=enrollment)
+                async with host.playing(role="host"):
+                    try:
+                        with (patch.object(host_api, "create_lobby", side_effect=create_lobby),
+                              patch.object(guest_api, "list_lobbies", side_effect=lambda count: (lobby,) if count else ())):
+                            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+                            self.assertEqual(host_api.lobby_access, "public")
+                            yield server, store, control.generation
+                    finally:
+                        await server.close()
+
+        async def enroll(lobby):
+            row, = await guest.title_join.public_lobbies()
+            self.assertEqual((row.lobby, row.compatible), (lobby, True))
+            route = await guest.title_join.open_lobby(lobby)
+            self.assertEqual(route.fingerprint, fingerprint)
+            connection = await direct_ip.connect(profile, route.host, route.port, "", BUILD, service.PROTOCOL,
+                                                 verified_fingerprint=route.fingerprint, require_trust=True)
+            return route, connection
+
+        async with public_host(LOBBY) as (server, store, generation):
+            route, connection = await enroll(LOBBY)
+            async with guest.playing(route.host, route.port, role="guest"):
+                created = await service._character_catalog(connection.session(), "Public Scout", "d" * 32)
+                self.assertTrue(created["ok"], created)
+                character = created["character"]
+                guest_id = connection.details["guest_id"]
+                campaign_id = store.status()["campaign_id"]
+                transport = await link.start_client()
+                try:
+                    player = service.Client(Mock(), transport, connection.session(character["character_id"]), Mock(),
+                                            allowed_maps=frozenset({OBSERVATORY}))
+                    joined = await player.connect()
+                    self.assertEqual(joined["character_id"], character["character_id"])
+                    checkpoint = store.checkpoint({"map": OBSERVATORY}, {})
+                    self.assertEqual(await server.announce_session_end(generation, checkpoint, recovery=True), 1)
+                    self.assertTrue(player.check_host_end())
+                    self.assertEqual(player.session_stop_reason, "host_session_interrupted")
+                finally:
+                    await transport.close()
+
+        reopened = LOBBY + 1
+        async with public_host(reopened) as (server, store, generation):
+            next_route, connection = await enroll(reopened)
+            async with guest.playing(next_route.host, next_route.port, role="guest"):
+                self.assertEqual((store.status()["campaign_id"], store.status()["revision"]), (campaign_id, checkpoint))
+                self.assertEqual(connection.details["guest_id"], guest_id)
+                catalog = await service._character_catalog(connection.session(), None, None)
+                self.assertEqual(catalog["characters"], [character])
+                transport = await link.start_client()
+                try:
+                    player = service.Client(Mock(), transport, connection.session(character["character_id"]), Mock(),
+                                            allowed_maps=frozenset({OBSERVATORY}))
+                    joined = await player.connect()
+                    self.assertEqual((joined["character_id"], player.host_session),
+                                     (character["character_id"], generation))
+                    self.assertTrue(server.connected(guest_id))
+                finally:
+                    await transport.close()
 
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)

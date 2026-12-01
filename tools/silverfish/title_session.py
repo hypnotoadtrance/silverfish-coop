@@ -599,7 +599,7 @@ class TitleSession:
                 if retired:
                     self._notice = f"recover-{claim.action}"
                     error = "session_failed"
-                    if (reason == "host_returned_to_title" and claim.action == "host"
+                    if (reason in {"host_returned_to_title", "host_session_failed"} and claim.action == "host"
                             and self._native_forms is not None and plan.recover_host is not None):
                         campaign = status.get("campaign")
                         if isinstance(campaign, dict):

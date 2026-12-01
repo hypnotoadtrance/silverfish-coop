@@ -555,6 +555,59 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.status()["last_failure"]["code"], "session_failed")
                     await self.stop(task)
 
+    async def test_ready_native_host_offers_resume_after_a_clean_runtime_failure(self):
+        identity = str(uuid.uuid4())
+        saved = self.directory / "Saved"
+        saved.mkdir()
+        for reason, revision, cleanup_failed, recoverable in (
+            ("host_session_failed", 5, False, True),
+            ("host_returned_to_title", 5, False, True),
+            ("host_session_failed", 0, False, False),
+            ("host_session_failed", 5, True, False),
+            ("native_checkpoint_unsafe", 5, False, False),
+        ):
+            with self.subTest(reason=reason, revision=revision, cleanup_failed=cleanup_failed):
+                child = Child("host")
+
+                async def start():
+                    child.publish("starting")
+                    child.started.set()
+                    await child.finish.wait()
+                    child.publish("failed", stop_reason=reason, cleanup_failed=cleanup_failed,
+                                  campaign={"campaign_id": identity, "revision": revision})
+                    raise RuntimeError(reason)
+
+                recovered = Mock()
+                recover = Mock(return_value=recovered)
+                plan = SessionPlan(start, lambda: child.state, lambda _: True,
+                                   read_game=lambda: (child.state or {}).get("game"), recover_host=recover)
+                session = TitleSession(self.bridge, {"host": plan}, resident=True, native_forms=Mock(),
+                                       title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+                claim = Claim("host", "a" * 32, "b" * 32, plan)
+                with patch.object(session, "_wait_for_solo_return", new_callable=AsyncMock) as returned:
+                    task = asyncio.create_task(session._launch(claim, (1, "title")))
+                    try:
+                        await child.started.wait()
+                        child.ready()
+                        await self.wait(lambda: self.status().get("state") == "ready")
+                    finally:
+                        child.finish.set()
+                        unsafe = await asyncio.wait_for(task, 1)
+
+                self.assertEqual(unsafe, cleanup_failed)
+                if cleanup_failed:
+                    returned.assert_not_awaited()
+                else:
+                    returned.assert_awaited_once_with(1)
+                recover.assert_not_called()
+                if recoverable:
+                    self.assertEqual(session._notice, "recover-host")
+                    self.assertIsNotNone(session._recover_host)
+                    self.assertIs(session._recover_host(), recovered)
+                    recover.assert_called_once_with((identity, revision))
+                else:
+                    self.assertIsNone(session._recover_host)
+
     async def test_native_recovery_button_claims_only_the_current_host_offer(self):
         wire = Mock(lease=7)
         forms = NativeTitleForms(wire, Mock(), self.directory)
