@@ -175,10 +175,19 @@ namespace silverfish::stock_door_fixture
             if (event_depth || (!host && (resident.count || resident_sequence == max_sequence)))
                 return unready("door_fixture_stock_input_busy");
             if (!held) return unready("door_fixture_stock_held_field_unavailable");
-            if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
             if (!binding.completed.function.Get()) return unready("door_fixture_stock_completed_wrapper_unavailable");
             if (!factory.bind(action, binding.started.value->GetStruct().Get()))
                 return unready("door_fixture_stock_input_value_unavailable");
+            if constexpr (host)
+            {
+                // An earlier isolated check can leave Interact held between scripted presses.
+                if (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" && held->GetPropertyValueInContainer(pawn))
+                {
+                    factory.dispatch(pawn, action, binding.completed, false);
+                    if (!current()) return "door_fixture_input_owner_changed";
+                }
+            }
+            if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
         }
 
         auto* camera = object_field(pawn, STR("Camera"));

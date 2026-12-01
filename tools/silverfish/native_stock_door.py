@@ -137,6 +137,7 @@ def frame(game, epoch, actor=None):
 class GuestView:
     def __init__(self):
         self.scope = None
+        self.baseline_sequence = None
         self.snapshot_sequence = 0
         self.receipts = {}
         self.project_cursor = 0
@@ -144,6 +145,7 @@ class GuestView:
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
             self.scope = area, epoch
+            self.baseline_sequence = None
             self.snapshot_sequence = 0
             self.receipts.clear()
             self.project_cursor = 0
@@ -181,6 +183,8 @@ class GuestView:
         if (not isinstance(snapshot, dict) or (snapshot.get("map"), snapshot.get("epoch")) != self.scope
                 or type(sequence := snapshot.get("sequence")) is not int):
             return
+        if self.baseline_sequence is None and sequence > 0:
+            self.baseline_sequence = sequence
         self.snapshot_sequence = max(self.snapshot_sequence, sequence)
         rows = snapshot["doors"]
         for actor, (settled_at, confirmed) in tuple(self.receipts.items()):
@@ -229,11 +233,10 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
     size = len("\t".join(("0" * 32, PROJECT, *arguments)).encode("utf-8")) + 1
     batch = []
     candidates = list(doors.items())
-    rotate = resident_visit is not None and resident_view is not None and len(candidates) > 1
-    start = 0
-    if rotate:
+    if resident_visit is not None and resident_view is not None:
         resident_view._visit(area, epoch)
-        start = resident_view.project_cursor % len(candidates)
+    rotate = resident_visit is not None and resident_view is not None and len(candidates) > 1
+    start = resident_view.project_cursor % len(candidates) if rotate else 0
     for index in range(len(candidates)):
         name, expected = candidates[(start + index) % len(candidates)]
         eligible = matches_area(name, area) and (resident_visit is not None or name in local)
@@ -245,6 +248,10 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
             continue
         row = "|".join((name, *("1" if expected[flag] else "0" for flag in _FLAGS),
                         *(str(expected[key]) for key in (*_ANGLES, *_OFFSET))))
+        observed = expected.get(OBSERVED)
+        if (resident_visit is not None and resident_view is not None and resident_view.baseline_sequence is not None
+                and type(observed) is int and observed > resident_view.baseline_sequence):
+            row += "|motion"
         size += 1 + len(row.encode("utf-8"))
         if resident_visit is not None and size > _RESIDENT_COMMAND_BYTES:
             break
@@ -367,9 +374,10 @@ class Interactions:
             if source_sequence == sequence and source_rows is doors:
                 return self.published
         candidate = frame({**game, KEY: doors, "sequence": sequence}, epoch)
-        if not candidate and self.published:
-            # An empty census supersedes previously visible doors in this visit.
-            candidate = {**self.published, "sequence": sequence, "doors": {}}
+        if (not candidate and type(sequence) is int and sequence > 0
+                and isinstance(epoch, str) and party.REQUEST_ID.fullmatch(epoch)):
+            # Even a visit with no observed doors needs an arrival baseline.
+            candidate = {"map": game["map"], "epoch": epoch, "sequence": sequence, "doors": {}}
         if candidate.get("doors") != self.published.get("doors"):
             self.published = candidate
         self.published_source = sequence, doors

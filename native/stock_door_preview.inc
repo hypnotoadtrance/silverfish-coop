@@ -5,7 +5,7 @@
     struct GuestPreview
     {
         U::FWeakObjectPtr world, driver, pawn, save, actor, panel, pivot, visual;
-        Clock::time_point expires{};
+        Clock::time_point completes{}, expires{};
         std::string name;
         std::uint64_t sequence{};
         bool open{}, hidden{}, cue{};
@@ -18,6 +18,7 @@
     };
     thread_local std::array<GuestPreview, 4> previews;
     thread_local std::string_view preview_attempt;
+    thread_local std::array<Motion, 8> guest_motions;
 
     void destroy_preview_component(U::UObject* actor, U::UObject* component)
     {
@@ -161,6 +162,40 @@
         return child;
     }
 
+    bool move_guest_hinge(U::UObject* hinge, const Door::Outcome& goal, float seconds, bool stop = false)
+    {
+        auto* statics = reflected::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        reflected::Call move{statics, STR("/Script/Engine.KismetSystemLibrary:MoveComponentTo"), 9, 0x60, true};
+        auto* latent = move.structure(STR("LatentInfo"), 0x48, 24, STR("/Script/Engine.LatentActionInfo"));
+        auto* layout = latent ? latent->GetStruct().Get() : nullptr;
+        auto* link = reflected::field<U::FIntProperty>(layout, STR("Linkage"));
+        auto* id = reflected::field<U::FIntProperty>(layout, STR("UUID"));
+        auto* continuation = reflected::field<U::FNameProperty>(layout, STR("ExecutionFunction"));
+        auto* target = reflected::field<U::FObjectProperty>(layout, STR("CallbackTarget"));
+        if (!move.object(STR("Component"), 0, scene_path) ||
+            !move.structure(STR("TargetRelativeLocation"), 8, sizeof(Vector), vector_path) ||
+            !move.structure(STR("TargetRelativeRotation"), 0x20, sizeof(Vector), rotator_path) ||
+            !move.set_bool(STR("bEaseOut"), 0x38, goal.open) || !move.set_bool(STR("bEaseIn"), 0x39, true) ||
+            !move.param<U::FFloatProperty>(STR("OverTime"), 0x3c, sizeof(float)) ||
+            !move.set_bool(STR("bForceShortestRotationPath"), 0x40, true) ||
+            !byte_enum(move.param<U::FProperty>(STR("MoveAction"), 0x41, 1), STR("/Script/Engine.EMoveComponentAction")) ||
+            !link || link->GetOffset_Internal() != 0 || link->GetSize() != 4 ||
+            !id || id->GetOffset_Internal() != 4 || id->GetSize() != 4 ||
+            !continuation || continuation->GetOffset_Internal() != 8 || continuation->GetSize() != sizeof(U::FName) ||
+            !target || target->GetOffset_Internal() != 16 || target->GetSize() != sizeof(void*) ||
+            target->GetPropertyClass().Get() != find<U::UClass>(object_type)) return false;
+        move.copy_at(0, hinge);
+        move.copy_at(8, goal.location);
+        move.copy_at(0x20, goal.rotation);
+        move.copy_at(0x3c, seconds);
+        if (stop) move.copy_at(0x41, std::uint8_t{1});
+        // The component owns its own latent action without calling a stock Blueprint continuation.
+        move.copy_at(0x48, std::int32_t{-1});
+        move.copy_at(0x58, hinge);
+        move.invoke(statics);
+        return true;
+    }
+
     bool animate_preview(U::UObject* pivot, const U::FTransform_As500Plus& goal, float seconds, bool opens)
     {
         constexpr auto math_path = STR("/Script/Engine.KismetMathLibrary:Quat_Rotator");
@@ -173,37 +208,7 @@
         rotator.copy_at(0, goal.Rotation);
         rotator.invoke(math);
         const auto angles = vector(rotation, rotator.data.data());
-        if (!bounded(angles, 360)) return false;
-
-        auto* statics = reflected::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
-        reflected::Call move{statics, STR("/Script/Engine.KismetSystemLibrary:MoveComponentTo"), 9, 0x60, true};
-        auto* latent = move.structure(STR("LatentInfo"), 0x48, 24, STR("/Script/Engine.LatentActionInfo"));
-        auto* layout = latent ? latent->GetStruct().Get() : nullptr;
-        auto* link = reflected::field<U::FIntProperty>(layout, STR("Linkage"));
-        auto* id = reflected::field<U::FIntProperty>(layout, STR("UUID"));
-        auto* continuation = reflected::field<U::FNameProperty>(layout, STR("ExecutionFunction"));
-        auto* target = reflected::field<U::FObjectProperty>(layout, STR("CallbackTarget"));
-        if (!move.object(STR("Component"), 0, scene_path) ||
-            !move.structure(STR("TargetRelativeLocation"), 8, sizeof(Vector), vector_path) ||
-            !move.structure(STR("TargetRelativeRotation"), 0x20, sizeof(Vector), rotator_path) ||
-            !move.set_bool(STR("bEaseOut"), 0x38, opens) || !move.set_bool(STR("bEaseIn"), 0x39, true) ||
-            !move.param<U::FFloatProperty>(STR("OverTime"), 0x3c, sizeof(float)) ||
-            !move.set_bool(STR("bForceShortestRotationPath"), 0x40, true) ||
-            !byte_enum(move.param<U::FProperty>(STR("MoveAction"), 0x41, 1), STR("/Script/Engine.EMoveComponentAction")) ||
-            !link || link->GetOffset_Internal() != 0 || link->GetSize() != 4 ||
-            !id || id->GetOffset_Internal() != 4 || id->GetSize() != 4 ||
-            !continuation || continuation->GetOffset_Internal() != 8 || continuation->GetSize() != sizeof(U::FName) ||
-            !target || target->GetOffset_Internal() != 16 || target->GetSize() != sizeof(void*) ||
-            target->GetPropertyClass().Get() != find<U::UClass>(object_type)) return false;
-        move.copy_at(0, pivot);
-        move.copy_at(8, position(goal));
-        move.copy_at(0x20, angles);
-        move.copy_at(0x3c, seconds);
-        // The disposable local pivot owns this latent action. It has no Blueprint continuation.
-        move.copy_at(0x48, std::int32_t{-1});
-        move.copy_at(0x58, pivot);
-        move.invoke(statics);
-        return true;
+        return bounded(angles, 360) && move_guest_hinge(pivot, {false, false, opens, angles, position(goal)}, seconds);
     }
 
     bool play_preview_sound(const Hinge& door, bool opens)
@@ -255,10 +260,10 @@
             if (!entry.sequence && !slot) slot = &entry;
         }
         if (!slot) return;
-        const auto until = Clock::now() + std::chrono::milliseconds{700} +
+        const auto completes = Clock::now() +
             std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>{time});
-        *slot = {seat.world, seat.driver, seat.pawn, seat.save, door.actor, door.panel, {}, {}, until, intent.actor, sequence,
-            intent.open};
+        *slot = {seat.world, seat.driver, seat.pawn, seat.save, door.actor, door.panel, {}, {}, completes,
+            completes + std::chrono::milliseconds{700}, intent.actor, sequence, intent.open};
         auto* pivot = clone_door_component(door.actor, root, door.arrow, false, preview_attempt);
         slot->pivot = pivot;
         auto* visual = pivot ? clone_door_component(door.actor, pivot, door.panel, true, preview_attempt) : nullptr;
@@ -283,4 +288,17 @@
         }
         slot->cue = play_preview_sound(door, intent.open);
         preview_attempt = "active";
+    }
+
+    bool confirm_guest_preview(const Door::Seat& seat, const Hinge& door, bool open)
+    {
+        for (auto& preview : previews)
+        {
+            if (!preview.sequence || preview.actor.Get() != door.actor || !preview.in_seat(seat)) continue;
+            const bool matches = preview.open == open;
+            if (matches && Clock::now() < preview.completes) preview.expires = preview.completes;
+            else retire_preview(preview);
+            return matches;
+        }
+        return false;
     }

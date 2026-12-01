@@ -5235,10 +5235,14 @@ namespace
                     }
                     for (std::size_t index = 4; projecting && index < fields.size(); ++index)
                     {
-                        const auto row = split_fixed_fields<10>(fields[index], '|');
+                        auto request = fields[index];
+                        constexpr std::string_view motion_suffix = "|motion";
+                        const bool animate = request.ends_with(motion_suffix);
+                        if (animate) request.remove_suffix(motion_suffix.size());
+                        const auto row = split_fixed_fields<10>(request, '|');
                         const auto expected = row ? requested_door_pose(*row) : std::nullopt;
                         RC::Unreal::UObject* occurrence{};
-                        if (expected && door::apply(seat, row->front(), *expected).empty())
+                        if (expected && door::apply(seat, row->front(), *expected, animate).empty())
                             if (const auto actual = door::read(seat, row->front(), nullptr, &occurrence))
                             {
                                 if (auto* tracked = track_resident_door(row->front(), occurrence)) tracked->pose = actual;

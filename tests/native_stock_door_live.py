@@ -135,6 +135,22 @@ async def slide_sample(fixture, opens):
         raise AssertionError(f"Observatory sliding door did not settle open={opens}. Last readback was {result!r}") from error
 
 
+async def observe_slider_in_motion(fixture, origin):
+    latest = b""
+    try:
+        async with asyncio.timeout(6):
+            while True:
+                latest = await fixture.action(7)
+                fields = latest.split(b"\t")
+                if len(fields) == 13 and fields[0] == b"door":
+                    panel = tuple(map(float, fields[10:]))
+                    if 5 < math.dist(origin, panel) < 150:
+                        return panel
+                await asyncio.sleep(.02)
+    except TimeoutError as error:
+        raise AssertionError(f"Guest slider never showed an intermediate panel position. Last readback was {latest!r}") from error
+
+
 async def observatory_slider(shared, fixture, identity, *, host_roster=None):
     side, other = ("b", "a") if host_roster else ("a", "b")
 
@@ -157,6 +173,7 @@ async def observatory_slider(shared, fixture, identity, *, host_roster=None):
         return measured
 
     baseline = await agree("closed", False, None)
+    previous = baseline
     try:
         for actor in ("b", "a"):
             for state in (True, False):
@@ -186,7 +203,9 @@ async def observatory_slider(shared, fixture, identity, *, host_roster=None):
                     if result == PRESSED.decode("ascii"):
                         break
                 assert result == PRESSED.decode("ascii"), (step, result)
-                await agree(step, state, baseline)
+                if side == "a" and actor == "b":
+                    record(f"{step}-motion", panel=await observe_slider_in_motion(fixture, previous["panel"]))
+                previous = await agree(step, state, baseline)
     finally:
         if host_roster:
             restored = await fixture.action(7, "restore")

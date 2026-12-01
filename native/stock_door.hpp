@@ -65,7 +65,7 @@ namespace silverfish::native_stock_door
     Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
         RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);
     std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open);
-    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected);
+    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected, bool animate);
     void clear_scope();
     void shutdown();
 }

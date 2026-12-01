@@ -760,7 +760,7 @@ namespace silverfish::native_stock_door
         return actual && pose_matches(*actual, *matching->goal) ? observe(*door) : std::nullopt;
     }
 
-    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected)
+    std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected, bool animate)
     {
         if (!seat.server || expected.locked || !own_seat(seat) ||
             !bounded(expected.location, 10000) || !bounded(expected.rotation, 360)) return "stock_door_projection_scope_unavailable";
@@ -768,13 +768,44 @@ namespace silverfish::native_stock_door
         const auto before = door ? pose(*door) : std::nullopt;
         if (!before || before->locked || before->broken != expected.broken ||
             !stock_path_position(*door, expected.location)) return "stock_door_projection_pose_unavailable";
-        if (pose_matches(*before, expected))
+        const auto now = Clock::now();
+        auto pending = std::ranges::find_if(guest_motions, [&](const Motion& motion) {
+            return motion.goal && motion.belongs(seat, *door);
+        });
+        auto at_target = *before;
+        at_target.open = expected.open;
+        const bool moved = pose_matches(at_target, expected);
+        const bool continuing = pending != guest_motions.end() && pose_matches(*pending->goal, expected);
+        if (continuing && !moved && now < pending->expires) return "stock_door_projection_moving";
+        const bool predicted = confirm_guest_preview(seat, *door, expected.open);
+        if (!continuing && !predicted && animate && !moved &&
+            (before->open != expected.open || pending != guest_motions.end()) &&
+            reflected::flag(door->actor, STR("bReplicates")) == false &&
+            position_matches(expected.location, expected.open ? door->opened : door->closed))
         {
-            for (auto& preview : previews)
-                if (preview.sequence && preview.actor.Get() == door->actor && preview.in_seat(seat) &&
-                    preview.open == expected.open) retire_preview(preview);
-            return {};
+            auto slot = pending == guest_motions.end() ? std::ranges::find_if(guest_motions, [&](const Motion& motion) {
+                return !motion.goal || !motion.actor.Get() || !motion.hinge.Get();
+            }) : pending;
+            auto* duration = field<U::FFloatProperty>(door->actor, STR("Over Time"));
+            const float seconds = duration ? duration->GetPropertyValueInContainer(door->actor) : 0.f;
+            if (slot != guest_motions.end() && seconds >= .06f && seconds <= 3.f &&
+                move_guest_hinge(door->arrow, expected, seconds))
+            {
+                const auto wait = std::chrono::duration_cast<Clock::duration>(
+                    std::chrono::duration<double>{seconds}) + std::chrono::milliseconds{250};
+                *slot = {seat.world, seat.driver, seat.pawn, seat.save, door->actor, door->arrow,
+                    now + wait, expected.open, expected.broken, expected.location, expected};
+                play_preview_sound(*door, expected.open);
+                return "stock_door_projection_moving";
+            }
         }
+        if (pending != guest_motions.end())
+        {
+            move_guest_hinge(door->arrow, *pending->goal, 0.f, true);
+            *pending = {};
+        }
+        if (pose_matches(*before, expected)) return {};
+
         const U::FWeakObjectPtr door_actor{door->actor}, arrow{door->arrow};
         const auto binding_current = [&] {
             return own_seat(seat) && live(door_actor.Get()) && live(arrow.Get()) &&
@@ -785,12 +816,7 @@ namespace silverfish::native_stock_door
         if (!binding_current())
             return "stock_door_projection_owner_changed";
         door->open->SetPropertyValueInContainer(door->actor, expected.open);
-        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected))
-        {
-            for (auto& preview : previews)
-                if (preview.sequence && preview.actor.Get() == door->actor && preview.in_seat(seat)) retire_preview(preview);
-            return {};
-        }
+        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected)) return {};
         if (binding_current() && set_relative(door->arrow, *before) && binding_current())
             door->open->SetPropertyValueInContainer(door->actor, before->open);
         return "stock_door_projection_readback";
@@ -802,6 +828,15 @@ namespace silverfish::native_stock_door
         dispatching = nullptr;
         motions = {};
         local_host = {};
+        for (auto& motion : guest_motions)
+        {
+            auto* actor = motion.actor.Get();
+            auto* hinge = motion.hinge.Get();
+            if (motion.goal && live(actor) && live(hinge) && object(actor, STR("Arrow")) == hinge &&
+                reflected::flag(actor, STR("bActorIsBeingDestroyed")) == false)
+                move_guest_hinge(hinge, *motion.goal, 0.f, true);
+        }
+        guest_motions = {};
         for (auto& preview : previews) retire_preview(preview);
         preview_attempt = {};
     }

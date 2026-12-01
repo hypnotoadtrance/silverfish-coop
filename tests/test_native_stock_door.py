@@ -264,7 +264,8 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         retired = self.actions.world_frame(absent, self.epoch)
         self.assertEqual(retired, {"map": CROSSROADS, "epoch": self.epoch, "sequence": 15, "doors": {}})
         self.assertIs(self.actions.world_frame(dict(absent, sequence=16), self.epoch), retired)
-        self.assertEqual(self.actions.world_frame(absent, "e" * 32), {})
+        self.assertEqual(self.actions.world_frame(absent, "e" * 32),
+                         {"map": CROSSROADS, "epoch": "e" * 32, "sequence": 15, "doors": {}})
     async def test_pending_motion_releases_dispatch_and_deduplicates_until_authoritative_frame(self):
         reply = {**self.host.last_game, "sequence": 11,
                  "ack": {"message": "stock hinged door interaction dispatched closed"}}
@@ -513,6 +514,34 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             if first_batch[0] in current[door.KEY]:
                 break
         self.assertEqual(current[door.KEY], {visible: opened, first_batch[0]: opened})
+
+    async def test_resident_projection_plays_new_motion_after_the_arrival_baseline(self):
+        seat, save = "c" * 32, "d" * 32
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        visit = seat, self.epoch, save, pawn
+        game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": save,
+                "pawns": {"local": {"name": pawn}}}
+        host_game = {"state": "hosting", "map": CROSSROADS, "sequence": 10}
+        view = door.GuestView()
+        baseline = self.actions.world_frame(host_game, self.epoch)
+        self.assertEqual(baseline["doors"], {})
+        view.reconcile({door.KEY: baseline}, CROSSROADS, self.epoch)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={
+            **game, door.LOCAL_SCOPE: pawn,
+            "ack": {"message": "stock door flags and hinge transform synchronized|1"},
+        }))
+        opened = dict(self.closed, open=True, yaw=90)
+
+        async def sends_motion(observed):
+            frame = dict(baseline, sequence=11, doors={self.actor: dict(opened, observed_at=observed)})
+            view.reconcile({door.KEY: frame}, CROSSROADS, self.epoch)
+            await door.project(bridge, game, frame, self.epoch, resident_visit=visit, resident_view=view)
+            return bridge.command.await_args.args[-1].endswith("|motion")
+
+        self.assertFalse(await sends_motion(10))
+        self.assertTrue(await sends_motion(11))
+        view.reconcile({}, CROSSROADS, "e" * 32)
+        self.assertIsNone(view.baseline_sequence)
 
     def test_resident_press_keeps_exact_session_visit_save_and_pawn(self):
         session, save_scope, pawn = "c" * 32, "d" * 32, "local pawn"
