@@ -2844,7 +2844,7 @@ MOUNTED_JOURNAL_COMPANION = "SFCoop_MountedQuestCompanion"
 MOUNTED_DIALOGUE_START = "SFCoop_MountedQuestDialogueStart"
 STOCK_DIALOGUE_START = "Photo_BrnzQuarry"
 DIALOGUE_FLAG = "DialogueFixture_Heard"
-DIALOGUE_REPUTATION = "Rep_Stranger"
+DIALOGUE_REPUTATION = "Rep_Commune"
 DIALOGUE_REP_DELTA = 9
 
 
@@ -3296,7 +3296,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         assert rep_receipt["sequence"] == results[-1]["sequence"] + 1
         assert [row["sequence"] for row in activation_receipts] == [rep_receipt["sequence"] + 1, rep_receipt["sequence"] + 2]
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
-        for receipt, body in ((flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"), (rep_receipt, f"!rep|1:{DIALOGUE_REP_DELTA}")):
+        for receipt, body in ((flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"), (rep_receipt, f"!rep|2:{DIALOGUE_REP_DELTA}")):
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
             replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
             assert replay[report.result_key]["status"] == "already-applied", replay
@@ -3371,9 +3371,9 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
         return tuple(map(int, values))
 
     before_host, before_guest, before_wallet = await balances()
-    before_rep = await wait_for(lambda: (status,) if (status := host.last_game.get("native-resident-reputation")) else None,
+    before_rep = await wait_for(lambda: host.last_game.get("native-resident-reputation"),
                                 "the host faction reputation baseline", timeout=8)
-    before_rep = dialogue_reputation(before_rep[0])
+    before_rep = dialogue_reputation(before_rep)
     assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
     offers = {
         MOUNTED_JOURNAL_QUEST: "mounted-finish",

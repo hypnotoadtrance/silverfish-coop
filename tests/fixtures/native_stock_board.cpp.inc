@@ -389,7 +389,7 @@ namespace
                     STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
                     U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
                 !stock_simmi_effect<U::FByteProperty>(schema, prepared.get(),
-                    STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F"), std::uint8_t{1}, 9))
+                    STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F"), std::uint8_t{2}, 9))
                 return "simmi_fixture_stock_effects_unavailable";
             auto* starts = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
             auto* started = starts ? U::CastField<U::FStructProperty>(starts->GetInner()) : nullptr;
