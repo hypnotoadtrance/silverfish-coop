@@ -6,7 +6,7 @@ import uuid
 
 from . import native_gold, native_guest_inventory, native_inventory, native_inventory_layout, party
 from .content_paths import item_class_name, named_actor
-from .local_bridge import combat_command
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 
 
 ACTION = "native-guest-flare-throw"
@@ -140,8 +140,10 @@ async def perform_resident(host, bridge, guest_id, character, operation, selecti
     try:
         evidence = await combat_command(bridge, (RESIDENT, scope, visit.area, character, visit.pawn,
                                                  str(sequence), body), operation, timeout=2)
-    except (OSError, RuntimeError, ValueError) as error:
+    except (OSError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
         raise party.RuleError("native_guest_flare_receipt_unavailable") from error
+    except (RuntimeError, ValueError) as error:
+        raise party.RuleError("native_guest_flare_receipt_invalid") from error
     if evidence["status"] != "accepted":
         raise party.RuleError(evidence["status"])
     if lookup(host, guest_id, character, session, epoch) != visit:
@@ -149,7 +151,7 @@ async def perform_resident(host, bridge, guest_id, character, operation, selecti
     host.queue_guest_save(character, visit.pawn)
     if evidence["after"] == 0:
         host.native_pickup.forget_committed_row(character, evidence["guid"])
-    return {RESIDENT_RESULT: {**evidence, "session": session, "visit": epoch, "character": character,
+    return {RESIDENT_RESULT: {**evidence, "status": "applied", "session": session, "visit": epoch, "character": character,
                               "sequence": sequence, "operation_id": operation, "throw": body}}
 
 

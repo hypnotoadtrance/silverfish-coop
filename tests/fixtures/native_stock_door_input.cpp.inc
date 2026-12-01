@@ -329,12 +329,15 @@ namespace silverfish::stock_power_fixture
     namespace U = RC::Unreal;
     namespace power = native_stock_power;
     constexpr const char* power_proof = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF";
+    constexpr std::string_view warehouse_circuit =
+        "CircutBox_BP_C /Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1";
 
-    bool qualified(const power::Seat& seat)
+    bool qualified(const power::Seat& seat, std::string_view name = {})
     {
         return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
-            standing(seat.pawn) && seat.world->GetPathName() == STR(
-                "/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P");
+            standing(seat.pawn) && seat.world->GetPathName() == (name == warehouse_circuit
+                ? STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P")
+                : STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"));
     }
 
     std::string discover_tv(const power::Seat& seat)
@@ -367,10 +370,32 @@ namespace silverfish::stock_power_fixture
 
     std::string read(const power::Seat& seat, std::string_view name)
     {
-        if (!qualified(seat)) return "stock_power_fixture_scope_unavailable";
+        if (!qualified(seat, name)) return "stock_power_fixture_scope_unavailable";
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
+        if (name == warehouse_circuit)
+        {
+            auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+            auto* linked = field<U::FArrayProperty>(actor, STR("ActorsToPower"));
+            auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
+            if (!entry) return "stock_power_fixture_circuit_links_unavailable";
+            U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(actor));
+            if (targets.Num() > 256) return "stock_power_fixture_circuit_links_unavailable";
+            unsigned bulbs{}, visible{};
+            for (int index = 0; index < targets.Num(); ++index)
+            {
+                auto* target = entry->GetObjectPropertyValue(targets.GetRawPtr(index));
+                if (!live(target)) continue;
+                auto* bulb = object_field(target, STR("PointLight"));
+                if (!live(bulb)) bulb = object_field(target, STR("SpotLight"));
+                auto* on = field<U::FBoolProperty>(bulb, STR("bVisible"));
+                if (!on || bulb->GetOuterPrivate() != target) continue;
+                ++bulbs;
+                if (on->GetPropertyValueInContainer(bulb)) ++visible;
+            }
+            return std::format("circuit\t{}\t{}\t{}", state->powered ? 1 : 0, bulbs, visible);
+        }
         constexpr std::array lamps{"none", "intact", "broken", "removed"};
         return std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
             lamps.at(static_cast<std::size_t>(state->lamp));
@@ -378,7 +403,7 @@ namespace silverfish::stock_power_fixture
 
     std::string press(const power::Seat& seat, std::string_view name)
     {
-        if (!qualified(seat) || !power::read(seat, name)) return "stock_power_fixture_scope_unavailable";
+        if (!qualified(seat, name) || !power::read(seat, name)) return "stock_power_fixture_scope_unavailable";
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return "stock_power_fixture_actor_missing";
         auto* box = object_field(actor, STR("Box"));

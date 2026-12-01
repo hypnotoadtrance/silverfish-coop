@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import uuid
 
 from tools.silverfish import (
-    native_damage_feedback, native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
+    native_damage_feedback, native_flare, native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
@@ -22,6 +22,11 @@ RECONCILIATION_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_RECONCILIATION_PROOF"
 RECONCILIATION_SHOT = 2
 DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
+WAREHOUSE_CIRCUIT = f"CircutBox_BP_C {DOCK}.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1"
+POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
+SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
+FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
+FLARE = "/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
 FIGHT_TIMEOUT = 115
@@ -40,6 +45,49 @@ async def witness(shared, label, identity, timeout=10):
     return await message(shared / f"{label}.json", matches, timeout=timeout)
 
 
+async def warehouse_power(fixture, *, expected=None, power=None):
+    last = b""
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                last = await fixture.action(28, WAREHOUSE_CIRCUIT)
+                fields = last.split(b"\t")
+                if len(fields) == 4 and fields[0] == b"circuit":
+                    powered, bulbs, visible = map(int, fields[1:])
+                    state = powered, bulbs, visible
+                    if (0 < bulbs and 0 <= visible <= bulbs and (expected is None or state == expected)
+                            and (power is None or powered == power)):
+                        return state
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Warehouse circuit readback {last!r}, expected {expected!r}") from error
+
+
+async def warehouse_switch(shared, fixture, identity, *, host):
+    if host:
+        baseline = await warehouse_power(fixture)
+        record(shared, "b-warehouse-circuit-ready", identity, state=baseline)
+        notice = await witness(shared, "a-warehouse-circuit-toggled", identity)
+        changed = tuple(notice["state"])
+        assert changed[:2] == (1 - baseline[0], baseline[1]) and changed[2] != baseline[2], notice
+        await warehouse_power(fixture, expected=changed)
+        assert await fixture.action(27, WAREHOUSE_CIRCUIT) == b"stock_interact_pressed"
+        await warehouse_power(fixture, expected=baseline)
+        record(shared, "b-warehouse-circuit-restored", identity)
+        await witness(shared, "a-warehouse-circuit-restored", identity)
+        record(shared, "b-stock-warehouse-circuit-proof", identity, before=baseline, after=changed, verified=True)
+    else:
+        notice = await witness(shared, "b-warehouse-circuit-ready", identity)
+        baseline = tuple(notice["state"])
+        await warehouse_power(fixture, expected=baseline)
+        assert await fixture.action(27, WAREHOUSE_CIRCUIT) == b"stock_interact_pressed"
+        last = await warehouse_power(fixture, power=1 - baseline[0])
+        record(shared, "a-warehouse-circuit-toggled", identity, state=last)
+        await witness(shared, "b-warehouse-circuit-restored", identity)
+        await warehouse_power(fixture, expected=baseline)
+        record(shared, "a-warehouse-circuit-restored", identity)
+
+
 async def fixture_reply(fixture, action, argument, *, retry=(), timeout=8):
     last = b""
     try:
@@ -51,6 +99,64 @@ async def fixture_reply(fixture, action, argument, *, retry=(), timeout=8):
                 await asyncio.sleep(.075)
     except TimeoutError as error:
         raise AssertionError(f"Dock stock action {action} failed with last reply {last!r}") from error
+
+
+async def dock_flare_world(fixture, projectile):
+    raw = await fixture_reply(fixture, 194, f"flare-world|{projectile}", retry=(b"dock_fixture_waiting_",))
+    tag, lit, visible, *position = raw.split(b"\t")
+    assert tag == b"stock-dock-flare" and (lit, visible) == (b"true", b"true"), raw
+    coordinates = tuple(map(float, position))
+    assert len(coordinates) == 3 and all(map(math.isfinite, coordinates)), raw
+    return coordinates
+
+
+async def guest_flare(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    notice = await witness(shared, "b-stock-dock-flare-ready", identity)
+    guid = notice["guid"]
+    loadout = loadout_sample(await fixture_reply(fixture, 194, f"flare-loadout|{guid}"), shotgun=True)
+    assert (loadout["guid"], loadout["rounds"]) == (guid, 2), loadout
+    await fixture_reply(fixture, 194, f"flare-equip|{guid}")
+    assert await fixture_reply(fixture, 194, f"flare-read|{guid}", retry=(b"dock_fixture_waiting_",)
+                               ) == f"stock-dock-equip-ready\t{guid}\t2".encode("ascii")
+    baseline = time.time()
+    assert await fixture.action(194, f"flare-press|{guid}") == b"stock-dock-flare-input"
+    await asyncio.sleep(.25)
+    assert await fixture.action(194, f"flare-release|{guid}") == b"stock-dock-flare-input"
+    event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
+                                         if row.get("event", "").startswith("native_throwable_")), None),
+                           "one relayed stock guest flare throw", timeout=10)
+    assert event["event"] == "native_throwable_relayed", event
+    target = f"{identity['session']}@{identity['visit']}@{event['sequence']}@{guid}|{FLARE}|2|0|-1"
+    replay = await client.gameplay_action(native_flare.RESIDENT, event["operation_id"], target)
+    outcome = replay[native_flare.RESIDENT_RESULT]
+    assert (outcome["status"], outcome["before"], outcome["after"], outcome["guid"]) == ("applied", 2, 1, guid), outcome
+    position = await dock_flare_world(fixture, outcome["projectile"])
+    assert await fixture.action(194, f"flare-read|{guid}") == f"stock-dock-equip-ready\t{guid}\t1".encode("ascii")
+    assert fingerprint(client.bridge.process.profile) == before
+    record(shared, "a-stock-dock-flare-thrown", identity, proof=outcome, position=position)
+    await witness(shared, "b-stock-dock-flare-proof", identity)
+
+
+async def host_flare(shared, fixture, engine, host, identity, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    guid = uuid.uuid4().hex.upper()
+    loadout = loadout_sample(await fixture_reply(fixture, 194, f"flare-loadout|{guid}|{pawn}",
+                                                 retry=(b"dock_fixture_waiting_",)), shotgun=True)
+    assert (loadout["guid"], loadout["rounds"]) == (guid, 2), loadout
+    record(shared, "b-stock-dock-flare-ready", identity, guid=guid)
+    thrown = await witness(shared, "a-stock-dock-flare-thrown", identity, timeout=24)
+    outcome = thrown["proof"]
+    assert (outcome["after"], outcome["guid"]) == (1, guid), outcome
+    position = await dock_flare_world(fixture, outcome["projectile"])
+    inventory = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, DOCK,
+                                                           identity["character"], pawn)
+    weapon, = [row for row in inventory.splitlines() if guid.encode("ascii") in row]
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=1" in weapon, weapon
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    record(shared, "b-stock-dock-flare-proof", identity, verified=True, share=outcome["projectile"],
+           host_position=position, guest_position=thrown["position"], checkpoint_unchanged=True)
 
 
 async def read_worker(fixture):
@@ -69,13 +175,13 @@ async def read_worker(fixture):
             "mesh_collision": None if collision < 0 else collision, "drops": row[18:]}
 
 
-def loadout_sample(raw):
+def loadout_sample(raw, *, shotgun=False):
     row = raw.decode("ascii").split("\t")
     assert len(row) == 4 and row[0] == "stock-dock-loadout", ("Dock sidearm preparation", raw)
     _, guid, rounds, source = row
     assert len(guid) == 32 and guid.isalnum() and source in ("seeded", "reused"), raw
     rounds = int(rounds)
-    assert 4 <= rounds <= 8, raw
+    assert rounds in (1, 2) if shotgun else 4 <= rounds <= 8, raw
     return {"guid": guid, "rounds": rounds, "source": source}
 
 
@@ -141,6 +247,104 @@ async def guest_position(client, identity, point):
         return position if position and math.dist(position, point) < 70 else None
 
     return await wait_for(near, "the guest's stock Dock approach", timeout=6)
+
+
+async def guest_shotgun(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    request = await witness(shared, "b-stock-dock-shotgun-ready", identity, timeout=18)
+    guid = request["loadout"]["guid"]
+    prepare = "seed-loadout" if request["loadout"]["source"] == "seeded" else "match-loadout"
+    own = loadout_sample(await fixture_reply(fixture, 193, f"{prepare}|{guid}",
+                                             retry=(b"dock_fixture_waiting_loadout_projection",)), shotgun=True)
+    assert (own["guid"], own["rounds"]) == (guid, 1), own
+    await fixture_reply(fixture, 194, f"equip|{guid}")
+    confirmed = await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",))
+    assert confirmed == f"stock-dock-equip-ready\t{guid}\t1".encode("ascii"), confirmed
+    baseline = time.time()
+    started = await fixture_reply(fixture, 194, f"reload|{guid}")
+    assert started.startswith(b"stock-dock-reload\t1\t"), started
+    event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
+                                         if row.get("event", "").startswith("native_weapon_reload_result_")), None),
+                           "the Sawed-Off Shotgun manual reload", timeout=12)
+    assert event["event"] == "native_weapon_reload_result_relayed", event
+    assert await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",)
+                               ) == f"stock-dock-equip-ready\t{guid}\t2".encode("ascii")
+    record(shared, "a-stock-dock-shotgun-reloaded", identity, operation=event["operation_id"])
+
+    ready = await witness(shared, "b-stock-dock-shotgun-position", identity)
+    await guest_position(client, identity, ready["position"])
+    for index in range(1, 3):
+        raw = await fixture_reply(fixture, 195, f"fire|{guid}", retry=(
+            b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
+            b"native_resident_shot_fixture_input_busy",
+        ))
+        tag, sequence, loaded, remaining, births = raw.split(b"\t")
+        assert tag == b"stock-dock-shot" and (int(loaded), int(remaining), int(births)) == (3 - index, 2 - index, 9), raw
+        record(shared, f"a-stock-dock-shotgun-{index}", identity, sequence=int(sequence))
+        settled = await witness(shared, f"b-stock-dock-shotgun-{index}", identity, timeout=14)
+        if settled["dead"]:
+            await wait_worker(fixture, stock_ragdoll_marker, "the guest's Sawed-Off Shotgun kill")
+            break
+        if settled.get("position") is not None:
+            await guest_position(client, identity, settled["position"])
+    else:
+        raise AssertionError("The warehouse worker survived two Sawed-Off Shotgun hits")
+    assert fingerprint(client.bridge.process.profile) == before
+    record(shared, "a-stock-dock-shotgun-verified", identity)
+
+
+async def host_shotgun(shared, fixture, engine, host, identity, pawn, checkpoint):
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    character = identity["character"]
+    guid = uuid.uuid4().hex.upper()
+    loadout = loadout_sample(await fixture_reply(fixture, 193, f"loadout|{guid}|{pawn}",
+                                                 retry=(b"dock_fixture_waiting_",)), shotgun=True)
+    assert (loadout["guid"], loadout["rounds"]) == (guid, 1), loadout
+    record(shared, "b-stock-dock-shotgun-ready", identity, loadout=loadout)
+    await witness(shared, "a-stock-dock-shotgun-reloaded", identity, timeout=22)
+    inventory = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, DOCK, character, pawn)
+    weapon = next(row for row in inventory.splitlines() if loadout["guid"].encode("ascii") in row)
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=2" in weapon and b"Wep_SawnOff_ShotGun_C" in weapon, weapon
+    position = await approach(fixture, "stage", pawn)
+    initial = await read_worker(fixture)
+    assert initial["alive"], initial
+    record(shared, "b-stock-dock-shotgun-position", identity, position=position)
+
+    last = initial
+    contacts = []
+    for index in range(1, 3):
+        fired = await witness(shared, f"a-stock-dock-shotgun-{index}", identity)
+
+        def worker_pellets():
+            visit, receipts = host.resident_combat.completed.get(character, (None, {}))
+            if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
+                return None
+            for _, reply in receipts.values():
+                proof = reply.get(native_resident_combat.ContactInput.result_key)
+                if not proof or not proof["contact"].startswith(f"{fired['sequence']}|{loadout['guid']}|#"):
+                    continue
+                shot, _, impacts = native_resident_combat.parse_body(native_resident_combat.CONTACT, proof["contact"], proof["sequence"])
+                if shot == fired["sequence"] and any(impact[1] == WORKER for impact in impacts):
+                    return proof
+            return None
+
+        contact = await wait_for(worker_pellets, "the guest's Sawed-Off Shotgun pellets on the stock worker", timeout=10)
+        assert contact["status"] == "applied", contact
+        current = await wait_worker(fixture, lambda row: row["health"] < last["health"] and row["credit"] == "guest",
+                                    "host health loss from the guest's shotgun pellets")
+        contacts.append(contact)
+        dead = not current["alive"]
+        if not dead and index == 1:
+            position = await approach(fixture, "retreat", pawn)
+        record(shared, f"b-stock-dock-shotgun-{index}", identity, dead=dead, position=None if dead else position)
+        last = current
+        if dead:
+            break
+    assert stock_ragdoll_marker(await wait_worker(fixture, stock_ragdoll_marker, "the host's stock shotgun kill"))
+    await witness(shared, "a-stock-dock-shotgun-verified", identity)
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    record(shared, "b-stock-dock-shotgun-proof", identity, verified=True, contacts=contacts, host_worker=last)
 
 
 def contact_for(host, identity, pawn, shot, guid):
@@ -677,8 +881,16 @@ async def guest(shared, fixture, client, identity, role_frame):
     if current is None:
         record(shared, "a-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
         return identity
-    await run_optional(shared, current, "a", guest_fight(shared, fixture, client, current),
-                       name="dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if os.environ.get(POWER_FLAG) == "1":
+        await run_optional(shared, current, "a", warehouse_switch(shared, fixture, current, host=False),
+                           name="warehouse-circuit", area=DOCK, timeout=35)
+    if os.environ.get(FLARE_FLAG) == "1":
+        await run_optional(shared, current, "a", guest_flare(shared, fixture, client, current),
+                           name="dock-flare", area=DOCK, timeout=45)
+    shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
+    fight = guest_shotgun if shotgun else guest_fight
+    await run_optional(shared, current, "a", fight(shared, fixture, client, current),
+                       name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
     return await guest_leg(shared, client, current, ROUTES[1], role_frame, "return")
 
 
@@ -689,8 +901,16 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         record(shared, "b-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
         return pawn
     current, current_pawn = arrived
-    await run_optional(shared, current, "b", host_fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
-                       name="dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if os.environ.get(POWER_FLAG) == "1":
+        await run_optional(shared, current, "b", warehouse_switch(shared, fixture, current, host=True),
+                           name="warehouse-circuit", area=DOCK, timeout=35)
+    if os.environ.get(FLARE_FLAG) == "1":
+        await run_optional(shared, current, "b", host_flare(shared, fixture, engine, worker, current, current_pawn, checkpoint),
+                           name="dock-flare", area=DOCK, timeout=45)
+    shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
+    fight = host_shotgun if shotgun else host_fight
+    await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
+                       name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
     _, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                       ROUTES[1], checkpoint, bound, "return")
     return returned_pawn

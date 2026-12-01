@@ -1,5 +1,6 @@
 // Appended to the isolated stock Pause translation unit when the Dock check is requested.
 #include "campaign_npc.hpp"
+#include "guest_reload_input.hpp"
 #include "weather_reflection.hpp"
 
 namespace
@@ -8,6 +9,16 @@ namespace
     constexpr auto dock_combat_worker = STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:"
         "PersistentLevel.NPC_Survivor_Worker_C_2");
     constexpr char dock_combat_flag[] = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF";
+    constexpr auto dock_shotgun_class = STR("/Game/Classes/Weapons/Wep_SawnOff_ShotGun.Wep_SawnOff_ShotGun_C");
+    constexpr auto dock_shotgun_ammo = STR("/Game/Classes/Items/Ammo_ShotgunShells_BP.Ammo_ShotgunShells_BP_C");
+    constexpr auto dock_flare_class = STR("/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C");
+    constexpr auto dock_flare_projectile = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/"
+        "Flare_Projectile_BP.Flare_Projectile_BP_C");
+
+    bool dock_shotgun_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF");
+    }
 
     bool stock_dock_combat_fixture_enabled()
     {
@@ -307,7 +318,7 @@ namespace
             exact(detached, stock_merchant_save) && detached != object_field(pawn, STR("Save")) ? peer : nullptr;
     }
 
-    std::string dock_combat_loadout(U::AActor* pawn, std::string_view verb, std::string_view guid, bool host)
+    std::string dock_combat_loadout(U::AActor* pawn, std::string_view verb, std::string_view guid, bool host, bool flare = false)
     {
         if (!live(pawn)) return "dock_fixture_waiting_detached_guest";
         auto* save = object_field(pawn, STR("Save"));
@@ -317,16 +328,20 @@ namespace
         auto* selection = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
         auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
         const auto wanted = stock_merchant_identity(guid);
-        auto* pistol = load_fixture_item_class(quick_slot_pistol, STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"));
-        if (!items.valid() || !row || !backpack || !selection || !wanted || !live(pistol) ||
-            pistol->GetPathName() != quick_slot_pistol) return "dock_fixture_loadout_schema_unavailable";
+        const bool shotgun = !flare && dock_shotgun_fixture_enabled();
+        const auto* weapon_class = flare ? dock_flare_class : shotgun ? dock_shotgun_class : quick_slot_pistol;
+        auto* weapon = load_fixture_item_class(weapon_class, flare ? STR("/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare") : shotgun ?
+            STR("/Game/Classes/Weapons/Wep_SawnOff_ShotGun.Wep_SawnOff_ShotGun") :
+            STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"));
+        if (!items.valid() || !row || !backpack || !selection || !wanted || !live(weapon) ||
+            weapon->GetPathName() != weapon_class) return "dock_fixture_loadout_schema_unavailable";
         U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
         U::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
         if (slots.Num() < 8 || slots.Num() > 64 || pack.Num() < 0 || pack.Num() > stock_merchant_row_limit)
             return "dock_fixture_loadout_stock_layout_unavailable";
 
-        constexpr int sidearm = 1;
-        auto* slot = slots.GetRawPtr(sidearm);
+        const int weapon_slot = flare ? 4 : shotgun ? 0 : 1;
+        auto* slot = slots.GetRawPtr(weapon_slot);
         auto* type = items.type(slot);
         auto actual = items.identity(slot);
         bool seeded = false;
@@ -338,17 +353,37 @@ namespace
             for (auto* rows : {&pack, &slots})
                 for (int i = 0; i < rows->Num(); ++i)
                     if (items.identity(rows->GetRawPtr(i)) == *wanted) return "dock_fixture_loadout_duplicate_guid";
-            auto* defaults = pistol->GetClassDefaultObject().Get();
+            auto reserve_guid = *wanted;
+            reserve_guid.back() ^= 1;
+            if (shotgun)
+                for (auto* rows : {&pack, &slots})
+                    for (int i = 0; i < rows->Num(); ++i)
+                        if (items.identity(rows->GetRawPtr(i)) == reserve_guid) return "dock_fixture_loadout_duplicate_reserve";
+            auto* defaults = weapon->GetClassDefaultObject().Get();
             const auto destroy = [row](void* data) { row->DestroyAndFreeValue(data); };
             std::unique_ptr<void, decltype(destroy)> staged{row->AllocateAndInitializeValue(), destroy};
             if (!staged || !merchant_calls::valid(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
-                defaults->GetClassPrivate() != pistol ||
+                defaults->GetClassPrivate() != weapon ||
                 !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) ||
-                items.type(staged.get()) != pistol || !live(pawn) || object_field(pawn, STR("Save")) != save ||
-                slots.GetRawPtr(sidearm) != slot || items.type(slot) || items.identity(slot) != MerchantGuid{})
+                items.type(staged.get()) != weapon || !live(pawn) || object_field(pawn, STR("Save")) != save ||
+                slots.GetRawPtr(weapon_slot) != slot || items.type(slot) || items.identity(slot) != MerchantGuid{})
                 return "dock_fixture_loadout_stock_conversion_unavailable";
+            if (shotgun)
+            {
+                auto* shells = load_fixture_item_class(dock_shotgun_ammo,
+                    STR("/Game/Classes/Items/Ammo_ShotgunShells_BP.Ammo_ShotgunShells_BP"));
+                auto* stock_ammo = live(shells) ? shells->GetClassDefaultObject().Get() : nullptr;
+                std::unique_ptr<void, decltype(destroy)> reserve{row->AllocateAndInitializeValue(), destroy};
+                if (!stock_ammo || !reserve || pack.Num() >= stock_merchant_row_limit ||
+                    !silverfish::loot_escrow::convert_stock_item(pawn, stock_ammo, reserve.get()) ||
+                    items.type(reserve.get()) != shells || items.rounds->GetPropertyValueInContainer(reserve.get()) != 5)
+                    return "dock_fixture_loadout_stock_reserve_unavailable";
+                std::memcpy(items.guid->ContainerPtrToValuePtr<void>(reserve.get()), reserve_guid.data(), sizeof(MerchantGuid));
+                pack.InsertValues(0);
+                row->CopyCompleteValue(pack.GetRawPtr(0), reserve.get());
+            }
             std::memcpy(items.guid->ContainerPtrToValuePtr<void>(staged.get()), wanted->data(), sizeof(MerchantGuid));
-            items.rounds->SetPropertyValueInContainer(staged.get(), 7);
+            items.rounds->SetPropertyValueInContainer(staged.get(), flare ? 2 : shotgun ? 1 : 7);
             row->CopyCompleteValue(slot, staged.get());
             if (!row->Identical(slot, staged.get())) return "dock_fixture_loadout_stock_conversion_unverified";
             type = items.type(slot);
@@ -356,8 +391,9 @@ namespace
             seeded = true;
         }
         const auto rounds = items.rounds->GetPropertyValueInContainer(slot);
-        if (type != pistol || actual == MerchantGuid{} || (!host && actual != *wanted) || rounds < 4 || rounds > 8)
-            return std::format("dock_fixture_loadout_unusable_sidearm\t{}\t{}\t{}",
+        if (type != weapon || actual == MerchantGuid{} || (!host && actual != *wanted) ||
+            rounds < (flare || shotgun ? 1 : 4) || rounds > (flare || shotgun ? 2 : 8))
+            return std::format("dock_fixture_loadout_unusable_weapon\t{}\t{}\t{}",
                 type ? RC::to_utf8_string(type->GetPathName()) : "-", stock_merchant_identity(actual), rounds);
 
         if (verb == "equip" || verb == "read-equipped")
@@ -365,7 +401,7 @@ namespace
             const auto current = selection->GetPropertyValueInContainer(save);
             auto* held = object_field(pawn, STR("EquipedItem"));
             const auto encoded = stock_merchant_identity(actual);
-            if (current == sidearm && live(held) && held->GetClassPrivate() == pistol &&
+            if (current == weapon_slot && live(held) && held->GetClassPrivate() == weapon &&
                 melee_items::local_equipped_identity(pawn, held) == encoded)
             {
                 auto* ammo = field<U::FIntProperty>(held, STR("Ammo"));
@@ -373,16 +409,61 @@ namespace
                     ? std::format("stock-dock-equip-ready\t{}\t{}", encoded, rounds) : "dock_fixture_waiting_equipped_ammo";
             }
             if (verb == "read-equipped") return "dock_fixture_waiting_sidearm";
-            if (current == sidearm && !live(held))
+            if (current == weapon_slot && !live(held))
             {
                 // A post-travel save may name the empty sidearm slot without a held actor.
                 // Clear that stale test selection before the ordinary equip callback.
                 selection->SetPropertyValueInContainer(save, -1);
             }
-            return stock_melee_select(pawn, sidearm) ? "dock_fixture_equip_dispatched" : "dock_fixture_equip_unavailable";
+            return stock_melee_select(pawn, weapon_slot) ? "dock_fixture_equip_dispatched" : "dock_fixture_equip_unavailable";
         }
         return std::format("stock-dock-loadout\t{}\t{}\t{}", stock_merchant_identity(actual), rounds,
             seeded ? "seeded" : "reused");
+    }
+
+    std::string dock_flare_fixture(const Seat& seat, U::AActor* pawn, std::string_view verb, std::string_view argument, bool host)
+    {
+        if (verb == "flare-world")
+        {
+            auto* world = U::Cast<U::UWorld>(seat.world.Get());
+            auto* actor = find<U::AActor>(RC::to_wstring(argument).c_str());
+            if (!stock_actor(actor, world, host ? 3 : 1) || !exact(actor, dock_flare_projectile) ||
+                RC::to_utf8_string(actor->GetPathName()) != argument) return "dock_fixture_waiting_flare_projectile";
+            auto* light = object_field(actor, STR("PointLight"));
+            if (!live(light) || light->GetOuterPrivate() != actor) return "dock_fixture_flare_light_unavailable";
+            const auto position = actor->K2_GetActorLocation();
+            return std::format("stock-dock-flare\t{}\t{}\t{:.3f}\t{:.3f}\t{:.3f}",
+                bool_field(actor, STR("Lit"), true), bool_field(light, STR("bVisible"), true),
+                position.X(), position.Y(), position.Z());
+        }
+        if (verb == "flare-loadout")
+        {
+            const auto separator = argument.find('|');
+            if (host != (separator != argument.npos)) return "dock_fixture_flare_arguments";
+            return dock_combat_loadout(host ? dock_combat_peer(seat, argument.substr(separator + 1)) : pawn,
+                host ? "loadout" : "seed-loadout", argument.substr(0, separator), host, true);
+        }
+        if (host) return "dock_fixture_flare_wrong_seat";
+        if (verb == "flare-equip" || verb == "flare-read")
+            return dock_combat_loadout(pawn, verb == "flare-equip" ? "equip" : "read-equipped", argument, false, true);
+        if (verb != "flare-press" && verb != "flare-release") return "dock_fixture_flare_arguments";
+        auto* flare = object_field(pawn, STR("EquipedItem"));
+        auto* type = find<U::UClass>(STR("/Game/Classes/Equipment/Grenade_Master_BP.Grenade_Master_BP_C"));
+        const U::FName name{STR("Use_Item_Primary"), U::FNAME_Find};
+        auto* call = live(flare) ? flare->GetClassPrivate()->GetFunctionByNameInChain(name) : nullptr;
+        auto* held = field<U::FBoolProperty>(call, STR("Held"));
+        auto* variance = field<U::FDoubleProperty>(call, STR("VarianceScaler"));
+        if (!exact(flare, dock_flare_class) || melee_items::local_equipped_identity(pawn, flare) != argument ||
+            !type || !call || call->GetOuterPrivate() != type || call->GetNumParms() != 2 ||
+            call->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || call->GetReturnProperty() ||
+            !held || !variance || held->GetOffset_Internal() != 0 || variance->GetOffset_Internal() != 8 ||
+            call->GetParmsSize() != 16 || !held->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !variance->HasAnyPropertyFlags(U::CPF_Parm)) return "dock_fixture_flare_wrapper_unavailable";
+        alignas(double) std::array<std::byte, 16> params{};
+        held->SetPropertyValueInContainer(params.data(), verb == "flare-press");
+        variance->SetPropertyValueInContainer(params.data(), 1.);
+        flare->ProcessEvent(call, params.data());
+        return "stock-dock-flare-input";
     }
 
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -401,6 +482,8 @@ namespace
         const auto divider = request_text.find('|');
         const auto verb = request_text.substr(0, divider);
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        if (request.action == 194 && verb.starts_with("flare-"))
+            return dock_flare_fixture(seat, pawn, verb, argument, host);
         if (request.action == 193 && (verb == "loadout" || verb == "match-loadout" || verb == "seed-loadout"))
         {
             const auto separator = argument.find('|');
@@ -411,6 +494,14 @@ namespace
         }
         if (!host && request.action == 194 && (verb == "equip" || verb == "read-equipped"))
             return dock_combat_loadout(pawn, verb, argument, false);
+        if (!host && request.action == 194 && verb == "reload" && dock_shotgun_fixture_enabled())
+        {
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            if (!exact(held, dock_shotgun_class) || melee_items::local_equipped_identity(pawn, held) != argument)
+                return "dock_fixture_reload_wrong_weapon";
+            const auto result = silverfish::native_guest_reload_input::probe_ordinary(world, RC::to_utf8_string(pawn->GetFullName()));
+            return std::format("stock-dock-reload\t{}\t{}", result.accepted ? 1 : 0, result.message);
+        }
         auto* worker = find<U::AActor>(dock_combat_worker);
         auto* base = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
         auto* actor_role = field<U::FByteProperty>(worker, STR("Role"));
@@ -541,6 +632,7 @@ namespace
             }
             auto reply = std::format("stock-dock-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
             if (reconciliation) reply.append(std::format("\t{:.6f}\t{:.6f}", health, dock_guest_reconciliation_health));
+            if (dock_shotgun_fixture_enabled()) reply.append(std::format("\t{}", shot.projectile_births));
             return reply;
         }
         if (!host || request.action != 193 || (verb != "stage" && verb != "retreat"))

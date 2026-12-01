@@ -1700,6 +1700,67 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     })
 
 
+async def read_bandage_vitals(fixture, target):
+    raw = await fixture.action(203, target)
+    tag, health, regen = raw.split(b"\t")
+    assert tag == b"stock-bandage-vitals", raw
+    return float(health), float(regen)
+
+
+async def prove_guest_bandage(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    match = lambda row: quick_slot_match(identity, row)
+    seed = await message(shared / "b-stock-bandage-seed.json", match, timeout=12)
+    guid = seed["guid"]
+    assert await fixture.action(201, guid) == b"stock_bandage_seeded"
+    menu = await fixture.action(20)
+    assert menu.startswith(b"stock-inventory\t"), menu
+    if menu == b"stock-inventory\tclosed\t0":
+        assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+    await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "the stock Bandage card", timeout=6)
+    baseline = time.time()
+    raw = await fixture.action(202, guid)
+    tag, item, start, finish, remaining = raw.split(b"\t")
+    assert (tag, item, remaining) == (b"stock-bandage-use", guid.encode("ascii"), b"0"), raw
+    assert float(finish) > float(start), ("Stock Bandage consumed without immediate regeneration", raw)
+    receipt = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
+                                          if row.get("event", "").startswith("native_personal_consumable_")), None),
+                             "the stock Bandage receipt", timeout=10)
+    assert receipt["event"] == "native_personal_consumable_relayed", receipt
+    runtime.write_json(shared / "a-stock-bandage-used.json", {
+        **identity, "guid": guid, "regen_before": float(start), "regen_after": float(finish)})
+    await message(shared / "b-stock-bandage-confirmed.json", match, timeout=12)
+    health, regen = await read_bandage_vitals(fixture, guid)
+    assert regen > float(start) and health >= seed["health"], (health, regen, seed)
+    if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
+        assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-stock-bandage-proof.json", {**identity, "health": health, "regen": regen})
+
+
+async def prove_host_bandage(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    match = lambda row: quick_slot_match(identity, row)
+    guid = uuid.uuid4().hex.upper()
+    target = quick_slot_arguments(host, character, pawn, guid)
+    assert await fixture.action(201, target) == b"stock_bandage_seeded"
+    health, regen = await read_bandage_vitals(fixture, target)
+    runtime.write_json(shared / "b-stock-bandage-seed.json", {**identity, "guid": guid, "health": health})
+    used = await message(shared / "a-stock-bandage-used.json", match, timeout=20)
+    assert used["guid"] == guid and used["regen_after"] > used["regen_before"], used
+    after_health, after_regen = await read_bandage_vitals(fixture, target)
+    assert after_regen > regen and after_health >= health, (used, after_health, after_regen)
+    body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
+    assert all(row.split(b"\t", 5)[3] != guid.encode("ascii") for row in body.splitlines() if row.startswith(b"item\t"))
+    runtime.write_json(shared / "b-stock-bandage-confirmed.json", identity)
+    guest = await message(shared / "a-stock-bandage-proof.json", match, timeout=12)
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
+    runtime.write_json(shared / "b-stock-bandage-proof.json", {
+        **identity, "before": used["regen_before"], "host_regen": after_regen, "guest_regen": guest["regen"],
+        "verified": True, "checkpoint_unchanged": True})
+
+
 async def prove_guest_ammo_kit(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     seed = await message(shared / "b-stock-ammo-kit-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
@@ -3678,6 +3739,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_personal_use(shared, fixture, client, identity),
                            name="use", area=OBSERVATORY)
+        await run_optional(shared, identity, "a", prove_guest_bandage(shared, fixture, client, identity),
+                           name="bandage", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_ammo_kit(shared, fixture, client, identity),
                            name="ammo-kit", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_packages(shared, fixture, client, identity),
@@ -4365,6 +4428,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_personal_use(shared, fixture, engine, host, guest,
                                                                         character, pawn, checkpoint),
                            name="use", area=OBSERVATORY)
+        await run_optional(shared, guest, "b", prove_host_bandage(shared, fixture, engine, host, guest,
+                                                                  character, pawn, checkpoint),
+                           name="bandage", area=OBSERVATORY)
         await run_optional(shared, guest, "b", prove_host_ammo_kit(shared, fixture, engine, host, guest,
                                                                   character, pawn, checkpoint),
                            name="ammo-kit", area=OBSERVATORY)

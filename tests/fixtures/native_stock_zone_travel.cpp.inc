@@ -496,6 +496,8 @@ namespace
     }
 
     constexpr auto fixture_food_class = STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches_C");
+    constexpr auto fixture_bandage_class = STR("/Game/Classes/Items/Item_Bandage.Item_Bandage_C");
+    constexpr unsigned seed_bandage = 201, use_bandage = 202, read_regen = 203;
     constexpr auto fixture_blueprint_class = STR(
         "/Game/Classes/Items/Books_Items/BluePrint_HomeBrewMed.BluePrint_HomeBrewMed_C");
     constexpr auto fixture_kit_class = STR("/Game/Classes/Items/AmmoKit_9mm.AmmoKit_9mm_C");
@@ -522,7 +524,7 @@ namespace
     std::string stock_context_use(const Seat& seat, U::UObject* screen, std::string_view identity, unsigned action)
     {
         using Guid = std::array<std::uint32_t, 4>;
-        const bool blueprint = action == 31, kit = action == 33;
+        const bool blueprint = action == 31, kit = action == 33, bandage = action == use_bandage;
         const auto* package = fixture_package_class(action);
         auto* pawn = seat.pawn.Get();
         auto* save = object_field(pawn, STR("Save"));
@@ -548,14 +550,14 @@ namespace
         }
         if (wanted == Guid{}) return "stock_personal_use_guid_invalid";
         auto* type = find<U::UClass>(package ? package : kit ? fixture_kit_class :
-            blueprint ? fixture_blueprint_class : fixture_food_class);
+            blueprint ? fixture_blueprint_class : bandage ? fixture_bandage_class : fixture_food_class);
         auto* item = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct"));
         auto* item_guid = field<U::FStructProperty>(item, STR("GUID_27_E1095FFF4FE869D46C601BAD3A1A0F9A"));
         auto* item_class = field<U::FClassProperty>(item, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
-        auto* food = field<U::FDoubleProperty>(save, STR("PlayerFood"));
+        auto* vital = field<U::FDoubleProperty>(save, bandage ? STR("PlayerRegen") : STR("PlayerFood"));
         auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
         auto* row = pack ? U::CastField<U::FStructProperty>(pack->GetInner()) : nullptr;
-        if (!type || !item_guid || item_guid->GetSize() != sizeof(Guid) || !item_class || !food ||
+        if (!type || !item_guid || item_guid->GetSize() != sizeof(Guid) || !item_class || !vital ||
             !row || row->GetStruct().Get() != item) return "stock_personal_use_item_schema_unavailable";
         const auto matches = [&](const void* value) {
             return !std::memcmp(item_guid->ContainerPtrToValuePtr<void>(value), wanted.data(), sizeof(wanted)) &&
@@ -602,7 +604,7 @@ namespace
             return "stock_personal_use_wrappers_unavailable";
         manager->ProcessEvent(open, &card);
         if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
-        const auto before = food->GetPropertyValueInContainer(save);
+        const auto before = vital->GetPropertyValueInContainer(save);
         if (blueprint || kit || package)
         {
             auto* read = menu->GetFunctionByNameInChain(U::FName{
@@ -637,15 +639,15 @@ namespace
             if (!current() || count() != 1) return "stock_blueprint_did_not_return_to_backpack";
             return std::format("stock-blueprint-read\t{}\t{}", identity, index);
         }
-        return std::format("stock-personal-use\t{}\t{:.6f}\t{:.6f}\t{}", identity, before,
-            food->GetPropertyValueInContainer(save), count());
+        return std::format("{}\t{}\t{:.6f}\t{:.6f}\t{}", bandage ? "stock-bandage-use" : "stock-personal-use",
+            identity, before, vital->GetPropertyValueInContainer(save), count());
     }
 
     std::string stock_inventory_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         if (role != Role::client ||
             (request.action != 21 && request.action != 24 && request.action != 31 && request.action != 33 &&
-                !package_use_action(request.action) &&
+                request.action != use_bandage && !package_use_action(request.action) &&
                 !request.pawn.empty()))
             return "stock_inventory_fixture_guest_required";
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -659,7 +661,7 @@ namespace
         const int count = menus.size();
         const auto inventory = silverfish::native_inventory_view::observe_ordinary(*scene);
         if (request.action == 21 || request.action == 24 || request.action == 31 || request.action == 33 ||
-            package_use_action(request.action))
+            request.action == use_bandage || package_use_action(request.action))
         {
             if (!inventory) return "stock_inventory_fixture_menu_unqualified";
             return request.action == 21 ? stock_sidearm_drag(seat, inventory->screen, request.pawn)
@@ -835,6 +837,14 @@ namespace
             return food ? std::format("stock-personal-vitals\t{:.6f}", food->GetPropertyValueInContainer(save))
                 : "stock_personal_use_fixture_food_schema_unavailable";
         }
+        if (request.action == read_regen)
+        {
+            auto* health = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+            auto* regen = field<U::FDoubleProperty>(save, STR("PlayerRegen"));
+            return health && regen ? std::format("stock-bandage-vitals\t{:.6f}\t{:.6f}",
+                health->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save))
+                : "stock_bandage_vitals_unavailable";
+        }
         if (request.action == 133)
         {
             if (role != Role::client) return "stock_reload_fixture_local_read_required";
@@ -857,24 +867,28 @@ namespace
                 : "stock_reload_fixture_row_missing";
         }
         if (request.action == 22 || request.action == 23 || request.action == 30 || request.action == 32 ||
-            request.action == 131 || package_seed_action(request.action))
+            request.action == 131 || request.action == seed_bandage || package_seed_action(request.action))
         {
             const bool alternate = request.action == 131;
             const bool meal = request.action == 23;
             const bool blueprint = request.action == 30;
             const bool kit = request.action == 32;
+            const bool bandage = request.action == seed_bandage;
             const auto* package = fixture_package_class(request.action);
-            const int units = meal || blueprint || kit || package ? 1 : 9;
+            const bool personal = meal || bandage || blueprint || kit || package;
+            const int units = personal ? 1 : 9;
             auto* pack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
             const auto round_path = package ? package : kit ? fixture_kit_class : blueprint ? fixture_blueprint_class :
-                meal ? fixture_food_class : alternate ? STR("/Game/Classes/Items/Ammo_9mm_AP_BP.Ammo_9mm_AP_BP_C")
+                meal ? fixture_food_class : bandage ? fixture_bandage_class :
+                alternate ? STR("/Game/Classes/Items/Ammo_9mm_AP_BP.Ammo_9mm_AP_BP_C")
                                                      : STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C");
             const auto package_asset = package ? std::wstring_view{package}.substr(0, std::wstring_view{package}.size() - 2) :
                 std::wstring_view{};
             auto* round = load_fixture_item_class(round_path, package ? std::wstring{package_asset}.c_str() : kit ?
                 STR("/Game/Classes/Items/AmmoKit_9mm.AmmoKit_9mm") : blueprint ?
                 STR("/Game/Classes/Items/Books_Items/BluePrint_HomeBrewMed.BluePrint_HomeBrewMed") : meal ?
-                STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches") : alternate ?
+                STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches") : bandage ?
+                STR("/Game/Classes/Items/Item_Bandage.Item_Bandage") : alternate ?
                 STR("/Game/Classes/Items/Ammo_9mm_AP_BP.Ammo_9mm_AP_BP") :
                 STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP"));
             auto* defaults = round ? round->GetClassDefaultObject().Get() : nullptr;
@@ -888,7 +902,7 @@ namespace
             auto* weight = field<U::FDoubleProperty>(layout, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
             if (!pack || !count || !unit_value || !unit_weight || !value || !weight)
                 return "stock_reload_fixture_ammo_schema_unavailable";
-            if (!meal && !blueprint && !kit && !package &&
+            if (!personal &&
                 (!bool_field(defaults, STR("Stacks"), true) || count->GetPropertyValueInContainer(defaults) <= 0 ||
                     (!alternate && count->GetPropertyValueInContainer(defaults) != units)))
                 return "stock_reload_fixture_ammo_quantity_unavailable";
@@ -907,7 +921,7 @@ namespace
             std::unique_ptr<void, decltype(destroy)> staged{row->AllocateAndInitializeValue(), destroy};
             if (!staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) || !current() ||
                 type->GetObjectPropertyValue(type->ContainerPtrToValuePtr<void>(staged.get())) != round ||
-                (!meal && !blueprint && !kit && !package && !alternate && ammo->GetPropertyValueInContainer(staged.get()) != units))
+                (!personal && !alternate && ammo->GetPropertyValueInContainer(staged.get()) != units))
                 return "stock_reload_fixture_ammo_conversion_unavailable";
             std::memcpy(guid->ContainerPtrToValuePtr<void>(staged.get()), wanted.data(), sizeof(wanted));
             if (!blueprint && !kit && !package) ammo->SetPropertyValueInContainer(staged.get(), units);
@@ -915,11 +929,23 @@ namespace
             weight->SetPropertyValueInContainer(staged.get(), units * reserve_weight);
             auto* food = meal ? field<U::FDoubleProperty>(save, STR("PlayerFood")) : nullptr;
             if (meal && !food) return "stock_personal_use_fixture_food_schema_unavailable";
+            auto* health = bandage ? field<U::FDoubleProperty>(save, STR("PlayerHealth")) : nullptr;
+            auto* regen = bandage ? field<U::FDoubleProperty>(save, STR("PlayerRegen")) : nullptr;
+            auto* max_health = bandage ? field<U::FDoubleProperty>(pawn, STR("MaxHealth")) : nullptr;
+            const auto capacity = max_health ? max_health->GetPropertyValueInContainer(pawn) : 0.;
+            if (bandage && (!health || !regen || !std::isfinite(capacity) || capacity < 50))
+                return "stock_bandage_vitals_unavailable";
             // The stock reload uses the first matching stack. Other crate loot stays in the backpack.
             rows.InsertValues(0);
             row->CopyCompleteValue(rows.GetRawPtr(0), staged.get());
             if (!row->Identical(rows.GetRawPtr(0), staged.get())) return "stock_reload_fixture_ammo_readback_failed";
             if (food) food->SetPropertyValueInContainer(save, 60.0);
+            if (bandage)
+            {
+                health->SetPropertyValueInContainer(save, capacity * .4);
+                regen->SetPropertyValueInContainer(save, capacity * .4);
+                return "stock_bandage_seeded";
+            }
             if (package) return "stock_package_seeded";
             if (blueprint) return "stock_blueprint_read_seeded";
             if (kit) return "stock_ammo_kit_seeded";
@@ -2125,7 +2151,7 @@ namespace
                     result = stock_personal_time_shift(native_scene->seat);
                 else if ((request->action >= 18 && request->action <= 21 && stock_inventory_fixture_enabled()) ||
                     ((request->action == 24 || request->action == 31 || request->action == 33 ||
-                        package_use_action(request->action)) &&
+                        request->action == use_bandage || package_use_action(request->action)) &&
                         stock_personal_use_fixture_enabled()))
                     result = stock_inventory_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action == 132 && lease->role == Role::client && stock_reload_fixture_enabled())
@@ -2134,7 +2160,7 @@ namespace
                          ((request->action == 22 || request->action == 131 ||
                            (request->action == 133 && lease->role == Role::client)) && stock_reload_fixture_enabled()) ||
                          ((request->action == 23 || request->action == 30 || request->action == 32 ||
-                            package_seed_action(request->action) ||
+                            request->action == seed_bandage || request->action == read_regen || package_seed_action(request->action) ||
                             (request->action == 25 && lease->role == Role::host)) &&
                           stock_personal_use_fixture_enabled()))
                     result = quick_slot_fixture_run(native_scene->seat, *request, lease->role);
@@ -2199,6 +2225,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action == 174 && stock_personal_use_fixture_enabled();
     action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
     action_enabled |= (action >= 23 && action <= 25) && stock_personal_use_fixture_enabled();
+    action_enabled |= (action >= seed_bandage && action <= read_regen) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= 26 && action <= 28) && stock_power_fixture_enabled();
     action_enabled |= (action == 29 || action == 34 || action == 35) && stock_primary_fixture_enabled();
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();

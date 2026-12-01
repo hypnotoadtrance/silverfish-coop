@@ -1,7 +1,7 @@
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_flare
 from tools.silverfish.travel import OBSERVATORY
@@ -106,6 +106,28 @@ class ResidentThrowableReceiptTests(unittest.TestCase):
 
 
 class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_throw_receipt_retires_guest_queue_head(self):
+        session, epoch, scope, owner, operation = (char * 32 for char in "12345")
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        item, projectile_class = next(iter(native_flare.CLASSES.items()))
+        guid = "A" * 32
+        body = f"{guid}|{item}|2|0|-1"
+        request = native_flare.ThrowableInput((session, epoch, scope, OBSERVATORY, pawn), 14, body)
+        projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
+        evidence = {"status": "accepted", "map": OBSERVATORY, "pawn": pawn, "guid": guid,
+                    "before": 2, "after": 1, "class_path": item, "projectile": projectile, "toss": "0"}
+        bridge = SimpleNamespace(local_bridge=object())
+        host = SimpleNamespace(resident_native_host=True, last_game={"save_scope": scope},
+                               party={"players": {owner: {"downed": False}}, "pending_spawns": set()},
+                               queue_guest_save=Mock())
+        visit = SimpleNamespace(area=OBSERVATORY, pawn=pawn)
+        with (patch.object(native_flare.native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+              patch.object(native_flare, "combat_command", new=AsyncMock(return_value=evidence))):
+            result = await native_flare.perform_resident(host, bridge, "guest", owner, operation, request.target)
+        self.assertTrue(request.verifies(result[native_flare.RESIDENT_RESULT], owner, operation))
+        self.assertEqual(result[native_flare.RESIDENT_RESULT]["projectile"], projectile)
+        host.queue_guest_save.assert_called_once_with(owner, pawn)
+
     async def test_committed_retry_reuses_projectile_and_does_not_throw_again(self):
         operation, epoch, guid = "a" * 32, "b" * 32, "C" * 32
         selection = f"{epoch}@{guid}@0"
