@@ -55,18 +55,68 @@ namespace
         }
     };
 
-    bool stock_board_turnin_unbound(U::AActor* board)
+    struct BoardTurnInWitness
+    {
+        U::FWeakObjectPtr board, signature;
+        U::FName quest;
+        int calls{};
+    };
+    thread_local BoardTurnInWitness turnin_witness;
+
+    U::FMulticastInlineDelegateProperty* turnin_delegate(U::AActor* board)
     {
         auto* property = field<U::FMulticastInlineDelegateProperty>(board, STR("TurnedInQuest"));
         auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature"));
-        if (!property || !signature || property->GetSignatureFunction().Get() != signature ||
-            property->GetSize() != sizeof(U::FMulticastScriptDelegate)) return false;
-        return property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board)->Num() == 0;
+        return property && signature && property->GetSignatureFunction().Get() == signature &&
+            property->GetSize() == sizeof(U::FMulticastScriptDelegate) ? property : nullptr;
+    }
+
+    bool watch_turnin(U::AActor* board, U::FName quest)
+    {
+        auto* property = turnin_delegate(board);
+        auto* signature = property ? property->GetSignatureFunction().Get() : nullptr;
+        auto* parameter = field<U::FNameProperty>(signature, STR("QuestID"));
+        if (!parameter || parameter->GetOffset_Internal() != 0 || signature->GetNumParms() != 1 ||
+            signature->GetParmsSize() != sizeof(U::FName) || signature->GetReturnProperty() ||
+            property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board)->IsBound()) return false;
+        static const auto hook = Hooks::RegisterProcessEventPreCallback(
+            [](auto& event, U::UObject* receiver, U::UFunction* function, void* arguments) {
+                auto& witness = turnin_witness;
+                if (!arguments || witness.board.Get() != receiver || witness.signature.Get() != function) return;
+                if (*static_cast<U::FName*>(arguments) == witness.quest) ++witness.calls;
+                event.PreventOriginalFunctionCall();
+            }, {false, true, STR("SilverfishCoopNative"), STR("Observe the isolated board turn-in delegate")});
+        if (hook == Hooks::ERROR_ID) return false;
+        // The isolated witness uses the board's own signature. It has no game effect.
+        U::FScriptDelegate binding;
+        binding.BindUFunction(board, signature->GetFName());
+        property->AddDelegate(binding, board, property->ContainerPtrToValuePtr<void>(board));
+        turnin_witness = {board, signature, quest};
+        if (silverfish::stock_board_contract::stock_turn_in_bindings(board, board->GetWorld())) return true;
+        property->RemoveDelegate(binding, board, property->ContainerPtrToValuePtr<void>(board));
+        turnin_witness = {};
+        return false;
+    }
+
+    std::string finish_turnin_witness()
+    {
+        auto* board = U::Cast<U::AActor>(turnin_witness.board.Get());
+        auto* signature = U::Cast<U::UFunction>(turnin_witness.signature.Get());
+        auto* property = turnin_delegate(board);
+        if (!property || !signature) return "stock_board_turnin_witness_unavailable";
+        U::FScriptDelegate binding;
+        binding.BindUFunction(board, signature->GetFName());
+        property->RemoveDelegate(binding, board, property->ContainerPtrToValuePtr<void>(board));
+        const auto calls = turnin_witness.calls;
+        turnin_witness = {};
+        return std::format("stock-board-turnin-callback\t{}", calls);
     }
 
     std::string stock_board_seed_turnin(U::UObject* canonical, U::AActor* board, const TurninQuest& quest)
     {
-        if (!stock_board_turnin_unbound(board) || !bool_field(board, STR("BountyBoard_RedeemableHere"), true) ||
+        auto* delegate = turnin_delegate(board);
+        if (!delegate || delegate->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board)->IsBound() ||
+            !bool_field(board, STR("BountyBoard_RedeemableHere"), true) ||
             !bool_field(board, STR("AcceptAllGlobalContracts"), true)) return "stock_board_turnin_requires_ordinary_global_board";
         TurninMap active;
         auto* binding = active.bind<U::FStructProperty>(canonical, STR("ActiveQuests"));
@@ -150,7 +200,11 @@ namespace
             !bool_field(seat.pawn.Get(), STR("Dead"), false) || !exact(canonical, turnin_save_type) ||
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
-        if (request.action == 72 && role == Role::host) return stock_board_turnin_xp_read(seat, canonical, request.pawn);
+        if (request.action == 72 && role == Role::host)
+        {
+            if (request.pawn == "callback") return finish_turnin_witness();
+            return stock_board_turnin_xp_read(seat, canonical, request.pawn);
+        }
         if (request.action == 74 && role == Role::client)
         {
             if (request.pawn == "xp")
@@ -180,7 +234,14 @@ namespace
         if (quest == turnin_quests.end()) return "stock_board_turnin_fixture_quest_unavailable";
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
         if (!board) return "stock_board_turnin_fixture_board_unavailable";
-        if (request.action == 70 && role == Role::host) return stock_board_seed_turnin(canonical, board, *quest);
+        if (request.action == 70 && role == Role::host)
+        {
+            auto ready = stock_board_seed_turnin(canonical, board, *quest);
+            if (ready.starts_with("stock-board-objective-ready\t") &&
+                !watch_turnin(board, U::FName{quest->name, U::FNAME_Find}))
+                return "stock_board_turnin_witness_unavailable";
+            return ready;
+        }
         if (request.action == 71 && role == Role::client) return stock_board_click(seat, board, true, quest->id, true);
         return "stock_board_turnin_fixture_action_unavailable";
     }

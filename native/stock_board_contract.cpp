@@ -25,6 +25,7 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/NameTypes.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/UnrealInitializer.hpp>
@@ -146,6 +147,62 @@ namespace
         void invoke(U::UObject* target) { target->ProcessEvent(function, data.data()); }
     };
 
+    constexpr auto turn_in_signature = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature");
+
+    bool quest_parameter(U::UFunction* function, bool delegate_signature)
+    {
+        auto* quest = field<U::FNameProperty>(function, STR("QuestID"));
+        return live(function) && quest && quest->GetSize() == sizeof(U::FName) &&
+            quest->GetOffset_Internal() == 0 && quest->HasAnyPropertyFlags(U::CPF_Parm) &&
+            !quest->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReferenceParm) &&
+            function->GetNumParms() == 1 && function->GetParmsSize() == sizeof(U::FName) &&
+            !function->GetReturnProperty() && (delegate_signature ||
+                !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static));
+    }
+
+    struct TurnInCallback
+    {
+        U::FWeakObjectPtr receiver, function;
+        U::FName name;
+    };
+
+    std::optional<std::vector<TurnInCallback>> turn_in_callbacks(U::AActor* board, U::UWorld* world, bool host)
+    {
+        auto* property = field<U::FMulticastInlineDelegateProperty>(board, STR("TurnedInQuest"));
+        auto* signature = find<U::UFunction>(turn_in_signature);
+        if (!active_actor(board, world) || !property || !signature ||
+            property->GetSignatureFunction().Get() != signature ||
+            property->GetSize() != sizeof(U::FMulticastScriptDelegate)) return {};
+        const auto* delegate = property->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board);
+        if (!delegate->IsBound()) return std::vector<TurnInCallback>{};
+        if (delegate->Num() > 32 || !quest_parameter(signature, true)) return {};
+        std::vector<TurnInCallback> callbacks;
+        auto* component = find<U::UClass>(STR("/Script/Engine.ActorComponent"));
+        for (const auto& binding : delegate->InvocationList)
+        {
+            auto* receiver = binding.GetUObject();
+            const auto name = binding.GetFunctionName();
+            if (!live(receiver) || name.IsNone()) continue;
+            auto* owner = U::Cast<U::AActor>(receiver);
+            if (!owner && component && receiver->IsA(component)) owner = U::Cast<U::AActor>(receiver->GetOuterPrivate());
+            if (!active_actor(owner, world) || (host && !authority(owner))) return {};
+            auto* level = owner->GetLevel();
+            if (!live(level) || owner->GetOuterPrivate() != level ||
+                (!owner->HasAnyFlags(U::RF_WasLoaded) && owner != object(level, STR("LevelScriptActor"))) ||
+                !silverfish::native_zone::visible_actor_level(owner, world)) return {};
+            auto* function = receiver->GetFunctionByNameInChain(name);
+            if (!quest_parameter(function, false)) return {};
+            callbacks.push_back({receiver, function, name});
+        }
+        return callbacks;
+    }
+
+    bool same_callback(const TurnInCallback& before, const TurnInCallback& after)
+    {
+        return before.receiver.Get() && before.function.Get() && before.receiver.Get() == after.receiver.Get() &&
+            before.function.Get() == after.function.Get() && before.name == after.name;
+    }
+
     struct Board
     {
         U::AActor* actor{};
@@ -193,7 +250,7 @@ namespace
         auto* list = field<U::FArrayProperty>(actor, STR("RedeemableQuests"));
         auto* key = list ? U::CastField<U::FNameProperty>(list->GetInner()) : nullptr;
         auto* delegate = field<U::FMulticastInlineDelegateProperty>(actor, STR("TurnedInQuest"));
-        auto* signature = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature"));
+        auto* signature = find<U::UFunction>(turn_in_signature);
         if (!key || key->GetSize() != sizeof(U::FName) || !delegate || !signature ||
             delegate->GetSignatureFunction().Get() != signature || delegate->GetSize() != sizeof(U::FMulticastScriptDelegate)) return {};
         const auto* callbacks = delegate->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(actor);
@@ -1079,6 +1136,11 @@ namespace
     }
 }
 
+bool board_contract::stock_turn_in_bindings(U::AActor* board, U::UWorld* world)
+{
+    return U::IsInGameThreadRaw() && turn_in_callbacks(board, world, false).has_value();
+}
+
 U::AActor* board_contract::resolve_board(U::UWorld* world, std::string_view full_name)
 {
     const auto board = resolve(world, full_name);
@@ -1102,6 +1164,8 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
     std::vector<std::string> available, ready;
     Inventory inventory;
     const bool inventory_ready = inventory.bind(room->receiving);
+    const bool ordinary_turn_in = !room->board.authored_turn_in ||
+        turn_in_callbacks(room->board.actor, room->world, true).has_value();
     const auto catalogued = offers.visit([&](const void* entry, void* row) {
         const auto key = static_cast<U::FNameProperty*>(offers.key)->GetPropertyValue(entry);
         auto id = quest_text(key);
@@ -1125,7 +1189,7 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         }
         const auto* scientist = scientist_recipe(*room, id);
         const auto qualified = recipe(fields, active, flags, key, row, scientist);
-        if ((room->board.authored_turn_in && !scientist) || !qualified || qualified->step <= 0) return true;
+        if ((!ordinary_turn_in && !scientist) || !qualified || qualified->step <= 0) return true;
         if (!qualified->objectives.empty())
         {
             if (!inventory_ready) return true;
@@ -1185,6 +1249,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     proof.xp_after = proof.xp_before = flag_value(flags, xp_key()).value_or(0);
     if ((start && quest_row) || (!start && proof.before == complete)) return result(proof, "Stock board contract already recorded");
 
+    std::vector<TurnInCallback> callbacks;
     const void* offer{};
     std::optional<Recipe> qualifying;
     std::vector<Owned> owned;
@@ -1236,7 +1301,12 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     }
     else
     {
-        if (room->board.authored_turn_in && !scientist) return refusal("specialized_recipe");
+        if (room->board.authored_turn_in && !scientist)
+        {
+            auto bindings = turn_in_callbacks(room->board.actor, room->world, true);
+            if (!bindings) return refusal("turnin_callback_scope_unavailable");
+            callbacks = std::move(*bindings);
+        }
         if (!quest_row || !proof.before || *proof.before <= 0 ||
             (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
                     : !accepts(room->board, fields, *key, quest_row)))
@@ -1297,6 +1367,19 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         return refusal("inspection_changed");
     if (!unchanged(*room, host, pawn, board, source)) return refusal("interaction_unqualified");
 
+    const U::FWeakObjectPtr world_lease{room->world}, save_lease{room->save}, board_lease{room->board.actor};
+    const auto still_bound = [&] {
+        return world_lease.Get() == room->world && save_lease.Get() == room->save && board_lease.Get() == room->board.actor &&
+            unchanged(*room, host, pawn, board, source);
+    };
+    const auto verify_result = [&] {
+        const auto* row = active.get(*key);
+        proof.after = row ? std::optional{fields.step->GetPropertyValueInContainer(row)} : std::nullopt;
+        proof.cash_after = flag_value(flags, cash_key()).value_or(0);
+        proof.xp_after = flag_value(flags, xp_key()).value_or(0);
+        return proof.after == proof.expected && proof.cash_after == proof.cash_before + proof.cash &&
+            proof.xp_after == proof.xp_before + proof.xp;
+    };
     try
     {
         if (start)
@@ -1336,16 +1419,26 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             if (scientist && (!configure(room->board) ||
                 !rewards::scientist_board_turn_in(room->world, room->board.actor, room->save, quest)))
                 return unverified("mutation_unverified_scientist_drive_update");
+            if (!callbacks.empty())
+            {
+                if (!still_bound() || !verify_result() || !configure(room->board))
+                    return unverified("mutation_unverified_board_turnin_callback_scope");
+                for (const auto& callback : callbacks)
+                {
+                    if (!still_bound()) return unverified("mutation_unverified_board_turnin_callback_scope");
+                    const auto current = turn_in_callbacks(room->board.actor, room->world, true);
+                    if (!current || !std::ranges::any_of(*current, [&](const TurnInCallback& binding) {
+                            return same_callback(callback, binding);
+                        }))
+                        return unverified("mutation_unverified_board_turnin_callback_scope");
+                    auto parameter = *key;
+                    callback.receiver.Get()->ProcessEvent(static_cast<U::UFunction*>(callback.function.Get()), &parameter);
+                }
+            }
         }
-        if (!unchanged(*room, host, pawn, board, source)) return unverified();
+        if (!still_bound() || !verify_result()) return unverified();
         for (const auto& effect : expected_effects)
             if (flag_value(flags, effect.key) != effect.amount) return unverified();
-        const auto* row = active.get(*key);
-        proof.after = row ? std::optional{fields.step->GetPropertyValueInContainer(row)} : std::nullopt;
-        proof.cash_after = flag_value(flags, cash_key()).value_or(0);
-        proof.xp_after = flag_value(flags, xp_key()).value_or(0);
-        if (proof.after != proof.expected || proof.cash_after != proof.cash_before + proof.cash ||
-            proof.xp_after != proof.xp_before + proof.xp) return unverified();
     }
     catch (const std::exception&)
     {

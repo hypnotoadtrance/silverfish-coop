@@ -1,4 +1,5 @@
 #include "interaction_input.hpp"
+#include "stock_board_contract.hpp"
 #include "guest_drop_projection.hpp"
 #include "authored_pickup.hpp"
 #include "broker_input.hpp"
@@ -141,8 +142,6 @@ namespace
 
     constexpr auto wire_board_box = STR("/Script/Engine.BoxComponent");
     constexpr auto wire_board_turn_in_enum = STR("/Game/Classes/Libraries/Enums_Lib/QuestTurnIns_Enum.QuestTurnIns_Enum");
-    constexpr auto prototype_drill_board = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01:PersistentLevel.BountyBoard_BP_C_2");
-    constexpr auto wire_board_turn_in_delegate = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnedInQuest__DelegateSignature");
     constexpr auto black_market_jammer_board = STR("/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01.Shop_BlackMarket_01:PersistentLevel.BountyBoard_BP_C_0");
     constexpr auto observatory_jammer_board = STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P:PersistentLevel.BountyBoard_BP_C_0");
 
@@ -714,13 +713,8 @@ namespace
             !field<Unreal::FBoolProperty>(actor, STR("Display_GlobalContracts"))) return false;
         const auto value = type->GetNameByValue(id->GetPropertyValueInContainer(actor));
         if (value.IsNone() || value.ToString().ends_with(STR("_MAX"))) return false;
-        auto* property = field<Unreal::FMulticastInlineDelegateProperty>(actor, STR("TurnedInQuest"));
-        auto* signature = find<Unreal::UFunction>(wire_board_turn_in_delegate);
-        if (!property || !signature || property->GetSignatureFunction().Get() != signature ||
-            property->GetSize() != sizeof(Unreal::FMulticastScriptDelegate)) return false;
-        const auto* callbacks = property->ContainerPtrToValuePtr<Unreal::FMulticastScriptDelegate>(actor);
-        // The existing Prototype Drill adapter handles the authored Scientist listener.
-        return callbacks->Num() == 0 || actor->GetPathName() == prototype_drill_board;
+        auto* board = Unreal::Cast<Unreal::AActor>(actor);
+        return board && silverfish::stock_board_contract::stock_turn_in_bindings(board, board->GetWorld());
     }
 
     bool interaction_in_reach(Unreal::UObject* pawn, Unreal::UObject* actor, Unreal::UObject* component)

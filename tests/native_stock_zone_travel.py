@@ -2979,6 +2979,11 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     })
     await message(shared / "a-stock-board-replayed.json", lambda row: quick_slot_match(identity, row), timeout=14)
     assert await stock_balances() == balances_after, "Stock balances changed on a duplicate turn-in"
+    callback = await fixture.action(72, "callback")
+    assert callback == b"stock-board-turnin-callback\t1", callback
+    runtime.write_json(shared / "b-stock-board-callback-proof.json", {
+        **identity, "verified": True, "quest": quest, "callback_dispatches": 1,
+    })
     assert host.party["economy"]["wallet"] == settled["wallet"], "The shared wallet changed on a duplicate turn-in"
     assert sum(row.get("event") == "native_board_contract_applied" and row.get("quest_id") == quest
                and row.get("step") == native_board_contract.COMPLETE

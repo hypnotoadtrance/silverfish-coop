@@ -44,6 +44,7 @@ namespace silverfish::stock_board_contract
 
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);
+    bool stock_turn_in_bindings(RC::Unreal::AActor* board, RC::Unreal::UWorld* world);
 
     // The bridge authenticates the stock selection in the current visit before calling these.
     Result catalog(const session_observation::Snapshot& host, std::string_view pawn, std::string_view board,
