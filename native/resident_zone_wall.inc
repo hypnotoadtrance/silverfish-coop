@@ -264,4 +264,3 @@
             resident_walls.popup.Reset();
         }
     }
-

@@ -922,8 +922,13 @@ namespace
         auto* box = object_field(anchor, streamed ? STR("Box_Knob") : STR("Box"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != anchor)
             return "runtime_crate_fixture_anchor_box_unavailable";
+        // The authored crate can already have been opened by the preceding claim check.
+        // Use the fixed actor root for the spawn bearing because the stock lid rotates its box.
+        auto* bearing_source = streamed ? box : object_field(anchor, STR("RootComponent"));
+        if (!live(bearing_source) || bearing_source->GetOuterPrivate() != anchor)
+            return "runtime_crate_fixture_anchor_root_unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
-        const auto forward = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
+        const auto forward = zone_fixture_vector(bearing_source, STR("/Script/Engine.SceneComponent:GetForwardVector"));
         const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
         if (!center || !forward || !extent || std::hypot((*forward)[0], (*forward)[1]) < .9 ||
             (*extent)[0] <= 0 || (*extent)[1] <= 0)
