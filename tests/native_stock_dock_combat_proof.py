@@ -72,6 +72,9 @@ async def warehouse_switch(shared, fixture, identity, *, host):
         changed = tuple(notice["state"])
         assert changed[:2] == (1 - baseline[0], baseline[1]) and changed[2] != baseline[2], notice
         await warehouse_power(fixture, expected=changed)
+        # Space out the two players' presses while the stock switch moves.
+        await asyncio.sleep(1.25)
+        await warehouse_power(fixture, expected=changed)
         assert await fixture.action(27, WAREHOUSE_CIRCUIT) == b"stock_interact_pressed"
         await warehouse_power(fixture, expected=baseline)
         record(shared, "b-warehouse-circuit-restored", identity)

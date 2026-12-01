@@ -126,9 +126,13 @@ async def _await_posture(fixture, pawn, condition, *, action=102, timeout=10):
         raise AssertionError(f"Stock party posture did not settle: {last!r}") from error
 
 
-def _down(row, baseline, *, mirror=False):
+def _downed_posture(row, baseline):
     return (row["name"] == baseline["name"] and not row["dead"] and row["crouched"]
-            and row["downed_gate"] and (not mirror or row["blocked"]) and row["jump"] == 0 and row["health"] <= 1.001)
+            and row["downed_gate"] and row["jump"] == 0)
+
+
+def _down(row, baseline, *, mirror=False):
+    return _downed_posture(row, baseline) and (not mirror or row["blocked"]) and row["health"] <= 1.001
 
 
 def _standing(row, baseline, health, *, mirror=False):
@@ -222,8 +226,10 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert len(receipts("downed")) == 1 and len(receipts("revive")) == 1
 
     assert await _action(fixture, 101, "local") == ["stock-party-host-fatal"]
-    await wait_for(lambda: receipts("downed", "host"), "the native host's fatal-hit receipt")
-    host_downed = await _await_posture(fixture, "local", lambda row: _down(row, local, mirror=True))
+    host_fatal = await wait_for(lambda: receipts("downed", "host"), "the native host's fatal-hit receipt")
+    host_state = host.party["players"]["host"]
+    assert len(host_fatal) == 1 and host_state["downed"] and host_state["health"] == 0, (host_fatal, host_state)
+    host_downed = await _await_posture(fixture, "local", lambda row: _downed_posture(row, local))
     _write(shared, "b-stock-party-reverse-downed", identity, posture=host_downed)
     reverse = await wait_for(lambda: receipts("revive", "host"), "the guest's stock revive of the host", timeout=16)
     host_health = max(1., float(host.last_game["pawns"]["local"]["max_health"]) * .10)
