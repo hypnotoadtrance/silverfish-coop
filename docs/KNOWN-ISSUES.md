@@ -86,7 +86,7 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
 
-On `rc-e703bff`, one stock response on a placed NPC turned in two ready quests and started two others. The isolated pair agreed on the journal and payout, including after a lost reply. Custom quest formats and dialogue that also changes flags, reputation, or other scripted state remain open. For a content mod report, include its name and version, the map or quest, and the first step where the players' results differ. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
+On `rc-fc6b585`, one stock Simmi response turned in two ready quests, started two others, set an authored campaign flag, and applied a faction reputation adjustment in isolated Direct IP. Both saves agreed, and retries preserved the results. Retest dialogue unlocks and faction approval over Steam. Custom quest formats, new journal pages, and arbitrary scripted dialogue effects remain open. For a content mod report, include its name and version, the map or quest, and the first step where the players' results differ. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 ## Report a bug
 
