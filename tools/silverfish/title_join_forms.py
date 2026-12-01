@@ -37,6 +37,7 @@ _FAILURES = {
     "direct_identity_verification_failed": "Could not verify the host's identity. Connect again.",
     "incompatible_game_or_protocol": "The host and guest builds are incompatible.",
     "invite_refused": "The host refused this connection.",
+    "guest_already_connected": "The host still sees your previous connection. Try again shortly.",
     "catalog_invalid": "The character catalogue could not be verified.",
     "request_pending": "A connection is already in progress.",
 }

@@ -138,7 +138,7 @@ _QUEST_ACTIONS = {"native-quest-start", "native-quest-turnin"}
 _CHECKPOINT_QUESTS = {"Photo_DB_Turrets", "Clt_ComputerBoard", "Clt_CoupReport_01", "Clt_Brandy", "DepotDocs", "Jmr_FloodPlains", "Jmr_Lake", "Jmr_CrossRoads", "Asn_Lenny_01", "Asn_Spratt", "Clt_Molasis", "Clct_SavloKey", "Sub_Valve", "Clt_StolenBag", "DeadDrop_CrossRoads", "DeadDrop_Metro", "Clct_Radio_Scar", "Note_Farmhouse"}
 _MAX_CERTIFICATE = 8192
 _ADMISSION_TIMEOUT = 8.0
-_IDLE_TIMEOUT = 12.0
+PEER_IDLE_TIMEOUT = 12.0
 _CATALOG_KEEPALIVE_INTERVAL = 3.0
 _MAX_CATALOG_KEEPALIVE_PROBES = 8
 _GAME_HEARTBEAT_HISTORY = 64
@@ -431,7 +431,7 @@ def _configuration(is_client: bool) -> QuicConfiguration:
     return QuicConfiguration(
         is_client=is_client,
         alpn_protocols=[_COMPRESSED_REQUEST_ALPN, _ALPN],
-        idle_timeout=_IDLE_TIMEOUT,
+        idle_timeout=PEER_IDLE_TIMEOUT,
         max_data=_MAX_ADMISSION + _MAX_ACTION_FRAME * (_MAX_ACTIONS - 1) + frame,
         max_stream_data=frame,
         max_datagram_size=1200,

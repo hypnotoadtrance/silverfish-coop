@@ -2308,7 +2308,7 @@ class ClientReconnectTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.025)
 
     async def test_production_client_reauthenticates_after_bidirectional_packet_blackhole(self):
-        self.enterContext(patch.object(link, "_IDLE_TIMEOUT", 1.5))
+        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 1.5))
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))
         game_host, host_inbox = await self.udp(DatagramInbox)

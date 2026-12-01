@@ -406,6 +406,8 @@ class TitleJoinSettings:
             if type(reply) is not dict or type(reply.get("ok")) is not bool:
                 raise _DraftError("catalog_invalid")
             if not reply["ok"]:
+                if reply.get("reason") == "guest_already_connected":
+                    raise _DraftError("guest_already_connected")
                 raise _DraftError(refusal)
             return reply
 

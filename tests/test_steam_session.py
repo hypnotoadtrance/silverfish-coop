@@ -497,6 +497,62 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
 
+    async def test_catalogue_reopens_after_a_guest_transport_disappears(self):
+        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 3.5))
+        _, host, _ = await self.start(HOST, native_title=True)
+        _, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        campaign = self.directory / "campaign"
+        store = self.enterContext(CampaignStore(campaign))
+        control = self.enterContext(Control(self.directory / "host-run", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        authority.last_game = {"state": "hosting", "map": OBSERVATORY}
+        authority.last_seen = time.monotonic()
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
+                                          steam_profile=host.transport.peer_profile)
+        server = await link.start_host(
+            "127.0.0.1", 0, "127.0.0.1", 32123, identity,
+            authority.admit, authority.disconnected, on_request=authority.guest_request, enroll=enrollment,
+        )
+        self.addAsyncCleanup(server.close)
+        gameplay = await link.start_client()
+        self.addAsyncCleanup(gameplay.close)
+        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=mailbox,
+                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True)
+        generation = "a" * 32
+        settings.begin_native(generation)
+        self.addAsyncCleanup(settings.close)
+        with patch.object(service, "staged_build", return_value=BUILD):
+            async with host.playing(role="host"):
+                await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+                await guest.title_join.public_lobbies()
+                route = await guest.title_join.open_lobby(LOBBY)
+                initial = await settings.connect_native(generation, route.host, str(route.port), "", fingerprint)
+                self.assertEqual(initial.characters, ())
+                guest_id, = CampaignStore.read_existing(campaign)["guests"]
+                character = store.create_linked_character(guest_id, "Returning Scout", "a" * 32)["character_id"]
+                populated = await settings.connect_native(generation, route.host, str(route.port), "", fingerprint)
+                invite = settings.resolve(generation, populated.import_id, character).session(character)
+                player = service.Client(Mock(), gameplay, invite, Mock(), allowed_maps=frozenset({OBSERVATORY}))
+                self.assertEqual((await player.connect())["character_id"], character)
+                self.assertTrue(server.connected(guest_id))
+                revision = store.status()["revision"]
+                lost = gameplay._protocol
+                self.enterContext(patch.object(lost, "datagram_received", return_value=None))
+                self.enterContext(patch.object(lost._transport, "sendto", return_value=None))
+                # The first request is too early for the host to know that the previous peer vanished.
+                self.assertTrue(server.connected(guest_id))
+                opened = await settings.connect_native(generation, route.host, str(route.port), "", fingerprint)
+                self.assertEqual(opened.characters, ((character, "Returning Scout"),))
+                self.assertFalse(server.connected(guest_id))
+                self.assertEqual(store.status()["revision"], revision)
+                self.assertFalse(authority.stopping)
+                reserved, = store.status()["leases"]
+                self.assertEqual((reserved["character_id"], reserved["state"]), (character, "reserved"))
+                self.assertEqual((host.transport.lobby, guest.transport.lobby), (LOBBY, LOBBY))
+
     async def test_public_lobby_reopens_the_same_campaign_after_a_host_interruption(self):
         host_api, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
@@ -716,7 +772,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         panel.offer_pause_steam_invite.assert_called_with(None, "ready")
 
     async def test_invite_only_character_admission_reaches_resident_ready_and_resumes_on_same_route(self):
-        self.enterContext(patch.object(link, "_IDLE_TIMEOUT", 1.5))
+        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 1.5))
         host_api, host, host_mailbox = await self.start(HOST)
         guest_api, guest, guest_mailbox = await self.start(GUEST)
         build = "fixture-build"

@@ -11,7 +11,7 @@ from tools.silverfish import link
 
 class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_packets_expire_live_link_and_new_connection_recovers(self):
-        with patch.object(link, "_IDLE_TIMEOUT", 1.0):
+        with patch.object(link, "PEER_IDLE_TIMEOUT", 1.0):
             game, _ = await asyncio.get_running_loop().create_datagram_endpoint(
                 asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
             self.addCleanup(game.close)

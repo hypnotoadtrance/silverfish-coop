@@ -6843,9 +6843,15 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
                          queue: bool = False, on_wait=None) -> dict:
     """Retry only bounded, authenticated waiting states reported by the host."""
     windows = {"guest_already_connected": 2.0, "native_roster_unavailable": 5.0}
+    # A returning guest can reach the title while the host is still timing out
+    # the old QUIC peer. Keep catalogue access retrying through that idle timeout.
+    catalogue = request.get("catalog") is True
+    if catalogue:
+        windows["guest_already_connected"] = link.PEER_IDLE_TIMEOUT + 2.0
     if queue:
         windows.update(guest_already_connected=14.0, travel_in_progress=25.0, wipe_in_progress=35.0,
                        native_runtime_retiring=NATIVE_RUNTIME_RETIREMENT_WAIT)
+    retry_interval = .5 if catalogue else .25
     started = time.monotonic()
     retirement_seen = False
     after_retirement = None
@@ -6869,7 +6875,7 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
             return result
         if on_wait:
             on_wait(reason)
-        await asyncio.sleep(1.0 if reason == NATIVE_RUNTIME_RETIRING else 0.25)
+        await asyncio.sleep(1.0 if reason == NATIVE_RUNTIME_RETIRING else retry_interval)
 
 
 async def character_catalog(work: Path, invitation: Path, name: str | None,
@@ -6895,7 +6901,10 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
     try:
         result = await open_admission(client, invite, admission, timeout=6)
         if not result.get("accepted") or result.get("game_access") is not False:
-            return {"ok": False, "error": "The host declined character catalog access"}
+            refusal = {"ok": False, "error": "The host declined character catalog access"}
+            if result.get("reason") == "guest_already_connected":
+                refusal.update(reason="guest_already_connected", error="The host still sees your previous connection.")
+            return refusal
         if name is None:
             return await client.request({"action": "characters"})
         request = {"action": "create-character", "name": name, "operation_id": operation_id or uuid.uuid4().hex}
