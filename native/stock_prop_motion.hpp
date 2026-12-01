@@ -19,9 +19,11 @@ namespace silverfish::native_stock_prop_motion
         body_unavailable,
         rebase_unavailable,
         sleep_unavailable,
+        velocity_unavailable,
         movement_failed,
         already_settled,
-        correction_applied,
+        pose_corrected,
+        sleep_requested,
     };
 
     struct CorpseAnchor

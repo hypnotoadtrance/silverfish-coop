@@ -205,9 +205,11 @@ namespace
             case RestingReplicaResult::body_unavailable: return "body-unavailable";
             case RestingReplicaResult::rebase_unavailable: return "rebase-unavailable";
             case RestingReplicaResult::sleep_unavailable: return "sleep-unavailable";
+            case RestingReplicaResult::velocity_unavailable: return "velocity-unavailable";
             case RestingReplicaResult::movement_failed: return "movement-failed";
             case RestingReplicaResult::already_settled: return "already-settled";
-            case RestingReplicaResult::correction_applied: return "correction-applied";
+            case RestingReplicaResult::pose_corrected: return "pose-corrected";
+            case RestingReplicaResult::sleep_requested: return "sleep-requested";
             }
             return "unexpected-result";
         }

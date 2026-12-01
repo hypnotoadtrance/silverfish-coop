@@ -8,6 +8,7 @@
 #include "guest_melee.hpp"
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
+#include "physics_body_velocity.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
@@ -423,15 +424,10 @@ namespace
 
     struct BodyWriter
     {
-        static constexpr std::size_t bone_offset = 0x1c;
-        static constexpr std::size_t velocity_parameter_size = bone_offset + sizeof(U::FName);
         U::UObject* body;
         U::UFunction* move = find<U::UFunction>(STR("/Script/Engine.SceneComponent:K2_SetWorldLocationAndRotation"));
         U::FStructProperty* hit = engine::field<U::FStructProperty>(move, STR("SweepHitResult"));
-        engine::Call velocity{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsLinearVelocity"),
-            3, velocity_parameter_size};
-        engine::Call spin{body, STR("/Script/Engine.PrimitiveComponent:SetPhysicsAngularVelocityInDegrees"),
-            3, velocity_parameter_size};
+        silverfish::physics_body::VelocityWriter velocity{body};
 
         bool qualified()
         {
@@ -454,11 +450,7 @@ namespace
                 hit && hit->GetOffset_Internal() == 0x38 && hit->GetSize() == 0xf8 &&
                 hit->GetStruct().Get() == find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) &&
                 hit->HasAnyPropertyFlags(U::CPF_OutParm) && boolean(STR("bSweep"), 0x30) && boolean(STR("bTeleport"), 0x130) &&
-                velocity.structure(STR("NewVel"), 0, sizeof(Vector), vector_type) &&
-                spin.structure(STR("NewAngVel"), 0, sizeof(Vector), vector_type) &&
-                velocity.set_bool(STR("bAddToCurrent"), 0x18, false) && spin.set_bool(STR("bAddToCurrent"), 0x18, false) &&
-                velocity.param<U::FNameProperty>(STR("BoneName"), bone_offset, sizeof(U::FName)) &&
-                spin.param<U::FNameProperty>(STR("BoneName"), bone_offset, sizeof(U::FName));
+                velocity.qualified();
         }
 
         bool apply(const carry::BodyPose& pose)
@@ -472,14 +464,7 @@ namespace
             engine::field<U::FBoolProperty>(move, STR("bTeleport"))->SetPropertyValueInContainer(arguments.data(), true);
             const U::FWeakObjectPtr lifetime{body};
             body->ProcessEvent(move, arguments.data());
-            if (lifetime.Get() != body) return false;
-            velocity.copy_at(0, pose.velocity);
-            velocity.copy_at(bone_offset, U::FName{});
-            spin.copy_at(0, pose.spin);
-            spin.copy_at(bone_offset, U::FName{});
-            velocity.invoke(body);
-            if (lifetime.Get() != body) return false;
-            spin.invoke(body);
+            if (lifetime.Get() != body || !velocity.apply(pose.velocity, pose.spin)) return false;
             const auto applied = lifetime.Get() == body ? read_body(body) : std::nullopt;
             return applied && distance(applied->location, pose.location) <= 2. &&
                 angles_near(applied->rotation, pose.rotation) && distance(applied->velocity, pose.velocity) <= 8. &&

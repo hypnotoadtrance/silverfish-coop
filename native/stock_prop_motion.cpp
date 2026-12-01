@@ -5,6 +5,7 @@
 #include "guest_drop_projection.hpp"
 
 #include "host_resume.hpp"
+#include "physics_body_velocity.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
@@ -446,25 +447,34 @@ namespace
         auto* placed = static_cast<U::AActor*>(actor);
         const auto current = placed->K2_GetActorLocation();
         const auto facing = placed->K2_GetActorRotation();
-        const auto moved = std::hypot(position[0] - current.X(), position[1] - current.Y(), position[2] - current.Z()) > 1.;
+        // The received position can be rounded to whole centimeters.
+        const auto moved = std::hypot(position[0] - current.X(), position[1] - current.Y(), position[2] - current.Z()) > 2.;
         const auto turned = std::abs(std::remainder(rotation[0] - facing.GetPitch(), 360.)) > 1. ||
             std::abs(std::remainder(rotation[1] - facing.GetYaw(), 360.)) > 1. ||
             std::abs(std::remainder(rotation[2] - facing.GetRoll(), 360.)) > 1.;
+
+        // The physics transform can wake the body after this game-thread call.
+        // Request sleep on a subsequent observation of the aligned body.
+        if (moved || turned)
+            return silverfish::native_actor_pose::set_location_rotation(placed, position, rotation)
+                ? RestingReplicaResult::pose_corrected : RestingReplicaResult::movement_failed;
+
         const auto awake = engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
-        if (!moved && !turned && awake != true)
+        if (awake != true)
             return awake.has_value() ? RestingReplicaResult::already_settled : RestingReplicaResult::sleep_unavailable;
 
         constexpr auto bone = sizeof(U::FName);
         engine::Call sleep{root, STR("/Script/Engine.PrimitiveComponent:PutRigidBodyToSleep"), 1, bone};
         if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty())
             return RestingReplicaResult::sleep_unavailable;
-        if ((moved || turned) && !silverfish::native_actor_pose::set_location_rotation(placed, position, rotation))
-            return RestingReplicaResult::movement_failed;
+        silverfish::physics_body::VelocityWriter velocity{root};
+        if (!velocity.qualified()) return RestingReplicaResult::velocity_unavailable;
+        if (!velocity.apply({}, {})) return RestingReplicaResult::body_unavailable;
         if (lifetime.Get() != actor || body.Get() != root || object_field(actor, STR("RootComponent")) != root)
             return RestingReplicaResult::body_unavailable;
         sleep.copy_at(0, U::FName{});
         sleep.invoke(root);
-        return RestingReplicaResult::correction_applied;
+        return RestingReplicaResult::sleep_requested;
     }
 
     void check_guest_placed_prop(U::UWorld* world, U::UObject* viewer, GuestPlacedProp& entry, U::AActor* actor,
