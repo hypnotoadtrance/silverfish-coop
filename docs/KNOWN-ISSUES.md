@@ -15,7 +15,7 @@ Use the same release candidate on all PCs. Builds before `rc-ad3c9da` used an ol
 
 | Issue | Current status |
 | --- | --- |
-| First Steam guest placement | On `rc-04fdc4a`, a newly created guest arrived at the Observatory's stock level start while the host was elsewhere on the map. |
+| First Steam guest placement | On `rc-04fdc4a`, a newly created guest arrived at the Observatory's stock level start while the host was elsewhere on the map. With `rc-6eb6a88` gameplay in isolated Direct IP, a new guest arrived 1.4 metres from the host after the host moved about 116 metres from the recorded start. Both seats read the same guest position. Recheck first arrival through a Steam invite and the Public lobby browser. |
 | Avatar visibility and attachment | On `rc-04fdc4a`, the guest could collide with the host but could not see the host model. The host could see the guest and reported a visible gap between the head and body. |
 | Guest enemy kills | On `rc-04fdc4a`, a warehouse worker robot the guest killed with a Sawed-Off Shotgun stayed alive on the host. In the Direct IP verification for `rc-d8435ed`, the host applied the guest's pellet contacts and the worker died and ragdolled on both seats. Recheck the same fight over Steam, including whether the worker stops doing damage. |
 | Guest Bandage regeneration | On `rc-04fdc4a`, the guest used a Bandage and reported no regeneration. In the Direct IP verification for `rc-d8435ed`, stock Bandage use raised the injured guest's regeneration buffer from 100 to 145 on both seats. Recheck normal healing ticks over Steam. |
