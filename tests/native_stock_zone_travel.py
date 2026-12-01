@@ -3143,13 +3143,39 @@ async def confirm_host_prop_settlement(shared, fixture, identity, phase, label, 
 
     try:
         final_pose = await settled_stock_host_prop(fixture, host=True, label=label, accepts=accepts,
-                                                   confirms=confirm_with_guest)
+                                                   confirms=confirm_with_guest,
+                                                   timeout=22 if phase == "unheld" else 12)
         matched = True
         return final_pose
     finally:
         runtime.write_json(shared / f"b-stock-host-prop-{phase}-terminal.json", {
             **identity, "verified": matched, "pose": terminal,
         })
+
+
+async def diagnose_stock_host_prop_contact(fixture):
+    async def pawn_response(action):
+        tag, response, stock_ignore, *viewer = (await fixture.action(94, action)).decode("ascii").split("\t")
+        assert tag == "stock-host-prop-pawn-response" and len(viewer) == 3
+        return {"response": int(response), "stock_ignore_when_asleep": int(stock_ignore), "viewer": list(map(float, viewer))}
+
+    async def observe():
+        result = (await fixture.action(94, "rest-diagnose-clear")).decode("ascii")
+        await asyncio.sleep(.4)
+        return {"sleep_request": result, "pose": await stock_host_prop_fixture(fixture, 94)}
+
+    initial = await pawn_response("rest-pawn-read")
+    report = {"collision": initial, "baseline": await observe()}
+    if initial["response"] == 2 and report["baseline"]["pose"]["network"]["awake"] == 1:
+        try:
+            ignored = await pawn_response("rest-pawn-ignore")
+            assert ignored["response"] == 0, ignored
+            report["pawn_ignored"] = {"collision": ignored, **await observe()}
+        finally:
+            restored = await pawn_response("rest-pawn-block")
+            assert restored["response"] == 2, restored
+        report["pawn_restored"] = {"collision": restored, **await observe()}
+    return report
 
 
 async def prove_guest_host_prop(shared, fixture, client, identity):
@@ -3187,6 +3213,9 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
                 runtime.write_json(shared / "a-stock-host-prop-rest-failure.json", {
                     **identity, "before": before, "result": result, "after": after,
                     "clear_result": cleared, "after_clear": after_clear,
+                })
+                runtime.write_json(shared / "a-stock-host-prop-contact-diagnosis.json", {
+                    **identity, **await diagnose_stock_host_prop_contact(fixture),
                 })
             except (AssertionError, RuntimeError, TimeoutError, OSError) as capture_error:
                 failure.add_note(f"Could not diagnose the guest's resting prop: {capture_error!r}")

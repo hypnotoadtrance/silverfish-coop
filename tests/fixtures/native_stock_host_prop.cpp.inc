@@ -165,7 +165,9 @@ namespace
         const bool diagnose_clear = !host && request.action == 94 && request.pawn == "rest-diagnose-clear";
         const bool diagnose = diagnose_clear || (!host && request.action == 94 && request.pawn == "rest-diagnose");
         const bool wake = !host && request.action == 94 && request.pawn == "rest-wake";
-        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && !wake && request.pawn != "local") ||
+        const bool pawn_collision = !host && request.action == 94 &&
+            (request.pawn == "rest-pawn-read" || request.pawn == "rest-pawn-ignore" || request.pawn == "rest-pawn-block");
+        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && !wake && !pawn_collision && request.pawn != "local") ||
             session::world_package(world) != host_prop_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
@@ -196,6 +198,34 @@ namespace
         const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
         if (rest_probe) return stock_host_prop_rest_probe(world, actor, request.pawn == "rest-arm");
+        if (pawn_collision)
+        {
+            if (*held_flag || owned || held_here || local_role->GetPropertyValueInContainer(actor) != 1 || !*movement)
+                return "stock_host_prop_fixture_collision_scope_unavailable";
+            melee_calls::Call read{mesh, STR("/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel"), 2, 2};
+            auto* response = read.param<U::FByteProperty>(STR("ReturnValue"), 1, 1, true);
+            if (!response || !read.param<U::FByteProperty>(STR("Channel"), 0, 1))
+                return "stock_host_prop_fixture_collision_schema_unavailable";
+            constexpr std::uint8_t pawn_channel = 2; // ECC_Pawn
+            read.copy_at(0, pawn_channel);
+            if (request.pawn != "rest-pawn-read")
+            {
+                melee_calls::Call set{mesh, STR("/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel"), 2, 2};
+                if (set.target && set.target->GetReturnProperty()) return "stock_host_prop_fixture_collision_schema_unavailable";
+                if (!set.param<U::FByteProperty>(STR("Channel"), 0, 1) ||
+                    !set.param<U::FByteProperty>(STR("NewResponse"), 1, 1))
+                    return "stock_host_prop_fixture_collision_schema_unavailable";
+                set.copy_at(0, pawn_channel);
+                set.copy_at(1, request.pawn == "rest-pawn-ignore" ? std::uint8_t{0} : std::uint8_t{2});
+                set.invoke(mesh);
+            }
+            read.invoke(mesh);
+            const auto ignore_when_asleep = melee_calls::flag(actor, STR("IgnorePawn_WhenAsleep"));
+            const auto viewer = pawn->K2_GetActorLocation();
+            return std::format("stock-host-prop-pawn-response\t{}\t{}\t{:.3f}\t{:.3f}\t{:.3f}",
+                response->GetPropertyValueInContainer(read.data.data()),
+                ignore_when_asleep ? static_cast<int>(*ignore_when_asleep) : -1, viewer.X(), viewer.Y(), viewer.Z());
+        }
         if (wake)
         {
             namespace physics = silverfish::weather_reflection;
