@@ -919,20 +919,26 @@ namespace
         else if (!stock_actor(anchor, world, 3) || anchor->GetPathName() != path ||
             silverfish::shared_loot::authored_crate_world(anchor) != world)
             return "runtime_crate_fixture_anchor_persistent_scope_unavailable";
-        auto* box = object_field(anchor, streamed ? STR("Box_Knob") : STR("Box"));
-        if (!exact(box, stock_box_type) || box->GetOuterPrivate() != anchor)
-            return "runtime_crate_fixture_anchor_box_unavailable";
-        // The authored crate can already have been opened by the preceding claim check.
-        // Use the fixed actor root for the spawn bearing because the stock lid rotates its box.
-        auto* bearing_source = streamed ? box : object_field(anchor, STR("RootComponent"));
-        if (!live(bearing_source) || bearing_source->GetOuterPrivate() != anchor)
-            return "runtime_crate_fixture_anchor_root_unavailable";
-        const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
-        const auto forward = zone_fixture_vector(bearing_source, STR("/Script/Engine.SceneComponent:GetForwardVector"));
-        const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
-        if (!center || !forward || !extent || std::hypot((*forward)[0], (*forward)[1]) < .9 ||
-            (*extent)[0] <= 0 || (*extent)[1] <= 0)
-            return "runtime_crate_fixture_anchor_geometry_unavailable";
+        // The placed crate's stock ClearLoot removes its interaction box. Stage around
+        // the surviving actor root so this check can follow the ordinary crate claim.
+        auto* reference = object_field(anchor, streamed ? STR("Box_Knob") : STR("RootComponent"));
+        if (!live(reference) || reference->GetOuterPrivate() != anchor ||
+            (streamed && !exact(reference, stock_box_type)))
+            return "runtime_crate_fixture_anchor_component_unavailable";
+        const auto center = zone_fixture_vector(reference, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!center) return "runtime_crate_fixture_anchor_center_unavailable";
+        double bearing{};
+        double radius{205.};
+        if (streamed)
+        {
+            const auto forward = zone_fixture_vector(reference, STR("/Script/Engine.SceneComponent:GetForwardVector"));
+            const auto extent = zone_fixture_vector(reference, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+            if (!forward || !extent || std::hypot((*forward)[0], (*forward)[1]) < .9 ||
+                (*extent)[0] <= 0 || (*extent)[1] <= 0)
+                return "runtime_crate_fixture_anchor_geometry_unavailable";
+            bearing = std::atan2((*forward)[1], (*forward)[0]);
+            radius = std::clamp(std::max((*extent)[0], (*extent)[1]) + 145., 185., 235.);
+        }
         const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), pawn, 1);
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
@@ -953,8 +959,6 @@ namespace
 
         CrateFixtureFloor floor;
         if (!floor.qualified()) return "runtime_crate_fixture_spawn_floor_schema_unavailable";
-        const auto bearing = std::atan2((*forward)[1], (*forward)[0]);
-        const auto radius = std::clamp(std::max((*extent)[0], (*extent)[1]) + 145., 185., 235.);
         constexpr std::array turns{0, 45, -45, 90, -90, 135, -135, 180};
         // ESpawnActorCollisionHandlingMethod::AdjustIfPossibleButDontSpawnIfColliding.
         constexpr std::uint8_t safe_spawn = 3;
