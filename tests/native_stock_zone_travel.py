@@ -4681,9 +4681,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 assert actual == b"stock_wall_party_separated", (route, actual)
                 # The pair approached together before this test. Wait for that approach to expire.
                 await asyncio.sleep(1)
-                for step, expected in ((199, b"stock_wall_blocked_separated_host"), (2, b"stock_approach_positioned")):
+                for step, expected_reply in ((199, b"stock_wall_blocked_separated_host"), (2, b"stock_approach_positioned")):
                     actual = await fixture.action(step, pawn)
-                    assert actual == expected, (route, step, actual)
+                    assert actual == expected_reply, (route, step, actual)
             crossing = 200 if sweep else 4
             async with asyncio.timeout(5):
                 while True:
@@ -4725,12 +4725,6 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             assert arrival.get("actor", "").endswith("." + route.arrival_actor), arrival
         assert guest["inventory"] == expected, (route, guest["inventory"], expected)
         inventory = await detached_inventory(engine.bridge, host, name, character, target)
-        if inventory != expected:
-            # Possession can be observed before the detached host mirror applies its profile.
-            deadline = asyncio.get_running_loop().time() + 2
-            while inventory != expected and asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(.1)
-                inventory = await detached_inventory(engine.bridge, host, name, character, target)
         assert inventory == expected, (route, inventory, expected)
         legs.append({"departure": event, "arrival": arrival, "arrival_visit": visit, "source_driver": driver,
                      "destination_driver": old_driver, "guest_pawn": target, "guest_save": guest_save,
