@@ -317,7 +317,7 @@ namespace
 
     std::string stock_crate_approach(U::AActor* guest, U::UObject* host, U::UObject* crate, U::UObject* box,
                                     const FixtureVector& point, bool retry, std::optional<int> exact_turn = {},
-                                    std::optional<int> cabinet_turn = {})
+                                    std::optional<int> cabinet_turn = {}, bool side_access = false)
     {
         constexpr auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
         auto* capsule = object_field(guest, STR("CapsuleComponent"));
@@ -361,7 +361,7 @@ namespace
             if (update && update->GetNumParms() == 0 && update->GetParmsSize() == 0 &&
                 update->HasAnyFunctionFlags(U::FUNC_Native)) guest->ProcessEvent(update, nullptr);
         };
-        for (const double distance : cabinet_turn ? cabinet_distances : distances)
+        for (const double distance : (cabinet_turn || side_access) && !exact_turn ? cabinet_distances : distances)
         {
             for (int turn : turns)
             {
@@ -378,10 +378,10 @@ namespace
                 ++moves;
                 const auto actual = guest->K2_GetActorLocation();
                 const auto eye = zone_fixture_vector(camera, location);
-                if (!eye || (!cabinet_turn && (*eye)[2] <= point[2] + (*extent)[2] + 12.) ||
+                if (!eye || (!cabinet_turn && !side_access && (*eye)[2] <= point[2] + (*extent)[2] + 12.) ||
                     std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - z) > 18. ||
                     std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1], (*eye)[2] - point[2]) > 235. ||
-                    (cabinet_turn && std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1],
+                    ((cabinet_turn || side_access) && std::hypot((*eye)[0] - point[0], (*eye)[1] - point[1],
                                                (*eye)[2] - point[2]) < 40.)) continue;
                 publish();
                 return "stock_crate_approach_positioned";
@@ -500,7 +500,8 @@ namespace
             return "stock-trunk-press-unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "stock-trunk-location-unavailable";
-        if (!host && verb == "trunk-guest-press" && extra == target.npos && (type == &small_locker || type == &dumpster))
+        const bool side_access = type == &small_locker || type == &dumpster;
+        if (!host && verb == "trunk-guest-press" && extra == target.npos && side_access)
             return std::string(silverfish::stock_door_fixture::press(pawn, box, *center, stock_crate_flag));
         if (!host || extra == target.npos) return "stock-trunk-press-unavailable";
         const auto argument = target.substr(extra + 1);
@@ -523,7 +524,7 @@ namespace
             stock_trunk_approach = {world, seat.driver, pawn, peer.pawn, peer.connection,
                 pawn->K2_GetActorLocation(), peer.pawn->K2_GetActorLocation(),
                 pawn->K2_GetActorRotation(), peer.pawn->K2_GetActorRotation()};
-            const auto staged = stock_crate_approach(peer.pawn, pawn, crate, box, *center, false);
+            const auto staged = stock_crate_approach(peer.pawn, pawn, crate, box, *center, false, {}, {}, side_access);
             if (staged != "stock_crate_approach_positioned") return staged;
             if (!stock_fixture_publish_guest_pose(seat, peer.pawn)) return "stock-trunk-guest-position-unavailable";
             const auto position = peer.pawn->K2_GetActorLocation();
@@ -537,7 +538,7 @@ namespace
         constexpr std::array degrees{0, 45, -45, 90, -90, 135, -135, 180};
         const auto direction = std::ranges::find(turns, argument);
         if (direction == turns.end()) return "stock-trunk-approach-unavailable";
-        const auto placed = stock_crate_approach(pawn, pawn, crate, box, *center, false, degrees[direction - turns.begin()]);
+        const auto placed = stock_crate_approach(pawn, pawn, crate, box, *center, false, degrees[direction - turns.begin()], {}, side_access);
         if (placed != "stock_crate_approach_positioned") return placed;
         return std::string(silverfish::stock_door_fixture::press_host(pawn, box, *center, stock_crate_flag));
     }
