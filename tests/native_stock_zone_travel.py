@@ -3298,6 +3298,8 @@ async def prove_guest_simmi(shared, fixture, client, identity):
                 "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[1],
                 f"!rep|2:{DIALOGUE_REP_DELTA}",
                 f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1",
+                # The stock clue actor also writes its authored empty journal entry.
+                "!note|#;;",
                 f"{MOUNTED_DIALOGUE_START}|{MOUNTED_JOURNAL_TABLE}|1",
                 f"{STOCK_DIALOGUE_START}|/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT|1",
             )
@@ -3318,11 +3320,9 @@ async def prove_guest_simmi(shared, fixture, client, identity):
                                          "the authored flags, pages, reputation and two quest activations", timeout=8)
             except AssertionError as error:
                 raise AssertionError((str(error), {key: value[:120] for key, value in reported.items()})) from error
-        assert set(relayed) == set(expected_bodies), list(relayed)
-        for body, rows in relayed.items():
-            if body != f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1":
-                assert len(rows) == 1, (body, rows)
-        flag_receipt, first_page, second_page, rep_receipt, clue_receipt, *activation_receipts = (
+        assert set(relayed) == set(expected_bodies), [body[:120] for body in relayed]
+        assert all(len(rows) == 1 for rows in relayed.values()), {body[:120]: len(rows) for body, rows in relayed.items()}
+        flag_receipt, first_page, second_page, rep_receipt, clue_receipt, clue_note, *activation_receipts = (
             relayed[body][0] for body in expected_bodies
         )
         assert all(result["status"] == "applied" for result in results), results
@@ -3334,8 +3334,8 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             range(results[0]["sequence"] - 3, results[0]["sequence"]))
         assert rep_receipt["sequence"] == results[-1]["sequence"] + 1
         assert clue_receipt["sequence"] == rep_receipt["sequence"] + 1
-        assert all(row["sequence"] > clue_receipt["sequence"] for row in activation_receipts)
-        assert activation_receipts[1]["sequence"] == activation_receipts[0]["sequence"] + 1
+        assert clue_note["sequence"] == clue_receipt["sequence"] + 1
+        assert [row["sequence"] for row in activation_receipts] == [clue_note["sequence"] + 1, clue_note["sequence"] + 2]
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         effects = (
             (flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"),
@@ -3343,6 +3343,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             (second_page, "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[1]),
             (rep_receipt, f"!rep|2:{DIALOGUE_REP_DELTA}"),
             (clue_receipt, f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1"),
+            (clue_note, "!note|#;;"),
         )
         for receipt, body in effects:
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
