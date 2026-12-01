@@ -381,20 +381,28 @@ namespace
         return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF");
     }
 
-    std::string stock_sidearm_drag(const Seat& seat, U::UObject* screen, std::string_view identity)
+    std::string stock_inventory_drag(const Seat& seat, U::UObject* screen, std::string_view identity)
     {
         using Guid = std::array<std::uint32_t, 4>;
-        if (identity.size() != 32 || !std::ranges::all_of(identity, [](char value) {
-                return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'F');
-            })) return "stock_inventory_move_invalid_guid";
-        Guid wanted{};
-        for (std::size_t i = 0; i < wanted.size(); ++i)
-        {
-            const auto* digits = identity.data() + 8 * i;
-            const auto [last, error] = std::from_chars(digits, digits + 8, wanted[i], 16);
-            if (error != std::errc{} || last != digits + 8) return "stock_inventory_move_invalid_guid";
-        }
-        if (wanted == Guid{}) return "stock_inventory_move_invalid_guid";
+        const auto parse = [](std::string_view encoded) -> std::optional<Guid> {
+            if (encoded.size() != 32 || !std::ranges::all_of(encoded, [](char value) {
+                    return (value >= '0' && value <= '9') || (value >= 'A' && value <= 'F');
+                })) return {};
+            Guid result{};
+            for (std::size_t i = 0; i < result.size(); ++i)
+            {
+                const auto* digits = encoded.data() + 8 * i;
+                const auto [last, error] = std::from_chars(digits, digits + 8, result[i], 16);
+                if (error != std::errc{} || last != digits + 8) return {};
+            }
+            return result == Guid{} ? std::nullopt : std::optional{result};
+        };
+        const auto separator = identity.find('|');
+        const auto source = identity.substr(0, separator);
+        const auto wanted = parse(source);
+        const bool merging = separator != std::string_view::npos;
+        const auto receiving = merging ? parse(identity.substr(separator + 1)) : std::nullopt;
+        if (!wanted || (merging && (!receiving || receiving == wanted))) return "stock_inventory_move_invalid_guid";
 
         auto* pawn = seat.pawn.Get();
         auto* save = object_field(pawn, STR("Save"));
@@ -440,21 +448,21 @@ namespace
                    object_field(pawn, STR("Save")) == save && object_field(seat.instance.Get(), STR("SaveSlot_Ref")) == save;
         };
         struct Location { U::UObject* item_class; int rounds; bool in_sidearm; };
-        const auto locate = [&]() -> std::optional<Location> {
+        const auto locate = [&](const Guid& key) -> std::optional<Location> {
             if (!current()) return {};
             U::FScriptArrayHelper bag(pack_property, pack_property->ContainerPtrToValuePtr<void>(save));
             U::FScriptArrayHelper equipment(slots_property, slots_property->ContainerPtrToValuePtr<void>(save));
             if (bag.Num() < 0 || bag.Num() > 4096 || equipment.Num() < 8 || equipment.Num() > 64) return {};
             const auto* sidearm_row = equipment.GetRawPtr(sidearm);
-            const bool in_sidearm = guid(sidearm_row) == wanted;
-            if (!in_sidearm && (type(sidearm_row) || guid(sidearm_row) != Guid{})) return {};
+            const bool in_sidearm = guid(sidearm_row) == key;
+            if (!merging && !in_sidearm && (type(sidearm_row) || guid(sidearm_row) != Guid{})) return {};
             const void* found = in_sidearm ? sidearm_row : nullptr;
             for (int index = 0; index < equipment.Num(); ++index)
-                if (index != sidearm && guid(equipment.GetRawPtr(index)) == wanted) return {};
+                if (index != sidearm && guid(equipment.GetRawPtr(index)) == key) return {};
             for (int index = 0; index < bag.Num(); ++index)
             {
                 const auto* row = bag.GetRawPtr(index);
-                if (guid(row) != wanted) continue;
+                if (guid(row) != key) continue;
                 if (found) return {};
                 found = row;
             }
@@ -462,17 +470,22 @@ namespace
             if (!live(row_type)) return {};
             return Location{row_type, item_ammo->GetPropertyValueInContainer(found), in_sidearm};
         };
-        const auto before = locate();
+        const auto before = locate(*wanted);
         if (!before) return "stock_inventory_move_exact_item_missing";
+        const auto receiver_before = merging ? locate(*receiving) : std::nullopt;
+        if (merging && (!receiver_before || before->in_sidearm || receiver_before->in_sidearm ||
+            receiver_before->item_class != before->item_class || before->rounds <= 0 ||
+            receiver_before->rounds <= 0 || receiver_before->rounds > INT32_MAX - before->rounds))
+            return "stock_inventory_merge_preimage_unavailable";
 
-        const auto matches_card = [&](U::UObject* card, U::UObject* panel) {
+        const auto matches_card = [&](U::UObject* card, U::UObject* panel, const Guid& key) {
             if (!exact(card, STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C")) ||
                 object_field(card, STR("InventoryWidget")) != panel || object_field(card, STR("ItemManager")) != manager)
                 return false;
             auto* card_item = field<U::FStructProperty>(card, STR("Item"));
             if (!card_item || card_item->GetStruct().Get() != item) return false;
             const auto* value = card_item->ContainerPtrToValuePtr<void>(card);
-            return guid(value) == wanted && type(value) == before->item_class;
+            return guid(value) == key && type(value) == before->item_class;
         };
         auto* card = before->in_sidearm ? object_field(slot, STR("ItemCard")) : nullptr;
         auto* origin = before->in_sidearm ? slot : backpack;
@@ -484,12 +497,13 @@ namespace
             for (int index = 0; index < cards.size(); ++index)
             {
                 auto* candidate = cards.at(index);
-                if (!matches_card(candidate, origin)) continue;
+                if (!matches_card(candidate, origin, *wanted)) continue;
                 if (card) return "stock_inventory_move_duplicate_card";
                 card = candidate;
             }
         }
-        if (!matches_card(card, origin)) return "stock_inventory_move_exact_card_missing";
+        if (!matches_card(card, origin, *wanted)) return "stock_inventory_move_exact_card_missing";
+        if (merging) target = backpack;
 
         const auto no_arguments = [&](const U::TCHAR* name) -> U::UFunction* {
             auto* fn = manager->GetFunctionByNameInChain(U::FName{name});
@@ -518,7 +532,7 @@ namespace
         manager->ProcessEvent(finish, nullptr);
         const auto on_cursor = [&] {
             return current() && bool_field(manager, STR("HoldingItem"), true) &&
-                guid(held->ContainerPtrToValuePtr<void>(manager)) == wanted;
+                guid(held->ContainerPtrToValuePtr<void>(manager)) == *wanted;
         };
         if (!on_cursor())
         {
@@ -526,19 +540,54 @@ namespace
             return "stock_inventory_move_exact_cursor_unavailable";
         }
         InsertArgs put{target, before->in_sidearm ? -1 : sidearm};
+        if (merging)
+        {
+            // FinalTakeItem can rebuild the list. Find the destination card after the source is held.
+            ObjectArray cards(backpack, STR("Cards"));
+            put.index = -1;
+            for (int i = 0; i < cards.size() && i < 4096; ++i)
+                if (auto* candidate = cards.at(i); matches_card(candidate, backpack, *receiving))
+                {
+                    hover->SetObjectPropertyValue(hover->ContainerPtrToValuePtr<void>(manager), candidate);
+                    put.index = i;
+                    break;
+                }
+            if (put.index < 0)
+            {
+                if (auto* restore = no_arguments(STR("ReturnItem"))) manager->ProcessEvent(restore, nullptr);
+                return "stock_inventory_merge_destination_unavailable";
+            }
+        }
         manager->ProcessEvent(insert, &put);
         if (on_cursor())
         {
-            InsertArgs restore{origin, before->in_sidearm ? sidearm : -1};
-            manager->ProcessEvent(insert, &restore);
+            if (merging)
+            {
+                if (auto* restore = no_arguments(STR("ReturnItem"))) manager->ProcessEvent(restore, nullptr);
+            }
+            else
+            {
+                InsertArgs restore{origin, before->in_sidearm ? sidearm : -1};
+                manager->ProcessEvent(insert, &restore);
+            }
             return "stock_inventory_move_destination_declined";
         }
-        const auto after = locate();
+        const auto after = locate(*wanted);
+        if (merging)
+        {
+            const auto receiver_after = locate(*receiving);
+            if (after || !receiver_after || receiver_after->in_sidearm ||
+                !bool_field(manager, STR("HoldingItem"), false) ||
+                receiver_after->item_class != before->item_class ||
+                receiver_after->rounds != before->rounds + receiver_before->rounds)
+                return "stock_inventory_merge_readback_unverified";
+            return std::format("stock-inventory-merge\t{}\t{}", identity.substr(separator + 1), receiver_after->rounds);
+        }
         if (!after || !bool_field(manager, STR("HoldingItem"), false) || after->in_sidearm == before->in_sidearm ||
             after->item_class != before->item_class || after->rounds != before->rounds)
             return "stock_inventory_move_readback_unverified";
         return std::format("stock-inventory-move\t{}\t{}\t{}",
-            after->in_sidearm ? "sidearm" : "backpack", identity, after->rounds);
+            after->in_sidearm ? "sidearm" : "backpack", source, after->rounds);
     }
 
     constexpr auto fixture_food_class = STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches_C");
@@ -710,7 +759,7 @@ namespace
             request.action == use_bandage || package_use_action(request.action))
         {
             if (!inventory) return "stock_inventory_fixture_menu_unqualified";
-            return request.action == 21 ? stock_sidearm_drag(seat, inventory->screen, request.pawn)
+            return request.action == 21 ? stock_inventory_drag(seat, inventory->screen, request.pawn)
                 : stock_context_use(seat, inventory->screen, request.pawn, request.action);
         }
         if (request.action == 20)

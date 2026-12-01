@@ -1071,6 +1071,74 @@ async def prove_host_inventory(shared, engine, host, identity, character, pawn, 
     runtime.write_json(shared / "b-stock-inventory-proof.json", guest)
 
 
+async def prove_guest_backpack_merge(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    saved = fingerprint(client.bridge.process.profile)
+    seed = await message(shared / "b-stock-backpack-merge-seed.json", match, timeout=16)
+    source, destination = seed["stacks"]
+    for guid in (source, destination):
+        assert await fixture.action(22, guid) == b"stock_reload_reserve_seeded"
+    await reopen_stock_inventory(fixture, "manual backpack stack merge")
+    try:
+        moved = await fixture.action(21, f"{source}|{destination}")
+        assert moved == f"stock-inventory-merge\t{destination}\t18".encode(), moved
+        assert await fixture.action(133, source) == b"stock_reload_fixture_row_missing"
+        item, row = await guest_reload_row(fixture, destination)
+        assert item == NINE_MM_BALL.item_path
+        digest = sha256(row.encode()).hexdigest()
+        runtime.write_json(shared / "a-stock-backpack-merge-local.json", {**identity, "stack": destination, "hash": digest})
+        settlement = await message(shared / "b-stock-backpack-merge-applied.json", match, timeout=14)
+        from . import native_inventory_layout
+
+        receipt = settlement["receipt"]
+        target = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['delta']}"
+        replay = await client.gameplay_action(native_inventory_layout.ACTION, receipt["operation_id"], target)
+        assert replay[native_inventory_layout.RESULT] == receipt, replay
+        assert await guest_reload_row(fixture, destination) == (item, row)
+        assert fingerprint(client.bridge.process.profile) == saved
+    finally:
+        assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    runtime.write_json(shared / "a-stock-backpack-merge-replayed.json", {**identity, "hash": digest})
+
+
+async def prove_host_backpack_merge(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    from . import native_inventory_layout
+
+    match = lambda row: quick_slot_match(identity, row)
+    saved = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    scope = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    source, destination = (uuid.uuid4().hex.upper() for _ in range(2))
+    for guid in (source, destination):
+        target = quick_slot_arguments(host, character, pawn, guid)
+        assert await fixture.action(22, target) == b"stock_reload_reserve_seeded"
+    before = stock_reload_rows(await engine.bridge.capture_guest_inventory(*scope))
+    runtime.write_json(shared / "b-stock-backpack-merge-seed.json", {**identity, "stacks": [source, destination]})
+    local = await message(shared / "a-stock-backpack-merge-local.json", match, timeout=16)
+
+    def result():
+        entry = host.guest_inventory_layouts.completed.get(character)
+        return entry[4][native_inventory_layout.RESULT] if entry and entry[3].startswith(
+            f"pack|{source},9,-1,-,-;{destination},9,") else None
+
+    receipt = await wait_for(result, "the host's matching manual backpack merge receipt", timeout=10)
+    after = stock_reload_rows(await engine.bridge.capture_guest_inventory(*scope))
+    store, item, row = after[destination]
+    assert (store, item) == ("backpack", NINE_MM_BALL.item_path)
+    assert "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=18" in row
+    assert local["stack"] == destination and sha256(row.encode()).hexdigest() == local["hash"]
+    assert after.keys() == before.keys() - {source}
+    assert all(value == before[key] for key, value in after.items() if key != destination)
+    runtime.write_json(shared / "b-stock-backpack-merge-applied.json", {**identity, "receipt": receipt})
+    replayed = await message(shared / "a-stock-backpack-merge-replayed.json", match, timeout=14)
+    assert replayed["hash"] == local["hash"]
+    assert stock_reload_rows(await engine.bridge.capture_guest_inventory(*scope)) == after
+    assert fingerprint(engine.profile, engine.session_directory) == saved and checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-backpack-merge-proof.json", {
+        **identity, "verified": True, "source": source, "survivor": destination, "quantity": 18,
+        "inventory_sha256": local["hash"], "checkpoint_unchanged": True, "replay_unchanged": True})
+
+
 async def prove_guest_stash(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     staged = await message(shared / "b-stock-stash-staged.json", match, timeout=16)
@@ -3929,6 +3997,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_stock_lockpick(shared, fixture, client, identity),
                            name="lockpick", area=OBSERVATORY, timeout=95)
+    if all(os.environ.get(flag) == "1" for flag in (STOCK_INVENTORY_FLAG, STOCK_RELOAD_FLAG)):
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_backpack_merge(shared, fixture, client, identity),
+                           name="backpack-merge", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
         downed_travel = index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1"
@@ -4646,6 +4719,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b", prove_host_stock_lockpick(shared, fixture, engine, host, guest,
                                                                         character, pawn, checkpoint),
                            name="lockpick", area=OBSERVATORY, timeout=95)
+    if all(os.environ.get(flag) == "1" for flag in (STOCK_INVENTORY_FLAG, STOCK_RELOAD_FLAG)):
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_backpack_merge(shared, fixture, engine, host, guest,
+                                                                         character, pawn, checkpoint),
+                           name="backpack-merge", area=OBSERVATORY)
     old_driver = None
     legs = []
 
