@@ -1,6 +1,8 @@
     namespace wall_engine = silverfish::weather_reflection;
     constexpr double wall_approach_distance = 480.0;
     constexpr double wall_notice_distance = 220.0;
+    constexpr double wall_discovery_distance = 1800.0;
+    constexpr double wall_rescan_distance_squared = (wall_discovery_distance / 2) * (wall_discovery_distance / 2);
     constexpr auto wall_box_class = STR("/Script/Engine.BoxComponent");
     constexpr auto wall_extent_path = STR("/Script/Engine.BoxComponent:GetScaledBoxExtent");
     constexpr auto wall_location_path = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
@@ -32,6 +34,7 @@
     {
         Unreal::FWeakObjectPtr world, pawn, popup;
         Clock::time_point scan_at{}, notice_at{};
+        Point scan_position;
         std::vector<ResidentWall> walls;
     };
     thread_local ResidentWalls resident_walls;
@@ -158,7 +161,6 @@
         std::vector<Unreal::AActor*> actors;
         Unreal::UGameplayStatics::GetAllActorsOfClass(world, scope.exit_class, actors);
         constexpr std::size_t candidate_limit = 128;
-        constexpr double discovery_distance = 1800.0;
         for (auto* actor : std::span{actors}.first(std::min(actors.size(), candidate_limit)))
         {
             if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision() ||
@@ -174,7 +176,7 @@
             if (!center || !extent || std::min({extent->x, extent->y, extent->z}) < 1 ||
                 std::max({extent->x, extent->y, extent->z}) > 10000) continue;
             const auto offset = at - *center;
-            const double reach = std::hypot(extent->x, extent->y, extent->z) + discovery_distance;
+            const double reach = std::hypot(extent->x, extent->y, extent->z) + wall_discovery_distance;
             if (offset.dot(offset) > reach * reach) continue;
             const auto* route = expanded_route(scope, actor);
             if (route ? !is_expanded_exit(scope, actor, world, *route) || !matches_expanded_exit(actor, *route)
@@ -211,9 +213,12 @@
         const auto now = Clock::now();
         const auto position = actor_position(pawn);
         if (!position.finite()) return;
-        if (now >= resident_walls.scan_at)
+        const auto moved = position - resident_walls.scan_position;
+        if (now >= resident_walls.scan_at || moved.dot(moved) >= wall_rescan_distance_squared)
         {
+            // Arrivals and large position corrections can land inside the discovery radius between scans.
             resident_walls.scan_at = now + std::chrono::milliseconds(600);
+            resident_walls.scan_position = position;
             discover_resident_walls(world, position);
         }
         if (!scope.host || resident_walls.walls.empty()) return;

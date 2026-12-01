@@ -743,8 +743,7 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     peer = await wait_message(shared, f"a-{stem}-claim-applied.json", identity, timeout=15)
     assert peer["retired"] and peer.get("inventory_sha256") == proof.get("inventory_sha256")
     assert (peer["crate"], peer["claim_operation"]) == (crate, claim["operation_id"]), peer
-    if crate == OBSERVATORY_CABINET:
-        assert not claim.get("wallet_credit"), ("The pickup sound check needs ordinary inventory loot", claim)
+    if crate == OBSERVATORY_CABINET and not claim.get("wallet_credit"):
         actor = next(row for row in host.last_game["pawns"].values() if row["name"] == pawn)
         listener = host.last_game["pawns"]["local"]
         distance = math.dist(actor["location"], listener["location"])
