@@ -4697,7 +4697,9 @@ namespace
             const auto bound = guests::bind(roster, stock, request);
             if (!bound.save) return refuse(bound.reason);
             const auto arrival = silverfish::native_host_resume::place_ordinary_returning_guest(roster, request, bound.save);
-            if (arrival == "native guest save bound" && bound.initialized && !bound.restored && !bound.rebound)
+            // Fresh admissions can restore a saved character. A retained binding
+            // already has a position, and party travel supplies its own arrival.
+            if (arrival == "native guest save bound" && bound.initialized && !bound.rebound)
             {
                 std::string_view diagnostic;
                 const bool placed = silverfish::native_host_travel::place_joining_guest(roster, request.pawn, diagnostic);

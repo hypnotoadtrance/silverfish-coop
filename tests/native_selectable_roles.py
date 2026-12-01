@@ -23,7 +23,9 @@ from ._native_resident_host_detached_save_fixture import (
     CREATOR_WATCHDOG_PROOF, NEW_CAMPAIGN, SELECTABLE_SETTINGS, STOCK_HOST_CREATOR_FLAG, character_state, fingerprint,
     message, stock_pause_exit, wait_for, worker_events, workspace,
 )
-from ._native_stock_zone_travel_fixture import StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, travel_guest, travel_host
+from ._native_stock_zone_travel_fixture import (
+    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, local_inventory, travel_guest, travel_host,
+)
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF"
@@ -32,6 +34,7 @@ NEUTRAL = runtime.NATIVE_RESIDENT_TITLE_STATUS
 ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RESIDENT_GUEST_STATUS}
 NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
+SAVED_ARRIVAL = "saved_guest_arrival"
 
 
 def context(work):
@@ -76,8 +79,8 @@ def pawn_position(frame, slot, pawn):
     return None
 
 
-async def stage_first_arrival(host, pause_exit, pawn):
-    origin = pawn_position(host.last_game, "local", pawn)
+async def stage_guest_arrival(host, pause_exit, pawn, *, origin=None):
+    origin = origin if origin is not None else pawn_position(host.last_game, "local", pawn)
     assert origin is not None and host.last_game["remote_clients"] == 0, host.last_game.get("pawns")
     fixture = StockZoneFixture(host, pause_exit, "host")
     moved = await fixture.action(5, pawn)
@@ -100,12 +103,13 @@ async def stage_first_arrival(host, pause_exit, pawn):
             steady_since, previous = now, point
         return point if now - steady_since >= .25 else None
 
-    anchor = await wait_for(host_at_door, "the host at least 15 metres from their spawn before joining", timeout=8)
+    anchor = await wait_for(host_at_door, "the host settled at least 15 metres from the starting position", timeout=8)
     return {"origin": origin, "anchor": anchor}
 
 
-async def verify_first_arrival_on_host(shared, host, identity, character, guest_pawn):
-    staged = identity[FIRST_ARRIVAL]
+async def verify_guest_arrival_on_host(shared, host, identity, character, guest_pawn, *, saved_slot=None):
+    case, key = ("saved", SAVED_ARRIVAL) if saved_slot else ("first", FIRST_ARRIVAL)
+    staged = identity[key]
     assert "error" not in staged, staged
 
     def arrival():
@@ -118,23 +122,27 @@ async def verify_first_arrival_on_host(shared, host, identity, character, guest_
             return anchor, point
         return None
 
-    anchor, position = await wait_for(arrival, "the host's view of the first guest beside their pawn", timeout=9)
+    anchor, position = await wait_for(arrival, f"the host's view of the {case} guest beside their pawn", timeout=9)
     assert math.dist(anchor, staged["anchor"]) < 25 and math.dist(position, staged["origin"]) > 1000, (
         staged, anchor, position,
     )
-    events = [event for event in worker_events(host.control) if event.get("event") == "native_guest_travel_arrival"
-              and event.get("character_id") == character and event.get("pawn") == guest_pawn
-              and event.get("map") == OBSERVATORY]
-    assert [event["result"] for event in events] == ["guest_join_near_host"], events
-    runtime.write_json(shared / "b-first-guest-position.json", {
+    events = [event for event in worker_events(host.control) if event.get("character_id") == character
+              and event.get("pawn") == guest_pawn]
+    arrivals = [event["result"] for event in events if event.get("event") == "native_guest_travel_arrival"
+                and event.get("map") == OBSERVATORY]
+    assert arrivals == ["guest_join_near_host"], events
+    if saved_slot:
+        restored = [event["slot"] for event in events if event.get("event") == "native_guest_save_restored"]
+        assert restored == [saved_slot], events
+    runtime.write_json(shared / f"b-{case}-guest-position.json", {
         "session": identity["session"], "visit": identity["visit"], "map": OBSERVATORY, "character": character,
         "anchor": anchor, "position": position, "distance_from_start": math.dist(staged["origin"], position),
-        "distance_from_host": math.dist(anchor, position),
+        "distance_from_host": math.dist(anchor, position), "restored_slot": saved_slot,
     })
 
 
-async def verify_first_arrival_on_guest(shared, client, identity):
-    host = await message(shared / "b-first-guest-position.json", lambda row: all(row.get(key) == identity[key]
+async def verify_guest_arrival_on_guest(shared, client, identity, *, case="first"):
+    host = await message(shared / f"b-{case}-guest-position.json", lambda row: all(row.get(key) == identity[key]
                          for key in ("session", "visit", "map", "character")), timeout=12)
 
     def placed():
@@ -143,10 +151,47 @@ async def verify_first_arrival_on_guest(shared, client, identity):
         point = pawn_position(client.last_game, "local", identity["pawn"])
         return point if point and math.dist(host["position"], point) <= 50 else None
 
-    position = await wait_for(placed, "the first guest's local position matching the host's view", timeout=9)
-    runtime.write_json(shared / "a-first-guest-position.json", {
+    position = await wait_for(placed, f"the {case} guest's local position matching the host's view", timeout=9)
+    runtime.write_json(shared / f"a-{case}-guest-position.json", {
         **identity, "position": position, "distance_from_host_view": math.dist(host["position"], position),
     })
+
+
+async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identity, character, record, bound):
+    from ._native_stock_door_live_fixture import run_optional
+
+    previous = await message(shared / "a-saved-guest-before-quit.json", lambda row: (
+        row.get("session"), row.get("visit"), row.get("character")) == (
+            identity["session"], host.zone_epoch, character))
+    pawn = host.last_game["pawns"]["local"]["name"]
+    attempt = {**identity, "map": OBSERVATORY, "visit": host.zone_epoch, "character": character, "pawn": pawn}
+    try:
+        attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
+    except AssertionError as error:
+        attempt[SAVED_ARRIVAL] = {"error": str(error)}
+    runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
+    await message(shared / "a-saved-guest-joined.json", lambda row: all(row.get(key) == attempt[key]
+                  for key in ("session", "visit", "map", "character")), timeout=52)
+    returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
+    await run_optional(shared, attempt, "b", verify_guest_arrival_on_host(
+        shared, host, attempt, character, returning, saved_slot=record["slot"]),
+        name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+    quit_receipt = await message(shared / "a-saved-guest-quit.json", lambda row: all(row.get(key) == attempt[key]
+                                 for key in ("session", "visit", "map", "character")))
+    await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the restored guest's stock Quit retirement")
+    committed = checkpoint(engine)
+    assert committed["revision"] == quit_receipt["revision"]
+    assert bound() is None and host.control.generation == identity["session"]
+    return committed
+
+
+async def verify_saved_arrival_on_guest(shared, client, pause_exit, identity):
+    before = runtime.read_json(shared / "a-saved-guest-before-quit.json")
+    assert before["pawn"] != identity["pawn"] and before["character"] == identity["character"], (before, identity)
+    await verify_guest_arrival_on_guest(shared, client, identity, case="saved")
+    await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the restored guest's stock inventory", timeout=12)
+    inventory = await local_inventory(StockZoneFixture(client, pause_exit, "guest"), NAME)
+    assert inventory == before["inventory"], (before["inventory"], inventory)
 
 
 async def observe_host(work, engine, host, pause_exit):
@@ -182,7 +227,7 @@ async def observe_host(work, engine, host, pause_exit):
     options = runtime.read_json(shared / SETTINGS)
     if options.get(FIRST_ARRIVAL) is True:
         try:
-            evidence[FIRST_ARRIVAL] = await stage_first_arrival(host, pause_exit, pawn)
+            evidence[FIRST_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn)
         except AssertionError as error:
             evidence[FIRST_ARRIVAL] = {"error": str(error)}
     runtime.write_json(shared / "b-host-ready.json", evidence)
@@ -218,7 +263,7 @@ async def observe_host(work, engine, host, pause_exit):
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, {**evidence, "map": OBSERVATORY}, "b",
-                           verify_first_arrival_on_host(shared, host, evidence, character, guest_pawn),
+                           verify_guest_arrival_on_host(shared, host, evidence, character, guest_pawn),
                            name="first-guest-arrival", area=OBSERVATORY, timeout=27)
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
@@ -243,6 +288,10 @@ async def observe_host(work, engine, host, pause_exit):
         **evidence, "character": character, "guest_save": record, "revision": committed["revision"],
         "guest_pawn": guest_pawn, "host_stayed_in_world": True,
     })
+    if options.get(SAVED_ARRIVAL) is True:
+        committed = await observe_saved_arrival_on_host(
+            shared, engine, host, pause_exit, evidence, character, record, bound,
+        )
     await message(shared / "a-result.json", lambda row: row.get("pid") == joined["pid"], timeout=60)
     final = await host.end_session(engine.bridge, relay)
     assert final["revision"] > committed["revision"]
@@ -260,17 +309,30 @@ async def observe_guest(client, pause_exit):
     assert frame["save_scope"] == uuid.UUID(character).hex
     identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
                 "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
+    options = runtime.read_json(shared / SETTINGS)
+    if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
+        from ._native_stock_door_live_fixture import run_optional
+
+        identity["map"] = OBSERVATORY
+        runtime.write_json(shared / "a-saved-guest-joined.json", identity)
+        await run_optional(shared, identity, "a", verify_saved_arrival_on_guest(shared, client, pause_exit, identity),
+                           name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+        current = lambda: fingerprint(engine.profile)
+        departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
+        assert departure["retirement_confirmed"] is True, departure
+        runtime.write_json(shared / "a-saved-guest-quit.json", {**identity, "pause": pause, "revision": departure["revision"]})
+        return
     runtime.write_json(shared / "a-guest-joined.json", identity)
     admission = await message(shared / "b-guest-bound.json", lambda row: (
         row.get("character"), row.get("session"), row.get("visit")) == (
             character, identity["session"], identity["visit"]))
-    if runtime.read_json(shared / SETTINGS).get(FIRST_ARRIVAL) is True:
+    if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 
         arrival = {**identity, "map": OBSERVATORY}
-        await run_optional(shared, arrival, "a", verify_first_arrival_on_guest(shared, client, arrival),
+        await run_optional(shared, arrival, "a", verify_guest_arrival_on_guest(shared, client, arrival),
                            name="first-guest-arrival", area=OBSERVATORY, timeout=27)
-    if runtime.read_json(shared / SETTINGS).get("armored_guest") is True:
+    if options.get("armored_guest") is True:
         assert admission.get("starter_armor") == CREATOR_ARMOR.decode("ascii"), admission
         await wait_for(lambda: client.guest_inventory_bootstrap.ready(client),
                        "the guest's projected stock starter outfit", timeout=18)
@@ -281,7 +343,7 @@ async def observe_guest(client, pause_exit):
         })
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         identity = await travel_guest(shared, client, pause_exit, identity, NAME, role_frame)
-        if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
+        if options.get("transport_recovery") is True:
             from ._native_selectable_recovery_fixture import guest as recover_guest
 
             identity = await recover_guest(shared, client, identity, role_frame)
@@ -294,6 +356,11 @@ async def observe_guest(client, pause_exit):
                         **identity, "verified": False, "blocked_by": "party-wipe", "wipe_id": wipe["id"],
                     })
                     raise AssertionError("Stock Guest Quit is blocked by the still-active party wipe") from error
+    if options.get(SAVED_ARRIVAL) is True:
+        inventory = await local_inventory(StockZoneFixture(client, pause_exit, "guest"), NAME)
+        position = pawn_position(client.last_game, "local", identity["pawn"])
+        assert position is not None, client.last_game.get("pawns")
+        runtime.write_json(shared / "a-saved-guest-before-quit.json", {**identity, "position": position, "inventory": inventory})
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure
@@ -336,6 +403,27 @@ async def prove_creator_watchdog(title, host, shared, work, saved, port, initial
              "returned_sequence": returned[0], "stock_saves_unchanged": True}
     runtime.write_json(shared / CREATOR_WATCHDOG_PROOF, proof)
     return proof
+
+
+async def open_guest_catalogue(join_settings, port):
+    generation = uuid.uuid4().hex
+    join_settings.begin_native(generation)
+    try:
+        catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(port))
+    except direct_ip.HostTrustRequired as trust:
+        catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(port), fingerprint=trust.fingerprint)
+    return generation, catalogue
+
+
+async def play_guest(join, join_settings, seat, generation, catalogue, character, pid):
+    claim = Claim("join", uuid.uuid4().hex, generation, object(),
+                  join_settings=(catalogue.import_id, seat.name, character))
+    plan = join.resolve_claim(claim)
+    join_settings.disarm_native()
+    await plan.start()
+    stopped = plan.read_status()
+    assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (
+        "stopped", "guest_left", pid, character), stopped
 
 
 async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
@@ -424,13 +512,7 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         stage = "authenticated_guest_catalogue"
         b = await message(shared / "b-host-ready.json")
         assert b["pid"] != pid and b["port"] == ports["b"] and b["scope"] != first["scope"], b
-        generation = uuid.uuid4().hex
-        join_settings.begin_native(generation)
-        try:
-            catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(ports["b"]))
-        except direct_ip.HostTrustRequired as trust:
-            catalogue = await join_settings.connect_native(generation, "127.0.0.1", str(ports["b"]),
-                                                            fingerprint=trust.fingerprint)
+        generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
         assert not catalogue.characters
         profile = CREATOR_PROFILE
         if options.get("armored_guest") is True:
@@ -443,16 +525,8 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         assert len(catalogue.characters) == 1
         character, name = catalogue.characters[0]
         assert name == NAME
-        claim = Claim("join", uuid.uuid4().hex, generation, object(),
-                      join_settings=(catalogue.import_id, seat.name, character))
-        plan = join.resolve_claim(claim)
-        join_settings.disarm_native()
-
         stage = "guest_session"
-        await plan.start()
-        stopped = plan.read_status()
-        assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (
-            "stopped", "guest_left", pid, character), stopped
+        await play_guest(join, join_settings, seat, generation, catalogue, character, pid)
         guest = await message(shared / "a-guest-quit.json", lambda row: row.get("pid") == pid)
         saved_guest = await message(shared / "b-guest-checkpoint.json", lambda row: row.get("pid") == b["pid"])
         assert (guest["character"], guest["revision"], guest["session"]) == (
@@ -460,6 +534,17 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         assert guest["scope"] not in (first["scope"], b["scope"]) and guest["sequence"] > after_host
         after_guest = await neutral(guest["sequence"])
         assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
+        if options.get(SAVED_ARRIVAL) is True:
+            stage = "saved_guest_session"
+            await message(shared / "b-saved-guest-ready.json", lambda row: row.get("session") == b["session"])
+            generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
+            assert tuple(catalogue.characters) == ((character, NAME),), catalogue.characters
+            await play_guest(join, join_settings, seat, generation, catalogue, character, pid)
+            returned = await message(shared / "a-saved-guest-quit.json", lambda row: row.get("pid") == pid)
+            assert returned["sequence"] > after_guest and returned["scope"] == guest["scope"], returned
+            assert returned["session"] == guest["session"] and returned["revision"] > guest["revision"], returned
+            after_guest = await neutral(returned["sequence"])
+            assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
 
         stage = "resumed_host"
         second, after_resume = await start_host("a-host-second.json", after_guest)
