@@ -4718,8 +4718,15 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             arrival = frame.get("native_authored_arrival", {})
             assert arrival.get("destination") == route.destination and arrival.get("placement") == "arrow", arrival
             assert arrival.get("actor", "").endswith("." + route.arrival_actor), arrival
+        assert guest["inventory"] == expected, (route, guest["inventory"], expected)
         inventory = await detached_inventory(engine.bridge, host, name, character, target)
-        assert inventory == guest["inventory"] == expected
+        if inventory != expected:
+            # Possession can be observed before the detached host mirror applies its profile.
+            deadline = asyncio.get_running_loop().time() + 2
+            while inventory != expected and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(.1)
+                inventory = await detached_inventory(engine.bridge, host, name, character, target)
+        assert inventory == expected, (route, inventory, expected)
         legs.append({"departure": event, "arrival": arrival, "arrival_visit": visit, "source_driver": driver,
                      "destination_driver": old_driver, "guest_pawn": target, "guest_save": guest_save,
                      "verified_inventory": inventory})
