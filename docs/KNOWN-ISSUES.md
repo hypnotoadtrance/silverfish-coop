@@ -88,7 +88,7 @@ Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matchi
 
 On `rc-5031d04`, an isolated Direct IP guest chose a stock dialogue card with a scripted clue receiver. Both players received the clue flag, and replay preserved the journal entries and quest rewards. Retest journal text, dialogue unlocks, and faction approval over Steam. Custom quest formats, journal illustrations, and scripts that directly change world actors remain open. For a content mod report, include its name and version, the map or quest, and the first step where the players' results differ. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
-On `rc-9b63d22`, using the stock tape uploader at The Wall advanced the guest's journal immediately and synchronized the step to the host. The isolated Direct IP check used the stock actor chain in a streamed level. Retest the full tape route over Steam. Reward-bearing triggers still need broader coverage.
+The Wall's stock tape uploader advanced the guest's journal immediately and synchronized the step to the host in isolated Direct IP. On `rc-b19da10`, a private fixture on that actor chain also shared three authored rewards once. Retest the full tape route and an active quest with an immediate faction or world effect over Steam. Stock triggers that force-complete an unaccepted quest remain open.
 
 On `rc-bd19f1d`, an isolated Direct IP guest received the Forest bounty's underlying flag and journal step. The stock flag updater advanced the host's counter from zero, and the guest preserved a completed stage when that counter was later cleared. Retest Fan the Flames in Forest and Brown Out in Dry Dock over Steam.
 
