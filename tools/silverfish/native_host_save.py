@@ -12,7 +12,9 @@ import uuid
 from . import native_stock_enemy_drops
 from .campaign import CampaignFormatError
 from .content_paths import item_class_name
-from .authored_loot import CRATES, crate_area, loot_capacity, random_lid, valid_item_transform, valid_lid_angle, valid_loot_trait_calls
+from .authored_loot import (
+    CRATES, crate_area, loot_capacity, random_lid, resident_dumpster, valid_item_transform, valid_lid_angle, valid_loot_trait_calls,
+)
 from .enemy_loot_profiles import BY_MAP as ENEMY_LOOT_ZONES, SHELLS, for_roll as enemy_loot_profile
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
@@ -206,7 +208,9 @@ def _escrow_frames(checkpoint: dict) -> list[dict]:
                                            and not valid_item_transform(item["transform"]) for item in items):
             raise CampaignFormatError("The stock loot actor transform is invalid")
         lid = random_lid(container)
-        if ((lid and not valid_lid_angle(lid, roll.get(lid[0])))
+        # A stock dumpster can replay its random lid animation from the saved open state.
+        if ((lid and (lid[0] in roll or not resident_dumpster(container, area))
+             and not valid_lid_angle(lid, roll.get(lid[0])))
                 or (roll.keys() & {"lid_pitch", "lid_roll"}) - ({lid[0]} if lid else set())):
             raise CampaignFormatError("The stock loot lid pose is invalid")
         if capacity == 2 and container in CRATES:

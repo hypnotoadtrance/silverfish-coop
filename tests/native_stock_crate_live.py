@@ -1435,7 +1435,8 @@ async def prove_stock_container(shared, fixture, worker, profile, identity, side
         if side == "b":
             stage_attempted = True
             assert host_guest_pawn is not None
-            raw = (await fixture.action(9, f"trunk-stage|{leaf}|{host_guest_pawn}")).decode("ascii").split("\t")
+            stage = "trunk-stage-host" if opener == "b" else "trunk-stage"
+            raw = (await fixture.action(9, f"{stage}|{leaf}|{host_guest_pawn}")).decode("ascii").split("\t")
             assert len(raw) == 7 and raw[0] == "stock-trunk-staged", raw
             staged = True
             runtime.write_json(shared / f"b-{stem}-stage.json", {**identity, "position": list(map(float, raw[1:4]))})

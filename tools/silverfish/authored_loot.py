@@ -586,6 +586,10 @@ def random_lid(container: str) -> tuple[str, int, int] | None:
     return RANDOM_LID_CLASSES.get(container.partition(" ")[0])
 
 
+def resident_dumpster(crate: str, area: str | None) -> bool:
+    return area is not None and CRATES.get(crate) == area and crate.startswith("Loot_Dumpster_BP_C ")
+
+
 def valid_lid_angle(lid: tuple[str, int, int], angle: object) -> bool:
     return type(angle) in (int, float) and lid[1] <= angle <= lid[2]
 

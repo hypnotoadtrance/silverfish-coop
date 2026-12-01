@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_host_save, native_resident_bags, native_wire_quest, party
+from tools.silverfish.authored_loot import CRATES
 from tools.silverfish.campaign import CampaignFormatError, CampaignStore
 from tools.silverfish.service import Host
 from tools.silverfish.travel import BOROUGH, CROSSROADS, OBSERVATORY
@@ -47,6 +48,22 @@ class NativeHostSaveTests(unittest.TestCase):
         self.assertTrue(native_host_save.slot_path(self.profile, previous["slot"]).is_file())
         self.assertTrue(native_host_save.slot_path(self.profile, current["slot"]).is_file())
         self.assertEqual(user_slot.read_text(encoding="ascii"), "configuration")
+
+    def test_open_dumpster_checkpoints_without_a_cosmetic_lid_angle(self):
+        dumpster, = (crate for crate, area in CRATES.items()
+                     if area == CROSSROADS and crate.endswith(".Loot_Dumpster_BP_C_3"))
+        host, escrow = self.frame(CROSSROADS), self.frame(CROSSROADS)
+        roll = {"id": "a" * 32, "map": CROSSROADS, "crate": dumpster, "opener": "host",
+                "lucky_looter": False, "trait_source": "none", "trait_calls": 6,
+                "items": [], "escrow": escrow}
+        checkpoint = {"world": {"map": CROSSROADS, "native_host_save": host,
+                                "party": {"native_loot_rolls": {dumpster: roll}}}, "characters": {}}
+        native_host_save.verify_checkpoint(self.profile, checkpoint)
+        roll["lid_pitch"] = 100.
+        native_host_save.verify_checkpoint(self.profile, checkpoint)
+        roll["lid_pitch"] = 180.
+        with self.assertRaisesRegex(CampaignFormatError, "loot lid pose is invalid"):
+            native_host_save.verify_checkpoint(self.profile, checkpoint)
 
     def test_child_frame_cannot_reference_host_or_a_different_character(self):
         host = self.frame(CROSSROADS)

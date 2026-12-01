@@ -6,7 +6,7 @@ import uuid
 
 from . import native_host_save, native_inventory_grant, native_pickup_audio, native_stock_door, party
 from .authored_cash import CASH_RANGES
-from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, runtime_crate,
+from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, resident_dumpster, runtime_crate,
                             valid_lid_angle, valid_loot_trait_calls)
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
@@ -1136,10 +1136,6 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
 
 def resident_vehicle(crate, area):
     return bool(area) and CRATES.get(crate) == area and crate.partition(" ")[0] in {"Loot_Car_01_BP_C", "Loot_Car_02_BP_C"}
-
-
-def resident_dumpster(crate, area):
-    return bool(area) and CRATES.get(crate) == area and crate.startswith("Loot_Dumpster_BP_C ")
 
 
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,

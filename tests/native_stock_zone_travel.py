@@ -4889,6 +4889,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             assert checkpoint(engine)["revision"] == result["revision"] > revision, result
         assert visit != guest["visit"] and visit == host.zone_epoch
         committed = checkpoint(engine)
+        if index == 2 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
+            retained = committed["world"]["party"].get(native_loot.STATE_KEY, {})
+            for path in shared.glob("b-stock-container-*-proof.json"):
+                proof = runtime.read_json(path)
+                assert proof["session"] == session and proof["map"] == route.source
+                roll = proof["roll"]
+                assert native_loot.public_roll(retained[roll["crate"]]) == roll, retained
         guest_save = character_state(committed, character)["native_guest_save"]
         native_host_save.guest_record(host.native_profile, guest_save, character)
         assert committed["world"]["map"] == route.destination and guest_save["map"] == route.source
