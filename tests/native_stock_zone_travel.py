@@ -4685,7 +4685,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     actual = await fixture.action(step, pawn)
                     assert actual == expected, (route, step, actual)
             crossing = 200 if sweep else 4
-            actual = await fixture.action(crossing, pawn)
+            async with asyncio.timeout(5):
+                while True:
+                    actual = await fixture.action(crossing, pawn)
+                    if actual != b"zone_fixture_wall_waiting_for_regroup":
+                        break
+                    await asyncio.sleep(.075)
             assert actual == b"stock_overlap_entered", (route, crossing, actual)
             event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
             assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0

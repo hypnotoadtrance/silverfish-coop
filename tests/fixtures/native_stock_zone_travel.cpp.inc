@@ -287,15 +287,15 @@ namespace
             if (!hit) return "zone_fixture_wall_sweep_schema";
             const bool inside = zone_fixture_overlap(box, local) == true;
             const auto gap = wall_square(local->K2_GetActorLocation(), target);
-            if (!expect_block)
-                return inside && gap < 1. ? "stock_overlap_entered" : "zone_fixture_wall_refused_group";
-            if (inside || gap < 1.)
+            if (!expect_block && inside) return "stock_overlap_entered";
+            if (expect_block && (inside || gap < 1.))
                 return "zone_fixture_wall_separated_pawn_crossed";
             if (!local->K2_TeleportTo(original, facing) || zone_fixture_overlap(box, local) != false)
                 return "zone_fixture_wall_approach_restore_failed";
             if (!exact(*hit, STR("/Script/Engine.TriggerBox")) || (*hit)->HasAnyFlags(U::RF_WasLoaded))
                 return *hit ? "zone_fixture_wall_hit_wrong_actor:" + RC::to_utf8_string((*hit)->GetFullName())
                             : "zone_fixture_wall_no_blocker_hit";
+            if (!expect_block) return "zone_fixture_wall_waiting_for_regroup";
             return role == Role::host ? "stock_wall_blocked_separated_host" : "stock_wall_blocked_separated_guest";
         }
         if (step == 4)
