@@ -38,24 +38,39 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_relay_replaces_motion_only_for_live_admitted_pawns(self):
         guest_pawn = PAWN[:-1] + "1"
+        observer_pawn = PAWN[:-1] + "2"
         member = {"connected": True, "pawn": guest_pawn}
+        observer = {"connected": True, "pawn": observer_pawn}
         game = {"state": "hosting", "map": AREA, "save_scope": SAVE, "pawns": {"local": {"name": PAWN}},
-                native_footsteps.PLAYER_ROWS: {PAWN: 10, guest_pawn: 27}}
+                native_footsteps.PLAYER_ROWS: {PAWN: 10, guest_pawn: 27, observer_pawn: 28}}
+        authenticated = {"client": ("guest", "character"), "observer": ("guest_2", "observer")}
         host = SimpleNamespace(last_game=game, zone_epoch=EPOCH, transitioning=False, stopping=False,
-                               last_seen=time.monotonic(), native_recipients=lambda: {"character": member},
-                               guest_lease_ids=lambda: {"character": "lease"},
-                               authenticated_guest=lambda name: ("guest", "character") if name == "client" else None,
+                               last_seen=time.monotonic(),
+                               native_recipients=lambda: {"character": member, "observer": observer},
+                               guest_lease_ids=lambda: {"character": "lease", "observer": "other-lease"},
+                               authenticated_guest=authenticated.get,
                                guest_leave_pending=lambda _: False, report_guest_motion_sprint=Mock())
         mailbox = Mock()
         mailbox.take_avatar_pose.return_value = None
         transport = Mock()
         handler = None
+        packets = []
 
         def register(callback):
             nonlocal handler
             handler = callback
 
         transport.set_avatar_pose_handler.side_effect = register
+
+        def send_views(frame_for):
+            sent = set()
+            for guest in authenticated:
+                if (packet := frame_for(guest)) is not None:
+                    packets.append((guest, motion._download(packet)[1]))
+                    sent.add(guest)
+            return sent
+
+        transport.send_avatar_views.side_effect = send_views
 
         async def ticks():
             yield None
@@ -71,12 +86,62 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(motion, "network_ticks", ticks):
             await motion.relay(host, SimpleNamespace(local_bridge=mailbox), transport)
-        packets = [motion._download(call.args[0])[1] for call in transport.send_avatar_pose.call_args_list]
-        self.assertEqual(packets, [{27: (38, 150, -250, 500)}, {}])
+        self.assertEqual(packets, [("observer", {27: (38, 150, -250, 500)}), ("observer", {})])
         self.assertIn(b"27|38|150|-250|500\n", mailbox.publish_avatar_poses.call_args_list[0].args[0])
         sprint, = host.report_guest_motion_sprint.call_args_list
         self.assertEqual(sprint.args[:-1], (mailbox, "character", "lease", guest_pawn, True))
         self.assertIsNone(handler)
+
+    async def test_personalized_views_refresh_observers_and_retry_a_rejected_clear(self):
+        guest_pawn = PAWN[:-1] + "1"
+        game = {"state": "hosting", "map": AREA, "save_scope": SAVE, "pawns": {"local": {"name": PAWN}},
+                native_footsteps.PLAYER_ROWS: {PAWN: 10, guest_pawn: 27}}
+        host = SimpleNamespace(last_game=game, zone_epoch=EPOCH, transitioning=False, stopping=False, last_seen=10.,
+                               native_recipients=lambda: {"character": {"connected": True, "pawn": guest_pawn}},
+                               guest_lease_ids=lambda: {"character": "lease"},
+                               authenticated_guest=lambda _: ("guest", "character"),
+                               guest_leave_pending=lambda _: False, report_guest_motion_sprint=Mock())
+        mailbox = Mock()
+        mailbox.take_avatar_pose.return_value = f"stock-avatar-motion\t{SAVE}\t{PAWN}\t36\t0\t0\t0".encode("ascii")
+        transport = Mock()
+        sent = []
+        now = 10.
+
+        def send_views(frame_for):
+            if (packet := frame_for("client")) is None:
+                return set()
+            rows = motion._download(packet)[1]
+            sent.append((now, rows))
+            return set() if now == 10.8 else {"client"}
+
+        async def ticks():
+            nonlocal now
+            yield None
+            receive = transport.set_avatar_pose_handler.call_args.args[0]
+            now = 10.05
+            receive("client", upload(EPOCH, 1, 36, 50, 0))
+            yield None
+            now = 10.10
+            receive("client", upload(EPOCH, 2, 38, 150, 0))
+            yield None
+            now = 10.25
+            yield None
+            mailbox.take_avatar_pose.return_value = None
+            now = 10.8
+            yield None
+            now = 10.85
+            yield None
+            now = 10.9
+            yield None
+            host.stopping = True
+            yield None
+
+        transport.send_avatar_views.side_effect = send_views
+        with (patch.object(motion, "network_ticks", ticks),
+              patch.object(motion, "time", SimpleNamespace(monotonic=lambda: now))):
+            await motion.relay(host, SimpleNamespace(local_bridge=mailbox), transport)
+        self.assertEqual(sent, [(10., {10: (36, 0, 0, 0)}), (10.25, {10: (36, 0, 0, 0)}),
+                                (10.8, {}), (10.85, {})])
 
     async def test_guest_keeps_current_visit_and_does_not_apply_its_own_motion(self):
         new_epoch = "c" * 32

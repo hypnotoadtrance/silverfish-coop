@@ -1683,6 +1683,9 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                     while not receive.called:
                         await asyncio.sleep(.01)
             self.host.send_avatar_pose(b"host travel pose", lambda _: True)
+            view = Mock(return_value=b"held route")
+            self.assertEqual(self.host.send_avatar_views(view), set())
+            view.assert_not_called()
         self.assertTrue(inbound.empty())
         self.host.send_avatar_pose(b"wrong guest", lambda _: False)
         self.host.send_avatar_pose(b"", lambda _: True)
@@ -1698,6 +1701,11 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         await received_host_poses(2)
         self.assertEqual(self.client.take_avatar_pose(), b"host latest pose")
         self.assertIsNone(self.client.take_avatar_pose())
+        view = Mock(return_value=b"personalized host view")
+        self.assertEqual(self.host.send_avatar_views(view), {guest_id})
+        view.assert_called_once_with(guest_id)
+        await received_host_poses(3)
+        self.assertEqual(self.client.take_avatar_pose(), b"personalized host view")
         self.assertTrue(self.host_inbox.messages.empty())
         self.assertTrue(self.client_inbox.messages.empty())
 
@@ -1743,6 +1751,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         protocol.quic_event_received(DatagramFrameReceived(link._PROP_POSE_HEADER + b"catalog grip"))
         protocol.quic_event_received(DatagramFrameReceived(link._AVATAR_POSE_HEADER + b"catalog body"))
         self.host.send_avatar_pose(b"catalog host", lambda _: True)
+        self.assertEqual(self.host.send_avatar_views(recipient), set())
         self.assertIsNone(self.client.take_avatar_pose())
         recipient.assert_not_called()
 

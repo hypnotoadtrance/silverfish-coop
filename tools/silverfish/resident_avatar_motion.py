@@ -101,13 +101,11 @@ def _player(game, pawn):
     return None
 
 
-def _owner(host, character):
-    member = host.native_recipients().get(character)
-    if member and member["connected"]:
+def _owner(game, member, lease):
+    if lease is not None and member and member["connected"]:
         pawn = member["pawn"]
-        lease = host.guest_lease_ids().get(character)
-        player = _player(host.last_game, pawn)
-        if lease is not None and player is not None:
+        player = _player(game, pawn)
+        if player is not None:
             return lease, pawn, player
     return None
 
@@ -115,8 +113,8 @@ def _owner(host, character):
 async def relay(host, bridge, transport):
     mailbox = bridge.local_bridge
     scope, local, local_seen = None, None, 0.
-    samples = {}
-    previous, published, sent, projected_at = {}, {}, 0., 0.
+    samples, sent, published = {}, {}, {}
+    projected_at = 0.
     sequence = 0
 
     def receive(guest, packet):
@@ -129,7 +127,7 @@ async def relay(host, bridge, transport):
         if identity is None or host.guest_leave_pending(guest):
             return
         character = identity[1]
-        owner = _owner(host, character)
+        owner = _owner(host.last_game, host.native_recipients().get(character), host.guest_lease_ids().get(character))
         sample = _SAMPLE.unpack_from(packet, _HEADER.size)
         if owner is None or not _valid(sample):
             return
@@ -143,10 +141,6 @@ async def relay(host, bridge, transport):
         lease, pawn, _ = owner
         host.report_guest_motion_sprint(mailbox, character, lease, pawn, bool(sample[0] & _SPRINTING), now)
 
-    def allowed(guest):
-        identity = host.authenticated_guest(guest)
-        return identity is not None and not host.guest_leave_pending(guest) and _owner(host, identity[1]) is not None
-
     transport.set_avatar_pose_handler(receive)
     try:
         async for _ in network_ticks():
@@ -156,19 +150,24 @@ async def relay(host, bridge, transport):
             current = (_scope(game, host.zone_epoch) if game.get("state") == "hosting" and not host.transitioning
                        and now - host.last_seen < 1.5 else None)
             if current != scope:
-                scope, local, local_seen, sent, projected_at = current, None, 0., 0., 0.
+                scope, local, local_seen, projected_at = current, None, 0., 0.
                 samples.clear()
-                previous.clear()
+                sent.clear()
                 published.clear()
             sample = _local(mailbox.take_avatar_pose(), scope)
             if scope is None:
                 continue
             if sample is not None:
                 local, local_seen = sample, now
+            leases = host.guest_lease_ids()
+            owners = {character: owner for character, member in host.native_recipients().items()
+                      if (owner := _owner(game, member, leases.get(character))) is not None}
+            for character in sent.keys() - owners.keys():
+                del sent[character]
             remote = {}
             lead = _player(game, scope[3])
             for character, (owner, _, motion, seen) in tuple(samples.items()):
-                if owner != _owner(host, character):
+                if owner != owners.get(character):
                     del samples[character]
                 elif now - seen <= _MAX_AGE and owner[2] != lead:
                     remote[owner[2]] = motion
@@ -177,12 +176,33 @@ async def relay(host, bridge, transport):
                 frame[lead] = local
             if len(frame) > _MAX_ROWS:
                 continue
-            if frame != previous or (frame and now - sent >= _REFRESH):
-                sequence = sequence % 4294967295 + 1
-                packet = _HEADER.pack(_VERSION, scope[0], sequence)
-                packet += b"".join(_ROW.pack(player, *motion) for player, motion in sorted(frame.items()))
-                transport.send_avatar_pose(packet, allowed)
-                previous, sent = frame, now
+            sequence = sequence % 4294967295 + 1
+            offered = {}
+
+            def view_for(guest):
+                identity = host.authenticated_guest(guest)
+                if identity is None or host.guest_leave_pending(guest):
+                    return None
+                character = identity[1]
+                owner = owners.get(character)
+                if owner is None:
+                    return None
+                # The player already has their own pose. Their movements should
+                # only cause sends to the other seats.
+                view = {player: motion for player, motion in frame.items() if player != owner[2]}
+                if prior := sent.get(character):
+                    cached_owner, previous, sent_at = prior
+                    if owner == cached_owner and view == previous and (not view or now - sent_at < _REFRESH):
+                        return None
+                elif not view:
+                    return None
+                offered[guest] = character, owner, view
+                return _HEADER.pack(_VERSION, scope[0], sequence) + b"".join(
+                    _ROW.pack(player, *motion) for player, motion in sorted(view.items()))
+
+            for guest in transport.send_avatar_views(view_for):
+                character, owner, view = offered[guest]
+                sent[character] = owner, view, now
             if remote != published or remote and now - projected_at >= _REFRESH:
                 _project(mailbox, scope, sequence, remote)
                 published, projected_at = remote, now

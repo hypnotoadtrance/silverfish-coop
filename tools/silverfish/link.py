@@ -1954,6 +1954,17 @@ class HostLink:
             self._send_presentation(_AVATAR_POSE_HEADER, (data,),
                                     lambda guest_id: guest_id in self._guest_routes and allowed(guest_id))
 
+    def send_avatar_views(self, frame_for: Callable[[str], bytes | None]) -> set[str]:
+        """Build each view only for an admitted and unblocked game link."""
+        queued = set()
+        for guest_id, protocol in self._protocols.items():
+            if (self.connected(guest_id) and guest_id in self._guest_routes
+                    and self._native_route_permitted(guest_id)
+                    and (frame := frame_for(guest_id)) is not None
+                    and protocol._forward_presentation(_AVATAR_POSE_HEADER, frame)):
+                queued.add(guest_id)
+        return queued
+
     def set_footstep_handler(self, handler: Callable[[str, bytes], None] | None) -> None:
         self._footstep_handler = handler
 
