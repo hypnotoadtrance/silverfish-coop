@@ -585,8 +585,13 @@ namespace silverfish::native_stock_prop_motion
             return entry->actor.Get() == actor;
         });
         if (found == guest_placed.bodies.end()) return;
+        const auto now = Clock::now();
+        // A new stock sleep notification can report the same quantized pose
+        // after motion. Give it a check without waiting for the periodic scan.
+        // If a correction is already retrying, keep its physics cadence.
+        if (!(*found)->retries) (*found)->next_check = now;
         guest_rest_work.viewer = viewer;
-        queue_guest_rest(*found, pose, Clock::now());
+        queue_guest_rest(*found, pose, now);
     }
 
     bool guest_rests_pending()

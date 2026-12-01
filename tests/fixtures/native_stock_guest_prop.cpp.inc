@@ -180,6 +180,11 @@ namespace
                         for (const double axis : target) sample.append(std::format("\t{:.6f}", axis));
                 }
             }
+            if (empty_grip && !*held && !holder)
+            {
+                auto network = stock_host_prop_network_pose(actor, mesh);
+                if (!network.empty()) sample += "\tnetwork" + network;
+            }
             return sample;
         }
 

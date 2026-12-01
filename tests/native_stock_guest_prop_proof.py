@@ -133,17 +133,26 @@ async def await_stock_guest_prop_approach(client, position, *, identity=None, to
 async def _body(fixture, pawn):
     report = await _fixture(fixture, 96, pawn)
     row = report.split("\t")
-    assert (len(row) in (17, 23) and row[:2] == ["stock-guest-prop-sample", ACTOR] and row[13] in {"guest", "other", "-"}
+    assert (len(row) in (17, 23, 28) and row[:2] == ["stock-guest-prop-sample", ACTOR]
+            and row[13] in {"guest", "other", "-"}
             and all(row[i] in {"0", "1"} for i in (11, 12, 14, 15)) and row[16] in {"0", "1", "2", "3"}), report
     if row[16] == "0":
         # A placed body can remain a local map actor until the stock channel opens.
         assert pawn == "local" and row[14:16] == ["0", "0"], report
     values = _numbers(row[2:11])
+    network = None
+    if len(row) == 28:
+        assert row[17] == "network" and all(flag in {"0", "1"} for flag in row[24:26]), report
+        pose = _numbers(row[18:24])
+        network = {"location": pose[:3], "rotation": pose[3:],
+                   "sleeping": row[24] == "1", "physics": row[25] == "1",
+                   "dormancy": int(row[26]), "awake": int(row[27])}
     return {
         "actor": row[1], "position": values[:3], "rotation": values[3:6], "velocity": values[6:9],
         "held": row[11] == "1", "guest_grip": row[12] == "1", "holder": row[13],
         "replicated": row[14] == "1", "movement": row[15] == "1", "role": int(row[16]),
         "handle_target": _numbers(row[17:]) if len(row) == 23 else None,
+        "network": network,
     }
 
 
