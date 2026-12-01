@@ -946,8 +946,13 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
                 break
             await asyncio.sleep(.65)
         assert shots, "The guest did not fire a stock shot"
-        await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
-                       "the guest's native jammer destruction receipt", timeout=12)
+        try:
+            await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
+                           "the guest's native jammer destruction receipt", timeout=12)
+        except AssertionError as error:
+            error.add_note(f"Jammer after shots {shots}: {await fixture.action(211, 'view')!r}; "
+                           f"host frame {worker.gameplay.get(key)!r}; retry {worker.jammer_playback.retry!r}")
+            raise
         state = await fixture.action(211, "view")
         assert state in {b"stock-jammer-hidden", b"stock-jammer-absent"}, state
         journal = await message(shared / "b-stock-jammer-journal.json", exact, timeout=8)
@@ -1342,6 +1347,8 @@ async def prove_guest_reload(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     expected = await message(shared / "b-stock-reload-seed.json", match, timeout=12)
     guid, reserve = expected["weapon_guid"], expected["reserve_guid"]
+    previous_rounds = expected["rounds"]
+    expected_reserve = 9 - (8 - previous_rounds)
     seeded = await fixture.action(22, reserve)
     assert seeded == b"stock_reload_reserve_seeded", seeded
     sent = asyncio.Event()
@@ -1372,12 +1379,14 @@ async def prove_guest_reload(shared, fixture, client, identity):
             assert (session, visit) == (identity["session"], identity["visit"])
             item, ammo, before, after, reserve_before, reserve_after, stacks = native_resident_combat.parse_body(
                 native_resident_combat.RELOAD, report, int(sequence))
-            assert (item, ammo, before, after) == (guid, NINE_MM_BALL.item_path, 7, 8), report
-            assert stacks == f"{reserve},9,8", report
+            assert (item, ammo, before, after) == (guid, NINE_MM_BALL.item_path, previous_rounds, 8), report
+            assert stacks == f"{reserve},9,{expected_reserve}", report
+            assert reserve_before - reserve_after == 8 - previous_rounds, report
             assert await guest_reload_row(fixture, guid) != await guest_reload_row(fixture, reserve)
             _, loaded_row = await guest_reload_row(fixture, guid)
             _, reserve_row = await guest_reload_row(fixture, reserve)
-            assert int(RELOAD_ROUNDS.search(loaded_row)[1]) == int(RELOAD_ROUNDS.search(reserve_row)[1]) == 8
+            assert int(RELOAD_ROUNDS.search(loaded_row)[1]) == 8
+            assert int(RELOAD_ROUNDS.search(reserve_row)[1]) == expected_reserve
             assert all(row.get("event") != "native_guest_reload_input" for row in worker_events(client.control, since=start))
             runtime.write_json(shared / "a-stock-local-reload-ready.json", {**identity, "report": report})
             await message(shared / "b-stock-local-reload-before-relay.json", match, timeout=8)
@@ -1403,6 +1412,8 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     initial = package_save_fingerprint(engine)
     revision = checkpoint(engine)["revision"]
     weapon_guid = quick_slot_proof(shared)["host"]["guid"]
+    rounds = rounds_after_jammer(shared)
+    reserve_after = 9 - (8 - rounds)
     reserve_guid = uuid.uuid4().hex.upper()
     seeded = await fixture.action(22, quick_slot_arguments(host, character, pawn, reserve_guid))
     assert seeded == b"stock_reload_reserve_seeded", seeded
@@ -1414,14 +1425,15 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     player = await wait_for(guest_observer_id, "the guest's admitted stock observer identity", timeout=5)
     baseline = time.time()
     runtime.write_json(shared / "b-stock-reload-seed.json",
-                       {**identity, "weapon_guid": weapon_guid, "reserve_guid": reserve_guid})
+                       {**identity, "weapon_guid": weapon_guid, "reserve_guid": reserve_guid, "rounds": rounds})
     match = lambda row: quick_slot_match(identity, row)
     await message(shared / "a-stock-local-reload-ready.json", match, timeout=14)
     visit = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
     retained = stock_reload_rows(await engine.bridge.capture_guest_inventory(*visit))
-    assert int(RELOAD_ROUNDS.search(retained[weapon_guid][2])[1]) == 7
+    assert int(RELOAD_ROUNDS.search(retained[weapon_guid][2])[1]) == rounds
     assert int(RELOAD_ROUNDS.search(retained[reserve_guid][2])[1]) == 9
-    runtime.write_json(shared / "b-stock-local-reload-before-relay.json", {**identity, "host_loaded": 7, "host_reserve": 9})
+    runtime.write_json(shared / "b-stock-local-reload-before-relay.json",
+                       {**identity, "host_loaded": rounds, "host_reserve": 9})
     evidence = await message(shared / "a-stock-reload-applied.json", match, timeout=14)
     assert evidence["guest_reloaded_before_send"] is True
     body = await engine.bridge.capture_guest_inventory(
@@ -1431,8 +1443,8 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     stack, = [row for row in rows if row[3] == reserve_guid.encode("ascii")]
     assert sidearm[1:3] == [b"equipment", b"1"] and sidearm[4] == QUICK_SLOT_PISTOL, sidearm
     assert stack[1] == b"backpack" and stack[4].endswith(b".Ammo_Pistol_BP_C"), stack
-    units = b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=8"
-    assert units in sidearm[5] and units in stack[5], (sidearm, stack)
+    ammo_field = b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788="
+    assert ammo_field + b"8" in sidearm[5] and ammo_field + str(reserve_after).encode("ascii") in stack[5], (sidearm, stack)
     cycle = await wait_for(lambda: next((row for row in worker_events(host.control, since=baseline)
                                          if row.get("event") == "native_avatar_cycle_played"
                                          and host.zone_epoch == identity["visit"]
@@ -2279,6 +2291,11 @@ async def prove_host_quick_slot(shared, fixture, engine, host, identity, charact
     assert fingerprint(engine.profile, engine.session_directory) == before and checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / QUICK_SLOT_RECEIPT, {**identity, "verified": True, "pid": engine.pid,
         "guest": result["local"], "host": canonical, "no_save_writes": True})
+
+
+def rounds_after_jammer(shared):
+    path = shared / "b-stock-jammer-proof.json"
+    return runtime.read_json(path).get("rounds", 7) if path.is_file() else 7
 
 
 def quick_slot_proof(shared):
@@ -4981,11 +4998,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             try:
                 guid = seed["host"]["guid"]
-                rounds = 7
-                jammer_proof = shared / "b-stock-jammer-proof.json"
-                if index > 1 and jammer_proof.is_file():
-                    previous_shot = runtime.read_json(jammer_proof)
-                    rounds = previous_shot.get("rounds", rounds)
+                rounds = rounds_after_jammer(shared) if index > 1 else 7
                 payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
