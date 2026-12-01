@@ -149,6 +149,7 @@ namespace
     U::FName destructible_name, landmine_name, detonate_mine;
     U::FName acid_pool_name, acid_dot_name, acid_fizzle, acid_extinguish, acid_actor_damage, dot_damage, receive_begin;
     std::array<U::FName, 8> destructible_events;
+    std::array<U::FName, 3> destructible_gib_events;
     thread_local bool guest_session{};
     thread_local U::FWeakObjectPtr projecting_acid_pool;
     thread_local U::FWeakObjectPtr observed_world;
@@ -1032,6 +1033,74 @@ namespace
 
     thread_local BreakableView host_breakables, guest_breakables;
     thread_local U::FWeakObjectPtr ordinary_breakable_guest_world;
+
+    struct BreakableGibSpawn
+    {
+        const Iteration* call{};
+        U::FWeakObjectPtr source, world, gib_type;
+    };
+
+    thread_local std::array<BreakableGibSpawn, 4> breakable_gib_spawns;
+    thread_local unsigned active_gib_spawns{};
+
+    bool resident_listen_world(U::UWorld* world);
+
+    void begin_breakable_gibs(Iteration& call, U::UObject* source, U::UFunction* function)
+    {
+        if (!function || !source || !U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented()) return;
+        const auto name = function->GetFName();
+        if (std::ranges::find(destructible_gib_events, name) == destructible_gib_events.end()) return;
+        auto* type = source->GetClassPrivate();
+        auto* binding = U::Cast<U::UClass>(function->GetOuterPrivate());
+        if (!type || !binding || binding->GetFName() != destructible_name || binding->GetPathName() != destructible ||
+            !type->IsChildOf(binding) || !source->HasAnyFlags(U::RF_WasLoaded) ||
+            !silverfish::native_host_resume::ordinary_active()) return;
+        auto* world = destructible_world(static_cast<U::AActor*>(source));
+        if (!world || !resident_listen_world(world)) return;
+        auto* prop = property<U::FClassProperty>(source, STR("GibClass"));
+        auto* gib = prop ? U::Cast<U::UClass>(prop->GetObjectPropertyValue(prop->ContainerPtrToValuePtr<void>(source))) : nullptr;
+        if (!gib || std::ranges::any_of(breakable_gib_spawns, [source](const auto& spawn) {
+            return spawn.source.Get() == source;
+        })) return;
+        const auto slot = std::ranges::find_if(breakable_gib_spawns, [](const auto& spawn) { return !spawn.call; });
+        if (slot == breakable_gib_spawns.end()) return;
+        *slot = {&call, source, world, gib};
+        ++active_gib_spawns;
+    }
+
+    void end_breakable_gibs(Iteration& call)
+    {
+        if (!active_gib_spawns) return;
+        const auto slot = std::ranges::find(breakable_gib_spawns, &call, &BreakableGibSpawn::call);
+        if (slot != breakable_gib_spawns.end())
+        {
+            *slot = {};
+            --active_gib_spawns;
+        }
+    }
+
+    void publish_breakable_gibs(U::AActor* gib)
+    {
+        if (!active_gib_spawns || !gib || !U::IsInGameThreadRaw() || gib->HasAnyFlags(U::RF_WasLoaded)) return;
+        auto* world = gib->GetWorld();
+        if (std::ranges::none_of(breakable_gib_spawns, [&](const auto& spawn) {
+            return spawn.call && spawn.world.Get() == world && spawn.gib_type.Get() == gib->GetClassPrivate();
+        })) return;
+
+        namespace props = silverfish::native_stock_prop_motion;
+        namespace reflected = silverfish::weather_reflection;
+        if (props::eligible_loot_body(world, gib)) props::observe_stock_loot_birth(world, gib);
+        auto* component_type = reflected::find<U::UClass>(STR("/Script/Engine.ChildActorComponent"));
+        if (!component_type) return;
+        // The stock gib may hold interactive physics pieces as child actors. Publish those same bodies.
+        const auto components = gib->K2_GetComponentsByClass(component_type);
+        for (auto* component : components)
+        {
+            if (!reflected::live(component) || component->GetOuterPrivate() != gib) continue;
+            auto* child = object(component, STR("ChildActor"));
+            if (props::eligible_loot_body(world, child)) props::observe_stock_loot_birth(world, child);
+        }
+    }
 
     bool breakable_object(U::UObject* value)
     {
@@ -3057,6 +3126,11 @@ namespace silverfish::native_anomaly_fields
             U::FName{STR("ReceiveBeginPlay"), U::FNAME_Add},
             U::FName{STR("InstantKill"), U::FNAME_Add},
         };
+        destructible_gib_events = {
+            U::FName{STR("Damage_Feedback"), U::FNAME_Add},
+            U::FName{STR("PryOpen"), U::FNAME_Add},
+            U::FName{STR("InstantKill"), U::FNAME_Add},
+        };
         const auto script = [](Iteration& call, U::UObject* actor, U::FFrame& frame, void*) {
             intercept(call, actor, frame.Node());
             begin_observer_check(call, actor, frame);
@@ -3078,7 +3152,10 @@ namespace silverfish::native_anomaly_fields
                     begin_fixed_explosion(call, actor, function, locals);
                 }
                 if (stock_event_post != H::ERROR_ID)
+                {
+                    begin_breakable_gibs(call, actor, function);
                     begin_prop_break(call, actor, function, locals);
+                }
             },
             {false, false, owner, STR("Suppress independent guest trap field generation")});
         hooks[1] = H::RegisterProcessLocalScriptFunctionPreCallback(
@@ -3097,7 +3174,10 @@ namespace silverfish::native_anomaly_fields
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
                 }
                 if (stock_script_post != H::ERROR_ID)
+                {
+                    begin_breakable_gibs(call, actor, frame.Node());
                     begin_prop_break(call, actor, frame.Node(), frame.Locals());
+                }
             },
             {false, false, owner, STR("Suppress guest trap field Blueprint calls")});
         hooks[2] = H::RegisterProcessInternalPreCallback(
@@ -3116,7 +3196,10 @@ namespace silverfish::native_anomaly_fields
                     begin_fixed_explosion(call, actor, frame.Node(), frame.Locals(), &frame);
                 }
                 if (stock_internal_post != H::ERROR_ID)
+                {
+                    begin_breakable_gibs(call, actor, frame.Node());
                     begin_prop_break(call, actor, frame.Node(), frame.Locals());
+                }
             },
             {false, false, owner, STR("Suppress guest trap field reflected calls")});
         hooks[3] = H::RegisterLoadMapPreCallback(
@@ -3138,6 +3221,7 @@ namespace silverfish::native_anomaly_fields
                 if (loading.context == &context) loading = {};
             }, {false, true, owner, STR("Release the guest trap map loading scope")});
         const auto stock_result = [](Iteration& call, U::UObject* actor, U::FFrame& frame, void* result) {
+            end_breakable_gibs(call);
             end_travel_spawn(call);
             end_resident_field(call);
             end_resident_trap_contact(call, frame.Node());
@@ -3159,6 +3243,7 @@ namespace silverfish::native_anomaly_fields
             stock_result, {false, false, owner, STR("Read reflected anomaly and prop results")});
         stock_event_post = H::RegisterProcessEventPostCallback(
             [](Iteration& call, U::UObject*, U::UFunction* function, void*) {
+                end_breakable_gibs(call);
                 end_travel_spawn(call);
                 end_resident_field(call);
                 end_resident_trap_contact(call, function);
@@ -3202,6 +3287,7 @@ namespace silverfish::native_anomaly_fields
                 capture_resident_acid(call, actor);
                 capture_resident_fixed(actor);
                 capture_resident_canister(actor);
+                if (!call.OriginalFunctionCallPrevented()) publish_breakable_gibs(actor);
                 if (observer_enabled) capture_observer_reward(call, actor);
             }, {false, false, owner, STR("Track actual stock anomaly and prop child actors")});
         if (!installed()) uninstall_hooks();
@@ -3212,6 +3298,8 @@ namespace silverfish::native_anomaly_fields
         clear_ordinary_acid();
         clear_ordinary_fixed();
         clear_ordinary_mobile_effects();
+        breakable_gib_spawns = {};
+        active_gib_spawns = 0;
         anomaly_samples.clear();
         electrode_sample = {};
         travel_spawn = {};

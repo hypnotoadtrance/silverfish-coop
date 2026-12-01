@@ -1,6 +1,7 @@
 // Appended to the isolated stock Pause translation unit when the Dock check is requested.
 #include "campaign_npc.hpp"
 #include "guest_reload_input.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 
 namespace
@@ -8,6 +9,8 @@ namespace
     constexpr std::string_view dock_combat_map = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P";
     constexpr auto dock_combat_worker = STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:"
         "PersistentLevel.NPC_Survivor_Worker_C_2");
+    constexpr auto dock_warehouse_plank = STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:"
+        "PersistentLevel.Dest_WoodPlank_BP_C_1");
     constexpr char dock_combat_flag[] = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF";
     constexpr auto dock_shotgun_class = STR("/Game/Classes/Weapons/Wep_SawnOff_ShotGun.Wep_SawnOff_ShotGun_C");
     constexpr auto dock_shotgun_ammo = STR("/Game/Classes/Items/Ammo_ShotgunShells_BP.Ammo_ShotgunShells_BP_C");
@@ -487,6 +490,72 @@ namespace
         return "stock-dock-flare-input";
     }
 
+    std::string dock_warehouse_debris(const Seat& seat, U::UWorld* world, std::string_view verb, bool host)
+    {
+        namespace props = silverfish::native_stock_prop_motion;
+        static U::FWeakObjectPtr inspected_world, plank;
+        static FixtureVector origin;
+        if (inspected_world.Get() != world)
+        {
+            inspected_world = world;
+            plank = find<U::AActor>(dock_warehouse_plank);
+            auto* board = static_cast<U::AActor*>(plank.Get());
+            if (!live(board) || !board->HasAnyFlags(U::RF_WasLoaded) || board->GetWorld() != world ||
+                board->GetOuterPrivate() != object_field(world, STR("PersistentLevel")))
+            {
+                inspected_world.Reset();
+                return "dock_fixture_waiting_plank";
+            }
+            const auto point = board->K2_GetActorLocation();
+            origin = {point.X(), point.Y(), point.Z()};
+        }
+        auto* board = static_cast<U::AActor*>(plank.Get());
+        const bool intact = live(board) && bool_field(board, STR("bActorIsBeingDestroyed"), false) &&
+            bool_field(board, STR("bHidden"), false) && board->GetActorEnableCollision();
+        if (verb == "plank-break")
+        {
+            if (!host || !intact) return "dock_fixture_plank_not_intact";
+            auto* method = board->GetFunctionByNameInChain(STR("Damage_Feedback"));
+            auto* flag = field<U::FBoolProperty>(method, STR("Broken"));
+            auto* hit = field<U::FStructProperty>(method, STR("Hit"));
+            auto* hit_type = hit ? hit->GetStruct().Get() : nullptr;
+            auto* location = field<U::FStructProperty>(hit_type, STR("Location"));
+            auto* impact = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
+            auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+            alignas(std::max_align_t) std::array<std::byte, 512> parameters{};
+            if (!method || method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || method->GetNumParms() != 2 ||
+                method->GetParmsSize() > parameters.size() || !flag || !hit_type ||
+                hit_type != find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) || !vector || !location || !impact ||
+                location->GetStruct().Get() != vector || impact->GetStruct().Get() != vector ||
+                location->GetSize() != sizeof(origin) || impact->GetSize() != sizeof(origin))
+                return "dock_fixture_plank_break_schema_unavailable";
+            flag->SetPropertyValueInContainer(parameters.data(), true);
+            hit->InitializeValue_InContainer(parameters.data());
+            auto* value = hit->ContainerPtrToValuePtr<void>(parameters.data());
+            std::memcpy(location->ContainerPtrToValuePtr<void>(value), origin.data(), sizeof(origin));
+            std::memcpy(impact->ContainerPtrToValuePtr<void>(value), origin.data(), sizeof(origin));
+            board->ProcessEvent(method, parameters.data());
+            hit->DestroyValue_InContainer(parameters.data());
+            return "stock-dock-plank-break";
+        }
+
+        auto* type = find<U::UClass>(STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_ScrapWood.Prop_ScrapWood_C"));
+        if (!type) return "dock_fixture_waiting_plank_debris_class";
+        std::vector<U::AActor*> candidates;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, candidates);
+        unsigned local{}, replicated{};
+        for (auto* piece : candidates)
+        {
+            if (!live(piece) || piece->HasAnyFlags(U::RF_WasLoaded) || !bool_field(piece, STR("bHidden"), false)) continue;
+            const auto point = piece->K2_GetActorLocation();
+            if (std::hypot(point.X() - origin[0], point.Y() - origin[1], point.Z() - origin[2]) > 500.) continue;
+            ++local;
+            if (props::runtime_body(world, piece, host) &&
+                (host || props::guest_runtime_reference(world, seat.connection.Get(), piece))) ++replicated;
+        }
+        return std::format("stock-dock-plank\t{}\t{}\t{}", intact ? 1 : 0, local, replicated);
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -505,6 +574,8 @@ namespace
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
         if (request.action == 194 && verb.starts_with("flare-"))
             return dock_flare_fixture(seat, pawn, verb, argument, host);
+        if (request.action == 194 && (verb == "plank-break" || verb == "plank-read"))
+            return dock_warehouse_debris(seat, world, verb, host);
         if (request.action == 193 && (verb == "loadout" || verb == "match-loadout" || verb == "seed-loadout"))
         {
             const auto separator = argument.find('|');

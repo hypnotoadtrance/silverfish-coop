@@ -28,6 +28,7 @@ POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
+DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
 FLARE = "/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
@@ -944,6 +945,34 @@ async def host_exit_wall(shared, fixture, engine, host, identity, pawn, route, c
         assert await fixture_reply(fixture, 190, pawn) == b"stock_approach_positioned"
 
 
+async def warehouse_debris(shared, fixture, identity, *, host=False):
+    async def sample(expected):
+        last = b""
+        try:
+            async with asyncio.timeout(8):
+                while True:
+                    last = await fixture_reply(fixture, 194, "plank-read", retry=(b"dock_fixture_waiting_plank",))
+                    tag, *fields = last.split(b"\t")
+                    assert tag == b"stock-dock-plank" and len(fields) == 3, last
+                    if tuple(map(int, fields)) == expected:
+                        return expected
+                    await asyncio.sleep(.1)
+        except TimeoutError as error:
+            raise AssertionError(f"Warehouse board and scrap wood readback {last!r}, expected {expected!r}") from error
+
+    await sample((1, 0, 0))
+    if host:
+        await witness(shared, "a-stock-warehouse-debris-ready", identity)
+        assert await fixture_reply(fixture, 194, "plank-break") == b"stock-dock-plank-break"
+        record(shared, "b-stock-warehouse-debris-broken", identity)
+    else:
+        record(shared, "a-stock-warehouse-debris-ready", identity)
+        await witness(shared, "b-stock-warehouse-debris-broken", identity)
+    board, visible, replicated = await sample((0, 2, 2))
+    record(shared, f"{'b' if host else 'a'}-stock-warehouse-debris-proof", identity,
+           board=bool(board), visible=visible, replicated=replicated)
+
+
 async def guest(shared, fixture, client, identity, role_frame):
     current = await guest_leg(shared, fixture, client, identity, ROUTES[0], role_frame, "entry")
     if current is None:
@@ -952,6 +981,9 @@ async def guest(shared, fixture, client, identity, role_frame):
     if os.environ.get(POWER_FLAG) == "1":
         await run_optional(shared, current, "a", warehouse_switch(shared, fixture, current, host=False),
                            name="warehouse-circuit", area=DOCK, timeout=35)
+    if os.environ.get(DEBRIS_FLAG) == "1":
+        await run_optional(shared, current, "a", warehouse_debris(shared, fixture, current),
+                           name="warehouse-debris", area=DOCK, timeout=25)
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "a", guest_flare(shared, fixture, client, current),
                            name="dock-flare", area=DOCK, timeout=45)
@@ -972,6 +1004,9 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     if os.environ.get(POWER_FLAG) == "1":
         await run_optional(shared, current, "b", warehouse_switch(shared, fixture, current, host=True),
                            name="warehouse-circuit", area=DOCK, timeout=35)
+    if os.environ.get(DEBRIS_FLAG) == "1":
+        await run_optional(shared, current, "b", warehouse_debris(shared, fixture, current, host=True),
+                           name="warehouse-debris", area=DOCK, timeout=25)
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "b", host_flare(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                            name="dock-flare", area=DOCK, timeout=45)
