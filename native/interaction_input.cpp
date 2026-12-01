@@ -2121,8 +2121,8 @@ namespace
             if (!quests.empty()) journal::observe_dialogue_choice(world, resident.binding.host, quests);
             else if (!resident.binding.host)
             {
-                auto turnin = broker::selected_dialogue_turnin(world, pawn, menu, response);
-                if (!turnin.empty()) journal::arm_dialogue_turnin(world, response, std::move(turnin));
+                auto turnins = broker::selected_dialogue_turnins(world, pawn, menu, response);
+                if (!turnins.empty()) journal::arm_dialogue_turnins(world, response, std::move(turnins));
             }
             return;
         }

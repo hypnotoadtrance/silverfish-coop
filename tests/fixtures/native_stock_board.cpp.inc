@@ -348,9 +348,10 @@ namespace
         entry->CopyCompleteValue(original.get(), destination);
         terminate->SetPropertyValueInContainer(prepared.get(), true);
         U::FScriptArrayHelper list(activate, activate->ContainerPtrToValuePtr<void>(prepared.get()));
-        for (const auto* name : {STR("SFCoop_MountedQuestFixture"), STR("SFCoop_MountedQuestFollowup")})
+        constexpr std::array names{STR("SFCoop_MountedQuestFixture"), STR("SFCoop_MountedQuestFollowup"),
+            STR("SFCoop_MountedQuestCompanion")};
+        for (const auto* name : std::span{names}.first(redeem ? 3 : 2))
         {
-            if (redeem && list.Num()) break;
             const U::FName key{name, U::FNAME_Find};
             if (key.IsNone()) return "simmi_fixture_stock_activation_template_unavailable";
             auto* value = list.GetRawPtr(list.AddValues(1));
@@ -364,14 +365,19 @@ namespace
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = seat.pawn.Get();
         const auto observed = broker::selected_table_quests(world, pawn, menu, response);
-        const auto turnin = redeem ? broker::selected_dialogue_turnin(world, pawn, menu, response) : std::string{};
+        const auto turnins = redeem ? broker::selected_dialogue_turnins(world, pawn, menu, response) : std::vector<std::string>{};
         response->ProcessEvent(click, nullptr);
         if (auto* current = live_response.Get(); live(current) && field<U::FStructProperty>(current, STR("Entry")) == entry)
             entry->CopyCompleteValue(entry->ContainerPtrToValuePtr<void>(current), original.get());
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         if (redeem)
-            return std::format("stock-simmi-turnin-pressed\t{}\t{}", turnin,
-                journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0));
+        {
+            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}", turnins.size(),
+                journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
+                journal::active_step(save, "SFCoop_MountedQuestCompanion").value_or(0));
+            for (const auto& target : turnins) result.append("\t").append(target);
+            return result;
+        }
         return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.size(),
             journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
             journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0));

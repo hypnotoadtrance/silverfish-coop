@@ -2840,6 +2840,7 @@ async def verify_guest_quest_row(client, quest, expected):
 
 MOUNTED_JOURNAL_QUEST = "SFCoop_MountedQuestFixture"
 MOUNTED_JOURNAL_FOLLOWUP = "SFCoop_MountedQuestFollowup"
+MOUNTED_JOURNAL_COMPANION = "SFCoop_MountedQuestCompanion"
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
 
@@ -3209,39 +3210,67 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             **identity, "verified": True, "rows": rows, "activation_count": len(events), "replayed": True,
         })
         ready = await message(shared / "b-stock-simmi-turnin-ready.json", match, timeout=12)
-        await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST,
-                                     f"{MOUNTED_JOURNAL_QUEST}|2|2|{MOUNTED_JOURNAL_TABLE}")
+        eligible = (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_COMPANION)
+        for quest in eligible:
+            await verify_guest_quest_row(client, quest, f"{quest}|2|2|{MOUNTED_JOURNAL_TABLE}")
+        assert MOUNTED_JOURNAL_FOLLOWUP + "|" not in client.stock_quest_journal.applied
         await fixture.action(73)
         interaction = await interact()
 
         turnin_start = time.time()
-        async with asyncio.timeout(12):
-            while (pressed := await fixture.action(68, "turn-in-quest")) == b"stock-simmi-waiting-dialogue":
-                await asyncio.sleep(.1)
-        tag, selection, local_step = pressed.decode("ascii").split("\t")
-        speaker, quest = native_stock_quest_journal.dialogue_turnin_selection(selection)
-        assert tag == "stock-simmi-turnin-pressed" and quest == MOUNTED_JOURNAL_QUEST and local_step == "2", pressed
-        assert native_board_contract.board_matches_map(speaker, OBSERVATORY)
-        paid = await message(shared / "b-stock-simmi-turnin-paid.json", match, timeout=16)
-        assert paid["speaker"] == speaker and paid["rewards"] == ready["rewards"]
-        completion = f"{quest}|{native_board_contract.COMPLETE}|2|{MOUNTED_JOURNAL_TABLE}"
-        followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|2|{MOUNTED_JOURNAL_TABLE}"
-        await verify_guest_quest_row(client, quest, completion)
-        await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
+        send = client.gameplay_action
+        receipts_by_operation = {}
+        lost = set()
 
-        receipt = await wait_for(lambda: next((row for row in worker_events(client.control, since=turnin_start)
-                              if row.get("event") == "native_dialogue_turnin_relayed"), None),
-                              "the stock dialogue turn-in receipt", timeout=8)
-        assert receipt["status"] == "applied", receipt
-        turnin = native_stock_quest_journal.DialogueTurnIn(
-            (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"]),
-            receipt["sequence"], selection,
-        )
-        replay = await client.gameplay_action(turnin.action, receipt["operation_id"], turnin.target)
-        assert replay[turnin.result_key]["status"] == "already-applied", replay
+        async def lose_one_receipt(action, operation, target, *args, **kwargs):
+            reply = await send(action, operation, target, *args, **kwargs)
+            if action != native_stock_quest_journal.DIALOGUE_TURNIN:
+                return reply
+            original = receipts_by_operation.setdefault(operation, reply)
+            assert reply == original, (reply, original)
+            if target.endswith("|" + MOUNTED_JOURNAL_COMPANION) and operation not in lost:
+                lost.add(operation)
+                raise TimeoutError("Discard the first companion quest receipt after settlement")
+            return reply
+
+        with patch.object(client, "gameplay_action", new=lose_one_receipt):
+            async with asyncio.timeout(12):
+                while (pressed := await fixture.action(68, "turn-in-quest")) == b"stock-simmi-waiting-dialogue":
+                    await asyncio.sleep(.1)
+            tag, count, parent_step, companion_step, *selections = pressed.decode("ascii").split("\t")
+            assert (tag, count, parent_step, companion_step) == ("stock-simmi-turnins-pressed", "2", "2", "2"), pressed
+            selected = [native_stock_quest_journal.dialogue_turnin_selection(target) for target in selections]
+            assert all(selected) and tuple(quest for _, quest in selected) == eligible, pressed
+            speaker = selected[0][0]
+            assert selected[1][0] == speaker and native_board_contract.board_matches_map(speaker, OBSERVATORY), pressed
+
+            paid = await message(shared / "b-stock-simmi-turnin-paid.json", match, timeout=16)
+            assert paid["speaker"] == speaker and paid["rewards"] == ready["rewards"]
+            completed = {}
+            for quest in eligible:
+                completed[quest] = await verify_guest_quest_row(client, quest,
+                    f"{quest}|{native_board_contract.COMPLETE}|2|{MOUNTED_JOURNAL_TABLE}")
+            followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|2|{MOUNTED_JOURNAL_TABLE}"
+            await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
+
+            def receipts():
+                rows = [row for row in worker_events(client.control, since=turnin_start)
+                        if row.get("event") == "native_dialogue_turnin_relayed"]
+                return rows if len(rows) == len(eligible) else None
+
+            results = await wait_for(receipts, "the two stock dialogue turn-in receipts", timeout=8)
+        assert all(result["status"] == "applied" for result in results), results
+        assert results[1]["sequence"] == results[0]["sequence"] + 1, results
+        assert results[1]["operation_id"] != results[0]["operation_id"], results
+        assert lost == {results[1]["operation_id"]}, lost
+        scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+        for result, selection in reversed(list(zip(results, selections, strict=True))):
+            turnin = native_stock_quest_journal.DialogueTurnIn(scope, result["sequence"], selection)
+            replay = await client.gameplay_action(turnin.action, result["operation_id"], turnin.target)
+            assert replay == receipts_by_operation[result["operation_id"]], replay
         runtime.write_json(shared / "a-stock-simmi-turnin-proof.json", {
-            **identity, "verified": True, "speaker": speaker, "completion": completion,
-            "followup": followup, "rewards": paid["rewards"], "replayed": True,
+            **identity, "verified": True, "speaker": speaker, "completions": completed,
+            "followup": followup, "rewards": paid["rewards"], "replayed": True, "lost_receipt_recovered": True,
         })
         await message(shared / "b-stock-simmi-dialogue-retired.json", match, timeout=12)
         await fixture.action(73)
@@ -3301,31 +3330,46 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
 
     before_host, before_guest, before_wallet = await balances()
     assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
-    tag, final, cash, xp = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
-    assert tag == "stock-mounted-journal-finished" and final == "2"
-    cash, xp = int(cash), int(xp)
-    runtime.write_json(shared / "b-stock-simmi-turnin-ready.json", {**identity, "rewards": [cash, xp]})
-    payout = await wait_for(lambda: next((row for row in worker_events(host.control, since=start)
-                            if row.get("event") == "native_board_contract_applied"
-                            and row.get("quest_id") == MOUNTED_JOURNAL_QUEST
-                            and row.get("step") == native_board_contract.COMPLETE), None),
-                            "the mounted stock dialogue turn-in on the host", timeout=18)
-    assert (payout["actor"], payout["cash"], payout["xp"], payout["wallet"]) == (
-        character, cash, xp, before_wallet + cash), payout
-    runtime.write_json(shared / "b-stock-simmi-turnin-paid.json", {
-        **identity, "speaker": payout["board"], "rewards": [cash, xp],
-    })
+    offers = {
+        MOUNTED_JOURNAL_QUEST: "mounted-finish",
+        MOUNTED_JOURNAL_COMPANION: "mounted-finish-companion",
+    }
+    rewards = {}
+    for quest, action in offers.items():
+        tag, final, cash, xp = (await fixture.action(72, action)).decode("ascii").split("\t")
+        assert tag == "stock-mounted-journal-finished" and final == "2"
+        rewards[quest] = [int(cash), int(xp)]
+    runtime.write_json(shared / "b-stock-simmi-turnin-ready.json", {**identity, "rewards": rewards})
+
+    def turnins():
+        rows = [row for row in worker_events(host.control, since=start)
+                if row.get("event") == "native_board_contract_applied"
+                and row.get("step") == native_board_contract.COMPLETE]
+        return rows if len(rows) == len(offers) else None
+
+    payouts = await wait_for(turnins, "both mounted stock dialogue turn-ins on the host", timeout=18)
+    assert [row["quest_id"] for row in payouts] == list(offers), payouts
+    speaker = payouts[0]["board"]
+    total_cash = total_xp = 0
+    for payout in payouts:
+        cash, xp = rewards[payout["quest_id"]]
+        total_cash += cash
+        total_xp += xp
+        assert (payout["actor"], payout["board"], payout["cash"], payout["xp"], payout["wallet"]) == (
+            character, speaker, cash, xp, before_wallet + total_cash), payout
+    runtime.write_json(shared / "b-stock-simmi-turnin-paid.json", {**identity, "speaker": speaker, "rewards": rewards})
     await message(shared / "a-stock-simmi-turnin-proof.json", match, timeout=24)
 
     def completed():
         frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
-        return frame and frame["rows"].get(MOUNTED_JOURNAL_QUEST) == [native_board_contract.COMPLETE, 2] and (
+        return frame and all(frame["rows"].get(quest) == [native_board_contract.COMPLETE, 2] for quest in offers) and (
             frame["rows"].get(MOUNTED_JOURNAL_FOLLOWUP) == [1, 2])
 
     assert completed() and baseline == checkpoint(engine)["revision"]
-    assert await balances() == (before_host + xp, before_guest + xp, before_wallet + cash)
-    assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
-    assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
+    assert len(turnins() or []) == 2
+    assert await balances() == (before_host + total_xp, before_guest + total_xp, before_wallet + total_cash)
+    for action in ("mounted-retire", "mounted-retire-child", "mounted-retire-companion"):
+        assert await fixture.action(72, action) == b"stock-mounted-journal-absent"
     runtime.write_json(shared / "b-stock-simmi-dialogue-retired.json", identity)
 
     def accepted():

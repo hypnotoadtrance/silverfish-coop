@@ -147,7 +147,7 @@
         struct DialogueTurnIn
         {
             U::FWeakObjectPtr card;
-            std::string target;
+            std::vector<std::string> targets;
             std::chrono::steady_clock::time_point expires;
         };
         std::optional<DialogueTurnIn> turnin;

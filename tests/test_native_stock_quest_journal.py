@@ -270,7 +270,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(party.RuleError, "native_board_contract_selection_invalid"):
                 await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation,
                                            record.target.replace("ModQuest", "OtherQuest"))
-            self.assertEqual(replay[journal.DIALOGUE_TURNIN_RESULT]["status"], "already-applied")
+            self.assertEqual(replay, result)
             settle.assert_awaited_once_with(host, bridge, CHARACTER, "turnin", "ModQuest", board=speaker,
                                            visit=VISIT, command=board.DIALOGUE_COMMAND)
         self.assertTrue(record.verifies(result[journal.DIALOGUE_TURNIN_RESULT], CHARACTER, operation))

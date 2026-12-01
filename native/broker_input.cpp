@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <format>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
@@ -580,13 +581,19 @@ namespace silverfish::native_broker_input
         return table_quests(world, pawn, menu, response, false);
     }
 
-    std::string selected_dialogue_turnin(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
+    std::vector<std::string> selected_dialogue_turnins(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
     {
         namespace contract = silverfish::stock_board_contract;
-        auto choices = table_quests(world, pawn, menu, response, true);
-        if (choices.size() != 1 || !contract::dialogue_turnin_ready(object(pawn, STR("Save")), choices.front().id)) return {};
+        const auto choices = table_quests(world, pawn, menu, response, true);
+        const auto ready = contract::dialogue_turnins(object(pawn, STR("Save")), choices);
+        if (ready.empty()) return {};
         const auto speaker = contract::dialogue_speaker_name(world, object(menu, STR("Speaking_NPC")));
-        return speaker.empty() ? std::string{} : speaker + "|" + choices.front().id;
+        if (speaker.empty()) return {};
+        std::vector<std::string> targets;
+        targets.reserve(ready.size());
+        for (const auto quest : ready)
+            targets.emplace_back(std::format("{}|{}", speaker, quest));
+        return targets;
     }
 
     U::UObject* resident_station(U::UWorld* world, U::UObject* component)

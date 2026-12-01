@@ -1186,21 +1186,32 @@ std::string board_contract::dialogue_speaker_name(U::UWorld* world, U::UObject* 
     return placed_actor(world, name, find<U::UClass>(npc_path)) == speaker ? name : std::string{};
 }
 
-bool board_contract::dialogue_turnin_ready(U::UObject* save, std::string_view quest)
+std::vector<std::string_view> board_contract::dialogue_turnins(U::UObject* save,
+    std::span<const journal::DialogueQuest> quests)
 {
-    if (!U::IsInGameThreadRaw() || !exact(save, save_path)) return false;
-    const auto key = quest_name(quest);
+    if (!U::IsInGameThreadRaw() || !exact(save, save_path) || quests.empty()) return {};
     QuestFields fields;
     Board board;
     board.redemption_type = find<U::UEnum>(turn_in_enum_path);
     Map active, flags;
-    if (!key || !board.redemption_type || !fields.bind(board) ||
+    if (!board.redemption_type || !fields.bind(board) ||
         !quest_map(active, save, STR("ActiveQuests"), max_journal, fields.schema) ||
-        !flags.bind<U::FNameProperty, U::FIntProperty>(save, save, STR("Flags"), max_journal)) return false;
-    auto* row = active.get(*key);
-    const auto qualified = row ? recipe(fields, active, flags, *key, row) : std::nullopt;
-    // Inventory requirements are checked against the acting player's detached inventory during settlement.
-    return qualified && qualified->step > 0 && (!qualified->objectives.empty() || qualified->step >= qualified->final);
+        !flags.bind<U::FNameProperty, U::FIntProperty>(save, save, STR("Flags"), max_journal)) return {};
+    std::vector<std::string_view> ready;
+    ready.reserve(quests.size());
+    for (const auto& quest : quests)
+    {
+        const auto key = quest_name(quest.id);
+        if (!key) return {};
+        auto* row = active.get(*key);
+        if (!row || fields.step->GetPropertyValueInContainer(row) <= 0) continue;
+        const auto qualified = recipe(fields, active, flags, *key, row);
+        if (!qualified) return {};
+        // Inventory requirements are checked against the acting player's detached inventory during settlement.
+        if (qualified->step > 0 && (!qualified->objectives.empty() || qualified->step >= qualified->final))
+            ready.emplace_back(quest.id);
+    }
+    return ready;
 }
 
 bool board_contract::stock_turn_in_bindings(U::AActor* board, U::UWorld* world)

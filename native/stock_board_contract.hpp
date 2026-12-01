@@ -4,9 +4,11 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace RC::Unreal { class AActor; class UObject; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
+namespace silverfish::native_stock_quest_journal { struct DialogueQuest; }
 
 namespace silverfish::stock_board_contract
 {
@@ -45,7 +47,8 @@ namespace silverfish::stock_board_contract
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);
     std::string dialogue_speaker_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* speaker);
-    bool dialogue_turnin_ready(RC::Unreal::UObject* save, std::string_view quest);
+    std::vector<std::string_view> dialogue_turnins(RC::Unreal::UObject* save,
+        std::span<const native_stock_quest_journal::DialogueQuest> quests);
     bool stock_turn_in_bindings(RC::Unreal::AActor* board, RC::Unreal::UWorld* world);
 
     // The bridge authenticates the stock selection in the current visit before calling these.

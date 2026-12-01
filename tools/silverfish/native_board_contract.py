@@ -357,9 +357,7 @@ async def dialogue_turnin(host, bridge, guest_id, character, operation, target):
         cached_target, cached_result = cached
         if target != cached_target:
             raise party.RuleError("native_board_contract_selection_invalid")
-        return {**cached_result, "effect": "native_quest_already_settled", journal.DIALOGUE_TURNIN_RESULT: {
-            **cached_result[journal.DIALOGUE_TURNIN_RESULT], "status": "already-applied",
-        }}
+        return cached_result
 
     result = await perform(host, bridge, character, "turnin", quest, board=speaker, visit=epoch, command=DIALOGUE_COMMAND)
     if native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch) != visit:

@@ -221,6 +221,7 @@ namespace
     constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
     constexpr auto mounted_quest_name = STR("SFCoop_MountedQuestFixture");
     constexpr auto mounted_child_name = STR("SFCoop_MountedQuestFollowup");
+    constexpr auto mounted_companion_name = STR("SFCoop_MountedQuestCompanion");
     constexpr auto runtime_quest_name = STR("SFCoop_RuntimeQuestFixture");
     constexpr auto runtime_quest_title = STR("Caf\u00e9; mark | target 50%");
     constexpr auto runtime_quest_details = STR("First visit, confirm.\nThen report.");
@@ -352,7 +353,9 @@ namespace
     {
         constexpr auto stock_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
         const bool child = action == "mounted-view-child" || action == "mounted-retire-child";
-        const U::FName name{child ? mounted_child_name : mounted_quest_name, U::FNAME_Add};
+        const bool companion = action == "mounted-finish-companion" || action == "mounted-retire-companion";
+        const auto* row_name = child ? mounted_child_name : companion ? mounted_companion_name : mounted_quest_name;
+        const U::FName name{row_name, U::FNAME_Add};
         TurninMap active;
         auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
@@ -384,6 +387,14 @@ namespace
             auto* follows = field<U::FArrayProperty>(schema, STR("Add_Quests_OnComplete_66_06ACA8C44193595C2DFAD8A85B7FC8B9"));
             auto* follows_name = follows ? U::CastField<U::FNameProperty>(follows->GetInner()) : nullptr;
             if (!next || !follows_name) return "stock_mounted_journal_followup_unavailable";
+            const U::FName companion_key{mounted_companion_name, U::FNAME_Add};
+            table->AddRow(companion_key, next, schema);
+            auto* companion_row = table->FindRowUnchecked(companion_key);
+            auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+            auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+            if (!companion_row || !cash || !xp) return "stock_mounted_journal_companion_unavailable";
+            cash->SetPropertyValueInContainer(companion_row, 137);
+            xp->SetPropertyValueInContainer(companion_row, 2);
             U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));
             if (sequence.Num() != 0) return "stock_mounted_journal_source_changed";
             follows_name->SetPropertyValue(sequence.GetRawPtr(sequence.AddValues(1)), followup);
@@ -395,8 +406,24 @@ namespace
             return std::format("stock-mounted-journal-seeded\t{}\t{}", 1, final->GetPropertyValueInContainer(entry));
         }
         auto* entry = active.row(name);
-        if (role == Role::host && (action == "mounted-retire" || action == "mounted-retire-child"))
+        if (role == Role::host && action.starts_with("mounted-retire") &&
+            (action == "mounted-retire" || child || companion))
             return active.remove(name, row) ? "stock-mounted-journal-absent" : "stock_mounted_journal_removal_unverified";
+        if (role == Role::host && action == "mounted-finish-companion")
+        {
+            const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
+            if (!definition || entry) return "stock_mounted_journal_companion_unavailable";
+            const auto end = final->GetPropertyValueInContainer(definition);
+            auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+            auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+            if (end <= 1 || !cash || !xp) return "stock_mounted_journal_companion_unavailable";
+            auto* added = active.add(name, row);
+            if (!added) return "stock_mounted_journal_companion_unavailable";
+            row->CopyCompleteValue(added, definition);
+            step->SetPropertyValueInContainer(added, end);
+            return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
+                cash->GetPropertyValueInContainer(added), xp->GetPropertyValueInContainer(added));
+        }
         if (role == Role::host && action == "mounted-finish")
         {
             if (!entry || step->GetPropertyValueInContainer(entry) != 1 ||

@@ -35,7 +35,7 @@ namespace silverfish::native_broker_input
     // Menu comes from the current local controller's actual top menu.
     const Quest* selected_offer(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
-    std::string selected_dialogue_turnin(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+    std::vector<std::string> selected_dialogue_turnins(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
     std::vector<silverfish::native_stock_quest_journal::DialogueQuest> selected_table_quests(
         RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* menu, RC::Unreal::UObject* response);

@@ -22,6 +22,12 @@ namespace
         return row;
     }
 
+    bool turnins_fit(std::size_t count)
+    {
+        return count && photo_guest.pending.size() + count <= photo_queue_limit &&
+            count <= sequence_limit - photo_guest.serial;
+    }
+
     bool relay_dialogue_turnin(photo_hook::TCallbackIterationData<void>& call, U::UObject* card, U::UFunction* function)
     {
         const auto& turnin = photo_guest.turnin;
@@ -32,15 +38,30 @@ namespace
         const auto pending = std::exchange(photo_guest.turnin, std::nullopt);
         auto* world = U::Cast<U::UWorld>(photo_guest.world.Get());
         if (pending->expires <= std::chrono::steady_clock::now() ||
-            !dialogue_save(world, false) || photo_guest.pending.size() >= photo_queue_limit ||
-            photo_guest.serial == sequence_limit) return false;
-        auto record = std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            turnin_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
-            photo_guest.pawn, photo_guest.serial + 1, pending->target);
-        call.PreventOriginalFunctionCall();
-        if (!call.OriginalFunctionCallPrevented()) return false;
-        ++photo_guest.serial;
-        photo_guest.pending.emplace_back(std::move(record));
+            !dialogue_save(world, false) || !turnins_fit(pending->targets.size())) return false;
+
+        const auto previous = photo_guest.pending.size();
+        auto next = photo_guest.serial;
+        // The game-thread queue cannot drain while this callback is preparing the card's reports.
+        try
+        {
+            for (const auto& target : pending->targets)
+                photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    turnin_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
+                    photo_guest.pawn, ++next, target));
+            call.PreventOriginalFunctionCall();
+        }
+        catch (...)
+        {
+            photo_guest.pending.resize(previous);
+            throw;
+        }
+        if (!call.OriginalFunctionCallPrevented())
+        {
+            photo_guest.pending.resize(previous);
+            return false;
+        }
+        photo_guest.serial = next;
         return true;
     }
 
@@ -115,11 +136,10 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
     }
 }
 
-void journal::arm_dialogue_turnin(U::UWorld* world, U::UObject* card, std::string target)
+void journal::arm_dialogue_turnins(U::UWorld* world, U::UObject* card, std::vector<std::string> targets)
 {
-    if (!U::IsInGameThreadRaw() || !dialogue_save(world, false) || !live(card) || target.empty() ||
-        photo_guest.pending.size() >= photo_queue_limit || photo_guest.serial == sequence_limit) return;
-    photo_guest.turnin = PhotoGuest::DialogueTurnIn{card, std::move(target), std::chrono::steady_clock::now() + dialogue_lifetime};
+    if (!U::IsInGameThreadRaw() || !dialogue_save(world, false) || !live(card) || !turnins_fit(targets.size())) return;
+    photo_guest.turnin = PhotoGuest::DialogueTurnIn{card, std::move(targets), std::chrono::steady_clock::now() + dialogue_lifetime};
 }
 
 std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uint64_t visit,
