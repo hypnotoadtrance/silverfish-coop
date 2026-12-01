@@ -4163,6 +4163,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="backpack-merge", area=OBSERVATORY)
     for index, route in enumerate(ROUTES, 1):
         old = identity
+        started = time.time()
         downed_travel = index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1"
         if downed_travel:
             from ._native_stock_door_live_fixture import run_optional
@@ -4192,6 +4193,15 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         identity = {**old, "map": route.destination, "visit": client.zone_epoch, "sequence": sequence,
                     "pawn": frame["pawns"]["local"]["name"], "inventory": inventory}
         assert identity["pawn"] != old["pawn"]
+        if frame.get("native_zone_loading_support") is True:
+            presentation = next((event for event in worker_events(client.control, since=started)
+                                 if event.get("event") == "native_zone_loading_transition"
+                                 and event.get("destination") == route.destination), {})
+            identity["travel_presentation"] = {
+                "title_covered": presentation.get("covered") is True,
+                "stock_cue_dispatched": presentation.get("cue") is True,
+                "cover_released": frame.get("native_zone_loading_cover") is None,
+            }
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             try:
                 old_selection = old.get("quick_slot", {}).get("selection_sequence", seed["guest"]["selection_sequence"])
