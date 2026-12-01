@@ -118,7 +118,8 @@ namespace
         std::string scope, session, visit, destination;
         U::FWeakObjectPtr source, world, widget;
         Clock::time_point deadline, retry{};
-        bool cue{};
+        bool cue{}, shown{};
+        std::string_view failure;
     };
     thread_local std::optional<TravelCover> travel_cover;
 
@@ -230,15 +231,19 @@ namespace
         if (!world || object_field(world, STR("OwningGameInstance")) != guest->ordinary_instance.Get() ||
             !guest->ordinary_instance.Get()) return false;
         auto& cover = *travel_cover;
-        if (cover.world.Get() == world && cover.widget.Get()) return true;
+        if (cover.world.Get() == world &&
+            silverfish::native_title_surface::stock_travel_cover_mounted(cover.widget.Get())) return true;
         if (cover.world.Get() == world && Clock::now() < cover.retry) return false;
         cover.world = world;
         cover.retry = Clock::now() + std::chrono::milliseconds{250};
         const bool source = cover.source.Get() == world;
-        auto* widget = silverfish::native_title_surface::show_stock_travel_cover(world, controller, !source);
+        auto* widget = silverfish::native_title_surface::show_stock_travel_cover(
+            world, controller, !source || cover.shown, cover.failure);
         cover.widget = widget;
-        if (widget && source && !cover.cue) cover.cue = silverfish::native_title_surface::play_stock_travel_cue(world);
-        return widget != nullptr;
+        if (!widget) return false;
+        if (!cover.shown) cover.cue = silverfish::native_title_surface::play_stock_travel_cue(world);
+        cover.shown = true;
+        return true;
     }
 
     bool connection_retired(U::UWorld* world)
@@ -521,7 +526,8 @@ save::TitleResult join::set_travel_cover(U::UWorld* world, U::UObject* controlle
             std::string{destination}, at_source ? world : nullptr, {}, {}, Clock::now() + std::chrono::seconds{45}});
     }
     if (!mount_travel_cover(world, controller))
-        return refused("The stock guest travel widget is unavailable");
+        return refused(travel_cover->failure.empty() ? "The stock guest travel widget is unavailable" :
+            travel_cover->failure);
     return {true, true, "Guest travel cover shown"};
 }
 

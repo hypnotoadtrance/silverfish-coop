@@ -1244,27 +1244,47 @@ void surface::remove_stock_notice(U::UObject* widget)
         no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
 }
 
-U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* controller, bool opaque)
+U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* controller, bool opaque,
+    std::string_view& failure)
 {
-    if (!ready_thread() || !live(world) || (controller && (!live(controller) || controller->GetWorld() != world)))
+    if (!ready_thread() || !live(world))
+    {
+        failure = "The guest travel viewport world is unavailable";
         return nullptr;
-    std::string_view failure;
+    }
+    if (!live(controller) || controller->GetWorld() != world) controller = nullptr;
     auto* type = load_cooked<U::UClass>(travel_cover_class, travel_cover_asset, failure);
-    auto* view = create_widget(controller, type, failure, world);
+    auto* view = type ? create_widget(controller, type, failure, world) : nullptr;
+    if (!view) return nullptr;
     auto* image = object(view, STR("Image_0"));
-    if (!exact(image, STR("/Script/UMG.Image")) || !show(view, Visibility::hit_test_invisible)) return nullptr;
-    if (!scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{15000}))
+    if (!exact(image, STR("/Script/UMG.Image")) || !show(view, Visibility::hit_test_invisible))
+    {
+        failure = "The stock fade image is unavailable";
         return nullptr;
+    }
+    if (!scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{15000}) ||
+        !stock_travel_cover_mounted(view))
+    {
+        failure = "The stock fade did not mount in the game viewport";
+        remove_stock_travel_cover(view);
+        return nullptr;
+    }
     const auto opacity = [](U::UObject* widget) {
         return scalar_set<U::FFloatProperty>(widget, STR("/Script/UMG.Widget:SetRenderOpacity"), STR("InOpacity"), 1.0f);
     };
-    if (widget_bit(view, STR("/Script/UMG.UserWidget:IsInViewport")) != true ||
-        (opaque && (!no_args(view, STR("/Script/UMG.UserWidget:StopAllAnimations")) || !opacity(view) || !opacity(image))))
+    if (opaque && (!no_args(view, STR("/Script/UMG.UserWidget:StopAllAnimations")) || !opacity(view) || !opacity(image)))
     {
+        failure = "The stock fade could not cover the replacement world";
         remove_stock_travel_cover(view);
         return nullptr;
     }
     return view;
+}
+
+bool surface::stock_travel_cover_mounted(U::UObject* view)
+{
+    return ready_thread() && exact(view, travel_cover_class) &&
+        widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) == true;
 }
 
 void surface::remove_stock_travel_cover(U::UObject* view)

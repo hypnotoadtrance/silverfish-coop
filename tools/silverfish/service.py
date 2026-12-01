@@ -1590,6 +1590,7 @@ class Host:
         recovery_pending = bool(gold_guid or blue_plan or dream_plan or random_plan or matrix_plan or respawn_plan)
         stock_loading = (not resident_travel and departure_proof is not None and (authored_plan is not None or entrance is not None)
                          and source_frame.get("native_zone_loading_support") is True and not recovery_pending)
+        resident_guest_loading = resident_travel and authored_plan is not None and not recovery_pending
         if resident_travel:
             if not departure_proof or not self.native_profile:
                 return {"ok": False, "error": "native_roster_unavailable"}
@@ -1614,8 +1615,9 @@ class Host:
 
         stage = "loading_cue"
         try:
-            if stock_loading:
+            if stock_loading or resident_guest_loading:
                 self.loading_zone = destination
+            if stock_loading:
                 await _start_zone_loading(bridge, self.control, destination, "host")
                 # Paint the stock fade while the game routes remain open. The
                 # native departure command still checks the live party after it.
@@ -1813,7 +1815,7 @@ class Host:
                     bridge, transport, roles, guests, observed, source_driver, committed=committed_guests,
                 )
                 self.zone_epoch = wipe_travel.epoch if wipe_travel else uuid.uuid4().hex
-                self.zone_fade_from = None
+                self.zone_fade_from = current if resident_guest_loading else None
                 self.marker_ready = False
         except (OSError, RuntimeError, ValueError) as error:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
@@ -1827,8 +1829,9 @@ class Host:
             self.stopping = True
             raise
         finally:
-            if stock_loading:
+            if stock_loading or resident_guest_loading:
                 self.loading_zone = None
+            if stock_loading:
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
                     await bridge.command("native-zone-loading-clear", destination, timeout=2)
         arrival = observed.get("native_authored_arrival") if (authored_plan or scripted or resident_dream or resident_matrix) else None
@@ -8325,7 +8328,8 @@ class Client:
         if getattr(self.bridge, "resident_guest_native_status", False) is True:
             try:
                 await self._resident_guest_fade(source_visit, destination)
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError) as error:
+                self.control.event("native_guest_travel_cover_unavailable", destination=destination, reason=str(error))
                 return
         elif not await _start_zone_loading(self.bridge, self.control, destination, "guest", source=source_visit[2]):
             return

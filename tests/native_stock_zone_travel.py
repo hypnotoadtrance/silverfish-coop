@@ -4197,7 +4197,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             presentation = next((event for event in worker_events(client.control, since=started)
                                  if event.get("event") == "native_zone_loading_transition"
                                  and event.get("destination") == route.destination), {})
+            unavailable = next((event.get("reason") for event in worker_events(client.control, since=started)
+                                if event.get("event") == "native_guest_travel_cover_unavailable"
+                                and event.get("destination") == route.destination), None)
             identity["travel_presentation"] = {
+                "unavailable": unavailable,
                 "title_covered": presentation.get("covered") is True,
                 "stock_cue_dispatched": presentation.get("cue") is True,
                 "cover_released": frame.get("native_zone_loading_cover") is None,
