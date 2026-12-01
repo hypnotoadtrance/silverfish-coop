@@ -394,19 +394,20 @@ namespace
         if (helmet.IsNone() || !has_socket(body, helmet)) return false;
         const U::FName neck{STR("Head"), U::FNAME_Find};
         Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
-        if (neck.IsNone() || !index.name(STR("BoneName"), neck) || index.int_result() < 0)
+        if (!neck.IsNone() && index.name(STR("BoneName"), neck) && index.int_result() >= 0)
         {
-            const bool attached = set_part(entry.head, pawn, body, helmet, mesh, false);
-            destroy(entry.head_pivot, pawn);
-            return attached;
+            if (const auto offset = head_mesh_offset(body, neck, helmet))
+            {
+                auto* pivot = entry.head_pivot.Get();
+                if (!pivot) entry.head_pivot = pivot = bind_component(pawn, body, scene_class, neck);
+                // The mesh is authored at HelmetSocket. Aim rotates its offset around the animated neck.
+                if (pivot && set_part(entry.head, pawn, pivot, U::FName{}, mesh, false) &&
+                    set_relative(entry.head.Get(), *offset)) return true;
+            }
         }
-        const auto offset = head_mesh_offset(body, neck, helmet);
-        if (!offset) return false;
-        auto* pivot = entry.head_pivot.Get();
-        if (!pivot) entry.head_pivot = pivot = bind_component(pawn, body, scene_class, neck);
-        // The mesh is authored at HelmetSocket. Aim rotates its offset around the animated neck.
-        return pivot && set_part(entry.head, pawn, pivot, U::FName{}, mesh, false) &&
-            set_relative(entry.head.Get(), *offset);
+        const bool attached = set_part(entry.head, pawn, body, helmet, mesh, false);
+        destroy(entry.head_pivot, pawn);
+        return attached;
     }
 
     bool apply(Peer& entry, U::AActor* pawn, U::UObject* movement,

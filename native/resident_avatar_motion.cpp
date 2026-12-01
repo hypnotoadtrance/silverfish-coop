@@ -578,7 +578,7 @@ namespace
             {
                 relative_head_writer.apply(head, Axes{});
                 const auto rig = view::components(static_cast<U::AActor*>(pawn)->GetWorld(), pose.player_id);
-                if (rig && rig->head_pivot == head) view::set_eye_look(*rig);
+                if (rig && (rig->head_pivot == head || (!rig->head_pivot && rig->head == head))) view::set_eye_look(*rig);
             }
         }
         pose.absolute_head = false;
@@ -600,10 +600,10 @@ namespace
             restore_head(pose);
             return;
         }
-        auto* pivot = rig.head_pivot;
+        auto* pivot = rig.head_pivot ? rig.head_pivot : rig.head;
         if (!live(pivot) || pivot->GetOuterPrivate() != rig.pawn ||
             reflect::object_field(pivot, STR("AttachParent")) != rig.body ||
-            reflect::object_field(rig.head, STR("AttachParent")) != pivot ||
+            (rig.head_pivot && reflect::object_field(rig.head, STR("AttachParent")) != pivot) ||
             reflect::flag(pivot, STR("bReplicates")) != false) return;
         if (!head_writer.ready()) head_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"));
         if (!head_writer.ready()) return;
@@ -775,16 +775,17 @@ void motion::sync(U::UWorld* world, std::string_view session, std::string_view v
         if (!rig || !rig->owns_body || peer.player_id < 0 ||
             std::ranges::count(peers, peer.player_id, &Peer::player_id) != 1) continue;
         auto pose = std::ranges::find(playing.poses, peer.player_id, &Pose::player_id);
+        auto* pivot = rig->head_pivot ? rig->head_pivot : rig->head;
         if (pose == playing.poses.end())
         {
-            playing.poses.push_back(Pose{peer.player_id, rig->pawn, rig->body, rig->head, rig->head_pivot});
+            playing.poses.push_back(Pose{peer.player_id, rig->pawn, rig->body, rig->head, pivot});
             pose = std::prev(playing.poses.end());
         }
         else if (pose->pawn.Get() != rig->pawn || pose->body.Get() != rig->body || pose->head.Get() != rig->head ||
-                 pose->head_pivot.Get() != rig->head_pivot)
+                 pose->head_pivot.Get() != pivot)
         {
             restore(*pose);
-            *pose = Pose{peer.player_id, rig->pawn, rig->body, rig->head, rig->head_pivot};
+            *pose = Pose{peer.player_id, rig->pawn, rig->body, rig->head, pivot};
         }
         pose->seen = true;
         animate(*pose, *rig, peer, now);

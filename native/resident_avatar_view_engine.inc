@@ -200,8 +200,8 @@
         if (kind != scene_class && (!collision.byte(STR("NewType"), 0) ||
                 !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !collision.run() || !overlap.run()))
             return fail();
-        if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) ||
-            !mobility.run() || !visibility(child, false) || !finish.run())
+        if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) || !mobility.run() ||
+            (kind != scene_class && !visibility(child, false)) || !finish.run())
             return fail();
         Call attach{child, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
         if (!attach.object(STR("Parent"), parent) || !attach.name(STR("SocketName"), socket) ||
