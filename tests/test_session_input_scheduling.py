@@ -2611,9 +2611,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_bridge_idle_wait_wakes_for_a_host_request_without_local_input(self):
         with TemporaryDirectory() as temporary:
             bridge = runtime.Bridge(Path(temporary), Mock())
-            host = service.Host.__new__(service.Host)
-            host.native_requests = asyncio.Queue()
-            host.native_request_ready = asyncio.Event()
+            host = self.host_native_queue()
             wait = asyncio.create_task(bridge.wait_for_interaction(5, wake_event=host.native_request_ready))
             self.addAsyncCleanup(self.cancel_wait, wait)
             await asyncio.sleep(0)
@@ -2627,9 +2625,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await self.cancel_wait(first)
             await self.cancel_wait(second)
             await host.service_guest_native_requests(bridge)
-            self.assertTrue(host.native_request_ready.is_set())
-            await host.service_guest_native_requests(bridge)
             self.assertFalse(host.native_request_ready.is_set())
+            self.assertTrue(host.native_requests.empty())
 
     def host_native_queue(self):
         host = service.Host.__new__(service.Host)
@@ -2640,11 +2637,63 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.zone_epoch = "visit"
         host.last_game = {"map": OBSERVATORY, "state": "hosting"}
         host.authenticated_guest = lambda guest: ("guest", f"character-{guest}")
+        host.guest_lease_ids = Mock(return_value={f"character-{guest}": f"lease-{guest}" for guest in (
+            "guest", "private-guest", "other", "new", "departed", "first", "second", "0", "1", "2", "3",
+        )})
         host.guest_leave_pending = Mock(return_value=False)
         host.pickup_audio = Mock()
         host.pickup_audio.frame.return_value = None
         host.control = Mock()
         return host
+
+    def stage_native_request(self, host, guest, request, response):
+        identity = host.authenticated_guest(guest)
+        entry = service.NativeGuestRequest(guest, request, response, identity,
+                                           host.guest_lease_ids()[identity[1]], host.native_request_visit(), None)
+        host.native_requests.put_nowait(entry)
+
+    async def test_host_skips_stale_queued_work_before_the_next_valid_action(self):
+        action = service.native_loose_pickup.CLAIM
+        for change, reason in (
+            ("visit", "game_snapshot_unavailable"), ("world", "game_snapshot_unavailable"),
+            ("host_pawn", "game_snapshot_unavailable"), ("lease", "guest_not_active"),
+            ("link", "guest_not_active"),
+        ):
+            with self.subTest(change=change):
+                host = self.host_native_queue()
+                host.last_game["pawns"] = {"local": {"name": "host-first"}}
+                old = {"action": action, "target": "item", "operation_id": "old"}
+                new = {**old, "operation_id": "new"}
+                transport_current = Mock(return_value=True)
+                token = service.link.host_action_current.set(transport_current)
+                try:
+                    pending = asyncio.create_task(host.enqueue_native_request("guest", old))
+                    self.addAsyncCleanup(self.cancel_wait, pending)
+                finally:
+                    service.link.host_action_current.reset(token)
+                await host.native_request_ready.wait()
+                if change == "visit":
+                    host.zone_epoch = "another visit"
+                elif change == "world":
+                    host.last_game["map"] = "/Game/AnotherMap"
+                elif change == "host_pawn":
+                    host.last_game["pawns"]["local"]["name"] = "host-second"
+                elif change == "lease":
+                    host.guest_lease_ids.return_value = {"character-guest": "new-lease"}
+                else:
+                    transport_current.return_value = False
+                current = asyncio.create_task(host.enqueue_native_request("guest", new))
+                self.addAsyncCleanup(self.cancel_wait, current)
+                await asyncio.sleep(0)
+                bridge = Mock()
+                claim = AsyncMock(return_value={"claimed_by": "character-guest"})
+                with patch.object(service.native_loose_pickup, "claim", claim):
+                    await host.service_guest_native_requests(bridge)
+                self.assertEqual(await pending, {"ok": False, "error": reason})
+                self.assertEqual(await current, {"ok": True, "claimed_by": "character-guest"})
+                claim.assert_awaited_once_with(host, bridge, "character-guest", "item", "new")
+                self.assertTrue(host.native_requests.empty())
+                self.assertFalse(host.native_request_ready.is_set() or host.native_checkpoint_unsafe)
 
     async def test_report_separates_guest_pickup_reply_host_queue_and_settlement(self):
         loose = service.native_loose_pickup
@@ -2722,10 +2771,14 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_host_reserves_two_requests_for_each_ready_guest(self):
         host = MultiHost.__new__(MultiHost)
         guests = [
-            SimpleNamespace(guest_id=f"guest{number}", ready=True, disconnected_at=None)
+            SimpleNamespace(guest_id=f"guest{number}", character_id=f"character-{number}", lease_id=f"lease-{number}",
+                            role=f"guest{number}", ready=True, disconnected_at=None)
             for number in range(1, 5)
         ]
-        host.members = SimpleNamespace(members=guests)
+        host.last_game = {"map": OBSERVATORY, "state": "hosting"}
+        host.zone_epoch = "visit"
+        by_id = {guest.guest_id: guest for guest in guests}
+        host.members = SimpleNamespace(members=guests, get=by_id.get)
         host.native_requests = service.NativeRequestQueue(host.native_request_peers)
         host.native_request_ready = asyncio.Event()
 
@@ -2750,9 +2803,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         received = []
         while not host.native_requests.empty():
-            _, request, response = host.native_requests.get_nowait()
-            received.append(request["operation_id"])
-            response.set_result({"ok": True})
+            entry = host.native_requests.get_nowait()
+            received.append(entry.request["operation_id"])
+            entry.response.set_result({"ok": True})
         self.assertEqual(received, [f"{guest.guest_id}-{index}" for guest in guests for index in range(2)])
 
         for guest in guests[1:]:
@@ -2769,7 +2822,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         queued = [asyncio.get_running_loop().create_future() for _ in range(8)]
         request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": "claim"}
         for response in queued:
-            host.native_requests.put_nowait(("departed", request, response))
+            self.stage_native_request(host, "departed", request, response)
         for response in queued:
             response.cancel()
 
@@ -2838,8 +2891,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": operation}
         failed = asyncio.get_running_loop().create_future()
         following = asyncio.get_running_loop().create_future()
-        host.native_requests.put_nowait(("first", request, failed))
-        host.native_requests.put_nowait(("second", request, following))
+        self.stage_native_request(host, "first", request, failed)
+        self.stage_native_request(host, "second", request, following)
         claim = AsyncMock(side_effect=[AttributeError("private handler state"), {"claimed_by": "character-second"}])
         with patch.object(service.native_loose_pickup, "claim", claim), patch.object(
                 service, "time", SimpleNamespace(monotonic=lambda: 100.0)):
@@ -2859,8 +2912,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": operation}
         failed = asyncio.get_running_loop().create_future()
         following = asyncio.get_running_loop().create_future()
-        host.native_requests.put_nowait(("first", request, failed))
-        host.native_requests.put_nowait(("second", request, following))
+        self.stage_native_request(host, "first", request, failed)
+        self.stage_native_request(host, "second", request, following)
         with TemporaryDirectory() as directory:
             command = Path(directory) / "command.tsv"
             bridge = runtime.Bridge(Path(directory), Mock())
@@ -2889,7 +2942,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         operation = "a" * 32
         request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": operation}
         future = asyncio.get_running_loop().create_future()
-        host.native_requests.put_nowait(("guest", request, future))
+        self.stage_native_request(host, "guest", request, future)
         receipt = {"claimed_by": "character-guest"}
         with patch.object(service.native_loose_pickup, "claim", AsyncMock(return_value=receipt)):
             await host.service_guest_native_requests(Mock())

@@ -1442,6 +1442,39 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.statistics()["snapshot_responses_encoded"], 0)
         self.assertTrue(snapshots.empty())
 
+    async def test_pending_action_connection_guard_expires_on_same_character_rejoin(self):
+        received, finished = asyncio.Queue(), asyncio.Queue()
+        release = asyncio.Event()
+
+        async def handler(guest_id, request):
+            current = link.host_action_current.get()
+            if request["action"] == "hold":
+                received.put_nowait((guest_id, current))
+                await release.wait()
+                finished.put_nowait(current())
+            return {"ok": True, "current": current()}
+
+        self.application_handler = handler
+        self.assertTrue((await self.connect_guest())["accepted"])
+        request = asyncio.create_task(self.client.request({"action": "hold"}))
+        async def collect():
+            await asyncio.gather(request, return_exceptions=True)
+
+        self.addAsyncCleanup(collect)
+        try:
+            guest, current = await asyncio.wait_for(received.get(), 3)
+            self.assertEqual(guest, self.request["guest_id"])
+            self.assertTrue(current())
+            await self.client.disconnect()
+            await asyncio.wait_for(self.disconnected.get(), 3)
+            self.assertTrue((await self.connect_guest())["accepted"])
+            self.assertFalse(current())
+            self.assertEqual(await self.client.request({"action": "new"}), {"ok": True, "current": True})
+        finally:
+            release.set()
+        self.assertFalse(await asyncio.wait_for(finished.get(), 3))
+        self.assertIsNone(link.host_action_current.get())
+
     async def test_repeated_admission_fin_leaves_both_seats_connected(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         server = self.host._protocols[self.request["guest_id"]]

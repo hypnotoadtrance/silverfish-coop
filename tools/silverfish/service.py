@@ -318,26 +318,37 @@ def _set_host_dig_heartbeat(bridge: Bridge, timestamp: int) -> bool:
     return True
 
 
+@dataclass(frozen=True, slots=True)
+class NativeGuestRequest:
+    guest_id: str
+    request: dict
+    response: asyncio.Future
+    identity: tuple[str, str]
+    lease: str
+    visit: tuple[str, str | None, str | None, str | None]
+    transport_current: Callable[[], bool] | None
+
+
 class NativeRequestQueue:
     """Bound the shared FIFO while reserving room for each ready guest's input."""
 
     def __init__(self, peers: Callable[[], Iterable[str]]):
         self._peers = peers
-        self._pending: deque[tuple[str, dict, asyncio.Future]] = deque()
+        self._pending: deque[NativeGuestRequest] = deque()
 
-    def put_nowait(self, entry: tuple[str, dict, asyncio.Future]) -> None:
-        self._pending = deque(request for request in self._pending if not request[2].cancelled())
-        queued = Counter(guest for guest, _, _ in self._pending)
+    def put_nowait(self, entry: NativeGuestRequest) -> None:
+        self._pending = deque(request for request in self._pending if not request.response.done())
+        queued = Counter(request.guest_id for request in self._pending)
         reserved = sum(max(0, _LOCAL_STOCK_PICKUP_REQUESTS - queued[peer])
-                       for peer in self._peers() if peer != entry[0])
+                       for peer in self._peers() if peer != entry.guest_id)
         if len(self._pending) >= _NATIVE_REQUEST_CAPACITY - reserved:
             raise asyncio.QueueFull
         self._pending.append(entry)
 
-    def get_nowait(self) -> tuple[str, dict, asyncio.Future]:
+    def get_nowait(self) -> NativeGuestRequest:
         while self._pending:
             entry = self._pending.popleft()
-            if not entry[2].cancelled():
+            if not entry.response.done():
                 return entry
         raise asyncio.QueueEmpty
 
@@ -3118,12 +3129,24 @@ class Host:
             return {"ok": False, "error": str(error)}
         return {"ok": True, **result}
 
+    def native_request_visit(self) -> tuple[str, str | None, str | None, str | None]:
+        game = self.last_game
+        return (self.zone_epoch, game.get("map"), game.get("save_scope"),
+                game.get("pawns", {}).get("local", {}).get("name"))
+
     async def enqueue_native_request(self, guest_id: str, request: dict) -> dict:
+        identity = self.authenticated_guest(guest_id)
+        transport_current = link.host_action_current.get()
+        lease = self.guest_lease_ids().get(identity[1]) if identity else None
+        if identity is None or lease is None or transport_current is not None and not transport_current():
+            return {"ok": False, "error": "guest_not_active"}
         future = asyncio.get_running_loop().create_future()
+        entry = NativeGuestRequest(guest_id, request, future, identity, lease, self.native_request_visit(),
+                                   transport_current)
         timing = interaction_timing.active.get()
         category = _INTERACTION_CATEGORIES.get(request["action"]) if timing else None
         try:
-            self.native_requests.put_nowait((guest_id, request, future))
+            self.native_requests.put_nowait(entry)
         except asyncio.QueueFull:
             if category:
                 timing.host_busy(category)
@@ -3172,16 +3195,37 @@ class Host:
                 break
             await self.service_guest_native_requests(bridge)
 
+    def next_guest_native_request(self) -> NativeGuestRequest | None:
+        while not self.native_requests.empty():
+            try:
+                entry = self.native_requests.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if entry.response.done():
+                continue
+            identity = self.authenticated_guest(entry.guest_id)
+            if (identity != entry.identity or self.guest_lease_ids().get(entry.identity[1]) != entry.lease
+                    or entry.transport_current is not None and not entry.transport_current()):
+                error = "guest_not_active"
+            elif (entry.visit != self.native_request_visit() or self.transitioning
+                    or self.last_game.get("state") != "hosting"):
+                error = "game_snapshot_unavailable"
+            else:
+                if self.native_requests.empty():
+                    self.native_request_ready.clear()
+                return entry
+            # Nothing reached the game. Resolve the waiting response and keep
+            # the current visit's next valid action eligible in this pass.
+            entry.response.set_result({"ok": False, "error": error})
+        self.native_request_ready.clear()
+        return None
+
     async def service_guest_native_requests(self, bridge: Bridge) -> None:
-        try:
-            guest_id, request, future = self.native_requests.get_nowait()
-        except asyncio.QueueEmpty:
-            self.native_request_ready.clear()
+        entry = self.next_guest_native_request()
+        if entry is None:
             return
-        if self.native_requests.empty():
-            self.native_request_ready.clear()
-        if future.cancelled():
-            return
+        guest_id, request, future = entry.guest_id, entry.request, entry.response
+        _, character = entry.identity
         if timing := interaction_timing.active.get():
             timing.host_started(future)
         action = request["action"]
@@ -3194,10 +3238,6 @@ class Host:
         initial_party = self.party
         token = guest_request_scope.active.set(scope)
         try:
-            identity = self.authenticated_guest(guest_id)
-            if not identity:
-                raise party.RuleError("guest_not_active")
-            _, character = identity
             target = request["target"]
             if action in (link.GUEST_LEAVE, link.GUEST_LEAVE_CONFIRM):
                 result = await self.guest_leave(bridge, guest_id, character, request)

@@ -50,6 +50,9 @@ __all__ = [
     "start_client", "start_host",
 ]
 
+host_action_current: ContextVar[Callable[[], bool] | None] = ContextVar("host_action_current", default=None)
+
+
 _ALPN = "silverfish-coop-direct/1"
 _TLS_NAME = "silverfish-coop.invalid"
 _ADMISSION_STREAM = 0
@@ -1794,7 +1797,11 @@ class HostLink:
 
     async def _run_action(self, protocol: _HostProtocol, action: _IncomingAction, snapshot_limit: int) -> bytes | None:
         guest_id = protocol.guest_id
-        if self._closed or not protocol.authorized or guest_id is None or self._protocols.get(guest_id) is not protocol:
+        def current():
+            return (not self._closed and protocol.authorized and not protocol.terminated and not action.abandoned
+                    and guest_id is not None and self._protocols.get(guest_id) is protocol)
+
+        if not current():
             return _encode_action({"error": "failed"})
         if self._request_callback is None:
             return _encode_action({"error": "disabled"})
@@ -1804,12 +1811,13 @@ class HostLink:
             return _encode_action({"error": "invalid"})
         action.snapshot = payload.get("action") == "snapshot"
         self._stats.snapshot_requests_received += action.snapshot
+        token = host_action_current.set(current)
         try:
             async with asyncio.timeout(checkpoint_action_timeout(payload) or _ACTION_TIMEOUT):
                 result = self._request_callback(guest_id, payload)
                 if inspect.isawaitable(result):
                     result = await result
-                if action.abandoned or not protocol.authorized or protocol.terminated:
+                if not current():
                     return None
                 if not isinstance(result, dict):
                     raise LinkError("invalid application callback response")
@@ -1819,6 +1827,8 @@ class HostLink:
         except Exception:
             _LOG.warning("Host application request failed")
             return _encode_action({"error": "failed"})
+        finally:
+            host_action_current.reset(token)
 
     async def _release(self, protocol: _HostProtocol) -> None:
         async with self._lock:
