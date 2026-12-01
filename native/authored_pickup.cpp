@@ -1831,26 +1831,31 @@ namespace
         return match != pickup_listeners.end() && exact(actor, profile->item_class) ? &*match : nullptr;
     }
 
-    U::UFunction* local_pickup_function(const U::FScriptDelegate& binding, U::UObject* level, bool host)
+    U::UFunction* local_pickup_function(const U::FScriptDelegate& binding, U::UWorld* world,
+        U::UObject* source_level, bool host)
     {
         auto* receiver = binding.GetUObject();
-        if (!live(level) || !live(receiver)) return nullptr;
+        if (!live(source_level) || !live(receiver)) return nullptr;
         auto* owner = U::Cast<U::AActor>(receiver);
         if (!owner)
         {
             auto* component = find<U::UClass>(STR("/Script/Engine.ActorComponent"));
             if (component && receiver->IsA(component)) owner = U::Cast<U::AActor>(receiver->GetOuterPrivate());
         }
-        if (!live(owner) || owner->GetLevel() != level || owner->GetOuterPrivate() != level ||
+        auto* level = live(owner) ? owner->GetLevel() : nullptr;
+        if (!live(level) || owner->GetOuterPrivate() != level ||
             (!owner->HasAnyFlags(U::RF_WasLoaded) && owner != object(level, STR("LevelScriptActor"))) ||
             boolean(owner, STR("bActorIsBeingDestroyed"), true) || (host && role(owner) != 3)) return nullptr;
+        // The caller has already qualified the item's level. Other levels must be active in this world too.
+        if (level != source_level && !in_loose_level(owner, world)) return nullptr;
         auto* function = receiver->GetFunctionByNameInChain(binding.GetFunctionName());
         return live(function) && !function->GetNumParms() && !function->GetParmsSize() &&
             !function->GetReturnProperty() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)
             ? function : nullptr;
     }
 
-    bool inspect_pickup_callbacks(U::AActor* actor, bool host, std::vector<U::FScriptDelegate>* bindings = nullptr)
+    bool inspect_pickup_callbacks(U::AActor* actor, U::UWorld* world, bool host,
+        std::vector<U::FScriptDelegate>* bindings = nullptr)
     {
         const auto* delegate = pickup_delegate(actor);
         if (!delegate) return false;
@@ -1863,7 +1868,7 @@ namespace
         for (const auto& binding : delegate->InvocationList)
         {
             if (binding.GetFunctionName().IsNone() || !live(binding.GetUObject())) continue;
-            if (!local_pickup_function(binding, level, host)) return false;
+            if (!local_pickup_function(binding, world, level, host)) return false;
             if (bindings) bindings->push_back(binding);
         }
         return true;
@@ -4501,7 +4506,8 @@ namespace silverfish::native_authored_pickup
         const auto* listener = scripted || ordinary_persistent ? pickup_listener(source->actor) : nullptr;
         if (ordinary_persistent && (source->source.contains('|') || quest_drop || authored_quest || scripted || listener ||
             silverfish::stock_cash::is_family(source->actor->GetClassPrivate()))) return {};
-        if (scripted && !listener && !inspect_pickup_callbacks(static_cast<U::AActor*>(source->actor), false)) return {};
+        if (scripted && !listener && !inspect_pickup_callbacks(static_cast<U::AActor*>(source->actor), world, false))
+            return {};
         if (quest_drop)
         {
             const auto& placement = resident_quest_placement;
@@ -4603,7 +4609,7 @@ namespace silverfish::native_authored_pickup
             const auto [accepted, status] = run_stock_pickup_callback(actor, callback_host, world, *listener, false);
             if (!accepted) return {false, status};
         }
-        else if (!inspect_pickup_callbacks(static_cast<U::AActor*>(actor), true, &callbacks))
+        else if (!inspect_pickup_callbacks(static_cast<U::AActor*>(actor), world, true, &callbacks))
             return {false, "native_placed_pickup_callback_scope_unavailable"};
 
         resident_wallet::detail::Flags flags;
@@ -4766,8 +4772,13 @@ namespace silverfish::native_authored_pickup
             {
                 // Dispatch the local bindings after the inventory and world claim succeed.
                 // A retry only returns the stored receipt, even if a script changes the level.
+                const auto callback_scope_current = [&] {
+                    auto* source_actor = U::Cast<U::AActor>(saved_actor.Get());
+                    return same_save() && live(source_actor) && source_actor->GetLevel() == callback_level.Get() &&
+                        in_loose_level(source_actor, world);
+                };
                 const auto publish = [&] {
-                    if (!same_save()) return false;
+                    if (!callback_scope_current()) return false;
                     const auto* current = pickup_delegate(saved_actor.Get());
                     if (!current) return false;
                     auto planned = callbacks.begin();
@@ -4783,8 +4794,8 @@ namespace silverfish::native_authored_pickup
                     {
                         for (const auto& binding : callbacks)
                         {
-                            if (!same_save()) return false;
-                            auto* callback = local_pickup_function(binding, callback_level.Get(), true);
+                            if (!callback_scope_current()) return false;
+                            auto* callback = local_pickup_function(binding, world, callback_level.Get(), true);
                             if (!callback) return false;
                             binding.GetUObject()->ProcessEvent(callback, nullptr);
                         }
