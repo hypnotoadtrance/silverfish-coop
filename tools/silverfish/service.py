@@ -5385,16 +5385,19 @@ class Host:
             world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
             avatar_motion = (asyncio.create_task(resident_avatar_motion.relay(self, bridge, transport))
                              if pose_link and resident_avatar_motion.enabled(bridge) else None)
+            presentation_ready = asyncio.Event() if pose_link else None
             weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(
-                self, bridge, transport, footsteps=footstep_io))
+                self, bridge, transport, footsteps=footstep_io, ready=presentation_ready))
                            if pose_link else None)
             try:
                 mailbox = bridge.local_bridge
-                wake = (mailbox.resident_crate_input_wake(self.native_request_ready)
-                        if mailbox is not None and self.native_loot_input else contextlib.nullcontext())
+                request_subscribers = (self.native_request_ready,) if self.native_loot_input else ()
+                wake = (mailbox.resident_crate_input_wake(*request_subscribers, presentation_ready=presentation_ready)
+                        if mailbox is not None and (self.native_loot_input or presentation_ready is not None)
+                        else contextlib.nullcontext())
                 async with wake as ready:
                     await self.run_resident_host(bridge, transport, pause_exit=pause_exit,
-                                                 native_input_wake=ready is not None)
+                                                 native_input_wake=ready is not None and self.native_loot_input)
             finally:
                 self.prop_carry_bridge = None
                 if self.mindcore_carry:
@@ -9976,17 +9979,20 @@ class Client:
         mailbox = self.bridge.local_bridge
         if mailbox is not None and self.bridge.resident_guest_native_status is True:
             stock_ready, combat_ready = asyncio.Event(), asyncio.Event()
-            # One native waiter wakes the input lanes. They share Bridge's FIFO drain.
-            async with mailbox.resident_crate_input_wake(stock_ready=stock_ready, combat_ready=combat_ready) as crate_ready:
+            presentation_ready = asyncio.Event()
+            # One native waiter wakes the FIFO readers and the presentation mailbox reader.
+            async with mailbox.resident_crate_input_wake(stock_ready=stock_ready, combat_ready=combat_ready,
+                                                        presentation_ready=presentation_ready) as crate_ready:
                 if crate_ready is None:
                     await self._run_gameplay(None, None)
                 else:
-                    await self._run_gameplay(stock_ready, crate_ready, combat_ready)
+                    await self._run_gameplay(stock_ready, crate_ready, combat_ready, presentation_ready)
         else:
             await self._run_gameplay(None, None)
 
     async def _run_gameplay(self, stock_ready: asyncio.Event | None, crate_ready: asyncio.Event | None,
-                            combat_ready: asyncio.Event | None = None) -> None:
+                            combat_ready: asyncio.Event | None = None,
+                            presentation_ready: asyncio.Event | None = None) -> None:
         engine = self.bridge.process if isinstance(self.bridge.process, EmbeddedEngine) else None
         pause_exit = (native_session_exit.PauseExit(self.bridge, self.control, "guest", engine=engine)
                       if engine is not None and self.invite.get("native_zones") and self.bridge.local_bridge is not None
@@ -10042,7 +10048,7 @@ class Client:
                 if linked and resident_avatar_motion.enabled(self.bridge):
                     start_worker("avatar-pose", resident_avatar_motion.follow(self))
                 if linked:
-                    start_worker("weapon-cue-capture", native_weapon_fire_view.relay_resident_guest(self))
+                    start_worker("weapon-cue-capture", native_weapon_fire_view.relay_resident_guest(self, presentation_ready))
             else:
                 if native_avatar_lean.enabled(self.bridge):
                     start_worker("avatar-lean", native_avatar_lean.follow(self))

@@ -4,7 +4,7 @@ import secrets
 import time
 import unittest
 import zlib
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from random import Random
 from string import ascii_letters, digits
@@ -30,6 +30,41 @@ from tools.silverfish.udp_ownership import verify_loopback_socket
 
 
 class NetworkTickTests(unittest.IsolatedAsyncioTestCase):
+    async def test_early_work_keeps_the_periodic_deadline(self):
+        now = 0.
+        deadline = 0.
+        wake = asyncio.Event()
+
+        @asynccontextmanager
+        async def timeout(delay):
+            nonlocal deadline
+            deadline = now + delay
+            yield
+
+        async def wait():
+            nonlocal now
+            if now == 0.:
+                now = .012
+                wake.set()
+            else:
+                now = deadline
+                raise TimeoutError
+
+        loop = SimpleNamespace(time=lambda: now)
+        ticks = link.network_ticks(wake=wake)
+        try:
+            with (patch.object(link, "asyncio", SimpleNamespace(get_running_loop=lambda: loop, timeout=timeout)),
+                  patch.object(wake, "wait", wait)):
+                await anext(ticks)
+                self.assertAlmostEqual(now, .012)
+                self.assertFalse(wake.is_set())
+                await anext(ticks)
+                self.assertAlmostEqual(now, .05)
+                await anext(ticks)
+                self.assertAlmostEqual(now, .10)
+        finally:
+            await ticks.aclose()
+
     async def test_monotonic_slots_skip_worker_stalls_without_replaying_ticks(self):
         now = 0.0
 

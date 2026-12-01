@@ -95,7 +95,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         transport = Mock()
         bridge = SimpleNamespace(local_bridge=None)
 
-        async def arrivals():
+        async def arrivals(*, wake):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
             for cue in ([1, "melee", 27, "slash", .7, 0], [2, "melee", 13, "slash", .7, 0],
                         [3, "npc-impact", sound, 1, 2, 3], [4, turret, 1, 2, 3, 0, 0, 0, 1, 1, 0],
@@ -131,7 +131,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         bridge = SimpleNamespace(local_bridge=None, command=AsyncMock(return_value={
             "state": "hosting", "map": self.area, "pawn": "Player_FP_C Host", "ack": {"message": "1:cycle"}}))
 
-        async def arrivals():
+        async def arrivals(*, wake):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
             for row in (packet(1, 27, self.epoch), packet(2, 13, save),
                         packet(2, 13, self.epoch), packet(2, 13, self.epoch)):
@@ -166,7 +166,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
             "state": "hosting", "map": self.area, "pawn": listener,
             "ack": {"message": "1:consume,1:consume_visual"}}))
 
-        async def arrivals():
+        async def arrivals(*, wake):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
             for visit, cue in ((self.epoch, [1, "consume", self.item, 1, 2, 3]),
                                (self.epoch, [2, "consume", self.item, 1, 2, 3, 27]),
@@ -174,6 +174,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
                                (self.epoch, [3, "consume", self.item, 1, 2, 3, 13]),
                                (self.epoch, [3, "consume", self.item, 1, 2, 3, 13])):
                 receive("peer", json.dumps([self.area, visit, cue]).encode())
+            self.assertTrue(wake.is_set())
             yield None
 
         with patch("tools.silverfish.native_weapon_fire_view.network_ticks", arrivals):
@@ -201,7 +202,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         mailbox = SimpleNamespace(local_weapon_cues_available=True, take_local_weapon_cues=lambda: captured)
         bridge = SimpleNamespace(local_bridge=mailbox)
 
-        async def arrivals():
+        async def arrivals(*, wake):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
             forged = [1, "npc-melee", 42, clip, 1., .1, .2]
             receive("peer", json.dumps([self.area, self.epoch, forged]).encode())

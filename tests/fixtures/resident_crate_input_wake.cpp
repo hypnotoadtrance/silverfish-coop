@@ -29,7 +29,9 @@ int main()
         wake.published("native-resident-lockpick-input\t6");
         wake.published("native-resident-weapon-shot\t7");
         wake.published("native-resident-placed-pickup-guest\t8");
-        assert(wake.wait(lock, token, cursor, 0ms) == (Channel::crate | Channel::stock | Channel::combat) && cursor == 8);
+        wake.published_weapon_cue();
+        assert(wake.wait(lock, token, cursor, 0ms) ==
+            (Channel::crate | Channel::stock | Channel::combat | Channel::presentation) && cursor == 9);
         assert(wake.wait(lock, token, cursor, 0ms) == 0);
     }
 
@@ -37,7 +39,7 @@ int main()
     std::jthread waiter([&] {
         std::unique_lock lock(mutex);
         blocked.set_value();
-        assert(wake.wait(lock, token, cursor, 2s) == Channel::combat && cursor == 9);
+        assert(wake.wait(lock, token, cursor, 2s) == Channel::combat && cursor == 10);
     });
     blocked.get_future().wait();
     {
@@ -67,6 +69,8 @@ int main()
         wake.published("native-resident-crate-host\t3");
         wake.published("native-resident-placed-pickup-host\t4");
         assert(wake.wait(lock, replacement, next, 0ms) == Channel::crate && next == 2);
+        wake.published_weapon_cue();
+        assert(wake.wait(lock, replacement, next, 0ms) == Channel::presentation && next == 3);
         wake.retire(replacement);
         assert(wake.wait(lock, replacement, next, 0ms) == -1);
     }

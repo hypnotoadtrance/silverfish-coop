@@ -244,20 +244,28 @@ class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
         signals = Queue()
         library.SilverfishBridgeWaitResidentCrateInputWakeV1.side_effect = lambda *_: signals.get(timeout=2)
         library.SilverfishBridgeStopResidentCrateInputWakeV1.side_effect = lambda _: signals.put(-1)
-        stock, combat = asyncio.Event(), asyncio.Event()
+        stock, combat, presentation = asyncio.Event(), asyncio.Event(), asyncio.Event()
         bridge = LocalBridge(library)
 
-        async with bridge.resident_crate_input_wake(stock_ready=stock, combat_ready=combat) as crate:
+        async with bridge.resident_crate_input_wake(stock_ready=stock, combat_ready=combat,
+                                                   presentation_ready=presentation) as crate:
             signals.put(4)
             await asyncio.wait_for(stock.wait(), timeout=1)
             self.assertFalse(crate.is_set())
             self.assertFalse(combat.is_set())
+            self.assertFalse(presentation.is_set())
             stock.clear()
 
             signals.put(2 | 8)
             await asyncio.wait_for(crate.wait(), timeout=1)
             self.assertTrue(combat.is_set())
             self.assertFalse(stock.is_set())
+            self.assertFalse(presentation.is_set())
+            crate.clear()
+            combat.clear()
+            signals.put(16)
+            await asyncio.wait_for(presentation.wait(), timeout=1)
+            self.assertFalse(crate.is_set() or stock.is_set() or combat.is_set())
 
         library.SilverfishBridgeStopResidentCrateInputWakeV1.assert_called_once_with(7)
 

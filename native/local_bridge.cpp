@@ -9889,6 +9889,8 @@ namespace
                 }
                 weapon_cues.push_back({std::string(record), expires});
                 weapon_cue_bytes += cost;
+                // Keep footsteps on their periodic pass. A local shot or impact can leave immediately.
+                if (!record.starts_with("step|")) resident_crate_input_wake.published_weapon_cue();
             }
         }
         return active;

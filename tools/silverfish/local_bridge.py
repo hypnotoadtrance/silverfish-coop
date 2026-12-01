@@ -500,7 +500,8 @@ class LocalBridge(LocalStatus):
     @asynccontextmanager
     async def resident_crate_input_wake(self, *also_ready: asyncio.Event,
                                        stock_ready: asyncio.Event | None = None,
-                                       combat_ready: asyncio.Event | None = None):
+                                       combat_ready: asyncio.Event | None = None,
+                                       presentation_ready: asyncio.Event | None = None):
         start = self._start_crate_input_wake
         if start is None or not (token := start()):
             yield None
@@ -518,6 +519,8 @@ class LocalBridge(LocalStatus):
                 stock_ready.set()
             if combat_ready is not None and channels & (1 | 8):
                 combat_ready.set()
+            if presentation_ready is not None and channels & 16:
+                presentation_ready.set()
 
         def follow():
             cursor = ctypes.c_uint64()

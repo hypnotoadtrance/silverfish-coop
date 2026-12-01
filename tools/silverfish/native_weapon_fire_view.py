@@ -307,21 +307,23 @@ def _resident_packet(area, epoch, cue):
     return json.dumps([area, epoch, cue], separators=(",", ":")).encode("ascii")
 
 
-async def relay_resident_host(host, bridge, transport, *, footsteps=None):
+async def relay_resident_host(host, bridge, transport, *, footsteps=None, ready=None):
     from .native_footsteps import PLAYER_ROWS
 
     pending = deque(maxlen=LIMIT)
     playback = Playback()
     scope, emitted, last_remote = None, 0, {}
     loop = asyncio.get_running_loop()
+    ready = ready if ready is not None else asyncio.Event()
 
     def receive(sender, data):
         if not host.transitioning and host.authenticated_guest(sender) is not None:
             pending.append((loop.time(), sender, data))
+            ready.set()
 
     transport.set_weapon_shot_handler(receive)
     try:
-        async for _ in network_ticks():
+        async for _ in network_ticks(wake=ready):
             if host.stopping:
                 return
             now, game, epoch = loop.time(), host.last_game, host.zone_epoch
@@ -377,10 +379,10 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None):
         transport.set_weapon_shot_handler(None)
 
 
-async def relay_resident_guest(client):
+async def relay_resident_guest(client, ready=None):
     from . import native_footsteps
     footsteps = native_footsteps.GuestFootsteps(client, resident=True) if native_footsteps.enabled(client.bridge) else None
-    async for _ in network_ticks():
+    async for _ in network_ticks(wake=ready):
         if client.stopping:
             return
         area, cues, frame = _resident_capture(client.bridge)

@@ -2144,8 +2144,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         watched = []
 
         @asynccontextmanager
-        async def wake(stock_ready, combat_ready):
-            watched.extend((stock_ready, combat_ready))
+        async def wake(stock_ready, combat_ready, presentation_ready):
+            watched.extend((stock_ready, combat_ready, presentation_ready))
             yield crate_ready
 
         bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records), read_input=Mock(side_effect=drain),
@@ -2160,9 +2160,10 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.finish_crate_interaction = AsyncMock(side_effect=crate_finished)
         client.finish_resident_placed_pickup = AsyncMock(side_effect=pickup_finished)
 
-        async def run_lanes(stock_ready, attached_crate_ready, combat_ready):
+        async def run_lanes(stock_ready, attached_crate_ready, combat_ready, presentation_ready):
             self.assertIs(stock_ready, watched[0])
             self.assertIs(combat_ready, watched[1])
+            self.assertIs(presentation_ready, watched[2])
             self.assertIs(attached_crate_ready, crate_ready)
             lanes = (asyncio.create_task(client.run_stock_interactions(stock_ready)),
                      asyncio.create_task(client._run_stock_crates(crate_ready)))
@@ -2184,7 +2185,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(client, "_run_gameplay", run_lanes):
             await client.run()
-        self.assertEqual(len(watched), 2)
+        self.assertEqual(len(watched), 3)
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
         client.finish_resident_placed_pickup.assert_awaited_once_with(
@@ -2649,8 +2650,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         entered = []
 
         @contextlib.asynccontextmanager
-        async def watch(subscriber):
+        async def watch(subscriber, *, presentation_ready):
             self.assertIs(subscriber, host.native_request_ready)
+            self.assertIsNone(presentation_ready)
             entered.append(True)
             try:
                 subscriber.set()

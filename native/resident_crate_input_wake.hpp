@@ -16,7 +16,7 @@ namespace silverfish::local_bridge
         enum class Seat { guest, host };
         // Return masks are read by LocalBridge.resident_crate_input_wake.
         // The original single notification is 1.
-        enum Channel : int { crate = 2, stock = 4, combat = 8 };
+        enum Channel : int { crate = 2, stock = 4, combat = 8, presentation = 16 };
 
         std::uint64_t start(Seat seat)
         {
@@ -42,12 +42,12 @@ namespace silverfish::local_bridge
 
         void published(std::string_view record)
         {
-            if (!token_) return;
-            const auto channel = channel_for(record);
-            if (!channel) return;
-            pending_ |= channel;
-            ++revision_;
-            changed_.notify_one();
+            if (token_) signal(channel_for(record));
+        }
+
+        void published_weapon_cue()
+        {
+            signal(presentation);
         }
 
         int wait(std::unique_lock<std::mutex>& lock, std::uint64_t token, std::uint64_t& cursor,
@@ -61,6 +61,14 @@ namespace silverfish::local_bridge
         }
 
     private:
+        void signal(int channel)
+        {
+            if (!token_ || !channel) return;
+            pending_ |= channel;
+            ++revision_;
+            changed_.notify_one();
+        }
+
         int channel_for(std::string_view record) const
         {
             if (seat_ == Seat::host)

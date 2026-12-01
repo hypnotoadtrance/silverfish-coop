@@ -230,13 +230,23 @@ def _valid_session_end(session: object, revision: object) -> bool:
             and type(revision) is int and 0 < revision < 2**53)
 
 
-async def network_ticks(interval: float = STATE_INTERVAL) -> AsyncIterator[None]:
-    """Schedule worker updates from monotonic deadlines and skip missed slots."""
+async def network_ticks(interval: float = STATE_INTERVAL, *, wake: asyncio.Event | None = None) -> AsyncIterator[None]:
+    """Use monotonic deadlines, with optional early work that leaves the deadline in place."""
     clock = asyncio.get_running_loop().time
     deadline = clock() + interval
     while True:
         while (remaining := deadline - clock()) > 0:
-            await asyncio.sleep(remaining)
+            if wake is None:
+                await asyncio.sleep(remaining)
+            else:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(remaining):
+                        await wake.wait()
+                if wake.is_set() and clock() < deadline:
+                    wake.clear()
+                    yield
+        if wake is not None:
+            wake.clear()
         now = clock()
         deadline += interval
         if deadline <= now:
