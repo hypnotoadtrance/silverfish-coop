@@ -9965,7 +9965,7 @@ class Client:
         if mailbox is not None and self.bridge.resident_guest_native_status is True:
             stock_ready, combat_ready = asyncio.Event(), asyncio.Event()
             # One native waiter wakes the input lanes. They share Bridge's FIFO drain.
-            async with mailbox.resident_crate_input_wake(stock_ready, combat_ready) as crate_ready:
+            async with mailbox.resident_crate_input_wake(stock_ready=stock_ready, combat_ready=combat_ready) as crate_ready:
                 if crate_ready is None:
                     await self._run_gameplay(None, None)
                 else:

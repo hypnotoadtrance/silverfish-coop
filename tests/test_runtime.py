@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
@@ -236,6 +237,29 @@ class LocalBridgeCommandTests(unittest.IsolatedAsyncioTestCase):
         library.SilverfishBridgeStopResidentCrateInputWakeV1.assert_called_once_with(token)
         library.SilverfishBridgeReadInputV1.assert_not_called()
         library.SilverfishBridgeReadInputBatchV1.assert_not_called()
+
+    async def test_resident_input_wake_routes_each_batch_to_its_worker(self):
+        library = Mock()
+        library.SilverfishBridgeStartResidentCrateInputWakeV1.return_value = 7
+        signals = Queue()
+        library.SilverfishBridgeWaitResidentCrateInputWakeV1.side_effect = lambda *_: signals.get(timeout=2)
+        library.SilverfishBridgeStopResidentCrateInputWakeV1.side_effect = lambda _: signals.put(-1)
+        stock, combat = asyncio.Event(), asyncio.Event()
+        bridge = LocalBridge(library)
+
+        async with bridge.resident_crate_input_wake(stock_ready=stock, combat_ready=combat) as crate:
+            signals.put(4)
+            await asyncio.wait_for(stock.wait(), timeout=1)
+            self.assertFalse(crate.is_set())
+            self.assertFalse(combat.is_set())
+            stock.clear()
+
+            signals.put(2 | 8)
+            await asyncio.wait_for(crate.wait(), timeout=1)
+            self.assertTrue(combat.is_set())
+            self.assertFalse(stock.is_set())
+
+        library.SilverfishBridgeStopResidentCrateInputWakeV1.assert_called_once_with(7)
 
     async def test_resident_command_marks_guest_effect_only_after_ticket_submission(self):
         library = Mock()
