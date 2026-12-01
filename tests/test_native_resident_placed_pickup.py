@@ -25,6 +25,7 @@ FROG = "/Game/Classes/Items/Item_LiveFrog.Item_LiveFrog_C"
 SMUGGLER = "/Game/Classes/Maps/Maps_SafeZones/Shop_Smuggler_P"
 HANDOFF_CLASS = "/Game/Classes/Items/Key_Items/Case_HandOff_01.Case_HandOff_01_C"
 HANDOFF_SOURCE = f"{SMUGGLER}.Shop_Smuggler_P:PersistentLevel.Case_HandOff_01_C_1"
+HANDOFF_STREAM = f"{SMUGGLER}|{SMUGGLER}_Sublevel.Shop_Smuggler_P:PersistentLevel.Case_HandOff_01_C_1"
 HANDOFF_QUEST = "Clct_HandOff_01"
 HANDOFF_LEVEL = f"{SMUGGLER}.Shop_Smuggler_P:PersistentLevel"
 HANDOFF_PAWN = f"Player_FP_C {HANDOFF_LEVEL}.Player_FP_C_0"
@@ -505,27 +506,33 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
 
     async def test_authored_quest_claim_survives_a_revisit_and_suppresses_stale_placement_rows(self):
+        await self._assert_quest_claim_survives_revisit(HANDOFF_SOURCE, HANDOFF_STREAM)
+
+    async def test_streamed_quest_claim_leaves_the_persistent_item_with_the_same_leaf_available(self):
+        await self._assert_quest_claim_survives_revisit(HANDOFF_STREAM, HANDOFF_SOURCE)
+
+    async def _assert_quest_claim_survives_revisit(self, source, alternate):
         self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN}})
-        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {HANDOFF_SOURCE: HANDOFF}
+        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {source: HANDOFF, alternate: HANDOFF}
         self.host.last_seen = time.monotonic()
         frame = self.worker.quest_frame(self.host)
-        self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}})
+        self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {source: HANDOFF, alternate: HANDOFF}})
         self.bridge.command.return_value = {**ITEM, "mode": 2, "quest": HANDOFF_QUEST}
-        request = pickup.target(EPOCH, HANDOFF_SOURCE, HANDOFF_CLASS)
+        request = pickup.target(EPOCH, source, HANDOFF_CLASS)
         claimed = await self.worker.claim(self.host, self.bridge, "host", request, OPERATION)
         self.assertEqual(claimed[native_loose_pickup.PROOF]["quest"], HANDOFF_QUEST)
         self.assertEqual(await self.worker.claim(self.host, self.bridge, "host", request, OPERATION), claimed)
         self.bridge.command.assert_awaited_once()
-        self.assertEqual(self.worker.quest_frame(self.host)["items"], {})
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
         self.host.zone_epoch = NEXT_EPOCH
         self.bridge.command.side_effect = [{"status": "retired"}, {"revision": 1, "rows": {}}]
         await self.worker.refresh_respawns(self.host, self.bridge)
         self.bridge.command.assert_any_await(
-            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, HANDOFF_SOURCE, HANDOFF_CLASS,
+            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, source, HANDOFF_CLASS,
             "retire-quest-host", HANDOFF_QUEST, timeout=.25, update_status=False, skip_if_busy=True)
         with self.assertRaisesRegex(party.RuleError, "already_claimed"):
-            await self.worker.claim(self.host, self.bridge, "host", pickup.target(NEXT_EPOCH, HANDOFF_SOURCE, HANDOFF_CLASS), OTHER_OP)
-        self.assertEqual(self.worker.quest_frame(self.host)["items"], {})
+            await self.worker.claim(self.host, self.bridge, "host", pickup.target(NEXT_EPOCH, source, HANDOFF_CLASS), OTHER_OP)
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_unavailable_quest_census_is_distinct_from_a_complete_empty_visit(self):

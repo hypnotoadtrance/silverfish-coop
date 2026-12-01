@@ -91,7 +91,7 @@ def source_map(source, class_path):
 
 def _quest_source(area, source, class_path, quest):
     return (native_loose_pickup._quest_source(area, source, class_path, quest)
-            and "|" not in source and source not in native_dead_drop.BY_OCCURRENCE
+            and source not in native_dead_drop.BY_OCCURRENCE
             and class_path not in native_dead_drop.ITEM_CLASSES)
 
 
@@ -308,10 +308,10 @@ class HostClaims:
                 if not row.get("resident") or row["mode"] != 2 or row["map"] != area:
                     continue
                 class_path = row["class_path"]
-                if "|" in source and source_map(source, class_path) == area:
-                    self._retirements[source] = class_path, "retire-streamed-host"
-                elif _quest_source(area, source, class_path, row.get("quest")):
+                if _quest_source(area, source, class_path, row.get("quest")):
                     self._retirements[source] = class_path, "retire-quest-host", row["quest"]
+                elif "|" in source and source_map(source, class_path) == area:
+                    self._retirements[source] = class_path, "retire-streamed-host"
         self._next_stock_probe = now + 1
         if self._retirements:
             source, (class_path, *arguments) = next(iter(self._retirements.items()))

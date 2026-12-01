@@ -1313,7 +1313,7 @@ namespace
     struct PickupListener;
     const PickupListener* pickup_listener(U::UObject* actor);
 
-    std::optional<U::FName> resident_authored_quest_id(U::UWorld* world, U::UObject* item)
+    std::optional<U::FName> resident_authored_quest_id(U::UWorld* world, U::UObject* item, bool visible_level = true)
     {
         if (!live(world) || !live(item)) return {};
         const auto quest = quest_placement_id(item);
@@ -1323,9 +1323,20 @@ namespace
             authored_scripted_path(item->GetPathName()) || authored_path(item->GetPathName())) return {};
         if (generic_payload_fault(item, false)) return {};
         auto* actor = static_cast<U::AActor*>(item);
-        auto* level = object(world, STR("PersistentLevel"));
-        if (!live(level) || actor->GetWorld() != world || actor->GetLevel() != level || item->GetOuterPrivate() != level)
-            return {};
+        auto* level = actor->GetLevel();
+        if (!live(level) || item->GetOuterPrivate() != level) return {};
+        if (level == object(world, STR("PersistentLevel")))
+        {
+            if (actor->GetWorld() != world) return {};
+        }
+        else
+        {
+            // A streamed quest occurrence is single-claim. Timed and repeatable streamed
+            // respawns use a different stock contract and cannot share this retirement path.
+            if (resident_respawn_mode(item) != 2 || !(visible_level
+                    ? silverfish::native_zone::visible_actor_level(actor, world)
+                    : silverfish::native_zone::loaded_actor_level(actor, world))) return {};
+        }
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         if (!type) return {};
         const auto category = type->GetPropertyValueInContainer(item);
@@ -1361,7 +1372,7 @@ namespace
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
         if (mode < 0 || !type || (streamed && (mode == 0 || (cash && mode != 2)))) return false;
         if (quest && !quest->GetPropertyValueInContainer(item).IsNone() && !pickup_listener(item))
-            return !streamed && resident_authored_quest_id(world, item).has_value();
+            return resident_authored_quest_id(world, item, visible_level).has_value();
         const auto category = type->GetPropertyValueInContainer(item);
         if (!cash && category >= 2 && category <= 5)
         {
@@ -1416,13 +1427,9 @@ namespace
             !silverfish::content_paths::item_class(class_path)) return {};
         const auto path = loose_actor_path(source, RC::to_utf8_string(world->GetPathName()));
         if (path.empty()) return {};
-        if (source.contains('|'))
-        {
-            auto binding = resident_binding(world, silverfish::native_zone::find_streamed_level_actor(world, path));
-            if (!binding || binding->source != source || binding->class_path != class_path) return {};
-            return binding;
-        }
-        auto binding = resident_binding(world, lookup_resident_persistent_actor(world, path));
+        auto* actor = source.contains('|') ? silverfish::native_zone::find_streamed_level_actor(world, path)
+                                          : lookup_resident_persistent_actor(world, path);
+        auto binding = resident_binding(world, actor);
         if (!binding || binding->source != source || binding->class_path != class_path) return {};
         return binding;
     }
@@ -1500,10 +1507,10 @@ namespace
             state.save.Get() == resident_quest_save(world, pawn);
     }
 
-    bool resident_quest_identity(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
+    bool resident_quest_identity(U::UWorld* world, const ResidentAuthoredQuestActor& entry, bool visible_level = false)
     {
         auto* actor = entry.actor.Get();
-        const auto quest = resident_authored_quest_id(world, actor);
+        const auto quest = resident_authored_quest_id(world, actor, visible_level);
         return quest && source_box(actor) == entry.box.Get() &&
             RC::to_utf8_string(quest->ToString()) == entry.quest &&
             RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) == entry.class_path;
@@ -1534,7 +1541,7 @@ namespace
         if (!actor->GetActorEnableCollision()) actor->SetActorEnableCollision(true);
         if (witness.Get() != actor) return false;
         if (hidden_drop(actor)) actor->SetActorHiddenInGame(false);
-        return witness.Get() == actor && resident_quest_identity(world, entry) && resident_visible(actor) &&
+        return witness.Get() == actor && resident_quest_identity(world, entry, true) && resident_visible(actor) &&
             same_placement_pose(read_drop_pose(actor), pose);
     }
 
@@ -1561,36 +1568,47 @@ namespace
     ResidentAuthoredQuestActor* bind_resident_authored_quest(U::UWorld* world, U::UObject* item)
     {
         auto& state = resident_authored_quests;
-        const auto quest = resident_authored_quest_id(world, item);
+        const auto quest = resident_authored_quest_id(world, item, false);
         if (!quest) return nullptr;
-        const auto source = RC::to_utf8_string(item->GetPathName());
+        auto* actor = static_cast<U::AActor*>(item);
+        const auto source = loose_source_key(item->GetPathName(), state.world_path,
+            actor->GetLevel() != object(world, STR("PersistentLevel")));
         const auto class_path = RC::to_utf8_string(item->GetClassPrivate()->GetPathName());
         const auto quest_name = RC::to_utf8_string(quest->ToString());
         auto* box = source_box(item);
         if (loose_actor_path(source, RC::to_utf8_string(state.world_path)).empty() ||
             !silverfish::content_paths::item_class(std::string_view{class_path})) return nullptr;
-        if (const auto existing = state.sources.find(source); existing != state.sources.end())
+        const auto existing = state.sources.find(source);
+        if (existing != state.sources.end())
         {
-            auto& entry = existing->second;
-            return entry.actor.Get() == item && entry.box.Get() == box && entry.class_path == class_path &&
-                entry.quest == quest_name ? &entry : nullptr;
+            const auto& entry = existing->second;
+            if (entry.class_path != class_path || entry.quest != quest_name) return nullptr;
+            if (entry.actor.Get() == item) return entry.box.Get() == box ? &existing->second : nullptr;
+            // A reload can replace a streamed level instance within the same visit.
+            if (!source.contains('|') || resident_quest_identity(world, entry)) return nullptr;
         }
-        if (state.sources.size() >= resident_authored_quest_candidates)
+        else if (state.sources.size() >= resident_authored_quest_candidates)
         {
             state.overflow = true;
             return nullptr;
         }
-        auto* actor = static_cast<U::AActor*>(item);
         const auto pose = read_drop_pose(actor);
         if (!finite_drop_pose(pose)) return nullptr;
-        return &state.sources.emplace(source, ResidentAuthoredQuestActor{item, box, class_path,
-            quest_name, pose, {}, {}, hidden_drop(actor), actor->GetActorEnableCollision()}).first->second;
+        const auto claim = resident_streamed_claims.retired.find(source);
+        const bool retired = (existing != state.sources.end() && existing->second.retired) ||
+            (resident_streamed_claims.world.Get() == world && claim != resident_streamed_claims.retired.end() &&
+                claim->second.class_path == class_path);
+        auto& entry = state.sources.insert_or_assign(source, ResidentAuthoredQuestActor{item, box, class_path,
+            quest_name, pose, {}, {}, hidden_drop(actor), actor->GetActorEnableCollision(), false, retired}).first->second;
+        state.next_sample = {};
+        return &entry;
     }
 
     bool active_resident_authored_quest(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
     {
-        return !entry.retired && resident_quest_identity(world, entry) && role(entry.actor.Get()) == 3 &&
-            silverfish::native_quest_rewards::active_dead_drop(resident_authored_quests.save.Get(), entry.actor.Get());
+        auto* actor = U::Cast<U::AActor>(entry.actor.Get());
+        return !entry.retired && actor && resident_quest_identity(world, entry, true) && role(actor) == 3 &&
+            silverfish::native_quest_rewards::active_dead_drop(resident_authored_quests.save.Get(), actor);
     }
 
     ResidentAuthoredQuestActor* current_resident_authored_quest(U::UWorld* world, const ResidentSource& binding)
@@ -1612,9 +1630,11 @@ namespace
             auto* container = find<U::UClass>(quest_container_class);
             // An unloaded class has no loaded instances. Exact view requests can bind later through the level index.
             if (container)
-                U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(container, [&](U::UObjectBase* object) {
-                    auto* item = static_cast<U::UObject*>(object);
-                    if (!live(item) || item->GetOuterPrivate() != level || !item->HasAnyFlags(U::RF_WasLoaded)) return;
+                U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(container, [&](U::UObjectBase* candidate) {
+                    auto* item = static_cast<U::UObject*>(candidate);
+                    if (!live(item) || !item->HasAnyFlags(U::RF_WasLoaded)) return;
+                    auto* owner = item->GetOuterPrivate();
+                    if (owner != level && (!live(owner) || object(owner, STR("OwningWorld")) != world)) return;
                     auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
                     if (!quest || quest->GetPropertyValueInContainer(item).IsNone()) return;
                     if (state.candidates.size() < resident_authored_quest_candidates) state.candidates.emplace_back(item);
@@ -1627,8 +1647,9 @@ namespace
         while (state.next_candidate < limit)
         {
             auto* item = state.candidates[state.next_candidate++].Get();
-            if (auto* entry = bind_resident_authored_quest(world, item); entry && !state.seat.host && !entry->projected &&
-                !resident_retired(item)) (void)hide_resident_authored_quest(world, *entry);
+            if (auto* entry = bind_resident_authored_quest(world, item); entry &&
+                (entry->retired || (!state.seat.host && !entry->projected)) && !resident_retired(item))
+                (void)hide_resident_authored_quest(world, *entry);
             if (Clock::now() >= cutoff) break;
         }
     }
@@ -1658,7 +1679,7 @@ namespace
         if (!state.seat.profile || !function || (function->GetFName() != ping && function->GetFName() != begin_play) ||
             !ready() || !live(item) || !item->HasAnyFlags(U::RF_WasLoaded)) return;
         auto* world = U::Cast<U::UWorld>(state.seat.world.Get());
-        if (!world || item->GetOuterPrivate() != object(world, STR("PersistentLevel")) || !quest_placement_id(item) ||
+        if (!world || !quest_placement_id(item) ||
             !resident_authored_quest_scope(world, state.seat.pawn.Get(), state.seat.host) ||
             item->GetClassPrivate()->GetFunctionByNameInChain(function->GetFName()) != function) return;
         auto* entry = bind_resident_authored_quest(world, item);
@@ -1690,7 +1711,14 @@ namespace
     {
         if (resident_respawn_mode(actor) != 1)
         {
-            if (!retire_resident_actor(world, actor, visible_level)) return false;
+            if (resident_authored_quests.seat.world.Get() == world &&
+                resident_authored_quest_id(world, actor, visible_level))
+            {
+                auto* entry = bind_resident_authored_quest(world, actor);
+                if (!entry || !hide_resident_authored_quest(world, *entry)) return false;
+                entry->retired = true;
+            }
+            else if (!retire_resident_actor(world, actor, visible_level)) return false;
             claim.permanent = true;
             return true;
         }
@@ -4443,24 +4471,29 @@ namespace silverfish::native_authored_pickup
         if (!ready() || !quest_placement_enabled() || !resident_authored_quest_scope(world, pawn, host) ||
             state.visit != visit) return "native_quest_placement_scope_changed";
         const auto path = loose_actor_path(source, RC::to_utf8_string(state.world_path));
-        if (path.empty() || source != path || !silverfish::content_paths::item_class(class_path) ||
+        if (path.empty() || !silverfish::content_paths::item_class(class_path) ||
             !silverfish::content_paths::quest_id(quest)) return "native_quest_placement_identity_unqualified";
         if (pose && (host || !valid_drop_pose(*pose))) return "native_quest_placement_transform_unqualified";
         if (!U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable())
             return "native_quest_placement_actor_pending";
-        auto* item = lookup_resident_persistent_actor(world, path);
+        auto* item = source.contains('|') ? silverfish::native_zone::find_streamed_level_actor(world, path, pose != nullptr)
+                                         : lookup_resident_persistent_actor(world, path);
         if (!live(item)) return "native_quest_placement_actor_pending";
-        if (RC::to_utf8_string(item->GetPathName()) != source ||
+        if (RC::to_utf8_string(item->GetPathName()) != path ||
             RC::to_utf8_string(item->GetClassPrivate()->GetPathName()) != class_path)
             return "native_quest_placement_identity_unqualified";
-        const auto id = resident_authored_quest_id(world, item);
+        const auto id = resident_authored_quest_id(world, item, pose != nullptr);
         if (!id || RC::to_utf8_string(id->ToString()) != quest) return "native_quest_placement_identity_unqualified";
         auto* entry = bind_resident_authored_quest(world, item);
         if (!entry) return "native_quest_placement_capacity_unavailable";
         if (!pose)
         {
+            const bool streamed_claim = host && source.contains('|');
+            if (streamed_claim && !track_resident_streamed_claim(world, source, class_path, false))
+                return "native_quest_placement_capacity_unavailable";
             if (!hide_resident_authored_quest(world, *entry)) return "native_quest_placement_view_unverified";
             if (!host) return "cleared";
+            if (streamed_claim) (void)track_resident_streamed_claim(world, source, class_path, true);
             entry->retired = true;
             state.rows.clear();
             state.next_sample = {};
@@ -5143,18 +5176,28 @@ namespace silverfish::native_authored_pickup
             }, {false, true, STR("SilverfishCoopNative"), STR("Release the placed pickup map-load scope")});
         callbacks[7] = Hook::RegisterBeginPlayPostCallback(
             [](Iteration&, U::AActor* actor) {
-                if (!ready() || (pending_streamed_respawns.empty() && resident_streamed_claims.retired.empty())) return;
+                auto& quests = resident_authored_quests;
+                const bool ordinary = !pending_streamed_respawns.empty() || !resident_streamed_claims.retired.empty();
+                if (!ready() || (!ordinary && !quests.seat.profile) || !live(actor) ||
+                    !actor->HasAnyFlags(U::RF_WasLoaded) || (!ordinary && !quest_placement_id(actor))) return;
+                auto* level = actor->GetLevel();
+                auto* world = U::Cast<U::UWorld>(object(level, STR("OwningWorld")));
+                if (!live(world) || level == object(world, STR("PersistentLevel"))) return;
+                if (quests.seat.world.Get() == world && quest_placement_id(actor) &&
+                    resident_authored_quest_scope(world, quests.seat.pawn.Get(), quests.seat.host))
+                {
+                    if (auto* entry = bind_resident_authored_quest(world, actor); entry &&
+                        (entry->retired || (!quests.seat.host && !entry->projected)) && !resident_retired(actor))
+                        (void)hide_resident_authored_quest(world, *entry);
+                }
+                if (pending_streamed_respawns.empty() && resident_streamed_claims.retired.empty()) return;
                 bool timed = false;
                 if (const auto pending = pending_streamed_respawns.find(actor); pending != pending_streamed_respawns.end())
                 {
                     timed = pending->second.Get() == actor;
                     pending_streamed_respawns.erase(pending);
                 }
-                if ((!timed && resident_streamed_claims.retired.empty()) ||
-                    !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return;
-                auto* level = actor->GetLevel();
-                auto* world = U::Cast<U::UWorld>(object(level, STR("OwningWorld")));
-                if (!live(world) || level == object(world, STR("PersistentLevel"))) return;
+                if ((!timed && resident_streamed_claims.retired.empty()) || !live(actor)) return;
                 if (resident_streamed_claims.world.Get() == world && !resident_streamed_claims.retired.empty())
                     reapply_resident_streamed_claim(world, actor,
                         loose_source_key(actor->GetPathName(), world->GetPathName(), true));
