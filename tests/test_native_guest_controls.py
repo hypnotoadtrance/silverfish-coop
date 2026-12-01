@@ -96,12 +96,15 @@ class ResidentGuestSprintTests(unittest.IsolatedAsyncioTestCase):
         character = str(uuid.uuid4())
         local_pawn, guest_pawn = "Player_FP_C Host", "Player_FP_C TestGuest"
         area = "/Game/Maps/Test"
-        host = SimpleNamespace(
-            resident_native_host=True, guest_sprints={character: (epoch, guest_pawn, True, time.monotonic() + 1.5)},
-            applied_guest_sprints=None, zone_epoch=epoch,
-            last_game={"state": "hosting", "map": area, "save_scope": scope, "pawns": {"local": {"name": local_pawn}}},
-            native_recipients=lambda: {character: {"connected": True, "pawn": guest_pawn}},
-        )
+        host = service.Host.__new__(service.Host)
+        host.guest_sprints = {character: (epoch, "lease", guest_pawn, True, time.monotonic() + 1.5)}
+        host.guest_motion_sprints = {}
+        host.applied_guest_sprints, host.zone_epoch = None, epoch
+        host.stopping = host.transitioning = False
+        host.last_game = {runtime.NATIVE_RESIDENT_HOST_STATUS: True, "state": "hosting", "map": area,
+                          "save_scope": scope, "pawns": {"local": {"name": local_pawn}}}
+        host.native_recipients = lambda: {character: {"connected": True, "pawn": guest_pawn}}
+        host.guest_lease_ids = lambda: {character: "lease"}
         dispatch = Mock(side_effect=[False, True, True, True])
         bridge = SimpleNamespace(command=AsyncMock(), local_bridge=SimpleNamespace(publish_guest_sprints=dispatch))
         await service.Host.project_guest_sprints(host, bridge)
@@ -110,11 +113,11 @@ class ResidentGuestSprintTests(unittest.IsolatedAsyncioTestCase):
         await service.Host.project_guest_sprints(host, bridge)
         self.assertEqual(dispatch.call_count, 2)
 
-        host.guest_sprints[character] = (epoch, guest_pawn, True, time.monotonic() - 1)
+        host.guest_sprints[character] = (epoch, "lease", guest_pawn, True, time.monotonic() - 1)
         await service.Host.project_guest_sprints(host, bridge)
         host.zone_epoch = "3" * 32
         host.last_game["pawns"]["local"]["name"] = "Player_FP_C NewHost"
-        host.guest_sprints[character] = (epoch, guest_pawn, True, time.monotonic() + 1.5)
+        host.guest_sprints[character] = (epoch, "lease", guest_pawn, True, time.monotonic() + 1.5)
         await service.Host.project_guest_sprints(host, bridge)
         self.assertEqual(dispatch.call_args_list, [
             call((scope, area, local_pawn, character, guest_pawn, "1")),
@@ -123,6 +126,42 @@ class ResidentGuestSprintTests(unittest.IsolatedAsyncioTestCase):
             call((scope, area, "Player_FP_C NewHost")),
         ])
         bridge.command.assert_not_called()
+
+    def test_pose_sprint_precedes_delayed_snapshot_and_expires_with_admission(self):
+        epoch, scope = "1" * 32, "2" * 32
+        character, local_pawn, guest_pawn, lease = str(uuid.uuid4()), "local", "guest", "first"
+        area = "/Game/Maps/Test"
+        host = service.Host.__new__(service.Host)
+        host.guest_sprints, host.guest_motion_sprints = {}, {}
+        host.applied_guest_sprints, host.zone_epoch = None, epoch
+        host.stopping = host.transitioning = False
+        host.last_game = {"state": "hosting", "map": area, "save_scope": scope,
+                          "pawns": {"local": {"name": local_pawn}}}
+        host.native_recipients = lambda: {character: {"connected": True, "pawn": guest_pawn}}
+        host.guest_lease_ids = Mock(return_value={character: lease})
+        mailbox = Mock()
+
+        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, True, 20.0)
+        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, True, 20.2)
+        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, False, 20.3)
+        host.guest_sprints[character] = (epoch, lease, guest_pawn, True, 21.9)
+        host.project_resident_guest_sprints(mailbox, 20.4)
+        self.assertEqual(mailbox.publish_guest_sprints.call_args_list, [
+            call((scope, area, local_pawn, character, guest_pawn, "1")),
+            call((scope, area, local_pawn, character, guest_pawn, "0")),
+        ])
+
+        host.project_resident_guest_sprints(mailbox, 21.85)
+        mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn))
+        host.guest_sprints[character] = (epoch, lease, guest_pawn, True, 23.5)
+        host.project_resident_guest_sprints(mailbox, 22.0)
+        mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn, character, guest_pawn, "1"))
+        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, True, 22.1)
+        host.guest_lease_ids.return_value = {character: "new"}
+        host.project_resident_guest_sprints(mailbox, 22.2)
+        mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn))
+        self.assertFalse(host.guest_motion_sprints)
+        self.assertFalse(host.guest_sprints)
 
     def test_sprint_mailbox_uses_utf8_tab_fields(self):
         local = LocalBridge.__new__(LocalBridge)

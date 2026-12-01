@@ -45,7 +45,7 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
                                last_seen=time.monotonic(), native_recipients=lambda: {"character": member},
                                guest_lease_ids=lambda: {"character": "lease"},
                                authenticated_guest=lambda name: ("guest", "character") if name == "client" else None,
-                               guest_leave_pending=lambda _: False)
+                               guest_leave_pending=lambda _: False, report_guest_motion_sprint=Mock())
         mailbox = Mock()
         mailbox.take_avatar_pose.return_value = None
         transport = Mock()
@@ -61,7 +61,7 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
             yield None
             handler("unknown", upload(EPOCH, 44, 32, 500, 0))
             handler("client", upload("c" * 32, 35, 32, 300, 0))
-            handler("client", upload(EPOCH, 3, 36, 150, -250, 500))
+            handler("client", upload(EPOCH, 3, 38, 150, -250, 500))
             handler("client", upload(EPOCH, 2, 32, 100, 0))
             yield None
             member["connected"] = False
@@ -72,8 +72,10 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(motion, "network_ticks", ticks):
             await motion.relay(host, SimpleNamespace(local_bridge=mailbox), transport)
         packets = [motion._download(call.args[0])[1] for call in transport.send_avatar_pose.call_args_list]
-        self.assertEqual(packets, [{27: (36, 150, -250, 500)}, {}])
-        self.assertIn(b"27|36|150|-250|500\n", mailbox.publish_avatar_poses.call_args_list[0].args[0])
+        self.assertEqual(packets, [{27: (38, 150, -250, 500)}, {}])
+        self.assertIn(b"27|38|150|-250|500\n", mailbox.publish_avatar_poses.call_args_list[0].args[0])
+        sprint, = host.report_guest_motion_sprint.call_args_list
+        self.assertEqual(sprint.args[:-1], (mailbox, "character", "lease", guest_pawn, True))
         self.assertIsNone(handler)
 
     async def test_guest_keeps_current_visit_and_does_not_apply_its_own_motion(self):

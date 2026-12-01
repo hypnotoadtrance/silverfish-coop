@@ -123,6 +123,7 @@ _NATIVE_REQUESTS_PER_PASS = 3
 _NATIVE_REQUEST_CAPACITY = 8
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
 _NATIVE_REQUEST_PASS_SECONDS = .025
+_GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
@@ -409,6 +410,7 @@ class Host:
         self.guest_avatar_visors = {}
         self.guest_flashlights = {}
         self.guest_sprints = {}
+        self.guest_motion_sprints = {}
         self.applied_guest_sprints = None
         self.native_zone_walls = native_zone_walls
         self.native_profile = native_profile
@@ -2826,36 +2828,69 @@ class Host:
             reply[native_map_preflight.CHALLENGE] = challenge
         return reply
 
+    def scoped_guest_sprints(self, reports, members, leases):
+        active = {}
+        for character, report in reports.items():
+            epoch, lease, pawn, _, _ = report
+            member = members.get(character)
+            if (epoch == self.zone_epoch and lease == leases.get(character)
+                    and member and member["connected"] and member["pawn"] == pawn):
+                active[character] = report
+        return active
+
+    def report_guest_motion_sprint(self, mailbox, character, lease, pawn, sprinting, now):
+        # The pose receiver has checked this packet's admitted owner, visit, and sequence.
+        state = (self.zone_epoch, lease, pawn, sprinting)
+        previous = self.guest_motion_sprints.get(character)
+        self.guest_motion_sprints[character] = (*state, now + _GUEST_SPRINT_REPORT_AGE)
+        if previous is None or previous[:4] != state or previous[4] <= now:
+            self.project_resident_guest_sprints(mailbox, now)
+
+    def project_resident_guest_sprints(self, mailbox, now):
+        if not (self.guest_sprints or self.guest_motion_sprints or self.applied_guest_sprints):
+            return
+        game = self.last_game
+        area, scope = game.get("map"), game.get("save_scope")
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        if (mailbox is None or self.transitioning or self.stopping or game.get("state") != "hosting"
+                or not area or not pawn or not native_guest_drop_record.valid_id(scope)):
+            return
+
+        members, leases = self.native_recipients(), self.guest_lease_ids()
+        self.guest_sprints = self.scoped_guest_sprints(self.guest_sprints, members, leases)
+        self.guest_sprints = {character: report for character, report in self.guest_sprints.items()
+                              if report[4] > now}
+        self.guest_motion_sprints = self.scoped_guest_sprints(self.guest_motion_sprints, members, leases)
+        active = self.guest_sprints.copy()
+        for character, report in self.guest_motion_sprints.items():
+            expires = report[4]
+            if expires > now:
+                active[character] = report
+            elif character in active and active[character][4] <= expires + _GUEST_SPRINT_REPORT_AGE:
+                # After the motion lease expires, require a fresh reliable report.
+                active.pop(character)
+
+        states = tuple(sorted((character, report[2], "1" if report[3] else "0")
+                              for character, report in active.items()))
+        receipt = (self.zone_epoch, scope, area, pawn, states)
+        if receipt != self.applied_guest_sprints:
+            arguments = tuple(value for state in states for value in state)
+            if mailbox.publish_guest_sprints((scope, area, pawn, *arguments)):
+                self.applied_guest_sprints = receipt
+
     async def project_guest_sprints(self, bridge):
+        now = time.monotonic()
+        if self.resident_native_host:
+            self.project_resident_guest_sprints(bridge.local_bridge, now)
+            return
         if not self.guest_sprints and self.applied_guest_sprints is None:
             return
-        now = time.monotonic()
         area = self.last_game.get("map")
         if not area or self.last_game.get("state") != "hosting":
             return
-        members = self.native_recipients()
-        active = {}
-        for character, record in self.guest_sprints.items():
-            epoch, pawn, sprinting, expires = record
-            member = members.get(character)
-            if epoch == self.zone_epoch and expires > now and member and member["connected"] and member["pawn"] == pawn:
-                active[character] = record
-        self.guest_sprints = active
-        if self.resident_native_host:
-            scope = self.last_game.get("save_scope")
-            pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
-            if not native_guest_drop_record.valid_id(scope) or not pawn or bridge.local_bridge is None:
-                return
-            states = tuple(sorted((character, record[1], "1" if record[2] else "0")
-                                  for character, record in active.items()))
-            receipt = (self.zone_epoch, scope, area, pawn, states)
-            if receipt != self.applied_guest_sprints:
-                arguments = tuple(value for state in states for value in state)
-                if bridge.local_bridge.publish_guest_sprints((scope, area, pawn, *arguments)):
-                    self.applied_guest_sprints = receipt
-            return
-
-        states = tuple(sorted((record[1], "1" if record[2] else "0") for record in active.values()))
+        reports = self.scoped_guest_sprints(self.guest_sprints, self.native_recipients(), self.guest_lease_ids())
+        self.guest_sprints = {character: report for character, report in reports.items() if report[4] > now}
+        states = tuple(sorted((report[2], "1" if report[3] else "0") for report in self.guest_sprints.values()))
         receipt = (self.zone_epoch, states)
         if receipt != self.applied_guest_sprints:
             arguments = tuple(value for state in states for value in state)
@@ -2928,12 +2963,11 @@ class Host:
                         native_player_avatar.guest_visor(self, character, member, request[native_player_avatar.GUEST_VISOR])
                     if native_flashlight.GUEST_SOURCE in request:
                         native_flashlight.receive_guest(self, character, member["pawn"], request[native_flashlight.GUEST_SOURCE])
-                    if type(request.get("sprinting")) is bool:
+                    if type(request.get("sprinting")) is bool and (lease := self.guest_lease_ids().get(character)):
                         prior = self.guest_sprints.get(character)
-                        self.guest_sprints[character] = (
-                            self.zone_epoch, member["pawn"], request["sprinting"], time.monotonic() + 1.5,
-                        )
-                        if self.resident_native_host and (not prior or prior[:3] != self.guest_sprints[character][:3]):
+                        state = (self.zone_epoch, lease, member["pawn"], request["sprinting"])
+                        self.guest_sprints[character] = (*state, time.monotonic() + _GUEST_SPRINT_REPORT_AGE)
+                        if self.resident_native_host and (prior is None or prior[:4] != state):
                             self.native_request_ready.set()
             world_start = request.get(native_guest_clock.WORLD_START) is True
             world_start_only = world_start and request.keys() == {"action", "zone_epoch", native_guest_clock.WORLD_START}

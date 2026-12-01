@@ -18,7 +18,7 @@ _MAX_AGE = .40
 _REFRESH = .20
 _ANGLE_STEP = 25
 _MOVEMENT_MASK = 127
-_AIRBORNE, _GROUNDED = 16, 32
+_SPRINTING, _AIRBORNE, _GROUNDED = 2, 16, 32
 
 
 def enabled(bridge):
@@ -136,7 +136,12 @@ async def relay(host, bridge, transport):
         prior = samples.get(character)
         if prior and prior[0] == owner and meta[1] <= prior[1]:
             return
-        samples[character] = owner, meta[1], sample, time.monotonic()
+        now = time.monotonic()
+        if now - host.last_seen >= 1.5:
+            return
+        samples[character] = owner, meta[1], sample, now
+        lease, pawn, _ = owner
+        host.report_guest_motion_sprint(mailbox, character, lease, pawn, bool(sample[0] & _SPRINTING), now)
 
     def allowed(guest):
         identity = host.authenticated_guest(guest)
