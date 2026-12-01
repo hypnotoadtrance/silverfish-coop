@@ -7,6 +7,7 @@ import time
 from . import (native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
 from .content_paths import actor_source_map, named_actor
+from .guest_weapon_profiles import AMMO_BY_PATH
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
 
@@ -86,15 +87,7 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
             raise ValueError("Invalid native stock shovel contact")
         return guid, *ground
     if action == RELOAD:
-        guid, ammo, *counts, stacks = body.split("|")
-        if (not valid_guid(guid) or len(counts) != 4
-                or any(not _RELOAD_COUNT.fullmatch(value) for value in counts)
-                or any(row.startswith(guid + ",") for row in stacks.split(";"))):
-            raise ValueError("Invalid stock reload result")
-        before, after, reserve_before, reserve_after = map(int, counts)
-        native_guest_weapon.reload_transfer(dict(transfer=f"same@{ammo}@{stacks}",
-            before=before, after=after, reserve_before=reserve_before, reserve_after=reserve_after))
-        return guid, ammo, before, after, reserve_before, reserve_after, stacks
+        return _parse_reload(body)
     if action == SHOT:
         guid, before, after = body.split("|")
         if (not valid_guid(guid) or not all(_ROUNDS.fullmatch(value) for value in (before, after))
@@ -122,6 +115,58 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         ordinals.add(index)
         contacts.append((index, *_parse_contact_geometry(geometry)))
     return shot, guid, tuple(contacts)
+
+
+def _parse_reload(body: str) -> tuple:
+    fields = body.split("|")
+    if len(fields) not in (7, 10):
+        raise ValueError("Invalid stock reload result")
+    guid, ammo, *details = fields
+    counts, stacks, switch = details[:4], details[4], details[5:]
+    if (not valid_guid(guid) or any(not _RELOAD_COUNT.fullmatch(value) for value in counts)
+            or any(row.startswith(guid + ",") for row in stacks.split(";"))):
+        raise ValueError("Invalid stock reload result")
+    before, after, reserve_before, reserve_after = map(int, counts)
+    if switch and before == after == 0:
+        if stacks != "-" or reserve_before != reserve_after or reserve_before >= 2**31:
+            raise ValueError("Invalid stock ammunition switch reserve")
+    else:
+        native_guest_weapon.reload_transfer(dict(transfer=f"same@{ammo}@{stacks}",
+            before=before, after=after, reserve_before=reserve_before, reserve_after=reserve_after))
+    if switch:
+        previous, loaded, returned = switch
+        if (before != 0 or ammo not in AMMO_BY_PATH or previous not in AMMO_BY_PATH or previous == ammo
+                or not _RELOAD_COUNT.fullmatch(loaded) or int(loaded) > 4096):
+            raise ValueError("Invalid previous ammunition")
+        used = {guid, *(row.partition(",")[0] for row in stacks.split(";"))}
+        _check_reload_credits(returned, int(loaded), used)
+    return guid, ammo, before, after, reserve_before, reserve_after, stacks, *switch
+
+
+def _check_reload_credits(returned: str, loaded: int, used: set[str]) -> None:
+    if returned == "-" and loaded == 0:
+        return
+    rows = returned.split(";")
+    if not 1 <= len(rows) <= 64:
+        raise ValueError("Invalid returned ammunition count")
+    total = 0
+    for row in rows:
+        guid, before, after, stock_row = row.split(",", 3)
+        if (not valid_guid(guid) or guid in used
+                or not all(_RELOAD_COUNT.fullmatch(value) for value in (before, after))):
+            raise ValueError("Invalid returned ammunition stack")
+        prior, current = int(before), int(after)
+        if not prior < current < 2**31:
+            raise ValueError("Invalid returned ammunition units")
+        if prior:
+            if stock_row != "-":
+                raise ValueError("Invalid returned ammunition merge")
+        elif not re.fullmatch(r"(?:[0-9A-F]{2}){2,1800}", stock_row):
+            raise ValueError("Invalid returned stock row")
+        total += current - prior
+        used.add(guid)
+    if total != loaded:
+        raise ValueError("Returned ammunition does not match the old magazine")
 
 
 def _parse_contact_geometry(body: str) -> tuple:

@@ -7221,6 +7221,26 @@ namespace
         return outcome;
     }
 
+    std::optional<std::size_t> read_reload_credits(std::string_view text,
+        std::span<silverfish::native_guest_item::ReloadAmmoCredit> credits)
+    {
+        if (text == "-") return 0;
+        for (std::size_t index = 0; index < credits.size(); ++index)
+        {
+            const auto separator = text.find(';');
+            const auto row = split_fixed_fields<4>(text.substr(0, separator), ',');
+            if (!row || (*row)[0].size() != 32) return {};
+            const auto before = title_number<int>((*row)[1]), after = title_number<int>((*row)[2]);
+            const auto data = (*row)[3];
+            if (!before || !after || *before < 0 || *after <= *before || (*before == 0) == (data == "-"))
+                return {};
+            credits[index] = {(*row)[0], *before, *after, data == "-" ? std::string_view{} : data};
+            if (separator == text.npos) return index + 1;
+            text.remove_prefix(separator + 1);
+        }
+        return {};
+    }
+
     ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, NativeCommand action, std::string_view visit,
         std::int64_t sequence, std::string_view operation, std::string_view body)
     {
@@ -7233,7 +7253,8 @@ namespace
         if (second == std::string_view::npos) return {"native_weapon_shot_payload"};
         const auto shot = action == NativeCommand::resident_weapon_shot ? split_fixed_fields<3>(body, '|') : std::nullopt;
         const auto reload = reloading ? split_fixed_fields<7>(body, '|') : std::nullopt;
-        if (!contact && !shot && !reload) return {"native_weapon_shot_payload"};
+        const auto switched = reloading && !reload ? split_fixed_fields<10>(body, '|') : std::nullopt;
+        if (!contact && !shot && !reload && !switched) return {"native_weapon_shot_payload"};
         const auto firing = contact ? unsigned_field(body.substr(0, first)) : std::optional{sequence};
         const auto guid = contact ? body.substr(first + 1, second - first - 1) : body.substr(0, first);
         if (!firing || *firing <= 0 || (contact && *firing >= sequence)) return {"native_weapon_shot_sequence"};
@@ -7260,16 +7281,23 @@ namespace
         std::string_view status;
         RC::Unreal::UClass* projectile{};
         int projectile_count{}, loaded{};
-        if (reload)
+        if (reloading)
         {
-            const auto before = title_number<int>((*reload)[2]), after = title_number<int>((*reload)[3]);
-            const auto reserve_before = title_number<int>((*reload)[4]), reserve_after = title_number<int>((*reload)[5]);
+            const auto fields = reload ? std::span<const std::string_view>{*reload}
+                                       : std::span<const std::string_view>{*switched};
+            const auto before = title_number<int>(fields[2]), after = title_number<int>(fields[3]);
+            const auto reserve_before = title_number<int>(fields[4]), reserve_after = title_number<int>(fields[5]);
+            const auto previous = switched ? title_number<int>(fields[8]) : std::optional{0};
             std::array<items::ReloadAmmoDebit, 64> stacks;
-            const auto count = read_reload_debits((*reload)[6], stacks);
-            if (!before || !after || !reserve_before || !reserve_after || !count)
+            std::array<items::ReloadAmmoCredit, 64> returned;
+            const auto count = switched && fields[6] == "-" ? std::optional<std::size_t>{0}
+                                                           : read_reload_debits(fields[6], stacks);
+            const auto credits = switched ? read_reload_credits(fields[9], returned) : std::optional<std::size_t>{0};
+            if (!before || !after || !reserve_before || !reserve_after || !count || !previous || !credits)
                 return {"native_weapon_reload_payload"};
-            status = items::apply_detached_reload(guest.pawn, guest.save, {guid, (*reload)[1], *before, *after,
-                *reserve_before, *reserve_after, std::span{stacks.data(), *count}});
+            status = items::apply_detached_reload(guest.pawn, guest.save, {guid, fields[1], *before, *after,
+                *reserve_before, *reserve_after, std::span{stacks.data(), *count},
+                switched ? fields[7] : std::string_view{}, *previous, std::span{returned.data(), *credits}});
             loaded = *after;
         }
         else

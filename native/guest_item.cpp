@@ -5983,18 +5983,37 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
 
 namespace
 {
+    struct ReloadReserve
+    {
+        std::int32_t units{};
+        std::vector<ReserveStack> stacks;
+    };
+
     struct LocalReload
     {
-        Unreal::FWeakObjectPtr pawn, save, receiver, ammo;
+        Unreal::FWeakObjectPtr pawn, save, receiver, ammo, selected;
         std::string guid;
-        int loaded{}, capacity{}, reserve{};
-        std::vector<ReserveStack> stacks;
+        int loaded{}, capacity{};
+        ReloadReserve reserve, alternate;
     };
 
     thread_local LocalReload local_reload;
 
+    bool capture_reload_reserve(const Context& context, const Inventory& inventory, Unreal::UClass* ammo,
+        ReloadReserve& sample)
+    {
+        AmmoStackSchema schema;
+        if (!schema.read(ammo, inventory) || !snapshot_reserve(context, inventory, ammo, sample.stacks, sample.units))
+            return false;
+        Unreal::FScriptArrayHelper rows(inventory.backpack,
+            inventory.backpack->ContainerPtrToValuePtr<void>(context.save));
+        return std::ranges::all_of(sample.stacks, [&](const ReserveStack& stack) {
+            return schema.qualifies(stack.units) && schema.totals_match(rows.GetRawPtr(stack.index), stack.units);
+        });
+    }
+
     std::optional<LocalReload> capture_local_reload(Unreal::UObject* pawn, Unreal::UObject* save,
-        std::string_view guid, bool starting)
+        std::string_view guid, Inventory& inventory, Unreal::UClass* alternate, bool starting)
     {
         Context context;
         if (!Unreal::IsInGameThreadRaw() || !parse_guid(guid, context.guid) ||
@@ -6002,38 +6021,111 @@ namespace
         auto* receiver = object(pawn, STR("EquipedItem"));
         if (!live(receiver) || !resident_projectile(receiver)) return {};
         context.weapon = qualified_weapon(receiver->GetClassPrivate());
-        Inventory inventory;
         if (!context.weapon || !locate(context, inventory).empty() || !inventory.item ||
             equipped(context, inventory) != receiver) return {};
         auto* ammo = mounted_ammo(receiver);
         auto* rounds = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
         auto* capacity = field<Unreal::FIntProperty>(receiver, STR("MagSize"));
-        AmmoStackSchema schema;
-        if (!live(ammo) || !rounds || !capacity || !schema.read(ammo, inventory) ||
-            !mounted_payload_matches(receiver, inventory)) return {};
+        if (!live(ammo) || !rounds || !capacity || !mounted_payload_matches(receiver, inventory)) return {};
 
         const auto loaded = rounds->GetPropertyValueInContainer(receiver);
         const auto size = capacity->GetPropertyValueInContainer(receiver);
         if (size < 1 || size > 4096 || loaded < 0 || loaded > size ||
             inventory.ammo->GetPropertyValueInContainer(inventory.item) != loaded) return {};
-        LocalReload sample{pawn, save, receiver, ammo, std::string{guid}, loaded, size};
-        if (!snapshot_reserve(context, inventory, ammo, sample.stacks, sample.reserve)) return {};
-        Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(save));
-        if (!std::ranges::all_of(sample.stacks, [&](const ReserveStack& stack) {
-                return schema.qualifies(stack.units) && schema.totals_match(rows.GetRawPtr(stack.index), stack.units);
-            })) return {};
+        LocalReload sample{pawn, save, receiver, ammo, {}, std::string{guid}, loaded, size};
+        if (!capture_reload_reserve(context, inventory, ammo, sample.reserve)) return {};
+        if (alternate && alternate != ammo)
+        {
+            if (starting)
+            {
+                auto* selected = alternate;
+                const auto* round = selectable_round(RC::to_utf8_string(alternate->GetPathName()),
+                    stock_magazine(context.weapon), stock_bolt(context.weapon) != nullptr, selected);
+                if (!round || selected != alternate || !resident_direct_round(find<Unreal::UClass>(round->projectile)))
+                    return {};
+                auto* payload = field<Unreal::FStructProperty>(inventory.type->GetStruct().Get(), payload_name);
+                if (!weapon_data(payload, inventory.item).data) return {};
+            }
+            if (!capture_reload_reserve(context, inventory, alternate, sample.alternate)) return {};
+        }
         return sample;
+    }
+
+    std::string observed_reload_debits(const ReloadReserve& before, const ReloadReserve& after)
+    {
+        if (before.units == after.units) return "-";
+        auto remaining = after.stacks.begin();
+        auto debits = before.stacks;
+        for (auto& stack : debits)
+        {
+            if (remaining == after.stacks.end() || remaining->guid != stack.guid)
+                stack.debit = stack.units;
+            else
+            {
+                if (remaining->units > stack.units) return {};
+                stack.debit = stack.units - remaining->units;
+                ++remaining;
+            }
+        }
+        return remaining == after.stacks.end() ? reload_debit_rows(debits) : std::string{};
+    }
+
+    std::string observed_reload_credits(Unreal::UObject* save, const Inventory& inventory,
+        const ReloadReserve& before, const ReloadReserve& after, int returned)
+    {
+        if (after.units - before.units != returned) return {};
+        auto previous = before.stacks.begin();
+        std::string result;
+        Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(save));
+        std::size_t changes{};
+        for (const auto& stack : after.stacks)
+        {
+            int count{};
+            if (previous != before.stacks.end() && previous->guid == stack.guid)
+            {
+                count = previous++->units;
+                if (count > stack.units) return {};
+                if (count == stack.units) continue;
+            }
+            if (++changes > max_reload_debits) return {};
+            if (!result.empty()) result.push_back(';');
+            const auto& [a, b, c, d] = stack.guid;
+            result.append(std::format("{:08X}{:08X}{:08X}{:08X},{},{},", a, b, c, d, count, stack.units));
+            if (count)
+                result.push_back('-');
+            else
+            {
+                const auto row = silverfish::loot_escrow::export_stock_inventory_row(save, inventory.type,
+                    rows.GetRawPtr(stack.index));
+                if (!row || row->text.size() > max_container_row_text) return {};
+                for (const unsigned char byte : row->text)
+                {
+                    result.push_back(bootstrap_character_hex[byte >> 4]);
+                    result.push_back(bootstrap_character_hex[byte & 15]);
+                }
+            }
+            if (result.size() > silverfish::native_guest_item::resident_reload_body_limit) return {};
+        }
+        if (previous != before.stacks.end()) return {};
+        return result.empty() ? "-" : std::move(result);
     }
 }
 
 bool silverfish::native_guest_item::begin_local_reload(
-    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid)
+    Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, Unreal::UClass* selected)
 {
-    local_reload = {};
-    auto before = capture_local_reload(pawn, save, guid, true);
-    if (!before || !before->reserve || before->loaded == before->capacity ||
-        std::min(before->stacks.size(), static_cast<std::size_t>(before->capacity - before->loaded)) > max_reload_debits)
-        return false;
+    Inventory inventory;
+    auto before = capture_local_reload(pawn, save, guid, inventory, selected, true);
+    if (!before) return false;
+    const auto slots = selected ? before->capacity : before->capacity - before->loaded;
+    const auto& reserve = selected ? before->alternate : before->reserve;
+    if (!reserve.units || slots <= 0 ||
+        std::min(reserve.stacks.size(), static_cast<std::size_t>(slots)) > max_reload_debits) return false;
+    if (selected)
+    {
+        if (before->loaded > static_cast<int>(max_reload_debits)) return false;
+        before->selected = selected;
+    }
     local_reload = std::move(*before);
     return true;
 }
@@ -6045,30 +6137,31 @@ std::string silverfish::native_guest_item::read_local_reload(Unreal::UObject* pa
     auto* ammo = Unreal::Cast<Unreal::UClass>(before.ammo.Get());
     if (!pawn || !save || before.pawn.Get() != pawn || before.save.Get() != save ||
         !receiver || !ammo || object(pawn, STR("EquipedItem")) != receiver) return {};
+    auto* selected = Unreal::Cast<Unreal::UClass>(before.selected.Get());
+    const auto* expected = selected ? selected : ammo;
+    if (mounted_ammo(receiver) != expected) return {};
     auto* count = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
-    if (!count || count->GetPropertyValueInContainer(receiver) <= before.loaded) return {};
-    auto after = capture_local_reload(pawn, save, before.guid, false);
-    if (!after || after->ammo.Get() != ammo || after->receiver.Get() != receiver ||
-        after->loaded <= before.loaded || after->loaded - before.loaded != before.reserve - after->reserve) return {};
+    if (!count || (!selected && count->GetPropertyValueInContainer(receiver) <= before.loaded)) return {};
+    Inventory inventory;
+    auto after = capture_local_reload(pawn, save, before.guid, inventory, selected ? ammo : nullptr, false);
+    const auto loaded = selected ? 0 : before.loaded;
+    const auto& reserve = selected ? before.alternate : before.reserve;
+    if (!after || after->ammo.Get() != expected || after->receiver.Get() != receiver ||
+        after->loaded < loaded || after->loaded - loaded != reserve.units - after->reserve.units) return {};
 
-    auto remaining = after->stacks.begin();
-    auto debits = before.stacks;
-    for (auto& stack : debits)
-    {
-        if (remaining == after->stacks.end() || remaining->guid != stack.guid)
-            stack.debit = stack.units;
-        else
-        {
-            if (remaining->units > stack.units) return {};
-            stack.debit = stack.units - remaining->units;
-            ++remaining;
-        }
-    }
-    if (remaining != after->stacks.end()) return {};
-    const auto rows = reload_debit_rows(debits);
+    const auto rows = observed_reload_debits(reserve, after->reserve);
     if (rows.empty()) return {};
-    auto body = std::format("{}|{}|{}|{}|{}|{}|{}", before.guid, RC::to_utf8_string(ammo->GetPathName()), before.loaded,
-        after->loaded, before.reserve, after->reserve, rows);
+    auto body = std::format("{}|{}|{}|{}|{}|{}|{}", before.guid, RC::to_utf8_string(expected->GetPathName()), loaded,
+        after->loaded, reserve.units, after->reserve.units, rows);
+    if (selected)
+    {
+        auto credits = observed_reload_credits(save, inventory, before.reserve, after->alternate, before.loaded);
+        if (credits.empty()) return {};
+        body.append(std::format("|{}|{}|{}", RC::to_utf8_string(ammo->GetPathName()), before.loaded, credits));
+        // The change of type and ejection can precede the stock refill. Publish
+        // them immediately so a holster or interruption cannot lose the result.
+        after->alternate = {};
+    }
     if (body.size() > resident_reload_body_limit) return {};
     local_reload = std::move(*after);
     return body;
@@ -6079,13 +6172,57 @@ void silverfish::native_guest_item::clear_local_reload()
     local_reload = {};
 }
 
+namespace
+{
+    bool stage_reload_credits(const Context& context, const Inventory& inventory, Unreal::FScriptArrayHelper& staged,
+        Unreal::UClass* ammo, std::span<const silverfish::native_guest_item::ReloadAmmoCredit> credits, int returned)
+    {
+        AmmoStackSchema schema;
+        if (credits.size() > max_reload_debits || !schema.read(ammo, inventory)) return false;
+        std::set<Guid> used;
+        std::int64_t added{};
+        for (const auto& credit : credits)
+        {
+            auto key = context;
+            if (!parse_guid(credit.guid, key.guid) || !used.insert(key.guid).second || credit.before < 0 ||
+                credit.after <= credit.before || !schema.qualifies(credit.after)) return false;
+            Inventory prior;
+            if (!locate(key, prior).empty()) return false;
+            if (credit.before > 0)
+            {
+                if (!credit.row.empty() || prior.backpack_index < 0 || inventory.row_class(prior.item) != ammo ||
+                    inventory.ammo->GetPropertyValueInContainer(prior.item) != credit.before ||
+                    !schema.totals_match(prior.item, credit.before)) return false;
+                auto* row = staged.GetRawPtr(prior.backpack_index);
+                inventory.ammo->SetPropertyValueInContainer(row, credit.after);
+                schema.set_totals(row, credit.after);
+            }
+            else
+            {
+                if (prior.item) return false;
+                const auto text = decode_container_row(credit.row);
+                auto* row = staged.GetRawPtr(staged.AddValue());
+                if (!import_bootstrap_row(context, inventory, row, key.guid, ammo, text) ||
+                    inventory.ammo->GetPropertyValueInContainer(row) != credit.after ||
+                    !schema.totals_match(row, credit.after)) return false;
+            }
+            added += credit.after - credit.before;
+        }
+        return added == returned;
+    }
+}
+
 std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UObject* pawn, Unreal::UObject* save,
     const ReloadTransfer& reload)
 {
+    const bool switched = !reload.previous_ammo.empty();
     if (!Unreal::IsInGameThreadRaw() || reload.rounds_before < 0 || reload.rounds_after > 4096 ||
-        reload.rounds_after <= reload.rounds_before || reload.reserve_after < 0 ||
-        reload.reserve_after >= reload.reserve_before ||
-        reload.reserve_before - reload.reserve_after != reload.rounds_after - reload.rounds_before)
+        reload.rounds_after < reload.rounds_before || reload.reserve_after < 0 ||
+        reload.reserve_after > reload.reserve_before ||
+        reload.reserve_before - reload.reserve_after != reload.rounds_after - reload.rounds_before ||
+        (switched ? reload.rounds_before != 0 || reload.previous_rounds < 0 || reload.previous_rounds > 4096 ||
+                     reload.previous_ammo == reload.ammo_class
+                  : reload.rounds_after == reload.rounds_before || !reload.returned.empty()))
         return "native_weapon_reload_payload";
 
     Context context;
@@ -6098,23 +6235,31 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
     if (!context.weapon) return "native_weapon_reload_receiver_unavailable";
     int births{};
     const auto* round = resident_direct_round(resident_saved_projectile(context, inventory, births));
-    auto* ammo = round ? find<Unreal::UClass>(round->item) : nullptr;
+    auto* old_ammo = round ? find<Unreal::UClass>(round->item) : nullptr;
+    auto* ammo = old_ammo;
+    const auto* selected = switched ? selectable_round(reload.ammo_class, stock_magazine(context.weapon),
+        stock_bolt(context.weapon) != nullptr, ammo) : round;
+    const auto old_loaded = switched ? reload.previous_rounds : reload.rounds_before;
     auto* receiver = equipped(context, inventory);
     auto* rounds = field<Unreal::FIntProperty>(receiver, STR("Ammo"));
     auto* defaults = context.weapon->GetClassDefaultObject().Get();
-    auto* capacity = field<Unreal::FIntProperty>(receiver ? receiver : defaults, STR("MagSize"));
+    auto* magazine = receiver ? receiver : defaults;
+    auto* capacity = field<Unreal::FIntProperty>(magazine, STR("MagSize"));
     AmmoStackSchema stack_schema;
-    if (!ammo || RC::to_utf8_string(ammo->GetPathName()) != reload.ammo_class || !stack_schema.read(ammo, inventory) ||
-        !capacity || reload.rounds_after > capacity->GetPropertyValueInContainer(receiver ? receiver : defaults) ||
-        inventory.ammo->GetPropertyValueInContainer(inventory.item) != reload.rounds_before ||
-        (receiver && (!rounds || rounds->GetPropertyValueInContainer(receiver) != reload.rounds_before ||
-            mounted_ammo(receiver) != ammo || !mounted_payload_matches(receiver, inventory))))
+    if (!old_ammo || RC::to_utf8_string(old_ammo->GetPathName()) != (switched ? reload.previous_ammo : reload.ammo_class) ||
+        !selected || !resident_direct_round(find<Unreal::UClass>(selected->projectile)) || !stack_schema.read(ammo, inventory) ||
+        !capacity || std::max(old_loaded, reload.rounds_after) > capacity->GetPropertyValueInContainer(magazine) ||
+        inventory.ammo->GetPropertyValueInContainer(inventory.item) != old_loaded ||
+        (receiver && (!rounds || rounds->GetPropertyValueInContainer(receiver) != old_loaded ||
+            mounted_ammo(receiver) != old_ammo || !mounted_payload_matches(receiver, inventory))))
         return "native_weapon_reload_magazine_changed";
 
     std::vector<ReserveStack> stacks;
     int reserve{};
-    if (!snapshot_reserve(context, inventory, ammo, stacks, reserve) || reserve != reload.reserve_before ||
-        !match_reload_debits(stacks, stack_schema, reload.stacks, reserve - reload.reserve_after))
+    if (!snapshot_reserve(context, inventory, ammo, stacks, reserve) || reserve != reload.reserve_before)
+        return "native_weapon_reload_reserve_changed";
+    const auto debit = reserve - reload.reserve_after;
+    if (debit ? !match_reload_debits(stacks, stack_schema, reload.stacks, debit) : !reload.stacks.empty())
         return "native_weapon_reload_reserve_changed";
 
     // Check both stores before publishing their changes. There are no stock
@@ -6127,18 +6272,69 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
     inventory.backpack->CopyCompleteValue(previous.get(), bag);
     inventory.backpack->CopyCompleteValue(staged.get(), bag);
     Unreal::FScriptArrayHelper staged_rows(inventory.backpack, staged.get());
+    if (switched && !stage_reload_credits(context, inventory, staged_rows, old_ammo, reload.returned, old_loaded))
+        return "native_weapon_reload_return_changed";
     apply_reload_debits(staged_rows, inventory, stack_schema, stacks);
-    const auto commit = [&](const void* backpack, int value) {
+    if (staged_rows.Num() > max_inventory) return "native_weapon_reload_reserve_unavailable";
+
+    auto* type = switched ? field<Unreal::FStructProperty>(inventory.type->GetStruct().Get(), payload_name) : nullptr;
+    auto* receiver_data = type ? field<Unreal::FStructProperty>(receiver, STR("DataStruct")) : nullptr;
+    auto* receiver_round = type ? field<Unreal::FStructProperty>(receiver, STR("AmmoType")) : nullptr;
+    const Value old_item(type ? inventory.type->AllocateAndInitializeValue() : nullptr, {inventory.type});
+    const Value new_item(type ? inventory.type->AllocateAndInitializeValue() : nullptr, {inventory.type});
+    const Value old_round(receiver_round ? receiver_round->AllocateAndInitializeValue() : nullptr, {receiver_round});
+    const void* new_round{};
+    if (switched)
+    {
+        auto* table = stock_ammo_table();
+        const Unreal::FName name{selected->row, Unreal::FNAME_Find};
+        auto* defaults_ammo = ammo->GetClassDefaultObject().Get();
+        auto* defaults_handle = field<Unreal::FStructProperty>(defaults_ammo, STR("AmmoType"));
+        if (!type || !old_item || !new_item || !table || name.IsNone() || !defaults_handle)
+            return "native_weapon_reload_switch_schema";
+        inventory.type->CopyCompleteValue(old_item.get(), inventory.item);
+        inventory.type->CopyCompleteValue(new_item.get(), inventory.item);
+        const auto loaded = weapon_data(type, new_item.get());
+        auto* handle = field<Unreal::FStructProperty>(loaded.type, STR("AmmoType_2_039B4A454BFB079ACA16C3836A743543"));
+        if (!handle || handle->GetStruct().Get() != defaults_handle->GetStruct().Get())
+            return "native_weapon_reload_switch_schema";
+        handle->CopyCompleteValue(handle->ContainerPtrToValuePtr<void>(loaded.data),
+            defaults_handle->ContainerPtrToValuePtr<void>(defaults_ammo));
+        if (receiver)
+        {
+            new_round = table->FindRowUnchecked(name);
+            if (!new_round || !old_round || !receiver_data || receiver_data->GetStruct().Get() != type->GetStruct().Get() ||
+                receiver_round->GetStruct().Get() != table->GetRowStruct().Get()) return "native_weapon_reload_switch_schema";
+            receiver_round->CopyCompleteValue(old_round.get(), receiver_round->ContainerPtrToValuePtr<void>(receiver));
+        }
+    }
+
+    const auto commit = [&](const void* backpack, int value, const void* item, const void* live_round,
+                            const profiles::StockAmmo* expected) {
+        if (item)
+        {
+            type->CopyCompleteValue(type->ContainerPtrToValuePtr<void>(inventory.item), type->ContainerPtrToValuePtr<void>(item));
+            if (receiver)
+            {
+                receiver_data->CopyCompleteValue(receiver_data->ContainerPtrToValuePtr<void>(receiver),
+                    type->ContainerPtrToValuePtr<void>(item));
+                receiver_round->CopyCompleteValue(receiver_round->ContainerPtrToValuePtr<void>(receiver), live_round);
+            }
+        }
         inventory.backpack->CopyCompleteValue(bag, backpack);
         inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
         if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
+        int births{};
         return inventory.backpack->Identical(bag, backpack) &&
             inventory.ammo->GetPropertyValueInContainer(inventory.item) == value &&
-            (!rounds || rounds->GetPropertyValueInContainer(receiver) == value);
+            (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
+            (!item || (resident_saved_projectile(context, inventory, births) == find<Unreal::UClass>(expected->projectile) &&
+                (!receiver || (resident_projectile(receiver) == find<Unreal::UClass>(expected->projectile) &&
+                               mounted_payload_matches(receiver, inventory)))));
     };
-    if (commit(staged.get(), reload.rounds_after)) return "applied";
-    return commit(previous.get(), reload.rounds_before) ? "native_weapon_reload_rolled_back"
-                                                       : "mutation_unverified_guest_weapon_reload";
+    if (commit(staged.get(), reload.rounds_after, new_item.get(), new_round, selected)) return "applied";
+    return commit(previous.get(), old_loaded, old_item.get(), old_round.get(), round) ? "native_weapon_reload_rolled_back"
+                                                                                   : "mutation_unverified_guest_weapon_reload";
 }
 
 Unreal::UObject* silverfish::native_guest_item::resident_projectile_mesh(Unreal::UObject* target)

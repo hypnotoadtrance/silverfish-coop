@@ -730,8 +730,8 @@ namespace
         selector->ProcessEvent(close, nullptr);
         if (!match) return "stock_reload_selector_ammo_not_listed";
         if (!live(pawn) || receiver.Get() != weapon || object_field(pawn, STR("EquipedItem")) != weapon ||
-            rounds->GetPropertyValueInContainer(weapon) != before || !bool_field(pawn, STR("IsChangingAmmo"), false) ||
-            in_viewport(widget.Get())) return "stock_reload_selector_close_unverified";
+            !bool_field(pawn, STR("IsChangingAmmo"), false) || in_viewport(widget.Get()))
+            return "stock_reload_selector_close_unverified";
         return std::format("stock-reload-ammo-choice\t{}\t{}\t{}", request.pawn.substr(0, separator),
             RC::to_utf8_string(wanted->GetPathName()), before);
     }

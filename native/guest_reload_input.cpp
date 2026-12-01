@@ -322,14 +322,18 @@ namespace
         Unreal::FScriptArrayHelper rows(buttons, buttons->ContainerPtrToValuePtr<void>(widget));
         if (rows.Num() <= 0 || rows.Num() > 256 || entry->GetObjectPropertyValue(rows.GetRawPtr(0)) == selected) return;
 
-        // Stock Close restores the cursor and removes the widget, then ejects the
-        // magazine and reloads. Suppress just that inventory branch on the guest.
-        highlighted->SetObjectPropertyValue(highlighted->ContainerPtrToValuePtr<void>(widget), nullptr);
-        if (!standing_autonomous(pawn) || !ordinary_can_begin_reload(pawn) || sequence == max_sequence) return;
+        // Clearing the active choice lets stock close the UI without changing
+        // inventory when the local outcome path cannot cover this receiver.
+        const auto suppress_selection = [&] {
+            highlighted->SetObjectPropertyValue(highlighted->ContainerPtrToValuePtr<void>(widget), nullptr);
+        };
+        if (!standing_autonomous(pawn) || !ordinary_can_begin_reload(pawn) || sequence == max_sequence)
+            return suppress_selection();
         auto weapon = reload_weapon(pawn);
         auto* receiver = weapon.receiver.Get();
         auto* barrel = weapon.underbarrel ? object_field(receiver, STR("InputIntercept")) : receiver;
-        if (weapon.guid.empty() || !barrel || object_field(widget, STR("Weapon")) != barrel) return;
+        if (weapon.guid.empty() || !barrel || object_field(widget, STR("Weapon")) != barrel)
+            return suppress_selection();
 
         bool listed = false;
         for (int index = 1; index < rows.Num(); ++index)
@@ -340,6 +344,17 @@ namespace
             STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"))) : nullptr;
         auto* ammo = cls && listed ? Unreal::Cast<Unreal::UClass>(cls->GetObjectPropertyValue(
             cls->ContainerPtrToValuePtr<void>(item->ContainerPtrToValuePtr<void>(selected)))) : nullptr;
+        auto* save = ordinary.save.Get();
+        reload::observe_local_result();
+        if (ammo && !weapon.underbarrel && local_result.unsent.empty() && ordinary_matches(pawn) &&
+            weapons::can_queue_local_reload(pawn, save) && items::begin_local_reload(pawn, save, weapon.guid, ammo))
+        {
+            pending = {};
+            local_result = {pawn, Clock::now() + result_timeout};
+            return;
+        }
+
+        suppress_selection();
         auto* ammo_base = find<Unreal::UClass>(ammo_path);
         if (ammo && ammo_base && ammo != ammo_base && ammo->IsChildOf(ammo_base))
         {

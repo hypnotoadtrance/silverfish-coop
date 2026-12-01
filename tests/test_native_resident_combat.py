@@ -43,6 +43,27 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(report=malformed[:112]):
                 self.assertIsNone(combat.parse_input(wire(malformed)))
 
+    def test_reload_switch_preserves_merged_and_new_reserve_rows(self):
+        ball = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        ap = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_AP.item_path
+        merged, new, spent = "A" * 32, "B" * 32, "C" * 32
+        credits = f"{merged},5,11,-;{new},0,2,2829"
+        empty_switch = f"{GUID}|{ap}|0|0|40|40|-|{ball}|8|{credits}"
+        self.assertEqual(combat.parse_body(combat.RELOAD, empty_switch, 1)[-3:], (ball, "8", credits))
+        loaded_switch = empty_switch.replace("|0|0|40|40|-|", f"|0|8|40|32|{spent},40,32|")
+        self.assertEqual(combat.parse_body(combat.RELOAD, loaded_switch, 1)[2:6], (0, 8, 40, 32))
+        for malformed in (
+            empty_switch.replace(",0,2,", ",0,3,"),
+            empty_switch.replace(merged, new),
+            empty_switch.replace(merged, GUID),
+            empty_switch.replace("2829", "-"),
+            empty_switch.replace(",5,11,-", ",5,11,2829"),
+            empty_switch.replace("|40|40|", "|40|39|"),
+            loaded_switch.replace(merged, spent),
+        ):
+            with self.subTest(report=malformed), self.assertRaises(ValueError):
+                combat.parse_body(combat.RELOAD, malformed, 1)
+
     async def test_reload_and_subsequent_shot_share_a_sequence_and_replay(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
                                party={"players": {OWNER: {}}, "pending_spawns": {}, "wipe": None},
