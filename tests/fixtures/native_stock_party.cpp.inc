@@ -61,19 +61,19 @@ namespace
         return std::hypot(a.X() - b.X(), a.Y() - b.Y(), a.Z() - b.Z());
     }
 
-    bool stock_party_approach(U::AActor* host, U::AActor* guest)
+    bool stock_party_approach(U::AActor* actor, U::AActor* anchor, bool reposition = false)
     {
-        const auto initial_distance = stock_party_distance(host, guest);
-        if (initial_distance >= 65. && initial_distance <= 185.) return true;
+        const auto initial_distance = stock_party_distance(actor, anchor);
+        if (!reposition && initial_distance >= 65. && initial_distance <= 185.) return true;
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
-        const auto center = guest->K2_GetActorLocation();
-        const auto origin = host->K2_GetActorLocation();
-        const auto facing = host->K2_GetActorRotation();
-        auto* capsule = object_field(host, STR("CapsuleComponent"));
+        const auto center = anchor->K2_GetActorLocation();
+        const auto origin = actor->K2_GetActorLocation();
+        const auto facing = actor->K2_GetActorRotation();
+        auto* capsule = object_field(actor, STR("CapsuleComponent"));
         party_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
         auto* half = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
         CrateFixtureFloor floor;
-        if (!exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != host ||
+        if (!exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != actor ||
             !half || !floor.qualified()) return false;
         height.invoke(capsule);
         const auto elevation = half->GetPropertyValueInContainer(height.data.data());
@@ -84,13 +84,13 @@ namespace
         for (const auto& offset : offsets)
         {
             const auto x = center.X() + offset[0], y = center.Y() + offset[1];
-            const auto ground = floor.ground(host, guest, guest, x, y, center.Z() + 65., center.Z() - 200.);
+            const auto ground = floor.ground(actor, anchor, anchor, x, y, center.Z() + 65., center.Z() - 200.);
             if (!ground) continue;
             const auto z = *ground + elevation + 2.;
-            if (std::abs(z - center.Z()) <= 55. && host->K2_TeleportTo(U::FVector{x, y, z}, facing) &&
-                stock_party_distance(host, guest) <= 185.) return true;
+            if (std::abs(z - center.Z()) <= 55. && actor->K2_TeleportTo(U::FVector{x, y, z}, facing) &&
+                stock_party_distance(actor, anchor) <= 185.) return true;
         }
-        (void)host->K2_TeleportTo(origin, facing);
+        (void)actor->K2_TeleportTo(origin, facing);
 #endif
         return false;
     }
@@ -888,7 +888,10 @@ namespace
         const std::string_view requested_pawn{request.pawn};
         const bool travel_source = request.action == 101 && requested_pawn.starts_with(travel_source_prefix);
         if (travel_source && (!host || area != stock_party_map)) return "stock_party_travel_fatal_wrong_source";
-        const auto owner = travel_source ? requested_pawn.substr(travel_source_prefix.size()) : requested_pawn;
+        constexpr std::string_view regroup_prefix = "regroup|";
+        const bool regroup = request.action == 177 && requested_pawn.starts_with(regroup_prefix);
+        const auto owner = requested_pawn.substr(travel_source ? travel_source_prefix.size() :
+            regroup ? regroup_prefix.size() : 0);
         if (travel_source && owner == "local") return "stock_party_travel_fatal_requires_guest";
         const bool fall = request.action >= 175 && request.action <= 177;
         if (fall && area != stock_party_crossroads) return "stock_party_fall_wrong_map";
@@ -1009,6 +1012,18 @@ namespace
                 health->GetPropertyValueInContainer(save), dead->GetPropertyValueInContainer(pawn) ? 1 : 0);
         }
 
+        if (regroup)
+        {
+            if (party_fixture::downed(world, local) || !party_fixture::downed(world, pawn))
+                return "stock_party_regroup_requires_standing_host_and_downed_guest";
+            const auto origin = pawn->K2_GetActorLocation();
+            const auto facing = pawn->K2_GetActorRotation();
+            if (!stock_party_approach(pawn, local, true)) return "stock_party_regroup_floor_unavailable";
+            if (!stock_fixture_publish_guest_pose(seat, pawn))
+                return stock_fixture_restore_guest_pose(seat, pawn, origin, facing) ?
+                    "stock_party_regroup_publish_unavailable" : "stock_party_regroup_restore_unverified";
+            return "stock-party-regrouped\t" + name;
+        }
         if (!revive || !party_fixture::downed(world, pawn) || !(stock_party_distance(local, pawn) <= 225.))
             return "stock_party_fixture_revive_target_unavailable";
         auto* camera = object_field(local, STR("Camera"));
