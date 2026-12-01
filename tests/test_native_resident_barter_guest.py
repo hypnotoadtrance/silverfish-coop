@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_resident_barter as host
+from tools.silverfish import native_npc_barter as stock, native_resident_barter as host
 from tools.silverfish import native_resident_barter_guest as guest
 from tools.silverfish import runtime
 
@@ -114,6 +114,36 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.view.sync(self.client, True, [closed])
         await self.view.sync(self.client, True)
         self.assertIsNone(self.view.task)
+        self.client.bridge.command.assert_not_awaited()
+
+    async def test_busy_catalog_closes_only_the_current_stock_screen(self):
+        self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)
+        await self.view.sync(self.client, True)
+        await self.view.task
+        self.client.gameplay_action.assert_awaited_once()
+        self.assertEqual(self.client.bridge.command.await_args.args,
+                         (guest.BUSY, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "-"))
+        fields = (BRIDGE_ID, *self.client.bridge.command.await_args.args)
+        reply = "\t".join((guest.REPLY, "1", BRIDGE_ID, *fields[2:], "accepted", "-")) + "\n"
+        self.assertEqual(guest.parse_reply(reply, fields), ACCEPT)
+
+    async def test_busy_confirmation_identifies_the_exact_pending_trade(self):
+        await self.open_view()
+        self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)
+        await self.confirmation()
+        await self.view.task
+        self.assertEqual(self.client.bridge.command.await_args.args,
+                         (guest.BUSY, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4"))
+
+    async def test_delayed_busy_reply_leaves_the_reopened_screen_alone(self):
+        async def busy_after_reopen(*args):
+            self.client.last_game[guest.SESSION] = guest.parse_session(
+                [guest.SESSION_ROW, "opening", "5", *STATUS[1:]])
+            raise ValueError(stock.HOST_TRADING)
+
+        self.client.gameplay_action.side_effect = busy_after_reopen
+        await self.view.sync(self.client, True)
+        await self.view.task
         self.client.bridge.command.assert_not_awaited()
 
     async def test_settlement_reuses_operation_and_repaints_after_wallet(self):

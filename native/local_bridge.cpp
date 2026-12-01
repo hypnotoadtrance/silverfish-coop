@@ -555,7 +555,7 @@ namespace
         namespace barter = silverfish::native_resident_barter;
         if (action == barter::paint_action) return count == 8;
         if (action == barter::settle_action) return count == 10;
-        return action == barter::refuse_action && count == 9;
+        return (action == barter::refuse_action || action == barter::busy_action) && count == 9;
     }
 
     bool shop_view_field_count(std::string_view action, std::size_t count)
@@ -649,7 +649,8 @@ namespace
                 if (action == "native-resident-tape-notice") return NativeCommand::resident_tape_notice;
                 if (action == "native-resident-cash-popup") return NativeCommand::resident_cash_popup;
                 namespace barter = silverfish::native_resident_barter;
-                if (action == barter::paint_action || action == barter::settle_action || action == barter::refuse_action)
+                if (action == barter::paint_action || action == barter::settle_action ||
+                    action == barter::refuse_action || action == barter::busy_action)
                     return NativeCommand::resident_barter_view;
                 if (action == silverfish::native_resident_sewer::view_action ||
                     action == silverfish::native_resident_sewer::settlement_action) return NativeCommand::resident_sewer_guest;

@@ -375,13 +375,14 @@ std::string resident::dispatch_guest(U::UWorld* world, std::span<const std::stri
     const bool paint = fields.size() == 8 && fields[1] == paint_action;
     const bool settle = fields.size() == 10 && fields[1] == settle_action;
     const bool refuse = fields.size() == 9 && fields[1] == refuse_action;
-    if (!paint && !settle && !refuse) return {};
+    const bool busy = fields.size() == 9 && fields[1] == busy_action;
+    if (!paint && !settle && !refuse && !busy) return {};
     const auto session = fields[2], visit = fields[3], area = fields[4], scope = fields[5], owner = fields[7];
     std::uint64_t opened{}, confirmation{};
     std::string_view reason = "barter_view_invalid_scope";
     if (world && observation::world_package(world) == area && operation_id(session) && operation_id(visit) &&
         operation_id(scope) && number(fields[6], opened) && opened > 0 &&
-        (paint || (number(fields[8], confirmation) && confirmation > opened)))
+        (paint || (busy && fields[8] == "-") || (number(fields[8], confirmation) && confirmation > opened)))
     {
         reason = "barter_view_invalid_body";
         if (paint)
@@ -395,8 +396,8 @@ std::string resident::dispatch_guest(U::UWorld* world, std::span<const std::stri
                 reason = view::apply_exchange(world, session, visit, scope, opened, confirmation, owner,
                     fields[9], *settlement);
         }
-        else if (refuse && body.empty())
-            reason = view::refuse_exchange(world, session, visit, scope, opened, confirmation, owner);
+        else if ((refuse || busy) && body.empty())
+            reason = view::refuse_exchange(world, session, visit, scope, opened, confirmation, owner, busy);
     }
     std::string reply;
     columns(reply, {"native-resident-barter-view-reply", "1", fields[0], session, visit, area, scope, fields[6], owner,

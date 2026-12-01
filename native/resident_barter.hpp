@@ -13,6 +13,7 @@ namespace silverfish::native_resident_barter
     constexpr std::string_view paint_action = "native-resident-barter-paint";
     constexpr std::string_view settle_action = "native-resident-barter-settle";
     constexpr std::string_view refuse_action = "native-resident-barter-refuse";
+    constexpr std::string_view busy_action = "native-resident-barter-busy";
     std::string dispatch(RC::Unreal::UWorld* world, bool catalog, std::span<const std::string_view> fields);
     std::string dispatch_guest(RC::Unreal::UWorld* world, std::span<const std::string_view> fields, std::string_view body);
     void clear_host();

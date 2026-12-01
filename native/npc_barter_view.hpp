@@ -24,7 +24,7 @@ namespace silverfish::native_npc_barter_view
         std::string_view scope, std::uint64_t opened, std::uint64_t confirmation, std::string_view owner,
         std::string_view stock_id, const borough_barter::NpcBarterResult& result);
     std::string_view refuse_exchange(RC::Unreal::UWorld* world, std::string_view session, std::string_view visit,
-        std::string_view scope, std::uint64_t opened, std::uint64_t confirmation, std::string_view owner);
+        std::string_view scope, std::uint64_t opened, std::uint64_t confirmation, std::string_view owner, bool busy = false);
     std::string rows(RC::Unreal::UWorld* world);
     std::string take_event(RC::Unreal::UWorld* world);
     void intercept(RC::Unreal::Hook::TCallbackIterationData<void>& iteration,

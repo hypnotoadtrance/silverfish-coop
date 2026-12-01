@@ -17,7 +17,8 @@ from .native_gold import valid_guid
 PAINT = "native-resident-barter-paint"
 SETTLE = "native-resident-barter-settle"
 REFUSE = "native-resident-barter-refuse"
-ACTIONS = (PAINT, SETTLE, REFUSE)
+BUSY = "native-resident-barter-busy"
+ACTIONS = (PAINT, SETTLE, REFUSE, BUSY)
 REPLY = "native-resident-barter-view-reply"
 SESSION = "native_resident_barter_session"
 SESSION_ROW = "native-npc-barter-session"
@@ -112,7 +113,7 @@ def parse_reply(raw, fields):
     if len(fields) < 2 or fields[1] not in ACTIONS:
         raise host.BarterReplyError("Invalid native NPC barter view command")
     command = fields[1]
-    expected = {PAINT: 8, SETTLE: 10, REFUSE: 9}[command]
+    expected = {PAINT: 8, SETTLE: 10, REFUSE: 9, BUSY: 9}[command]
     if len(fields) != expected or not isinstance(raw, str) or len(raw) > MAX_HEADER or not raw.endswith("\n"):
         raise host.BarterReplyError("Invalid native NPC barter view receipt")
     row = raw[:-1].split("\t")
@@ -288,7 +289,10 @@ class GuestBarter:
                     report = await _proof(client, host.CATALOG, menu, operation, screen.target)
                 except (OSError, RuntimeError, ValueError) as error:
                     # The catalog is read-only. Retry the same request if its response was lost.
-                    if str(error).startswith("barter_refused_") and str(error) != stock.HOST_TRADING:
+                    if str(error) == stock.HOST_TRADING:
+                        await self._close_busy_menu(client, menu)
+                        return
+                    if str(error).startswith("barter_refused_"):
                         raise
                     await asyncio.sleep(.3)
                     continue
@@ -315,6 +319,17 @@ class GuestBarter:
                 catalog = None
                 operation = uuid.uuid4().hex
             await asyncio.sleep(.15)
+
+    async def _close_busy_menu(self, client, menu):
+        while _still_current(client, menu, "opening"):
+            try:
+                reply = await _project(client, BUSY, menu, "-")
+            except (OSError, RuntimeError, ValueError):
+                await asyncio.sleep(.25)
+                continue
+            if reply["status"] == "accepted" or reply["reason"] == "barter_view_refusal_close_pending":
+                return
+            raise host.BarterReplyError(reply["reason"])
 
     async def _exchange(self, client, menu, confirmation):
         operation = menu.operation("exchange", confirmation.sequence)
@@ -346,7 +361,8 @@ class GuestBarter:
                     self.settling = True
                     reply = await _project(client, SETTLE, menu, *fields, confirmation.stock_id, body=body)
                 else:
-                    reply = await _project(client, REFUSE, menu, *fields)
+                    action = BUSY if refusal == stock.HOST_TRADING else REFUSE
+                    reply = await _project(client, action, menu, *fields)
             except (OSError, RuntimeError, ValueError):
                 await asyncio.sleep(.25)
                 continue

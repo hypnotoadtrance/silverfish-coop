@@ -8,6 +8,7 @@
 #include "guest_join.hpp"
 #include "npc_barter.hpp"
 #include "resident_wallet.hpp"
+#include "stock_alert.hpp"
 #include "weather_reflection.hpp"
 
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -1232,12 +1233,22 @@ namespace silverfish::native_npc_barter_view
     }
 
     std::string_view refuse_exchange(U::UWorld* world, std::string_view session, std::string_view visit,
-        std::string_view scope, std::uint64_t opened, std::uint64_t confirmation, std::string_view owner)
+        std::string_view scope, std::uint64_t opened, std::uint64_t confirmation, std::string_view owner, bool busy)
     {
-        if (!confirmation || !matches(world, session, visit, scope, opened, owner) ||
-            !screen->pending || screen->pending->sequence != confirmation)
+        if (!matches(world, session, visit, scope, opened, owner) ||
+            (confirmation ? (!screen->pending || screen->pending->sequence != confirmation)
+                          : (!busy || screen->pending || screen->ready)))
             return "barter_view_refusal_scope_unavailable";
-        try { return release() ? std::string_view{} : "barter_view_refusal_close_pending"; }
+        const auto pawn = screen->room.pawn;
+        const auto area = screen->room.map;
+        try
+        {
+            const bool closed = release();
+            if (busy && guest::ordinary_visit_matches(world, session, visit, area, scope) &&
+                !stock_alert::show(pawn.Get(), STR("This trader is busy with another player.")))
+                return "barter_view_busy_alert_unavailable";
+            return closed ? std::string_view{} : "barter_view_refusal_close_pending";
+        }
         catch (const std::exception&) { return "barter_view_refusal_exception"; }
     }
 
