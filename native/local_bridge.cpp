@@ -2542,6 +2542,7 @@ namespace
         resident_crate_rolls.clear();
         resident_early_stock_checked = 0;
         resident_ladder::clear_guest();
+        silverfish::native_stock_prop_motion::clear_ordinary_guest();
         silverfish::native_guest_item::retire_inventory_layout();
         personal_use::retire_resident_personal_use();
         personal_use::retire_resident_inventory_drops();
@@ -3511,6 +3512,7 @@ namespace
                     silverfish::native_anomaly_fields::maintain_ordinary_traps(connection.world, false);
                     frame.append(silverfish::native_anomaly_fields::maintain_ordinary_mobile_effects(connection.world, pawn.actor));
                     append_resident_guest_prop(frame, connection);
+                    silverfish::native_stock_prop_motion::observe_ordinary_guest(connection, visit->visit);
                     (void)placed_pickup::observe_resident_quest_placement(
                         connection.world, pawn.actor, visit->map, visit->visit, false);
                     (void)placed_pickup::observe_resident_authored_quests(connection.world, pawn.actor, visit->visit, false);

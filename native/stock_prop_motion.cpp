@@ -82,6 +82,28 @@ namespace
         Clock::time_point next_levels{};
     } authored;
 
+    using RigidPoint = silverfish::native_stock_prop_motion::Point;
+    struct RestingPose
+    {
+        RigidPoint position, rotation;
+        bool operator==(const RestingPose&) const = default;
+    };
+    struct GuestPlacedProp
+    {
+        U::FWeakObjectPtr actor;
+        std::optional<RestingPose> latest;
+        unsigned checks{};
+    };
+    struct GuestPlacedProps
+    {
+        AuthoredProps index;
+        U::FWeakObjectPtr server;
+        std::deque<GuestPlacedProp> bodies;
+    } guest_placed;
+    constexpr std::size_t guest_placed_per_observation = 8;
+    constexpr unsigned resting_pose_checks = 3;
+    constexpr auto guest_placed_budget = std::chrono::microseconds{750};
+
     struct RuntimeReferences
     {
         struct Entry { U::FWeakObjectPtr actor, marker; };
@@ -161,28 +183,33 @@ namespace
         return result->GetPropertyValueInContainer(call.data.data());
     }
 
-    bool final_rigid_pose(U::UObject* actor, CorpsePoint& position, CorpsePoint& rotation)
+    std::optional<RestingPose> read_resting_pose(U::UObject* actor)
     {
+        RestingPose pose{};
         auto* movement = member<U::FStructProperty>(actor, STR("ReplicatedMovement"));
         auto* type = movement ? movement->GetStruct().Get() : nullptr;
-        if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.RepMovement"))) return false;
+        if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.RepMovement"))) return {};
         auto* asleep = engine::field<U::FBoolProperty>(type, STR("bSimulatedPhysicSleep"));
         auto* physics = engine::field<U::FBoolProperty>(type, STR("bRepPhysics"));
         const auto* row = movement->ContainerPtrToValuePtr<void>(actor);
         if (!asleep || !physics || !asleep->GetPropertyValueInContainer(row) ||
-            !physics->GetPropertyValueInContainer(row)) return false;
+            !physics->GetPropertyValueInContainer(row)) return {};
         auto* location = engine::field<U::FStructProperty>(type, STR("Location"));
         auto* angles = engine::field<U::FStructProperty>(type, STR("Rotation"));
         constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
-        if (!location || !angles || location->GetSize() != sizeof(position) || angles->GetSize() != sizeof(rotation) ||
+        if (!location || !angles || location->GetSize() != sizeof(pose.position) || angles->GetSize() != sizeof(pose.rotation) ||
             location->GetStruct().Get() != find<U::UScriptStruct>(vector_type) ||
-            angles->GetStruct().Get() != find<U::UScriptStruct>(rotator_type)) return false;
-        std::memcpy(position.data(), location->ContainerPtrToValuePtr<void>(row), sizeof(position));
-        std::memcpy(rotation.data(), angles->ContainerPtrToValuePtr<void>(row), sizeof(rotation));
-        if (!bounded(position) || !std::ranges::all_of(rotation, [](double angle) {
+            angles->GetStruct().Get() != find<U::UScriptStruct>(rotator_type)) return {};
+        std::memcpy(pose.position.data(), location->ContainerPtrToValuePtr<void>(row), sizeof(pose.position));
+        std::memcpy(pose.rotation.data(), angles->ContainerPtrToValuePtr<void>(row), sizeof(pose.rotation));
+        if (!bounded(pose.position) || !std::ranges::all_of(pose.rotation, [](double angle) {
                 return std::isfinite(angle) && std::abs(angle) <= 360.;
-            })) return false;
+            })) return {};
+        return pose;
+    }
 
+    bool localize_resting_position(U::UObject* actor, RigidPoint& position)
+    {
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         constexpr auto input = sizeof(void*);
         constexpr auto output = input + sizeof(position);
@@ -230,10 +257,10 @@ namespace
         return true;
     }
 
-    void discover_authored_props(U::UWorld* world)
+    bool discover_authored_props(U::UWorld* world, AuthoredProps& index)
     {
         auto* persistent = object_field(world, STR("PersistentLevel"));
-        if (!live(persistent)) return;
+        if (!live(persistent)) return false;
 
         std::vector<U::FWeakObjectPtr> visible{persistent};
         auto* levels = member<U::FArrayProperty>(world, STR("Levels"));
@@ -249,25 +276,25 @@ namespace
             }
         }
         std::ranges::sort(visible, {}, [](const auto& level) { return level.Get(); });
-        if (std::ranges::equal(authored.levels, visible, [](const auto& before, const auto& after) {
+        if (std::ranges::equal(index.levels, visible, [](const auto& before, const auto& after) {
             return before.Get() == after.Get();
-        })) return;
+        })) return false;
 
         const auto contains_level = [](const auto& levels, U::UObject* level) {
             return std::ranges::any_of(levels, [level](const auto& entry) { return entry.Get() == level; });
         };
         std::vector<U::FWeakObjectPtr> added;
         for (const auto& level : visible)
-            if (!contains_level(authored.levels, level.Get())) added.push_back(level);
+            if (!contains_level(index.levels, level.Get())) added.push_back(level);
         auto* family = added.empty() ? nullptr : find<U::UClass>(prop_type);
-        if (!added.empty() && !family) return;
+        if (!added.empty() && !family) return false;
 
-        std::erase_if(authored.pending, [&](const auto& weak) {
+        std::erase_if(index.pending, [&](const auto& weak) {
             auto* actor = static_cast<U::AActor*>(weak.Get());
             return !live(actor) || !contains_level(visible, actor->GetLevel());
         });
-        authored.levels = std::move(visible);
-        if (!family) return;
+        index.levels = std::move(visible);
+        if (!family) return true;
 
         std::vector<U::AActor*> actors;
         U::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
@@ -276,8 +303,9 @@ namespace
             if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) continue;
             auto* level = actor->GetLevel();
             if (actor->GetOuterPrivate() == level && contains_level(added, level))
-                authored.pending.emplace_back(actor);
+                index.pending.emplace_back(actor);
         }
+        return true;
     }
 
     void publish_authored_props(U::UWorld* world, U::UObject* locally_held)
@@ -395,20 +423,19 @@ namespace
                 publish_reference(world, actor);
         }
     }
-}
-
-namespace silverfish::native_stock_prop_motion
-{
-    void settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    bool unheld_replica(U::UObject* viewer, U::UObject* actor, U::UObject* root)
     {
-        if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
-            !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true ||
-            flag(actor, STR("BeingHeld")) != false || object_field(actor, STR("Holding Actor")) ||
-            object_field(viewer, STR("HeldObject")) == actor) return;
-        auto* root = prop_root(actor, world, false);
-        if (!root || object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == root) return;
-        CorpsePoint position{}, rotation{};
-        if (!final_rigid_pose(actor, position, rotation) || !simulating(root)) return;
+        return root && flag(actor, STR("BeingHeld")) == false && !object_field(actor, STR("Holding Actor")) &&
+            object_field(viewer, STR("HeldObject")) != actor &&
+            object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
+    }
+
+    void apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose)
+    {
+        const U::FWeakObjectPtr lifetime{actor}, body{root};
+        auto& [position, rotation] = pose;
+        if (!simulating(root) || lifetime.Get() != actor || body.Get() != root ||
+            !localize_resting_position(actor, position) || lifetime.Get() != actor || body.Get() != root) return;
 
         auto* placed = static_cast<U::AActor*>(actor);
         const auto current = placed->K2_GetActorLocation();
@@ -423,11 +450,94 @@ namespace silverfish::native_stock_prop_motion
         constexpr auto bone = sizeof(U::FName);
         engine::Call sleep{root, STR("/Script/Engine.PrimitiveComponent:PutRigidBodyToSleep"), 1, bone};
         if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty()) return;
-        const U::FWeakObjectPtr lifetime{root};
         if ((moved || turned) && !silverfish::native_actor_pose::set_location_rotation(placed, position, rotation)) return;
-        if (lifetime.Get() != root) return;
+        if (lifetime.Get() != actor || body.Get() != root || object_field(actor, STR("RootComponent")) != root) return;
         sleep.copy_at(0, U::FName{});
         sleep.invoke(root);
+    }
+
+    void check_guest_placed_prop(U::UWorld* world, U::UObject* viewer, GuestPlacedProp& entry, U::AActor* actor)
+    {
+        const auto pose = flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt;
+        if (pose != entry.latest)
+        {
+            entry.latest = pose;
+            entry.checks = pose ? resting_pose_checks : 0;
+        }
+        if (!entry.checks || !pose) return;
+        if (auto* root = prop_root(actor, world, false); unheld_replica(viewer, actor, root))
+        {
+            --entry.checks;
+            apply_resting_pose(actor, root, *pose);
+        }
+        else
+        {
+            // A new authoritative pose is required after local or remote custody ends.
+            entry.checks = 0;
+        }
+    }
+}
+
+namespace silverfish::native_stock_prop_motion
+{
+    void settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
+            !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true) return;
+        auto* root = prop_root(actor, world, false);
+        if (!unheld_replica(viewer, actor, root)) return;
+        if (const auto pose = read_resting_pose(actor)) apply_resting_pose(actor, root, *pose);
+    }
+
+    void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)
+    {
+        if (!U::IsInGameThreadRaw() || visit.empty() || !snapshot.world || !snapshot.driver ||
+            !live(snapshot.server_connection) || snapshot.pawns.empty() || !live(snapshot.pawns.front().actor)) return;
+        auto& index = guest_placed.index;
+        if (index.world.Get() != snapshot.world || index.driver.Get() != snapshot.driver || index.scope != visit ||
+            guest_placed.server.Get() != snapshot.server_connection)
+        {
+            guest_placed = {};
+            index.world = snapshot.world;
+            index.driver = snapshot.driver;
+            index.scope = visit;
+            guest_placed.server = snapshot.server_connection;
+        }
+        const auto now = Clock::now();
+        if (now >= index.next_levels)
+        {
+            index.next_levels = now + std::chrono::milliseconds{250};
+            if (discover_authored_props(snapshot.world, index))
+                std::erase_if(guest_placed.bodies, [&](const auto& entry) {
+                    auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+                    return !live(actor) || std::ranges::none_of(index.levels, [&](const auto& level) {
+                        return actor->GetLevel() == level.Get();
+                    });
+                });
+        }
+        const auto cutoff = Clock::now() + guest_placed_budget;
+        for (std::size_t i = 0; i < guest_placed_per_observation && !index.pending.empty(); ++i)
+        {
+            const auto candidate = index.pending.front();
+            index.pending.pop_front();
+            if (prop_root(candidate.Get(), snapshot.world, false)) guest_placed.bodies.push_back({candidate});
+            if (Clock::now() >= cutoff) break;
+        }
+        const auto count = std::min(guest_placed.bodies.size(), guest_placed_per_observation);
+        for (std::size_t i = 0; i < count && Clock::now() < cutoff; ++i)
+        {
+            auto entry = std::move(guest_placed.bodies.front());
+            guest_placed.bodies.pop_front();
+            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            if (!live(actor)) continue;
+            check_guest_placed_prop(snapshot.world, snapshot.pawns.front().actor, entry, actor);
+            guest_placed.bodies.push_back(std::move(entry));
+        }
+    }
+
+    void clear_ordinary_guest()
+    {
+        if (U::IsInGameThreadRaw()) guest_placed = {};
     }
 
     U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)
@@ -665,7 +775,7 @@ namespace silverfish::native_stock_prop_motion
             authored.driver = snapshot.driver;
             authored.scope = scope;
             authored.next_levels = now + std::chrono::milliseconds{250};
-            discover_authored_props(snapshot.world);
+            discover_authored_props(snapshot.world, authored);
         }
         if (authored_work) publish_authored_props(snapshot.world, actor);
         if (same_seat && actor && held->actor.Get() == actor) return;

@@ -37,6 +37,8 @@ namespace silverfish::native_stock_prop_motion
     RC::Unreal::UObject* authored_item_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     bool ordinary_host_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RC::Unreal::UObject* save);
     void settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor);
+    void observe_ordinary_guest(const session_observation::Snapshot& snapshot, std::string_view visit);
+    void clear_ordinary_guest();
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);
     void clear_ordinary_host();
 }
