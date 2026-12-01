@@ -158,7 +158,30 @@ async def guest(shared, client, identity, role_frame):
             return frame, equipment
         return None
 
-    initial, equipment = await wait_for(ready_to_arm, "the current fully joined guest with settled stock equipment", timeout=18)
+    try:
+        initial, equipment = await wait_for(
+            ready_to_arm, "the current fully joined guest with settled stock equipment", timeout=18,
+        )
+    except AssertionError:
+        frame = client.last_game
+        report = frame.get("native_guest_equipment_selection", {})
+        pose = resident_avatar.local_row(
+            frame, guest_scope=(client.host_session, client.zone_epoch, frame.get("map"),
+                                frame.get("pawns", {}).get("local", {}).get("name")),
+        )
+        runtime.write_json(_path(shared, "a", "setup-timeout"), {
+            **current,
+            "guest_ready": live() is not None,
+            "map": frame.get("map"),
+            "pawn": frame.get("pawns", {}).get("local", {}).get("name"),
+            "state": frame.get("state"),
+            "game_access": transport.game_access,
+            "inventory_ready": client.guest_inventory_bootstrap.ready(client),
+            "equipment_report": report,
+            "last_equipment_selection": client.last_equipment_selection,
+            "pose_kind": pose.split("|")[4] if pose else None,
+        })
+        raise
     current.update(pawn=initial["pawns"]["local"]["name"],
                    sequence=role_frame(initial, "guest", client.bridge, area=current["map"]), equipment=equipment)
     assert engine.pid == current["pid"] and transport.runtime_id
