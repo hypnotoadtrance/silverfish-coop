@@ -6,7 +6,7 @@ The mod is a proof of concept in heavy development. Publish Windows release cand
 
 Use a local Windows x64 machine with the qualified Steam installation, the pinned UE4SS v4.0.0 release, and the matching C++ build dependencies. Build from one committed revision throughout. [Native add-on build](../native/README.md) · [Embedded runtime build and manifest pin](../native/embedded_runtime/README.md#build-and-layout)
 
-1. Build the gameplay native DLL with the pinned UE4SS toolchain.
+1. Build the gameplay native DLL with the pinned UE4SS toolchain in a configured CMake/Ninja build directory. Let Ninja track headers and included `.inc` files for the entire gameplay target. If a build directory already contains objects from manual relinks or separate worktrees, use a fresh directory. A link can succeed with stale objects that disagree about the layout of an interaction record.
 2. Build the embedded Python runtime from the same Git revision and link the embedded startup DLL with that runtime manifest’s SHA-256.
 3. Run `bootstrap.resident_drop` from the repository root. Set the paths in the example to your matching local artifacts. Use a new output filename. The older installer-based and F7 packagers are still available for their test layouts. [Legacy tooling](../bootstrap/README.md#maintainer-setup-for-test-layouts)
 
