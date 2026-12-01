@@ -49,11 +49,21 @@ class NativeSnapshotComparisonTests(unittest.TestCase):
                 self.assertFalse(snapshot._same_value(first, changed))
 
     def test_reordered_keys_remain_equal_and_unknown_values_use_python(self):
-        first = {"x": 1, "y": [2, 3]}
-        reordered = {"y": [2, 3], "x": 1}
-        self.assertIsNone(snapshot._native_same_value(first, reordered))
+        first = {"id": "door", "x": 1, "y": [2, 3]}
+        reordered = {"id": "door", "y": [2, 3], "x": 1}
+        self.assertIs(snapshot._native_same_value(first, reordered), True)
         self.assertTrue(snapshot._same_value(first, reordered))
         self.assertEqual(snapshot._difference({"doors": first}, {"doors": reordered}), ({}, []))
+        self.assertIs(snapshot._native_same_value(first, {**reordered, "x": 1.0}), False)
+        self.assertIs(snapshot._native_same_value(first, {"id": "door", "y": [2, 3], "z": 1}), False)
+
+        class Text(str):
+            pass
+
+        custom_key = {"id": "door", "y": [2, 3], Text("x"): 1}
+        self.assertIsNone(snapshot._native_same_value(first, custom_key))
+        self.assertIsNone(snapshot._native_same_value(custom_key, first))
+        self.assertTrue(snapshot._same_value(first, custom_key))
 
         class ModelRow(dict):
             pass
@@ -118,10 +128,10 @@ class NativeSnapshotProcessingTests(unittest.TestCase):
         self.assertIs(changed["drop"], after["drop"])
         self.assertEqual(removed, ["a", "vacuum"])
 
-    def test_difference_falls_back_for_reordered_rows_and_custom_keys(self):
+    def test_difference_ignores_reordered_rows_and_falls_back_for_custom_keys(self):
         before = {"row": {"a": 1, "b": 2}}
         after = {"row": {"b": 2, "a": 1}}
-        self.assertIsNone(snapshot._native_difference(before, after))
+        self.assertEqual(snapshot._native_difference(before, after), ({}, []))
         self.assertEqual(snapshot._difference(before, after), ({}, []))
 
         class Key(str):

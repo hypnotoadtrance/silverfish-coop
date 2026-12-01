@@ -72,6 +72,15 @@ namespace silverfish::snapshot_compare
         return result ? Result::same : Result::different;
     }
 
+    inline bool has_string_keys(PyObject* dictionary) noexcept
+    {
+        Py_ssize_t position = 0;
+        PyObject* key{};
+        while (api.dict_next(dictionary, &position, &key, nullptr))
+            if (Py_TYPE(key) != api.string) return false;
+        return true;
+    }
+
     inline Result compare(PyObject* left, PyObject* right, unsigned depth) noexcept
     {
         if (left == right) return Result::same;
@@ -92,9 +101,22 @@ namespace silverfish::snapshot_compare
                 if (left_key != right_key)
                 {
                     const auto key = scalar_equal(left_key, right_key);
-                    // Use the established unordered comparison when key order differs.
-                    if (key == Result::different) return Result::use_python;
                     if (key == Result::error) return key;
+                    if (key == Result::different)
+                    {
+                        // The ordered prefix already matched. Look up the remaining
+                        // keys without dispatching equality on custom objects.
+                        if (!has_string_keys(right)) return Result::use_python;
+                        do
+                        {
+                            if (Py_TYPE(left_key) != api.string) return Result::use_python;
+                            right_value = api.dict_get(right, left_key);
+                            if (!right_value) return api.error() ? Result::error : Result::different;
+                            const auto value = compare(left_value, right_value, depth + 1);
+                            if (value != Result::same) return value;
+                        } while (api.dict_next(left, &left_pos, &left_key, &left_value));
+                        return Result::same;
+                    }
                 }
                 const auto value = compare(left_value, right_value, depth + 1);
                 if (value != Result::same) return value;
@@ -200,15 +222,6 @@ namespace silverfish::snapshot_compare
         bool supported = true;
         auto* result = copy_wire_value(value, api.borrowed_constant(Py_CONSTANT_NONE), 0, supported);
         return supported ? result : api.constant(Py_CONSTANT_NONE);
-    }
-
-    inline bool has_string_keys(PyObject* dictionary) noexcept
-    {
-        Py_ssize_t position = 0;
-        PyObject* key{};
-        while (api.dict_next(dictionary, &position, &key, nullptr))
-            if (Py_TYPE(key) != api.string) return false;
-        return true;
     }
 
     inline PyObject* valid_patch(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
