@@ -63,6 +63,7 @@ namespace silverfish::native_stock_quest_journal
     {
         std::vector<DialogueFlag> flags;
         std::vector<DialogueReputation> reputation;
+        bool scripted{};
     };
 
     bool valid_dialogue_flag(std::string_view name);

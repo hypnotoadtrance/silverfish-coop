@@ -80,7 +80,8 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
 
     def test_dialogue_effect_reports_share_existing_visit_and_operation_proof(self):
         prefix = (journal.DIALOGUE, *PHOTO_SCOPE, "12")
-        for body in ("!flags|CustomStory_Stage:3,CustomStory_Met:0,CustomStory_Standing:-2", "!rep|1:9,8:-4"):
+        for body in ("!flags|CustomStory_Stage:3,CustomStory_Met:0,CustomStory_Standing:-2",
+                     "!flagset|CustomStory_Standing:-4", "!flagadd|CustomStory_Standing:3", "!rep|1:9,8:-4"):
             with self.subTest(body=body):
                 record = journal.parse_dialogue_input("\t".join((*prefix, body)).encode("ascii"))
                 self.assertEqual(record.scope, PHOTO_SCOPE)

@@ -1,3 +1,11 @@
+    void queue_dialogue_mutation(std::string body)
+    {
+        if (!turnins_fit(1)) return;
+        photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
+            photo_guest.pawn, ++photo_guest.serial, body));
+    }
+
     bool exact_narrative_callback(U::UFunction* function)
     {
         static const U::FName name{STR("Add_JournalEntry")};
@@ -25,9 +33,7 @@
         auto* entry = narrative_parameter(instance, function, schema);
         if (!entry || schema.sections(parameters) < 2) return;
         if (auto code = schema.encode(parameters))
-            photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t!note|{}\n",
-                dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
-                photo_guest.pawn, ++photo_guest.serial, *code));
+            queue_dialogue_mutation("!note|" + *code);
     }
 
     std::string_view settle_narrative_note(U::UWorld* world, U::UObject* save, std::string_view code)
@@ -98,7 +104,7 @@
             std::vector<journal::DialogueFlag>{};
         auto rep = effect == DialogueEffect::reputation ? std::exchange(active.effects.reputation, {}) :
             std::vector<journal::DialogueReputation>{};
-        if (active.effects.flags.empty() && active.effects.reputation.empty()) active = {};
+        if (active.effects.flags.empty() && active.effects.reputation.empty() && !active.effects.scripted) active = {};
         if (!ran || (flags.empty() && rep.empty())) return;
         auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());
         auto* save = dialogue_save(world, host);
@@ -132,16 +138,19 @@
         };
         for (const auto& flag : flags) append(flag.name, *flag.points);
         for (auto row : rep) append(std::to_string(row.faction), row.adjustment);
-        photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
-            photo_guest.pawn, ++photo_guest.serial, body));
+        queue_dialogue_mutation(std::move(body));
     }
 
-    std::optional<journal::DialogueEffects> read_dialogue_effects(std::string_view body)
+#include "stock_scripted_dialogue.inc"
+
+    std::optional<journal::DialogueEffects> read_dialogue_effects(std::string_view body, FlagUpdate& update)
     {
-        const bool flags = body.starts_with("!flags|");
-        if ((!flags && !body.starts_with("!rep|")) || body.size() > 896) return {};
-        const auto values = body.substr(flags ? 7 : 5);
+        const auto divider = body.find('|');
+        const auto kind = body.substr(0, divider);
+        const bool flags = kind == "!flags" || kind == "!flagset" || kind == "!flagadd";
+        if (divider == body.npos || (!flags && kind != "!rep") || body.size() > 896) return {};
+        update = kind == "!flagset" ? FlagUpdate::replace : kind == "!flagadd" ? FlagUpdate::add : FlagUpdate::settle;
+        const auto values = body.substr(divider + 1);
         if (values.empty()) return {};
         journal::DialogueEffects result;
         for (const auto raw : std::views::split(values, ','))
@@ -188,7 +197,8 @@
             if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
             return outcome;
         }
-        const auto request = read_dialogue_effects(body);
+        FlagUpdate update = FlagUpdate::settle;
+        const auto request = read_dialogue_effects(body, update);
         if (!request) return "stock_dialogue_effects_invalid";
         DialogueFlagMap flags;
         if (!flags.bind(save)) return "stock_dialogue_flags_unavailable";
@@ -200,7 +210,7 @@
         {
             if (!request->flags.empty())
             {
-                const auto replacement = flags.stage(request->flags, FlagUpdate::settle);
+                const auto replacement = flags.stage(request->flags, update);
                 applied = replacement && flags.commit(replacement);
             }
             else if (const auto before = flags.copy())

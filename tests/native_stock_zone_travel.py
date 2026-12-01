@@ -2844,6 +2844,7 @@ MOUNTED_JOURNAL_COMPANION = "SFCoop_MountedQuestCompanion"
 MOUNTED_DIALOGUE_START = "SFCoop_MountedQuestDialogueStart"
 STOCK_DIALOGUE_START = "Photo_BrnzQuarry"
 DIALOGUE_FLAG = "DialogueFixture_Heard"
+SCRIPTED_DIALOGUE_FLAG = "DialogueFixture_Clue"
 DIALOGUE_REPUTATION = "Rep_Commune"
 DIALOGUE_REP_DELTA = 9
 DIALOGUE_NOTE_PREFIX = "#Co-op Field Record;Co-op Field Record;"
@@ -3258,9 +3259,9 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             async with asyncio.timeout(12):
                 while (pressed := await fixture.action(68, "turn-in-quest")) == b"stock-simmi-waiting-dialogue":
                     await asyncio.sleep(.1)
-            tag, count, parent_step, companion_step, mounted_step, stock_step, flag, *selections = pressed.decode("ascii").split("\t")
-            assert (tag, count, parent_step, companion_step, mounted_step, stock_step, flag) == (
-                "stock-simmi-turnins-pressed", "2", "2", "2", "1", "1", "7"), pressed
+            (*quest_result, first_selection, second_selection) = pressed.decode("ascii").split("\t")
+            assert quest_result == ["stock-simmi-turnins-pressed", "2", "2", "2", "1", "1", "7", "1"], pressed
+            selections = [first_selection, second_selection]
             selected = [native_stock_quest_journal.dialogue_turnin_selection(target) for target in selections]
             assert all(selected) and tuple(quest for _, quest in selected) == eligible, pressed
             speaker = selected[0][0]
@@ -3295,29 +3296,32 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         def starts_relayed():
             relayed = [row for row in worker_events(client.control, since=turnin_start)
                        if row.get("event") == "native_stock_dialogue_relayed"]
-            if len(relayed) == len(started) + 4:
+            if len(relayed) == len(started) + 5:
                 return relayed
             return None
 
-        flag_receipt, first_page, second_page, rep_receipt, *activation_receipts = await wait_for(
-            starts_relayed, "the authored flag, pages, reputation and two quest activations", timeout=8)
+        flag_receipt, first_page, second_page, rep_receipt, clue_receipt, *activation_receipts = await wait_for(
+            starts_relayed, "the authored flags, pages, reputation and two quest activations", timeout=8)
         assert [row["sequence"] for row in (flag_receipt, first_page, second_page)] == list(
             range(results[0]["sequence"] - 3, results[0]["sequence"]))
         assert rep_receipt["sequence"] == results[-1]["sequence"] + 1
-        assert [row["sequence"] for row in activation_receipts] == [rep_receipt["sequence"] + 1, rep_receipt["sequence"] + 2]
+        assert clue_receipt["sequence"] == rep_receipt["sequence"] + 1
+        assert [row["sequence"] for row in activation_receipts] == [clue_receipt["sequence"] + 1, clue_receipt["sequence"] + 2]
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         effects = (
             (flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"),
             (first_page, "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[0]),
             (second_page, "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[1]),
             (rep_receipt, f"!rep|2:{DIALOGUE_REP_DELTA}"),
+            (clue_receipt, f"!flags|{SCRIPTED_DIALOGUE_FLAG}:1"),
         )
         for receipt, body in effects:
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
             replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
             assert replay[report.result_key]["status"] == "already-applied", replay
-        await wait_for(lambda: f"!{DIALOGUE_FLAG}|7" in (client.stock_quest_journal.applied or "").split(","),
-                       "the stock dialogue flag read back from the guest save", timeout=8)
+        expected_flags = {f"!{DIALOGUE_FLAG}|7", f"!{SCRIPTED_DIALOGUE_FLAG}|1"}
+        await wait_for(lambda: expected_flags <= set((client.stock_quest_journal.applied or "").split(",")),
+                       "the stock response and clue receiver flags read back from the guest save", timeout=8)
         await wait_for(lambda: dialogue_reputation(client.guest_reputation.applied) == paid["reputation"],
                        "canonical faction reputation projected to the guest", timeout=8)
         page = await wait_for(lambda: dialogue_page((client.stock_quest_journal.applied or "").split(",")),
@@ -3332,7 +3336,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             "followup": followup, "rewards": paid["rewards"], "replayed": True, "lost_receipt_recovered": True,
             "activations": started, "operations": [row["sequence"] for row in (*results, *activation_receipts)],
             "campaign_flag": {DIALOGUE_FLAG: 7}, "faction_reputation": {DIALOGUE_REPUTATION: paid["reputation"]},
-            "merged_narrative": page, "note_replayed": True,
+            "merged_narrative": page, "note_replayed": True, "scripted_flag": {SCRIPTED_DIALOGUE_FLAG: 1},
         })
         await message(shared / "b-stock-simmi-dialogue-retired.json", match, timeout=12)
         await fixture.action(73)
@@ -3444,6 +3448,7 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
             and frame["rows"].get(MOUNTED_DIALOGUE_START) == [1, 2]
             and frame["rows"].get(STOCK_DIALOGUE_START) == [1, 2]
             and frame.get("flags", {}).get(DIALOGUE_FLAG) == 7
+            and frame.get("flags", {}).get(SCRIPTED_DIALOGUE_FLAG) == 1
             and frame.get("templates", {}).get(MOUNTED_DIALOGUE_START) == MOUNTED_JOURNAL_TABLE)
 
     assert completed() and baseline == checkpoint(engine)["revision"]

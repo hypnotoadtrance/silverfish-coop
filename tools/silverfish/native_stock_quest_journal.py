@@ -120,7 +120,7 @@ def _integer(text):
 
 
 def _dialogue_effects(body):
-    if not isinstance(body, str) or not body.startswith(("!flags|", "!rep|")) or len(body) > _DIALOGUE_BODY_LIMIT:
+    if not isinstance(body, str) or not body.startswith(("!flags|", "!flagset|", "!flagadd|", "!rep|")) or len(body) > _DIALOGUE_BODY_LIMIT:
         return False
     kind, _, payload = body.partition("|")
     rows = payload.split(",")
@@ -132,7 +132,7 @@ def _dialogue_effects(body):
         value = _integer(text)
         if value is None or key.lower() in keys:
             return False
-        if kind == "!flags":
+        if kind != "!rep":
             if not _flag_name(key):
                 return False
         else:

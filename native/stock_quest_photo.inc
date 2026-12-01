@@ -142,6 +142,7 @@
         journal::DialogueEffects effects;
         std::chrono::steady_clock::time_point expires;
         int channel{-1};
+        int script_channel{-1}, mutation_channel{-1};
     };
 
     struct PhotoGuest

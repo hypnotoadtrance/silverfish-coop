@@ -19,7 +19,7 @@
                 flag.name, flag.points ? std::to_string(*flag.points) : "-"));
     }
 
-    enum class FlagUpdate { observe, settle, project };
+    enum class FlagUpdate { observe, settle, replace, add, project };
 
     struct DialogueFlagMap
     {
@@ -119,8 +119,11 @@
                 if (!row.points) return failed;
                 const auto previous = read(name);
                 if (update == FlagUpdate::observe && previous.value_or(0) < *row.points) continue;
-                if (update == FlagUpdate::settle && previous.value_or(0) < *row.points && !write(name, *row.points))
-                    return failed;
+                auto next = static_cast<std::int64_t>(*row.points);
+                if (update == FlagUpdate::add) next += previous.value_or(0);
+                const bool changes = update == FlagUpdate::replace || update == FlagUpdate::add ||
+                    (update == FlagUpdate::settle && previous.value_or(0) < next);
+                if (changes && (!std::in_range<int>(next) || !write(name, static_cast<int>(next)))) return failed;
                 const auto label = RC::to_wstring(std::string{dialogue_marker} + row.name);
                 const U::FName marker{label.c_str(), U::FNAME_Add};
                 if (read(marker) != 1 && ++keys > journal::dialogue_flag_limit) return failed;

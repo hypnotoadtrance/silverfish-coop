@@ -374,6 +374,13 @@ namespace
                     if (!name.IsNone() && !name.ToString().ends_with(STR("_MAX")))
                         result.reputation.push_back({faction, adjustment});
                 });
+        auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+        auto* key = pings ? U::CastField<U::FNameProperty>(pings->GetInner()) : nullptr;
+        if (key && key->GetArrayDim() == 1 && key->GetSize() == sizeof(U::FName))
+        {
+            const int count = U::FScriptArrayHelper(pings, pings->ContainerPtrToValuePtr<void>(data)).Num();
+            result.scripted = count > 0 && count <= 32;
+        }
         return result;
     }
 
@@ -589,9 +596,7 @@ namespace silverfish::native_broker_input
         if (starts.Num() < 0 || starts.Num() > quest_limit || returns.Num() < 0 || returns.Num() > quest_limit ||
             (!starts.Num() && !returns.Num())) return effects;
 
-        auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
-        if (!pings || U::FScriptArrayHelper(pings, pings->ContainerPtrToValuePtr<void>(data)).Num() != 0)
-            return effects;
+        // Events are authored independently of quest starts and turn-ins.
 
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
         auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));

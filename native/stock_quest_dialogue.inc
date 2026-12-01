@@ -166,10 +166,10 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
 void journal::arm_dialogue_effects(U::UWorld* world, bool host, U::UObject* card, DialogueEffects effects)
 {
     if (host) effects.reputation.clear();
-    if ((effects.flags.empty() && effects.reputation.empty()) ||
+    if ((effects.flags.empty() && effects.reputation.empty() && !effects.scripted) ||
         !U::IsInGameThreadRaw() || !live(card) || !dialogue_save(world, host)) return;
     auto& active = host ? photo_host.effects : photo_guest.effects;
-    if (active.channel >= 0) return;
+    if (active.channel >= 0 || active.script_channel >= 0) return;
     active = {card, std::move(effects), std::chrono::steady_clock::now() + dialogue_lifetime};
 }
 

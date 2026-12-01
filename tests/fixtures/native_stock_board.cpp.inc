@@ -380,6 +380,61 @@ namespace
         return true;
     }
 
+    struct SimmiClueFixture
+    {
+        U::FWeakObjectPtr receiver, clue;
+        ~SimmiClueFixture()
+        {
+            for (auto* value : {receiver.Get(), clue.Get()})
+                if (live(value)) static_cast<U::AActor*>(value)->K2_DestroyActor();
+        }
+    };
+
+    bool stock_simmi_clue(const Seat& seat, U::UScriptStruct* schema, void* response, SimmiClueFixture& spawned)
+    {
+        constexpr auto ping = STR("CoopFixtureClue");
+        constexpr auto receiver_path = STR("/Game/Classes/ScriptingActors/GlobalPing_ScriptingReciver_BP.GlobalPing_ScriptingReciver_BP_C");
+        constexpr auto clue_path = STR("/Game/Classes/ScriptingActors/Clue_Updater_BP.Clue_Updater_BP_C");
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* receiver_type = find<U::UClass>(receiver_path);
+        auto* clue_type = load_fixture_item_class(clue_path, STR("/Game/Classes/ScriptingActors/Clue_Updater_BP.Clue_Updater_BP"));
+        auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+        auto* entry = pings ? U::CastField<U::FNameProperty>(pings->GetInner()) : nullptr;
+        if (!entry || !receiver_type || !clue_type || !live(pawn)) return false;
+        const auto location = pawn->K2_GetActorLocation();
+        auto* clue = stock_weather_spawn(world, pawn, clue_type, location, 1, [](U::AActor* actor) {
+            auto* topic = field<U::FNameProperty>(actor, STR("Clue_Topic_Flag"));
+            auto* header = field<U::FTextProperty>(actor, STR("JournalEntry_Header"));
+            if (!topic || !header || header->GetSize() != U::FText::StaticSize()) return false;
+            topic->SetPropertyValueInContainer(actor, U::FName{STR("DialogueFixture_Clue"), U::FNAME_Add});
+            const U::FText empty{STR("")};
+            alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+            empty.CopyBorrowedTo(buffer.data());
+            header->CopyCompleteValue(header->ContainerPtrToValuePtr<void>(actor), buffer.data());
+            return true;
+        });
+        if (!clue) return false;
+        spawned.clue = clue;
+        auto* receiver = stock_weather_spawn(world, pawn, receiver_type, location, 1, [&](U::AActor* actor) {
+            auto* label = field<U::FStrProperty>(actor, STR("Ping_ID"));
+            auto* linked = field<U::FArrayProperty>(actor, STR("ActorsToPower"));
+            auto* object_type = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
+            if (!label || !object_type || !object_type->GetPropertyClass().Get() ||
+                !clue->IsA(object_type->GetPropertyClass().Get())) return false;
+            label->SetPropertyValueInContainer(actor, U::FString{ping});
+            U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(actor));
+            targets.EmptyValues();
+            object_type->SetObjectPropertyValue(targets.GetRawPtr(targets.AddValues(1)), clue);
+            return true;
+        });
+        if (!receiver) return false;
+        spawned.receiver = receiver;
+        U::FScriptArrayHelper events(pings, pings->ContainerPtrToValuePtr<void>(response));
+        entry->SetPropertyValue(events.GetRawPtr(events.AddValues(1)), U::FName{ping, U::FNAME_Add});
+        return true;
+    }
+
     std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
     {
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
@@ -416,9 +471,10 @@ namespace
             source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value), table);
             row->SetPropertyValueInContainer(value, key);
         }
+        SimmiClueFixture clue;
         if (redeem)
         {
-            if (!stock_simmi_narrative(schema, prepared.get()) ||
+            if (!stock_simmi_clue(seat, schema, prepared.get(), clue) || !stock_simmi_narrative(schema, prepared.get()) ||
                 !stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
                     STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
                     U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
@@ -454,12 +510,13 @@ namespace
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         if (redeem)
         {
-            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}\t{}\t{}\t{}", observed.turnins.size(),
+            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}\t{}\t{}\t{}\t{}", observed.turnins.size(),
                 journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
                 journal::active_step(save, "SFCoop_MountedQuestCompanion").value_or(0),
                 journal::active_step(save, "SFCoop_MountedQuestDialogueStart").value_or(0),
                 journal::active_step(save, "Photo_BrnzQuarry").value_or(0),
-                journal::save_flag(save, "DialogueFixture_Heard").value_or(0));
+                journal::save_flag(save, "DialogueFixture_Heard").value_or(0),
+                journal::save_flag(save, "DialogueFixture_Clue").value_or(0));
             for (const auto& target : observed.turnins) result.append("\t").append(target);
             return result;
         }
