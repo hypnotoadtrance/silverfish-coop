@@ -296,10 +296,10 @@ namespace
     struct Tag
     {
         U::FName key;
-        std::string_view id, table;
+        std::string_view id, source;
     };
 
-    std::optional<std::vector<Tag>> parse_tags(std::string_view wire, bool permit_table, std::vector<std::string>& seen)
+    std::optional<std::vector<Tag>> parse_tags(std::string_view wire, bool permit_source, std::vector<std::string>& seen)
     {
         std::vector<Tag> tags;
         if (wire == "-") return tags;
@@ -310,9 +310,10 @@ namespace
             const auto option = wire.substr(0, comma);
             const auto split = option.find('|');
             const auto id = option.substr(0, split);
-            const auto table = split == option.npos ? std::string_view{} : option.substr(split + 1);
+            const auto source = split == option.npos ? std::string_view{} : option.substr(split + 1);
             if (tags.size() >= max_quests || !silverfish::content_paths::quest_id(id) ||
-                (split != option.npos && (!permit_table || !journal::valid_template_table(table)))) return {};
+                (split != option.npos && (!permit_source || (source.starts_with("~")
+                    ? source.size() > journal::runtime_row_limit : !journal::valid_template_table(source))))) return {};
             std::string lower(id);
             std::ranges::transform(lower, lower.begin(), [](char c) {
                 return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
@@ -322,7 +323,7 @@ namespace
             const auto name = std::wstring{id.begin(), id.end()};
             auto key = U::FName{name.c_str(), U::FNAME_Find};
             if (canonical(key) != id) key = U::FName{};
-            tags.push_back({key, id, table});
+            tags.push_back({key, id, source});
             if (comma == wire.npos) break;
             wire.remove_prefix(comma + 1);
         }
@@ -435,10 +436,20 @@ namespace
             auto* proposed_map = static_cast<U::FScriptMap*>(proposed_contracts.get());
             for (const auto& offer : offers)
             {
-                const auto key = offer.key;
-                if (key.IsNone()) continue;
+                auto key = offer.key;
                 const void* data{};
-                if (!offer.table.empty()) data = journal::loaded_template(native.schema, offer.id, offer.table);
+                Value runtime{nullptr, Cleanup{native.value}};
+                if (offer.source.starts_with("~"))
+                {
+                    runtime = allocate(native.value);
+                    if (!runtime || !journal::paint_runtime_offer(native.schema, runtime.get(), offer.source)) continue;
+                    const auto name = RC::to_wstring(offer.id);
+                    key = U::FName{name.c_str(), U::FNAME_Add};
+                    if (canonical(key) != offer.id) continue;
+                    data = runtime.get();
+                }
+                else if (key.IsNone()) continue;
+                else if (!offer.source.empty()) data = journal::loaded_template(native.schema, offer.id, offer.source);
                 else
                 {
                     data = original->FindValue(&key, native.layout, native.hash(), native.equal());

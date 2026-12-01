@@ -90,7 +90,8 @@ namespace
     }
 
     std::string stock_board_click(const Seat& seat, U::AActor* board, bool redeem,
-        std::string_view preferred = stock_board_preferred_quest, bool require_preferred = false)
+        std::string_view preferred = stock_board_preferred_quest, bool require_preferred = false,
+        bool (*check_offer)(U::UObject*) = nullptr)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         if (!live(board)) return "board_fixture_exact_board_unavailable";
@@ -137,6 +138,7 @@ namespace
             if (quest == preferred) break;
         }
         if (require_preferred && quest != preferred) return "board_fixture_exact_preferred_quest_unavailable";
+        if (check_offer && !check_offer(chosen)) return "board_fixture_stock_offer_content_unverified";
         if (redeem)
         {
             auto* click = stock_board_button(chosen, stock_board_turnin_click);

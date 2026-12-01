@@ -503,6 +503,20 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             board.catalog_wire([UNREGISTERED_KILL], [EYE], {EYE: source})
 
+    def test_catalog_round_trips_a_runtime_only_quote_with_a_mounted_offer(self):
+        source = "~2;Custom%3B title;Guide;-;1;Description;0;0^1;2;123;4;0"
+        path = "/ContentPack/QuestData/Contracts.MarketContracts"
+        offers = f"RuntimeBounty|{source},{UNREGISTERED_KILL}|{path}"
+        fields = (board.CATALOG, SHOPKEEP, PAWN, BOARD, "2", "1", offers, EYE)
+        catalog = board.parse_catalog(fields)
+        self.assertEqual(catalog["displays"], {"RuntimeBounty": source})
+        self.assertEqual(catalog["templates"], {UNREGISTERED_KILL: path})
+        self.assertEqual(board.catalog_wire(catalog["offers"], catalog["turnins"], catalog["templates"],
+                                            catalog["displays"]), (offers, EYE))
+        for displays in ({"RuntimeBounty": source + "\tinvalid"}, {UNREGISTERED_KILL: source}, {EYE: source}):
+            with self.subTest(displays=displays), self.assertRaises(ValueError):
+                board.catalog_wire(catalog["offers"], catalog["turnins"], catalog["templates"], displays)
+
     async def test_resident_stock_menu_sends_the_large_catalog_as_a_body(self):
         bridge = runtime.Bridge(Path("unused"), None)
         offer_ids = [f"Unregistered_Quest_Number_{index}" for index in range(100)]

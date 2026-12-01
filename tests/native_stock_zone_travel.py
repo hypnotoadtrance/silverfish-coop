@@ -2924,8 +2924,17 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
                    all(name + "|" not in client.stock_quest_journal.applied
                        for name in (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_FOLLOWUP)),
                    "retirement of the test quest chain", timeout=8)
-    ready = await message(shared / "b-runtime-journal-seeded.json", match, timeout=10)
-    step, final = ready["steps"]
+    await message(shared / "b-runtime-board-enabled.json", match, timeout=10)
+    assert await fixture.action(74, "mounted-runtime-view") == b"stock-runtime-journal-absent"
+    runtime_menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
+    offer = await client.gameplay_action(native_board_contract.CATALOG, uuid.uuid4().hex, runtime_menu["board"])
+    catalog = offer[native_board_contract.CATALOG_KEY]
+    assert RUNTIME_JOURNAL_QUEST not in catalog.get("templates", {})
+    encoded = catalog["displays"][RUNTIME_JOURNAL_QUEST]
+    assert encoded.partition("^")[2].split(";")[:4] == ["1", "2", "123", "4"], encoded
+    accepted = (await fixture.action(74, "mounted-runtime-board-pick")).decode("ascii")
+    assert accepted.startswith(f"stock-board-accept-pressed\t{RUNTIME_JOURNAL_QUEST}\t"), accepted
+    step, final = 1, 2
 
     def runtime_display():
         frame = client.gameplay.get("host_world", {}).get(journal.KEY, {})
@@ -2938,14 +2947,15 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert "Caf%C3%A9%3B mark %7C target 50%25" in display and "First visit%2C confirm.%0AThen report." in display
     await verify_guest_quest_row(client, RUNTIME_JOURNAL_QUEST, f"{RUNTIME_JOURNAL_QUEST}|{step}|{final}|{display}")
     assert await fixture.action(74, "mounted-runtime-view") == f"stock-runtime-journal-visible\t{step}\t{final}".encode("ascii")
-    runtime.write_json(shared / "a-runtime-journal-verified.json", {**identity, "text": True, "steps": ready["steps"]})
+    runtime.write_json(shared / "a-runtime-journal-verified.json", {**identity, "text": True, "steps": [step, final]})
     await message(shared / "b-runtime-journal-retired.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
                    RUNTIME_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
                    "retirement of the runtime-only entry", timeout=8)
     assert await fixture.action(74, "mounted-runtime-view") == b"stock-runtime-journal-absent"
     runtime.write_json(shared / "a-runtime-journal-proof.json", {
-        **identity, "verified": True, "text": True, "steps": ready["steps"], "retired": True,
+        **identity, "verified": True, "text": True, "steps": [step, final], "retired": True,
+        "native_accept": accepted, "verified_quote": [123, 4],
     })
 
 
@@ -2975,10 +2985,12 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
     assert checkpoint_unchanged(), "The mounted quest chain changed the disk checkpoint"
     runtime.write_json(shared / "b-mounted-board-cleaned.json", identity)
-    seeded = (await fixture.action(72, "mounted-runtime-seed")).decode("ascii").split("\t")
-    assert len(seeded) == 3 and seeded[0] == "stock-runtime-journal-seeded", seeded
-    runtime.write_json(shared / "b-runtime-journal-seeded.json", {**identity, "steps": list(map(int, seeded[1:]))})
-    await message(shared / "a-runtime-journal-verified.json", match, timeout=23)
+    assert await fixture.action(72, "mounted-runtime-board-enable") == b"stock-mounted-board-enabled"
+    runtime.write_json(shared / "b-runtime-board-enabled.json", identity)
+    try:
+        await message(shared / "a-runtime-journal-verified.json", match, timeout=32)
+    finally:
+        assert await fixture.action(72, "mounted-runtime-board-disable") == b"stock-mounted-board-disabled"
     assert await fixture.action(72, "mounted-runtime-retire") == b"stock-runtime-journal-absent"
     assert checkpoint_unchanged(), "The runtime journal projection changed the disk checkpoint"
     runtime.write_json(shared / "b-runtime-journal-retired.json", identity)

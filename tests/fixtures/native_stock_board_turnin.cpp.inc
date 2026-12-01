@@ -225,6 +225,62 @@ namespace
     constexpr auto runtime_quest_title = STR("Caf\u00e9; mark | target 50%");
     constexpr auto runtime_quest_details = STR("First visit, confirm.\nThen report.");
     U::FWeakObjectPtr mounted_board, mounted_configure;
+    U::FName configured_offer;
+
+    struct RuntimeQuestText
+    {
+        U::FTextProperty *title{}, *description{};
+        U::FArrayProperty* descriptions{};
+
+        bool bind(U::UScriptStruct* schema)
+        {
+            title = field<U::FTextProperty>(schema, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
+            descriptions = field<U::FArrayProperty>(schema, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
+            description = descriptions ? U::CastField<U::FTextProperty>(descriptions->GetInner()) : nullptr;
+            const auto size = U::FText::StaticSize();
+            return title && description && size > 0 && size <= U::FText::MaxStorageSize &&
+                title->GetSize() == size && description->GetSize() == size;
+        }
+
+        void set(void* entry)
+        {
+            U::FScriptArrayHelper lines(descriptions, descriptions->ContainerPtrToValuePtr<void>(entry));
+            lines.EmptyValues();
+            const auto copy = [](U::FTextProperty* property, void* destination, const U::TCHAR* value) {
+                const U::FText text{value};
+                alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+                text.CopyBorrowedTo(buffer.data());
+                property->CopyCompleteValue(destination, buffer.data());
+            };
+            copy(title, title->ContainerPtrToValuePtr<void>(entry), runtime_quest_title);
+            copy(description, lines.GetRawPtr(lines.AddValues(1)), runtime_quest_details);
+        }
+
+        bool matches(const void* entry)
+        {
+            U::FScriptArrayHelper lines(descriptions, descriptions->ContainerPtrToValuePtr<void>(entry));
+            const auto read = [](U::FTextProperty* property, const void* source) {
+                alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+                property->InitializeValue(buffer.data());
+                property->CopySingleValue(buffer.data(), source);
+                return U::FText::StealFromBuffer(buffer.data()).ToString();
+            };
+            return lines.Num() == 1 && read(title, title->ContainerPtrToValuePtr<void>(entry)) == runtime_quest_title &&
+                read(description, lines.GetRawPtr(0)) == runtime_quest_details;
+        }
+    };
+
+    bool check_runtime_offer(U::UObject* widget)
+    {
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        auto* property = field<U::FStructProperty>(widget, STR("QuestStruct_Ref"));
+        auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+        auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+        RuntimeQuestText text;
+        if (!schema || !property || property->GetStruct().Get() != schema || !cash || !xp || !text.bind(schema)) return false;
+        const auto* entry = property->ContainerPtrToValuePtr<void>(widget);
+        return text.matches(entry) && cash->GetPropertyValueInContainer(entry) == 123 && xp->GetPropertyValueInContainer(entry) == 4;
+    }
 
     std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
     {
@@ -232,19 +288,24 @@ namespace
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
         auto* table = find<U::UDataTable>(mounted_table_path);
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
-        const U::FName name{mounted_quest_name, U::FNAME_Find};
+        const bool runtime = action.starts_with("mounted-runtime-board-");
+        const auto verb = action.substr(action.find_last_of('-') + 1);
+        const U::FName name{runtime ? runtime_quest_name : mounted_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
+        const U::FName reference{runtime ? mounted_child_name : mounted_quest_name, U::FNAME_Find};
         TurninMap contracts;
         auto* value = board ? contracts.bind<U::FStructProperty>(board, STR("Contracts")) : nullptr;
         if (!value || !table || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
-            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(name))
+            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(reference))
             return "stock_mounted_board_fixture_unavailable";
-        if (role == Role::client && (action == "mounted-board-pick" || action == "mounted-board-turnin"))
+        if (role == Role::client && (verb == "pick" || verb == "turnin"))
         {
             if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
-            return stock_board_click(seat, board, action == "mounted-board-turnin", "SFCoop_MountedQuestFixture", true);
+            return stock_board_click(seat, board, verb == "turnin",
+                runtime ? "SFCoop_RuntimeQuestFixture" : "SFCoop_MountedQuestFixture", true,
+                runtime && verb == "pick" ? check_runtime_offer : nullptr);
         }
         if (role != Role::host) return "stock_mounted_board_fixture_invalid";
-        if (action == "mounted-board-disable")
+        if (verb == "disable")
         {
             mounted_board.Reset();
             mounted_configure.Reset();
@@ -252,23 +313,38 @@ namespace
             return "stock-mounted-board-disabled";
         }
         auto* function = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:Configure_Stock"));
-        if (action != "mounted-board-enable" || !function || mounted_board.Get())
+        if (verb != "enable" || !function || mounted_board.Get())
             return "stock_mounted_board_fixture_invalid";
         static const auto hook = Hooks::RegisterProcessEventPostCallback(
             [](auto&, U::UObject* receiver, U::UFunction* called, void*) {
                 if (receiver != mounted_board.Get() || called != mounted_configure.Get()) return;
                 auto* source = find<U::UDataTable>(mounted_table_path);
-                const U::FName quest{mounted_quest_name, U::FNAME_Find};
+                const bool runtime = configured_offer == U::FName{runtime_quest_name, U::FNAME_Find};
+                const U::FName reference{runtime ? mounted_child_name : mounted_quest_name, U::FNAME_Find};
                 TurninMap offers;
                 auto* property = offers.bind<U::FStructProperty>(receiver, STR("Contracts"));
                 if (!property || !source || property->GetStruct().Get() != source->GetRowStruct().Get()) return;
-                const auto* definition = source->FindRowUnchecked(quest);
-                if (definition)
-                    if (auto* entry = offers.add(quest, property)) property->CopyCompleteValue(entry, definition);
+                const auto* definition = source->FindRowUnchecked(reference);
+                if (!definition) return;
+                auto* entry = offers.add(configured_offer, property);
+                if (!entry) return;
+                property->CopyCompleteValue(entry, definition);
+                if (runtime)
+                {
+                    auto* schema = property->GetStruct().Get();
+                    auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+                    auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+                    RuntimeQuestText text;
+                    if (!cash || !xp || !text.bind(schema)) return;
+                    text.set(entry);
+                    cash->SetPropertyValueInContainer(entry, 123);
+                    xp->SetPropertyValueInContainer(entry, 4);
+                }
             }, {false, true, STR("SilverfishCoopNative"), STR("Stage one isolated mounted board offer")});
         if (hook == Hooks::ERROR_ID) return "stock_mounted_board_hook_unavailable";
         mounted_board = board;
         mounted_configure = function;
+        configured_offer = name;
         return "stock-mounted-board-enabled";
     }
 
@@ -350,51 +426,16 @@ namespace
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
         auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
         auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
-        auto* title = field<U::FTextProperty>(schema, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
-        auto* details = field<U::FArrayProperty>(schema, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
-        auto* description = details ? U::CastField<U::FTextProperty>(details->GetInner()) : nullptr;
-        const auto size = U::FText::StaticSize();
-        if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !title || !description ||
-            size <= 0 || size > U::FText::MaxStorageSize || title->GetSize() != size || description->GetSize() != size)
+        RuntimeQuestText text;
+        if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !text.bind(schema))
             return "stock_runtime_journal_schema_unavailable";
         const U::FName name{runtime_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
         auto* entry = active.row(name);
-        if (role == Role::host && action == "mounted-runtime-seed")
-        {
-            auto* table = find<U::UDataTable>(mounted_table_path);
-            const U::FName child{mounted_child_name, U::FNAME_Find};
-            const auto* definition = table ? table->FindRowUnchecked(child) : nullptr;
-            if (entry || !definition || table->GetRowStruct().Get() != schema) return "stock_runtime_journal_unavailable";
-            entry = active.add(name, row);
-            if (!entry) return "stock_runtime_journal_unavailable";
-            row->CopyCompleteValue(entry, definition);
-            step->SetPropertyValueInContainer(entry, 1);
-            U::FScriptArrayHelper lines(details, details->ContainerPtrToValuePtr<void>(entry));
-            lines.EmptyValues();
-            const auto set = [](U::FTextProperty* property, void* destination, const U::TCHAR* value) {
-                const U::FText text{value};
-                alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
-                text.CopyBorrowedTo(buffer.data());
-                property->CopyCompleteValue(destination, buffer.data());
-            };
-            set(title, title->ContainerPtrToValuePtr<void>(entry), runtime_quest_title);
-            set(description, lines.GetRawPtr(lines.AddValues(1)), runtime_quest_details);
-            return std::format("stock-runtime-journal-seeded\t1\t{}", final->GetPropertyValueInContainer(entry));
-        }
         if (role == Role::host && action == "mounted-runtime-retire")
             return active.remove(name, row) ? "stock-runtime-journal-absent" : "stock_runtime_journal_retire_failed";
         if (role != Role::client || action != "mounted-runtime-view") return "stock_runtime_journal_fixture_invalid";
         if (!entry) return "stock-runtime-journal-absent";
-        U::FScriptArrayHelper lines(details, details->ContainerPtrToValuePtr<void>(entry));
-        const auto get = [](U::FTextProperty* property, const void* source) {
-            alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
-            property->InitializeValue(buffer.data());
-            property->CopySingleValue(buffer.data(), source);
-            return U::FText::StealFromBuffer(buffer.data()).ToString();
-        };
-        if (lines.Num() != 1 || get(title, title->ContainerPtrToValuePtr<void>(entry)) != runtime_quest_title ||
-            get(description, lines.GetRawPtr(0)) != runtime_quest_details)
-            return "stock_runtime_journal_text_unverified";
+        if (!text.matches(entry)) return "stock_runtime_journal_text_unverified";
         return std::format("stock-runtime-journal-visible\t{}\t{}", step->GetPropertyValueInContainer(entry),
             final->GetPropertyValueInContainer(entry));
     }
@@ -410,7 +451,8 @@ namespace
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
             request.pawn.starts_with("mounted-"))
         {
-            if (request.pawn.starts_with("mounted-board-")) return stock_mounted_board_fixture(seat, request.pawn, role);
+            if (request.pawn.starts_with("mounted-board-") || request.pawn.starts_with("mounted-runtime-board-"))
+                return stock_mounted_board_fixture(seat, request.pawn, role);
             if (request.pawn.starts_with("mounted-runtime-")) return stock_runtime_journal_fixture(canonical, request.pawn, role);
             return stock_mounted_journal_fixture(canonical, request.pawn, role);
         }

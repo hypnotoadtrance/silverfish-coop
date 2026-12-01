@@ -196,9 +196,10 @@ class WireBoardView:
             if (catalog.get("map"), catalog.get("board")) != (area, board) or not catalog.get("pawn"):
                 raise RuntimeError("The host board catalog did not identify the requested board")
             offers, turnins = catalog["offers"], catalog["turnins"]
-            offered, ready = native_board_contract.catalog_wire(offers, turnins, catalog.get("templates", {}))
+            offered, ready = native_board_contract.catalog_wire(offers, turnins, catalog.get("templates", {}),
+                                                                catalog.get("displays", {}))
             header = (native_board_contract.MENU_OPEN, str(sequence), area, pawn)
-            if catalog.get("templates") or len(offered) + len(ready) > 8192:
+            if catalog.get("templates") or catalog.get("displays") or len(offered) + len(ready) > 8192:
                 rendered = await self.bridge.command(*header, "@", "@", timeout=3,
                     catalog_body=f"{offered}\t{ready}\n".encode("ascii"))
             else:

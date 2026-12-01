@@ -654,20 +654,61 @@ bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest,
     return !entry || rows.step->GetPropertyValueInContainer(entry) == step;
 }
 
-void journal::match_offer_tables(U::FStructProperty* offer_type, std::span<QuestTemplate> offers)
+void journal::describe_offers(U::FStructProperty* offer_type, std::span<QuestTemplate> offers)
 {
     QuestMap quests;
     quests.type = offer_type->GetStruct().Get();
     auto* stock = stock_table(quests);
     std::optional<std::vector<LoadedQuestTable>> sources;
+    bool display_bound{};
     for (auto& offer : offers)
     {
         const auto key = known_name(offer.id);
         if (!key || !offer.row || (stock && stock->FindRowUnchecked(*key))) continue;
         if (!sources)
-            sources = quests.bind_display() ? mounted_quest_tables(quests, stock) : std::vector<LoadedQuestTable>{};
-        offer.table = mounted_source(quests, *sources, *key, offer.row, offer_type);
+        {
+            display_bound = quests.bind_display();
+            sources = display_bound ? mounted_quest_tables(quests, stock) : std::vector<LoadedQuestTable>{};
+        }
+        offer.source = mounted_source(quests, *sources, *key, offer.row, offer_type);
+        if (offer.source.empty() && display_bound) offer.source = capture_runtime_offer(quests, offer.row);
     }
+}
+
+bool journal::paint_runtime_offer(U::UScriptStruct* schema, void* prepared_row, std::string_view source)
+{
+    constexpr std::size_t fixed_terms = 5, reward_limit = 8;
+    if (!prepared_row || source.size() > runtime_row_limit) return false;
+    const auto divider = source.find('^');
+    if (divider == source.npos) return false;
+    const auto display = decode_runtime_display(source.substr(0, divider));
+    if (!display) return false;
+    std::vector<std::string_view> terms;
+    for (const auto term : std::views::split(source.substr(divider + 1), ';'))
+        terms.emplace_back(term.begin(), term.end());
+    if (terms.size() < fixed_terms || terms.size() > fixed_terms + reward_limit) return false;
+    const auto step = number(terms[0]), final = number(terms[1]), cash = number(terms[2]), xp = number(terms[3]);
+    if (!step || !final || *step < 1 || *step > *final || !cash || *cash < 0 || !xp || *xp < 0 ||
+        (terms[4] != "0" && terms[4] != "1")) return false;
+    const auto rewards = std::span{terms}.subspan(fixed_terms);
+    if (!std::ranges::all_of(rewards, [](auto path) { return display_asset_path(path, true); })) return false;
+
+    QuestMap quests;
+    quests.type = schema;
+    OfferFields fields;
+    if (!quests.bind_display() || !runtime_text_layout(quests) || !fields.bind(schema) ||
+        !write_runtime_display(quests, prepared_row, *display)) return false;
+    fields.step->SetPropertyValueInContainer(prepared_row, *step);
+    fields.final->SetPropertyValueInContainer(prepared_row, *final);
+    fields.cash->SetPropertyValueInContainer(prepared_row, *cash);
+    fields.xp->SetPropertyValueInContainer(prepared_row, *xp);
+    fields.consumed->SetPropertyValueInContainer(prepared_row, terms[4] == "1");
+    U::FScriptArrayHelper items(fields.rewards, fields.rewards->ContainerPtrToValuePtr<void>(prepared_row));
+    items.EmptyValues();
+    for (const auto path : rewards)
+        if (auto* item = local_display_asset(fields.reward_type, path, true))
+            fields.reward_type->SetObjectPropertyValue(items.GetRawPtr(items.AddValues(1)), item);
+    return true;
 }
 
 void journal::resolve_followup_tables(U::UScriptStruct* schema, std::string_view parent,
@@ -708,7 +749,7 @@ void journal::resolve_followup_tables(U::UScriptStruct* schema, std::string_view
         }
         if (source && quests.valid_details(definition))
         {
-            child.table = source->path;
+            child.source = source->path;
             child.row = definition;
         }
     }

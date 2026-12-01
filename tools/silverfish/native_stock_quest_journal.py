@@ -59,7 +59,7 @@ def parse_photo_reply(raw, fields):
     return {PHOTO_RESULT: outcome}
 
 
-def _runtime_source(value):
+def runtime_source(value):
     return (isinstance(value, str) and len(value) <= RUNTIME_ROW_LIMIT
             and _RUNTIME_SOURCE.fullmatch(value) is not None)
 
@@ -68,7 +68,7 @@ def _rows(records):
     rows, templates, displays = {}, {}, {}
     for record in records:
         if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
-                or (len(record) == 5 and not (table_object_path(record[4]) or _runtime_source(record[4])))):
+                or (len(record) == 5 and not (table_object_path(record[4]) or runtime_source(record[4])))):
             raise RuntimeError("The stock journal returned an invalid quest row")
         try:
             step, final = map(int, record[2:4])
@@ -221,7 +221,7 @@ class GuestView:
         if (not isinstance(templates, dict) or not templates.keys() <= rows.keys()
                 or any(not table_object_path(path) for path in templates.values())
                 or not isinstance(displays, dict) or not displays.keys() <= rows.keys() or templates.keys() & displays.keys()
-                or any(not _runtime_source(source) for source in displays.values())
+                or any(not runtime_source(source) for source in displays.values())
                 or sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT):
             return
         payload = _encode(rows, templates, displays)

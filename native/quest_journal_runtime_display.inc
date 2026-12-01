@@ -19,7 +19,7 @@
 
     bool plain_display_byte(unsigned char ch)
     {
-        return ch >= 32 && ch < 127 && ch != '%' && ch != ';' && ch != ',' && ch != '|';
+        return ch >= 32 && ch < 127 && ch != '%' && ch != ';' && ch != ',' && ch != '|' && ch != '^';
     }
 
     std::optional<std::string> encode_display_text(U::FProperty* property, const void* value)
@@ -218,4 +218,43 @@
             }
         }
         return true;
+    }
+
+    struct OfferFields
+    {
+        U::FIntProperty *step{}, *final{}, *cash{}, *xp{};
+        U::FBoolProperty* consumed{};
+        U::FArrayProperty* rewards{};
+        U::FClassProperty* reward_type{};
+
+        bool bind(U::UScriptStruct* schema)
+        {
+            step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+            final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+            cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+            xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+            consumed = field<U::FBoolProperty>(schema, STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
+            rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
+            reward_type = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+            const auto base = find<U::UClass>(item_path);
+            return step && final && cash && xp && consumed && base && reward_type && reward_type->GetArrayDim() == 1 &&
+                reward_type->GetMetaClass().Get() == base;
+        }
+    };
+
+    std::string capture_runtime_offer(const QuestMap& quests, const void* source)
+    {
+        constexpr int reward_limit = 8;
+        OfferFields fields;
+        if (!fields.bind(quests.type)) return {};
+        auto display = capture_runtime_display(quests, source);
+        if (display.empty()) return {};
+        U::FScriptArrayHelper rewards(fields.rewards, fields.rewards->ContainerPtrToValuePtr<void>(source));
+        if (rewards.Num() < 0 || rewards.Num() > reward_limit) return {};
+        display.append(std::format("^{};{};{};{};{}", fields.step->GetPropertyValueInContainer(source),
+            fields.final->GetPropertyValueInContainer(source), fields.cash->GetPropertyValueInContainer(source),
+            fields.xp->GetPropertyValueInContainer(source), fields.consumed->GetPropertyValueInContainer(source) ? 1 : 0));
+        for (int i = 0; i < rewards.Num(); ++i)
+            display.append(";").append(display_asset(fields.reward_type, rewards.GetRawPtr(i), true));
+        return display.size() <= journal::runtime_row_limit ? std::move(display) : std::string{};
     }

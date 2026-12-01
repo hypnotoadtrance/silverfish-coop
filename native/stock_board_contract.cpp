@@ -559,7 +559,7 @@ namespace
             {
                 next.step = fields.start(missing->row);
                 if (!next.step) return {};
-                next.table = std::move(missing->table);
+                next.table = std::move(missing->source);
             }
             else if (!matches_stock_chain) return {};
             ++missing;
@@ -1193,7 +1193,7 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         return true;
     });
     if (!offers_read) return refusal("catalog_scope_changed");
-    journal::match_offer_tables(static_cast<U::FStructProperty*>(offers.value), available);
+    journal::describe_offers(static_cast<U::FStructProperty*>(offers.value), available);
     const auto catalogued = active.visit([&](const void* entry, void* row) {
         const auto key = static_cast<U::FNameProperty*>(active.key)->GetPropertyValue(entry);
         auto id = quest_text(key);
@@ -1228,9 +1228,21 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
     std::ranges::sort(available, {}, &journal::QuestTemplate::id);
     std::vector<std::string> offered;
     offered.reserve(available.size());
+    // Bound the action reply, including JSON quotes, duplicate metadata keys, and the outer receipt.
+    constexpr std::size_t action_budget = 32 * 1024;
+    std::size_t encoded_size = 2048 + host.map.size() + pawn.size() + board.size();
+    for (const auto& item : available) encoded_size += item.id.size() + 3;
+    for (const auto& name : ready) encoded_size += name.size() + 3;
     for (auto& entry : available)
     {
-        if (!entry.table.empty()) entry.id.append("|").append(entry.table);
+        if (!entry.source.empty())
+        {
+            const auto metadata = entry.id.size() + entry.source.size() + 6 +
+                std::ranges::count_if(entry.source, [](char c) { return c == '"' || c == '\\'; });
+            if (encoded_size + metadata > action_budget) continue;
+            encoded_size += metadata;
+            entry.id.append("|").append(entry.source);
+        }
         offered.push_back(std::move(entry.id));
     }
     std::ranges::sort(ready);
