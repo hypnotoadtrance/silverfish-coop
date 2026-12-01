@@ -88,6 +88,8 @@ Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matchi
 
 On `rc-5031d04`, an isolated Direct IP guest chose a stock dialogue card with a scripted clue receiver. Both players received the clue flag, and replay preserved the journal entries and quest rewards. Retest journal text, dialogue unlocks, and faction approval over Steam. Custom quest formats, journal illustrations, and scripts that directly change world actors remain open. For a content mod report, include its name and version, the map or quest, and the first step where the players' results differ. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
+On `rc-9b63d22`, using the stock tape uploader at The Wall advanced the guest's journal immediately and synchronized the step to the host. The isolated Direct IP check used the stock actor chain in a streamed level. Retest the full tape route over Steam. Reward-bearing triggers and quests that track progress through world flags still need broader coverage.
+
 ## Report a bug
 
 Include the candidate tag, map or landmark, item or NPC, connection type, and what each player saw. [Open an issue](https://github.com/hypnotoadtrance/silverfish-coop/issues/new)
