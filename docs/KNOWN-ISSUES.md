@@ -62,7 +62,7 @@ Other development fixes awaiting broader play include door, gate, switch, and lo
 - Ordinary ladder use and the Crossroads warehouse office latch on `rc-2e32ecb`.
 - Enemy damage, death, and ragdoll state agreed between host and guest in `rc-2e32ecb` Steam combat. Guest melee against props and players has its own open check.
 - Simmi's Crossroads jammer from acceptance to turn-in, individual death-backpack recovery, food restoring guest hunger, and current and lasting guest damage.
-- **Party wipe.** The two-PC playtest confirmed that the stock chooser waited for each player. After the isolated Extract crash fix in `rc-03a5579`, both seats passed Preserve and Extract with their own selections and bone piles. An isolated `rc-4ecfb8d` rerun still saw a guest downed at the scripted Crossroads recovery check. The first pair passed that check. Retest Extract and both players standing up after recovery over Steam.
+- **Party wipe.** The two-PC playtest confirmed that the stock chooser waited for each player. After the isolated Extract crash fix in `rc-03a5579`, both seats passed Preserve and Extract with their own selections and bone piles. The first isolated `rc-4ecfb8d` pair completed the Crossroads wipe. Fire or acid damage downed the guest before the wipe could start in a second pair. The updated check restored the guest through stock Interact, then verified a separate wipe and standing on both seats at the Observatory. Retest Extract and recovery over Steam.
 
 ### Completed cleanup pass
 
