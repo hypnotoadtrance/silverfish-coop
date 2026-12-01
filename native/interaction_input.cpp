@@ -1727,8 +1727,8 @@ namespace
             return eligible(exact) ? exact : missed("focused-pawn-ineligible");
         if (focus && !held_target) return missed("interactable-in-focus");
 
-        // Some stock player capsules do not block the interaction ray. Use the
-        // same camera and stop at the obstruction reported by the stock trace.
+        // Some stock player capsules do not block the interaction ray. Use
+        // camera aim and confirm visibility to the exact casualty.
         using Vector = Unreal::FVector;
         auto* camera = object_field(pawn, STR("Camera"));
         if (!live(camera) || reflected::owner(camera) != pawn) return missed("camera-unavailable");
@@ -1744,31 +1744,15 @@ namespace
         Vector eye, forward;
         std::memcpy(&eye, view.data.data(), sizeof(Vector));
         std::memcpy(&forward, facing.data.data(), sizeof(Vector));
-        // A held casualty can stop blocking the stock interaction ray when its
-        // replicated pose changes. Use the controller's visibility test to
-        // keep that exact target while the camera still points towards it.
-        if (held_target && eligible(held_target))
-        {
-            const auto point = static_cast<Unreal::AActor*>(held_target)->K2_GetActorLocation();
-            const Vector delta{point.X() - eye.X(), point.Y() - eye.Y(), point.Z() + 18. - eye.Z()};
-            const double depth = delta.X() * forward.X() + delta.Y() * forward.Y() + delta.Z() * forward.Z();
-            constexpr double hold_cone = .939692621; // 20 degrees.
-            if (!(depth > 0 && depth > std::hypot(delta.X(), delta.Y(), delta.Z()) * hold_cone))
-                return missed("held-casualty-out-of-view");
-            if (const auto visible = revive_line_of_sight(controller, held_target, eye))
-                return *visible ? held_target : missed("held-casualty-obscured");
-            if (look == held_target || focus == held_target) return held_target;
-        }
         double limit = 250.;
         if (live(look))
         {
             auto* depth = field<Unreal::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
-            if (!depth) return missed("obstruction-depth-unavailable");
-            const auto obstruction = depth->GetPropertyValueInContainer(pawn);
-            if (!std::isfinite(obstruction) || obstruction <= 0) return missed("invalid-obstruction-depth");
-            limit = std::min(limit, obstruction);
+            const auto obstruction = depth ? depth->GetPropertyValueInContainer(pawn) : 0.;
+            limit = std::isfinite(obstruction) && obstruction > 0 ? std::min(limit, obstruction) : 0.;
         }
-        double best = .965925826; // 15 degrees from the camera's aim.
+        double best = .939692621; // 20 degrees from the camera's aim.
+        auto diagnostic = std::string_view{"no-eligible-casualty"};
         Unreal::UObject* selected{};
         for (const auto& entry : candidates)
         {
@@ -1779,13 +1763,23 @@ namespace
             const Vector delta{point.X() - eye.X(), point.Y() - eye.Y(), point.Z() + 18. - eye.Z()};
             const double depth = delta.X() * forward.X() + delta.Y() * forward.Y() + delta.Z() * forward.Z();
             const double cosine = depth / std::hypot(delta.X(), delta.Y(), delta.Z());
-            if (depth <= limit && cosine > best)
+            if (!(cosine > best))
             {
-                best = cosine;
-                selected = peer;
+                diagnostic = "casualty-outside-aim";
+                continue;
             }
+            // A replicated pose can stop blocking the stock interaction ray.
+            const auto visible = revive_line_of_sight(controller, peer, eye);
+            const bool stock_clear = (held_target && (look == peer || focus == peer)) || depth <= limit;
+            if (!visible.value_or(stock_clear))
+            {
+                diagnostic = visible ? "casualty-obscured" : "casualty-beyond-stock-trace";
+                continue;
+            }
+            best = cosine;
+            selected = peer;
         }
-        return selected ? selected : missed("no-eligible-casualty-in-view");
+        return selected ? selected : missed(diagnostic);
     }
 
     void cancel_revive_hold()
