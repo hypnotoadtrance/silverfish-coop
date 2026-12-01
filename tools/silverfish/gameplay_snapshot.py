@@ -6,6 +6,11 @@ from dataclasses import dataclass
 import re
 import uuid
 
+try:
+    from _silverfish_snapshot_compare_v1 import same_value as _native_same_value
+except ImportError:
+    _native_same_value = None
+
 
 BASE = "gameplay_base"
 REVISION = "gameplay_revision"
@@ -54,16 +59,25 @@ def _scope(reply: dict) -> tuple:
     return tuple(reply.get(key) for key in ("zone_epoch", "zone", "viewer_role", "travel_in_progress"))
 
 
-def _same_value(first, second) -> bool:
+def _python_same_value(first, second) -> bool:
     if first is second:
         return True
     if type(first) is not type(second):
         return False
     if isinstance(first, dict):
-        return first.keys() == second.keys() and all(_same_value(value, second[key]) for key, value in first.items())
+        return first.keys() == second.keys() and all(_python_same_value(value, second[key])
+                                                     for key, value in first.items())
     if isinstance(first, (list, tuple)):
-        return len(first) == len(second) and all(_same_value(a, b) for a, b in zip(first, second))
+        return len(first) == len(second) and all(_python_same_value(a, b) for a, b in zip(first, second))
     return first == second
+
+
+def _same_value(first, second) -> bool:
+    if _native_same_value is not None:
+        same = _native_same_value(first, second)
+        if same is not None:
+            return same
+    return _python_same_value(first, second)
 
 
 def _copy_frame(value):

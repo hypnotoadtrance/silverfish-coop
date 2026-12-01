@@ -42,6 +42,12 @@ The embedded DLL registers its C++ game datagram codec as a CPython built-in bef
 
 For an offline parity check, build the [test shim](../../tests/fixtures/native_game_datagram_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_game_datagram_v1.pyd`. Put its directory on `PYTHONPATH` and run `python -B -m unittest tests.test_native_game_datagram tests.test_link`. The shim is for tests. The embedded DLL supplies the built-in in the player ZIP.
 
+## Gameplay snapshot comparison
+
+The worker compares ordinary typed snapshot values in C++ before building each delta. It uses the existing Python comparison for reordered dictionaries, non-wire containers, and deeply nested values. Snapshot revisions and their wire format remain compatible.
+
+Build the [snapshot comparison shim](../../tests/fixtures/native_snapshot_compare_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_snapshot_compare_v1.pyd`. Add its directory to `PYTHONPATH` and run `python -B -m unittest tests.test_native_snapshot_compare tests.test_session_input_scheduling`.
+
 ## Startup
 
 The staged engine needs the exact shipping image, a stage manifest, and the bridge under the same workspace's `campaigns/<name>/run/game-bridge/<id>` or `clients/<name>/run/game-bridge/<id>`. `SILVERFISH_COOP_EMBEDDED_STARTUP` is that nonzero lowercase 32-character ID, `SILVERFISH_COOP_BRIDGE` is the full bridge directory, and `SILVERFISH_COOP_EMBEDDED_ENGINE` is `1`. The engine must have started with the same profile's `-userdir`. The guest role requires the loopback bind argument, and the host role chooses its private listener during campaign start.

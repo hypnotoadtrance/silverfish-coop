@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <Python.h>
 #include "game_datagram_module.hpp"
+#include "snapshot_compare_module.hpp"
 
 #include <algorithm>
 #include <array>
@@ -672,6 +673,9 @@ namespace
         namespace datagram = silverfish::game_datagram::python;
         if (!append_builtin || !datagram::bind(module) || append_builtin(datagram::module_name, &datagram::initialize))
             return L"python_datagram_module_unavailable";
+        namespace snapshot = silverfish::snapshot_compare;
+        if (!snapshot::bind(module) || append_builtin(snapshot::module_name, &snapshot::initialize))
+            return L"python_snapshot_module_unavailable";
         PyConfig config;
         PyConfig_InitIsolatedConfig(&config);
         config.use_environment = 0;
