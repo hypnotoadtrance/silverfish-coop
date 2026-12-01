@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes as C
 from pathlib import Path
 import struct
@@ -50,7 +51,8 @@ class _Callback(C.Structure):
 
 
 class _MessagePrefix(C.Structure):
-    _fields_ = [("data", C.c_void_p), ("size", C.c_int32), ("connection", C.c_uint32), ("peer", _Identity)]
+    _fields_ = [("data", C.c_void_p), ("size", C.c_int32), ("connection", C.c_uint32), ("peer", _Identity),
+                ("connection_user_data", C.c_int64), ("received_at_us", C.c_int64)]
 
 
 _Message = C.POINTER(_MessagePrefix)
@@ -89,6 +91,7 @@ class Steamworks:
         self._pending: dict[int, int] = {}
         self._join_presence: bytes | None = None
         self._closed = True
+        self._receive_queue: dict[str, int] | None = None
         pointer, integer, number64, boolean, char = C.c_void_p, C.c_int32, C.c_uint64, C.c_bool, C.c_char_p
         identity = C.POINTER(_Identity)
 
@@ -117,6 +120,10 @@ class Steamworks:
         get_user_id = _binding(dll, "ISteamUser_GetSteamID", number64, pointer)
         logged_on = _binding(dll, "ISteamUser_BLoggedOn", boolean, pointer)
         relay_init = _binding(dll, "ISteamNetworkingUtils_InitRelayNetworkAccess", None, pointer)
+        try:
+            self._local_network_time = _binding(dll, "ISteamNetworkingUtils_GetLocalTimestamp", C.c_int64, pointer)
+        except SteamError:
+            self._local_network_time = None
 
         self._create_lobby = _binding(dll, "ISteamMatchmaking_CreateLobby", number64, pointer, integer, integer)
         self._join_lobby = _binding(dll, "ISteamMatchmaking_JoinLobby", number64, pointer, number64)
@@ -176,11 +183,11 @@ class Steamworks:
             self._friends = get_friends()
             self._matchmaking = get_matchmaking()
             self._messages = get_messages()
-            net_utils = get_net_utils()
-            if not all((self._apps, self._friends, self._matchmaking, self._messages, net_utils)):
+            self._net_utils = get_net_utils()
+            if not all((self._apps, self._friends, self._matchmaking, self._messages, self._net_utils)):
                 raise SteamError("The required Steamworks interfaces are unavailable")
             dispatch_init()
-            relay_init(net_utils)
+            relay_init(self._net_utils)
         except BaseException:
             self.close()
             raise
@@ -414,6 +421,18 @@ class Steamworks:
         flags = _SEND_UNRELIABLE_NO_NAGLE | _SEND_AUTO_RESTART_BROKEN_SESSION
         return self._send(self._messages, C.byref(self._identity(peer)), payload, len(data), flags, _COOP_CHANNEL) == _RESULT_OK
 
+    @contextmanager
+    def measure_receive_queue(self):
+        counters = {
+            "sdk_receive_queue_samples": 0, "sdk_receive_queue_total_us": 0,
+            "sdk_receive_queue_over_5ms": 0, "sdk_receive_queue_over_10ms": 0, "sdk_receive_queue_over_20ms": 0,
+        } if self._local_network_time is not None else {}
+        self._receive_queue = counters or None
+        try:
+            yield counters
+        finally:
+            self._receive_queue = None
+
     def receive_datagrams(self) -> tuple[list[tuple[int, bytes]], bool]:
         """Return the copied datagrams and whether the SDK filled its receive batch."""
         self._require_open()
@@ -422,6 +441,8 @@ class Steamworks:
         if not 0 < count <= _MAX_DATAGRAMS:
             return [], False
         try:
+            counters = self._receive_queue
+            observed = self._local_network_time(self._net_utils) if counters is not None else None
             received = []
             for message in batch[:count]:
                 if not message:
@@ -429,6 +450,13 @@ class Steamworks:
                 frame = message.contents
                 if frame.data and 0 < frame.size <= MAX_DATAGRAM and (peer := self._get_peer(C.byref(frame.peer))):
                     received.append((peer, C.string_at(frame.data, frame.size)))
+                    if observed is not None and 0 < frame.received_at_us <= observed:
+                        age_us = observed - frame.received_at_us
+                        counters["sdk_receive_queue_samples"] += 1
+                        counters["sdk_receive_queue_total_us"] += age_us
+                        counters["sdk_receive_queue_over_5ms"] += age_us > 5_000
+                        counters["sdk_receive_queue_over_10ms"] += age_us > 10_000
+                        counters["sdk_receive_queue_over_20ms"] += age_us > 20_000
             return received, count == _MAX_DATAGRAMS
         finally:
             for message in batch[:count]:

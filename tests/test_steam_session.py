@@ -98,6 +98,21 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["overall"]["peak_receive_interval"], peak)
         self.assertEqual(result["overall"]["peak_send_interval"], peak)
 
+    def test_network_report_measures_steam_receive_queue_per_map(self):
+        report = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        report.sample(10, frame, (0, 0, 0, 0, 2), {
+            "sdk_receive_queue_samples": 0, "sdk_receive_queue_total_us": 0, "sdk_receive_queue_over_5ms": 0,
+        })
+        report.sample(11, frame, (0, 0, 2, 90, 2), {
+            "sdk_receive_queue_samples": 2, "sdk_receive_queue_total_us": 9800, "sdk_receive_queue_over_5ms": 1,
+        })
+        result = report.result("guest", VERSION)
+        self.assertEqual(result["overall"]["mean_steam_receive_queue_us"], 4900)
+        self.assertEqual(result["by_map_and_lobby_size"][0]["mean_steam_receive_queue_us"], 4900)
+        self.assertEqual(result["overall"]["peak_receive_interval"]["steam_activity"]["sdk_receive_queue_over_5ms"], 1)
+
     def test_network_report_keeps_heartbeat_timer_and_snapshot_deltas(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},

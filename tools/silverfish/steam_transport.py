@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import ipaddress
 import re
@@ -41,6 +41,7 @@ _FLOW_IDLE = 45.0
 _LOBBY_TIMEOUT = 12.0
 _SEARCH_TIMEOUT = 21.0  # Steam gives RequestLobbyList up to 20 seconds.
 _POLL_INTERVAL = .01
+_ACTIVE_RECEIVE_POLL_INTERVAL = .005
 _MAX_DRAIN_BATCHES = 4
 _ROSTER_INTERVAL = .25
 _CALLBACK_INVITE = 333
@@ -169,6 +170,7 @@ class SteamTransport:
         self.sent_messages = self.sent_bytes = 0
         self.received_messages = self.received_bytes = 0
         self._peer_traffic: dict[int, _PeerTraffic] | None = None
+        self._sdk_receive_queue: dict[str, int] = {}
         self._pressure = {
             "send_rejected_messages": 0, "send_rejected_bytes": 0,
             "full_receive_batches": 0, "receive_drain_budget_hits": 0,
@@ -182,15 +184,19 @@ class SteamTransport:
 
     def pressure_counters(self) -> dict[str, int]:
         """Cumulative SDK rejections, poll pressure, and local delivery losses."""
-        return self._pressure.copy()
+        return self._pressure | self._sdk_receive_queue
 
     @contextmanager
     def measure_peer_traffic(self):
-        self._peer_traffic = {}
-        try:
-            yield
-        finally:
-            self._peer_traffic = None
+        measure_queue = getattr(self.api, "measure_receive_queue", None)
+        with (measure_queue() if measure_queue else nullcontext({})) as counters:
+            self._sdk_receive_queue = counters
+            self._peer_traffic = {}
+            try:
+                yield
+            finally:
+                self._sdk_receive_queue = {}
+                self._peer_traffic = None
 
     def _peer_totals(self, peer: int) -> _PeerTraffic:
         peers = self._peer_traffic
@@ -655,6 +661,7 @@ class SteamTransport:
             raise SteamTransportError("The Steam relay is already running.")
         self._running = True
         drained_batches = 0
+        callbacks_at = 0.0
         try:
             while not self._closed:
                 now = time.monotonic()
@@ -663,8 +670,11 @@ class SteamTransport:
                     self._roster_at = now + _ROSTER_INTERVAL
                     self._refresh_roster()
                     self._expire_flows(now)
-                for callback, data, handle in self.api.poll_callbacks():
-                    self._callback(callback, data, handle)
+                if drained_batches or now >= callbacks_at:
+                    if now >= callbacks_at:
+                        callbacks_at = now + _POLL_INTERVAL
+                    for callback, data, handle in self.api.poll_callbacks():
+                        self._callback(callback, data, handle)
                 if maintenance_due:
                     for handle, call in tuple(self._calls.items()):
                         if call.callback == _CALLBACK_ENTER and (result := self.api.take_join_result(handle)) is not None:
@@ -682,7 +692,13 @@ class SteamTransport:
                         continue
                     self._pressure["receive_drain_budget_hits"] += 1
                 drained_batches = 0
-                await asyncio.sleep(_POLL_INTERVAL)
+                delay = _POLL_INTERVAL
+                if (not full and self.lobby is not None and len(self._members) > 1
+                        and (self._host is not None or self._guest is not None)):
+                    # Poll the message queue faster during play while keeping
+                    # ordinary Steam callback dispatch on its own cadence.
+                    delay = min(_ACTIVE_RECEIVE_POLL_INTERVAL, max(0., callbacks_at - time.monotonic()))
+                await asyncio.sleep(delay)
         finally:
             self._running = False
             self.close()

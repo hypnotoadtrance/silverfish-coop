@@ -212,7 +212,9 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([index for index, _ in arrived], list(range(full_budget + 1)))
         self.assertEqual(arrived[full_budget - 1][1], 0)
         self.assertEqual(arrived[-1][1], relay._POLL_INTERVAL)
-        self.assertEqual(delays, [0] * (relay._MAX_DRAIN_BATCHES - 1) + [relay._POLL_INTERVAL] * 2)
+        self.assertEqual(delays, [0] * (relay._MAX_DRAIN_BATCHES - 1) + [
+            relay._POLL_INTERVAL, relay._ACTIVE_RECEIVE_POLL_INTERVAL,
+        ])
         self.assertEqual(callbacks, list(range(0, full_budget + 1, batch_size)))
         self.assertEqual(tunnel.received_messages, full_budget + 1)
         self.assertEqual(tunnel.pressure_counters(), {
@@ -232,6 +234,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         current = Mock()
         tunnel._host_flows[GUEST, 1] = relay._HostFlow(current, relay.time.monotonic())
         waits = []
+        now = 1.
         packet = _HEADER.pack(_MAGIC, LOBBY, 1)
         update = struct.pack("<QQQI4x", LOBBY, OUTSIDER, OUTSIDER, 1)
 
@@ -243,7 +246,9 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             return [(GUEST, packet + b"second")], False
 
         async def sleep(interval):
+            nonlocal now
             waits.append(interval)
+            now += interval
             if interval == 0:
                 platform.members.add(OUTSIDER)
                 api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, update, 0))
@@ -251,11 +256,48 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 tunnel.close()
 
         with (patch.object(api, "receive_datagrams", side_effect=read),
+              patch.object(relay.time, "monotonic", side_effect=lambda: now),
               patch.object(relay.asyncio, "sleep", side_effect=sleep)):
             await tunnel.run()
         self.assertEqual([call.args for call in current.sendto.call_args_list], [(b"first",), (b"second",)])
-        self.assertEqual(waits, [0, relay._POLL_INTERVAL])
+        self.assertEqual(waits, [0, relay._ACTIVE_RECEIVE_POLL_INTERVAL])
         self.assertEqual(tunnel.pressure_counters()["full_receive_batches"], 1)
+
+    async def test_active_message_poll_runs_between_regular_callback_frames(self):
+        for connected in (False, True):
+            with self.subTest(connected=connected):
+                platform = Platform()
+                api = platform.client(HOST)
+                tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+                tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+                platform.members.add(HOST)
+                if connected:
+                    platform.members.add(GUEST)
+                callbacks, receives = [], []
+                now = 0.
+
+                def receive():
+                    receives.append(round(now, 4))
+                    return [], False
+
+                def poll():
+                    callbacks.append(round(now, 4))
+                    return []
+
+                async def sleep(delay):
+                    nonlocal now
+                    now += delay
+                    if now > .022:
+                        tunnel.close()
+
+                with (patch.object(api, "receive_datagrams", side_effect=receive),
+                      patch.object(api, "poll_callbacks", side_effect=poll),
+                      patch.object(relay.time, "monotonic", side_effect=lambda: now),
+                      patch.object(relay.asyncio, "sleep", side_effect=sleep)):
+                    await tunnel.run()
+
+                self.assertEqual(callbacks, [0., .01, .02])
+                self.assertEqual(receives, [0., .005, .01, .015, .02] if connected else callbacks)
 
     async def test_slow_new_peer_socket_does_not_delay_an_established_peer(self):
         platform = Platform()

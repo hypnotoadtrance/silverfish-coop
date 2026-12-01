@@ -143,6 +143,8 @@ class _Traffic:
         wait = self.link_activity.get("relay_queue_wait_total_ns", 0)
         acknowledged = self.link_activity.get("keepalive_probes_acked", 0)
         heartbeat_rtt = self.link_activity.get("keepalive_rtt_total_us")
+        steam_samples = self.steam_activity.get("sdk_receive_queue_samples", 0)
+        steam_wait = self.steam_activity.get("sdk_receive_queue_total_us", 0)
         totals = asdict(self)
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
@@ -158,6 +160,7 @@ class _Traffic:
             "mean_heartbeat_rtt_us": round(heartbeat_rtt / acknowledged)
             if acknowledged and heartbeat_rtt is not None else None,
             "mean_relay_queue_wait_us": round(wait / departed / 1000) if departed else None,
+            "mean_steam_receive_queue_us": round(steam_wait / steam_samples) if steam_samples else None,
         }
 
 
