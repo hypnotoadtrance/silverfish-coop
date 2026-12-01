@@ -67,9 +67,29 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
             SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY_WITH_STASH)
 
         client.last_game["pawns"]["local"]["name"] = PAWN + "3"
+        client.last_game[inventory.HYDRATED_SAVE] = True
         await boot.sync(client)
         self.assertTrue(boot.ready(client))
         self.assertEqual(client.bridge.project_guest_inventory.await_count, 1)
+        await boot.close()
+
+    async def test_replaced_guest_save_fetches_equipment_again_in_the_same_host_session(self):
+        client, boot = self.client(self.request), inventory.GuestBootstrap()
+        await boot.sync(client)
+        await boot.running[1]
+        await boot.sync(client)
+        new_pawn = PAWN + "3"
+        client.last_game["pawns"]["local"]["name"] = new_pawn
+        gear = BODY.replace(b"item\tbackpack\t0", b"item\tequipment\t1")
+        self.host_bridge.capture_guest_inventory.return_value = gear
+        self.host.native_recipients = lambda: {OWNER: {"connected": True, "pawn": new_pawn}}
+
+        self.assertFalse(boot.ready(client))
+        await boot.sync(client)
+        await boot.running[1]
+        client.bridge.project_guest_inventory.assert_awaited_with(
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, new_pawn, 2, gear)
+        self.assertTrue(boot.ready(client))
         await boot.close()
 
     async def test_unknown_or_unbounded_character_record_is_refused_before_transfer(self):

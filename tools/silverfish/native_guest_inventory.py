@@ -12,6 +12,7 @@ import uuid
 import zlib
 
 from .native_map_preflight import valid_campaign_package
+from .native_resident_inventory_drop import CAPABILITY as HYDRATED_SAVE
 
 
 ACTION = "native-guest-inventory-bootstrap"
@@ -239,7 +240,14 @@ class GuestBootstrap:
         if client.last_game.get(_NATIVE_STATUS) is not True:
             return True
         visit = self.visit(client)
-        return visit is not None and self.hydrated == visit.retained
+        return visit is not None and self._ready(client, visit)
+
+    def _ready(self, client, visit):
+        if self.hydrated is None or self.hydrated.retained != visit.retained:
+            return False
+        # The old receipt covers its own pawn. After re-entry, the game must
+        # confirm that the replacement pawn still owns the hydrated save.
+        return self.hydrated == visit or client.last_game.get(HYDRATED_SAVE) is True
 
     async def close(self):
         running, self.running = self.running, None
@@ -259,7 +267,7 @@ class GuestBootstrap:
                 self.running = None
                 await task
             return
-        if visit is None or self.hydrated == visit.retained:
+        if visit is None or self._ready(client, visit):
             return
         if self.attempt is None or self.attempt[0] != visit:
             self.attempt = visit, uuid.uuid4().hex
@@ -307,9 +315,7 @@ class GuestBootstrap:
                 with contextlib.suppress(OSError):
                     client.control.event("native_guest_inventory_bootstrap_unavailable", reason=reason)
             return
-        # The receipt proves the retained private save was hydrated. Another
-        # pawn on a held/rejoined route must keep the local state of that save.
-        self.hydrated = visit.retained
+        self.hydrated = visit
         with contextlib.suppress(OSError):
             client.control.event("native_guest_inventory_bootstrapped", session=visit.session, epoch=visit.epoch,
                                  area=visit.area, pawn=visit.pawn, revision=revision, state=receipt["state"])
