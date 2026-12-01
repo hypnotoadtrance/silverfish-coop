@@ -1,4 +1,5 @@
 #include "guest_health.hpp"
+#include "guest_consumable.hpp"
 #include "guest_join.hpp"
 #include "guest_regen.hpp"
 #include "guest_sickness.hpp"
@@ -348,8 +349,18 @@ void health::retire_resident_host_vitals()
 
 std::optional<health::Prepared> health::prepare(std::span<const std::string_view> fields, bool ordinary)
 {
-    if (ordinary && native_guest_sickness::pending_local_tick()) return {};
-    if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary || (fields.size() != 9 && fields.size() != 11 &&
+    if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary) return {};
+    if (ordinary)
+    {
+        constexpr std::string_view prefix = "meal:";
+        if (native_guest_sickness::pending_local_tick() || fields.empty() || !fields.back().starts_with(prefix)) return {};
+        const auto sequence = number<std::uint64_t>(fields.back().substr(prefix.size()));
+        // A stock Eat All can execute after the worker sampled its projection.
+        if (!sequence || *sequence != native_guest_consumable::resident_cooked_meal_sequence(binding.session, binding.epoch))
+            return {};
+        fields = fields.first(fields.size() - 1);
+    }
+    if ((fields.size() != 9 && fields.size() != 11 &&
         fields.size() != 12 && fields.size() != 14 && fields.size() != 15 && fields.size() != 16) ||
         fields[1] != "native-guest-health-project" || fields[2] != binding.map || fields[3] != binding.session ||
         fields[4] != binding.epoch || fields[5] != binding.token || fields[6] != binding.name) return {};

@@ -373,14 +373,14 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
         async def reply(payload, _timeout):
             nonce, action, *arguments = payload.decode().rstrip("\n").split("\t")
             self.assertEqual(action, runtime.GUEST_HEALTH_PROJECT)
-            self.assertEqual(arguments, [area, session, epoch, token, pawn, *values])
+            self.assertEqual(arguments, [area, session, epoch, token, pawn, *values, "meal:23"])
             return "\t".join([runtime.GUEST_HEALTH_REPLY, "1", nonce, "7", area, session, returned_epoch, token, pawn,
                               "accepted", runtime.GUEST_HEALTH_PROJECTED, *readback]) + "\n"
 
         bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply), read_status=Mock(return_value=frame))
         original = bridge.snapshot()
         returned_epoch, readback = epoch, values.copy()
-        receipt = await bridge.command(runtime.GUEST_HEALTH_PROJECT, area, session, epoch, token, pawn, *values)
+        receipt = await bridge.command(runtime.GUEST_HEALTH_PROJECT, area, session, epoch, token, pawn, *values, "meal:23")
         self.assertIs(bridge.snapshot(), original)
         self.assertIs(bridge.remember_local_guest_health({**original, "sequence": 8}, receipt)["pawns"], original["pawns"])
         merged = bridge.remember_local_guest_health(original, receipt)
@@ -394,7 +394,7 @@ class LocalCommandTests(unittest.IsolatedAsyncioTestCase):
         for returned_epoch, bad_health in (("d" * 32, "75"), (epoch, "nan"), (epoch, "75.001")):
             readback[0] = bad_health
             with self.assertRaisesRegex(RuntimeError, "receipt"):
-                await bridge.command(runtime.GUEST_HEALTH_PROJECT, area, session, epoch, token, pawn, *values)
+                await bridge.command(runtime.GUEST_HEALTH_PROJECT, area, session, epoch, token, pawn, *values, "meal:23")
 
     async def test_compact_guest_save_retention_keeps_a_newer_world_sample(self):
         bridge = runtime.Bridge(Path("unused"), None)

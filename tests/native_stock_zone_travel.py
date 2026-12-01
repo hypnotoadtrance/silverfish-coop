@@ -2182,12 +2182,15 @@ async def prove_guest_cooked_meal(shared, fixture, client, identity):
     local, _, ready = cook_state(await fixture.action(56, "seed"))
     assert local[0] == 55 and local[1] == 50 and ready == 0, (local, ready)
     baseline = time.time()
-    retry = {b"stock_cook_approach_not_arrived", b"zone_fixture_pause_lease_unavailable"}
+    retry = {b"stock_cook_approach_not_arrived", b"zone_fixture_pause_lease_unavailable",
+             b"stock_cook_fixture_health_view_not_ready"}
+    health_identity = "|".join(identity[key] for key in ("session", "visit", "scope"))
     async with asyncio.timeout(8):
-        while (ate := await fixture.action(55)) in retry:
+        while (ate := await fixture.action(55, health_identity)) in retry:
             await asyncio.sleep(.1)
     assert ate.startswith(b"stock-cook-eat\t"), ate
-    _, before, after, remaining = ate.decode("ascii").split("\t")
+    _, before, after, remaining, guarded = ate.decode("ascii").split("\t")
+    assert guarded == "older-health-refused", ate
     current = tuple(map(float, after.split(",")))
     assert current[0] - float(before.split(",")[0]) > 1 and float(remaining) == 0, ate
 
@@ -2210,7 +2213,7 @@ async def prove_guest_cooked_meal(shared, fixture, client, identity):
     assert outcomes() == [settled]
     runtime.write_json(shared / "a-stock-cooked-meal-proof.json", {
         **identity, "verified": True, "before": before, "after": after, "local_pot_ready": float(remaining),
-        "receipt": settled["cooked_meal"], "empty_noop": True,
+        "receipt": settled["cooked_meal"], "empty_noop": True, "older_health_refused": True,
     })
 
 

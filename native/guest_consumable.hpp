@@ -38,6 +38,7 @@ namespace silverfish::native_guest_consumable
     // The caller supplies the already qualified, current ordinary guest visit.
     std::optional<ResidentCookedMeal> observe_resident_cooked_meal(const session_observation::Snapshot& guest,
         const native_guest_join::OrdinaryVisit& visit);
+    std::uint64_t resident_cooked_meal_sequence(std::string_view session, std::string_view visit);
     void consume_resident_cooked_meal(std::uint64_t sequence);
     void retire_resident_cooked_meals();
 

@@ -1601,6 +1601,7 @@ namespace
         Unreal::FFrame* frame{};
         CookingEffect before;
         std::optional<int> fatigue_effect, intox_effect;
+        std::uint64_t latest_meal{};
         std::deque<std::pair<std::uint64_t, CookingEffect>> receipts;
     };
     LocalCook local_cook;
@@ -1697,7 +1698,10 @@ namespace
             local_cook.fatigue_effect.value_or(after.fatigue - before.fatigue),
             local_cook.intox_effect.value_or(after.intox - before.intox)};
         if (delta.valid_delta() && delta != CookingEffect{})
-            local_cook.receipts.emplace_back(++recipe_sequence, delta);
+        {
+            local_cook.latest_meal = ++recipe_sequence;
+            local_cook.receipts.emplace_back(local_cook.latest_meal, delta);
+        }
     }
 
     int poll_cooking(const Lua& lua)
@@ -2318,6 +2322,13 @@ silverfish::native_guest_consumable::observe_resident_cooked_meal(
     const auto& [sequence, delta] = local_cook.receipts.front();
     return ResidentCookedMeal{sequence, std::format("{:.17g},{:.17g},{:.17g},{},{}",
         delta.food, delta.health, delta.regen, delta.fatigue, delta.intox)};
+}
+
+std::uint64_t silverfish::native_guest_consumable::resident_cooked_meal_sequence(
+    std::string_view session, std::string_view visit)
+{
+    return Unreal::IsInGameThreadRaw() && !session.empty() && local_cook.session == session && local_cook.visit == visit
+        ? local_cook.latest_meal : 0;
 }
 
 void silverfish::native_guest_consumable::consume_resident_cooked_meal(std::uint64_t sequence)

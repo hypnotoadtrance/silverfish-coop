@@ -237,7 +237,7 @@ class GuestView:
                                  guid=guid, revision=revision, item_bytes=len(text.encode("utf-8")))
             return projected, True
 
-    async def sync_health(self, client, active):
+    async def sync_health(self, client, active, *, meal_sequence=0):
         game, frame = client.last_game, client.gameplay.get(HEALTH)
         if not active or game.get("state") != "connected":
             self.health_receipt = self.health_checked = self.health_error = None
@@ -278,10 +278,12 @@ class GuestView:
             fields = runtime.GUEST_VITAL_FIELDS[:5]
         else:
             fields = ("food", "regen", "stim") if "stim" in vitals else ("food", "regen") if vitals else ()
+        values = [str(vitals.get(field, "-")) for field in fields]
+        if game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True:
+            values.append(f"meal:{meal_sequence}")
         try:
             updated = await client.bridge.command(HEALTH_PROJECT, area, session, epoch, token, name,
-                                                  str(health), str(maximum),
-                                                  *(str(vitals.get(field, "-")) for field in fields), timeout=1.5)
+                                                  str(health), str(maximum), *values, timeout=1.5)
             current_game = client.last_game
             if ((client.host_session, client.invite["character_id"], client.expected_zone, client.zone_epoch)
                     != (session, character, area, epoch)

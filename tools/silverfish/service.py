@@ -10114,7 +10114,7 @@ class Client:
             if (not await self.cooked_meals.sync(self, active)
                     and not self.bridge.resident_personal_input_pending()
                     and self.guest_personal_actions.can_project_health(self.gameplay.get(native_guest_ui.HEALTH))):
-                await self.guest_ui.sync_health(self, active)
+                await self.guest_ui.sync_health(self, active, meal_sequence=self.cooked_meals.last_sequence)
             if active and self.last_game.get("map") == self.expected_zone and time.monotonic() - self.gameplay_seen < 2:
                 resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
                 victim_visit = self.stock_interaction_scope() if resident else None

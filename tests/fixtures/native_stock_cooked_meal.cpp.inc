@@ -1,5 +1,7 @@
 // Included only in the isolated stock zone verification translation unit.
 #include "weather_reflection.hpp"
+#include "guest_consumable.hpp"
+#include "guest_health.hpp"
 
 namespace silverfish::stock_door_fixture
 {
@@ -191,8 +193,9 @@ namespace
     }
 
     std::string stock_cook_eat(const Seat& seat, U::AActor* fire, U::FDoubleProperty* ready,
-                              const StockCookStats& stats, bool empty)
+                              const StockCookStats& stats, std::string_view request)
     {
+        const bool empty = request == "empty";
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         auto* controller = seat.controller.Get();
         const auto target = stock_cook_target(fire);
@@ -217,6 +220,40 @@ namespace
         if (!closed || closed->GetOffset_Internal() != 0 || !closed->HasAnyPropertyFlags(U::CPF_Parm) ||
             !closed->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) || (!empty && !add_input))
             return "stock_cook_widget_schema_unavailable";
+
+        namespace health = silverfish::native_guest_health;
+        std::array<std::string, 12> prior_fields;
+        const auto prepare_view = [&] {
+            std::array<std::string_view, 12> fields;
+            std::ranges::transform(prior_fields, fields.begin(), [](const std::string& value) {
+                return std::string_view{value};
+            });
+            return health::prepare(fields, true);
+        };
+        if (!empty)
+        {
+            const auto first = request.find('|');
+            const auto second = first == request.npos ? request.npos : request.find('|', first + 1);
+            if (second == request.npos) return "stock_cook_fixture_health_identity_unavailable";
+            const auto session_id = request.substr(0, first);
+            const auto visit = request.substr(first + 1, second - first - 1);
+            const auto save_scope = request.substr(second + 1);
+            auto* hp = field<U::FDoubleProperty>(stats.save, STR("PlayerHealth"));
+            auto* maximum = field<U::FDoubleProperty>(pawn, STR("MaxHealth"));
+            auto* regen = field<U::FDoubleProperty>(stats.save, STR("PlayerRegen"));
+            if (!hp || !maximum || !regen) return "stock_cook_fixture_health_schema_unavailable";
+            const auto name = RC::to_utf8_string(pawn->GetFullName());
+            const auto current_hp = std::to_string(hp->GetPropertyValueInContainer(stats.save));
+            const auto current_max = std::to_string(maximum->GetPropertyValueInContainer(pawn));
+            const auto current_food = std::to_string(stats.food->GetPropertyValueInContainer(stats.save));
+            const auto current_regen = std::to_string(regen->GetPropertyValueInContainer(stats.save));
+            const auto sampled_meal = "meal:" + std::to_string(
+                silverfish::native_guest_consumable::resident_cooked_meal_sequence(session_id, visit));
+            prior_fields = {"stock-cook-fixture", "native-guest-health-project",
+                std::string{stock_cook_map}, std::string{session_id}, std::string{visit}, std::string{save_scope},
+                name, current_hp, current_max, current_food, current_regen, sampled_meal};
+            if (!prepare_view()) return "stock_cook_fixture_health_view_not_ready";
+        }
 
         const auto opened = stock_cook_interact(pawn, *target);
         if (opened != "stock_interact_pressed") return std::string(opened);
@@ -255,7 +292,15 @@ namespace
             controller->ProcessEvent(close_menu, &result);
         }
         if (menus.size() != 0) return "stock_cook_widget_left_open";
-        return std::format("stock-cook-eat\t{}\t{}\t{:.6f}", before, after, remaining);
+        const auto result = std::format("stock-cook-eat\t{}\t{}\t{:.6f}", before, after, remaining);
+        if (empty) return result;
+        if (prepare_view()) return "stock_cook_older_health_still_eligible";
+        const auto current_meal = "meal:" + std::to_string(
+            silverfish::native_guest_consumable::resident_cooked_meal_sequence(prior_fields[3], prior_fields[4]));
+        if (current_meal == prior_fields.back()) return "stock_cook_local_meal_sequence_unchanged";
+        prior_fields.back() = current_meal;
+        if (!prepare_view()) return "stock_cook_newer_health_view_unavailable";
+        return result + "\tolder-health-refused";
     }
 
     std::string stock_cooked_meal_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -273,7 +318,7 @@ namespace
 
         if (role == Role::client)
         {
-            if (request.action == 55) return stock_cook_eat(seat, pot, ready, local, request.pawn == "empty");
+            if (request.action == 55) return stock_cook_eat(seat, pot, ready, local, request.pawn);
             if (request.action == 56)
             {
                 if (request.pawn == "seed" && (remaining != 0. || !local.seed()))
