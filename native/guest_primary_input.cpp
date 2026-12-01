@@ -2681,9 +2681,11 @@ namespace silverfish::native_guest_primary_input
     ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,
                                                U::AActor* target, bool aim_through_release)
     {
-        if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") ||
-            !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") ||
-            !U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
+        const bool named_proof = env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") ||
+            env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF");
+        if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") || !named_proof)
+            return {false, "native_resident_shot_fixture_disabled"};
+        if (!U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
             resident_shots.seat.pawn.Get() != pawn || resident_shots.save.Get() != save || !current_resident_shooter())
             return {false, "native_resident_shot_fixture_scope_unavailable"};
         if (resident_shots.active || resident_shots.records.size() >= resident_shot_limit ||
