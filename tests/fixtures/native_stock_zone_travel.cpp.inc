@@ -9,6 +9,7 @@
 #include "local_bridge.hpp"
 #include "resident_avatar_view.hpp"
 #include "session_observation.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
@@ -53,6 +54,8 @@ namespace
     constexpr auto stock_exit_type = STR("/Game/Classes/ScriptingActors/Level_Exit_BP.Level_Exit_BP_C");
     constexpr auto stock_box_type = STR("/Script/Engine.BoxComponent");
     constexpr auto stock_bag_type = STR("/Game/Classes/Items/Random_GearBag_Starter.Random_GearBag_Starter_C");
+    constexpr unsigned dock_wall_host_retreat = 206, dock_wall_guest_attempt = 207;
+    constexpr unsigned dock_wall_guest_retreat = 208, dock_wall_host_attempt = 209, dock_wall_host_cross = 210;
 
     struct ZoneFixtureRequest
     {
@@ -133,7 +136,34 @@ namespace
                (point[2] - origin[2]) * axis[2];
     }
 
-    std::string zone_fixture_cross(const Seat& seat, const ZoneFixtureRequest& request)
+    std::optional<U::UObject*> zone_fixture_sweep(U::AActor* pawn, const U::FVector& target)
+    {
+        namespace reflect = silverfish::weather_reflection;
+        constexpr auto path = STR("/Script/Engine.Actor:K2_SetActorLocation");
+        constexpr auto hit_path = STR("/Script/Engine.HitResult");
+        auto* function = find<U::UFunction>(path);
+        auto* hit_type = find<U::UScriptStruct>(hit_path);
+        auto* hit = field<U::FStructProperty>(function, STR("SweepHitResult"));
+        auto* component = field<U::FWeakObjectProperty>(hit_type, STR("Component"));
+        auto* blocking = field<U::FBoolProperty>(hit_type, STR("bBlockingHit"));
+        auto* teleport = field<U::FBoolProperty>(function, STR("bTeleport"));
+        if (!function || !hit || !component || !blocking || !teleport ||
+            !hit->HasAnyPropertyFlags(U::CPF_OutParm)) return {};
+        reflect::Call call{pawn, path, 5, function->GetParmsSize()};
+        constexpr auto vector_path = STR("/Script/CoreUObject.Vector");
+        if (!call.structure(STR("NewLocation"), 0, sizeof(FixtureVector), vector_path) ||
+            !call.set_bool(STR("bSweep"), sizeof(FixtureVector), true) ||
+            !call.structure(STR("SweepHitResult"), hit->GetOffset_Internal(), hit->GetSize(), hit_path) ||
+            !call.set_bool(STR("bTeleport"), teleport->GetOffset_Internal(), false)) return {};
+        const FixtureVector at{target.X(), target.Y(), target.Z()};
+        call.copy_at(0, at);
+        call.invoke(pawn);
+        auto* result = hit->ContainerPtrToValuePtr<void>(call.data.data());
+        if (!blocking->GetPropertyValueInContainer(result)) return static_cast<U::UObject*>(nullptr);
+        return reflect::owner(component->GetPropertyValueInContainer(result).Get());
+    }
+
+    std::string zone_fixture_cross(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const auto map = session::world_package(world);
@@ -141,22 +171,32 @@ namespace
         unsigned step = request.action;
         std::span<const StockOverlap> candidates{stock_overlaps};
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
-        if (step >= 190 && step <= 192 && stock_dock_combat_fixture_enabled())
+        if (((step >= 190 && step <= 192) || (step >= dock_wall_host_retreat && step <= dock_wall_host_cross)) &&
+            stock_dock_combat_fixture_enabled())
         {
             candidates = stock_dock_overlaps;
-            step -= 188;
+            if (step <= 192) step -= 188;
         }
 #endif
         for (const auto& candidate : candidates)
             if (candidate.map == map) route = &candidate;
         if (!route) return "zone_fixture_wrong_stock_map";
         auto* local = static_cast<U::AActor*>(seat.pawn.Get());
-        const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), local, 1);
-        if (!roster.roster || roster.roster->guests.size() != 1) return "zone_fixture_roster_unavailable";
-        const auto& peer = roster.roster->guests.front();
-        auto* guest = peer.pawn;
-        if (!guest || peer.state != session::RosterMemberState::ready || peer.pawn_name != request.pawn ||
-            !bool_field(local, STR("Dead"), false) || !bool_field(guest, STR("Dead"), false))
+        U::AActor* remote{};
+        if (role == Role::host)
+        {
+            const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), local, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "zone_fixture_roster_unavailable";
+            const auto& peer = roster.roster->guests.front();
+            if (peer.state == session::RosterMemberState::ready && peer.pawn_name == request.pawn) remote = peer.pawn;
+        }
+        else if (step == dock_wall_guest_attempt && RC::to_utf8_string(local->GetFullName()) == request.pawn)
+        {
+            const auto snapshot = session::observe(world, session::Seat::guest, map, false);
+            if (snapshot && snapshot->pawns.size() == 2 && snapshot->pawns.front().actor == local)
+                remote = snapshot->pawns.back().actor;
+        }
+        if (!remote || !bool_field(local, STR("Dead"), false) || !bool_field(remote, STR("Dead"), false))
             return "zone_fixture_exact_live_party_required";
 
         const auto placed = [&](const U::TCHAR* name) {
@@ -214,45 +254,49 @@ namespace
                 force_net->HasAnyFunctionFlags(U::FUNC_Native))
                 pawn->ProcessEvent(force_net, nullptr);
         };
-        auto* pawn = step == 2 ? guest : local;
+        auto* pawn = step == 2 ? remote : local;
         auto original = pawn->K2_GetActorLocation();
         const auto facing = pawn->K2_GetActorRotation();
         const auto wall_square = [](U::FVector first, U::FVector second) {
             const auto dx = first.X() - second.X(), dy = first.Y() - second.Y(), dz = first.Z() - second.Z();
             return dx * dx + dy * dy + dz * dz;
         };
-        if (step == 198)
+        if (step == 198 || step == dock_wall_host_retreat || step == dock_wall_guest_retreat)
         {
-            // Move the exact admitted guest away on the playable side, leaving the host at
-            // the normal approach point. The next request lets the same engine tick arm the wall.
-            auto at = local->K2_GetActorLocation();
-            const auto retreat = point(depth + 2250., lateral, at.GetZ());
-            if (!guest->K2_TeleportTo(retreat, guest->K2_GetActorRotation()))
+            auto* retreating = step == dock_wall_host_retreat ? local : remote;
+            auto* waiting = retreating == local ? remote : local;
+            const auto retreat = point(depth + 2250., lateral, retreating->K2_GetActorLocation().Z());
+            if (!retreating->K2_TeleportTo(retreat, retreating->K2_GetActorRotation()))
                 return "zone_fixture_wall_retreat_unavailable";
-            const auto distance = wall_square(guest->K2_GetActorLocation(), at);
-            if (distance <= 1500. * 1500.)
+            if (wall_square(retreating->K2_GetActorLocation(), waiting->K2_GetActorLocation()) <= 1500. * 1500.)
                 return "zone_fixture_wall_party_not_separated";
-            force_update(guest);
+            force_update(retreating);
             return "stock_wall_party_separated";
         }
-        if (step == 199 || step == 200)
+        if (step == 199 || step == 200 || step == dock_wall_guest_attempt ||
+            step == dock_wall_host_attempt || step == dock_wall_host_cross)
         {
-            const bool expect_block = step == 199;
-            const auto distance = wall_square(guest->K2_GetActorLocation(), original);
+            const bool expect_block = step != 200 && step != dock_wall_host_cross;
+            const auto distance = wall_square(remote->K2_GetActorLocation(), original);
             if ((distance > 1500. * 1500.) != expect_block)
                 return "zone_fixture_wall_party_distance_mismatch";
-            const auto target = point(std::max(0., depth - 135.), lateral, original.GetZ());
-            U::FHitResult hit{};
-            local->K2_SetActorLocation(target, true, hit, false);
+            const FixtureVector origin{original.X(), original.Y(), original.Z()};
+            const auto lane = std::clamp(zone_fixture_side(origin, *center, tangent), -interior, interior);
+            const auto target = point(std::max(0., depth - 135.), lane, original.GetZ());
+            const auto hit = zone_fixture_sweep(local, target);
+            if (!hit) return "zone_fixture_wall_sweep_schema";
             const bool inside = zone_fixture_overlap(box, local) == true;
             const auto gap = wall_square(local->K2_GetActorLocation(), target);
             if (!expect_block)
                 return inside && gap < 1. ? "stock_overlap_entered" : "zone_fixture_wall_refused_group";
             if (inside || gap < 1.)
-                return "zone_fixture_wall_separated_host_crossed";
+                return "zone_fixture_wall_separated_pawn_crossed";
             if (!local->K2_TeleportTo(original, facing) || zone_fixture_overlap(box, local) != false)
                 return "zone_fixture_wall_approach_restore_failed";
-            return "stock_wall_blocked_separated_host";
+            if (!exact(*hit, STR("/Script/Engine.TriggerBox")) || (*hit)->HasAnyFlags(U::RF_WasLoaded))
+                return *hit ? "zone_fixture_wall_hit_wrong_actor:" + RC::to_utf8_string((*hit)->GetFullName())
+                            : "zone_fixture_wall_no_blocker_hit";
+            return role == Role::host ? "stock_wall_blocked_separated_host" : "stock_wall_blocked_separated_guest";
         }
         if (step == 4)
         {
@@ -2229,8 +2273,9 @@ namespace
 #endif
                 if (lease->role == Role::client && request->action == 1)
                     result = zone_fixture_inventory(native_scene->seat);
-                else if (lease->role == Role::host && request->action > 1)
-                    result = zone_fixture_cross(native_scene->seat, *request);
+                else if ((lease->role == Role::host && request->action > 1) ||
+                         (lease->role == Role::client && request->action == dock_wall_guest_attempt))
+                    result = zone_fixture_cross(native_scene->seat, *request, lease->role);
             }
         }
         catch (const std::exception& error)
@@ -2252,6 +2297,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action >= 198 && action <= 200;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
     action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
+    action_enabled |= action >= dock_wall_host_retreat && action <= dock_wall_host_cross &&
+        stock_dock_combat_fixture_enabled();
 #endif
     action_enabled |= action >= 152 && action <= 153 && crossroads_frame_fixture_enabled();
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
@@ -2314,7 +2361,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
         pawn_name.remove_prefix(streamed_approach.size());
 #endif
     if (((action >= 2 && action <= 5) || action == 8 || action == 10 || action == 11 || action == 187 ||
-          (action >= 198 && action <= 200)) &&
+          (action >= 198 && action <= 200) || (action >= dock_wall_host_retreat && action <= dock_wall_host_cross)) &&
         !pawn_name.starts_with("Player_FP_C "))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);

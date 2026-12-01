@@ -27,6 +27,7 @@ WAREHOUSE_CIRCUIT = f"CircutBox_BP_C {DOCK}.Tut_Dock_P:PersistentLevel.CircutBox
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
+EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 FLARE = "/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
@@ -816,7 +817,21 @@ def actor_scope(row, source, route):
         source["session"], source["character"], source["visit"], route.destination)
 
 
-async def guest_leg(shared, client, identity, route, role_frame, label):
+async def guest_leg(shared, fixture, client, identity, route, role_frame, label):
+    if os.environ.get(EXIT_WALL_FLAG) == "1":
+        outcome = f"a-stock-dock-{label}-exit-wall-outcome"
+        try:
+            staged = await witness(shared, f"b-stock-dock-{label}-wall-guest-ready", identity, timeout=30)
+            assert staged["ready"], staged
+            result = await fixture_reply(fixture, 207, identity["pawn"], retry=(
+                b"zone_fixture_wall_party_distance_mismatch", b"zone_fixture_exact_live_party_required"))
+            assert result == b"stock_wall_blocked_separated_guest", (route, result)
+            assert client.stock_interaction_scope() == (
+                identity["session"], identity["visit"], route.source, identity["pawn"])
+        except (AssertionError, RuntimeError, TimeoutError) as error:
+            record(shared, outcome, identity, verified=False, error=repr(error))
+        else:
+            record(shared, outcome, identity, verified=True)
     notice = await message(shared / f"b-stock-dock-{label}.json",
                            lambda row: actor_scope(row, identity, route), timeout=58)
     if notice.get("skipped"):
@@ -843,17 +858,28 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
     revision = checkpoint(engine)["revision"]
     driver = host.last_game["native_roster"]["driver"]
     start = host.control.generation, host.zone_epoch
+    sweep = os.environ.get(EXIT_WALL_FLAG) == "1"
     try:
         for step in (190, 191):
             staged = await fixture_reply(fixture, step, pawn)
             assert staged == b"stock_approach_positioned", (route, step, staged)
     except (AssertionError, RuntimeError, TimeoutError) as error:
+        if sweep:
+            record(shared, f"b-stock-dock-{label}-wall-guest-ready", identity, ready=False)
         if label == "entry" and (host.control.generation, host.zone_epoch) == start:
             record(shared, f"b-stock-dock-{label}", identity, map=route.destination,
                    source_visit=identity["visit"], skipped=True, error=repr(error))
             return None
         raise
-    crossed = await fixture_reply(fixture, 192, pawn)
+    if sweep:
+        outcome = f"b-stock-dock-{label}-exit-wall-outcome"
+        try:
+            await host_exit_wall(shared, fixture, engine, host, identity, pawn, route, checkpoint, revision, label)
+        except (AssertionError, RuntimeError, TimeoutError) as error:
+            record(shared, outcome, identity, verified=False, error=repr(error))
+        else:
+            record(shared, outcome, identity, verified=True)
+    crossed = await fixture_reply(fixture, 210 if sweep else 192, pawn)
     assert crossed == b"stock_overlap_entered", (route, crossed)
 
     def departure():
@@ -894,8 +920,33 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
     return remote, new_pawn
 
 
+async def host_exit_wall(shared, fixture, engine, host, identity, pawn, route, checkpoint, revision, label):
+    attempt = await fixture_reply(fixture, 206, pawn)
+    ready = attempt == b"stock_wall_party_separated"
+    record(shared, f"b-stock-dock-{label}-wall-guest-ready", identity, ready=ready)
+    guest = None
+    try:
+        if ready:
+            guest = await witness(shared, f"a-stock-dock-{label}-exit-wall-outcome", identity, timeout=20)
+        assert ready, (route, attempt)
+    finally:
+        assert await fixture_reply(fixture, 191, pawn) == b"stock_approach_positioned"
+
+    assert await fixture_reply(fixture, 208, pawn) == b"stock_wall_party_separated"
+    try:
+        # Let the previous within-range approach expire before testing the blocker.
+        await asyncio.sleep(1)
+        blocked = await fixture_reply(fixture, 209, pawn)
+        assert blocked == b"stock_wall_blocked_separated_host", (route, blocked)
+        assert (host.zone_epoch, host.last_game["map"], checkpoint(engine)["revision"]) == (
+            identity["visit"], route.source, revision)
+        assert guest and guest["verified"], guest
+    finally:
+        assert await fixture_reply(fixture, 190, pawn) == b"stock_approach_positioned"
+
+
 async def guest(shared, fixture, client, identity, role_frame):
-    current = await guest_leg(shared, client, identity, ROUTES[0], role_frame, "entry")
+    current = await guest_leg(shared, fixture, client, identity, ROUTES[0], role_frame, "entry")
     if current is None:
         record(shared, "a-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
         return identity
@@ -909,7 +960,7 @@ async def guest(shared, fixture, client, identity, role_frame):
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
-    return await guest_leg(shared, client, current, ROUTES[1], role_frame, "return")
+    return await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
 
 
 async def host(shared, fixture, engine, worker, host_identity, identity, pawn, checkpoint, bound):
