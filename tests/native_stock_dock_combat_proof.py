@@ -104,11 +104,11 @@ async def fixture_reply(fixture, action, argument, *, retry=(), timeout=8):
 
 async def dock_flare_world(fixture, projectile):
     raw = await fixture_reply(fixture, 194, f"flare-world|{projectile}", retry=(b"dock_fixture_waiting_",))
-    tag, lit, visible, *position = raw.split(b"\t")
+    tag, lit, visible, replicating, *position = raw.split(b"\t")
     assert tag == b"stock-dock-flare" and (lit, visible) == (b"true", b"true"), raw
     coordinates = tuple(map(float, position))
     assert len(coordinates) == 3 and all(map(math.isfinite, coordinates)), raw
-    return coordinates
+    return {"location": coordinates, "replicating": replicating == b"true"}
 
 
 async def guest_flare(shared, fixture, client, identity):
@@ -132,10 +132,11 @@ async def guest_flare(shared, fixture, client, identity):
     replay = await client.gameplay_action(native_flare.RESIDENT, event["operation_id"], target)
     outcome = replay[native_flare.RESIDENT_RESULT]
     assert (outcome["status"], outcome["before"], outcome["after"], outcome["guid"]) == ("applied", 2, 1, guid), outcome
+    record(shared, "a-stock-dock-flare-thrown", identity, proof=outcome)
     position = await dock_flare_world(fixture, outcome["projectile"])
     assert await fixture.action(194, f"flare-read|{guid}") == f"stock-dock-equip-ready\t{guid}\t1".encode("ascii")
     assert fingerprint(client.bridge.process.profile) == before
-    record(shared, "a-stock-dock-flare-thrown", identity, proof=outcome, position=position)
+    record(shared, "a-stock-dock-flare-visible", identity, position=position)
     await witness(shared, "b-stock-dock-flare-proof", identity)
 
 
@@ -151,13 +152,15 @@ async def host_flare(shared, fixture, engine, host, identity, pawn, checkpoint):
     outcome = thrown["proof"]
     assert (outcome["after"], outcome["guid"]) == (1, guid), outcome
     position = await dock_flare_world(fixture, outcome["projectile"])
+    record(shared, "b-stock-dock-flare-visible", identity, position=position)
     inventory = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, DOCK,
                                                            identity["character"], pawn)
     weapon, = [row for row in inventory.splitlines() if guid.encode("ascii") in row]
     assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=1" in weapon, weapon
+    guest = await witness(shared, "a-stock-dock-flare-visible", identity, timeout=12)
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     record(shared, "b-stock-dock-flare-proof", identity, verified=True, share=outcome["projectile"],
-           host_position=position, guest_position=thrown["position"], checkpoint_unchanged=True)
+           host_position=position, guest_position=guest["position"], checkpoint_unchanged=True)
 
 
 async def read_worker(fixture):
@@ -265,12 +268,17 @@ async def guest_shotgun(shared, fixture, client, identity):
     started = await fixture_reply(fixture, 194, f"reload|{guid}")
     assert started.startswith(b"stock-dock-reload\t1\t"), started
     event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
-                                         if row.get("event", "").startswith("native_weapon_reload_result_")), None),
+                                         if (row.get("event", "").startswith("native_weapon_reload_result_")
+                                             or row.get("event", "").startswith("native_guest_reload_input"))), None),
                            "the Sawed-Off Shotgun manual reload", timeout=12)
-    assert event["event"] == "native_weapon_reload_result_relayed", event
+    assert event["event"] in ("native_weapon_reload_result_relayed", "native_guest_reload_input"), event
+    if event["event"] == "native_guest_reload_input":
+        state = event["native_guest_weapon"]
+        assert (state["guid"], state["before"], state["after"], state["reserve_before"], state["reserve_after"]) == (
+            guid, 1, 2, 5, 4), state
     assert await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",)
                                ) == f"stock-dock-equip-ready\t{guid}\t2".encode("ascii")
-    record(shared, "a-stock-dock-shotgun-reloaded", identity, operation=event["operation_id"])
+    record(shared, "a-stock-dock-shotgun-reloaded", identity, operation=event["operation_id"], path=event["event"])
 
     ready = await witness(shared, "b-stock-dock-shotgun-position", identity)
     await guest_position(client, identity, ready["position"])

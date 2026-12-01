@@ -340,7 +340,8 @@ namespace
 
     bool project_circuit(const Power::Seat& seat, const Device& device, bool desired)
     {
-        if (state(device).powered == desired) return true;
+        // Unreal can deliver Powered before the co-op state row. Check the
+        // linked bulbs even when the switch's replicated bit already matches.
         auto* visuals = method(device, STR("UserConstructionScript"), 0, 0);
         auto* linked = field<U::FArrayProperty>(device.actor, STR("ActorsToPower"));
         auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;

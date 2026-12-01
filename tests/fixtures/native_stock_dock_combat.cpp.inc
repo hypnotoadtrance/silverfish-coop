@@ -426,14 +426,35 @@ namespace
         if (verb == "flare-world")
         {
             auto* world = U::Cast<U::UWorld>(seat.world.Get());
-            auto* actor = find<U::AActor>(RC::to_wstring(argument).c_str());
-            if (!stock_actor(actor, world, host ? 3 : 1) || !exact(actor, dock_flare_projectile) ||
-                RC::to_utf8_string(actor->GetPathName()) != argument) return "dock_fixture_waiting_flare_projectile";
+            U::AActor* actor{};
+            if (host)
+            {
+                actor = find<U::AActor>(RC::to_wstring(argument).c_str());
+                if (!stock_actor(actor, world, 3) || !exact(actor, dock_flare_projectile) ||
+                    RC::to_utf8_string(actor->GetPathName()) != argument) return "dock_fixture_waiting_flare_projectile";
+            }
+            else if (auto* type = find<U::UClass>(dock_flare_projectile))
+            {
+                // Replicated runtime actors can have different object names in
+                // each process. This fixture throws one live flare in the map.
+                std::vector<U::AActor*> flares;
+                U::UGameplayStatics::GetAllActorsOfClass(world, type, flares);
+                for (auto* candidate : flares)
+                {
+                    if (candidate && !candidate->HasAnyFlags(U::RF_WasLoaded) && stock_actor(candidate, world, 1))
+                    {
+                        if (actor) return "dock_fixture_flare_replica_ambiguous";
+                        actor = candidate;
+                    }
+                }
+            }
+            if (!actor) return "dock_fixture_waiting_flare_projectile";
             auto* light = object_field(actor, STR("PointLight"));
             if (!live(light) || light->GetOuterPrivate() != actor) return "dock_fixture_flare_light_unavailable";
             const auto position = actor->K2_GetActorLocation();
-            return std::format("stock-dock-flare\t{}\t{}\t{:.3f}\t{:.3f}\t{:.3f}",
+            return std::format("stock-dock-flare\t{}\t{}\t{}\t{:.3f}\t{:.3f}\t{:.3f}",
                 bool_field(actor, STR("Lit"), true), bool_field(light, STR("bVisible"), true),
+                bool_field(actor, STR("bReplicates"), true),
                 position.X(), position.Y(), position.Z());
         }
         if (verb == "flare-loadout")
