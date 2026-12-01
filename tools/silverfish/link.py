@@ -565,6 +565,8 @@ class _TransportStatistics:
     interaction_priority_passes: int = 0
     large_interaction_streams_queued: int = 0
     large_interaction_priority_passes: int = 0
+    interaction_replies_compressed: int = 0
+    interaction_reply_bytes_saved: int = 0
     snapshot_priority_passes: int = 0
     weapon_cues_rejected_full_queue: int = 0
     prop_pose_datagrams_queued: int = 0
@@ -602,7 +604,7 @@ class _TransportStatistics:
 
 
 def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _MAX_SNAPSHOT_FRAME,
-                     stats: _TransportStatistics | None = None) -> bytes:
+                     compress_interaction: bool = False, stats: _TransportStatistics | None = None) -> bytes:
     started = perf_counter_ns() if snapshot and stats is not None else None
     body = _encode_action(result, limit=_MAX_SNAPSHOT_BODY if snapshot else _MAX_ACTION_BODY)
     frame = b"".join((b'{"result":', body, b"}"))
@@ -613,11 +615,18 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
     # Small deltas repeat world keys, paths and revision IDs across changed sections.
     # Keep the existing codec and use compression only when the result is smaller.
     minimum = _COMPRESS_DELTA_MINIMUM if isinstance(delta, dict) else _COMPRESS_SNAPSHOT_MINIMUM
-    if snapshot and (rows or plaintext_size >= minimum):
+    # Large gameplay receipts can compete with stock UDP for several packets.
+    # Use the existing response format and keep small replies on the plain path.
+    compress_receipt = not snapshot and compress_interaction and plaintext_size > _FRAGMENT_SIZE
+    if (snapshot and (rows or plaintext_size >= minimum)) or compress_receipt:
         compressor = zlib.compressobj(level=1, zdict=_SNAPSHOT_DICTIONARY)
         compressed = _COMPRESSED_SNAPSHOT + compressor.compress(frame) + compressor.flush()
-        if len(compressed) < plaintext_size:
+        saved = plaintext_size - len(compressed)
+        if saved >= (max(24, plaintext_size // 8) if compress_receipt else 1):
             frame = compressed
+            if compress_receipt and stats is not None:
+                stats.interaction_replies_compressed += 1
+                stats.interaction_reply_bytes_saved += saved
     maximum = min(snapshot_limit, _MAX_SNAPSHOT_FRAME) if snapshot else _MAX_ACTION_FRAME
     if len(frame) > maximum:
         if snapshot and stats is not None:
@@ -641,16 +650,16 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
     return frame
 
 
-def _decode_response(frame: bytes) -> Action:
+def _decode_response(frame: bytes, *, snapshot: bool = True) -> Action:
     if frame.startswith(_COMPRESSED_SNAPSHOT):
         decoder = zlib.decompressobj(zdict=_SNAPSHOT_DICTIONARY)
-        maximum = _MAX_SNAPSHOT_BODY + 16
+        maximum = _MAX_SNAPSHOT_BODY + 16 if snapshot else _MAX_ACTION_FRAME
         try:
             frame = decoder.decompress(frame[len(_COMPRESSED_SNAPSHOT):], maximum + 1)
         except zlib.error:
-            raise LinkError("invalid compressed snapshot") from None
+            raise LinkError("invalid compressed application response") from None
         if len(frame) > maximum or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-            raise LinkError("invalid compressed snapshot")
+            raise LinkError("invalid compressed application response")
     return _decode_action(frame)
 
 
@@ -1821,7 +1830,8 @@ class HostLink:
                     return None
                 if not isinstance(result, dict):
                     raise LinkError("invalid application callback response")
-                return _encode_response(result, snapshot=action.snapshot, snapshot_limit=snapshot_limit, stats=self._stats)
+                return _encode_response(result, snapshot=action.snapshot, snapshot_limit=snapshot_limit,
+                                        compress_interaction=protocol.game_access, stats=self._stats)
         except TimeoutError:
             return _encode_action({"error": "timed_out"})
         except Exception:
@@ -2226,7 +2236,7 @@ class _ClientProtocol(_LinkProtocol):
             return
         try:
             started = perf_counter_ns() if action.snapshot else None
-            envelope = _decode_response(bytes(action.body))
+            envelope = _decode_response(bytes(action.body), snapshot=action.snapshot)
             result = envelope.get("result")
             if envelope.keys() == {"result"} and isinstance(result, dict):
                 if started is not None:

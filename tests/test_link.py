@@ -1280,6 +1280,44 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LinkError):
             link._decode_response(wire + b"trailing")
 
+    async def test_large_gameplay_receipt_uses_existing_compression_and_prioritizes_small_wire_reply(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(64)
+        host_protocol = self.host._protocols[self.request["guest_id"]]
+        stock_receipt = {"ok": True, "items": [
+            {"guid": f"{index:032x}", "class_path": "/Game/Classes/Items/ItemBandage", "quantity": index + 1}
+            for index in range(24)
+        ]}
+
+        async def receipt(_, __):
+            for index in range(4):
+                host_protocol.forward_game_packet(b"pending world packet " + bytes((index,)))
+            return stock_receipt
+
+        self.application_handler = receipt
+        plain = link._encode_response(stock_receipt, snapshot=False)
+        self.assertGreater(len(plain), link._FRAGMENT_SIZE)
+        self.assertEqual(await self.client.request({"action": "transfer"}), stock_receipt)
+        stats = self.host.statistics()
+        self.assertEqual(stats["interaction_replies_compressed"], 1)
+        self.assertGreater(stats["interaction_reply_bytes_saved"], len(plain) - link._FRAGMENT_SIZE)
+        self.assertEqual(stats["large_interaction_streams_queued"], 0)
+        self.assertGreater(stats["interaction_priority_passes"], 0)
+        self.assertCountEqual([(await self.client_inbox.next())[0] for _ in range(4)],
+                              [b"pending world packet " + bytes((index,)) for index in range(4)])
+
+    def test_compressed_gameplay_receipt_preserves_size_limit_and_skips_small_replies(self):
+        tiny = {"ok": True}
+        self.assertEqual(link._encode_response(tiny, snapshot=False, compress_interaction=True),
+                         link._encode_response(tiny, snapshot=False))
+        too_large = {"ok": True, "payload": "x" * link._MAX_ACTION_FRAME}
+        with self.assertRaises(LinkError):
+            link._encode_response(too_large, snapshot=False, compress_interaction=True)
+        wire = link._encode_response(too_large, snapshot=True)
+        self.assertEqual(link._decode_response(wire, snapshot=True)["result"], too_large)
+        with self.assertRaises(LinkError):
+            link._decode_response(wire, snapshot=False)
+
     async def test_large_world_snapshot_is_compressed_and_game_datagrams_stay_independent(self):
         world = {"ok": True, "gameplay": {"loot_sources": [
             f"/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_{index}"
