@@ -963,7 +963,8 @@ async def warehouse_debris(shared, fixture, identity, *, host=False):
     await sample((1, 0, 0))
     if host:
         await witness(shared, "a-stock-warehouse-debris-ready", identity)
-        assert await fixture_reply(fixture, 194, "plank-break") == b"stock-dock-plank-break"
+        broken = await fixture_reply(fixture, 194, "plank-break")
+        assert broken == b"stock-dock-plank-break", broken
         record(shared, "b-stock-warehouse-debris-broken", identity)
     else:
         record(shared, "a-stock-warehouse-debris-ready", identity)

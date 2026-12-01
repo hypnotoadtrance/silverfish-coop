@@ -521,7 +521,7 @@ namespace
             auto* hit_type = hit ? hit->GetStruct().Get() : nullptr;
             auto* location = field<U::FStructProperty>(hit_type, STR("Location"));
             auto* impact = field<U::FStructProperty>(hit_type, STR("ImpactPoint"));
-            auto* vector = find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector"));
+            auto* vector = find<U::UScriptStruct>(STR("/Script/Engine.Vector_NetQuantize"));
             alignas(std::max_align_t) std::array<std::byte, 512> parameters{};
             if (!method || method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || method->GetNumParms() != 2 ||
                 method->GetParmsSize() > parameters.size() || !flag || !hit_type ||
