@@ -169,7 +169,6 @@ namespace
     constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
     constexpr std::string_view resident_passive_tick_action = "native-resident-passive-tick";
     constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
-    constexpr auto resident_sprints_action = "native-resident-host-guest-sprints";
     constexpr std::string_view resident_melee_action = "native-resident-melee-contact";
     constexpr std::size_t resident_melee_body_limit = 768;
     namespace melee = silverfish::native_guest_melee;
@@ -248,7 +247,6 @@ namespace
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release, resident_host_friendly_fire,
-        resident_host_guest_sprints,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release, resident_host_recovery_travel, resident_host_scripted_travel,
         resident_host_dream_travel,
@@ -327,7 +325,6 @@ namespace
         std::pair{"native-resident-host-return", NativeCommand::resident_host_return},
         std::pair{"native-resident-host-release", NativeCommand::resident_host_release},
         std::pair{"native-resident-host-friendly-fire", NativeCommand::resident_host_friendly_fire},
-        std::pair{resident_sprints_action, NativeCommand::resident_host_guest_sprints},
         std::pair{"native-resident-host-creator-open", NativeCommand::resident_host_creator_open},
         std::pair{"native-resident-host-creator-fixture", NativeCommand::resident_host_creator_fixture},
         std::pair{"native-resident-host-travel", NativeCommand::resident_host_travel},
@@ -423,6 +420,13 @@ namespace
     std::deque<std::string> input;
     bool crate_outcome_input_enabled{};
     std::string prop_poses;
+    struct GuestSprintFrame
+    {
+        std::string fields;
+        BridgeClock::time_point expires;
+    };
+    GuestSprintFrame guest_sprint_frame;
+    constexpr std::uint32_t guest_sprint_frame_limit = 4096;
     std::string local_prop_pose;
     std::string stock_loot_motion;
     std::string local_avatar_pose;
@@ -657,8 +661,6 @@ namespace
             }
             else
             {
-                if (action == resident_sprints_action && id_end + 1 + payload.size() <= 3072)
-                    return NativeCommand::resident_host_guest_sprints;
                 if (action == board_catalog_action) return NativeCommand::resident_board_catalog;
                 if (action == party_host_action) return NativeCommand::resident_party_host;
                 if (action == wipe_host_action) return NativeCommand::resident_wipe_host;
@@ -1091,6 +1093,7 @@ namespace
         stock_loot_motion.clear();
         local_avatar_pose.clear();
         remote_avatar_poses.clear();
+        guest_sprint_frame = {};
         remote_footsteps.clear();
         weapon_cues_enabled = false;
         clear_weapon_cues();
@@ -4762,38 +4765,6 @@ namespace
             resident_friendly_fire_scope = enabled ? std::string{scope} : std::string{};
             return {true, true, enabled ? "native_friendly_fire_enabled" : "native_friendly_fire_disabled"};
         }
-        if (action == NativeCommand::resident_host_guest_sprints)
-        {
-            namespace kinds = silverfish::session_observation;
-            if (fields.count < 4 || fields.count > 4 + 2 * kinds::host_roster_limit || (fields.count - 4) % 2)
-                return reject("native_guest_sprint_arguments");
-            auto* world = startup::command_world(engine);
-            const auto current = host::observe_ordinary(world, std::nullopt);
-            if (!current || current->phase != kinds::Phase::hosting || current->scope != scope ||
-                current->map != value[3] || !current->roster || !current->connection || current->connection->pawns.empty())
-                return reject("native_guest_sprint_scope");
-            auto* stock = current->connection->pawns.front().save;
-            const auto live = guests::live_guests(*current->roster, stock, scope);
-            std::array<std::optional<bool>, kinds::host_roster_limit> desires{};
-            if (live.size() > desires.size()) return reject("native_guest_sprint_roster");
-            for (std::size_t index = 4; index < fields.count; index += 2)
-            {
-                const auto entry = std::ranges::find(live, value[index], &guests::LiveGuest::pawn_name);
-                if (entry == live.end() || (value[index + 1] != "1" && value[index + 1] != "0"))
-                    return reject("native_guest_sprint_member");
-                auto& desired = desires[entry - live.begin()];
-                if (desired.has_value()) return reject("native_guest_sprint_duplicate");
-                desired = value[index + 1] == "1";
-            }
-            for (std::size_t seat = 0; seat < live.size(); ++seat)
-            {
-                const auto& guest = live[seat];
-                if (!silverfish::native_guest_movement::apply_resident_sprint(
-                        guest.pawn, guest.save, stock, desires[seat].value_or(false)))
-                    return reject("native_guest_sprint_stock_action");
-            }
-            return {true, true, "native_guest_sprint_applied"};
-        }
         if (action == NativeCommand::resident_host_travel_release && fields.count == 4)
         {
             const auto ticket = unsigned_field(value[3]);
@@ -8453,6 +8424,49 @@ namespace
         clear_resident_wipe();
     }
 
+    void project_resident_guest_sprints(const silverfish::native_host_resume::OrdinaryObservation& host,
+        std::span<const silverfish::native_host_guest_save::LiveGuest> guests)
+    {
+        GuestSprintFrame pending;
+        {
+            std::lock_guard lock(mutex);
+            if (guest_sprint_frame.fields.empty()) return;
+            pending = std::exchange(guest_sprint_frame, {});
+        }
+        if (pending.expires <= BridgeClock::now()) return;
+        constexpr std::size_t first_guest = 3;
+        const auto fields = parse_native_command(pending.fields, first_guest + 3 * observation::host_roster_limit);
+        const auto& local = host.connection->pawns.front();
+        if (!fields || fields->count < first_guest || (fields->count - first_guest) % 3 ||
+            fields->values[0] != host.scope || fields->values[1] != host.map || fields->values[2] != local.name)
+            return;
+
+        std::array<bool, observation::host_roster_limit> sprinting{};
+        for (std::size_t index = first_guest; index < fields->count; index += 3)
+        {
+            const auto& values = fields->values;
+            if (values[index + 2] != "0" && values[index + 2] != "1") return;
+            const auto guest = std::ranges::find_if(guests, [&](const auto& member) {
+                return member.character == values[index] && member.pawn_name == values[index + 1];
+            });
+            if (guest != guests.end()) sprinting[guest - guests.begin()] = values[index + 2] == "1";
+        }
+
+        bool retry = false;
+        for (std::size_t seat = 0; seat < guests.size(); ++seat)
+        {
+            const auto& guest = guests[seat];
+            if (!silverfish::native_guest_movement::apply_resident_sprint(
+                    guest.pawn, guest.save, local.save, sprinting[seat]))
+                retry = true;
+        }
+        if (retry)
+        {
+            std::lock_guard lock(mutex);
+            if (attached && guest_sprint_frame.fields.empty()) guest_sprint_frame = std::move(pending);
+        }
+    }
+
     std::string append_resident_host_party(std::string& frame, silverfish::native_host_resume::OrdinaryObservation& host)
     {
         namespace guests = silverfish::native_host_guest_save;
@@ -8474,6 +8488,7 @@ namespace
             clear_resident_party();
             return {};
         }
+        project_resident_guest_sprints(host, live);
         std::ranges::transform(live, peers.begin(), [](const auto& member) {
             return death::ResidentGuest{member.connection, member.controller, member.pawn, member.save, member.character};
         });
@@ -10074,6 +10089,16 @@ extern "C" __declspec(dllexport) int SilverfishBridgePublishGuestInteractionLeas
     guest_interaction_lease.features = features;
     guest_interaction_lease.area.assign(area, area_size);
     guest_interaction_lease.pawn.assign(pawn, pawn_size);
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int SilverfishBridgePublishGuestSprintsV1(const char* data, std::uint32_t size)
+{
+    if (!data || !size || size > guest_sprint_frame_limit) return 0;
+    std::lock_guard lock(mutex);
+    if (!attached || native_resident_owner != ResidentOwner::host || native_resident_retiring) return 0;
+    guest_sprint_frame.fields.assign(data, size);
+    guest_sprint_frame.expires = BridgeClock::now() + std::chrono::milliseconds(1500);
     return 1;
 }
 

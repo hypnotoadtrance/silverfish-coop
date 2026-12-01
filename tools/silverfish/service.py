@@ -2841,27 +2841,25 @@ class Host:
             if epoch == self.zone_epoch and expires > now and member and member["connected"] and member["pawn"] == pawn:
                 active[character] = record
         self.guest_sprints = active
+        if self.resident_native_host:
+            scope = self.last_game.get("save_scope")
+            pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
+            if not native_guest_drop_record.valid_id(scope) or not pawn or bridge.local_bridge is None:
+                return
+            states = tuple(sorted((character, record[1], "1" if record[2] else "0")
+                                  for character, record in active.items()))
+            receipt = (self.zone_epoch, scope, area, pawn, states)
+            if receipt != self.applied_guest_sprints:
+                arguments = tuple(value for state in states for value in state)
+                if bridge.local_bridge.publish_guest_sprints((scope, area, pawn, *arguments)):
+                    self.applied_guest_sprints = receipt
+            return
+
         states = tuple(sorted((record[1], "1" if record[2] else "0") for record in active.values()))
         receipt = (self.zone_epoch, states)
         if receipt != self.applied_guest_sprints:
             arguments = tuple(value for state in states for value in state)
-            if self.resident_native_host:
-                scope = self.last_game.get("save_scope")
-                if not native_guest_drop_record.valid_id(scope):
-                    return
-                try:
-                    view = await bridge.command(native_player_avatar.RESIDENT_GUEST_SPRINTS, scope, area, *arguments,
-                                                timeout=.15, update_status=False, skip_if_busy=True)
-                except LocalCommandNotSubmitted:
-                    return
-                except (OSError, RuntimeError, TimeoutError) as error:
-                    self.control.event("native_guest_sprint_unavailable", reason=str(error))
-                    return
-                if (self.last_game.get("save_scope") != scope or view.get("save_scope") != scope
-                        or view.get("ack", {}).get("message") != "native_guest_sprint_applied"):
-                    return
-            else:
-                view = await bridge.command(native_player_avatar.GUEST_SPRINTS, area, *arguments, timeout=2)
+            view = await bridge.command(native_player_avatar.GUEST_SPRINTS, area, *arguments, timeout=2)
             if ((self.zone_epoch, self.last_game.get("map")) != (receipt[0], area)
                     or self.last_game.get("state") != "hosting"):
                 return

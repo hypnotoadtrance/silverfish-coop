@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 import uuid
 
-from tools.silverfish import native_guest_ui, native_inventory_grant, native_player_avatar, party, runtime, service
-from tools.silverfish.local_bridge import LocalCommandDeferred
+from tools.silverfish import native_guest_ui, native_inventory_grant, party, runtime, service
+from tools.silverfish.local_bridge import LocalBridge
 
 
 class NativeGuestControlInvitationTests(unittest.IsolatedAsyncioTestCase):
@@ -91,34 +91,47 @@ class NativeGuestControlInvitationTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ResidentGuestSprintTests(unittest.IsolatedAsyncioTestCase):
-    async def test_sprint_uses_the_current_native_save_and_clears_an_expired_intent(self):
-        epoch, scope, pawn = "1" * 32, "2" * 32, "Player_FP_C TestGuest"
+    async def test_sprint_publishes_current_save_and_seat_without_the_command_queue(self):
+        epoch, scope = "1" * 32, "2" * 32
+        character = str(uuid.uuid4())
+        local_pawn, guest_pawn = "Player_FP_C Host", "Player_FP_C TestGuest"
         area = "/Game/Maps/Test"
         host = SimpleNamespace(
-            resident_native_host=True, guest_sprints={"guest": (epoch, pawn, True, time.monotonic() + 1.5)},
+            resident_native_host=True, guest_sprints={character: (epoch, guest_pawn, True, time.monotonic() + 1.5)},
             applied_guest_sprints=None, zone_epoch=epoch,
-            last_game={"state": "hosting", "map": area, "save_scope": scope},
-            native_recipients=lambda: {"guest": {"connected": True, "pawn": pawn}},
-            control=SimpleNamespace(event=Mock()),
+            last_game={"state": "hosting", "map": area, "save_scope": scope, "pawns": {"local": {"name": local_pawn}}},
+            native_recipients=lambda: {character: {"connected": True, "pawn": guest_pawn}},
         )
-        accepted = {"save_scope": scope, "ack": {"message": "native_guest_sprint_applied"}}
-        bridge = SimpleNamespace(command=AsyncMock(side_effect=[LocalCommandDeferred(), accepted, accepted]))
+        dispatch = Mock(side_effect=[False, True, True, True])
+        bridge = SimpleNamespace(command=AsyncMock(), local_bridge=SimpleNamespace(publish_guest_sprints=dispatch))
         await service.Host.project_guest_sprints(host, bridge)
         self.assertIsNone(host.applied_guest_sprints)
         await service.Host.project_guest_sprints(host, bridge)
-        self.assertEqual(host.applied_guest_sprints, (epoch, ((pawn, "1"),)))
         await service.Host.project_guest_sprints(host, bridge)
-        self.assertEqual(bridge.command.await_count, 2)
-        host.guest_sprints["guest"] = (epoch, pawn, True, time.monotonic() - 1)
+        self.assertEqual(dispatch.call_count, 2)
+
+        host.guest_sprints[character] = (epoch, guest_pawn, True, time.monotonic() - 1)
         await service.Host.project_guest_sprints(host, bridge)
-        self.assertEqual(host.applied_guest_sprints, (epoch, ()))
-        settings = {"timeout": .15, "update_status": False, "skip_if_busy": True}
-        self.assertEqual(bridge.command.await_args_list, [
-            call(native_player_avatar.RESIDENT_GUEST_SPRINTS, scope, area, pawn, "1", **settings),
-            call(native_player_avatar.RESIDENT_GUEST_SPRINTS, scope, area, pawn, "1", **settings),
-            call(native_player_avatar.RESIDENT_GUEST_SPRINTS, scope, area, **settings),
+        host.zone_epoch = "3" * 32
+        host.last_game["pawns"]["local"]["name"] = "Player_FP_C NewHost"
+        host.guest_sprints[character] = (epoch, guest_pawn, True, time.monotonic() + 1.5)
+        await service.Host.project_guest_sprints(host, bridge)
+        self.assertEqual(dispatch.call_args_list, [
+            call((scope, area, local_pawn, character, guest_pawn, "1")),
+            call((scope, area, local_pawn, character, guest_pawn, "1")),
+            call((scope, area, local_pawn)),
+            call((scope, area, "Player_FP_C NewHost")),
         ])
-        host.control.event.assert_not_called()
+        bridge.command.assert_not_called()
+
+    def test_sprint_mailbox_uses_utf8_tab_fields(self):
+        local = LocalBridge.__new__(LocalBridge)
+        local._publish_guest_sprints = Mock(return_value=1)
+        self.assertTrue(local.publish_guest_sprints(("scope", "map", "høšt")))
+        packet = "scope\tmap\thøšt".encode()
+        local._publish_guest_sprints.assert_called_once_with(packet, len(packet))
+        self.assertFalse(local.publish_guest_sprints(("scope", "map", "pawn\ninvalid")))
+        self.assertEqual(local._publish_guest_sprints.call_count, 1)
 
 
 class NativeGuestUIOwnershipTests(unittest.IsolatedAsyncioTestCase):

@@ -323,6 +323,10 @@ class LocalBridge(LocalStatus):
             self._take_stock_loot_motion.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
             self._take_stock_loot_motion.restype = ctypes.c_uint32
             self._stock_loot_motion_buffer = ctypes.create_string_buffer(64 * 1024)
+        self._publish_guest_sprints = getattr(library, "SilverfishBridgePublishGuestSprintsV1", None)
+        if self._publish_guest_sprints is not None:
+            self._publish_guest_sprints.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
+            self._publish_guest_sprints.restype = ctypes.c_int
         self._publish_footsteps = getattr(library, "SilverfishBridgePublishFootstepsV1", None)
         if self._publish_footsteps is not None:
             self._publish_footsteps.argtypes = [ctypes.c_char_p, ctypes.c_uint32]
@@ -557,6 +561,14 @@ class LocalBridge(LocalStatus):
         area_bytes, pawn_bytes = area.encode("utf-8"), pawn.encode("utf-8")
         return bool(self._guest_interaction_lease(stamp, features, area_bytes, len(area_bytes),
                                                   pawn_bytes, len(pawn_bytes)))
+
+    def publish_guest_sprints(self, fields: tuple[str, ...]) -> bool:
+        if self._publish_guest_sprints is None:
+            return False
+        if any(not field or any(char in field for char in "\t\r\n\0") for field in fields):
+            return False
+        payload = "\t".join(fields).encode("utf-8")
+        return bool(self._publish_guest_sprints(payload, len(payload)))
 
     def publish_prop_poses(self, frame: str) -> bool:
         if self._prop_poses is None:

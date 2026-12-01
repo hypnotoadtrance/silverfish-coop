@@ -133,7 +133,7 @@ _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-return", "native-resident-guest-release",
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
-    "native-resident-host-friendly-fire", native_player_avatar.RESIDENT_GUEST_SPRINTS,
+    "native-resident-host-friendly-fire",
     "native-resident-host-creator-open", "native-resident-host-creator-fixture",
     "native-resident-host-travel", "native-resident-host-travel-release", native_resident_wipe.TRAVEL,
     "native-resident-host-scripted-travel", "native-resident-host-dream-travel", MATRIX_TRAVEL,
