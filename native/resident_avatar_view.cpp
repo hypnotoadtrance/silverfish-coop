@@ -78,7 +78,7 @@ namespace
 
     struct Peer
     {
-        U::FWeakObjectPtr pawn, movement, body, head, plumage, tail, helmet;
+        U::FWeakObjectPtr pawn, movement, body, head, plumage, tail, helmet, head_pivot;
         std::int32_t id{};
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
@@ -359,6 +359,7 @@ namespace
             entry.eyes.restore(entry.head.Get());
         else entry.eyes = {};
         destroy(entry.head, pawn);
+        destroy(entry.head_pivot, pawn);
         if (entry.owns_body) destroy(entry.body, pawn);
         else entry.body = U::FWeakObjectPtr{};
         entry.applied.reset();
@@ -387,6 +388,27 @@ namespace
         return false;
     }
 
+    bool apply_head(Peer& entry, U::AActor* pawn, U::UObject* body, U::UObject* mesh)
+    {
+        const U::FName helmet{STR("HelmetSocket"), U::FNAME_Find};
+        if (helmet.IsNone() || !has_socket(body, helmet)) return false;
+        const U::FName neck{STR("Head"), U::FNAME_Find};
+        Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
+        if (neck.IsNone() || !index.name(STR("BoneName"), neck) || index.int_result() < 0)
+        {
+            const bool attached = set_part(entry.head, pawn, body, helmet, mesh, false);
+            destroy(entry.head_pivot, pawn);
+            return attached;
+        }
+        const auto offset = head_mesh_offset(body, neck, helmet);
+        if (!offset) return false;
+        auto* pivot = entry.head_pivot.Get();
+        if (!pivot) entry.head_pivot = pivot = bind_component(pawn, body, scene_class, neck);
+        // The mesh is authored at HelmetSocket. Aim rotates its offset around the animated neck.
+        return pivot && set_part(entry.head, pawn, pivot, U::FName{}, mesh, false) &&
+            set_relative(entry.head.Get(), *offset);
+    }
+
     bool apply(Peer& entry, U::AActor* pawn, U::UObject* movement,
         const Assets& selected, const appearance::Appearance& profile)
     {
@@ -401,10 +423,9 @@ namespace
         const bool body_changed = reference(body, STR("SkinnedAsset")) != selected.body;
         if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
             return false;
-        const U::FName helmet_socket{STR("HelmetSocket"), U::FNAME_Find};
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
         entry.eyes.restore(entry.head.Get());
-        if (helmet_socket.IsNone() || !set_part(entry.head, pawn, body, helmet_socket, selected.head, false)) return false;
+        if (!apply_head(entry, pawn, body, selected.head)) return false;
         auto* head = entry.head.Get();
         set_part(entry.plumage, pawn, head, U::FName{}, selected.plumage, false);
         set_part(entry.helmet, pawn, head, U::FName{}, selected.helmet, false);
@@ -588,13 +609,13 @@ void view::sync(const census::Snapshot& snapshot, std::string_view session, std:
         auto current = std::ranges::find(frame.peers, peer.player_id, &Peer::id);
         if (current == frame.peers.end())
         {
-            frame.peers.push_back(Peer{target, {}, {}, {}, {}, {}, {}, peer.player_id});
+            frame.peers.push_back(Peer{.pawn = target, .id = peer.player_id});
             current = std::prev(frame.peers.end());
         }
         else if (current->pawn.Get() != target)
         {
             retire(*current);
-            *current = Peer{target, {}, {}, {}, {}, {}, {}, peer.player_id};
+            *current = Peer{.pawn = target, .id = peer.player_id};
         }
         current->seen = true;
         update(*current, target, peer);
@@ -623,7 +644,7 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
     auto* head = entry->head.Get();
     return reflect::live(pawn) && pawn->GetWorld() == world && reflect::live(body) ?
         std::optional{Components{pawn, body, head, entry->owns_body,
-            entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get()}} : std::nullopt;
+            entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get(), entry->head_pivot.Get()}} : std::nullopt;
 }
 
 bool view::set_eye_look(const Components& rig)

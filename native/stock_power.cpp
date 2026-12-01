@@ -160,14 +160,18 @@ namespace
         device.hit = component(actor, STR("Sphere"), STR("/Script/Engine.SphereComponent"));
         device.mesh = component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent"));
         device.light = component(actor, STR("PointLight"), STR("/Script/Engine.PointLightComponent"));
-        if (!device.hit || !device.mesh || !device.light || object(actor, STR("RootComponent")) != device.mesh ||
-            !component(actor, STR("FX_CandleFlame_01_Converted"), STR("/Script/Niagara.NiagaraComponent"))) return {};
         if (kind->kind == Kind::lantern)
         {
             device.broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
+            if (!device.broken) return {};
+            // Stock break retires the trigger, flame, and glass before we sample it.
+            if (device.broken->GetPropertyValueInContainer(actor) && device.mesh &&
+                object(actor, STR("RootComponent")) == device.mesh) return device;
             device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
-            if (!device.broken || !device.glass) return {};
+            if (!device.glass) return {};
         }
+        if (!device.hit || !device.mesh || !device.light || object(actor, STR("RootComponent")) != device.mesh ||
+            !component(actor, STR("FX_CandleFlame_01_Converted"), STR("/Script/Niagara.NiagaraComponent"))) return {};
         return device;
     }
 
@@ -489,18 +493,18 @@ namespace
         if (expected.lamp < Lamp::broken)
             return set_power(device, expected.powered, false, cue) ? std::string_view{} : "stock_switch_toggle_unverified";
         if (mirror->retired) return {};
-        const auto original_collision = collision_mode(device.hit);
-        const auto original_visibility = flag(device.glass, STR("bVisible"));
-        if (!original_collision || !set_power(device, false, false, false) || !set_visible(device.glass, false))
-            return "stock_switch_lamp_break_unverified";
-        if (!set_collision(device.hit, 0))
-        {
-            set_visible(device.glass, original_visibility);
-            set_collision(device.hit, *original_collision);
-            return "stock_switch_lamp_break_unverified";
-        }
         if (current.lamp == Lamp::intact)
         {
+            const auto original_collision = collision_mode(device.hit);
+            const auto original_visibility = flag(device.glass, STR("bVisible"));
+            if (!original_collision || !set_power(device, false, false, false) || !set_visible(device.glass, false))
+                return "stock_switch_lamp_break_unverified";
+            if (!set_collision(device.hit, 0))
+            {
+                set_visible(device.glass, original_visibility);
+                set_collision(device.hit, *original_collision);
+                return "stock_switch_lamp_break_unverified";
+            }
             mirror->projected_break = true;
             mirror->glass_visible = original_visibility;
             mirror->sphere_collision = *original_collision;

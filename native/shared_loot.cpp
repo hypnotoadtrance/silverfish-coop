@@ -2486,6 +2486,7 @@ namespace silverfish::shared_loot
     static constexpr std::array stock_clear_families{
         &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
         &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
+        &authored_loot::secure_locker,
     };
 
     static std::optional<bool> owns_container_box(Unreal::UObject* actor, Unreal::UClass* type,

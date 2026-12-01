@@ -1134,13 +1134,19 @@ namespace
             return live(component) && bool_field(component, STR("bVisible"), true) &&
                 bool_field(component, STR("bHiddenInGame"), false) && bool_field(component, STR("bOnlyOwnerSee"), false);
         };
-        auto* socket = field<U::FNameProperty>(view->head, STR("AttachSocketName"));
-        const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->body &&
-            socket->GetPropertyValueInContainer(view->head) == U::FName{STR("HelmetSocket"), U::FNAME_Find};
-        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}", id,
+        auto* socket = field<U::FNameProperty>(view->head_pivot, STR("AttachSocketName"));
+        const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->head_pivot &&
+            object_field(view->head_pivot, STR("AttachParent")) == view->body &&
+            socket->GetPropertyValueInContainer(view->head_pivot) == U::FName{STR("Head"), U::FNAME_Find};
+        const auto* get_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        const auto head = zone_fixture_vector(view->head, get_location);
+        const auto neck = zone_fixture_vector(view->head_pivot, get_location);
+        const double distance = head && neck ?
+            std::hypot((*head)[0] - (*neck)[0], (*head)[1] - (*neck)[1], (*head)[2] - (*neck)[2]) : -1.;
+        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}", id,
             RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible,
             visible(view->body) && live(object_field(view->body, STR("SkinnedAsset"))), view->owns_body,
-            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached);
+            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance);
     }
 
     std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)

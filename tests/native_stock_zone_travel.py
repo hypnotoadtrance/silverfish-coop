@@ -1798,10 +1798,10 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
             while True:
                 latest = (await fixture.action(STOCK_AVATAR_READ_ACTION, str(target))).decode("ascii")
                 if latest.startswith("avatar\t"):
-                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached = latest.split("\t")
+                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached, neck_distance = latest.split("\t")
                     assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
                     if pawn_visible == body_visible == "true" and (
-                        owns_body == "false" or head_visible == attached == "true"
+                        owns_body == "false" or (head_visible == attached == "true" and 0 <= float(neck_distance) <= 30)
                     ):
                         return
                 await asyncio.sleep(.05)
@@ -1934,6 +1934,11 @@ async def prove_guest_bandage(shared, fixture, client, identity):
     assert regen > float(start) and health >= seed["health"], (health, regen, seed)
     if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
         assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    async with asyncio.timeout(12):
+        while health < seed["health"] + 1.0:
+            await asyncio.sleep(.2)
+            health, regen = await read_bandage_vitals(fixture, guid)
+            assert regen > float(start), ("Guest regeneration buffer was reset", health, regen)
     assert fingerprint(client.bridge.process.profile) == before
     runtime.write_json(shared / "a-stock-bandage-proof.json", {**identity, "health": health, "regen": regen})
 
@@ -1954,10 +1959,13 @@ async def prove_host_bandage(shared, fixture, engine, host, identity, character,
     body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     assert all(row.split(b"\t", 5)[3] != guid.encode("ascii") for row in body.splitlines() if row.startswith(b"item\t"))
     runtime.write_json(shared / "b-stock-bandage-confirmed.json", identity)
-    guest = await message(shared / "a-stock-bandage-proof.json", match, timeout=12)
+    guest = await message(shared / "a-stock-bandage-proof.json", match, timeout=16)
+    healed, settled_regen = await read_bandage_vitals(fixture, target)
+    assert healed >= health + 1.0 and settled_regen > regen, (health, healed, regen, settled_regen)
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
     runtime.write_json(shared / "b-stock-bandage-proof.json", {
-        **identity, "before": used["regen_before"], "host_regen": after_regen, "guest_regen": guest["regen"],
+        **identity, "before": used["regen_before"], "health_before": health, "host_health": healed,
+        "guest_health": guest["health"], "host_regen": settled_regen, "guest_regen": guest["regen"],
         "verified": True, "checkpoint_unchanged": True})
 
 

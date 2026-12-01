@@ -197,9 +197,11 @@
         Call collision{child, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1};
         Call overlap{child, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1};
         Call mobility{child, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
-        if (!finish.object(STR("Component"), child) || !collision.byte(STR("NewType"), 0) ||
-            !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !mobility.byte(STR("NewMobility"), 2) ||
-            !collision.run() || !overlap.run() || !mobility.run() || !visibility(child, false) || !finish.run())
+        if (kind != scene_class && (!collision.byte(STR("NewType"), 0) ||
+                !overlap.boolean(STR("bInGenerateOverlapEvents"), false) || !collision.run() || !overlap.run()))
+            return fail();
+        if (!finish.object(STR("Component"), child) || !mobility.byte(STR("NewMobility"), 2) ||
+            !mobility.run() || !visibility(child, false) || !finish.run())
             return fail();
         Call attach{child, STR("/Script/Engine.SceneComponent:K2_AttachToComponent"), 7};
         if (!attach.object(STR("Parent"), parent) || !attach.name(STR("SocketName"), socket) ||
@@ -243,18 +245,45 @@
             field->GetStruct().Get() == reflect::find<U::UScriptStruct>(type) ? field->ContainerPtrToValuePtr<Value>(component) : nullptr;
     }
 
-    Vector rotate(const Vector& vector, const Vector& rotation, bool inverse = false)
+    Vector rotate_vector(const Vector& vector, const Vector& axis, double w)
     {
-        const auto q = U::FRotator{rotation[0], rotation[1], rotation[2]}.Quaternion();
-        const double sign = inverse ? -1. : 1.;
-        const Vector axis{q.GetX() * sign, q.GetY() * sign, q.GetZ() * sign};
         const auto cross = [](const Vector& a, const Vector& b) {
             return Vector{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]};
         };
         const auto t = cross(axis, vector);
         const auto u = cross(axis, t);
-        return {vector[0] + 2*(q.GetW()*t[0] + u[0]),
-            vector[1] + 2*(q.GetW()*t[1] + u[1]), vector[2] + 2*(q.GetW()*t[2] + u[2])};
+        return {vector[0] + 2*(w*t[0] + u[0]), vector[1] + 2*(w*t[1] + u[1]), vector[2] + 2*(w*t[2] + u[2])};
+    }
+
+    Vector rotate(const Vector& vector, const Vector& rotation, bool inverse = false)
+    {
+        const auto q = U::FRotator{rotation[0], rotation[1], rotation[2]}.Quaternion();
+        const double sign = inverse ? -1. : 1.;
+        return rotate_vector(vector, {q.GetX() * sign, q.GetY() * sign, q.GetZ() * sign}, q.GetW());
+    }
+
+    std::optional<Transform> socket_transform(U::UObject* component, U::FName socket, std::uint8_t space)
+    {
+        Call query{component, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
+        if (!query.name(STR("InSocketName"), socket) || !query.byte(STR("TransformSpace"), space)) return {};
+        return query.structure_result<Transform>(transform_type);
+    }
+
+    std::optional<Vector> head_mesh_offset(U::UObject* body, U::FName bone, U::FName helmet)
+    {
+        const auto neck = socket_transform(body, bone, 2);
+        const auto origin = socket_transform(body, helmet, 2);
+        if (!neck || !origin) return {};
+        const Vector scale{origin->Scale3D.X, origin->Scale3D.Y, origin->Scale3D.Z};
+        if (!std::ranges::all_of(scale, [](double value) { return std::isfinite(value) && std::abs(value) > .01; }))
+            return {};
+        const auto& q = origin->Rotation;
+        auto offset = rotate_vector({origin->Translation.X - neck->Translation.X,
+            origin->Translation.Y - neck->Translation.Y, origin->Translation.Z - neck->Translation.Z},
+            {-q.X, -q.Y, -q.Z}, q.W);
+        for (std::size_t i = 0; i < offset.size(); ++i) offset[i] /= scale[i];
+        return std::ranges::all_of(offset, [](double value) { return std::isfinite(value) && std::abs(value) < 50.; }) ?
+            std::optional{offset} : std::nullopt;
     }
 
     bool center_body(U::AActor* pawn, U::UObject* anchor, U::UObject* body)
@@ -280,9 +309,7 @@
             Call first{tail, STR("/Script/Engine.SkinnedMeshComponent:GetBoneName"), 2};
             if (!first.integer(STR("BoneIndex"), 0) || (bone = first.name_result()).IsNone()) return false;
         }
-        Call query{tail, STR("/Script/Engine.SceneComponent:GetSocketTransform"), 3};
-        if (!query.name(STR("InSocketName"), bone) || !query.byte(STR("TransformSpace"), 2)) return false;
-        const auto transform = query.structure_result<Transform>(transform_type);
+        const auto transform = socket_transform(tail, bone, 2);
         const auto* scale = native_structure<Vector>(tail, STR("RelativeScale3D"), vector_type);
         if (!transform || !scale) return false;
         const Vector rotation{0, -10, 0};

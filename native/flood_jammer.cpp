@@ -176,6 +176,7 @@ namespace
         U::FObjectProperty *capsule{}, *root{};
         U::FBoolProperty *destroying{}, *hidden{};
         U::FByteProperty* role{};
+        U::FDoubleProperty* health{};
         Clock::time_point retry{};
         bool observed{};
         TransformValues last_pose{};
@@ -185,7 +186,15 @@ namespace
 
     thread_local ProjectionReader projection;
 
-    U::AActor* qualified_jammer(U::UWorld* world, const JammerProfile& profile, bool immediate = false)
+    bool destroyed_jammer(U::AActor* actor)
+    {
+        if (!projection.health) return false;
+        const double health = projection.health->GetPropertyValueInContainer(actor);
+        return std::isfinite(health) && health <= 0.;
+    }
+
+    U::AActor* qualified_jammer(U::UWorld* world, const JammerProfile& profile, bool immediate = false,
+        bool include_destroyed = false)
     {
         auto* level = object(world, STR("PersistentLevel"));
         if (!live(level)) return nullptr;
@@ -212,6 +221,7 @@ namespace
             projection.destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
             projection.hidden = field<U::FBoolProperty>(actor, STR("bHidden"));
             projection.role = field<U::FByteProperty>(actor, STR("Role"));
+            projection.health = field<U::FDoubleProperty>(actor, STR("Health"));
             if (!projection.capsule || !projection.root || !projection.destroying ||
                 !projection.hidden || !projection.role) return nullptr;
             projection.actor = actor;
@@ -223,6 +233,7 @@ namespace
             projection.actor.Reset();
             return nullptr;
         }
+        if (include_destroyed && destroyed_jammer(jammer)) return jammer;
         const auto component = [actor](U::FObjectProperty* property) {
             return property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(actor));
         };
@@ -776,7 +787,7 @@ namespace silverfish::native_flood_jammer
     {
         const auto* profile = profile_in_world(world);
         if (!profile) return {};
-        auto* jammer = qualified_jammer(world, *profile);
+        auto* jammer = qualified_jammer(world, *profile, false, true);
         if (!jammer)
         {
             if (projection.world.Get() == world && projection.observed && !projection.actor.Get())
@@ -784,7 +795,7 @@ namespace silverfish::native_flood_jammer
             return {};
         }
         if (projection.role->GetPropertyValueInContainer(jammer) != 3) return {};
-        if (hidden_jammer(jammer)) return "hidden";
+        if (destroyed_jammer(jammer) || hidden_jammer(jammer)) return "hidden";
         const auto pose = jammer_pose(jammer);
         if (!valid_pose(pose) || projection.hidden->GetPropertyValueInContainer(jammer)) return {};
         const bool collision = jammer->GetActorEnableCollision();
@@ -802,7 +813,7 @@ namespace silverfish::native_flood_jammer
     {
         const auto* profile = profile_in_world(world);
         if (!profile) return false;
-        auto* jammer = qualified_jammer(world, *profile, true);
+        auto* jammer = qualified_jammer(world, *profile, true, state == "hidden");
         if (state == "hidden")
         {
             if (!jammer) return !silverfish::weather_reflection::find(profile->jammer);

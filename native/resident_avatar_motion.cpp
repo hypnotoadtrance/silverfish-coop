@@ -237,7 +237,7 @@ namespace
     struct Pose
     {
         std::int32_t player_id{};
-        U::FWeakObjectPtr pawn, body, head, mesh, instance;
+        U::FWeakObjectPtr pawn, body, head, head_pivot, mesh, instance;
         std::optional<Clip> clip;
         std::optional<Axes> angles;
         double axis{};
@@ -566,7 +566,7 @@ namespace
 
     void restore_head(Pose& pose)
     {
-        auto* head = pose.head.Get();
+        auto* head = pose.head_pivot.Get();
         auto* pawn = pose.pawn.Get();
         if (pose.absolute_head && live(head) && live(pawn) && head->GetOuterPrivate() == pawn &&
             reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
@@ -578,7 +578,7 @@ namespace
             {
                 relative_head_writer.apply(head, Axes{});
                 const auto rig = view::components(static_cast<U::AActor*>(pawn)->GetWorld(), pose.player_id);
-                if (rig && rig->head == head) view::set_eye_look(*rig);
+                if (rig && rig->head_pivot == head) view::set_eye_look(*rig);
             }
         }
         pose.absolute_head = false;
@@ -600,14 +600,16 @@ namespace
             restore_head(pose);
             return;
         }
-        if (!live(rig.head) || rig.head->GetOuterPrivate() != rig.pawn ||
-            reflect::object_field(rig.head, STR("AttachParent")) != rig.body ||
-            reflect::flag(rig.head, STR("bReplicates")) != false) return;
+        auto* pivot = rig.head_pivot;
+        if (!live(pivot) || pivot->GetOuterPrivate() != rig.pawn ||
+            reflect::object_field(pivot, STR("AttachParent")) != rig.body ||
+            reflect::object_field(rig.head, STR("AttachParent")) != pivot ||
+            reflect::flag(pivot, STR("bReplicates")) != false) return;
         if (!head_writer.ready()) head_writer.bind(STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"));
         if (!head_writer.ready()) return;
         if (!pose.absolute_head)
         {
-            if (!absolute(rig.head, true)) return;
+            if (!absolute(pivot, true)) return;
             pose.absolute_head = true;
         }
         Axes target{std::clamp(wanted->pitch / 100., -45., 45.), wanted->yaw / 100., pose.lean.roll};
@@ -623,7 +625,7 @@ namespace
         }
         if (rotate)
         {
-            if (!head_writer.apply(rig.head, target)) return;
+            if (!head_writer.apply(pivot, target)) return;
             pose.angles = target;
         }
         // A fresh outfit can replace the Eyes MID at the same head angle.
@@ -775,13 +777,14 @@ void motion::sync(U::UWorld* world, std::string_view session, std::string_view v
         auto pose = std::ranges::find(playing.poses, peer.player_id, &Pose::player_id);
         if (pose == playing.poses.end())
         {
-            playing.poses.push_back(Pose{peer.player_id, rig->pawn, rig->body, rig->head});
+            playing.poses.push_back(Pose{peer.player_id, rig->pawn, rig->body, rig->head, rig->head_pivot});
             pose = std::prev(playing.poses.end());
         }
-        else if (pose->pawn.Get() != rig->pawn || pose->body.Get() != rig->body || pose->head.Get() != rig->head)
+        else if (pose->pawn.Get() != rig->pawn || pose->body.Get() != rig->body || pose->head.Get() != rig->head ||
+                 pose->head_pivot.Get() != rig->head_pivot)
         {
             restore(*pose);
-            *pose = Pose{peer.player_id, rig->pawn, rig->body, rig->head};
+            *pose = Pose{peer.player_id, rig->pawn, rig->body, rig->head, rig->head_pivot};
         }
         pose->seen = true;
         animate(*pose, *rig, peer, now);
