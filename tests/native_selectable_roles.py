@@ -82,10 +82,23 @@ async def stage_first_arrival(host, pause_exit, pawn):
     fixture = StockZoneFixture(host, pause_exit, "host")
     moved = await fixture.action(5, pawn)
     assert moved == b"stock_door_approach_positioned", moved
+    previous = None
+    previous_sequence = None
+    steady_since = 0.
+    clock = asyncio.get_running_loop().time
 
     def host_at_door():
-        point = pawn_position(host.last_game, "local", pawn)
-        return point if point and math.dist(origin, point) >= 1500 else None
+        nonlocal previous, previous_sequence, steady_since
+        frame = host.last_game
+        point = pawn_position(frame, "local", pawn)
+        sequence = frame.get("sequence")
+        if not point or math.dist(origin, point) < 1500 or sequence == previous_sequence:
+            return None
+        previous_sequence = sequence
+        now = clock()
+        if previous is None or math.dist(previous, point) > 2.:
+            steady_since, previous = now, point
+        return point if now - steady_since >= .25 else None
 
     anchor = await wait_for(host_at_door, "the host at least 15 metres from their spawn before joining", timeout=8)
     return {"origin": origin, "anchor": anchor}
@@ -106,7 +119,9 @@ async def verify_first_arrival_on_host(shared, host, identity, character, guest_
         return None
 
     anchor, position = await wait_for(arrival, "the host's view of the first guest beside their pawn", timeout=9)
-    assert math.dist(anchor, staged["anchor"]) < 25 and math.dist(position, staged["origin"]) > 1000
+    assert math.dist(anchor, staged["anchor"]) < 25 and math.dist(position, staged["origin"]) > 1000, (
+        staged, anchor, position,
+    )
     events = [event for event in worker_events(host.control) if event.get("event") == "native_guest_travel_arrival"
               and event.get("character_id") == character and event.get("pawn") == guest_pawn
               and event.get("map") == OBSERVATORY]
