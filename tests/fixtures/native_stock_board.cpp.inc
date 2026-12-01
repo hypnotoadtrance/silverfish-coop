@@ -395,15 +395,38 @@ namespace
     {
         if (auto* loaded = find<U::UClass>(path)) return loaded;
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        board_calls::Call make{library, STR("/Script/Engine.KismetSystemLibrary:MakeSoftClassPath"), 2, 48, true};
+        board_calls::Call convert{library, STR("/Script/Engine.KismetSystemLibrary:Conv_SoftClassPathToSoftClassRef"), 2, 72, true};
         board_calls::Call load{library, STR("/Script/Engine.KismetSystemLibrary:LoadClassAsset_Blocking"), 2, 48, true};
-        auto* reference = load.param<U::FSoftClassProperty>(STR("AssetClass"), 0, U::FSoftObjectPtr::StaticSize());
+        auto* text = make.param<U::FStrProperty>(STR("PathString"), 0, 16);
+        auto* made = make.param<U::FStructProperty>(STR("ReturnValue"), 16, 32, true);
+        auto* input = convert.param<U::FStructProperty>(STR("SoftClassPath"), 0, 32);
+        auto* converted = convert.param<U::FSoftClassProperty>(STR("ReturnValue"), 32, 40, true);
+        auto* reference = load.param<U::FSoftClassProperty>(STR("AssetClass"), 0, 40);
         auto* result = load.param<U::FClassProperty>(STR("ReturnValue"), 40, sizeof(void*), true);
-        if (!reference || reference->GetSize() != 40 || !result) return nullptr;
-        const U::FSoftObjectPtr asset{U::FSoftObjectPath{U::FString{path}}};
-        reference->InitializeValue(load.data.data());
-        reference->SetPropertyValueInContainer(load.data.data(), asset);
+        if (!text || !made || !input || !converted || !reference || !result ||
+            made->GetStruct().Get() != input->GetStruct().Get()) return nullptr;
+
+        struct Argument
+        {
+            U::FProperty* property;
+            void* value;
+            Argument(U::FProperty* field, board_calls::Call& call)
+                : property(field), value(field->ContainerPtrToValuePtr<void>(call.data.data()))
+            {
+                property->InitializeValue(value);
+            }
+            ~Argument() { property->DestroyValue(value); }
+        };
+        const Argument path_text{text, make}, soft_path{made, make};
+        const Argument conversion_path{input, convert}, soft_reference{converted, convert};
+        const Argument load_reference{reference, load};
+        text->SetPropertyValue(path_text.value, U::FString{path});
+        make.invoke(library);
+        input->CopyCompleteValue(conversion_path.value, soft_path.value);
+        convert.invoke(library);
+        reference->CopyCompleteValue(load_reference.value, soft_reference.value);
         load.invoke(library);
-        reference->DestroyValue(load.data.data());
         auto* type = U::Cast<U::UClass>(load.output(40));
         return type && type->GetPathName() == path ? type : nullptr;
     }
