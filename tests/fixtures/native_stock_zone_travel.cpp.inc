@@ -1012,8 +1012,8 @@ namespace
         return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF");
     }
 
-    constexpr unsigned host_gas_lamp_action = 201;
-    constexpr unsigned remote_avatar_read_action = 202;
+    constexpr unsigned host_gas_lamp_action = 204;
+    constexpr unsigned remote_avatar_read_action = 205;
 
     bool stock_gas_lamp_fixture_enabled()
     {
@@ -1045,8 +1045,9 @@ namespace
         const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->body &&
             socket->GetPropertyValueInContainer(view->head) == U::FName{STR("HelmetSocket"), U::FNAME_Find};
         return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}", id,
-            RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible, visible(view->body),
-            view->owns_body, visible(view->head), attached);
+            RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible,
+            visible(view->body) && live(object_field(view->body, STR("SkinnedAsset"))), view->owns_body,
+            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached);
     }
 
     std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)

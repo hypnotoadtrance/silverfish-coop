@@ -43,6 +43,8 @@ STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_GAS_LAMP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF"
 STOCK_AVATAR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_AVATAR_PROOF"
+STOCK_GAS_LAMP_ACTION = 204
+STOCK_AVATAR_READ_ACTION = 205
 OBSERVATORY_GAS_LAMPS = tuple(
     f"Prop_GassLight_{variant}_C {OBSERVATORY}.Observitory_P:PersistentLevel.Prop_GassLight_{variant}_C_1"
     for variant in ("01", "02")
@@ -1662,7 +1664,7 @@ async def prove_host_gas_lamps(shared, fixture, engine, identity, checkpoint):
         assert tuple(last["lights"]) == expected, last
         target = (index - 1) // 2
         actor = OBSERVATORY_GAS_LAMPS[target]
-        result = await fixture.action(201, actor)
+        result = await fixture.action(STOCK_GAS_LAMP_ACTION, actor)
         assert result == b"stock_gas_lamp_interaction_invoked", (actor, result)
         expected = tuple(not state if index % 2 and lamp == target else state for lamp, state in enumerate(baseline))
         assert await read_gas_lamps(fixture, expected) == expected
@@ -1684,22 +1686,22 @@ async def prove_guest_gas_lamps(shared, fixture, client, identity):
         runtime.write_json(shared / f"a-gas-lamps-{index}.json", {**identity, "lights": lights})
 
 
-async def prove_remote_avatar(shared, fixture, worker, identity, side):
+async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
     def local():
         row = resident_avatar.local_row(worker.last_game)
         return resident_avatar.decode_row(row) if row else None
 
     own, _ = await wait_for(local, f"the {side} stock appearance and PlayerState ID", timeout=8)
-    runtime.write_json(shared / f"{side}-avatar-owner.json", {**identity, "owner": own})
+    runtime.write_json(shared / f"{side}-avatar-owner.json", {**identity, "owner": own, "observer_pid": pid})
     other = "b" if side == "a" else "a"
     advertised = await message(shared / f"{other}-avatar-owner.json", lambda row: quick_slot_match(identity, row))
     target = advertised["owner"]
-    assert own != target, advertised
+    assert own != target and advertised["observer_pid"] != pid, advertised
     latest = ""
     try:
         async with asyncio.timeout(9):
             while True:
-                latest = (await fixture.action(202, str(target))).decode("ascii")
+                latest = (await fixture.action(STOCK_AVATAR_READ_ACTION, str(target))).decode("ascii")
                 if latest.startswith("avatar\t"):
                     _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached = latest.split("\t")
                     assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
@@ -1711,7 +1713,9 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side):
     except TimeoutError as error:
         raise AssertionError(f"The {side} observer never saw the exact visible remote avatar. Last read {latest}") from error
     finally:
-        runtime.write_json(shared / f"{side}-avatar-view.json", {**identity, "owner": target, "native_view": latest})
+        runtime.write_json(shared / f"{side}-avatar-view.json", {
+            **identity, "owner": target, "observer_pid": pid, "native_view": latest,
+        })
 
 
 async def prove_personal_time_shift(fixture):
@@ -3804,7 +3808,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     if os.environ.get(STOCK_AVATAR_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, identity, "a", prove_remote_avatar(shared, fixture, client, identity, "a"),
+        await run_optional(shared, identity, "a", prove_remote_avatar(shared, fixture, client, identity, "a", identity["pid"]),
                            name="remote-avatar", area=OBSERVATORY, timeout=23)
     if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
@@ -4502,7 +4506,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_AVATAR_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, guest, "b", prove_remote_avatar(shared, fixture, host, guest, "b"),
+        await run_optional(shared, guest, "b", prove_remote_avatar(shared, fixture, host, guest, "b", engine.pid),
                            name="remote-avatar", area=OBSERVATORY, timeout=23)
     if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
