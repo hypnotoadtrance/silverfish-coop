@@ -1092,7 +1092,7 @@ namespace
         const auto center = pawn->K2_GetActorLocation();
         const double dx = center.X() - (*eye)[0], dy = center.Y() - (*eye)[1], dz = center.Z() - (*eye)[2];
         constexpr double degrees = 180. / std::numbers::pi;
-        bool qualified_focus = false;
+        std::string_view focus = "unavailable";
         for (const auto height : {18., 0., 35., 75.})
         {
             const FixtureVector aim{std::atan2(dz + height, std::hypot(dx, dy)) * degrees,
@@ -1104,13 +1104,10 @@ namespace
                 (void)stock_melee_control(controller, *original);
                 return "stock_party_fixture_revive_view_unavailable";
             }
-            const bool exact_focus = stock_melee_focus(local, pawn);
-            auto* component = object_field(local, STR("InteractionTarget_Component"));
-            auto* looked = object_field(local, STR("ActorBeingLookedAt"));
-            const bool clear_focus = !live(component) && !live(looked);
-            if (clear_focus || (exact_focus && (!live(component) || party_calls::owner(component) == pawn)))
+            (void)stock_melee_focus(local, pawn);
+            focus = interact::probe_resident_revive_fixture(local, pawn);
+            if (focus == "matched")
             {
-                qualified_focus = true;
                 if (interact::inject_resident_revive_fixture(local, true))
                 {
                     stock_revive_hold = {world, local, camera, *original, previous};
@@ -1122,7 +1119,6 @@ namespace
                 return "stock_party_fixture_revive_view_restore_unverified";
             (void)stock_melee_focus(local, pawn);
         }
-        return qualified_focus ? "stock_party_fixture_revive_injection_unavailable" :
-            "stock_party_fixture_revive_focus_unavailable";
+        return std::format("stock_party_fixture_revive_unavailable\t{}", focus);
     }
 }

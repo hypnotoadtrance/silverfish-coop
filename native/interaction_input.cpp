@@ -1671,46 +1671,52 @@ namespace
         return std::isfinite(distance) && distance <= reach * reach;
     }
 
-    Unreal::UObject* resident_revive_peer(Unreal::UObject* pawn, Unreal::UObject* held_target = nullptr)
+    Unreal::UObject* resident_revive_peer(Unreal::UObject* pawn, Unreal::UObject* held_target = nullptr,
+                                        std::string_view* reason = nullptr)
     {
+        const auto missed = [reason](std::string_view detail) -> Unreal::UObject* {
+            if (reason) *reason = detail;
+            return nullptr;
+        };
         if (resident.peers_count == 0 || Clock::now() >= resident.binding.expires ||
-            live(object_field(pawn, STR("HeldObject")))) return nullptr;
+            live(object_field(pawn, STR("HeldObject")))) return missed("scope-or-held-object");
         auto* controller = resident.binding.controller.Get();
         auto* loading = field<Unreal::FBoolProperty>(controller, STR("Loading"));
         auto* stack = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
         if (!loading || loading->GetPropertyValueInContainer(controller) || !stack ||
-            Unreal::FScriptArrayHelper{stack, stack->ContainerPtrToValuePtr<void>(controller)}.Num() != 0) return nullptr;
+            Unreal::FScriptArrayHelper{stack, stack->ContainerPtrToValuePtr<void>(controller)}.Num() != 0)
+            return missed("loading-or-menu");
 
         namespace reflected = silverfish::weather_reflection;
         auto* component = pressed_focus(pawn, false).Get();
         auto* focus = live(component) ? reflected::owner(component) : nullptr;
-        if (live(component) && !focus) return nullptr;
+        if (live(component) && !focus) return missed("focus-owner-unavailable");
         auto* look = object_field(pawn, STR("ActorBeingLookedAt"));
         auto* world = Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get());
         using silverfish::native_resident_party_view::observed_casualty;
         const auto candidates = std::span{resident.peers}.first(resident.peers_count);
         auto* widget = object_field(pawn, STR("WidgetInteraction"));
         if (reflected::read_bool(widget, STR("/Script/UMG.WidgetInteractionComponent:IsOverInteractableWidget")) != false)
-            return nullptr;
+            return missed("widget-focus");
         const auto eligible = [&](Unreal::UObject* peer) {
             return resident_revive_in_reach(pawn, peer) &&
                 observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(peer));
         };
         if (auto* exact = focus ? focus : look; exact && (!held_target || held_target == exact) &&
             std::ranges::any_of(candidates, [exact](const auto& peer) { return peer.Get() == exact; }))
-            return eligible(exact) ? exact : nullptr;
-        if (focus && !held_target) return nullptr;
+            return eligible(exact) ? exact : missed("focused-pawn-ineligible");
+        if (focus && !held_target) return missed("interactable-in-focus");
 
         // Some stock player capsules do not block the interaction ray. Use the
         // same camera and stop at the obstruction reported by the stock trace.
         using Vector = Unreal::FVector;
         auto* camera = object_field(pawn, STR("Camera"));
-        if (!live(camera) || reflected::owner(camera) != pawn) return nullptr;
+        if (!live(camera) || reflected::owner(camera) != pawn) return missed("camera-unavailable");
         reflected::Call view{camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(Vector)};
         reflected::Call facing{camera, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1, sizeof(Vector)};
         constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
         if (!view.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type) ||
-            !facing.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type)) return nullptr;
+            !facing.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type)) return missed("camera-schema");
         view.invoke(camera);
         facing.invoke(camera);
         Vector eye, forward;
@@ -1720,9 +1726,9 @@ namespace
         if (live(look))
         {
             auto* depth = field<Unreal::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
-            if (!depth) return nullptr;
+            if (!depth) return missed("obstruction-depth-unavailable");
             const auto obstruction = depth->GetPropertyValueInContainer(pawn);
-            if (!std::isfinite(obstruction) || obstruction <= 0) return nullptr;
+            if (!std::isfinite(obstruction) || obstruction <= 0) return missed("invalid-obstruction-depth");
             limit = std::min(limit, obstruction);
         }
         double best = .965925826; // 15 degrees from the camera's aim.
@@ -1742,7 +1748,7 @@ namespace
                 selected = peer;
             }
         }
-        return selected;
+        return selected ? selected : missed("no-eligible-casualty-in-view");
     }
 
     void cancel_revive_hold()
@@ -2131,8 +2137,13 @@ namespace
     {
         if (silverfish::native_resident_party_view::downed(Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()),
             Unreal::Cast<Unreal::AActor>(pawn))) return {};
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        std::string_view reason;
+        if (auto* casualty = resident_revive_peer(pawn, nullptr, &reason)) return {0, {}, {}, {}, casualty};
+        revive_fixture_status(reason);
+#else
         if (auto* casualty = resident_revive_peer(pawn)) return {0, {}, {}, {}, casualty};
-        revive_fixture_status("no-target");
+#endif
         namespace power = silverfish::native_stock_power;
         if (resident.binding.host)
         {
@@ -4149,6 +4160,15 @@ namespace
 namespace silverfish::native_interaction_input
 {
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    std::string_view probe_resident_revive_fixture(Unreal::UObject* pawn, Unreal::UObject* target)
+    {
+        if (!available() || !env_flag("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+            !pawn || pawn != resident.binding.pawn.Get() || !live_scope(resident.binding)) return "scope-unavailable";
+        std::string_view reason;
+        auto* match = resident_revive_peer(pawn, nullptr, &reason);
+        return match == target ? "matched" : match ? "different-casualty" : reason;
+    }
+
     bool inject_resident_revive_fixture(Unreal::UObject* pawn, bool pressed)
     {
         const auto& binding = resident.binding;

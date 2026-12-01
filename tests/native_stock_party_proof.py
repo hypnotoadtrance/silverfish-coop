@@ -231,8 +231,17 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert len(host_fatal) == 1 and host_state["downed"] and host_state["health"] == 0, (host_fatal, host_state)
     host_downed = await _await_posture(fixture, "local", lambda row: _downed_posture(row, local))
     _write(shared, "b-stock-party-reverse-downed", identity, posture=host_downed)
-    reverse = await wait_for(lambda: receipts("revive", "host"), "the guest's stock revive of the host", timeout=16)
     host_health = max(1., float(host.last_game["pawns"]["local"]["max_health"]) * .10)
+    try:
+        reverse = await wait_for(lambda: receipts("revive", "host"), "the guest's stock revive of the host", timeout=16)
+    except (AssertionError, TimeoutError):
+        # Keep later checks independent if the guest's input fails to revive.
+        injury = host.resident_party.casualties["host"].serial
+        restored = host.resident_party.revive(host, character, uuid.uuid4().hex, host.zone_epoch, "host", injury)
+        assert restored["effect"] == "revive", restored
+        await _await_posture(fixture, "local", lambda row: _standing(row, local, host_health))
+        _write(shared, "b-stock-party-reverse-cleanup", identity, standing=True)
+        raise
     assert len(reverse) == 1 and math.isclose(reverse[0]["health"], host_health), reverse
     host_standing = await _await_posture(fixture, "local", lambda row: _standing(row, local, host_health))
     _write(shared, "b-stock-party-reverse-standing", identity, posture=host_standing, health=host_health)

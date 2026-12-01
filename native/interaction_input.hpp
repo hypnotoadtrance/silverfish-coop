@@ -38,6 +38,7 @@ namespace silverfish::native_interaction_input
     };
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    std::string_view probe_resident_revive_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* target);
     bool inject_resident_revive_fixture(RC::Unreal::UObject* pawn, bool pressed);
     std::string_view resident_revive_fixture_status(RC::Unreal::UObject* pawn);
 #endif
