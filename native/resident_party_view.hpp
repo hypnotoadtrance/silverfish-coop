@@ -50,6 +50,8 @@ namespace silverfish::native_resident_party_view
         std::span<RC::Unreal::AActor* const> admitted, std::string_view guest_visit = {});
     std::uint64_t observed_casualty(RC::Unreal::UWorld* world, const RC::Unreal::AActor* viewer,
         const RC::Unreal::AActor* target);
+    bool visible_casualty_marker(RC::Unreal::UWorld* world, const RC::Unreal::AActor* viewer,
+        const RC::Unreal::AActor* target);
     void show_revive_progress(RC::Unreal::UWorld* world, RC::Unreal::AActor* viewer,
         RC::Unreal::AActor* target, double progress);
     void clear_revive_progress();

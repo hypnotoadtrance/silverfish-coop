@@ -5,9 +5,11 @@
 #include "loot_escrow.hpp"
 #include "resident_party_view.hpp"
 #include "stock_rest.hpp"
+#include "stock_footsteps.hpp"
 #include "weather_reflection.hpp"
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
 
+#include <charconv>
 #include <set>
 #include <span>
 
@@ -884,13 +886,16 @@ namespace
         if (travel_source && (!host || area != stock_party_map)) return "stock_party_travel_fatal_wrong_source";
         constexpr std::string_view regroup_prefix = "regroup|";
         const bool regroup = request.action == 177 && requested_pawn.starts_with(regroup_prefix);
-        const auto owner = requested_pawn.substr(travel_source ? travel_source_prefix.size() :
+        auto owner = requested_pawn.substr(travel_source ? travel_source_prefix.size() :
             regroup ? regroup_prefix.size() : 0);
         if (travel_source && owner == "local") return "stock_party_travel_fatal_requires_guest";
         const bool fall = request.action >= 175 && request.action <= 177;
         if (fall && area != stock_party_crossroads) return "stock_party_fall_wrong_map";
         const bool posture = request.action == 102 || (fall && request.action == 176);
         const bool revive = request.action == 103 || (fall && request.action == 177);
+        constexpr std::string_view marker_prefix = "marker|";
+        const bool marker = revive && owner.starts_with(marker_prefix);
+        if (marker) owner.remove_prefix(marker_prefix.size());
         const bool travel = area == stock_party_crossroads && stock_party_wipe_travel_fixture_enabled() &&
             (request.action == 101 || request.action == 102 || (request.action >= 104 && request.action <= 108));
         if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel && !fall) ||
@@ -937,6 +942,7 @@ namespace
 
         auto* pawn = local;
         auto* save = canonical;
+        constexpr std::string_view player_prefix = "player|";
         if (host && owner != "local")
         {
             const auto roster = session::observe_host_roster(world, area, controller, local);
@@ -953,8 +959,51 @@ namespace
             pawn = peer->pawn;
             save = peer->save;
         }
+        else if (!host && revive && owner.starts_with(player_prefix))
+        {
+            const auto id = owner.substr(player_prefix.size());
+            int player{};
+            const auto result = std::from_chars(id.data(), id.data() + id.size(), player);
+            if (result.ec != std::errc{} || result.ptr != id.data() + id.size() || player < 0)
+                return "stock_party_fixture_bad_revive_id";
+            const auto snapshot = session::observe(world, session::Seat::guest, area, false);
+            if (!snapshot || snapshot->pawns.empty() || snapshot->pawns.front().actor != local)
+                return "stock_party_fixture_guest_roster_unavailable";
+            pawn = nullptr;
+            for (const auto& row : snapshot->pawns)
+                if (silverfish::native_stock_footsteps::player_id(world, row.actor) == player)
+                {
+                    if (pawn || row.actor == local) return "stock_party_fixture_revive_target_ambiguous";
+                    pawn = row.actor;
+                }
+            if (!pawn) return "stock_party_fixture_guest_peer_unavailable";
+        }
         else if (owner != "local") return "stock_party_fixture_local_only";
 
+        if (marker)
+            return party_fixture::visible_casualty_marker(world, local, pawn) ?
+                "stock-party-marker-visible" : "stock-party-marker-absent";
+
+        if (request.action == 101 && host && pawn == local)
+        {
+            const auto roster = session::observe_host_roster(world, area, controller, local);
+            auto* health = field<U::FDoubleProperty>(canonical, STR("PlayerHealth"));
+            if (!roster.roster || !health || ObjectArray(controller, STR("MenuStack")).size() != 0)
+                return "stock_party_fixture_reverse_setup_unavailable";
+            const auto guests = silverfish::native_host_guest_save::live_guests(
+                *roster.roster, canonical, silverfish::native_save_scope::selected_id());
+            if (guests.size() != 1 || party_fixture::downed(world, guests.front().pawn) ||
+                party_fixture::downed(world, local) || !stock_party_approach(local, guests.front().pawn))
+                return "stock_party_fixture_reverse_setup_unavailable";
+            const auto before = health->GetPropertyValueInContainer(canonical);
+            if (!std::isfinite(before) || before <= 0. || before > 5000. ||
+                !stock_party_damage(local, local, before + 1.) || object_field(local, STR("Save")) != canonical ||
+                !bool_field(local, STR("Dead"), false))
+                return "stock_party_fixture_reverse_hit_unverified";
+            return "stock-party-host-fatal";
+        }
+
+        if (revive && stock_revive_hold.pawn.Get()) return "stock_party_fixture_hold_busy";
         auto* health = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
         auto* dead = field<U::FBoolProperty>(pawn, STR("Dead"));
         if (!health || !dead) return "stock_party_fixture_health_schema";
@@ -982,7 +1031,7 @@ namespace
                 party_fixture::downed(world, pawn) ? 1 : 0);
         }
 
-        if (!host || pawn == local || dead->GetPropertyValueInContainer(pawn) ||
+        if ((!host && !revive) || pawn == local || dead->GetPropertyValueInContainer(pawn) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || live(object_field(local, STR("HeldObject"))))
             return "stock_party_fixture_host_action_unavailable";
         if (fall && request.action == 175)
@@ -1033,7 +1082,7 @@ namespace
                     "stock_party_regroup_publish_unavailable" : "stock_party_regroup_restore_unverified";
             return "stock-party-regrouped\t" + name;
         }
-        if (!revive || stock_revive_hold.pawn.Get() || !party_fixture::downed(world, pawn) ||
+        if (!revive || !party_fixture::observed_casualty(world, local, pawn) ||
             !(stock_party_distance(local, pawn) <= 225.))
             return "stock_party_fixture_revive_target_unavailable";
         auto* camera = object_field(local, STR("Camera"));
@@ -1065,7 +1114,7 @@ namespace
                 if (interact::inject_resident_revive_fixture(local, true))
                 {
                     stock_revive_hold = {world, local, camera, *original, previous};
-                    return "stock-party-revive-interact\t" + name;
+                    return std::format("stock-party-revive-interact\t{}", owner);
                 }
             }
             const bool control_restored = stock_melee_control(controller, *original);

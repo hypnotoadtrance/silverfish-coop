@@ -6,7 +6,8 @@ from pathlib import Path
 import uuid
 
 from tools.silverfish import (
-    native_guest_drop_record, native_host_save, native_kill_volume, native_loot, native_resident_wipe, native_rest,
+    native_guest_drop_record, native_host_save, native_kill_volume, native_loot, native_resident_party,
+    native_resident_wipe, native_rest,
     runtime, steam_cloud,
 )
 from tools.silverfish.authored_loot import runtime_crate
@@ -83,6 +84,26 @@ async def _revive_hold(fixture, action, pawn, *, duration=5.4):
         assert released == ["stock-party-revive-released"], released
 
 
+async def _await_marker(fixture, target, visible):
+    expected = ["stock-party-marker-visible" if visible else "stock-party-marker-absent"]
+    last = None
+    try:
+        async with asyncio.timeout(6):
+            while (last := await _action(fixture, 103, f"marker|{target}")) != expected:
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"Casualty marker did not become {expected[0]!r}. Last state was {last!r}") from error
+
+
+def _host_casualty_player(client):
+    current = native_resident_party.GuestRecovery.current(client)
+    if current is None:
+        return None
+    _, rows = current
+    player = native_resident_party.GuestRecovery.observers(client, rows).get("host")
+    return (player,) if player is not None else None
+
+
 async def _posture(fixture, pawn, *, action=102):
     row = await _action(fixture, action, pawn)
     assert len(row) == 8 and row[0] == "stock-party-posture", row
@@ -147,10 +168,18 @@ async def prove_guest_party(shared, fixture, client, identity):
         fired = await _wipe_action(fixture, 109, f"control|{guid}", "stock-party-primary-control", 5)
         assert fired == [guid, rounds, str(int(rounds) - 1), actor], fired
         control = "stock shot after revival"
+    _write(shared, "a-stock-party-reverse-ready", identity)
+    await _read(shared, "b-stock-party-reverse-downed", identity)
+    (player,) = await wait_for(lambda: _host_casualty_player(client), "the host casualty's replicated player ID")
+    target = f"player|{player}"
+    await _await_marker(fixture, target, True)
+    await _revive_hold(fixture, 103, target)
+    await _read(shared, "b-stock-party-reverse-standing", identity)
+    await _await_marker(fixture, target, False)
     assert fingerprint(client.bridge.process.profile) == before
     _write(shared, "a-stock-party-proof", identity, verified=True, before=baseline, downed=downed,
            standing=standing, fire={"guid": guid, "rounds_while_downed": int(rounds), "control": control},
-           guest_files_unchanged=True)
+           guest_files_unchanged=True, host_marker_visible_and_cleared=True)
 
 
 async def prove_host_party(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -166,9 +195,9 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     prior = {row["operation_id"] for row in worker_events(host.control)
              if row.get("event") == "gameplay_action" and row.get("operation_id")}
 
-    def receipts(effect):
+    def receipts(effect, who=character):
         return [row for row in worker_events(host.control) if row.get("event") == "gameplay_action"
-                and row.get("operation_id") not in prior and row.get("effect") == effect and row.get("target") == character]
+                and row.get("operation_id") not in prior and row.get("effect") == effect and row.get("target") == who]
 
     fired = await _action(fixture, 101, pawn)
     assert len(fired) == 5 and fired[:2] == ["stock-party-fatal-fired", pawn] and fired[4] == "0", fired
@@ -176,6 +205,7 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True))
     _write(shared, "b-stock-party-downed", identity, posture=downed)
     await _read(shared, "a-stock-party-downed", identity)
+    await _await_marker(fixture, pawn, True)
     await _revive_hold(fixture, 103, pawn, duration=.2)
     await asyncio.sleep(.35)
     assert not receipts("revive") and (await _posture(fixture, pawn))["downed_gate"]
@@ -185,14 +215,27 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     assert len(acknowledgments) == 1 and math.isclose(acknowledgments[0]["health"], health), acknowledgments
     standing = await _await_posture(fixture, pawn, lambda row: _standing(row, baseline, health, mirror=True))
     _write(shared, "b-stock-party-standing", identity, posture=standing, health=health)
-    guest = await _read(shared, "a-stock-party-proof", identity)
-    assert guest["verified"] is True and guest["guest_files_unchanged"] is True
+    await _await_marker(fixture, pawn, False)
+    await _read(shared, "a-stock-party-reverse-ready", identity)
     after = await _posture(fixture, "local")
     assert after["name"] == local["name"] and not after["dead"] and after["health"] >= local["health"] - .01, after
     assert len(receipts("downed")) == 1 and len(receipts("revive")) == 1
+
+    assert await _action(fixture, 101, "local") == ["stock-party-host-fatal"]
+    await wait_for(lambda: receipts("downed", "host"), "the native host's fatal-hit receipt")
+    host_downed = await _await_posture(fixture, "local", lambda row: _down(row, local, mirror=True))
+    _write(shared, "b-stock-party-reverse-downed", identity, posture=host_downed)
+    reverse = await wait_for(lambda: receipts("revive", "host"), "the guest's stock revive of the host", timeout=16)
+    host_health = max(1., float(host.last_game["pawns"]["local"]["max_health"]) * .10)
+    assert len(reverse) == 1 and math.isclose(reverse[0]["health"], host_health), reverse
+    host_standing = await _await_posture(fixture, "local", lambda row: _standing(row, local, host_health))
+    _write(shared, "b-stock-party-reverse-standing", identity, posture=host_standing, health=host_health)
+    guest = await _read(shared, "a-stock-party-proof", identity)
+    assert guest["verified"] and guest["guest_files_unchanged"] and guest["host_marker_visible_and_cleared"], guest
     _assert_saved_campaign_unchanged(engine, checkpoint, committed, before)
     _write(shared, "b-stock-party-proof", identity, verified=True, host_mirror=pawn, downed=downed,
-           standing=standing, host_health_unchanged=True, campaign_unchanged=True)
+           standing=standing, host_health_unchanged_during_guest_revive=True, campaign_unchanged=True,
+           guest_marker_visible_and_cleared=True, reverse={"downed": host_downed, "standing": host_standing})
 
 
 def _same_travel_seat(identity, row):

@@ -671,6 +671,21 @@ std::uint64_t party::observed_casualty(U::UWorld* world, const U::AActor* viewer
     return 0;
 }
 
+bool party::visible_casualty_marker(U::UWorld* world, const U::AActor* viewer, const U::AActor* target)
+{
+    if (!available() || !world || !viewer || !target ||
+        world != marker_world.Get() || viewer != marker_viewer.Get()) return false;
+    const auto marker = std::ranges::find_if(markers, [target](const auto& row) { return row.pawn.Get() == target; });
+    return marker != markers.end() && std::ranges::all_of(marker->parts, [world](const auto& part) {
+        auto* actor = U::Cast<U::AActor>(part.Get());
+        if (!actor_here(actor, world) || flag(actor, STR("bHidden")) != false || actor->GetActorEnableCollision())
+            return false;
+        auto* component = object_field(actor, STR("StaticMeshComponent"));
+        return engine::live(object_field(component, STR("StaticMesh"))) &&
+            flag(component, STR("bVisible")) == true && flag(component, STR("bHiddenInGame")) == false;
+    });
+}
+
 void party::clear_revive_progress()
 {
     if (!available()) return;
