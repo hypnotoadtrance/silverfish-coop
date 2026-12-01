@@ -614,16 +614,17 @@ namespace silverfish::native_stock_prop_motion
             auto& entry = *work.bodies[i];
             const auto result = settle_placed_replica(world, viewer, entry.actor.Get(), entry.clear_motion);
             const bool pending = result == RestingReplicaResult::pose_corrected || result == RestingReplicaResult::sleep_requested;
+            // Keep the fallback armed while this host pose still needs a
+            // correction or a later retry.
+            entry.clear_motion = pending && (entry.clear_motion || result == RestingReplicaResult::sleep_requested);
             if (pending && entry.retries < resting_pose_retries)
             {
                 ++entry.retries;
-                entry.clear_motion = result == RestingReplicaResult::sleep_requested;
                 entry.next_check = Clock::now() + resting_pose_retry_period;
             }
             else
             {
                 entry.retries = 0;
-                entry.clear_motion = false;
                 entry.next_check = Clock::now() + settled_pose_check_period;
             }
         }

@@ -162,7 +162,8 @@ namespace
         const bool host = role == Role::host;
         const bool rest_probe = !host && request.action == 94 &&
             (request.pawn == "rest-arm" || request.pawn == "rest-observe");
-        const bool diagnose = !host && request.action == 94 && request.pawn == "rest-diagnose";
+        const bool diagnose_clear = !host && request.action == 94 && request.pawn == "rest-diagnose-clear";
+        const bool diagnose = diagnose_clear || (!host && request.action == 94 && request.pawn == "rest-diagnose");
         const bool wake = !host && request.action == 94 && request.pawn == "rest-wake";
         if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && !wake && request.pawn != "local") ||
             session::world_package(world) != host_prop_map ||
@@ -212,7 +213,7 @@ namespace
         if (diagnose)
         {
             using silverfish::native_stock_prop_motion::RestingReplicaResult;
-            const auto result = silverfish::native_stock_prop_motion::settle_placed_replica(world, pawn, actor);
+            const auto result = silverfish::native_stock_prop_motion::settle_placed_replica(world, pawn, actor, diagnose_clear);
             switch (result)
             {
             case RestingReplicaResult::ineligible: return "ineligible";

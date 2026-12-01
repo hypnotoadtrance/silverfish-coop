@@ -3167,8 +3167,11 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
                 before = await stock_host_prop_fixture(fixture, 94)
                 result = (await fixture.action(94, "rest-diagnose")).decode("ascii")
                 after = await stock_host_prop_fixture(fixture, 94)
+                cleared = (await fixture.action(94, "rest-diagnose-clear")).decode("ascii")
+                after_clear = await stock_host_prop_fixture(fixture, 94)
                 runtime.write_json(shared / "a-stock-host-prop-rest-failure.json", {
                     **identity, "before": before, "result": result, "after": after,
+                    "clear_result": cleared, "after_clear": after_clear,
                 })
             except (AssertionError, RuntimeError, TimeoutError, OSError) as capture_error:
                 failure.add_note(f"Could not diagnose the guest's resting prop: {capture_error!r}")

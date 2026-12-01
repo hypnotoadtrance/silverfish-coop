@@ -54,6 +54,7 @@ namespace
     constexpr auto pose_interval = 50ms;
     constexpr double carry_reach = 375., handoff_offset = 175.;
     constexpr double max_linear = 6000., max_angular = 7200.;
+    constexpr double linear_velocity_tolerance = 8., angular_velocity_tolerance = 10.;
 
     enum class Edge { grab, drop, throwing };
 
@@ -409,8 +410,8 @@ namespace
     {
         const auto location = read_vec(body, component_position, vector_type, 1e7);
         const auto rotation = read_vec(body, component_rotation, rotator_type, 360.);
-        const auto velocity = read_vec(body, physics_velocity, vector_type, max_linear + 8., true);
-        const auto spin = read_vec(body, physics_spin, vector_type, max_angular + 10., true);
+        const auto velocity = read_vec(body, physics_velocity, vector_type, max_linear + linear_velocity_tolerance, true);
+        const auto spin = read_vec(body, physics_spin, vector_type, max_angular + angular_velocity_tolerance, true);
         if (!location || !rotation || !velocity || !spin) return {};
         return carry::BodyPose{*location, *rotation, *velocity, *spin};
     }
@@ -467,8 +468,9 @@ namespace
             if (lifetime.Get() != body || !velocity.apply(pose.velocity, pose.spin)) return false;
             const auto applied = lifetime.Get() == body ? read_body(body) : std::nullopt;
             return applied && distance(applied->location, pose.location) <= 2. &&
-                angles_near(applied->rotation, pose.rotation) && distance(applied->velocity, pose.velocity) <= 8. &&
-                distance(applied->spin, pose.spin) <= 10.;
+                angles_near(applied->rotation, pose.rotation) &&
+                distance(applied->velocity, pose.velocity) <= linear_velocity_tolerance &&
+                distance(applied->spin, pose.spin) <= angular_velocity_tolerance;
         }
     };
 
@@ -486,7 +488,18 @@ namespace
         if (!prior) return "prior-body-unavailable";
         const auto offset = distance(prior->location, pose.location);
         if (offset > handoff_offset) return "too-far-from-host-body";
-        if (correct_drift && offset <= 3. && angles_near(prior->rotation, pose.rotation)) return {};
+        if (correct_drift && offset <= 3. && angles_near(prior->rotation, pose.rotation))
+        {
+            // A steady guest hold can agree in position while the host's handle
+            // is still moving the body. Correct the motion without a teleport.
+            if (distance(pose.velocity, {}) > linear_velocity_tolerance ||
+                distance(pose.spin, {}) > angular_velocity_tolerance ||
+                (distance(prior->velocity, pose.velocity) <= linear_velocity_tolerance &&
+                 distance(prior->spin, pose.spin) <= angular_velocity_tolerance)) return {};
+            silverfish::physics_body::VelocityWriter velocity{body};
+            if (!velocity.qualified()) return "velocity-writer-schema";
+            return velocity.apply(pose.velocity, pose.spin) ? std::string_view{} : "body-unavailable";
+        }
         BodyWriter writer{body};
         if (!writer.qualified()) return "body-writer-schema";
         if (writer.apply(pose)) return {};
