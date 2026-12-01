@@ -1,6 +1,7 @@
 namespace
 {
     constexpr std::string_view dialogue_action = "native-resident-stock-dialogue";
+    constexpr std::string_view turnin_action = "native-resident-dialogue-turnin";
     constexpr auto dialogue_lifetime = std::chrono::seconds{2};
     constexpr std::uint64_t sequence_limit = (std::uint64_t{1} << 53) - 1;
 
@@ -19,6 +20,28 @@ namespace
         quests.row->CopyCompleteValue(row, source);
         quests.step->SetPropertyValueInContainer(row, step);
         return row;
+    }
+
+    bool relay_dialogue_turnin(photo_hook::TCallbackIterationData<void>& call, U::UObject* card, U::UFunction* function)
+    {
+        const auto& turnin = photo_guest.turnin;
+        if (!turnin || turnin->card.Get() != card || !function) return false;
+        static const U::FName quests{STR("Quests")};
+        if (function->GetFName() != quests || function != find<U::UFunction>(STR(
+            "/Game/Classes/GUI/SubWidgets/PlayerResponce_Widget.PlayerResponce_Widget_C:Quests"))) return false;
+        const auto pending = std::exchange(photo_guest.turnin, std::nullopt);
+        auto* world = U::Cast<U::UWorld>(photo_guest.world.Get());
+        if (pending->expires <= std::chrono::steady_clock::now() ||
+            !dialogue_save(world, false) || photo_guest.pending.size() >= photo_queue_limit ||
+            photo_guest.serial == sequence_limit) return false;
+        auto record = std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            turnin_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
+            photo_guest.pawn, photo_guest.serial + 1, pending->target);
+        call.PreventOriginalFunctionCall();
+        if (!call.OriginalFunctionCallPrevented()) return false;
+        ++photo_guest.serial;
+        photo_guest.pending.emplace_back(std::move(record));
+        return true;
     }
 
     void publish_dialogue_activations(U::UWorld* world, U::UObject* save)
@@ -90,6 +113,13 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
         }
         if (!host) pending.push_back({std::move(quest), now + dialogue_lifetime});
     }
+}
+
+void journal::arm_dialogue_turnin(U::UWorld* world, U::UObject* card, std::string target)
+{
+    if (!U::IsInGameThreadRaw() || !dialogue_save(world, false) || !live(card) || target.empty() ||
+        photo_guest.pending.size() >= photo_queue_limit || photo_guest.serial == sequence_limit) return;
+    photo_guest.turnin = PhotoGuest::DialogueTurnIn{card, std::move(target), std::chrono::steady_clock::now() + dialogue_lifetime};
 }
 
 std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uint64_t visit,

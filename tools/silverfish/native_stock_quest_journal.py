@@ -30,6 +30,10 @@ DIALOGUE_INPUT = DIALOGUE.encode("ascii") + b"\t"
 DIALOGUE_RESULT = "native_resident_stock_dialogue"
 _DIALOGUE_BODY_LIMIT = 288
 _DIALOGUE_REFUSAL = re.compile(r"stock_dialogue_[a-z_]{1,48}")
+DIALOGUE_TURNIN = "native-resident-dialogue-turnin"
+DIALOGUE_TURNIN_INPUT = DIALOGUE_TURNIN.encode("ascii") + b"\t"
+DIALOGUE_TURNIN_RESULT = "native_resident_dialogue_turnin"
+DIALOGUE_TURNIN_LIMIT = 609
 
 
 class PhotoInput(native_inventory_layout.PersonalInput):
@@ -44,6 +48,29 @@ class DialogueInput(native_inventory_layout.PersonalInput):
     result_key = DIALOGUE_RESULT
     body_key = "activation"
     affects_quest_journal = True
+
+
+class DialogueTurnIn(native_inventory_layout.PersonalInput):
+    action = DIALOGUE_TURNIN
+    result_key = DIALOGUE_TURNIN_RESULT
+    body_key = "selection"
+    affects_quest_journal = True
+
+
+def dialogue_turnin_selection(body):
+    if not isinstance(body, str) or len(body) > DIALOGUE_TURNIN_LIMIT:
+        return None
+    speaker, separator, quest = body.partition("|")
+    kind, space, path = speaker.removeprefix("stream:").partition(" ")
+    if (separator and space and len(speaker) <= 512 and re.fullmatch(r"[A-Za-z0-9_-]+_C", kind)
+            and actor_package(path) and quest_id(quest)):
+        return speaker, quest
+    return None
+
+
+def parse_dialogue_turnin_input(raw):
+    fields = native_inventory_layout.scoped_input(raw, DIALOGUE_TURNIN_INPUT)
+    return DialogueTurnIn(*fields) if fields and dialogue_turnin_selection(fields[2]) else None
 
 
 def _dialogue_activation(body):
@@ -176,6 +203,7 @@ def valid_body(body):
 
 class HostView:
     def __init__(self):
+        self.dialogue_turnins = {}
         self.snapshot = None
         self.scope = None
         self.next_capture = 0.

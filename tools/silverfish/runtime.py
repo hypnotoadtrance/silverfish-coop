@@ -1466,7 +1466,8 @@ class Bridge:
                     self._local_resident_sealed_host.append(record)
                 elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT, native_sealed_package.INPUT,
                                         native_resident_passives.INPUT,
-                                        native_stock_quest_journal.PHOTO_INPUT, native_stock_quest_journal.DIALOGUE_INPUT, native_flare.RESIDENT_INPUT,
+                                        native_stock_quest_journal.PHOTO_INPUT, native_stock_quest_journal.DIALOGUE_INPUT,
+                                        native_stock_quest_journal.DIALOGUE_TURNIN_INPUT, native_flare.RESIDENT_INPUT,
                                         *native_resident_combat.INPUTS)):
                     self._local_personal_inventory_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
@@ -1577,6 +1578,7 @@ class Bridge:
                          or native_resident_passives.parse_input(record)
                          or native_stock_quest_journal.parse_photo_input(record)
                          or native_stock_quest_journal.parse_dialogue_input(record)
+                         or native_stock_quest_journal.parse_dialogue_turnin_input(record)
                          or native_flare.parse_resident_input(record)
                          or native_resident_combat.parse_input(record)):
                 records.append(entry)
@@ -4831,14 +4833,16 @@ class Bridge:
             raise RuntimeError("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
-        if fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
-                         native_board_contract.BROKER_OFFER_COMMAND) and len(fields) in (7, 10, 11):
+        if (fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
+                         native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.DIALOGUE_COMMAND)
+                and len(fields) in (7, 10, 11)):
             verb, mode, pawn, board, quest = fields[2:7]
             if (phase != "hosting" or not native_board_contract.board_matches_map(board, area)
                     or fields[1] == native_board_contract.BROKER_COMMAND and
                     (board != native_broker.STATION or verb != "turnin" or quest not in native_broker.QUESTS)
                     or fields[1] == native_board_contract.BROKER_OFFER_COMMAND and
                     (verb != "start" or not native_broker.stock_offer(area, board, quest))
+                    or fields[1] == native_board_contract.DIALOGUE_COMMAND and verb != "turnin"
                     or row[:7] != [native_board_contract.COMMAND, verb, mode, area, pawn, board, quest]):
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
@@ -5076,7 +5080,8 @@ class Bridge:
                        and self.local_bridge is not None else
                        (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
                        (9, 10) if action in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
-                                             native_board_contract.BROKER_OFFER_COMMAND) and self.local_bridge is not None else
+                                             native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.DIALOGUE_COMMAND)
+                       and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         def field_limit(index):
             if self.local_bridge is not None:
@@ -5186,6 +5191,7 @@ class Bridge:
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
                           native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
+                          native_board_contract.DIALOGUE_COMMAND,
                           native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
                           native_flare.RESIDENT,
                           native_mindcore_carry.RESIDENT, native_mindcore_carry.RESIDENT_LEASE,
@@ -5394,7 +5400,8 @@ class Bridge:
                     and raw.startswith("native-stock-interaction-reply\t")):
                 return self._local_stock_interaction_reply(raw, fields)
             if (action in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
-                           native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
+                           native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.DIALOGUE_COMMAND,
+                           native_board_contract.CATALOG, native_board_contract.MENU_OPEN,
                            native_board_contract.MENU_RESULT)
                     and raw.startswith(native_board_contract.MENU_REPLY + "\t")):
                 return self._local_board_menu_reply(raw, fields)

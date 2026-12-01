@@ -322,13 +322,15 @@ namespace
         return std::format("{}\t{}\t{}", position, before, after);
     }
 
-    std::string stock_simmi_activate(const Seat& seat, U::UObject* response, U::UObject* menu)
+    std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
     {
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
         auto* schema = entry ? entry->GetStruct().Get() : nullptr;
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
         auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"));
-        auto* activate = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+        auto* activate = field<U::FArrayProperty>(schema, redeem
+            ? STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23")
+            : STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
         auto* item = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
         auto* terminate = field<U::FBoolProperty>(schema, STR("Terminate_Convo_5_BAA128604982D7FC877B498C6500026C"));
         auto* source = field<U::FObjectProperty>(handle, STR("DataTable"));
@@ -348,6 +350,7 @@ namespace
         U::FScriptArrayHelper list(activate, activate->ContainerPtrToValuePtr<void>(prepared.get()));
         for (const auto* name : {STR("SFCoop_MountedQuestFixture"), STR("SFCoop_MountedQuestFollowup")})
         {
+            if (redeem && list.Num()) break;
             const U::FName key{name, U::FNAME_Find};
             if (key.IsNone()) return "simmi_fixture_stock_activation_template_unavailable";
             auto* value = list.GetRawPtr(list.AddValues(1));
@@ -358,17 +361,23 @@ namespace
         entry->CopyCompleteValue(destination, prepared.get());
         namespace broker = silverfish::native_broker_input;
         namespace journal = silverfish::native_stock_quest_journal;
-        const auto observed = broker::selected_table_quests(static_cast<U::UWorld*>(seat.world.Get()), seat.pawn.Get(), menu, response);
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        const auto observed = broker::selected_table_quests(world, pawn, menu, response);
+        const auto turnin = redeem ? broker::selected_dialogue_turnin(world, pawn, menu, response) : std::string{};
         response->ProcessEvent(click, nullptr);
         if (auto* current = live_response.Get(); live(current) && field<U::FStructProperty>(current, STR("Entry")) == entry)
             entry->CopyCompleteValue(entry->ContainerPtrToValuePtr<void>(current), original.get());
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
+        if (redeem)
+            return std::format("stock-simmi-turnin-pressed\t{}\t{}", turnin,
+                journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0));
         return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.size(),
             journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
             journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0));
     }
 
-    std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board, bool activate_quests)
+    std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board, std::string_view fixture_action)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto& conversation = simmi_conversation;
@@ -398,11 +407,11 @@ namespace
         count.invoke(responses);
         const int size = length->GetPropertyValueInContainer(count.data.data());
         if (size <= 0 || size > 8) return "stock-simmi-waiting-dialogue";
-        if (activate_quests)
+        if (fixture_action == "activate-quests" || fixture_action == "turn-in-quest")
         {
             child.copy_at(0, 0);
             child.invoke(responses);
-            return stock_simmi_activate(seat, child.output(8), menu);
+            return stock_simmi_quest_response(seat, child.output(8), menu, fixture_action == "turn-in-quest");
         }
 
         auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct"));
@@ -498,7 +507,7 @@ namespace
             return "simmi_fixture_exact_stock_actors_unavailable";
         if (request.action == 73) return stock_simmi_close(seat, simmi, board);
         if (!bool_field(simmi, STR("Alive"), true)) return "simmi_fixture_stock_speaker_unavailable";
-        if (request.action == 68) return stock_simmi_advance(seat, simmi, board, request.pawn == "activate-quests");
+        if (request.action == 68) return stock_simmi_advance(seat, simmi, board, request.pawn);
         if (request.action == 69)
         {
             if (!simmi_conversation.chose_jobs || simmi_conversation.world.Get() != world ||

@@ -45,6 +45,7 @@ namespace
     using Source = board_contract::Source;
     namespace broker_input = silverfish::native_broker_input;
 
+    constexpr auto npc_path = STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C");
     constexpr auto board_path = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C");
     constexpr auto turn_in_enum_path = STR("/Game/Classes/Libraries/Enums_Lib/QuestTurnIns_Enum.QuestTurnIns_Enum");
     constexpr auto instance_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C");
@@ -259,9 +260,9 @@ namespace
         return Board{actor, base, id_type, list, key, turn_in, *here, *global, callbacks->Num() != 0};
     }
 
-    std::optional<Board> resolve(U::UWorld* world, std::string_view name)
+    U::AActor* placed_actor(U::UWorld* world, std::string_view name, U::UClass* base)
     {
-        if (!U::IsInGameThreadRaw() || !live(world) || name.empty() || name.size() > 512) return {};
+        if (!U::IsInGameThreadRaw() || !live(world) || name.empty() || name.size() > 512) return nullptr;
         const bool streamed = name.starts_with("stream:");
         if (streamed) name.remove_prefix(7);
         const auto space = name.find(' ');
@@ -274,12 +275,26 @@ namespace
             })) return {};
         const auto world_name = RC::to_string(world->GetPathName());
         if ((package == world_name) == streamed) return {};
-        auto* base = find<U::UClass>(board_path);
         auto* candidate = find<U::UObject>(RC::to_wstring(name.substr(space + 1)).c_str());
         if (!base || !live(candidate) || !candidate->IsA(base) || RC::to_string(candidate->GetFullName()) != name) return {};
-        const auto board = certify_board(static_cast<U::AActor*>(candidate), world, base);
-        if (!board || (candidate->GetOuterPrivate() == object(world, STR("PersistentLevel"))) == streamed) return {};
-        return board;
+        auto* actor = static_cast<U::AActor*>(candidate);
+        if (!active_actor(actor, world) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+            !silverfish::native_zone::visible_actor_level(actor, world) ||
+            (actor->GetOuterPrivate() == object(world, STR("PersistentLevel"))) == streamed) return {};
+        return actor;
+    }
+
+    std::optional<Board> resolve(U::UWorld* world, std::string_view name)
+    {
+        auto* base = find<U::UClass>(board_path);
+        return certify_board(placed_actor(world, name, base), world, base);
+    }
+
+    bool speaking_actor(U::AActor* actor, U::UWorld* world)
+    {
+        auto* base = find<U::UClass>(npc_path);
+        return base && active_actor(actor, world) && actor->IsA(base) && actor->HasAnyFlags(U::RF_WasLoaded) &&
+            silverfish::native_zone::visible_actor_level(actor, world) && flag(actor, STR("Alive")) == true;
     }
 
     struct Context
@@ -330,6 +345,14 @@ namespace
             for (int index = 0; index < rows.Num(); ++index)
                 if (object_value(member, rows.GetRawPtr(index)) == connection) ++matches;
             if (matches != 1 || std::ranges::count(host.pawns, seat->save, &silverfish::session_observation::Pawn::save) != 1) return {};
+        }
+        if (source == Source::dialogue_turnin)
+        {
+            auto* actor = placed_actor(world, name, find<U::UClass>(npc_path));
+            auto* redemption = find<U::UEnum>(turn_in_enum_path);
+            if (!speaking_actor(actor, world) || !redemption || !authority(actor)) return {};
+            return Context{world, driver, instance, local.actor, local.save, seat->actor, seat->save,
+                Board{actor, actor->GetClassPrivate(), redemption}};
         }
         if (source != Source::board)
         {
@@ -1154,6 +1177,32 @@ namespace
     }
 }
 
+std::string board_contract::dialogue_speaker_name(U::UWorld* world, U::UObject* actor)
+{
+    auto* speaker = U::Cast<U::AActor>(actor);
+    if (!U::IsInGameThreadRaw() || !speaking_actor(speaker, world)) return {};
+    auto name = RC::to_utf8_string(speaker->GetFullName());
+    if (speaker->GetOuterPrivate() != object(world, STR("PersistentLevel"))) name.insert(0, "stream:");
+    return placed_actor(world, name, find<U::UClass>(npc_path)) == speaker ? name : std::string{};
+}
+
+bool board_contract::dialogue_turnin_ready(U::UObject* save, std::string_view quest)
+{
+    if (!U::IsInGameThreadRaw() || !exact(save, save_path)) return false;
+    const auto key = quest_name(quest);
+    QuestFields fields;
+    Board board;
+    board.redemption_type = find<U::UEnum>(turn_in_enum_path);
+    Map active, flags;
+    if (!key || !board.redemption_type || !fields.bind(board) ||
+        !quest_map(active, save, STR("ActiveQuests"), max_journal, fields.schema) ||
+        !flags.bind<U::FNameProperty, U::FIntProperty>(save, save, STR("Flags"), max_journal)) return false;
+    auto* row = active.get(*key);
+    const auto qualified = row ? recipe(fields, active, flags, *key, row) : std::nullopt;
+    // Inventory requirements are checked against the acting player's detached inventory during settlement.
+    return qualified && qualified->step > 0 && (!qualified->objectives.empty() || qualified->step >= qualified->final);
+}
+
 bool board_contract::stock_turn_in_bindings(U::AActor* board, U::UWorld* world)
 {
     return U::IsInGameThreadRaw() && turn_in_callbacks(board, world, false).has_value();
@@ -1257,9 +1306,12 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     Source source)
 {
     const bool start = verb == "start", applying = mode == "apply";
-    const auto* broker = source == Source::board ? nullptr : broker_input::quest(quest);
+    const bool dialogue = source == Source::dialogue_turnin;
+    const bool specialized = source == Source::broker_dialogue || source == Source::broker_station;
+    const auto* broker = specialized ? broker_input::quest(quest) : nullptr;
     if ((!start && verb != "turnin") || (!applying && mode != "inspect") || !quest_id(quest) ||
-        (source != Source::board && (!broker || start != (source == Source::broker_dialogue) ||
+        (dialogue && start) ||
+        (specialized && (!broker || start != (source == Source::broker_dialogue) ||
             (broker->scientist && source != Source::broker_dialogue))) ||
         !args_text(pawn) || !args_text(board) || (applying ? inspected.size() < 3 || inspected.size() > 4 : !inspected.empty()))
         return refusal("arguments");
@@ -1350,8 +1402,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             callbacks = std::move(*bindings);
         }
         if (!quest_row || !proof.before || *proof.before <= 0 ||
-            (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
-                    : !accepts(room->board, fields, *key, quest_row)))
+            (!dialogue && (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
+                                  : !accepts(room->board, fields, *key, quest_row))))
             return refusal("wrong_turnin");
         qualifying = recipe(fields, active, flags, *key, quest_row, scientist ? scientist : broker);
         if (!qualifying) return refusal("specialized_recipe");

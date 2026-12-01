@@ -2119,6 +2119,11 @@ namespace
         {
             auto quests = broker::selected_table_quests(world, pawn, menu, response);
             if (!quests.empty()) journal::observe_dialogue_choice(world, resident.binding.host, quests);
+            else if (!resident.binding.host)
+            {
+                auto turnin = broker::selected_dialogue_turnin(world, pawn, menu, response);
+                if (!turnin.empty()) journal::arm_dialogue_turnin(world, response, std::move(turnin));
+            }
             return;
         }
 

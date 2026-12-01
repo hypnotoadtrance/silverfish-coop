@@ -10,7 +10,7 @@ namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::stock_board_contract
 {
-    enum class Source { board, broker_station, broker_dialogue };
+    enum class Source { board, broker_station, broker_dialogue, dialogue_turnin };
 
     struct Result
     {
@@ -44,6 +44,8 @@ namespace silverfish::stock_board_contract
 
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);
+    std::string dialogue_speaker_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* speaker);
+    bool dialogue_turnin_ready(RC::Unreal::UObject* save, std::string_view quest);
     bool stock_turn_in_bindings(RC::Unreal::AActor* board, RC::Unreal::UWorld* world);
 
     // The bridge authenticates the stock selection in the current visit before calling these.

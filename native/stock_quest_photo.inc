@@ -144,6 +144,13 @@
         std::deque<std::string> pending;
         std::uint64_t serial{};
         std::deque<DialogueActivation> dialogue;
+        struct DialogueTurnIn
+        {
+            U::FWeakObjectPtr card;
+            std::string target;
+            std::chrono::steady_clock::time_point expires;
+        };
+        std::optional<DialogueTurnIn> turnin;
     } photo_guest;
 
     struct PhotoReceipt

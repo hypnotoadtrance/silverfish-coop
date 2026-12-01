@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
-from tools.silverfish import native_stock_quest_journal as journal, party, runtime
+from tools.silverfish import native_board_contract as board, native_stock_quest_journal as journal, party, runtime
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
@@ -246,6 +246,35 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.assert_awaited_once_with(journal.DIALOGUE, PHOTO_MAP, operation, activation, *PHOTO_BINDING,
                                                 timeout=2, update_status=False)
         self.assertEqual(view.next_capture, 0.)
+
+    async def test_dialogue_turnin_keeps_the_selection_and_visit_through_stock_settlement(self):
+        speaker = f"NPC_Guide_C {PHOTO_LEVEL}.NPC_Guide_C_1"
+        selection = f"{speaker}|ModQuest"
+        record = journal.DialogueTurnIn(PHOTO_SCOPE, 4, selection)
+        self.assertEqual(journal.parse_dialogue_turnin_input(
+            "\t".join((record.action, *record.scope, str(record.sequence), record.body)).encode()), record)
+        self.assertIsNone(journal.dialogue_turnin_selection(f"{speaker}|ModQuest|Extra"))
+        self.assertIsNone(journal.dialogue_turnin_selection(f"{speaker.replace(' ', '')}|ModQuest"))
+        host = self.photo_host()
+        host.stock_quest_journal = journal.HostView()
+        host.stock_quest_journal.next_capture = 42.
+        bridge = SimpleNamespace(local_bridge=object())
+        operation = record.operation(UUID(CHARACTER))
+        with patch.object(board, "perform", new_callable=AsyncMock,
+                          return_value={"effect": "native_quest_changed", "step": board.COMPLETE}) as settle:
+            with self.assertRaisesRegex(party.RuleError, "native_board_contract_unavailable"):
+                await board.dialogue_turnin(host, bridge, "unauthorized", CHARACTER, operation, record.target)
+            settle.assert_not_awaited()
+            result = await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation, record.target)
+            replay = await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation, record.target)
+            with self.assertRaisesRegex(party.RuleError, "native_board_contract_selection_invalid"):
+                await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation,
+                                           record.target.replace("ModQuest", "OtherQuest"))
+            self.assertEqual(replay[journal.DIALOGUE_TURNIN_RESULT]["status"], "already-applied")
+            settle.assert_awaited_once_with(host, bridge, CHARACTER, "turnin", "ModQuest", board=speaker,
+                                           visit=VISIT, command=board.DIALOGUE_COMMAND)
+        self.assertTrue(record.verifies(result[journal.DIALOGUE_TURNIN_RESULT], CHARACTER, operation))
+        self.assertEqual(host.stock_quest_journal.next_capture, 0.)
 
     @staticmethod
     def photo_host():

@@ -207,6 +207,7 @@ namespace
     constexpr std::string_view board_result_action = "native-wire-board-stock-result";
     constexpr std::string_view quest_capture_action = "native-stock-quest-journal-capture";
     constexpr std::string_view quest_photo_action = "native-resident-stock-photo";
+    constexpr std::string_view dialogue_turnin_action = "native-resident-dialogue-turnin";
     constexpr std::string_view quest_dialogue_action = "native-resident-stock-dialogue";
     constexpr std::string_view quest_project_action = "native-stock-quest-journal-project";
     constexpr std::string_view quest_xp_action = "native-resident-quest-xp";
@@ -271,7 +272,7 @@ namespace
         campaign_map_package,
         resident_world_view, resident_lightning, resident_siren, resident_storm, resident_weapon_cues, resident_voice, resident_avatar,
         resident_board_catalog, resident_board_contract, resident_broker_station, resident_broker_offer, resident_board_view, resident_quest_capture,
-        resident_quest_project, resident_quest_photo, resident_quest_dialogue, resident_quest_xp, resident_quest_xp_project,
+        resident_quest_project, resident_quest_photo, resident_quest_dialogue, resident_dialogue_turnin, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_sewer_host, resident_sewer_guest,
@@ -532,7 +533,7 @@ namespace
             action == NativeCommand::resident_broker_station || action == NativeCommand::resident_broker_offer ||
             action == NativeCommand::resident_board_view || action == NativeCommand::resident_quest_capture ||
             action == NativeCommand::resident_quest_project || action == NativeCommand::resident_quest_photo ||
-            action == NativeCommand::resident_quest_dialogue ||
+            action == NativeCommand::resident_quest_dialogue || action == NativeCommand::resident_dialogue_turnin ||
             action == NativeCommand::resident_quest_xp ||
             action == NativeCommand::resident_quest_xp_project;
     }
@@ -549,6 +550,7 @@ namespace
             case NativeCommand::resident_quest_capture: return count == 3;
             case NativeCommand::resident_quest_photo: return count == 10;
             case NativeCommand::resident_quest_dialogue: return count == 8;
+            case NativeCommand::resident_dialogue_turnin: return count == 7 || count == 10 || count == 11;
             case NativeCommand::resident_quest_project: return count == 5;
             case NativeCommand::resident_quest_xp: return count == 7;
             case NativeCommand::resident_quest_xp_project: return count == 8;
@@ -685,6 +687,7 @@ namespace
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == quest_photo_action) return NativeCommand::resident_quest_photo;
                 if (action == quest_dialogue_action) return NativeCommand::resident_quest_dialogue;
+                if (action == dialogue_turnin_action) return NativeCommand::resident_dialogue_turnin;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
                 if (action == rest_apply_action) return NativeCommand::resident_rest_apply;
                 if (action == quest_xp_action) return NativeCommand::resident_quest_xp;
@@ -8430,6 +8433,7 @@ namespace
                 auto source = contract::Source::board;
                 if (action == NativeCommand::resident_broker_station) source = contract::Source::broker_station;
                 if (action == NativeCommand::resident_broker_offer) source = contract::Source::broker_dialogue;
+                if (action == NativeCommand::resident_dialogue_turnin) source = contract::Source::dialogue_turnin;
                 result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7), source);
             }
         }

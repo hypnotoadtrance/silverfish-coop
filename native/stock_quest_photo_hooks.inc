@@ -10,7 +10,7 @@ void journal::install_photo_hooks()
             call.OriginalFunctionCallPrevented()) return;
         try
         {
-            if (!begin_photo(component, function, channel)) return;
+            if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
             auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
             if (visibility && visibility->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) &&
                 visibility->GetOffset_Internal() >= 0 &&

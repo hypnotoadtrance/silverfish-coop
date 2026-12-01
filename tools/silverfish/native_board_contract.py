@@ -4,7 +4,7 @@ import re
 import time
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
-from . import native_computer_board, native_inventory, native_loot, native_rewards, party
+from . import native_computer_board, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_stock_quest_journal, party
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .native_stock_quest_journal import runtime_source
@@ -13,6 +13,7 @@ from .travel import PLAYTEST_MAPS
 COMMAND = "native-board-contract"
 BROKER_COMMAND = "native-resident-broker-station"
 BROKER_OFFER_COMMAND = "native-resident-broker-offer"
+DIALOGUE_COMMAND = native_stock_quest_journal.DIALOGUE_TURNIN
 KEY = "native_board_contract"
 CATALOG = "native-board-contract-catalog"
 CATALOG_KEY = "native_board_contract_catalog"
@@ -338,6 +339,43 @@ async def catalog(host, bridge, actor, selected_board=None, *, specialized=(), e
     return {CATALOG_KEY: proof}
 
 
+async def dialogue_turnin(host, bridge, guest_id, character, operation, target):
+    journal = native_stock_quest_journal
+    parsed = native_inventory_layout.scoped_target(target, journal.DIALOGUE_TURNIN_LIMIT)
+    selected = journal.dialogue_turnin_selection(parsed[3]) if parsed else None
+    if not selected or not native_inventory_layout._token(operation):
+        raise party.RuleError("native_board_contract_selection_invalid")
+    session, epoch, sequence, selection = parsed
+    speaker, quest = selected
+    visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
+    if (visit is None or not host.resident_native_host or bridge.local_bridge is None
+            or not board_matches_map(speaker, visit.area)):
+        raise party.RuleError("native_board_contract_unavailable")
+    view = host.stock_quest_journal
+    operation_key = session, epoch, character, operation
+    if cached := view.dialogue_turnins.get(operation_key):
+        cached_target, cached_result = cached
+        if target != cached_target:
+            raise party.RuleError("native_board_contract_selection_invalid")
+        return {**cached_result, "effect": "native_quest_already_settled", journal.DIALOGUE_TURNIN_RESULT: {
+            **cached_result[journal.DIALOGUE_TURNIN_RESULT], "status": "already-applied",
+        }}
+
+    result = await perform(host, bridge, character, "turnin", quest, board=speaker, visit=epoch, command=DIALOGUE_COMMAND)
+    if native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch) != visit:
+        raise party.RuleError("native_board_contract_stale_visit")
+    view.next_capture = 0.
+    receipt = {**result, journal.DIALOGUE_TURNIN_RESULT: {
+        "session": session, "visit": epoch, "map": visit.area, "character": character,
+        "sequence": sequence, "operation_id": operation, "selection": selection,
+        "status": "applied" if result["effect"] == "native_quest_changed" else "already-applied",
+    }}
+    view.dialogue_turnins[operation_key] = target, receipt
+    if len(view.dialogue_turnins) > 128:
+        view.dialogue_turnins.pop(next(iter(view.dialogue_turnins)))
+    return receipt
+
+
 async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None):
     from . import native_resident_scientist
 
@@ -347,7 +385,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     area, pawn, board = scope(host, actor, board)
     turning_in = verb == "turnin"
     prior = host.party.get("native_quests", {}).get(quest, {})
-    if turning_in and prior.get("step") == COMPLETE:
+    if turning_in and command != DIALOGUE_COMMAND and prior.get("step") == COMPLETE:
         result = {"effect": "native_quest_already_settled", **prior}
         projection = getattr(host, "scientist_awards", {}).get((actor, quest))
         if projection and projection[0] == (host.zone_epoch, pawn, board):

@@ -171,6 +171,21 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_not_awaited()
         host.checkpoint.assert_not_called()
 
+    async def test_fresh_dialogue_turnin_can_redeem_a_reactivated_quest(self):
+        host = self.host()
+        speaker = f"NPC_Guide_C {SHOPKEEP}.{SHOPKEEP.rsplit('/', 1)[-1]}:PersistentLevel.NPC_Guide_C_1"
+        host.party.setdefault("native_quests", {})[EYE] = {"step": board.COMPLETE, "wallet": 17}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(EYE, "turnin", "inspect", 2, board.COMPLETE, cash=100, xp=1, board_name=speaker),
+            result(EYE, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, board_name=speaker),
+        ]))
+        receipt = await board.perform(host, bridge, "guest", "turnin", EYE, board=speaker, command=board.DIALOGUE_COMMAND)
+        self.assertEqual((receipt["effect"], receipt["step"], receipt["wallet"]),
+                         ("native_quest_changed", board.COMPLETE, 117))
+        self.assertEqual([call.args[2] for call in bridge.command.await_args_list], ["inspect", "apply"])
+        self.assertEqual(host.party["players"]["host"]["quest_xp"], 1)
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_reward_only_contract_retains_the_guest_and_checks_live_receipt(self):
         quest = "WorkshopReward"
         reward = "/FrontierPack/Items/Waterskin.Waterskin_C"
