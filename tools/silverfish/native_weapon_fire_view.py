@@ -8,14 +8,14 @@ import time
 from collections import deque
 
 from .link import network_ticks
-from .local_bridge import LocalCommandDeferred, spatial_cue_matches
+from .local_bridge import LocalCommandDeferred, PRESENTATION_PLAY, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_stock_door import matches_area as door_matches_area
 from .content_paths import asset_name, item_class_name
 
 
 LIMIT = 36
-RESIDENT_PLAY = "native-resident-weapon-cues-play"
+RESIDENT_PLAY = PRESENTATION_PLAY
 _RESIDENT_LIMIT = 12
 _MAILBOX = "native-weapon-shots"
 _MAX_MAILBOX = 16384

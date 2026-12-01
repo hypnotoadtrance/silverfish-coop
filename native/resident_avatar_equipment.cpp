@@ -1126,7 +1126,25 @@ unsigned equipment::play_consumable(U::UWorld* world, U::UObject* listener, std:
     auto* type = resolve_class(item, true);
     auto* defaults = consumable_defaults(type);
     if (!defaults || RC::to_utf8_string(type->GetPathName()) != item) return 0;
-    unsigned result = sound_of_consumable(listener, defaults, location) ? use_audio : 0;
+    unsigned result = play_item_sound(listener, object(defaults, STR("UseSound")), location) ? use_audio : 0;
     if (start_use_prop(world, visit, player_id, type, defaults, item)) result |= use_visual;
     return result;
+}
+
+bool equipment::play_pickup(U::UWorld* world, U::UObject* listener, std::string_view item, const Vector& location)
+{
+    if (!U::IsInGameThreadRaw() || !reflect::live_actor(listener, world) ||
+        !content_paths::item_class(item) || !use_coordinates(location, 1e7)) return false;
+    const auto observer = static_cast<U::AActor*>(listener)->K2_GetActorLocation();
+    if (std::hypot(location[0] - observer.X(), location[1] - observer.Y(), location[2] - observer.Z()) > 1800.)
+        return false;
+    auto* type = resolve_class(item, false);
+    auto* base = reflect::find<U::UClass>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
+    if (!type || !base || !type->IsChildOf(base) || RC::to_utf8_string(type->GetPathName()) != item) return false;
+    auto* defaults = type->GetClassDefaultObject().Get();
+    auto* attenuation = reflect::find(
+        STR("/Game/Assets/Sounds/SoundClasses/SmallSound_Attenuation.SmallSound_Attenuation"));
+    return reflect::valid(defaults) && defaults->GetClassPrivate() == type &&
+        defaults->HasAnyFlags(U::RF_ClassDefaultObject) && is_a(attenuation, STR("/Script/Engine.SoundAttenuation")) &&
+        play_item_sound(listener, object(defaults, STR("Sound_Inventory")), location, attenuation);
 }

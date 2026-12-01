@@ -171,8 +171,26 @@ namespace
         U::UObject *actor{}, *arrow{}, *panel{}, *knob{};
         U::FBoolProperty *locked{}, *broken{}, *open{};
         U::FStructProperty *rotation{}, *location{};
-        Vector pivot;
+        Vector closed, opened;
     };
+
+    bool stock_path_position(const Hinge& door, const Vector& point)
+    {
+        if (position_matches(point, door.closed) || position_matches(point, door.opened)) return true;
+        if (position_matches(door.closed, door.opened)) return false;
+        Vector travel{};
+        double length_squared{}, projection{};
+        for (std::size_t axis = 0; axis < travel.size(); ++axis)
+        {
+            travel[axis] = door.opened[axis] - door.closed[axis];
+            length_squared += travel[axis] * travel[axis];
+            projection += (point[axis] - door.closed[axis]) * travel[axis];
+        }
+        const auto progress = std::clamp(projection / length_squared, 0., 1.);
+        auto expected = door.closed;
+        for (std::size_t axis = 0; axis < travel.size(); ++axis) expected[axis] += progress * travel[axis];
+        return position_matches(point, expected);
+    }
 
     const U::FTransform_As500Plus* door_transform(U::UObject* actor, const U::TCHAR* name)
     {
@@ -224,18 +242,17 @@ namespace
             !sister || read_object(sister, actor)) return {};
         const auto* open = door_transform(actor, STR("OpenTransform"));
         const auto* closed = door_transform(actor, STR("CloseTransform"));
-        // Sliding doors have different stock endpoint translations.
         if (diagnostic) *diagnostic = "stock_door_stock_endpoints_unavailable";
-        if (!open || !closed || !bounded(position(*open), 10000) || !position_matches(position(*open), position(*closed)))
+        if (!open || !closed || !bounded(position(*open), 10000) || !bounded(position(*closed), 10000))
             return {};
         const auto& a = open->Rotation;
         const auto& b = closed->Rotation;
         const double dot = std::abs(a.X*b.X + a.Y*b.Y + a.Z*b.Z + a.W*b.W);
-        if (!std::isfinite(dot) || dot >= .999999) return {};
+        if (!std::isfinite(dot) || (dot >= .999999 && position_matches(position(*open), position(*closed)))) return {};
         Hinge hinge{actor, arrow, panel, knob, field<U::FBoolProperty>(actor, STR("Locked")),
             field<U::FBoolProperty>(actor, STR("LockBroken")), field<U::FBoolProperty>(actor, STR("Open")),
             field<U::FStructProperty>(arrow, STR("RelativeRotation")),
-            field<U::FStructProperty>(arrow, STR("RelativeLocation")), position(*closed)};
+            field<U::FStructProperty>(arrow, STR("RelativeLocation")), position(*closed), position(*open)};
         if (diagnostic) *diagnostic = "stock_door_hinge_pose_schema_unavailable";
         if (!hinge.locked || !hinge.broken || !hinge.open || !structure(hinge.rotation, rotator_path, sizeof(Vector)) ||
             !structure(hinge.location, vector_path, sizeof(Vector))) return {};
@@ -285,7 +302,7 @@ namespace
             hinge.broken->GetPropertyValueInContainer(hinge.actor), hinge.open->GetPropertyValueInContainer(hinge.actor),
             vector(hinge.rotation, hinge.arrow), vector(hinge.location, hinge.arrow)};
         if (!bounded(out.rotation, 360) || !bounded(out.location, 10000) ||
-            !position_matches(out.location, hinge.pivot)) return {};
+            !stock_path_position(hinge, out.location)) return {};
         return out;
     }
 
@@ -344,7 +361,7 @@ namespace
         Clock::time_point expires;
         bool open{};
         bool broken{};
-        Vector pivot;
+        Vector destination;
         std::optional<Door::Outcome> goal;
 
         bool belongs(const Door::Seat& seat, const Hinge& door) const
@@ -391,7 +408,7 @@ namespace
         if (!own_seat(seat)) return;
         const auto door = qualify(seat, actor);
         if (!door || door->arrow != component || door->locked->GetPropertyValueInContainer(actor) ||
-            !position_matches(goal.location, door->pivot)) return;
+            !position_matches(goal.location, goal.open ? door->opened : door->closed)) return;
 
         const auto now = Clock::now();
         LocalMotion* slot{};
@@ -464,7 +481,7 @@ namespace
                         dispatching->hinge.Get() != hinge || dispatching->open != open))) return;
                     if (dispatching)
                     {
-                        if (position_matches(destination, dispatching->pivot))
+                        if (position_matches(destination, dispatching->destination))
                             dispatching->goal = Door::Outcome{false, dispatching->broken, open, angles, destination};
                     }
                     else capture_host_motion(actor, hinge, Door::Outcome{false, false, open, angles, destination}, seconds);
@@ -711,7 +728,7 @@ namespace silverfish::native_stock_door
         if (!free || dispatching || !fn || !observe_stock_motion()) return refused("stock_door_guest_unavailable");
 
         *free = {seat.world, seat.driver, seat.pawn, seat.save, door->actor, door->arrow,
-            now + motion_limit, open, before->broken, door->pivot};
+            now + motion_limit, open, before->broken, open ? door->opened : door->closed};
         struct DispatchGuard
         {
             ~DispatchGuard() { dispatching = nullptr; }
@@ -750,7 +767,7 @@ namespace silverfish::native_stock_door
         const auto door = locate(seat, actor);
         const auto before = door ? pose(*door) : std::nullopt;
         if (!before || before->locked || before->broken != expected.broken ||
-            !position_matches(expected.location, door->pivot)) return "stock_door_projection_pose_unavailable";
+            !stock_path_position(*door, expected.location)) return "stock_door_projection_pose_unavailable";
         if (pose_matches(*before, expected))
         {
             for (auto& preview : previews)

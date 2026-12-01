@@ -4,10 +4,28 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import native_world_loot as loot
 from tools.silverfish.native_pickup_audio import COMMAND, RESIDENT_CASH, PickupAudio, Playback
+from tools.silverfish.native_weapon_fire_view import RESIDENT_PLAY
 from tools.silverfish.travel import OBSERVATORY
 
 
 class NativePickupAudioTests(unittest.IsolatedAsyncioTestCase):
+    async def test_resident_host_plays_the_stock_item_sound_once(self):
+        epoch, operation, session, save = (letter * 32 for letter in "abcd")
+        path = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        pawn = "Player_FP_C exact-local-host"
+        game = {"state": "hosting", "map": OBSERVATORY, "save_scope": save,
+                "native_resident_host_status": True, "pawns": {"local": {"name": pawn, "location": [0, 0, 0]}}}
+        frame = {"map": OBSERVATORY, "epoch": epoch, "cues": [[operation, path, [3, 4, 5]]]}
+        bridge = Mock(command=AsyncMock(return_value={"state": "hosting", "map": OBSERVATORY, "pawn": pawn,
+                                                       "ack": {"message": operation}}))
+        control, playback = Mock(), Playback()
+        self.assertIs(await playback.sync(bridge, control, game, frame, epoch, session), game)
+        await playback.sync(bridge, control, game, frame, epoch, session)
+        bridge.command.assert_awaited_once_with(
+            RESIDENT_PLAY, OBSERVATORY, epoch, f"{session}@{save}@{pawn}", f"{operation}|pickup|{path}|3|4|5",
+            timeout=.18, update_status=False, skip_if_busy=True)
+        control.event.assert_called_once_with("native_pickup_sound_played", operation_id=operation, map=OBSERVATORY)
+
     async def test_resident_cash_coalesces_commit_reply_and_world_snapshot(self):
         from tools.silverfish.authored_cash import SMALL_STACK
 

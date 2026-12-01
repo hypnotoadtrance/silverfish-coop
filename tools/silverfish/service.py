@@ -5836,6 +5836,8 @@ class Host:
                                      not self.transitioning and not self.party["wipe"], board_action)
                     await self.stock_quest_journal.refresh(self, bridge)
             if not self.stopping and not self.transitioning:
+                await self.pickup_playback.sync(bridge, self.control, self.last_game,
+                    self.pickup_audio.frame(self.last_game, self.zone_epoch), self.zone_epoch, self.control.generation)
                 self.voice_audio.observed(self.last_game, self.zone_epoch, resident=True)
                 listener = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 frame = self.voice_audio.frame(self.last_game, self.zone_epoch, listener, host=True)

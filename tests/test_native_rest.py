@@ -61,6 +61,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
         host.service_guest_native_batch = AsyncMock()
         host.service_requests = AsyncMock()
+        host.pickup_audio = Mock()
+        host.pickup_playback = SimpleNamespace(sync=AsyncMock())
         host.voice_audio = Mock()
         host.voice_playback = SimpleNamespace(sync=AsyncMock())
         host.avatar_looks = Mock()

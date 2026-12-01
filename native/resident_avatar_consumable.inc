@@ -85,9 +85,8 @@
         return use_coordinates(pose.scale, 50.);
     }
 
-    bool sound_of_consumable(U::UObject* listener, U::UObject* defaults, const Vector& origin)
+    bool play_item_sound(U::UObject* listener, U::UObject* sound, const Vector& origin, U::UObject* attenuation = nullptr)
     {
-        auto* sound = object(defaults, STR("UseSound"));
         auto* statics = reflect::find(STR("/Script/Engine.Default__GameplayStatics"));
         reflect::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
         if (!is_a(sound, STR("/Script/Engine.SoundBase")) ||
@@ -96,12 +95,14 @@
             !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_struct) ||
             !play.structure(STR("Rotation"), 0x28, sizeof(Vector), rotator_struct) ||
             !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
-            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float))) return false;
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float)) ||
+            (attenuation && !play.object(STR("AttenuationSettings"), 0x50, STR("/Script/Engine.SoundAttenuation")))) return false;
         play.copy_at(0, listener);
         play.copy_at(8, sound);
         play.copy_at(0x10, origin);
         play.copy_at(0x40, 1.f);
         play.copy_at(0x44, 1.f);
+        if (attenuation) play.copy_at(0x50, attenuation);
         play.invoke(statics);
         return true;
     }

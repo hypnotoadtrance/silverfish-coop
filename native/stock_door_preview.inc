@@ -237,6 +237,8 @@
     void begin_guest_preview(const Door::Seat& seat, const Hinge& door, const Door::Intent& intent, std::uint64_t sequence)
     {
         preview_attempt = "stock_presentation";
+        // Sliding doors can move secondary meshes attached to the stock arrow.
+        if (!position_matches(door.closed, door.opened)) return;
         const auto current = pose(door);
         auto* root = object(door.actor, STR("RootComponent"));
         auto* duration = field<U::FFloatProperty>(door.actor, STR("Over Time"));

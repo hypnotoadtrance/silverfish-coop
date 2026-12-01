@@ -4689,6 +4689,13 @@ namespace
             const auto bound = guests::bind(roster, stock, request);
             if (!bound.save) return refuse(bound.reason);
             const auto arrival = silverfish::native_host_resume::place_ordinary_returning_guest(roster, request, bound.save);
+            if (arrival == "native guest save bound" && bound.initialized && !bound.restored && !bound.rebound)
+            {
+                std::string_view diagnostic;
+                const bool placed = silverfish::native_host_travel::place_joining_guest(roster, request.pawn, diagnostic);
+                return {true, true, placed ? "guest_join_near_host" :
+                    diagnostic.empty() ? "guest_join_stock_spawn" : diagnostic};
+            }
             return {true, true, arrival};
         }
         if (action == NativeCommand::host_guest_retain && fields.count == 4)
@@ -7954,9 +7961,34 @@ namespace
         const bool hosting = owner == ResidentOwner::host;
         auto* pawn = resident_spatial_listener(world, area, fields[2], epoch, fields[4], snapshot, owner).pawn;
         std::string message;
+        struct PickupPlayback
+        {
+            RC::Unreal::FWeakObjectPtr world, pawn;
+            std::string visit;
+            std::deque<std::string> played;
+        };
+        static PickupPlayback pickups;
+        if (pawn && (pickups.world.Get() != world || pickups.pawn.Get() != pawn || pickups.visit != epoch))
+            pickups = {world, pawn, std::string{epoch}, {}};
         if (pawn)
             for (const auto text : fields.subspan(5))
             {
+                if (const auto pickup = split_fixed_fields<6>(text, '|'); pickup && (*pickup)[1] == "pickup")
+                {
+                    const auto operation = (*pickup)[0];
+                    const auto position = weather_axes(std::span{*pickup}.subspan<3, 3>(), 1.e7);
+                    if (!native_scope_id(operation) || !position) continue;
+                    if (std::ranges::find(pickups.played, operation) == pickups.played.end())
+                    {
+                        if (!silverfish::resident_avatar_equipment::play_pickup(world, pawn, (*pickup)[2], *position))
+                            continue;
+                        if (pickups.played.size() >= 32) pickups.played.pop_front();
+                        pickups.played.emplace_back(operation);
+                    }
+                    if (!message.empty()) message.push_back(',');
+                    message.append(operation);
+                    continue;
+                }
                 if (const auto decal = split_fixed_fields<13>(text, '|'); decal && (*decal)[1] == "bullet-decal")
                 {
                     const auto serial = unsigned_field((*decal)[0]);

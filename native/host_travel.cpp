@@ -869,6 +869,34 @@ bool travel::place_returning_guest(const session::HostRoster& roster, const Arri
     return warp_qualified_party(roster, anchor, false, false, diagnostic, &*guest).has_value();
 }
 
+bool travel::place_joining_guest(const session::HostRoster& roster, std::string_view pawn,
+    std::string_view& diagnostic)
+{
+    if (!current_stock_host(roster.world, roster.controller, roster.driver) || !live(roster.pawn))
+    {
+        diagnostic = "guest_join_anchor_unavailable";
+        return false;
+    }
+    auto* movement = object_property(roster.pawn, STR("CharacterMovement"));
+    auto* mode = live(movement) ? U::CastField<U::FByteProperty>(
+        movement->GetPropertyByNameInChain(STR("MovementMode"))) : nullptr;
+    const auto locomotion = mode && mode->GetArrayDim() == 1 ? mode->GetPropertyValueInContainer(movement) : 0;
+    // Unreal's walking and nav-walking modes qualify an anchor at the host's feet.
+    if (locomotion != 1 && locomotion != 2)
+    {
+        diagnostic = "guest_join_host_not_grounded";
+        return false;
+    }
+    const auto here = roster.pawn->K2_GetActorLocation();
+    const TransformPart position{here.X(), here.Y(), here.Z()};
+    if (!std::ranges::all_of(position, [](double value) { return std::isfinite(value) && std::abs(value) <= 1.e8; }))
+    {
+        diagnostic = "guest_join_anchor_unavailable";
+        return false;
+    }
+    return place_returning_guest(roster, Arrival{roster.pawn_name, "host", position}, pawn, diagnostic);
+}
+
 std::optional<travel::Arrival> travel::warp_matrix_party(const session::HostRoster& roster,
     const std::array<double, 3>& position, const std::array<double, 3>& rotation,
     bool inspect_only, std::string_view& diagnostic)

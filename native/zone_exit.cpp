@@ -294,8 +294,8 @@ namespace
         bool accepting{};
         bool request_latched{};
         Unreal::FWeakObjectPtr local;
-        Unreal::FWeakObjectPtr resident_controller, resident_dream_server, resident_dream_save;
-        std::string resident_id, resident_dream_visit;
+        Unreal::FWeakObjectPtr resident_controller, resident_guest_server, resident_guest_save;
+        std::string resident_id, resident_guest_visit;
         GameRoster roster;
         Unreal::FWeakObjectPtr fixture;
         Unreal::FWeakObjectPtr world;
@@ -939,13 +939,13 @@ namespace
         return true;
     }
 
-    bool resident_dream_guest_current(const Scope& current)
+    bool resident_guest_current(const Scope& current)
     {
         auto* world = current.world.Get();
         auto* driver = current.roster.driver.Get();
-        auto* server = current.resident_dream_server.Get();
+        auto* server = current.resident_guest_server.Get();
         auto* local = current.local.Get();
-        auto* save = current.resident_dream_save.Get();
+        auto* save = current.resident_guest_save.Get();
         auto* instance = current.instance.Get();
         return world && driver && server && live_object(local) && live_object(save) && live_object(instance) &&
             silverfish::native_guest_join::ordinary_active() && actor_world(local) == world &&
@@ -1947,13 +1947,14 @@ namespace
     {
         if (!Unreal::IsInGameThreadRaw() || !context || !callee || !installed.load(std::memory_order_acquire) ||
             scope.generation != generation.load(std::memory_order_acquire)) return;
-        if (!scope.resident_dream_visit.empty())
+        if (!scope.resident_guest_visit.empty())
         {
-            const bool stock_return = callee == scope.dream_power || callee == scope.dream_script ||
-                callee == scope.dream_early_event || callee == scope.prep || callee == scope.load || callee == scope.load_save;
+            const bool stock_return = (scope.countdown || scope.scripted_dream) &&
+                (callee == scope.dream_power || callee == scope.dream_script || callee == scope.dream_early_event ||
+                 callee == scope.prep || callee == scope.load || callee == scope.load_save);
             const bool stock_exit = callee == scope.overlap || callee == scope.activate || callee == scope.door ||
                 callee == scope.exit_power || callee == scope.door_power;
-            if ((!stock_return && !stock_exit) || !resident_dream_guest_current(scope)) return;
+            if ((!stock_return && !stock_exit) || !resident_guest_current(scope)) return;
         }
         if (scope.scripted_dream && scope.dream.Get() == context &&
             (callee == scope.dream_script || callee == scope.dream_early_event))
@@ -2387,60 +2388,67 @@ namespace silverfish::native_zone
         return !configure_stock(next, world, current_generation, complete, complete) && complete;
     }
 
+    static bool configure_resident_guest(const Session::Snapshot& snapshot, std::string_view id)
+    {
+        if (id.empty() || !installed.load(std::memory_order_acquire) || snapshot.pawns.empty() ||
+            !snapshot.server_connection || !live_object(snapshot.world)) return false;
+        const auto& local = snapshot.pawns.front();
+        if (!live_object(local.actor) || local.guest_slot || local.controller != snapshot.controller) return false;
+        const auto visit = native_guest_join::ordinary_visit(snapshot);
+        if (!visit || visit->scope != id || !live_object(visit->save)) return false;
+        const auto current_generation = generation.load(std::memory_order_acquire);
+        if (scope.generation != current_generation || scope.host || scope.resident_id != id ||
+            scope.world.Get() != snapshot.world || scope.local.Get() != local.actor ||
+            scope.resident_controller.Get() != snapshot.controller || scope.roster.driver.Get() != snapshot.driver ||
+            scope.resident_guest_visit != visit->visit || scope.resident_guest_server.Get() != snapshot.server_connection ||
+            scope.resident_guest_save.Get() != visit->save)
+        {
+            Scope next;
+            next.pawn_class = find<Unreal::UClass>(pawn_path);
+            next.exit_class = find<Unreal::UClass>(exit_path);
+            if (!next.pawn_class || local.actor->GetClassPrivate() != next.pawn_class) return false;
+            next.local = local.actor;
+            next.resident_controller = snapshot.controller;
+            next.resident_id = id;
+            next.resident_guest_visit = visit->visit;
+            next.resident_guest_server = snapshot.server_connection;
+            next.resident_guest_save = visit->save;
+            next.roster.driver = snapshot.driver;
+            if (configure_stock(next, snapshot.world, current_generation, false, true)) return false;
+        }
+        if (!resident_guest_current(scope)) return false;
+        scope.expires = Clock::now() + ttl;
+        return true;
+    }
+
     std::optional<DreamGuard> observe_resident_dream(const Session::Snapshot& snapshot, std::string_view id)
     {
         if (!Unreal::IsInGameThreadRaw()) return {};
         auto* world = snapshot.world;
+        const bool host = !snapshot.server_connection;
+        if (!host && !configure_resident_guest(snapshot, id) && !scope.resident_guest_visit.empty())
+            clear_scope();
+
         const bool supported = snapshot.map.starts_with("/Game/Classes/Maps/Dreams/") ||
             snapshot.map == "/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P";
-        const auto map = supported && live_object(world) ? world->GetPathName() : RC::StringType{};
+        if (!supported || !live_object(world)) return {};
+        const auto map = world->GetPathName();
         const auto countdown = std::ranges::find(countdown_routes, map, &CountdownRoute::world);
         const auto scripted = std::ranges::find(scripted_dream_routes, map, &ScriptedDreamRoute::world);
-        if (countdown == countdown_routes.end() && scripted == scripted_dream_routes.end())
-        {
-            if (!scope.resident_dream_visit.empty()) scope = {};
-            return {};
-        }
+        if (countdown == countdown_routes.end() && scripted == scripted_dream_routes.end()) return {};
+
         const auto blocked = DreamGuard{false, {}, "native_countdown_guard_unavailable"};
         if (id.empty() || !installed.load(std::memory_order_acquire) || snapshot.pawns.empty()) return blocked;
         const auto& local = snapshot.pawns.front();
-        const bool host = !snapshot.server_connection;
-        const auto current_generation = generation.load(std::memory_order_acquire);
-        if (!live_object(local.actor) || local.guest_slot || local.controller != snapshot.controller)
+        if (scope.generation != generation.load(std::memory_order_acquire) || scope.host != host ||
+            scope.resident_id != id || scope.world.Get() != world || scope.local.Get() != local.actor ||
+            scope.resident_controller.Get() != snapshot.controller || scope.roster.driver.Get() != snapshot.driver ||
+            !live_object(local.actor) || local.guest_slot || local.controller != snapshot.controller)
             return blocked;
-        const auto same_seat = scope.generation == current_generation && scope.host == host && scope.resident_id == id &&
-            scope.world.Get() == world && scope.local.Get() == local.actor && scope.resident_controller.Get() == snapshot.controller &&
-            scope.roster.driver.Get() == snapshot.driver;
-        if (host)
-        {
-            if (!same_seat || !live_object(local.save) || !native_host_resume::ordinary_active() ||
-                native_save_scope::selected_id() != id ||
-                read_object(field<Unreal::FObjectProperty>(scope.instance.Get(), STR("SaveSlot_Ref")), scope.instance.Get()) != local.save)
-                return blocked;
-        }
-        else
-        {
-            const auto visit = native_guest_join::ordinary_visit(snapshot);
-            if (!visit || visit->scope != id || !live_object(visit->save)) return blocked;
-            if (!same_seat || scope.resident_dream_visit != visit->visit ||
-                scope.resident_dream_server.Get() != snapshot.server_connection || scope.resident_dream_save.Get() != visit->save)
-            {
-                Scope next;
-                next.pawn_class = find<Unreal::UClass>(pawn_path);
-                next.exit_class = find<Unreal::UClass>(exit_path);
-                if (!next.pawn_class || local.actor->GetClassPrivate() != next.pawn_class) return blocked;
-                next.local = local.actor;
-                next.resident_controller = snapshot.controller;
-                next.resident_id = id;
-                next.resident_dream_visit = visit->visit;
-                next.resident_dream_server = snapshot.server_connection;
-                next.resident_dream_save = visit->save;
-                next.roster.driver = snapshot.driver;
-                if (configure_stock(next, world, current_generation, false, true)) return blocked;
-            }
-            if (!resident_dream_guest_current(scope)) return blocked;
-            scope.expires = Clock::now() + ttl;
-        }
+        if (host && (!live_object(local.save) || !native_host_resume::ordinary_active() ||
+            native_save_scope::selected_id() != id ||
+            read_object(field<Unreal::FObjectProperty>(scope.instance.Get(), STR("SaveSlot_Ref")), scope.instance.Get()) != local.save))
+            return blocked;
         auto* actor = scope.dream.Get();
         if (!live_object(actor) || Clock::now() >= scope.expires ||
             (scope.actor_overlap && !live_object(scope.dream_trigger.Get()))) return blocked;
@@ -2543,7 +2551,7 @@ namespace silverfish::native_zone
 
     void clear_resident_host()
     {
-        if (Unreal::IsInGameThreadRaw() && !scope.resident_id.empty()) clear_scope();
+        if (Unreal::IsInGameThreadRaw() && scope.host && !scope.resident_id.empty()) clear_scope();
     }
 
     bool cooked_campaign_world(std::string_view package)

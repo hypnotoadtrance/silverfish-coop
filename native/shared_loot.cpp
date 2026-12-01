@@ -2483,7 +2483,7 @@ namespace silverfish::shared_loot
 
     // These cooked ClearLoot graphs remove Box and animate the existing lids/doors
     // without entering the spawner, unlock, or Resolve_Respawn branches.
-    static constexpr std::array runtime_stock_clear_families{
+    static constexpr std::array stock_clear_families{
         &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
         &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
     };
@@ -2529,7 +2529,7 @@ namespace silverfish::shared_loot
 
         Unreal::UFunction* clear{};
         const auto* family = profile->stock_class;
-        if (profile->runtime_id && std::ranges::find(runtime_stock_clear_families, family) != runtime_stock_clear_families.end())
+        if (std::ranges::find(stock_clear_families, family) != stock_clear_families.end())
         {
             auto* stock_type = find<Unreal::UClass>(family->actor_class);
             auto* mesh_type = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));

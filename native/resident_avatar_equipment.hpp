@@ -29,4 +29,6 @@ namespace silverfish::resident_avatar_equipment
     enum UseView : unsigned { use_audio = 1, use_visual = 2 };
     unsigned play_consumable(RC::Unreal::UWorld* world, RC::Unreal::UObject* listener,
         std::string_view visit, std::int32_t player_id, std::string_view item, const std::array<double, 3>& location);
+    bool play_pickup(RC::Unreal::UWorld* world, RC::Unreal::UObject* listener,
+        std::string_view item, const std::array<double, 3>& location);
 }

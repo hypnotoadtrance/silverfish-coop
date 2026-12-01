@@ -6,7 +6,7 @@ import time
 
 from .authored_cash import CASH_RANGES
 from .native_guest_drop_record import valid_class, valid_id, valid_position
-from .local_bridge import spatial_cue_matches
+from .local_bridge import PRESENTATION_PLAY, spatial_cue_matches
 
 
 KEY = "native_pickup_sounds"
@@ -87,7 +87,7 @@ class Playback:
         self._set_scope(generation, area, epoch)
         self.acknowledge(control, area, {operation: None}, operation)
 
-    def prepare(self, game, frame, epoch, generation):
+    def prepare(self, game, frame, epoch, generation, *, native=False):
         if not isinstance(frame, dict) or game.get("state") not in {"hosting", "connected"}:
             return [], {}
         area = game.get("map")
@@ -102,6 +102,7 @@ class Playback:
         cash = frame.get("cash", {}) if game["state"] == "connected" else {}
         if not isinstance(cash, dict):
             cash = {}
+        confirmed_cash = frame.get("cash")
         args, asked = [], {}
         for cue in cues:
             if not isinstance(cue, list) or len(cue) != 3:
@@ -109,6 +110,8 @@ class Playback:
             operation, class_path, location = cue
             if (not valid_id(operation) or operation in self.seen or operation in self.pending
                     or operation in asked or not valid_class(class_path)):
+                continue
+            if native and isinstance(confirmed_cash, dict) and operation in confirmed_cash:
                 continue
             amount = cash.get(operation)
             if amount is not None and not stock_cash_amount(class_path, amount):
@@ -119,7 +122,8 @@ class Playback:
                     args.append(f"{operation}|{class_path}|cash|{amount}")
             elif amount is not None or math.dist(origin, location) <= AUDIBLE_RADIUS:
                 asked[operation] = amount
-                encoded = "|".join((operation, class_path, *map(str, location)))
+                prefix = (operation, "pickup", class_path) if native else (operation, class_path)
+                encoded = "|".join((*prefix, *map(str, location)))
                 args.append(encoded if amount is None else f"{encoded}|{amount}")
             else:
                 self.seen.append(operation)
@@ -136,19 +140,31 @@ class Playback:
                 control.event("native_cash_popup_queued", operation_id=operation, map=area, amount=asked[operation])
 
     async def sync(self, bridge, control, game, frame, epoch, generation):
-        if game.get("native_resident_guest_status") is True:
+        resident_guest = game.get("native_resident_guest_status") is True
+        resident = resident_guest or game.get("native_resident_host_status") is True
+        if resident_guest:
             await self.sync_resident_cash(bridge, control, game, frame, epoch, generation)
-            return game
-        args, asked = self.prepare(game, frame, epoch, generation)
+        area = game.get("map")
+        if resident:
+            save = game.get("save_scope")
+            pawn = game.get("pawns", {}).get("local", {}).get("name")
+            if (not valid_id(generation) or not valid_id(save) or not isinstance(pawn, str) or not pawn or "@" in pawn):
+                return game
+        args, asked = self.prepare(game, frame, epoch, generation, native=resident)
         if not args:
             return game
-        area = game["map"]
         # A claim reply and a world snapshot can carry the same cue while the
         # first local command is still awaiting its game-thread receipt.
         pending = self.pending
         pending.update(asked)
         try:
-            snapshot = await bridge.command(COMMAND, area, epoch, *args, timeout=1.5)
+            if resident:
+                snapshot = await bridge.command(PRESENTATION_PLAY, area, epoch, "@".join((generation, save, pawn)),
+                                                *args, timeout=.18, update_status=False, skip_if_busy=True)
+                if not spatial_cue_matches(game, snapshot):
+                    return game
+            else:
+                snapshot = await bridge.command(COMMAND, area, epoch, *args, timeout=1.5)
         except (OSError, RuntimeError, TimeoutError) as error:
             control.event("native_pickup_sound_unavailable", reason=str(error))
             return game
@@ -157,7 +173,7 @@ class Playback:
         if pending is not self.pending:
             return game
         self.acknowledge(control, area, asked, snapshot.get("ack", {}).get("message", ""))
-        return snapshot if "state" in snapshot else game
+        return snapshot if not resident and "state" in snapshot else game
 
     async def sync_resident_cash(self, bridge, control, game, frame, epoch, generation):
         area, save = game.get("map"), game.get("save_scope")

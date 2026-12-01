@@ -30,6 +30,7 @@ namespace silverfish::native_host_guest_save
         std::string_view reason;
         bool rebound{}, restored{};
         int backpack{}, equipment{};
+        bool initialized{};
     };
 
     struct TravelSave

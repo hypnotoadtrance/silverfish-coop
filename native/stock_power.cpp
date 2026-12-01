@@ -32,16 +32,17 @@ namespace
     using Lamp = Power::LampCondition;
     using Clock = std::chrono::steady_clock;
 
-    enum class Kind { lantern, candle, radio, television };
+    enum class Kind { lantern, gas_lamp, candle, radio, television };
     struct Profile
     {
         const U::TCHAR *type, *power;
         Kind kind;
-        bool flame() const { return kind == Kind::lantern || kind == Kind::candle; }
+        bool flame() const { return kind == Kind::lantern || kind == Kind::gas_lamp || kind == Kind::candle; }
     };
 
     constexpr std::array profiles{
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"), STR("Lit"), Kind::gas_lamp},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_02.Prop_Candle_02_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_03.Prop_Candle_03_C"), STR("Lit"), Kind::candle},
@@ -275,11 +276,12 @@ namespace
         if (device.profile->flame())
         {
             if (before.powered == desired && flag(device.light, STR("bVisible")) == desired) return true;
-            auto* function = method(device, STR("SetLitUnlit"), 2, 2);
-            auto* value = parameter<U::FBoolProperty>(function, STR("Lit"), 0);
+            const bool gas = device.profile->kind == Kind::gas_lamp;
+            auto* function = method(device, gas ? STR("Set_LitUnlit") : STR("SetLitUnlit"), 2, 2);
+            auto* value = parameter<U::FBoolProperty>(function, gas ? STR("Light") : STR("Lit"), 0);
             auto* sounds = parameter<U::FBoolProperty>(function, STR("PlaySounds"), 1);
             if (!value || !sounds) return false;
-            if (stop_burn && before.powered && !desired)
+            if (!gas && stop_burn && before.powered && !desired)
             {
                 auto* extinguish = method(device, STR("Extinguish"), 1, sizeof(double));
                 if (!parameter<U::FDoubleProperty>(extinguish, STR("ExtinguishChance"), 0)) return false;
@@ -487,7 +489,8 @@ namespace silverfish::native_stock_power
             !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
         const auto current = state(*device);
         if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
-        if (kind->flame()) return current.powered ? std::optional{false} : std::nullopt;
+        if (kind->flame() && kind->kind != Kind::gas_lamp)
+            return current.powered ? std::optional{false} : std::nullopt;
         return !current.powered;
     }
 
