@@ -6187,10 +6187,10 @@ namespace
             if (!parse_guid(credit.guid, key.guid) || !used.insert(key.guid).second || credit.before < 0 ||
                 credit.after <= credit.before || !schema.qualifies(credit.after)) return false;
             Inventory prior;
-            if (!locate(key, prior).empty()) return false;
+            if (!locate(key, prior, ammo).empty()) return false;
             if (credit.before > 0)
             {
-                if (!credit.row.empty() || prior.backpack_index < 0 || inventory.row_class(prior.item) != ammo ||
+                if (!credit.row.empty() || prior.backpack_index < 0 ||
                     inventory.ammo->GetPropertyValueInContainer(prior.item) != credit.before ||
                     !schema.totals_match(prior.item, credit.before)) return false;
                 auto* row = staged.GetRawPtr(prior.backpack_index);
