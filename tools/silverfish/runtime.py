@@ -131,7 +131,7 @@ _NATIVE_RESIDENT_STATUS_MARKERS = {
 }
 _NATIVE_RESIDENT_ACTIONS = {
     "native-resident-guest-select", "native-resident-guest-join",
-    "native-resident-guest-return", "native-resident-guest-release",
+    "native-resident-guest-return", "native-resident-guest-release", "native-resident-guest-fade",
     "native-resident-host-select", "native-resident-host-resume",
     "native-resident-host-return", "native-resident-host-release",
     "native-resident-host-friendly-fire",

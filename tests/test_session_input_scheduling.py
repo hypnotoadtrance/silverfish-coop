@@ -546,7 +546,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                                     "save_scope": character.hex,
                                     runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "native_guest_reload_intent": edge,
                                     "native_guest_equipment_selection": dict(edge, sequence=1)}
-                client.guest_inventory_bootstrap.hydrated = session, str(character)
+                client.guest_inventory_bootstrap.hydrated = client.guest_inventory_bootstrap.visit(client)
                 client.gameplay = {"native_equipped_weapon": {"guid": guid, "kind": "rusty-pistol"}}
                 client.bridge.input_namespace = uuid.NAMESPACE_OID
                 operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{pawn}:reload:3").hex
@@ -2473,6 +2473,29 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                          if event.args[0] == "zone_transition_presentation"]
         self.assertEqual(presentations, [call("zone_transition_presentation", destination=destination,
                                               seat="guest", cue=True, covered=True)] * 2)
+
+    async def test_native_guest_travel_cover_is_scoped_and_cancelled_on_aborted_hint(self):
+        client = self.guest(AsyncMock())
+        source, destination = sorted(PLAYTEST_MAPS)
+        session, visit = "a" * 32, "b" * 32
+        client.invite["character_id"] = "12345678-1234-1234-1234-1234567890ab"
+        scope = client.invite["character_id"].replace("-", "")
+        client.host_session, client.zone_epoch, client.expected_zone = session, visit, source
+        client.last_game = {"state": "connected", "map": source, "native_zone_loading_support": True}
+        client.bridge.resident_guest_native_status = True
+        client.bridge.command = AsyncMock()
+        client.server_transitioning = True
+        await client.sync_zone_loading(destination)
+        await client.sync_zone_loading(destination)
+        self.assertEqual(client.source_fade[:2], ((session, visit, source), destination))
+        client.server_transitioning = False
+        await client.sync_zone_loading(None)
+        self.assertEqual(client.bridge.command.await_args_list, [
+            call("native-resident-guest-fade", scope, session, visit, destination, timeout=2),
+            call("native-resident-guest-fade", scope, session, visit, "-", timeout=2),
+        ])
+        self.assertIsNone(client.source_fade)
+        self.assertIsNone(client.loading_zone)
 
     async def test_changed_visit_holds_only_the_remaining_guest_source_fade(self):
         source, destination = sorted(PLAYTEST_MAPS)

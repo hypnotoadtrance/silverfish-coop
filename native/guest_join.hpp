@@ -47,6 +47,11 @@ namespace silverfish::native_guest_join
     std::optional<OrdinaryStatus> observe_ordinary(RC::Unreal::UWorld* world,
         const std::optional<native_title_entry::Input>& title, OrdinaryPoll poll = OrdinaryPoll::status_only);
 
+    native_save_scope::TitleResult set_travel_cover(RC::Unreal::UWorld*, RC::Unreal::UObject* controller,
+        std::string_view scope, std::string_view session, std::string_view visit, std::string_view destination);
+    void refresh_travel_cover(RC::Unreal::UWorld*, RC::Unreal::UObject* controller = nullptr);
+    std::string travel_cover_rows(RC::Unreal::UWorld*);
+
     struct ClockSeat
     {
         RC::Unreal::AActor* pawn;

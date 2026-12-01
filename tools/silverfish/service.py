@@ -7266,7 +7266,10 @@ class Client:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
                 arguments = ()
-                if getattr(self.bridge, "resident_guest_native_status", False) is not True:
+                if getattr(self.bridge, "resident_guest_native_status", False) is True:
+                    if cover is not None and self.game_visit and not self.source_fade:
+                        await self.start_guest_zone_loading(self.game_visit, cover)
+                else:
                     presentation = (cover,) if cover is not None else ()
                     await self.bridge.command("native-guest-return-presentation", scope, *presentation)
                     arguments = ("covered",) if cover is not None else ()
@@ -8301,22 +8304,32 @@ class Client:
                 await pending
 
     async def clear_zone_loading(self) -> None:
-        self.source_fade = None
+        source_fade, self.source_fade = self.source_fade, None
         if destination := getattr(self, "loading_zone", None):
             self.loading_zone = None
-            if getattr(self.bridge, "resident_guest_native_status", False) is True:
-                return
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                await self.bridge.command("native-zone-loading-clear", destination, timeout=2)
+                if getattr(self.bridge, "resident_guest_native_status", False) is True:
+                    if source_fade:
+                        await self._resident_guest_fade(source_fade[0], "-")
+                else:
+                    await self.bridge.command("native-zone-loading-clear", destination, timeout=2)
+
+    async def _resident_guest_fade(self, source_visit: tuple[str, str, str], destination: str) -> None:
+        scope = self.invite["character_id"].replace("-", "")
+        await self.bridge.command("native-resident-guest-fade", scope, *source_visit[:2], destination, timeout=2)
 
     async def start_guest_zone_loading(self, source_visit: tuple[str, str, str], destination: str) -> None:
-        if getattr(self.bridge, "resident_guest_native_status", False) is True:
-            return
         if self.loading_zone != destination:
             await self.clear_zone_loading()
         self.loading_zone = destination
-        if await _start_zone_loading(self.bridge, self.control, destination, "guest", source=source_visit[2]):
-            self.source_fade = source_visit, destination, time.monotonic()
+        if getattr(self.bridge, "resident_guest_native_status", False) is True:
+            try:
+                await self._resident_guest_fade(source_visit, destination)
+            except (OSError, RuntimeError, ValueError):
+                return
+        elif not await _start_zone_loading(self.bridge, self.control, destination, "guest", source=source_visit[2]):
+            return
+        self.source_fade = source_visit, destination, time.monotonic()
 
     async def sync_zone_loading(self, destination: object) -> None:
         state = self.last_game

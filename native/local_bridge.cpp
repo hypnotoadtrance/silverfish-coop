@@ -246,6 +246,7 @@ namespace
         title_select, title_release, title_menu_fixture,
         host_resume, host_capture, host_zone, host_leave, guest_join, guest_rejoin, guest_leave,
         resident_guest_select, resident_guest_join, resident_guest_return, resident_guest_release,
+        resident_guest_fade,
         resident_host_select, resident_host_resume, resident_host_return, resident_host_release, resident_host_friendly_fire,
         resident_host_creator_open, resident_host_creator_fixture, resident_host_capture,
         resident_host_travel, resident_host_travel_release, resident_host_recovery_travel, resident_host_scripted_travel,
@@ -318,7 +319,8 @@ namespace
         std::pair{"native-resident-guest-select", NativeCommand::resident_guest_select},
         std::pair{"native-resident-guest-join", NativeCommand::resident_guest_join},
         std::pair{"native-resident-guest-return", NativeCommand::resident_guest_return},
-        std::pair{"native-resident-guest-release", NativeCommand::resident_guest_release}
+        std::pair{"native-resident-guest-release", NativeCommand::resident_guest_release},
+        std::pair{"native-resident-guest-fade", NativeCommand::resident_guest_fade}
     };
     constexpr std::array resident_host_actions{
         std::pair{"native-resident-host-select", NativeCommand::resident_host_select},
@@ -3444,7 +3446,9 @@ namespace
         frame.append(std::to_string(observation ? observation->clients : 0));
         frame.append(observation && observation->server ? "\t1\n" : "\t0\n");
         frame.append("native-save-scope\t").append(scope.empty() ? "-" : scope).push_back('\n');
-        frame.append("native-resident-guest-status\t1\n");
+        frame.append("native-resident-guest-status\t1\nnative-zone-loading-support\t1\n");
+        guest::refresh_travel_cover(world, current ? current->controller : nullptr);
+        frame.append(guest::travel_cover_rows(world));
         if (observation && observation->phase == session::Phase::connected)
         {
             frame.append("native-world-view-apply-local\t1\n");
@@ -5002,6 +5006,14 @@ namespace
         if (!native_status && resident_guest_events.size() >= resident_guest_event_limit)
             return reject("The resident guest lifecycle observer is busy");
 
+        if (action == NativeCommand::resident_guest_fade)
+        {
+            if (!native_status || fields.count != 6 || !native_scope_id(value[3]) || !native_scope_id(value[4]))
+                return reject("The scoped guest travel presentation was invalid");
+            const auto seat = startup::command_seat(engine);
+            return guest::set_travel_cover(seat ? seat->world : startup::command_world(engine),
+                seat ? seat->controller : nullptr, value[2], value[3], value[4], value[5]);
+        }
         const auto input = action == NativeCommand::resident_guest_return
             ? startup::command_seat(engine) : startup::command_context(engine);
         if (!input && (action != NativeCommand::resident_guest_return || !guest::ordinary_active()))

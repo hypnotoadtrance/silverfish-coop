@@ -1,4 +1,5 @@
 #include "title_startup.hpp"
+#include "guest_join.hpp"
 #include "local_bridge.hpp"
 #include "steam_frame_timing.hpp"
 #include "title_menu.hpp"
@@ -47,6 +48,7 @@ namespace
     constexpr auto title_world = STR("/Game/Classes/Maps/MainMenu_P.MainMenu_P");
 
     Hooks::GlobalCallbackId tick_hook = Hooks::ERROR_ID, travel_hook = Hooks::ERROR_ID;
+    Hooks::GlobalCallbackId travel_cover_hook = Hooks::ERROR_ID;
     std::atomic<bool> installed{};
     Clock::time_point next_sample;
     std::mutex state_mutex;
@@ -291,6 +293,11 @@ void silverfish::native_title_startup::install_hooks()
         travel_hook = Hooks::ERROR_ID;
         return;
     }
+    travel_cover_hook = Hooks::RegisterLoadMapPostCallback(
+        [](auto&, U::UEngine*, U::FWorldContext& context, U::FURL, U::UPendingNetGame*, U::FString&) {
+            silverfish::native_guest_join::refresh_travel_cover(context.GetThisCurrentWorld().Get());
+        },
+        {false, true, mod_name, STR("Keep the stock guest fade across map loads")});
     installed.store(true, std::memory_order_release);
     native_title_menu::install_hooks();
 }
@@ -303,5 +310,6 @@ void silverfish::native_title_startup::uninstall_hooks()
     retire();
     if (tick_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(tick_hook);
     if (travel_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(travel_hook);
-    tick_hook = travel_hook = Hooks::ERROR_ID;
+    if (travel_cover_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(travel_cover_hook);
+    tick_hook = travel_hook = travel_cover_hook = Hooks::ERROR_ID;
 }

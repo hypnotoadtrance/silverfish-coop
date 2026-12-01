@@ -8,6 +8,7 @@
 #include "resident_party_view.hpp"
 #include "session_observation.hpp"
 #include "stock_rest.hpp"
+#include "title_surface.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -112,6 +113,15 @@ namespace
     };
     thread_local std::optional<Guest> guest;
 
+    struct TravelCover
+    {
+        std::string scope, session, visit, destination;
+        U::FWeakObjectPtr source, world, widget;
+        Clock::time_point deadline, retry{};
+        bool cue{};
+    };
+    thread_local std::optional<TravelCover> travel_cover;
+
     save::TitleResult refused(std::string_view reason) { return {false, false, reason}; }
 
     bool visit_id(std::string_view id)
@@ -199,6 +209,36 @@ namespace
         auto* property = owner ? U::CastField<U::FObjectProperty>(owner->GetPropertyByNameInChain(name)) : nullptr;
         if (!property || property->GetArrayDim() != 1) return {};
         return property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(owner));
+    }
+
+    void clear_travel_cover(U::UWorld* world)
+    {
+        if (auto previous = std::exchange(travel_cover, std::nullopt);
+            previous && world && previous->world.Get() == world)
+            silverfish::native_title_surface::remove_stock_travel_cover(previous->widget.Get());
+    }
+
+    bool owns_travel_cover()
+    {
+        return guest && guest->ordinary && !guest->closing && travel_cover && guest->save.Get() &&
+            save::selected_id() == travel_cover->scope && guest->id == travel_cover->scope &&
+            guest->session == travel_cover->session;
+    }
+
+    bool mount_travel_cover(U::UWorld* world, U::UObject* controller)
+    {
+        if (!world || object_field(world, STR("OwningGameInstance")) != guest->ordinary_instance.Get() ||
+            !guest->ordinary_instance.Get()) return false;
+        auto& cover = *travel_cover;
+        if (cover.world.Get() == world && cover.widget.Get()) return true;
+        if (cover.world.Get() == world && Clock::now() < cover.retry) return false;
+        cover.world = world;
+        cover.retry = Clock::now() + std::chrono::milliseconds{250};
+        const bool source = cover.source.Get() == world;
+        auto* widget = silverfish::native_title_surface::show_stock_travel_cover(world, controller, !source);
+        cover.widget = widget;
+        if (widget && source && !cover.cue) cover.cue = silverfish::native_title_surface::play_stock_travel_cue(world);
+        return widget != nullptr;
     }
 
     bool connection_retired(U::UWorld* world)
@@ -454,6 +494,56 @@ rest::RecoveryResult join::apply_recovery_arrival(U::UWorld* world, const Recove
     return result;
 }
 
+save::TitleResult join::set_travel_cover(U::UWorld* world, U::UObject* controller, std::string_view scope,
+    std::string_view session, std::string_view visit, std::string_view destination)
+{
+    if (!U::IsInGameThreadRaw() || !ordinary_active() || !world || guest->closing ||
+        save::selected_id() != scope || guest->id != scope || guest->session != session || guest->visit != visit ||
+        !guest->ordinary_instance.Get() || object_field(world, STR("OwningGameInstance")) != guest->ordinary_instance.Get())
+        return refused("The guest travel cover did not match its private visit");
+    if (destination == "-")
+    {
+        if (owns_travel_cover() && travel_cover->visit == visit) clear_travel_cover(world);
+        return {true, false, "Guest travel cover cleared"};
+    }
+    if (!valid_rejoin_target(visit, destination) || destination == guest->map)
+        return refused("The guest travel cover destination was invalid");
+
+    const bool at_source = census::world_package(world) == guest->map && guest->world.Get() == world &&
+        (guest->stage == Stage::connected || guest->stage == Stage::disconnected);
+    const bool at_title = census::world_package(world) == title_map &&
+        (guest->stage == Stage::held_title || returning_to_title() || guest->stage == Stage::disconnected);
+    if (!at_source && !at_title) return refused("The guest travel cover source changed");
+    if (!owns_travel_cover() || travel_cover->visit != visit || travel_cover->destination != destination)
+    {
+        clear_travel_cover(world);
+        travel_cover.emplace(TravelCover{std::string{scope}, std::string{session}, std::string{visit},
+            std::string{destination}, at_source ? world : nullptr, {}, {}, Clock::now() + std::chrono::seconds{45}});
+    }
+    if (!mount_travel_cover(world, controller))
+        return refused("The stock guest travel widget is unavailable");
+    return {true, true, "Guest travel cover shown"};
+}
+
+void join::refresh_travel_cover(U::UWorld* world, U::UObject* controller)
+{
+    if (!U::IsInGameThreadRaw() || !travel_cover) return;
+    if (!owns_travel_cover() || Clock::now() >= travel_cover->deadline)
+    {
+        clear_travel_cover(world);
+        return;
+    }
+    mount_travel_cover(world, controller);
+}
+
+std::string join::travel_cover_rows(U::UWorld* world)
+{
+    if (!owns_travel_cover() || travel_cover->world.Get() != world || !travel_cover->widget.Get()) return {};
+    const auto& cover = *travel_cover;
+    return "native-zone-loading-cover\t" + cover.destination + "\nnative-zone-loading-cue\t" +
+        cover.destination + "\tguest\t" + (cover.cue ? "1\n" : "0\n");
+}
+
 std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
     const std::optional<title::Input>& current_title, OrdinaryPoll poll)
 {
@@ -493,6 +583,8 @@ std::optional<join::OrdinaryStatus> join::observe_ordinary(U::UWorld* world,
             result.server = true;
             result.connection = std::move(connection);
             if (guest->world_start) result.world_start = guest->start();
+            if (owns_travel_cover() && travel_cover->visit != guest->visit && travel_cover->destination == result.map)
+                clear_travel_cover(world);
             census::observe_phase({result.map, true, true, true, true, true});
             return result;
         }
@@ -671,6 +763,7 @@ save::TitleResult join::finish_ordinary(const title::Input& current, std::string
         return refused("The stock guest return title was unavailable");
     const auto report = title::observe(current);
     if (!report || !report->ready()) return refused("The stock guest return title was unavailable");
+    clear_travel_cover(current.world);
     guest.reset();
     return {true, true, "stock native guest owner retired at title"};
 }

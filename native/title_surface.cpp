@@ -1,4 +1,5 @@
 #include "title_surface.hpp"
+#include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,9 @@ namespace
     constexpr auto wrapper_class = STR("/Game/Classes/GUI/SubWidgets/SimpleText_01_Widget.SimpleText_01_Widget_C");
     constexpr auto wrapper_asset = STR("/Game/Classes/GUI/SubWidgets/SimpleText_01_Widget.SimpleText_01_Widget");
     constexpr auto button_class = STR("/Game/Classes/GUI/SubWidgets/Button_Default_Widget.Button_Default_Widget_C");
+    constexpr auto travel_cover_class = STR("/Game/Classes/GUI/FadeToBlack_Widget.FadeToBlack_Widget_C");
+    constexpr auto travel_cover_asset = STR("/Game/Classes/GUI/FadeToBlack_Widget.FadeToBlack_Widget");
+    constexpr auto travel_sound = STR("/Game/Assets/Sounds/UI_Sounds/sw_UI_GameStart.sw_UI_GameStart");
     constexpr auto press_name = STR("BndEvt__Button_Default_Widget_Button_63_K2Node_ComponentBoundEvent_0_OnButtonPressedEvent__DelegateSignature");
     constexpr auto tree_class = STR("/Script/UMG.WidgetTree");
     constexpr auto canvas_class = STR("/Script/UMG.CanvasPanel");
@@ -90,10 +94,11 @@ namespace
         return live(object) && object->GetClassPrivate() && object->GetClassPrivate()->GetPathName() == path;
     }
 
-    U::UClass* load_wrapper(std::string_view& failure)
+    template<class T>
+    T* load_cooked(const U::TCHAR* path, const U::TCHAR* asset_path, std::string_view& failure)
     {
-        if (auto* existing = find<U::UClass>(wrapper_class)) return existing;
-        // Same asset registry load used by UE4SS LoadAsset, for this one cooked class.
+        if (auto* existing = find<T>(path)) return existing;
+        // Resolve the authored object through the game's cooked asset registry.
         auto* registry_object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
         auto* registry_class = find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl"));
         auto* registry_default = find(STR("/Script/AssetRegistry.Default__AssetRegistryImpl"));
@@ -107,17 +112,23 @@ namespace
             return nullptr;
         }
         auto* registry = static_cast<U::UAssetRegistry*>(registry_object);
-        auto asset = registry->GetAssetByObjectPath(U::FName{wrapper_class, U::FNAME_Add});
-        if (asset.PackageName().IsNone()) asset = registry->GetAssetByObjectPath(U::FName{wrapper_asset, U::FNAME_Add});
+        auto asset = registry->GetAssetByObjectPath(U::FName{path, U::FNAME_Add});
+        if (asset.PackageName().IsNone() && asset_path != path)
+            asset = registry->GetAssetByObjectPath(U::FName{asset_path, U::FNAME_Add});
         if (asset.PackageName().IsNone())
         {
             failure = "wrapper_asset_lookup";
             return nullptr;
         }
         U::UAssetRegistryHelpers::GetAsset(asset);
-        auto* loaded = find<U::UClass>(wrapper_class);
+        auto* loaded = find<T>(path);
         if (!loaded) failure = "wrapper_class_load";
         return loaded;
+    }
+
+    U::UClass* load_wrapper(std::string_view& failure)
+    {
+        return load_cooked<U::UClass>(wrapper_class, wrapper_asset, failure);
     }
 
     template<typename T>
@@ -262,8 +273,10 @@ namespace
         return visibility(widget) == value;
     }
 
-    U::UObject* create_widget(U::UObject* controller, U::UClass* type, std::string_view& failure)
+    U::UObject* create_widget(U::UObject* controller, U::UClass* type, std::string_view& failure,
+                              U::UWorld* world = nullptr)
     {
+        U::UObject* world_context = world ? static_cast<U::UObject*>(world) : controller;
         auto* library = find(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
         auto* function = find<U::UFunction>(STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
         auto* base = find<U::UClass>(user_widget_class);
@@ -272,7 +285,7 @@ namespace
         auto* kind = input<U::FClassProperty>(function, STR("WidgetType"), offsetof(Args, type), sizeof(void*));
         auto* owner = input<U::FObjectProperty>(function, STR("OwningPlayer"), offsetof(Args, controller), sizeof(void*));
         auto* result = output<U::FObjectProperty>(function, offsetof(Args, widget), sizeof(void*));
-        if (!live(controller) || !live(type) || !base || !type->IsChildOf(base) || !library ||
+        if (!live(world_context) || (controller && !live(controller)) || !live(type) || !base || !type->IsChildOf(base) || !library ||
             !library->HasAnyFlags(U::RF_ClassDefaultObject) || !function_shape(function, 4, sizeof(Args), sizeof(Args)) ||
             function->GetOuterPrivate() != library->GetClassPrivate() || !function->HasAnyFunctionFlags(U::FUNC_Static) ||
             !context || context->GetPropertyClass().Get() != find<U::UClass>(object_class) ||
@@ -282,9 +295,10 @@ namespace
             failure = "create_widget_signature";
             return nullptr;
         }
-        Args args{controller, type, controller};
+        Args args{world_context, type, controller};
         library->ProcessEvent(function, &args);
-        if (live(args.widget) && args.widget->GetClassPrivate() == type && owning_player(args.widget) == controller) return args.widget;
+        if (live(args.widget) && args.widget->GetClassPrivate() == type &&
+            (controller ? owning_player(args.widget) == controller : args.widget->GetWorld() == world)) return args.widget;
         failure = "create_widget_owner";
         return nullptr;
     }
@@ -1228,6 +1242,68 @@ void surface::remove_stock_notice(U::UObject* widget)
 {
     if (ready_thread() && exact(widget, wrapper_class))
         no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
+}
+
+U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* controller, bool opaque)
+{
+    if (!ready_thread() || !live(world) || (controller && (!live(controller) || controller->GetWorld() != world)))
+        return nullptr;
+    std::string_view failure;
+    auto* type = load_cooked<U::UClass>(travel_cover_class, travel_cover_asset, failure);
+    auto* view = create_widget(controller, type, failure, world);
+    auto* image = object(view, STR("Image_0"));
+    if (!exact(image, STR("/Script/UMG.Image")) || !show(view, Visibility::hit_test_invisible)) return nullptr;
+    if (!scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{15000}))
+        return nullptr;
+    const auto opacity = [](U::UObject* widget) {
+        return scalar_set<U::FFloatProperty>(widget, STR("/Script/UMG.Widget:SetRenderOpacity"), STR("InOpacity"), 1.0f);
+    };
+    if (widget_bit(view, STR("/Script/UMG.UserWidget:IsInViewport")) != true ||
+        (opaque && (!no_args(view, STR("/Script/UMG.UserWidget:StopAllAnimations")) || !opacity(view) || !opacity(image))))
+    {
+        remove_stock_travel_cover(view);
+        return nullptr;
+    }
+    return view;
+}
+
+void surface::remove_stock_travel_cover(U::UObject* view)
+{
+    if (ready_thread() && exact(view, travel_cover_class))
+        no_args(view, STR("/Script/UMG.Widget:RemoveFromParent"));
+}
+
+bool surface::play_stock_travel_cue(U::UWorld* world)
+{
+    namespace reflect = silverfish::weather_reflection;
+    if (!ready_thread() || !live(world)) return false;
+    std::string_view failure;
+    auto* sound = load_cooked<U::UObject>(travel_sound, travel_sound, failure);
+    auto* sound_type = find<U::UClass>(STR("/Script/Engine.SoundBase"));
+    auto* statics = find(STR("/Script/Engine.Default__GameplayStatics"));
+    constexpr auto path = STR("/Script/Engine.GameplayStatics:SpawnSound2D");
+    auto* function = find<U::UFunction>(path);
+    auto* result = output<U::FObjectProperty>(function, 0x30, sizeof(void*));
+    auto* audio_component = find<U::UClass>(STR("/Script/Engine.AudioComponent"));
+    if (!live(sound) || !sound_type || !sound->IsA(sound_type) ||
+        !function_shape(function, 9, 0x38, 0x38) ||
+        !result || !audio_component || result->GetPropertyClass().Get() != audio_component)
+        return false;
+    reflect::Call play{statics, path, 9, function->GetParmsSize(), true};
+    if (!play.object(STR("WorldContextObject"), 0, object_class) ||
+        !play.object(STR("Sound"), 8, STR("/Script/Engine.SoundBase")) ||
+        !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x10, 4) ||
+        !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x14, 4) ||
+        !play.param<U::FFloatProperty>(STR("StartTime"), 0x18, 4) ||
+        !play.object(STR("ConcurrencySettings"), 0x20, STR("/Script/Engine.SoundConcurrency")) ||
+        !play.set_bool(STR("bPersistAcrossLevelTransition"), 0x28, true) ||
+        !play.set_bool(STR("bAutoDestroy"), 0x29, true)) return false;
+    play.copy_at(0, world);
+    play.copy_at(8, sound);
+    play.copy_at(0x10, 1.0f);
+    play.copy_at(0x14, 1.0f);
+    play.invoke(statics);
+    return true;
 }
 
 void surface::remove_stock_button(U::UObject* widget, U::UObject* anchor)
