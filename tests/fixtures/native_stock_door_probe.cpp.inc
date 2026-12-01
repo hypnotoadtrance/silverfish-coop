@@ -197,23 +197,35 @@ namespace
         if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
         {
             if (pose->open) return "stock_door_initially_open";
+            stock_door_ray.reset();
             const auto& h = pose->panel_location;
             const auto& k = pose->knob_location;
             const auto normal = door_fixture_normal(*pose);
             if (!normal)
                 return std::format("door_fixture_closed_axis_unavailable\t{:.4f}\t{:.4f}",
                     k[0] - h[0], k[1] - h[1]);
-            const FixtureVector center{(h[0] + k[0]) / 2, (h[1] + k[1]) / 2, k[2] - 25.};
-            DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}, U::FWeakObjectPtr{panel}};
-            for (std::size_t axis = 0; axis < center.size(); ++axis)
+            // A separate blocking component can cover part of the closed panel.
+            // Choose a ray that hits the exact mesh before keeping it for the open check.
+            for (const auto offset : {std::array{.5, -25.}, std::array{.5, 12.},
+                                      std::array{.32, -42.}, std::array{.68, -42.}})
             {
-                ray.start[axis] = center[axis] + (*normal)[axis] * 60.;
-                ray.end[axis] = center[axis] - (*normal)[axis] * 60.;
-            }
-            for (const std::uint8_t channel : {1, 0, 2})
-            {
-                ray.channel = channel;
-                if (door_fixture_hit(ray, panel) == true) { stock_door_ray = ray; break; }
+                const FixtureVector center{std::lerp(h[0], k[0], offset[0]), std::lerp(h[1], k[1], offset[0]),
+                                           k[2] + offset[1]};
+                DoorFixtureRay ray{{}, {}, U::FWeakObjectPtr{world}, U::FWeakObjectPtr{pawn}, U::FWeakObjectPtr{panel}};
+                for (const std::size_t axis : {0, 1, 2})
+                {
+                    ray.start[axis] = center[axis] + (*normal)[axis] * 60.;
+                    ray.end[axis] = center[axis] - (*normal)[axis] * 60.;
+                }
+                for (const std::uint8_t channel : {1, 0, 2})
+                {
+                    ray.channel = channel;
+                    if (door_fixture_hit(ray, panel) == true) { stock_door_ray = ray; break; }
+                    std::swap(ray.start, ray.end);
+                    if (door_fixture_hit(ray, panel) == true) { stock_door_ray = ray; break; }
+                    std::swap(ray.start, ray.end);
+                }
+                if (stock_door_ray) break;
             }
             if (!stock_door_ray || stock_door_ray->world.Get() != world || stock_door_ray->pawn.Get() != pawn)
                 return "door_fixture_closed_panel_did_not_block_ray";
