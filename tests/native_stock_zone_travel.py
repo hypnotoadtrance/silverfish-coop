@@ -2846,6 +2846,8 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
         tag, columns = "stock-npc-barter-reputation-restored", 2
     if action == 83 and key.endswith("|close"):
         tag, columns, timeout = "stock-npc-barter-closed", 2, 8
+    if action == 83 and key.endswith("|busy"):
+        tag, columns, timeout = "stock-npc-barter-busy", 2, 8
     row = None
     catalog_states = []
     try:
@@ -2904,15 +2906,22 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
     opening = None
     failure = None
     try:
-        async with asyncio.timeout(33):
+        async with asyncio.timeout(45):
             staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
             source, before = staged["source"], staged["wallet"]
             arguments = f"{key}|{source}"
-            opened = await await_npc_fixture(fixture, 80, arguments, "stock_npc_barter_waiting_stock_link",
-                                            "stock_npc_barter_waiting_approach", "stock_npc_barter_waiting_reputation")
+            opening_retries = ("stock_npc_barter_waiting_stock_link", "stock_npc_barter_waiting_approach",
+                               "stock_npc_barter_waiting_reputation")
+            refused = await await_npc_fixture(fixture, 80, arguments, *opening_retries)
+            _, alert = await await_npc_fixture(fixture, 83, f"{key}|busy", "stock_npc_barter_waiting_busy_alert")
+            runtime.write_json(shared / "a-stock-npc-barter-busy.json", {
+                **identity, "key": key, "screen": refused[-1], "alert": alert,
+            })
+            await message(shared / "b-stock-npc-barter-released.json", match, timeout=10)
+            opened = await await_npc_fixture(fixture, 80, arguments, *opening_retries)
             _, offered, value, relation, owned_save, screen = opened
             assert offered == source and npc_barter_reputation(value) == staged["reputation_staged"], opened
-            assert 0 <= int(relation) <= 2 and owned_save and screen, opened
+            assert 0 <= int(relation) <= 2 and owned_save and screen != refused[-1], opened
             opening = {
                 **identity, "key": key, "source": source, "reputation_staged": npc_barter_reputation(value),
                 "reputation_save": owned_save, "stock_disposition": int(relation), "stock_screen": screen,
@@ -2956,7 +2965,8 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
     )
     assert npc_barter_reputation(raw[1]) == original, raw
     runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
-        **opening, "verified": True, "price": price, "settlement": observed, "reputation_restored": original,
+        **opening, "verified": True, "price": price, "settlement": observed, "busy_alert": alert,
+        "reputation_restored": original,
     })
 
 
@@ -2965,7 +2975,7 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
     revision = checkpoint(engine)["revision"]
     staging = None
     try:
-        async with asyncio.timeout(33):
+        async with asyncio.timeout(45):
             staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
             _, source, cash, x, y, z, old_rep, staged_rep = staged
             assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 6000, staged
@@ -2974,7 +2984,16 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
                 **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],
                 "reputation_staged": npc_barter_reputation(staged_rep), "reputation_before": npc_barter_reputation(old_rep),
             }
+            stock_menu = await await_npc_fixture(fixture, 80, f"{key}|{source}")
             runtime.write_json(shared / "b-stock-npc-barter-staged.json", staging)
+            try:
+                refused = await message(shared / "a-stock-npc-barter-busy.json", match, timeout=20)
+                assert refused["alert"] and refused["screen"] and stock_menu[-1]
+            finally:
+                closed = await await_npc_fixture(fixture, 83, f"{key}|close")
+                assert closed[1] == "closed", closed
+            assert revision == checkpoint(engine)["revision"]
+            runtime.write_json(shared / "b-stock-npc-barter-released.json", staging)
             confirmed = await message(shared / "a-stock-npc-barter-confirmed.json", match, timeout=20)
             price = confirmed["price"]
             assert confirmed["source"] == source and 0 < price <= int(cash), confirmed

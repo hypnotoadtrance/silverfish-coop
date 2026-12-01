@@ -3,6 +3,7 @@
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
 #include "resident_wallet.hpp"
+#include "stock_alert.hpp"
 
 #include <DynamicOutput/DynamicOutput.hpp>
 
@@ -403,6 +404,46 @@ namespace
         return value ? std::to_string(*value) : "-";
     }
 
+    std::string stock_barter_read_busy_alert(const Seat& seat, StockBarterWitness& witness)
+    {
+        namespace alert = silverfish::stock_alert;
+        auto* controller = seat.controller.Get();
+        auto* closed = witness.screen.Get();
+        ObjectArray stack(controller, STR("MenuStack"));
+        if (witness.controller.Get() != controller || witness.source == MerchantGuid{})
+            return "stock_npc_barter_busy_scope_unavailable";
+        if (stack.size() != 0 || alert::reflect::read_bool(closed, STR("/Script/UMG.Widget:IsInViewport")) == true)
+            return "stock_npc_barter_waiting_busy_alert";
+
+        U::UObject* found{};
+        auto* world = seat.world.Get();
+        auto* alert_type = find<U::UClass>(alert::alert);
+        if (!alert_type) return "stock_npc_barter_waiting_busy_alert";
+        U::UObjectGlobals::ForEachUObject([&](U::UObject* popup, int, int) {
+            if (!live(popup) || popup->GetClassPrivate() != alert_type || popup->GetWorld() != world || !alert::visible(popup))
+                return RC::LoopAction::Continue;
+            barter_calls::Call owner{popup, STR("/Script/UMG.Widget:GetOwningPlayer"), 1, sizeof(void*)};
+            auto* text = field<U::FTextProperty>(popup, STR("Messaage"));
+            const int size = U::FText::StaticSize();
+            if (!owner.object(STR("ReturnValue"), 0, alert::player_controller, true) ||
+                !text || size <= 0 || size > U::FText::MaxStorageSize || text->GetSize() != size)
+                return RC::LoopAction::Continue;
+            owner.invoke(popup);
+            if (owner.output(0) != controller) return RC::LoopAction::Continue;
+            alignas(std::max_align_t) std::array<std::byte, U::FText::MaxStorageSize> copy{};
+            text->InitializeValue(copy.data());
+            text->CopyCompleteValue(copy.data(), text->ContainerPtrToValuePtr<void>(popup));
+            if (U::FText::StealFromBuffer(copy.data()).ToString() != STR("This trader is busy with another player."))
+                return RC::LoopAction::Continue;
+            found = popup;
+            return RC::LoopAction::Break;
+        });
+        if (!found) return "stock_npc_barter_waiting_busy_alert";
+        witness.screen.Reset();
+        witness.source = {};
+        return "stock-npc-barter-busy\t" + RC::to_utf8_string(found->GetPathName());
+    }
+
     std::string stock_barter_restore_reputation(const Seat& seat, StockBarterWitness& witness)
     {
         auto* save = witness.reputation_save.Get();
@@ -437,8 +478,10 @@ namespace
         }
         if (role == Role::host && request.action == 82 && argument == "restore")
             return stock_barter_restore_reputation(seat, witness);
-        if (role == Role::client && request.action == 83 && argument == "close")
+        if (request.action == 83 && argument == "close")
             return stock_barter_close(seat, witness);
+        if (role == Role::client && request.action == 83 && argument == "busy")
+            return stock_barter_read_busy_alert(seat, witness);
 
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         auto* save = object_field(pawn, STR("Save"));
@@ -523,9 +566,10 @@ namespace
                 stock_barter_approved_reputation);
         }
 
-        if (role != Role::client || !expected) return "stock_npc_barter_wrong_action";
+        if (!expected) return "stock_npc_barter_wrong_action";
         if (request.action == 80)
         {
+            const bool hosting = role == Role::host;
             const auto bag = stock_barter_row(items, save, STR("PlayerBackpack"));
             auto* box = object_field(trader, STR("Box"));
             auto* open = stock_merchant_method(trader, STR("SendInteractionToActor"), 2, 16);
@@ -534,11 +578,16 @@ namespace
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             auto* range = field<U::FDoubleProperty>(pawn, STR("InteractionRange"));
             if (!point || !range) return "stock_npc_barter_interact_focus_unqualified";
+            std::size_t next{};
+            if (hosting && (witness.source != *expected ||
+                !stock_merchant_approach(seat, pawn, static_cast<U::AActor*>(trader), *point, false, next)))
+                return "stock_npc_barter_approach_unavailable";
             const auto where = pawn->K2_GetActorLocation();
             const auto distance = std::hypot(where.X() - (*point)[0], where.Y() - (*point)[1], where.Z() - (*point)[2]);
             if (!std::isfinite(distance) || distance >= range->GetPropertyValueInContainer(pawn))
                 return "stock_npc_barter_waiting_approach";
-            if (!bag || bag->units || witness.source != MerchantGuid{} || ObjectArray(controller, STR("MenuStack")).size() != 0 ||
+            if ((!hosting && (!bag || bag->units || witness.source != MerchantGuid{})) ||
+                ObjectArray(controller, STR("MenuStack")).size() != 0 ||
                 !exact(box, STR("/Script/Engine.BoxComponent")) || !player || player->GetOffset_Internal() ||
                 !player->GetPropertyClass().Get() || !pawn->IsA(player->GetPropertyClass().Get()) ||
                 !component || component->GetOffset_Internal() != 8 || !component->GetPropertyClass().Get() ||
@@ -546,7 +595,7 @@ namespace
             const auto reputation = flags.read(stock_barter_loner_rep());
             if (reputation != stock_barter_approved_reputation) return "stock_npc_barter_waiting_reputation";
             const auto disposition = stock_barter_disposition(npc, pawn);
-            stock_barter_log_disposition(npc, pawn, instance, false, disposition);
+            stock_barter_log_disposition(npc, pawn, instance, hosting, disposition);
             if (!disposition || *disposition > stock_barter_max_trade_disposition)
                 return "stock_npc_barter_guest_reputation_disposition_unverified";
             struct { U::AActor* pawn; U::UObject* component; } args{pawn, box};
@@ -561,6 +610,7 @@ namespace
                 RC::to_utf8_string(created->GetPathName()));
         }
 
+        if (role != Role::client) return "stock_npc_barter_wrong_action";
         auto* screen = stock_barter_screen(seat, trader);
         if (!screen || screen != witness.screen.Get() || witness.source != *expected)
             return "stock_npc_barter_screen_changed";
