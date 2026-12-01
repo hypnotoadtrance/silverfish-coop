@@ -173,6 +173,7 @@ namespace
         U::FWeakObjectPtr world, pawn, camera;
         FixtureVector control;
         melee_fixture::StockCameraPose pose;
+        std::optional<bool> camera_follows_control;
     };
     StockReviveHold stock_revive_hold;
 
@@ -913,7 +914,12 @@ namespace
             const auto hold = std::exchange(stock_revive_hold, {});
             const bool released = interact::inject_resident_revive_fixture(local, false);
             const bool control_restored = stock_melee_control(controller, hold.control);
-            if (!melee_fixture::restore_stock_camera_pose(hold.camera.Get(), hold.pose) || !control_restored || !released)
+            auto* camera = hold.camera.Get();
+            auto* follows = field<U::FBoolProperty>(camera, STR("bUsePawnControlRotation"));
+            if (follows && hold.camera_follows_control)
+                follows->SetPropertyValueInContainer(camera, *hold.camera_follows_control);
+            if (!melee_fixture::restore_stock_camera_pose(camera, hold.pose) || !control_restored || !released ||
+                (hold.camera_follows_control && !follows))
                 return "stock_party_fixture_revive_release_unverified";
             return "stock-party-revive-released";
         }
@@ -1089,6 +1095,9 @@ namespace
         const auto eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         const auto original = stock_melee_control_rotation(controller);
         if (!eye || !original || camera->GetOuterPrivate() != local) return "stock_party_fixture_revive_view_unavailable";
+        auto* follows = host ? nullptr : field<U::FBoolProperty>(camera, STR("bUsePawnControlRotation"));
+        if (!host && !follows) return "stock_party_fixture_revive_camera_control_unavailable";
+        const auto camera_control = follows ? std::optional{follows->GetPropertyValueInContainer(camera)} : std::nullopt;
         const auto center = pawn->K2_GetActorLocation();
         const double dx = center.X() - (*eye)[0], dy = center.Y() - (*eye)[1], dz = center.Z() - (*eye)[2];
         constexpr double degrees = 180. / std::numbers::pi;
@@ -1108,11 +1117,15 @@ namespace
             focus = interact::probe_resident_revive_fixture(local, pawn);
             if (focus == "matched")
             {
+                // Keep the guest fixture's view driven by its local controller
+                // across the frame where Enhanced Input delivers the press.
+                if (follows) follows->SetPropertyValueInContainer(camera, true);
                 if (interact::inject_resident_revive_fixture(local, true))
                 {
-                    stock_revive_hold = {world, local, camera, *original, previous};
+                    stock_revive_hold = {world, local, camera, *original, previous, camera_control};
                     return std::format("stock-party-revive-interact\t{}", owner);
                 }
+                if (follows) follows->SetPropertyValueInContainer(camera, *camera_control);
             }
             const bool control_restored = stock_melee_control(controller, *original);
             if (!melee_fixture::restore_stock_camera_pose(camera, previous) || !control_restored)
