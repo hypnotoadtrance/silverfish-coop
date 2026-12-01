@@ -308,6 +308,9 @@ namespace
         Unreal::FWeakObjectPtr revive_target;
         Clock::time_point revive_started{};
         std::uint64_t revive_injury{};
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        std::string_view revive_fixture_status = "awaiting-press";
+#endif
         bool event_stock_interact{};
     };
 
@@ -374,6 +377,15 @@ namespace
     std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
     Scope scope;
     ResidentInteraction resident;
+
+    void revive_fixture_status(std::string_view state)
+    {
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+        resident.revive_fixture_status = state;
+#else
+        (void)state;
+#endif
+    }
     std::uint64_t resident_sequence{}, resident_lease_sequence{};
     PropCarryMovement prop_movement;
     ScopedInteraction wire_board, dialogue_input, valve_input, stash_input, lantern_input;
@@ -1748,7 +1760,10 @@ namespace
             pawn == binding.pawn.Get() && function == binding.completed.function.Get() &&
             binding.completed.source->GetObjectPropertyValue(
                 binding.completed.source->ContainerPtrToValuePtr<void>(parameters)) == binding.action.Get())
+        {
+            revive_fixture_status("released");
             cancel_revive_hold();
+        }
     }
 
     void discard_resident_press()
@@ -1777,11 +1792,23 @@ namespace
         auto* casualty = resident.revive_target.Get();
         auto* held = field<Unreal::FBoolProperty>(pawn, STR("Holding_Interact"));
         if (now >= resident.binding.expires || !live_scope(resident.binding) || !resident_visit_matches() ||
-            !standing(pawn) || party::downed(world, Unreal::Cast<Unreal::AActor>(pawn)) ||
-            !held || !held->GetPropertyValueInContainer(pawn) || !casualty || resident_revive_peer(pawn) != casualty ||
+            !standing(pawn) || party::downed(world, Unreal::Cast<Unreal::AActor>(pawn)))
+        {
+            revive_fixture_status("scope-lost");
+            cancel_revive_hold();
+            return;
+        }
+        if (!held || !held->GetPropertyValueInContainer(pawn))
+        {
+            revive_fixture_status("released");
+            cancel_revive_hold();
+            return;
+        }
+        if (!casualty || resident_revive_peer(pawn) != casualty ||
             party::observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(casualty)) !=
                 resident.revive_injury)
         {
+            revive_fixture_status("target-lost");
             cancel_revive_hold();
             return;
         }
@@ -1802,6 +1829,7 @@ namespace
                 ++resident_sequence, now + receipt_lifetime, {}, {}, casualty};
             complete.revive_injury = resident.revive_injury;
             ++resident.count;
+            revive_fixture_status("completed");
         }
         cancel_revive_hold();
     }
@@ -2091,6 +2119,7 @@ namespace
         if (silverfish::native_resident_party_view::downed(Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()),
             Unreal::Cast<Unreal::AActor>(pawn))) return {};
         if (auto* casualty = resident_revive_peer(pawn)) return {0, {}, {}, {}, casualty};
+        revive_fixture_status("no-target");
         namespace power = silverfish::native_stock_power;
         if (resident.binding.host)
         {
@@ -2123,6 +2152,7 @@ namespace
             resident.revive_target = casualty;
             resident.revive_started = now;
             resident.revive_injury = injury;
+            revive_fixture_status("holding");
             return;
         }
         prune_resident_presses(now);
@@ -3899,7 +3929,7 @@ namespace
         return env_flag("SILVERFISH_COOP_HEADLESS") && env_flag("SILVERFISH_COOP_TITLE_FIXTURES");
     }
 
-    Unreal::UObject* lean_player_subsystem()
+    Unreal::UObject* lean_player_subsystem(const Scope& binding = scope)
     {
         auto* type = find<Unreal::UClass>(STR("/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem"));
         auto* library = find<Unreal::UObject>(STR("/Script/Engine.Default__SubsystemBlueprintLibrary"));
@@ -3913,10 +3943,10 @@ namespace
             function->GetOuterPrivate() != library->GetClassPrivate() || function->GetNumParms() != 3 ||
             function->GetParmsSize() != 3 * sizeof(void*) || !player || !cls || !output ||
             output->GetOffset_Internal() != 2 * sizeof(void*)) return nullptr;
-        std::array<Unreal::UObject*, 3> parameters{scope.controller.Get(), type};
+        std::array<Unreal::UObject*, 3> parameters{binding.controller.Get(), type};
         library->ProcessEvent(function, parameters.data());
         auto* subsystem = parameters[2];
-        return live(subsystem) && subsystem->GetClassPrivate() == type && subsystem->GetOuterPrivate() == scope.player.Get()
+        return live(subsystem) && subsystem->GetClassPrivate() == type && subsystem->GetOuterPrivate() == binding.player.Get()
             ? subsystem : nullptr;
     }
 
@@ -4104,6 +4134,53 @@ namespace
 
 namespace silverfish::native_interaction_input
 {
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    bool inject_resident_revive_fixture(Unreal::UObject* pawn, bool pressed)
+    {
+        const auto& binding = resident.binding;
+        if (!available() || !env_flag("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+            !env_flag("SILVERFISH_COOP_TITLE_FIXTURES") ||
+            !pawn || pawn != binding.pawn.Get() || !live_scope(binding)) return false;
+        auto* subsystem = lean_player_subsystem(binding);
+        auto* action = binding.action.Get();
+        auto* function = find<Unreal::UFunction>(pressed
+            ? STR("/Script/EnhancedInput.EnhancedInputSubsystemInterface:StartContinuousInputInjectionForAction")
+            : STR("/Script/EnhancedInput.EnhancedInputSubsystemInterface:StopContinuousInputInjectionForAction"));
+        auto* source = input<Unreal::FObjectProperty>(function, STR("Action"), 0);
+        if (!subsystem || !action || !function || !function->HasAnyFunctionFlags(Unreal::FUNC_Native) ||
+            !source || source->GetPropertyClass().Get() != action->GetClassPrivate() || function->GetReturnProperty())
+            return false;
+        if (!pressed)
+        {
+            if (function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(void*)) return false;
+            subsystem->ProcessEvent(function, &action);
+            return true;
+        }
+        auto* raw = input<Unreal::FStructProperty>(function, STR("RawValue"), 8);
+        auto* modifiers = input<Unreal::FArrayProperty>(function, STR("Modifiers"), 0x28);
+        auto* triggers = input<Unreal::FArrayProperty>(function, STR("Triggers"), 0x38);
+        ValueFactory factory;
+        if (function->GetNumParms() != 4 || function->GetParmsSize() != 0x48 || !raw || raw->GetSize() != 0x20 ||
+            !modifiers || !triggers || !factory.bind(action, raw->GetStruct().Get())) return false;
+        alignas(std::max_align_t) std::array<std::byte, 0x40> generated{};
+        alignas(std::max_align_t) std::array<std::byte, 0x48> arguments{};
+        StructParameter made(factory.output, generated.data());
+        StructParameter value(raw, arguments.data());
+        factory.make_value(generated.data(), 1.);
+        raw->CopyCompleteValue(raw->ContainerPtrToValuePtr<void>(arguments.data()),
+            factory.output->ContainerPtrToValuePtr<void>(generated.data()));
+        source->SetObjectPropertyValue(arguments.data(), action);
+        revive_fixture_status("awaiting-press");
+        subsystem->ProcessEvent(function, arguments.data());
+        return true;
+    }
+
+    std::string_view resident_revive_fixture_status(Unreal::UObject* pawn)
+    {
+        return available() && pawn && pawn == resident.binding.pawn.Get() ?
+            resident.revive_fixture_status : "scope-unavailable";
+    }
+#endif
     std::string_view arm_resident_prop_movement(Unreal::UObject* pawn, Unreal::UObject* actor,
         Unreal::UObject* root, std::string_view lease_id, std::int64_t duration_ms)
     {

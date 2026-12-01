@@ -67,7 +67,17 @@ async def _revive_hold(fixture, action, pawn, *, duration=5.4):
     started = await _action(fixture, action, pawn)
     assert started == ["stock-party-revive-interact", pawn], started
     try:
+        status = None
+        try:
+            async with asyncio.timeout(2):
+                while (status := await _action(fixture, action, "observe-revive")) != [
+                        "stock-party-revive-status", "holding"]:
+                    await asyncio.sleep(.1)
+        except TimeoutError as error:
+            raise AssertionError(f"Stock Enhanced Input did not start the revive hold. Last state was {status!r}") from error
         await asyncio.sleep(duration)
+        expected = "completed" if duration >= 5. else "holding"
+        assert await _action(fixture, action, "observe-revive") == ["stock-party-revive-status", expected]
     finally:
         released = await _action(fixture, action, "release-revive")
         assert released == ["stock-party-revive-released"], released

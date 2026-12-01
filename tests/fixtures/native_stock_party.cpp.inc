@@ -116,7 +116,7 @@ namespace
     }
 
     bool stock_party_input_pair(U::AActor* pawn, const U::TCHAR* action_path, const U::TCHAR* start_path,
-                                const U::TCHAR* finish_path, std::optional<bool> edge = {})
+                                const U::TCHAR* finish_path)
     {
         constexpr auto input_type = STR("/Script/EnhancedInput.InputActionValue");
         auto* input = find<U::UObject>(action_path);
@@ -151,12 +151,10 @@ namespace
         const U::FWeakObjectPtr lifetime{pawn};
         for (const auto& event : {*started, *completed})
         {
-            const bool pressing = event.function == started->function;
-            if (edge && *edge != pressing) continue;
             alignas(16) std::array<std::byte, 0x30> args{};
             value->InitializeValue_InContainer(make.data.data());
             event.value->InitializeValue_InContainer(args.data());
-            x->SetPropertyValueInContainer(make.data.data(), pressing ? 1. : 0.);
+            x->SetPropertyValueInContainer(make.data.data(), event.function == started->function ? 1. : 0.);
             make.invoke(library);
             event.value->CopyCompleteValue(args.data(), value->ContainerPtrToValuePtr<void>(make.data.data()));
             event.source->SetObjectPropertyValue(event.source->ContainerPtrToValuePtr<void>(args.data()), input);
@@ -166,18 +164,6 @@ namespace
             if (lifetime.Get() != pawn) return false;
         }
         return true;
-    }
-
-    bool stock_party_interact(U::AActor* pawn, bool press)
-    {
-        auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
-        if (!held || held->GetPropertyValueInContainer(pawn) == press) return false;
-        const U::FWeakObjectPtr owner{pawn};
-        if (!stock_party_input_pair(pawn, STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"),
-            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19"),
-            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21"), press) ||
-            owner.Get() != pawn) return false;
-        return held->GetPropertyValueInContainer(pawn) == press;
     }
 
     struct StockReviveHold
@@ -913,11 +899,14 @@ namespace
             return "stock_party_fixture_scope_unavailable";
         if (stock_revive_hold.world.Get() != world || stock_revive_hold.pawn.Get() != local)
             stock_revive_hold = {};
+        namespace interact = silverfish::native_interaction_input;
+        if (revive && owner == "observe-revive")
+            return std::format("stock-party-revive-status\t{}", interact::resident_revive_fixture_status(local));
         if (revive && owner == "release-revive")
         {
             if (stock_revive_hold.pawn.Get() != local) return "stock_party_fixture_hold_missing";
             const auto hold = std::exchange(stock_revive_hold, {});
-            const bool released = stock_party_interact(local, false);
+            const bool released = interact::inject_resident_revive_fixture(local, false);
             const bool control_restored = stock_melee_control(controller, hold.control);
             if (!melee_fixture::restore_stock_camera_pose(hold.camera.Get(), hold.pose) || !control_restored || !released)
                 return "stock_party_fixture_revive_release_unverified";
@@ -1070,7 +1059,7 @@ namespace
             auto* looked = object_field(local, STR("ActorBeingLookedAt"));
             const bool clear_focus = !live(component) && !live(looked);
             if (clear_focus || (exact_focus && (!live(component) || party_calls::owner(component) == pawn)))
-                if (stock_party_interact(local, true))
+                if (interact::inject_resident_revive_fixture(local, true))
                 {
                     stock_revive_hold = {world, local, camera, *original, previous};
                     return "stock-party-revive-interact\t" + name;
