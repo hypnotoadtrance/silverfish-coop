@@ -72,10 +72,10 @@ async def _posture(fixture, pawn, *, action=102):
                 blocked=blocked == "1", jump=int(jump), downed_gate=gate == "1")
 
 
-async def _await_posture(fixture, pawn, condition, *, action=102):
+async def _await_posture(fixture, pawn, condition, *, action=102, timeout=10):
     last = None
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(timeout):
             while True:
                 last = await _posture(fixture, pawn, action=action)
                 if condition(last):
@@ -330,8 +330,17 @@ async def _prepare_crossroads_posture(shared, fixture, host, identity, character
         await wait_for(lambda: host.party["players"][character]["downed"], "the admitted guest's downed state", timeout=5)
         assert host.party["wipe"] is None and host.zone_epoch == identity["visit"]
         assert await _action(fixture, 177, "regroup|" + pawn) == ["stock-party-regrouped", pawn]
-        assert await _action(fixture, 177, pawn) == ["stock-party-revive-interact", pawn]
-        current = await _await_posture(fixture, pawn, lambda row: _standing_before_trial(row, pawn), action=176)
+        for attempt in range(2):
+            # The first press can miss while the moved pawn is still settling.
+            if (await _posture(fixture, pawn, action=176))["downed_gate"]:
+                assert await _action(fixture, 177, pawn) == ["stock-party-revive-interact", pawn]
+            try:
+                current = await _await_posture(fixture, pawn, lambda row: _standing_before_trial(row, pawn),
+                                               action=176, timeout=3 if attempt == 0 else 10)
+                break
+            except AssertionError:
+                if attempt == 1 or host.zone_epoch != identity["visit"] or host.party["wipe"] is not None:
+                    raise
         # The native pawn can settle before the worker's party snapshot catches up.
         await wait_for(lambda: not host.party["players"][character]["downed"], "the stock revive receipt", timeout=6)
         healed = current["health"]
@@ -763,6 +772,8 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
     assert (stage["destination"], stage["bed"]) == (OBSERVATORY, native_rest.BED), stage
     own = stage["guest_items"]
     assert len(own) == 2 and own[0] != own[1], stage
+    # Host posture can settle before the owning guest applies the same revive.
+    await _await_posture(fixture, "local", lambda row: _standing_before_trial(row, identity["pawn"]), action=176)
     await _wipe_action(fixture, 104, "|".join(own), "stock-party-wipe-guest-seeded", 1)
     before = await _wipe_state(fixture, "local")
     assert before["name"] == identity["pawn"] and set(own) <= _wipe_guid_set(before), before
