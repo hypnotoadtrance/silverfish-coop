@@ -4677,8 +4677,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     name="downed-travel-source", area=OBSERVATORY, timeout=55)
             sweep = index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF") == "1"
             if sweep:
-                for step, expected in ((198, b"stock_wall_party_separated"), (199, b"stock_wall_blocked_separated_host"),
-                                       (2, b"stock_approach_positioned")):
+                actual = await fixture.action(198, pawn)
+                assert actual == b"stock_wall_party_separated", (route, actual)
+                # The pair approached together before this test. Wait for that approach to expire.
+                await asyncio.sleep(1)
+                for step, expected in ((199, b"stock_wall_blocked_separated_host"), (2, b"stock_approach_positioned")):
                     actual = await fixture.action(step, pawn)
                     assert actual == expected, (route, step, actual)
             crossing = 200 if sweep else 4
