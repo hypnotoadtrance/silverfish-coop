@@ -25,7 +25,7 @@ namespace
     bool turnins_fit(std::size_t count)
     {
         return count && photo_guest.pending.size() + count <= photo_queue_limit &&
-            count <= sequence_limit - photo_guest.serial;
+            photo_guest.serial <= sequence_limit && count <= sequence_limit - photo_guest.serial;
     }
 
     bool relay_dialogue_turnin(photo_hook::TCallbackIterationData<void>& call, U::UObject* card, U::UFunction* function)
@@ -35,10 +35,23 @@ namespace
         static const U::FName quests{STR("Quests")};
         if (function->GetFName() != quests || function != find<U::UFunction>(STR(
             "/Game/Classes/GUI/SubWidgets/PlayerResponce_Widget.PlayerResponce_Widget_C:Quests"))) return false;
-        const auto pending = std::exchange(photo_guest.turnin, std::nullopt);
+        auto pending = std::exchange(photo_guest.turnin, std::nullopt);
         auto* world = U::Cast<U::UWorld>(photo_guest.world.Get());
         if (pending->expires <= std::chrono::steady_clock::now() ||
             !dialogue_save(world, false) || !turnins_fit(pending->targets.size())) return false;
+
+        auto* instance = object(world, STR("OwningGameInstance"));
+        U::UFunction* start = nullptr;
+        if (!pending->activations.empty())
+        {
+            start = find<U::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:AddQuest_ByName"));
+            auto* name = field<U::FNameProperty>(start, STR("Quest_ID"));
+            if (!exact(instance, instance_path) || !live(start) || start->GetOuterPrivate() != instance->GetClassPrivate() ||
+                start->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || start->GetNumParms() != 1 ||
+                start->GetParmsSize() != sizeof(U::FName) || start->GetReturnProperty() || !name ||
+                name->GetOffset_Internal() != 0 || name->GetSize() != sizeof(U::FName) ||
+                !name->HasAnyPropertyFlags(U::CPF_Parm) || name->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
+        }
 
         const auto previous = photo_guest.pending.size();
         auto next = photo_guest.serial;
@@ -62,6 +75,18 @@ namespace
             return false;
         }
         photo_guest.serial = next;
+        if (start)
+        {
+            // Stock Quests turns in ready rows first and then starts its authored quests.
+            // The host settles the first part. Run the stock start callback locally.
+            std::vector<U::FName> names;
+            names.reserve(pending->activations.size());
+            for (const auto& quest : pending->activations)
+                if (const auto key = known_name(quest.id)) names.emplace_back(*key);
+            journal::observe_dialogue_choice(world, false, pending->activations);
+            for (auto& name : names)
+                instance->ProcessEvent(start, &name);
+        }
         return true;
     }
 
@@ -136,10 +161,12 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
     }
 }
 
-void journal::arm_dialogue_turnins(U::UWorld* world, U::UObject* card, std::vector<std::string> targets)
+void journal::arm_dialogue_turnins(U::UWorld* world, U::UObject* card, std::vector<std::string> targets,
+    std::vector<DialogueQuest> activations)
 {
     if (!U::IsInGameThreadRaw() || !dialogue_save(world, false) || !live(card) || !turnins_fit(targets.size())) return;
-    photo_guest.turnin = PhotoGuest::DialogueTurnIn{card, std::move(targets), std::chrono::steady_clock::now() + dialogue_lifetime};
+    photo_guest.turnin = PhotoGuest::DialogueTurnIn{
+        card, std::move(targets), std::move(activations), std::chrono::steady_clock::now() + dialogue_lifetime};
 }
 
 std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uint64_t visit,

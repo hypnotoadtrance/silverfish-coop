@@ -1186,10 +1186,11 @@ std::string board_contract::dialogue_speaker_name(U::UWorld* world, U::UObject* 
     return placed_actor(world, name, find<U::UClass>(npc_path)) == speaker ? name : std::string{};
 }
 
-std::vector<std::string_view> board_contract::dialogue_turnins(U::UObject* save,
+std::optional<std::vector<std::string_view>> board_contract::dialogue_turnins(U::UObject* save,
     std::span<const journal::DialogueQuest> quests)
 {
-    if (!U::IsInGameThreadRaw() || !exact(save, save_path) || quests.empty()) return {};
+    if (quests.empty()) return std::vector<std::string_view>{};
+    if (!U::IsInGameThreadRaw() || !exact(save, save_path)) return {};
     QuestFields fields;
     Board board;
     board.redemption_type = find<U::UEnum>(turn_in_enum_path);

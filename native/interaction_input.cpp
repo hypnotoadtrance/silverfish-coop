@@ -2117,13 +2117,11 @@ namespace
         const auto* offer = resident.binding.host ? nullptr : broker::selected_offer(world, pawn, menu, response);
         if (!offer)
         {
-            auto quests = broker::selected_table_quests(world, pawn, menu, response);
-            if (!quests.empty()) journal::observe_dialogue_choice(world, resident.binding.host, quests);
-            else if (!resident.binding.host)
-            {
-                auto turnins = broker::selected_dialogue_turnins(world, pawn, menu, response);
-                if (!turnins.empty()) journal::arm_dialogue_turnins(world, response, std::move(turnins));
-            }
+            auto quests = broker::selected_quest_response(world, pawn, menu, response, resident.binding.host);
+            if (!quests.turnins.empty())
+                journal::arm_dialogue_turnins(world, response, std::move(quests.turnins), std::move(quests.activations));
+            else if (!quests.activations.empty())
+                journal::observe_dialogue_choice(world, resident.binding.host, quests.activations);
             return;
         }
 

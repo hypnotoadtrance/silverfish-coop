@@ -148,6 +148,7 @@
         {
             U::FWeakObjectPtr card;
             std::vector<std::string> targets;
+            std::vector<journal::DialogueQuest> activations;
             std::chrono::steady_clock::time_point expires;
         };
         std::optional<DialogueTurnIn> turnin;

@@ -47,7 +47,7 @@ namespace silverfish::stock_board_contract
     // Full stock actor name, with the wire's stream: prefix for visible streamed levels.
     RC::Unreal::AActor* resolve_board(RC::Unreal::UWorld* world, std::string_view full_name);
     std::string dialogue_speaker_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* speaker);
-    std::vector<std::string_view> dialogue_turnins(RC::Unreal::UObject* save,
+    std::optional<std::vector<std::string_view>> dialogue_turnins(RC::Unreal::UObject* save,
         std::span<const native_stock_quest_journal::DialogueQuest> quests);
     bool stock_turn_in_bindings(RC::Unreal::AActor* board, RC::Unreal::UWorld* world);
 

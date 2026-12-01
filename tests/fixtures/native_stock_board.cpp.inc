@@ -358,27 +358,46 @@ namespace
             source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value), table);
             row->SetPropertyValueInContainer(value, key);
         }
+        if (redeem)
+        {
+            auto* starts = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+            auto* started = starts ? U::CastField<U::FStructProperty>(starts->GetInner()) : nullptr;
+            auto* stock = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
+            if (!started || started->GetStruct().Get() != handle || !exact(stock, STR("/Script/Engine.DataTable")))
+                return "simmi_fixture_stock_activation_schema_unavailable";
+            U::FScriptArrayHelper activations(starts, starts->ContainerPtrToValuePtr<void>(prepared.get()));
+            for (const auto& [origin, name] : std::array{std::pair{table, STR("SFCoop_MountedQuestDialogueStart")},
+                    std::pair{stock, STR("Photo_BrnzQuarry")}})
+            {
+                const U::FName key{name, U::FNAME_Find};
+                if (key.IsNone()) return "simmi_fixture_stock_activation_template_unavailable";
+                auto* value = activations.GetRawPtr(activations.AddValues(1));
+                source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value), origin);
+                row->SetPropertyValueInContainer(value, key);
+            }
+        }
         const U::FWeakObjectPtr live_response{response};
         entry->CopyCompleteValue(destination, prepared.get());
         namespace broker = silverfish::native_broker_input;
         namespace journal = silverfish::native_stock_quest_journal;
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = seat.pawn.Get();
-        const auto observed = broker::selected_table_quests(world, pawn, menu, response);
-        const auto turnins = redeem ? broker::selected_dialogue_turnins(world, pawn, menu, response) : std::vector<std::string>{};
+        const auto observed = broker::selected_quest_response(world, pawn, menu, response, false);
         response->ProcessEvent(click, nullptr);
         if (auto* current = live_response.Get(); live(current) && field<U::FStructProperty>(current, STR("Entry")) == entry)
             entry->CopyCompleteValue(entry->ContainerPtrToValuePtr<void>(current), original.get());
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         if (redeem)
         {
-            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}", turnins.size(),
+            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}\t{}\t{}", observed.turnins.size(),
                 journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
-                journal::active_step(save, "SFCoop_MountedQuestCompanion").value_or(0));
-            for (const auto& target : turnins) result.append("\t").append(target);
+                journal::active_step(save, "SFCoop_MountedQuestCompanion").value_or(0),
+                journal::active_step(save, "SFCoop_MountedQuestDialogueStart").value_or(0),
+                journal::active_step(save, "Photo_BrnzQuarry").value_or(0));
+            for (const auto& target : observed.turnins) result.append("\t").append(target);
             return result;
         }
-        return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.size(),
+        return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.activations.size(),
             journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
             journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0));
     }

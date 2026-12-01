@@ -1,5 +1,7 @@
 #pragma once
 
+#include "stock_quest_journal.hpp"
+
 #include <span>
 #include <string>
 #include <string_view>
@@ -7,7 +9,6 @@
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UWorld; }
-namespace silverfish::native_stock_quest_journal { struct DialogueQuest; }
 
 namespace silverfish::native_broker_input
 {
@@ -35,8 +36,11 @@ namespace silverfish::native_broker_input
     // Menu comes from the current local controller's actual top menu.
     const Quest* selected_offer(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
-    std::vector<std::string> selected_dialogue_turnins(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
-        RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
-    std::vector<silverfish::native_stock_quest_journal::DialogueQuest> selected_table_quests(
-        RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
+    struct QuestResponse
+    {
+        std::vector<native_stock_quest_journal::DialogueQuest> activations;
+        std::vector<std::string> turnins;
+    };
+    QuestResponse selected_quest_response(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* menu, RC::Unreal::UObject* response, bool host);
 }

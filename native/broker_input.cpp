@@ -1,7 +1,6 @@
 #include "broker_input.hpp"
 #include "content_paths.hpp"
 #include "interaction_input.hpp"
-#include "stock_quest_journal.hpp"
 #include "stock_board_contract.hpp"
 #include "weather_reflection.hpp"
 
@@ -524,26 +523,26 @@ namespace silverfish::native_broker_input
         return nullptr;
     }
 
-    static std::vector<silverfish::native_stock_quest_journal::DialogueQuest> table_quests(
-        U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response, bool turn_in)
+    QuestResponse selected_quest_response(U::UWorld* world, U::UObject* pawn, U::UObject* menu,
+        U::UObject* response, bool host)
     {
         namespace journal = silverfish::native_stock_quest_journal;
+        namespace contract = silverfish::stock_board_contract;
         constexpr int quest_limit = 8;
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
         auto* schema = entry ? entry->GetStruct().Get() : nullptr;
-        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
-        auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));
-        constexpr auto activation = STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022");
-        constexpr auto redemption = STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23");
-        auto* activate = field<U::FArrayProperty>(schema, turn_in ? redemption : activation);
-        auto* item = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
-        if (!schema || schema != find<U::UScriptStruct>(response_type) || !handle || !quest_schema || !item ||
-            item->GetStruct().Get() != handle) return {};
+        if (!schema || schema != find<U::UScriptStruct>(response_type)) return {};
         const auto* data = entry->ContainerPtrToValuePtr<void>(response);
-        U::FScriptArrayHelper offered(activate, activate->ContainerPtrToValuePtr<void>(data));
-        if (offered.Num() < 1 || offered.Num() > quest_limit || !selected_response(world, pawn, menu, response)) return {};
-        for (const auto* name : {turn_in ? activation : redemption,
-                STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"), STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
+        auto* activate = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+        auto* redeem = field<U::FArrayProperty>(schema, STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23"));
+        if (!activate || !redeem) return {};
+        U::FScriptArrayHelper starts(activate, activate->ContainerPtrToValuePtr<void>(data));
+        U::FScriptArrayHelper returns(redeem, redeem->ContainerPtrToValuePtr<void>(data));
+        if (starts.Num() < 0 || starts.Num() > quest_limit || returns.Num() < 0 || returns.Num() > quest_limit ||
+            (!starts.Num() && !returns.Num()) || !selected_response(world, pawn, menu, response)) return {};
+
+        for (const auto* name : {STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"),
+                STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
         {
             auto* effects = field<U::FArrayProperty>(schema, name);
             if (!effects || U::FScriptArrayHelper(effects, effects->ContainerPtrToValuePtr<void>(data)).Num() != 0) return {};
@@ -554,46 +553,50 @@ namespace silverfish::native_broker_input
             const auto* effects = field<U::FMapProperty>(schema, name);
             if (!effects || effects->ContainerPtrToValuePtr<U::FScriptMap>(data)->Num() != 0) return {};
         }
+
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));
         auto* table_field = field<U::FObjectProperty>(handle, STR("DataTable"));
         auto* row_field = field<U::FNameProperty>(handle, STR("RowName"));
-        if (!table_field || !row_field) return {};
-        std::vector<journal::DialogueQuest> result;
-        for (int index = 0; index < offered.Num(); ++index)
-        {
-            const auto* value = offered.GetRawPtr(index);
-            auto* table = U::Cast<U::UDataTable>(read(table_field, value));
-            const auto row = row_field->GetPropertyValueInContainer(value);
-            if (!live(table) || table->GetRowStruct().Get() != quest_schema || row.IsNone() ||
-                !table->FindRowUnchecked(row)) return {};
-            auto id = RC::to_utf8_string(row.ToString());
-            if (id == "Note_FarmHouse") id = "Note_Farmhouse";
-            auto path = RC::to_utf8_string(table->GetPathName());
-            if (!content_paths::quest_id(std::string_view{id}) || !journal::valid_template_table(path) ||
-                std::ranges::find(result, id, &journal::DialogueQuest::id) != result.end()) return {};
-            result.push_back({std::move(id), std::move(path)});
-        }
-        return result;
-    }
+        if (!handle || !quest_schema || !table_field || !row_field) return {};
+        const auto collect = [&](U::FArrayProperty* property, U::FScriptArrayHelper& rows,
+            std::vector<journal::DialogueQuest>& quests) {
+            auto* item = U::CastField<U::FStructProperty>(property->GetInner());
+            if (!item || item->GetStruct().Get() != handle) return false;
+            quests.reserve(rows.Num());
+            for (int index = 0; index < rows.Num(); ++index)
+            {
+                const auto* value = rows.GetRawPtr(index);
+                auto* table = U::Cast<U::UDataTable>(read(table_field, value));
+                const auto row = row_field->GetPropertyValueInContainer(value);
+                if (!live(table) || table->GetRowStruct().Get() != quest_schema || row.IsNone() ||
+                    !table->FindRowUnchecked(row)) return false;
+                auto id = RC::to_utf8_string(row.ToString());
+                if (id == "Note_FarmHouse") id = "Note_Farmhouse";
+                auto path = RC::to_utf8_string(table->GetPathName());
+                if (!content_paths::quest_id(std::string_view{id}) || !journal::valid_template_table(path) ||
+                    std::ranges::find(quests, id, &journal::DialogueQuest::id) != quests.end()) return false;
+                quests.emplace_back(std::move(id), std::move(path));
+            }
+            return true;
+        };
+        QuestResponse selected;
+        std::vector<journal::DialogueQuest> candidates;
+        if (!collect(activate, starts, selected.activations) || !collect(redeem, returns, candidates) ||
+            std::ranges::any_of(candidates, [&](const auto& quest) {
+                return std::ranges::find(selected.activations, quest.id, &journal::DialogueQuest::id) != selected.activations.end();
+            })) return {};
+        if (host || candidates.empty()) return selected;
 
-    std::vector<silverfish::native_stock_quest_journal::DialogueQuest> selected_table_quests(
-        U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
-    {
-        return table_quests(world, pawn, menu, response, false);
-    }
-
-    std::vector<std::string> selected_dialogue_turnins(U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
-    {
-        namespace contract = silverfish::stock_board_contract;
-        const auto choices = table_quests(world, pawn, menu, response, true);
-        const auto ready = contract::dialogue_turnins(object(pawn, STR("Save")), choices);
-        if (ready.empty()) return {};
+        const auto ready = contract::dialogue_turnins(object(pawn, STR("Save")), candidates);
+        if (!ready) return {};
+        if (ready->empty()) return selected;
         const auto speaker = contract::dialogue_speaker_name(world, object(menu, STR("Speaking_NPC")));
         if (speaker.empty()) return {};
-        std::vector<std::string> targets;
-        targets.reserve(ready.size());
-        for (const auto quest : ready)
-            targets.emplace_back(std::format("{}|{}", speaker, quest));
-        return targets;
+        selected.turnins.reserve(ready->size());
+        for (const auto quest : *ready)
+            selected.turnins.emplace_back(std::format("{}|{}", speaker, quest));
+        return selected;
     }
 
     U::UObject* resident_station(U::UWorld* world, U::UObject* component)
