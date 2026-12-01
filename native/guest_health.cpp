@@ -7,6 +7,7 @@
 #include "local_bridge.hpp"
 #include "resident_party_view.hpp"
 #include "save_copy.hpp"
+#include "transport_items.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -352,12 +353,16 @@ std::optional<health::Prepared> health::prepare(std::span<const std::string_view
     if (!U::IsInGameThreadRaw() || !binding.id || binding.ordinary != ordinary) return {};
     if (ordinary)
     {
-        constexpr std::string_view prefix = "meal:";
+        constexpr std::string_view prefix = "vitals:";
         if (native_guest_sickness::pending_local_tick() || fields.empty() || !fields.back().starts_with(prefix)) return {};
-        const auto sequence = number<std::uint64_t>(fields.back().substr(prefix.size()));
-        // A stock Eat All can execute after the worker sampled its projection.
-        if (!sequence || *sequence != native_guest_consumable::resident_cooked_meal_sequence(binding.session, binding.epoch))
-            return {};
+        const auto stamp = fields.back().substr(prefix.size());
+        const auto divider = stamp.find(':');
+        if (divider == stamp.npos) return {};
+        const auto meal_sequence = number<std::uint64_t>(stamp.substr(0, divider));
+        const auto use_sequence = number<std::uint64_t>(stamp.substr(divider + 1));
+        // Stock food and healing can change vitals after the worker samples its projection.
+        if (!meal_sequence || *meal_sequence != native_guest_consumable::resident_cooked_meal_sequence(binding.session, binding.epoch) ||
+            !use_sequence || *use_sequence != native_transport::resident_vitals_use_sequence(binding.session, binding.epoch)) return {};
         fields = fields.first(fields.size() - 1);
     }
     if ((fields.size() != 9 && fields.size() != 11 &&

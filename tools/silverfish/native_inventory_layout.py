@@ -310,6 +310,7 @@ class GuestPersonalActions:
         self.last_sequences = {}
         self.next_retry = 0.0
         self.health_after = 0
+        self.last_vitals_use = 0
 
     @staticmethod
     def current_scope(client):
@@ -330,6 +331,7 @@ class GuestPersonalActions:
         self.last_sequences.clear()
         self.next_retry = 0.0
         self.health_after = 0
+        self.last_vitals_use = 0
 
     async def poll(self, client, active: bool) -> bool:
         scope = self.current_scope(client) if active else None
@@ -353,6 +355,8 @@ class GuestPersonalActions:
                 if record.scope == scope and record.sequence > self.last_sequences.get(record.action, 0):
                     self.pending.append(record)
                     self.last_sequences[record.action] = record.sequence
+                    if record.affects_health and record.action == "native-resident-personal-consumable":
+                        self.last_vitals_use = record.sequence
         if self.task is None and self.pending and time.monotonic() >= self.next_retry:
             self.task = asyncio.create_task(self._send(client, self.pending[0]))
             self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())

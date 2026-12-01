@@ -3720,6 +3720,7 @@ namespace
         std::deque<ResidentPacketUse> packets;
         std::optional<ResidentPacketGrant> packet_grant;
         std::deque<ResidentUseRecord> pending;
+        std::uint64_t latest_vitals_use{};
     };
 
     constexpr std::size_t max_pending_resident_uses = 64;
@@ -4277,6 +4278,7 @@ namespace
             std::string_view(guid.data(), guid.size()), consumed.path, consumed.count, deltas[0], deltas[1], deltas[2], deltas[3],
             (*flags)[0], (*flags)[1], (*flags)[2]);
         resident_use.pending.push_back({++resident_use_sequence, std::move(payload)});
+        resident_use.latest_vitals_use = resident_use_sequence;
     }
 
     int lua_preview_personal_consumable(const Lua& lua)
@@ -5562,6 +5564,12 @@ void silverfish::native_transport::consume_resident_personal_use(std::uint64_t s
 {
     if (Unreal::IsInGameThreadRaw() && !resident_use.pending.empty() &&
         resident_use.pending.front().sequence == sequence) resident_use.pending.pop_front();
+}
+
+std::uint64_t silverfish::native_transport::resident_vitals_use_sequence(std::string_view session, std::string_view visit)
+{
+    return Unreal::IsInGameThreadRaw() && !session.empty() && resident_use.session == session && resident_use.visit == visit
+        ? resident_use.latest_vitals_use : 0;
 }
 
 void silverfish::native_transport::retire_resident_personal_use()

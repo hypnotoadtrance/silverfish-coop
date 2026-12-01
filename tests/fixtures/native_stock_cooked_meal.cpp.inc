@@ -2,6 +2,7 @@
 #include "weather_reflection.hpp"
 #include "guest_consumable.hpp"
 #include "guest_health.hpp"
+#include "transport_items.hpp"
 
 namespace silverfish::stock_door_fixture
 {
@@ -247,8 +248,9 @@ namespace
             const auto current_max = std::to_string(maximum->GetPropertyValueInContainer(pawn));
             const auto current_food = std::to_string(stats.food->GetPropertyValueInContainer(stats.save));
             const auto current_regen = std::to_string(regen->GetPropertyValueInContainer(stats.save));
-            const auto sampled_meal = "meal:" + std::to_string(
-                silverfish::native_guest_consumable::resident_cooked_meal_sequence(session_id, visit));
+            const auto sampled_meal = std::format("vitals:{}:{}",
+                silverfish::native_guest_consumable::resident_cooked_meal_sequence(session_id, visit),
+                silverfish::native_transport::resident_vitals_use_sequence(session_id, visit));
             prior_fields = {"stock-cook-fixture", "native-guest-health-project",
                 std::string{stock_cook_map}, std::string{session_id}, std::string{visit}, std::string{save_scope},
                 name, current_hp, current_max, current_food, current_regen, sampled_meal};
@@ -295,8 +297,9 @@ namespace
         const auto result = std::format("stock-cook-eat\t{}\t{}\t{:.6f}", before, after, remaining);
         if (empty) return result;
         if (prepare_view()) return "stock_cook_older_health_still_eligible";
-        const auto current_meal = "meal:" + std::to_string(
-            silverfish::native_guest_consumable::resident_cooked_meal_sequence(prior_fields[3], prior_fields[4]));
+        const auto current_meal = std::format("vitals:{}:{}",
+            silverfish::native_guest_consumable::resident_cooked_meal_sequence(prior_fields[3], prior_fields[4]),
+            silverfish::native_transport::resident_vitals_use_sequence(prior_fields[3], prior_fields[4]));
         if (current_meal == prior_fields.back()) return "stock_cook_local_meal_sequence_unchanged";
         prior_fields.back() = current_meal;
         if (!prepare_view()) return "stock_cook_newer_health_view_unavailable";

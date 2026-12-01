@@ -237,7 +237,7 @@ class GuestView:
                                  guid=guid, revision=revision, item_bytes=len(text.encode("utf-8")))
             return projected, True
 
-    async def sync_health(self, client, active, *, meal_sequence=0):
+    async def sync_health(self, client, active, *, meal_sequence=0, vitals_use_sequence=0):
         game, frame = client.last_game, client.gameplay.get(HEALTH)
         if not active or game.get("state") != "connected":
             self.health_receipt = self.health_checked = self.health_error = None
@@ -258,7 +258,7 @@ class GuestView:
                 or guard.get("dead") is not False or not bounded_health(health, maximum)):
             return
         identity = (session, character, area, epoch, name)
-        checked = (identity, client.gameplay_seen)
+        checked = (identity, client.gameplay_seen, meal_sequence, vitals_use_sequence)
         vitals = _vital_values(frame, maximum)
         receipt = (identity, health, maximum)
         if self.health_checked == checked:
@@ -280,7 +280,7 @@ class GuestView:
             fields = ("food", "regen", "stim") if "stim" in vitals else ("food", "regen") if vitals else ()
         values = [str(vitals.get(field, "-")) for field in fields]
         if game.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True:
-            values.append(f"meal:{meal_sequence}")
+            values.append(f"vitals:{meal_sequence}:{vitals_use_sequence}")
         try:
             updated = await client.bridge.command(HEALTH_PROJECT, area, session, epoch, token, name,
                                                   str(health), str(maximum), *values, timeout=1.5)

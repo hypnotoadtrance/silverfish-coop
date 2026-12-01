@@ -247,7 +247,7 @@ async def verify(title, progress):
 
     async def require_health_refusal(bridge, identity, health, maximum):
         try:
-            await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(health), str(maximum), "meal:0", timeout=2)
+            await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(health), str(maximum), "vitals:0:0", timeout=2)
         except RuntimeError as error:
             assert str(error) == HEALTH_REFUSED, error
         else:
@@ -268,7 +268,7 @@ async def verify(title, progress):
         assert 2 < original <= maximum and local["name"] == pawn, local
 
         async def set_health(value):
-            reply = await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(value), str(maximum), "meal:0", timeout=2)
+            reply = await bridge.command(runtime.GUEST_HEALTH_PROJECT, *identity, str(value), str(maximum), "vitals:0:0", timeout=2)
             assert reply[runtime.GUEST_HEALTH_REPLY] and (reply["map"], reply["save_scope"], reply["pawn"]) == (
                 area, scope.id, pawn), reply
             assert abs(reply["health"] - value) <= .0001 and reply["max_health"] == maximum, reply

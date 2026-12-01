@@ -26,6 +26,7 @@ namespace silverfish::native_transport
     std::optional<ResidentPersonalUse> observe_resident_personal_use(const session_observation::Snapshot& snapshot,
         RC::Unreal::UObject* save, RC::Unreal::UObject* inventory_screen);
     void consume_resident_personal_use(std::uint64_t sequence);
+    std::uint64_t resident_vitals_use_sequence(std::string_view session, std::string_view visit);
     void retire_resident_personal_use();
     std::optional<ResidentPersonalUse> peek_resident_sealed_use();
     void consume_resident_sealed_use(std::uint64_t sequence);

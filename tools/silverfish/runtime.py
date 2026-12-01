@@ -4635,7 +4635,7 @@ class Bridge:
 
     @staticmethod
     def _local_guest_health_reply(raw: str, fields: tuple[str, ...]) -> dict:
-        if fields and fields[-1].startswith("meal:"):
+        if fields and fields[-1].startswith("vitals:"):
             fields = fields[:-1]
         row = raw[:-1].split("\t") if len(raw) <= 2048 and raw.endswith("\n") and "\n" not in raw[:-1] else []
         if (len(row) < 11 or len(fields) not in (9, 11, 12, 14, 15, 16)

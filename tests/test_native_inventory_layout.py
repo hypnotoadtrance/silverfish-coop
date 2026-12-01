@@ -387,6 +387,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertTrue(await relay.poll(client, True))
         self.assertFalse(relay.can_project_health({"sequence": 100}))
+        self.assertEqual(relay.last_vitals_use, edits[1].sequence)
         client.gameplay_action.assert_awaited_once_with(layout.ACTION, edits[0].operation(NAMESPACE), edits[0].target)
         first_replied.set()
         await relay.flush(client)
@@ -396,6 +397,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(relay.can_project_health({"sequence": 24}))
         self.assertTrue(relay.can_project_health({"sequence": 25}))
         await relay.close()
+        self.assertEqual(relay.last_vitals_use, 0)
 
     async def test_slow_shot_receipt_does_not_trap_stock_door_input(self):
         relay = layout.GuestPersonalActions()
