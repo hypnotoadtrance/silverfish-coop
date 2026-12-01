@@ -13,6 +13,9 @@ namespace silverfish::session_observation { struct Snapshot; }
 namespace silverfish::native_stock_quest_journal
 {
     inline constexpr std::size_t row_limit = 128;
+    inline constexpr std::size_t table_path_limit = 180;
+    inline constexpr std::size_t row_bytes_limit = 128 + table_path_limit;
+    inline constexpr std::size_t body_limit = row_limit * (row_bytes_limit + 1);
 
     struct Projection
     {
@@ -42,7 +45,7 @@ namespace silverfish::native_stock_quest_journal
     std::optional<ScientistProgress> merge_scientist_progress(RC::Unreal::UWorld* world,
         RC::Unreal::UObject* save, ScientistProgress incoming, bool host);
 
-    // Each row is id|current step|final step, taken from the current host visit.
+    // Each row is id|current step|final step, with an optional loaded table object path.
     Projection project(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map,
         std::span<const std::string_view> rows);
     std::string guest_rows(RC::Unreal::UWorld* world);

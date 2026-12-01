@@ -5105,7 +5105,12 @@ class Bridge:
         header = request.encode("utf-8")
         barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE,
                                 native_resident_sewer.SETTLE)
-        if barter_view:
+        if action == native_stock_quest_journal.PROJECT and catalog_body is not None:
+            if (self.local_bridge is None or len(arguments) != 3 or arguments[2] != "body"
+                    or not native_stock_quest_journal.valid_body(catalog_body)):
+                raise ValueError("Invalid native quest journal body")
+            limits = None
+        elif barter_view:
             body_limit = native_resident_sewer.MAX_BODY if action == native_resident_sewer.SETTLE else native_resident_barter_guest.MAX_BODY
             if (self.local_bridge is None or not isinstance(catalog_body, bytes)
                     or not 0 < len(catalog_body) <= body_limit
@@ -5416,7 +5421,7 @@ class Bridge:
             if action == native_guest_consumable.RESIDENT_COOKED_MEAL:
                 return native_guest_consumable.parse_cooked_meal_reply(raw, fields)
             if action in (native_stock_quest_journal.CAPTURE, native_stock_quest_journal.PROJECT):
-                return native_stock_quest_journal.parse_reply(raw, fields)
+                return native_stock_quest_journal.parse_reply(raw, fields, catalog_body)
             if action == native_stock_quest_journal.PHOTO:
                 return native_stock_quest_journal.parse_photo_reply(raw, fields)
             if (action in (native_dead_drop.PROJECT, native_dead_drop.CLEAR)

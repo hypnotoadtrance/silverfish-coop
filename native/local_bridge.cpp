@@ -8246,7 +8246,7 @@ namespace
         {
             const auto separator = text.find(',');
             const auto row = text.substr(0, separator);
-            if (row.empty() || row.size() > 128) return {};
+            if (row.empty() || row.size() > journal::row_bytes_limit) return {};
             entries[count++] = row;
             if (separator == text.npos) return count;
             text.remove_prefix(separator + 1);
@@ -8255,7 +8255,8 @@ namespace
     }
 
     void dispatch_resident_quest(std::int64_t ticket, NativeCommand action,
-        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
+        std::span<const std::string_view> fields, RC::Unreal::UEngine* engine,
+        const std::shared_ptr<const std::string>& body)
     {
         namespace contract = silverfish::stock_board_contract;
         if (!claim_native_command(ticket, action, resident_quest_field_count(action, fields.size()))) return;
@@ -8338,7 +8339,9 @@ namespace
         if (action == NativeCommand::resident_quest_project)
         {
             std::array<std::string_view, journal::row_limit> entries{};
-            const auto count = journal_entries(fields[4], entries);
+            auto text = fields[4];
+            if (body && body->ends_with('\n')) text = std::string_view{*body}.substr(0, body->size() - 1);
+            const auto count = journal_entries(text, entries);
             const auto visit = fields[2];
             std::string_view status = "stock_quest_journal_scope_unavailable";
             std::size_t applied{};
@@ -8348,7 +8351,7 @@ namespace
                 const auto result = journal::project(world, visit, area, std::span(entries).first(*count));
                 status = result.status;
                 applied = result.count;
-                if (status == "applied")
+                if (status == "applied" || status == "partial")
                 {
                     readback = journal::guest_rows(world);
                     if (readback.empty()) status = "native_quest_journal_readback_mismatch";
@@ -8356,7 +8359,7 @@ namespace
             }
             std::string reply;
             append_loot_columns(reply, {"native-stock-quest-journal-reply", "1", fields[0], "connected", area, visit,
-                status == "applied" ? "accepted" : "error", status, std::to_string(applied)});
+                status == "applied" || status == "partial" ? "accepted" : "error", status, std::to_string(applied)});
             reply.append(readback);
             publish(std::move(reply));
             return;
@@ -9427,7 +9430,8 @@ namespace
             if (action == NativeCommand::inventory_apply || action == NativeCommand::resident_shop_view ||
                 action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project ||
                 action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_apply ||
-                action == NativeCommand::resident_matrix_stock || action == NativeCommand::resident_avatar)
+                action == NativeCommand::resident_matrix_stock || action == NativeCommand::resident_avatar ||
+                action == NativeCommand::resident_quest_project)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
@@ -9512,7 +9516,7 @@ namespace
         else if (action == NativeCommand::resident_avatar)
             dispatch_resident_avatar(ticket, fields, *snapshot, engine, native_owner, typed_body);
         else if (resident_quest_command(action))
-            dispatch_resident_quest(ticket, action, fields, engine);
+            dispatch_resident_quest(ticket, action, fields, engine, typed_body);
         else if (action == NativeCommand::resident_rest_inspect || action == NativeCommand::resident_rest_apply)
             dispatch_resident_rest(ticket, action, fields, engine);
         else if (action == NativeCommand::resident_take_ammo_guest || action == NativeCommand::resident_take_ammo_host)
@@ -10392,13 +10396,16 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool bag_apply_ticket = has_verb(bag_apply_action);
     const bool bag_ticket = bag_frame_ticket || bag_apply_ticket;
     const bool matrix_body = has_verb(matrix_stock_action) && request.size() > header.size();
+    const bool journal_body = has_verb(quest_project_action) && request.size() > header.size();
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
-    if (inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body)
+    if (inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
+        journal_body)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
-        const auto limit = matrix_body ? matrix_body_limit : reputation_ticket ? reputation_body_limit :
+        const auto limit = journal_body ? journal::body_limit : matrix_body ? matrix_body_limit :
+            reputation_ticket ? reputation_body_limit :
             avatar_ticket ? avatar_body_limit : sewer_ticket ? silverfish::native_resident_sewer::maximum_body :
             barter_ticket ? 512 * 1024 : bag_frame_ticket ? 20 * 1024 : items::inventory_bootstrap_max_bytes;
         if (line_end == request.npos || body.empty() || body.back() != '\n' || body.size() > limit) return 0;
@@ -10418,7 +10425,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
         classify_native_command(inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket ||
-            bag_ticket || matrix_body ||
+            bag_ticket || matrix_body || journal_body ||
             (resident_guest && shop_ticket) ? header : request,
             native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
@@ -10524,7 +10531,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
         const bool header_only = inventory_apply || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-            (resident_shop_view && shop_ticket);
+            journal_body || (resident_shop_view && shop_ticket);
         const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
@@ -10558,6 +10565,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_spatial_cues && parsed->count < 6) || (resident_hurt && parsed->count != 14) ||
             (resident_avatar && parsed->count != 5) ||
             (resident_quest && !resident_quest_field_count(native_action, parsed->count)) ||
+            (native_action == NativeCommand::resident_quest_project && ((parsed->values[4] == "body") != journal_body)) ||
             (resident_shop_view && !shop_view_field_count(parsed->values[1], parsed->count)) ||
             (resident_shop_item && !shop_item_field_count({parsed->values.data(), parsed->count})) ||
             (resident_merchant && !merchant_field_count(parsed->values[1], parsed->count)) ||
@@ -10572,7 +10580,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-        (resident_shop_view && shop_ticket))
+        journal_body || (resident_shop_view && shop_ticket))
     {
         if (resident_shop_view && shop_ticket)
         {

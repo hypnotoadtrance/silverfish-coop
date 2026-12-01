@@ -2,6 +2,8 @@
 #include "host_guest_save.hpp"
 #include "save_scope.hpp"
 #include "stock_wallet.hpp"
+#include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
 
 namespace
 {
@@ -192,6 +194,69 @@ namespace
         return std::format("stock-board-balances\t{}\t{}\t{}", *host, *guest, *wallet);
     }
 
+    std::string stock_mounted_journal_fixture(U::UObject* save, std::string_view action, Role role)
+    {
+        constexpr auto table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
+        constexpr auto stock_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
+        const U::FName name{STR("SFCoop_MountedQuestFixture"), U::FNAME_Add};
+        TurninMap active;
+        auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+        auto* title = field<U::FTextProperty>(schema, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
+        if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !title)
+            return "stock_mounted_journal_schema_unavailable";
+
+        auto* table = find<U::UDataTable>(table_path);
+        if ((role == Role::host && action == "mounted-seed") || (role == Role::client && action == "mounted-mount"))
+        {
+            auto* stock = find<U::UDataTable>(stock_path);
+            const U::FName reference{STR("Photo_BrnzQuarry"), U::FNAME_Find};
+            const auto* definition = stock && !reference.IsNone() ? stock->FindRowUnchecked(reference) : nullptr;
+            if (table || !definition || stock->GetRowStruct().Get() != schema)
+                return "stock_mounted_journal_source_unavailable";
+            table = U::UObjectGlobals::NewObject<U::UDataTable>(stock->GetOuterPrivate(), stock->GetClassPrivate(),
+                U::FName{STR("SFCoopMountedQuestFixture"), U::FNAME_Add}, U::RF_MarkAsRootSet);
+            if (!table || table->GetPathName() != table_path) return "stock_mounted_journal_table_unavailable";
+            table->GetRowStruct() = schema;
+            table->AddRow(name, definition, schema);
+            const auto* mounted = table->FindRowUnchecked(name);
+            if (!mounted) return "stock_mounted_journal_template_unavailable";
+            if (role == Role::client) return "stock-mounted-journal-mounted";
+            auto* entry = active.map->FindOrAdd(&name, active.layout,
+                [&](const void* raw) { return active.key->GetValueTypeHash(raw); },
+                [&](const void* left, const void* right) { return active.key->Identical(left, right); },
+                [&](void* key, void* value) {
+                    active.key->InitializeValue(key);
+                    active.key->SetPropertyValue(key, name);
+                    row->InitializeValue(value);
+                });
+            if (!entry) return "stock_mounted_journal_active_unavailable";
+            row->CopyCompleteValue(entry, mounted);
+            step->SetPropertyValueInContainer(entry, 1);
+            return std::format("stock-mounted-journal-seeded\t{}\t{}", 1, final->GetPropertyValueInContainer(entry));
+        }
+        auto* entry = active.row(name);
+        if (role == Role::host && action == "mounted-retire")
+        {
+            const auto index = active.map->FindPairIndex(&name, active.layout,
+                [&](const void* raw) { return active.key->GetValueTypeHash(raw); },
+                [&](const void* left, const void* right) { return active.key->Identical(left, right); });
+            if (!entry || index < 0) return "stock_mounted_journal_active_unavailable";
+            row->DestroyValue(entry);
+            active.map->RemoveAt(index, active.layout);
+            return active.row(name) ? "stock_mounted_journal_removal_unverified" : "stock-mounted-journal-absent";
+        }
+        if (role != Role::client || action != "mounted-view") return "stock_mounted_journal_fixture_invalid";
+        if (!entry) return "stock-mounted-journal-absent";
+        const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
+        if (!definition || !title->Identical(title->ContainerPtrToValuePtr<void>(entry),
+            title->ContainerPtrToValuePtr<void>(definition))) return "stock_mounted_journal_display_unverified";
+        return std::format("stock-mounted-journal-visible\t{}\t{}", step->GetPropertyValueInContainer(entry),
+            final->GetPropertyValueInContainer(entry));
+    }
+
     std::string stock_board_turnin_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -200,6 +265,8 @@ namespace
             !bool_field(seat.pawn.Get(), STR("Dead"), false) || !exact(canonical, turnin_save_type) ||
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
+        if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
+            request.pawn.starts_with("mounted-")) return stock_mounted_journal_fixture(canonical, request.pawn, role);
         if (request.action == 72 && role == Role::host)
         {
             if (request.pawn == "callback") return finish_turnin_witness();

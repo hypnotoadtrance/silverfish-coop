@@ -18,7 +18,7 @@ from tools.silverfish import (
     native_guest_clock, native_host_save, native_inventory,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
     native_resident_transport,
-    native_stock_switch, native_storm_ambience,
+    native_stock_quest_journal, native_stock_switch, native_storm_ambience,
     native_weather_view, native_world_loot, resident_avatar, runtime, steam_cloud,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
@@ -2838,6 +2838,56 @@ async def verify_guest_quest_row(client, quest, expected):
     return row
 
 
+MOUNTED_JOURNAL_QUEST = "SFCoop_MountedQuestFixture"
+MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
+
+
+async def prove_guest_mounted_journal(shared, fixture, client, identity, stock):
+    journal = native_stock_quest_journal
+    match = lambda row: quick_slot_match(identity, row)
+    seeded = await message(shared / "b-mounted-journal-seeded.json", match, timeout=10)
+    visit = seeded["visit"]
+
+    def current_frame():
+        frame = client.gameplay.get("host_world", {}).get(journal.KEY, {})
+        return frame if frame.get("epoch") == visit and frame.get("templates", {}).get(
+            MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE else None
+
+    frame = await wait_for(current_frame, "the host reporting the mounted journal template", timeout=10)
+    payload = journal._encode(frame["rows"], frame["templates"])
+    receipts = await client.bridge.command(journal.PROJECT, visit, OBSERVATORY, "body", timeout=3,
+                                           catalog_body=(payload + "\n").encode("ascii"))
+    partial = receipts[journal.KEY]
+    assert partial.get("partial") is True and partial["rows"].get(stock) == frame["rows"][stock], partial
+    assert MOUNTED_JOURNAL_QUEST not in partial["rows"], partial
+    assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
+    assert await fixture.action(74, "mounted-mount") == b"stock-mounted-journal-mounted"
+    step, final = seeded["steps"]
+    expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
+    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
+    assert await fixture.action(74, "mounted-view") == f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
+    runtime.write_json(shared / "a-mounted-journal-projected.json", {**identity, "row": expected})
+    await message(shared / "b-mounted-journal-retired.json", match, timeout=10)
+    await wait_for(lambda: client.stock_quest_journal.applied and
+                   MOUNTED_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
+                   "guest journal retirement", timeout=10)
+    assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
+    runtime.write_json(shared / "a-mounted-journal-proof.json", {
+        **identity, "verified": True, "row": expected, "stock_projected_without_template": True, "retired": True,
+    })
+
+
+async def prove_host_mounted_journal(shared, fixture, identity):
+    seed = (await fixture.action(72, "mounted-seed")).decode("ascii").split("\t")
+    assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
+    match = lambda row: quick_slot_match(identity, row)
+    runtime.write_json(shared / "b-mounted-journal-seeded.json", {**identity, "steps": list(map(int, seed[1:]))})
+    await message(shared / "a-mounted-journal-projected.json", match, timeout=22)
+    assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
+    runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
+    await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
+
+
 async def prove_guest_board(shared, fixture, client, identity):
     assert client.wire_board is not None, "The host did not advertise stock board support to the guest"
     await message(shared / "b-stock-board-ready.json",
@@ -2922,6 +2972,7 @@ async def prove_guest_board(shared, fixture, client, identity):
                 break
             await asyncio.sleep(.1)
     runtime.write_json(shared / "a-stock-board-proof.json", {**evidence, "guest_wallet_reported": True})
+    await prove_guest_mounted_journal(shared, fixture, client, identity, quest)
 
 
 async def prove_host_board(shared, fixture, host, identity, character, pawn, checkpoint, engine):
@@ -3006,6 +3057,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         assert baseline == checkpoint(engine)["revision"]
         runtime.write_json(shared / f"b-stock-board-wallet-{operation}.json", identity)
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    await prove_host_mounted_journal(shared, fixture, identity)
 
 
 async def prove_guest_simmi(shared, fixture, client, identity):

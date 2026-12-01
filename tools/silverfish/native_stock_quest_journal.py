@@ -5,6 +5,7 @@ import time
 
 from . import native_guest_inventory, native_inventory_layout, party
 from .content_paths import actor_package, quest_id
+from .native_map_preflight import valid_campaign_package
 
 
 CAPTURE = "native-stock-quest-journal-capture"
@@ -14,6 +15,9 @@ HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 MAX_ROWS = 128
+_TABLE_PATH_LIMIT = 180
+BODY_LIMIT = MAX_ROWS * (129 + _TABLE_PATH_LIMIT)
+_TABLE_LEAF = re.compile(r"[A-Za-z0-9_]+")
 PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
 PHOTO_RESULT = "native_resident_stock_photo"
@@ -55,28 +59,40 @@ def parse_photo_reply(raw, fields):
     return {PHOTO_RESULT: outcome}
 
 
+def _table_path(path):
+    if not isinstance(path, str) or len(path) > _TABLE_PATH_LIMIT:
+        return False
+    package, _, asset = path.partition(".")
+    return valid_campaign_package(package) and _TABLE_LEAF.fullmatch(asset) is not None
+
+
 def _rows(records):
-    rows = {}
+    rows, templates = {}, {}
     for record in records:
-        if len(record) != 4 or record[0] != ROW or not quest_id(record[1]) or record[1] in rows:
+        if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
+                or len(record) == 5 and not _table_path(record[4])):
             raise RuntimeError("The stock journal returned an invalid quest row")
         try:
-            step, final = map(int, record[2:])
+            step, final = map(int, record[2:4])
         except ValueError as error:
             raise RuntimeError("The stock journal returned an invalid quest step") from error
-        if (record[2:] != [str(step), str(final)] or not -2_147_483_648 <= step <= 2_147_483_647
+        if (record[2:4] != [str(step), str(final)] or not -2_147_483_648 <= step <= 2_147_483_647
                 or not 0 < final <= 2_147_483_647):
             raise RuntimeError("The stock journal returned an invalid quest step")
         rows[record[1]] = [step, final]
-    return rows
+        if len(record) == 5:
+            templates[record[1]] = record[4]
+    return {"rows": rows, "templates": templates} if templates else {"rows": rows}
 
 
-def _encode(rows):
-    return ",".join(f"{name}|{step}|{final}" for name, (step, final) in sorted(rows.items())) or "-"
+def _encode(rows, templates=None):
+    templates = templates or {}
+    return ",".join(f"{name}|{step}|{final}" + (f"|{templates[name]}" if name in templates else "")
+                    for name, (step, final) in sorted(rows.items())) or "-"
 
 
-def parse_reply(raw, fields):
-    lines = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 32768 else []
+def parse_reply(raw, fields, body=None):
+    lines = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 65536 else []
     if not lines or len(lines[0]) != 9 or lines[0][:3] != [REPLY, "1", fields[0]]:
         raise RuntimeError("The stock journal receipt did not identify the request")
     _, _, _, role, area, visit, result, status, count = lines[0]
@@ -85,19 +101,38 @@ def parse_reply(raw, fields):
     if not 2 <= len(lines) <= MAX_ROWS + 2:
         raise RuntimeError("The stock journal receipt has an invalid row count")
     if fields[1] == PROJECT:
-        wanted = 0 if fields[4] == "-" else len(fields[4].split(","))
-        if ((role, area, visit, status, count, len(lines)) != (
-                "connected", fields[3], fields[2], "applied", str(wanted), wanted + 2)
+        payload = fields[4]
+        if payload == "body":
+            if not valid_body(body):
+                raise RuntimeError("The stock journal projection did not have a valid request body")
+            payload = body[:-1].decode("ascii")
+        wanted = [] if payload == "-" else payload.split(",")
+        applied = len(lines) - 2
+        if ((role, area, visit, count) != ("connected", fields[3], fields[2], str(applied))
+                or status not in {"applied", "partial"}
+                or (applied == len(wanted) if status == "partial" else applied != len(wanted))
                 or lines[1] != [HEADER + "-guest", visit, count]):
             raise RuntimeError("The stock guest journal receipt did not match its visit or applied rows")
         rows = _rows(lines[2:])
-        if _encode(rows) != fields[4]:
-            raise RuntimeError("The stock guest journal readback did not match the host rows")
-        return {KEY: {"map": area, "epoch": visit, "rows": rows}}
+        encoded = _encode(rows["rows"], rows.get("templates"))
+        if status == "applied":
+            if encoded != payload:
+                raise RuntimeError("The stock guest journal readback did not match the host rows")
+        else:
+            got = set() if encoded == "-" else set(encoded.split(","))
+            if not got <= set(wanted) or any(entry.count("|") != 3 for entry in set(wanted) - got):
+                raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
+            rows["partial"] = True
+        return {KEY: {"map": area, "epoch": visit, **rows}}
     if ((role, area, visit, status, count) != ("hosting", fields[2], "-", "captured", "-")
             or lines[1] != [HEADER, str(len(lines) - 2)]):
         raise RuntimeError("The host journal receipt did not verify the requested world")
-    return {KEY: {"map": area, "rows": _rows(lines[2:])}}
+    return {KEY: {"map": area, **_rows(lines[2:])}}
+
+
+def valid_body(body):
+    return (isinstance(body, bytes) and 1 < len(body) <= BODY_LIMIT and body.isascii() and body.endswith(b"\n")
+            and b"\n" not in body[:-1] and b"\r" not in body and b"\0" not in body)
 
 
 class HostView:
@@ -179,14 +214,26 @@ class GuestView:
                        or type(steps[1]) is not int or not 0 < steps[1] <= 2_147_483_647
                        for name, steps in rows.items())):
             return
-        payload = _encode(rows)
+        templates = frame.get("templates", {})
+        if (not isinstance(templates, dict) or not templates.keys() <= rows.keys()
+                or any(not _table_path(path) for path in templates.values())):
+            return
+        payload = _encode(rows, templates)
         if self.applied == payload or time.monotonic() < self.retry_at:
             return
         try:
-            await client.bridge.command(PROJECT, visit, area, payload, timeout=1)
+            if len(payload) > 1024:
+                reply = await client.bridge.command(PROJECT, visit, area, "body", timeout=1,
+                                                    catalog_body=(payload + "\n").encode("ascii"))
+            else:
+                reply = await client.bridge.command(PROJECT, visit, area, payload, timeout=1)
         except (OSError, RuntimeError) as error:
             self.retry_at = time.monotonic() + 1
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
         if client.stock_interaction_scope() == scope:
-            self.applied = payload
+            report = reply.get(KEY) if isinstance(reply, dict) else None
+            if isinstance(report, dict) and report.get("partial") is True:
+                self.retry_at = time.monotonic() + 1
+            else:
+                self.applied = payload

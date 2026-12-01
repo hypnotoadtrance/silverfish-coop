@@ -180,6 +180,14 @@ namespace
             return true;
         }
 
+        bool same_display(const void* first, const void* second) const
+        {
+            return valid_details(first) && valid_details(second) && std::ranges::all_of(display, [&](auto* field) {
+                return field->Identical(field->template ContainerPtrToValuePtr<void>(first),
+                    field->template ContainerPtrToValuePtr<void>(second));
+            });
+        }
+
         void write_display(void* destination, const void* source, int current, int objective_step) const
         {
             for (auto* property : display)
@@ -204,6 +212,7 @@ namespace
     {
         std::string id;
         int step{}, final{};
+        std::string table;
         bool operator==(const Row&) const = default;
     };
 
@@ -211,7 +220,7 @@ namespace
     {
         Row row;
         U::FName key;
-        const void* stock;
+        const void* definition;
     };
 
     struct ProjectionState
@@ -232,6 +241,57 @@ namespace
     {
         return !id.empty() && id.size() <= 96 && (alnum(id.front()) || id.front() == '_') &&
             std::ranges::all_of(id, [](char byte) { return alnum(byte) || byte == '_' || byte == '-' || byte == '.'; });
+    }
+
+    bool valid_table_path(std::string_view path)
+    {
+        if (path.size() > journal::table_path_limit) return false;
+        const auto dot = path.find('.');
+        if (dot == path.npos || !silverfish::world_path::package(path.substr(0, dot))) return false;
+        const auto asset = path.substr(dot + 1);
+        return !asset.empty() && std::ranges::all_of(asset, [](char byte) { return alnum(byte) || byte == '_'; });
+    }
+
+    U::UDataTable* mounted_table(const QuestMap& quests, std::string_view path)
+    {
+        auto* table = find<U::UDataTable>(RC::to_wstring(path).c_str());
+        return live(table) && table->GetRowStruct().Get() == quests.type &&
+            RC::to_utf8_string(table->GetPathName()) == path ? table : nullptr;
+    }
+
+    struct LoadedQuestTable
+    {
+        U::UDataTable* table;
+        std::string path;
+    };
+
+    std::vector<LoadedQuestTable> mounted_quest_tables(const QuestMap& quests, U::UDataTable* stock)
+    {
+        std::vector<LoadedQuestTable> result;
+        auto* type = find<U::UClass>(STR("/Script/Engine.DataTable"));
+        if (!type || !U::FUObjectHashTables::IsAvailable()) return result;
+        U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(type, [&](U::UObjectBase* candidate) {
+            auto* table = static_cast<U::UDataTable*>(candidate);
+            if (table == stock || !live(table) || table->GetRowStruct().Get() != quests.type) return;
+            auto path = RC::to_utf8_string(table->GetPathName());
+            if (valid_table_path(path) && result.size() <= journal::row_limit) result.push_back({table, std::move(path)});
+        });
+        if (result.size() > journal::row_limit) result.clear();
+        return result;
+    }
+
+    std::string mounted_source(const QuestMap& quests, std::span<const LoadedQuestTable> tables,
+        U::FName key, const void* active)
+    {
+        std::string result;
+        for (const auto& source : tables)
+        {
+            const auto* row = source.table->FindRowUnchecked(key);
+            if (!row || !quests.same_display(row, active)) continue;
+            if (!result.empty()) return {};
+            result = source.path;
+        }
+        return result;
     }
 
     std::string wire_id(const U::FName& key)
@@ -265,15 +325,22 @@ namespace
         const auto step_end = name_end == text.npos ? text.npos : text.find('|', name_end + 1);
         if (step_end == text.npos || !valid_id(text.substr(0, name_end))) return {};
         const auto step = number(text.substr(name_end + 1, step_end - name_end - 1));
-        const auto final = number(text.substr(step_end + 1));
-        if (!step || !final || *final < 0) return {};
-        return Row{std::string{text.substr(0, name_end)}, *step, *final};
+        const auto table_start = text.find('|', step_end + 1);
+        const auto final = number(text.substr(step_end + 1,
+            table_start == text.npos ? text.npos : table_start - step_end - 1));
+        const auto table = table_start == text.npos ? std::string_view{} : text.substr(table_start + 1);
+        if (!step || !final || *final <= 0 || (table_start != text.npos && !valid_table_path(table))) return {};
+        return Row{std::string{text.substr(0, name_end)}, *step, *final, std::string{table}};
     }
 
     void append_rows(std::string& data, std::span<const Row> rows)
     {
         for (const auto& row : rows)
-            data.append(std::format("native-stock-quest-row\t{}\t{}\t{}\n", row.id, row.step, row.final));
+        {
+            data.append(std::format("native-stock-quest-row\t{}\t{}\t{}", row.id, row.step, row.final));
+            if (!row.table.empty()) data.append("\t").append(row.table);
+            data.push_back('\n');
+        }
     }
 
     bool current_save(U::UWorld* world, U::AActor* pawn, U::UObject* controller, U::UObject* save)
@@ -306,18 +373,16 @@ namespace
 
 #include "stock_quest_photo.inc"
 
-    std::optional<std::vector<Row>> collect(U::UObject* save, const QuestMap& quests, U::UDataTable* table,
-        bool resolve_tracked)
+    std::optional<std::vector<Row>> collect(U::UObject* save, QuestMap& quests, U::UDataTable* table)
     {
         NameMap flags;
         U::FIntProperty* flag_value{};
-        if (resolve_tracked)
-        {
-            auto* property = field<U::FMapProperty>(save, STR("Flags"));
-            flag_value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
-            if (!flag_value || flag_value->GetSize() != sizeof(int) ||
-                !flags.bind(save, STR("Flags"), flag_value, flag_limit)) return {};
-        }
+        auto* property = field<U::FMapProperty>(save, STR("Flags"));
+        flag_value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+        if (!flag_value || flag_value->GetSize() != sizeof(int) ||
+            !flags.bind(save, STR("Flags"), flag_value, flag_limit)) return {};
+
+        std::optional<std::vector<LoadedQuestTable>> mounted;
         const auto* rows = quests.entries.data(save);
         std::vector<Row> result;
         for (int index = 0; index < rows->GetMaxIndex(); ++index)
@@ -327,12 +392,19 @@ namespace
             const auto key = quests.entries.key->GetPropertyValue(entry);
             auto id = wire_id(key);
             if (id.empty()) continue;
-            if (!table->FindRowUnchecked(key)) continue;
             const auto* data = quests.row->ContainerPtrToValuePtr<void>(entry);
+            std::string source;
+            if (!table->FindRowUnchecked(key))
+            {
+                if (!mounted)
+                    mounted = quests.bind_display() ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
+                source = mounted_source(quests, *mounted, key, data);
+                if (source.empty()) continue;
+            }
             const auto final = quests.final->GetPropertyValueInContainer(data);
-            if (final < 0) return {};
+            if (final <= 0) continue;
             auto step = quests.step->GetPropertyValueInContainer(data);
-            if (resolve_tracked && step > 0)
+            if (step > 0)
             {
                 const auto flag = quests.track->GetPropertyValueInContainer(data);
                 if (!flag.IsNone())
@@ -340,7 +412,7 @@ namespace
                         step = flag_value->GetPropertyValue(value);
             }
             if (result.size() == journal::row_limit) return {};
-            result.push_back({std::move(id), step, final});
+            result.push_back({std::move(id), step, final, std::move(source)});
         }
         std::ranges::sort(result, {}, &Row::id);
         return result;
@@ -447,16 +519,25 @@ namespace
         if (!table) return {"native_quest_journal_stock_catalog_unavailable"};
 
         std::vector<RequestRow> requested;
+        std::vector<std::string> received;
         requested.reserve(rows.size());
+        received.reserve(rows.size());
         for (const auto text : rows)
         {
             auto value = parse(text);
-            const auto key = value ? known_name(value->id) : std::nullopt;
-            const auto* stock = key ? table->FindRowUnchecked(*key) : nullptr;
-            if (!value || !key || !stock || !quests.valid_details(stock) ||
-                std::ranges::any_of(requested, [key](const auto& row) { return row.key == *key; }))
+            if (!value || std::ranges::find(received, value->id) != received.end())
                 return {"native_quest_journal_invalid_payload"};
-            requested.push_back({std::move(*value), *key, stock});
+            received.push_back(value->id);
+
+            auto* source = value->table.empty() ? table : mounted_table(quests, value->table);
+            const auto key = known_name(value->id);
+            const auto* definition = source && key ? source->FindRowUnchecked(*key) : nullptr;
+            if (!definition || !quests.valid_details(definition))
+            {
+                if (!value->table.empty()) continue;
+                return {"native_quest_journal_invalid_payload"};
+            }
+            requested.push_back({std::move(*value), *key, definition});
         }
         std::ranges::sort(requested, {}, [](const RequestRow& row) -> const auto& { return row.row.id; });
 
@@ -464,14 +545,19 @@ namespace
         if (!prepared) return {"native_quest_journal_staging_unavailable"};
         auto* replacement = static_cast<U::FScriptMap*>(prepared.get());
         auto* current = quests.entries.data(save);
-        // Preserve local rows outside the stock catalog. Rebuild the qualified
-        // stock rows as display data only, matching the existing guest Journal.
+        // Preserve unrelated local rows. Retire mirrored rows for this save
+        // even if a table temporarily unloads or the host removes the quest.
         for (int index = 0; index < current->GetMaxIndex(); ++index)
         {
             if (!current->IsValidIndex(index)) continue;
             const auto* existing = current->GetData(index, quests.entries.layout);
             const auto key = quests.entries.key->GetPropertyValue(existing);
-            if (table->FindRowUnchecked(key) && !wire_id(key).empty()) continue;
+            const auto id = wire_id(key);
+            if (table->FindRowUnchecked(key) && !id.empty()) continue;
+            if (std::ranges::any_of(requested, [&](const auto& entry) { return entry.key == key; })) continue;
+            if (last.save.Get() == save && std::ranges::any_of(last.rows, [&](const auto& prior) {
+                    return !prior.table.empty() && prior.id == id;
+                })) continue;
             if (replacement->Num() + requested.size() >= sparse_limit)
                 return {"native_quest_journal_staging_limit"};
             auto* kept = quests.entries.add(replacement, key, quests.row);
@@ -484,7 +570,7 @@ namespace
         {
             auto* display = quests.entries.add(replacement, entry.key, quests.row);
             if (!display) return {"native_quest_journal_staging_unavailable"};
-            quests.write_display(display, entry.stock, entry.row.step, entry.row.final);
+            quests.write_display(display, entry.definition, entry.row.step, entry.row.final);
             expected.push_back(entry.row);
         }
         ProjectionState next{world, save, std::string{visit}, std::string{map}, std::move(expected)};
@@ -516,7 +602,7 @@ namespace
             silverfish::native_quest_rewards::update_scientist_guest_drives(world, save);
         }
         last = std::move(next);
-        return {"applied", last.rows.size()};
+        return {last.rows.size() == rows.size() ? "applied" : "partial", last.rows.size()};
     }
 }
 
@@ -639,7 +725,7 @@ std::string journal::canonical_rows(const census::Snapshot& host)
         QuestMap quests;
         if (!quests.bind(save)) return {};
         auto* table = stock_table(quests);
-        const auto rows = table ? collect(save, quests, table, true) : std::nullopt;
+        const auto rows = table ? collect(save, quests, table) : std::nullopt;
         if (!rows) return {};
         auto result = std::format("native-stock-quest-journal\t{}\n", rows->size());
         append_rows(result, *rows);
@@ -665,11 +751,16 @@ std::string journal::guest_rows(U::UWorld* world)
         auto* save = guest_save(world, last.visit, last.map);
         QuestMap quests;
         if (!save || save != last.save.Get() || !quests.bind(save)) return {};
-        auto* table = stock_table(quests);
-        const auto rows = table ? collect(save, quests, table, false) : std::nullopt;
-        if (!rows || *rows != last.rows) return {};
-        auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n", last.visit, rows->size());
-        append_rows(result, *rows);
+        auto* current = quests.entries.data(save);
+        for (const auto& expected : last.rows)
+        {
+            const auto key = known_name(expected.id);
+            const auto* value = key ? quests.entries.find_value(current, *key) : nullptr;
+            if (!value || quests.step->GetPropertyValueInContainer(value) != expected.step ||
+                quests.final->GetPropertyValueInContainer(value) != expected.final) return {};
+        }
+        auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n", last.visit, last.rows.size());
+        append_rows(result, last.rows);
         return result;
     }
     catch (const std::exception&) { return {}; }
@@ -679,7 +770,12 @@ std::string journal::guest_rows(U::UWorld* world)
 
 void journal::clear(U::UWorld* world)
 {
-    if (U::IsInGameThreadRaw() && (!world || last.world.Get() == world)) last = {};
+    if (U::IsInGameThreadRaw() && (!world || last.world.Get() == world))
+    {
+        last.world.Reset();
+        last.visit.clear();
+        last.map.clear();
+    }
     if (U::IsInGameThreadRaw() && (!world || photo_guest.world.Get() == world)) photo_guest = {};
     if (U::IsInGameThreadRaw() && !world) photo_host = {};
 }

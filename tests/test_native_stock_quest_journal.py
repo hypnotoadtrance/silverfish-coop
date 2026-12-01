@@ -36,9 +36,9 @@ def captured(*records):
                 (journal.HEADER, str(len(records))), *records)
 
 
-def projected(*records, area=OBSERVATORY, visit=VISIT, nonce=NONCE):
+def projected(*records, area=OBSERVATORY, visit=VISIT, nonce=NONCE, status="applied"):
     count = str(len(records))
-    return wire((journal.REPLY, "1", nonce, "connected", area, visit, "accepted", "applied", count),
+    return wire((journal.REPLY, "1", nonce, "connected", area, visit, "accepted", status, count),
                 (journal.HEADER + "-guest", visit, count), *records)
 
 
@@ -84,6 +84,47 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
                 journal.parse_reply(raw, fields)
+
+    def test_mounted_template_receipt_can_omit_only_unavailable_mounted_rows(self):
+        template = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        mounted = (journal.ROW, "CustomContact", "2", "4", template)
+        host = journal.parse_reply(captured(*QUESTS, mounted), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        self.assertEqual(host["templates"], {"CustomContact": template})
+        body = (journal._encode(host["rows"], host["templates"]) + "\n").encode("ascii")
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, "body")
+        full = journal.parse_reply(projected(*QUESTS, mounted), fields, body)[journal.KEY]
+        self.assertEqual(full, {**host, "epoch": VISIT})
+        partial = journal.parse_reply(projected(*QUESTS, status="partial"), fields, body)[journal.KEY]
+        self.assertEqual(partial, {"map": OBSERVATORY, "epoch": VISIT, "partial": True,
+                          "rows": {"Jmr_CrossRoads": [1, 3], "Clt_StolenBag": [-10, 2]}})
+        for records in ((QUESTS[0],), (QUESTS[0], (*mounted[:-1], template + "Other"))):
+            with self.subTest(records=records), self.assertRaisesRegex(RuntimeError, "partial readback"):
+                journal.parse_reply(projected(*records, status="partial"), fields, body)
+        for malformed in (None, body[:-1], b"\xff\n", b"\x00\n", b"\n\n"):
+            with self.subTest(body=malformed), self.assertRaisesRegex(RuntimeError, "valid request body"):
+                journal.parse_reply(projected(*QUESTS, mounted), fields, malformed)
+
+    async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
+        rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
+        templates = {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests" for name in rows}
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": rows, "templates": templates}
+        client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
+                                 gameplay_seen=10., gameplay={"host_world": {journal.KEY: frame}},
+                                 bridge=Mock(command=AsyncMock(side_effect=[{journal.KEY: {"partial": True}}, {}])),
+                                 control=Mock())
+        view = journal.GuestView()
+        payload = journal._encode(rows, templates)
+        self.assertGreater(len(payload), 1024)
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await view.refresh(client)
+            await view.refresh(client)
+        self.assertIsNone(view.applied)
+        with patch.object(journal.time, "monotonic", return_value=11.2):
+            await view.refresh(client)
+        self.assertEqual(view.applied, payload)
+        expected = call(journal.PROJECT, VISIT, OBSERVATORY, "body", timeout=1,
+                        catalog_body=(payload + "\n").encode("ascii"))
+        self.assertEqual(client.bridge.command.await_args_list, [expected, expected])
 
     async def test_guest_applies_once_per_current_visit_and_ignores_stale_host_frame(self):
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [1, 3]}}
