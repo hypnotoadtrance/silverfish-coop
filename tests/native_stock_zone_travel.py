@@ -884,6 +884,19 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
                 return pose
             return None
 
+        quest = native_flood_jammer.CROSSROADS_JAMMER.quest
+
+        def journal_row():
+            frame = worker.stock_quest_journal.frame(CROSSROADS, identity["visit"])
+            return frame["rows"].get(quest) if frame else None
+
+        board_path = shared / "b-stock-board-completed.json"
+        turned_in_before = board_path.is_file() and runtime.read_json(board_path).get("quest") == quest
+        completed_steps = (native_board_contract.COMPLETE,) if turned_in_before else (2, -7)
+        if turned_in_before:
+            await wait_for(lambda: (prior := journal_row()) and prior[0] == native_board_contract.COMPLETE,
+                           "the already redeemed jammer in the host's journal", timeout=8)
+
         pose = await wait_for(observed_state, "the host's exact stock Crossroads jammer", timeout=10)
         assert pose.startswith("pose,1,") and await fixture.action(211, "view") == b"stock-jammer-intact", pose
         runtime.write_json(host_proof, {**identity, "state": pose})
@@ -905,12 +918,9 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
         fired = {"contact": defeated, "rounds": rounds, "payload_sha256": ready}
         runtime.write_json(host_proof, {**identity, "state": pose, **fired})
 
-        def journal_row():
-            frame = worker.stock_quest_journal.frame(CROSSROADS, identity["visit"])
-            row = frame["rows"].get(native_flood_jammer.CROSSROADS_JAMMER.quest) if frame else None
-            return row if row and row[0] in (2, -7) else None
-        step, final = await wait_for(journal_row, "the host's completed stock jammer journal", timeout=6)
-        journal = f"{native_flood_jammer.CROSSROADS_JAMMER.quest}|{step}|{final}"
+        step, final = await wait_for(lambda: (row := journal_row()) and row[0] in completed_steps and row,
+                                     "the expected stock jammer journal step after the shot", timeout=6)
+        journal = f"{quest}|{step}|{final}"
         runtime.write_json(shared / "b-stock-jammer-journal.json", {**identity, "row": journal})
         result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
         assert result["verified"] and result["state"] == "hidden" and result["journal"] == journal, result
