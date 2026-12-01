@@ -103,14 +103,13 @@ namespace
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
-        auto argument = std::string_view{request.pawn};
-        const bool sliding = argument.starts_with("slide|");
-        if (sliding) argument.remove_prefix(6);
-        const auto map = sliding ? sliding_door_map : stock_door_map;
-        if (session::world_package(world) != map || !bool_field(pawn, STR("Dead"), false))
+        const auto map = session::world_package(world);
+        const bool sliding = map == sliding_door_map;
+        if ((!sliding && map != stock_door_map) || !bool_field(pawn, STR("Dead"), false))
             return "door_fixture_wrong_stock_world";
         const silverfish::native_stock_door::Seat stock{
             world, seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
+        auto argument = std::string_view{request.pawn};
         const bool streamed = argument.starts_with("stream-");
         if (streamed && sliding) return "door_fixture_wrong_stock_world";
         if (streamed) argument.remove_prefix(7);

@@ -123,7 +123,7 @@ async def slide_sample(fixture, opens):
     try:
         async with asyncio.timeout(9):
             while True:
-                result = await fixture.action(7, "slide|")
+                result = await fixture.action(7)
                 fields = result.split(b"\t")
                 if len(fields) == 13 and fields[:3] == [b"door", b"1" if opens else b"0", b"0" if opens else b"1"]:
                     pose = hinge_sample(b"\t".join(fields[:10]), opens)
@@ -166,7 +166,7 @@ async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
                     stage = f"{step}-stage-{approach}"
                     if host_pawn:
                         pawn = host_pawn if actor == "b" else identity["pawn"]
-                        reply = await fixture.action(approach, f"slide|{pawn}")
+                        reply = await fixture.action(approach, pawn)
                         ready = reply == APPROACH
                         record(stage, ready=ready, reply=reply.decode("utf-8"))
                     else:
@@ -176,7 +176,7 @@ async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
                     press = f"{stage}-pressed"
                     if side == actor:
                         for _ in range(12):
-                            reply = await fixture.action(6, "slide|")
+                            reply = await fixture.action(6)
                             if reply not in RETRY:
                                 break
                             await asyncio.sleep(.1)
@@ -190,7 +190,7 @@ async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
                 await agree(step, state, baseline)
     finally:
         if host_pawn:
-            restored = await fixture.action(7, "slide|restore")
+            restored = await fixture.action(7, "restore")
             assert restored == b"door_fixture_stream_restored", restored
 
 
