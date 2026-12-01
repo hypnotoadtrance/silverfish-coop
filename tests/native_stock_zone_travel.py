@@ -4489,8 +4489,15 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 await run_optional(shared, guest, "b", prove_host_downed_travel_source(
                     shared, fixture, engine, host, guest, pawn, checkpoint, identity["scope"]),
                     name="downed-travel-source", area=OBSERVATORY, timeout=55)
-            actual = await fixture.action(4, pawn)
-            assert actual == b"stock_overlap_entered", (route, 4, actual)
+            sweep = index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF") == "1"
+            if sweep:
+                for step, expected in ((198, b"stock_wall_party_separated"), (199, b"stock_wall_blocked_separated_host"),
+                                       (2, b"stock_approach_positioned")):
+                    actual = await fixture.action(step, pawn)
+                    assert actual == expected, (route, step, actual)
+            crossing = 200 if sweep else 4
+            actual = await fixture.action(crossing, pawn)
+            assert actual == b"stock_overlap_entered", (route, crossing, actual)
             event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
             assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0
             result = event["result"]

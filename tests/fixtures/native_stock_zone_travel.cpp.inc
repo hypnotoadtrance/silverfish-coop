@@ -215,6 +215,43 @@ namespace
         auto* pawn = step == 2 ? guest : local;
         auto original = pawn->K2_GetActorLocation();
         const auto facing = pawn->K2_GetActorRotation();
+        const auto wall_square = [](U::FVector first, U::FVector second) {
+            const auto dx = first.X() - second.X(), dy = first.Y() - second.Y(), dz = first.Z() - second.Z();
+            return dx * dx + dy * dy + dz * dz;
+        };
+        if (step == 198)
+        {
+            // Move the exact admitted guest away on the playable side, leaving the host at
+            // the normal approach point. The next request lets the same engine tick arm the wall.
+            auto at = local->K2_GetActorLocation();
+            const auto retreat = point(depth + 2250., lateral, at.GetZ());
+            if (!guest->K2_TeleportTo(retreat, guest->K2_GetActorRotation()))
+                return "zone_fixture_wall_retreat_unavailable";
+            const auto distance = wall_square(guest->K2_GetActorLocation(), at);
+            if (distance <= 1500. * 1500.)
+                return "zone_fixture_wall_party_not_separated";
+            force_update(guest);
+            return "stock_wall_party_separated";
+        }
+        if (step == 199 || step == 200)
+        {
+            const bool expect_block = step == 199;
+            const auto distance = wall_square(guest->K2_GetActorLocation(), original);
+            if ((distance > 1500. * 1500.) != expect_block)
+                return "zone_fixture_wall_party_distance_mismatch";
+            const auto target = point(std::max(0., depth - 135.), lateral, original.GetZ());
+            U::FHitResult hit{};
+            local->K2_SetActorLocation(target, true, hit, false);
+            const bool inside = zone_fixture_overlap(box, local) == true;
+            const auto gap = wall_square(local->K2_GetActorLocation(), target);
+            if (!expect_block)
+                return inside && gap < 1. ? "stock_overlap_entered" : "zone_fixture_wall_refused_group";
+            if (inside || gap < 1.)
+                return "zone_fixture_wall_separated_host_crossed";
+            if (!local->K2_TeleportTo(original, facing) || zone_fixture_overlap(box, local) != false)
+                return "zone_fixture_wall_approach_restore_failed";
+            return "stock_wall_blocked_separated_host";
+        }
         if (step == 4)
         {
             const auto target = point(std::max(0., depth - 135.), lateral, original.GetZ());
@@ -2142,6 +2179,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     const char* token, unsigned action, const char* pawn)
 {
     bool action_enabled = action >= 1 && action <= 4;
+    action_enabled |= action >= 198 && action <= 200;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
     action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
 #endif
@@ -2202,7 +2240,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
         enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"))
         pawn_name.remove_prefix(streamed_approach.size());
 #endif
-    if (((action >= 2 && action <= 5) || action == 8 || action == 10 || action == 11 || action == 187) &&
+    if (((action >= 2 && action <= 5) || action == 8 || action == 10 || action == 11 || action == 187 ||
+          (action >= 198 && action <= 200)) &&
         !pawn_name.starts_with("Player_FP_C "))
         return 0;
     std::lock_guard lock(zone_fixture_mutex);

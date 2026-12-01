@@ -1,0 +1,267 @@
+    namespace wall_engine = silverfish::weather_reflection;
+    constexpr double wall_approach_distance = 480.0;
+    constexpr double wall_notice_distance = 220.0;
+    constexpr auto wall_box_class = STR("/Script/Engine.BoxComponent");
+    constexpr auto wall_extent_path = STR("/Script/Engine.BoxComponent:GetScaledBoxExtent");
+    constexpr auto wall_location_path = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+    constexpr auto wall_rotation_path = STR("/Script/Engine.SceneComponent:K2_GetComponentRotation");
+    constexpr auto wall_vector = STR("/Script/CoreUObject.Vector");
+    constexpr auto wall_rotator = STR("/Script/CoreUObject.Rotator");
+
+    struct ResidentWall
+    {
+        Unreal::FWeakObjectPtr source, box, blocker, ignored_capsule;
+        Point center, extent;
+        std::array<Point, 3> axes;
+
+        double distance_to(const Point& at) const
+        {
+            const auto offset = at - center;
+            const std::array limits{extent.x, extent.y, extent.z};
+            double squared{};
+            for (std::size_t i = 0; i < axes.size(); ++i)
+            {
+                const auto outside = std::max(0.0, std::abs(offset.dot(axes[i])) - limits[i]);
+                squared += outside * outside;
+            }
+            return std::sqrt(squared);
+        }
+    };
+
+    struct ResidentWalls
+    {
+        Unreal::FWeakObjectPtr world, pawn, popup;
+        Clock::time_point scan_at{}, notice_at{};
+        std::vector<ResidentWall> walls;
+    };
+    thread_local ResidentWalls resident_walls;
+
+    std::optional<Point> wall_transform_part(Unreal::UObject* component, const Unreal::TCHAR* method,
+                                             const Unreal::TCHAR* type = wall_vector)
+    {
+        static_assert(sizeof(Point) == 3 * sizeof(double));
+        wall_engine::Call call{component, method, 1, sizeof(Point)};
+        auto* field = call.param<Unreal::FStructProperty>(STR("ReturnValue"), 0, sizeof(Point), true);
+        if (!field || field->GetStruct().Get() != wall_engine::find<Unreal::UScriptStruct>(type)) return {};
+        call.invoke(component);
+        Point out;
+        std::memcpy(&out, call.data.data(), sizeof(out));
+        return out.finite() ? std::optional{out} : std::nullopt;
+    }
+
+    bool ignore_exit_wall(Unreal::UObject* capsule, Unreal::UObject* blocker, bool ignore)
+    {
+        if (!live_object(capsule) || !live_object(blocker)) return false;
+        wall_engine::Call call{capsule, STR("/Script/Engine.PrimitiveComponent:IgnoreActorWhenMoving"), 2, 9};
+        if (!call.object(STR("Actor"), 0, STR("/Script/Engine.Actor")) ||
+            !call.set_bool(STR("bShouldIgnore"), sizeof(void*), ignore)) return false;
+        call.copy_at(0, blocker);
+        call.invoke(capsule);
+        return true;
+    }
+
+    void release_wall(ResidentWall& wall)
+    {
+        auto* actor = static_cast<Unreal::AActor*>(wall.blocker.Get());
+        if (!live_actor_for_wall(actor)) return;
+        ignore_exit_wall(wall.ignored_capsule.Get(), actor, false);
+        actor->SetActorEnableCollision(false);
+        actor->K2_DestroyActor();
+    }
+
+    void clear_resident_walls()
+    {
+        for (auto& wall : resident_walls.walls) release_wall(wall);
+        silverfish::stock_alert::remove(resident_walls.popup.Get());
+        resident_walls = {};
+    }
+
+    bool configure_wall_collision(Unreal::AActor* actor, Unreal::UObject* box, const Point& extent)
+    {
+        using Byte = Unreal::FByteProperty;
+        wall_engine::Call resize{box, STR("/Script/Engine.BoxComponent:SetBoxExtent"), 2, 25};
+        wall_engine::Call channel{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionObjectType"), 1, 1};
+        wall_engine::Call responses{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionResponseToAllChannels"), 1, 1};
+        wall_engine::Call pawn{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel"), 2, 2};
+        wall_engine::Call overlaps{box, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1, 1};
+        wall_engine::Call enable{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        wall_engine::Call read_mode{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        wall_engine::Call read_pawn{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel"), 2, 2};
+        auto* mode = read_mode.param<Byte>(STR("ReturnValue"), 0, 1, true);
+        auto* response = read_pawn.param<Byte>(STR("ReturnValue"), 1, 1, true);
+        if (!resize.structure(STR("InBoxExtent"), 0, sizeof(Point), wall_vector) ||
+            !resize.set_bool(STR("bUpdateOverlaps"), sizeof(Point), false) ||
+            !channel.param<Byte>(STR("Channel"), 0, 1) || !responses.param<Byte>(STR("NewResponse"), 0, 1) ||
+            !pawn.param<Byte>(STR("Channel"), 0, 1) || !pawn.param<Byte>(STR("NewResponse"), 1, 1) ||
+            !overlaps.set_bool(STR("bInGenerateOverlapEvents"), 0, false) ||
+            !enable.param<Byte>(STR("NewType"), 0, 1) || !mode || !response ||
+            !read_pawn.param<Byte>(STR("Channel"), 0, 1)) return false;
+        constexpr std::uint8_t pawn_channel = 2, block = 2, query_only = 1;
+        resize.copy_at(0, extent);
+        pawn.copy_at(0, pawn_channel);
+        pawn.copy_at(1, block);
+        enable.copy_at(0, query_only);
+        read_pawn.copy_at(0, pawn_channel);
+        resize.invoke(box);
+        channel.invoke(box);   // WorldStatic
+        responses.invoke(box); // Ignore
+        pawn.invoke(box);
+        overlaps.invoke(box);
+        enable.invoke(box);
+        actor->SetActorEnableCollision(true);
+        read_mode.invoke(box);
+        read_pawn.invoke(box);
+        return mode->GetPropertyValueInContainer(read_mode.data.data()) == query_only &&
+            response->GetPropertyValueInContainer(read_pawn.data.data()) == block;
+    }
+
+    Unreal::AActor* spawn_exit_wall(Unreal::UWorld* world, ResidentWall& wall, const Point& rotation)
+    {
+        auto* type = wall_engine::find<Unreal::UClass>(STR("/Script/Engine.TriggerBox"));
+        if (!type) return nullptr;
+        const Unreal::FVector at{wall.center.x, wall.center.y, wall.center.z};
+        const Unreal::FRotator angles{rotation.x, rotation.y, rotation.z};
+        auto* actor = world->SpawnActor(type, &at, &angles);
+        if (!live_actor_for_wall(actor)) return nullptr;
+        actor->SetActorEnableCollision(false);
+        auto* box = wall_engine::object_field(actor, STR("RootComponent"));
+        if (actor->GetClassPrivate() == type && actor->GetWorld() == world &&
+            wall_engine::flag(actor, STR("bReplicates")) == false &&
+            wall_engine::exact(box, wall_box_class) && box == wall_engine::object_field(actor, STR("CollisionComponent")) &&
+            wall_engine::owner(box) == actor && configure_wall_collision(actor, box, wall.extent))
+        {
+            const auto center = wall_transform_part(box, wall_location_path);
+            const auto extent = wall_transform_part(box, wall_extent_path);
+            constexpr double tolerance_squared = .01;
+            if (center && extent && (*center - wall.center).dot(*center - wall.center) < tolerance_squared &&
+                (*extent - wall.extent).dot(*extent - wall.extent) < tolerance_squared)
+            {
+                actor->SetActorHiddenInGame(true);
+                if (actor->GetActorEnableCollision()) return actor;
+            }
+        }
+        actor->SetActorEnableCollision(false);
+        actor->K2_DestroyActor();
+        return nullptr;
+    }
+
+    void discover_resident_walls(Unreal::UWorld* world, const Point& at)
+    {
+        std::erase_if(resident_walls.walls, [world](auto& wall) {
+            auto* source = wall.source.Get();
+            if (live_actor_for_wall(source) && active_exit_level(source, world) &&
+                wall_engine::object_field(source, STR("Box")) == wall.box.Get() &&
+                live_actor_for_wall(wall.blocker.Get())) return false;
+            release_wall(wall);
+            return true;
+        });
+        std::vector<Unreal::AActor*> actors;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, scope.exit_class, actors);
+        constexpr std::size_t candidate_limit = 128;
+        constexpr double discovery_distance = 1800.0;
+        for (auto* actor : std::span{actors}.first(std::min(actors.size(), candidate_limit)))
+        {
+            if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision() ||
+                !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+                std::ranges::any_of(resident_walls.walls, [actor](const auto& wall) { return wall.source.Get() == actor; })) continue;
+            auto* parent = field<Unreal::FWeakObjectProperty>(actor, STR("ParentComponent"));
+            if (parent && parent->GetPropertyValueInContainer(actor).Get()) continue;
+            auto* box = wall_engine::object_field(actor, STR("Box"));
+            if (!wall_engine::exact(box, wall_box_class) || wall_engine::owner(box) != actor ||
+                wall_engine::flag(box, STR("bGenerateOverlapEvents")) != true) continue;
+            const auto center = wall_transform_part(box, wall_location_path);
+            const auto extent = wall_transform_part(box, wall_extent_path);
+            if (!center || !extent || std::min({extent->x, extent->y, extent->z}) < 1 ||
+                std::max({extent->x, extent->y, extent->z}) > 10000) continue;
+            const auto offset = at - *center;
+            const double reach = std::hypot(extent->x, extent->y, extent->z) + discovery_distance;
+            if (offset.dot(offset) > reach * reach) continue;
+            const auto* route = expanded_route(scope, actor);
+            if (route ? !is_expanded_exit(scope, actor, world, *route) || !matches_expanded_exit(actor, *route)
+                      : !discover_exit(actor, box, world)) continue;
+            const auto turns = wall_transform_part(box, wall_rotation_path, wall_rotator);
+            const auto x = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
+            const auto y = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetRightVector"));
+            const auto z = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetUpVector"));
+            if (!turns || !x || !y || !z) continue;
+            ResidentWall wall{actor, box, {}, {}, *center, *extent, {*x, *y, *z}};
+            if (auto* blocker = spawn_exit_wall(world, wall, *turns))
+            {
+                wall.blocker = blocker;
+                resident_walls.walls.push_back(std::move(wall));
+            }
+        }
+    }
+
+    void observe_resident_walls(Unreal::UWorld* world, Unreal::UObject* pawn)
+    {
+        if (!world || !live_object(pawn) || !scope.exit_class || scope.authored_world.empty() ||
+            scope.countdown || scope.scripted_dream || scope.world.Get() != world || scope.local.Get() != pawn ||
+            scope.resident_id.empty() || !owns_local_pawn(scope, pawn))
+        {
+            clear_resident_walls();
+            return;
+        }
+        if (resident_walls.world.Get() != world || resident_walls.pawn.Get() != pawn)
+        {
+            clear_resident_walls();
+            resident_walls.world = world;
+            resident_walls.pawn = pawn;
+        }
+        const auto now = Clock::now();
+        const auto position = actor_position(pawn);
+        if (!position.finite()) return;
+        if (now >= resident_walls.scan_at)
+        {
+            resident_walls.scan_at = now + std::chrono::milliseconds(600);
+            discover_resident_walls(world, position);
+        }
+        if (!scope.host || resident_walls.walls.empty()) return;
+
+        auto* capsule = wall_engine::object_field(pawn, STR("CapsuleComponent"));
+        ResidentWall* nearest{};
+        double distance = wall_approach_distance;
+        for (auto& wall : resident_walls.walls)
+        {
+            const auto gap = wall.distance_to(position);
+            if (gap >= distance) continue;
+            nearest = &wall;
+            distance = gap;
+        }
+        const bool host_ready = nearest && host_is_ready(pawn);
+        const bool together = host_ready && allows_distance_from(scope, position);
+        auto* source = nearest ? nearest->source.Get() : nullptr;
+        const bool crossing = nearest && scope.crossing.ticket && scope.crossing.actor.Get() == source;
+        const bool allow = crossing || (host_ready && (together || approaching(source, position)));
+        for (auto& wall : resident_walls.walls)
+        {
+            auto* blocker = wall.blocker.Get();
+            auto* ignored = wall.ignored_capsule.Get();
+            auto* desired = allow && &wall == nearest ? capsule : nullptr;
+            if (ignored == desired) continue;
+            if (ignored && !ignore_exit_wall(ignored, blocker, false)) continue;
+            wall.ignored_capsule.Reset();
+            if (desired && ignore_exit_wall(desired, blocker, true)) wall.ignored_capsule = desired;
+        }
+        if (together && nearest->ignored_capsule.Get() == capsule && capsule)
+            scope.approach = {source, position, now + approach_ttl};
+        else if (!allow)
+            scope.approach = {};
+
+        if (host_ready && !allow && distance <= wall_notice_distance && now >= resident_walls.notice_at)
+        {
+            resident_walls.notice_at = now + std::chrono::seconds(4);
+            if (wall_engine::flag(scope.resident_controller.Get(), STR("Loading")) == false &&
+                !env_flag("SILVERFISH_COOP_HEADLESS"))
+            {
+                silverfish::stock_alert::remove(resident_walls.popup.Get());
+                resident_walls.popup = silverfish::stock_alert::show(pawn, STR("Move within 15 m of your teammates to travel."));
+            }
+        }
+        else if (!nearest || allow || distance > wall_notice_distance)
+        {
+            silverfish::stock_alert::remove(resident_walls.popup.Get());
+            resident_walls.popup.Reset();
+        }
+    }
+

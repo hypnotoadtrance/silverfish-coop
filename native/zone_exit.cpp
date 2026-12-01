@@ -7,6 +7,7 @@
 #include "session_observation.hpp"
 #include "world_path.hpp"
 #include "weather_reflection.hpp"
+#include "stock_alert.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1552,6 +1553,8 @@ namespace
         return tag && RC::StringViewType{*tag->GetPropertyValueInContainer(actor)} == route.entrance ? actor : nullptr;
     }
 
+#include "resident_zone_wall.inc"
+
     int lua_certify_authored_overlap_wall(const Lua& lua)
     {
         if (lua.get_stack_size() != 4 || !lua.is_integer(1) || !lua.is_integer(2) || !lua.is_string(3) ||
@@ -2355,7 +2358,12 @@ namespace silverfish::native_zone
         {
             if (!owns_local_pawn(scope, local)) return decline();
             scope.expires = Clock::now() + ttl;
-            if (!complete) return decline();
+            if (!complete)
+            {
+                decline();
+                observe_resident_walls(world, local);
+                return false;
+            }
             if (std::ranges::equal(scope.roster.players(), roster.guests,
                 [](const RemotePlayer& current, const Session::RosterMember& member) {
                     return current.pawn.Get() == member.pawn && current.controller.Get() == member.controller &&
@@ -2363,7 +2371,9 @@ namespace silverfish::native_zone
                 }))
             {
                 scope.accepting = !game_roster_failure(scope);
-                return scope.accepting || decline();
+                if (!scope.accepting) decline();
+                observe_resident_walls(world, local);
+                return scope.accepting;
             }
         }
         decline();
@@ -2385,7 +2395,9 @@ namespace silverfish::native_zone
                 next.roster.remotes[index] = {member.pawn, member.controller, member.connection};
             }
         }
-        return !configure_stock(next, world, current_generation, complete, complete) && complete;
+        if (configure_stock(next, world, current_generation, complete, complete)) return false;
+        observe_resident_walls(world, local);
+        return complete;
     }
 
     static bool configure_resident_guest(const Session::Snapshot& snapshot, std::string_view id)
@@ -2426,8 +2438,13 @@ namespace silverfish::native_zone
         if (!Unreal::IsInGameThreadRaw()) return {};
         auto* world = snapshot.world;
         const bool host = !snapshot.server_connection;
-        if (!host && !configure_resident_guest(snapshot, id) && !scope.resident_guest_visit.empty())
-            clear_scope();
+        if (!host)
+        {
+            if (configure_resident_guest(snapshot, id))
+                observe_resident_walls(world, scope.local.Get());
+            else if (!scope.resident_guest_visit.empty())
+                clear_scope();
+        }
 
         const bool supported = snapshot.map.starts_with("/Game/Classes/Maps/Dreams/") ||
             snapshot.map == "/Game/Classes/Maps/Maps_Dungeons/Exchange_01_P";
@@ -2552,6 +2569,11 @@ namespace silverfish::native_zone
     void clear_resident_host()
     {
         if (Unreal::IsInGameThreadRaw() && scope.host && !scope.resident_id.empty()) clear_scope();
+    }
+
+    void clear_resident_guest()
+    {
+        if (Unreal::IsInGameThreadRaw() && !scope.resident_guest_visit.empty()) clear_scope();
     }
 
     bool cooked_campaign_world(std::string_view package)
@@ -2723,6 +2745,7 @@ namespace silverfish::native_zone
         generation.fetch_add(1, std::memory_order_release);
         if (Unreal::IsInGameThreadRaw())
         {
+            clear_resident_walls();
             scope = {};
             authored_wall_storage = {};
             slate_party = {};

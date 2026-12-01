@@ -3370,6 +3370,7 @@ namespace
         }
         if (retiring)
         {
+            silverfish::native_zone::clear_resident_guest();
             pause::clear_guest();
             reputation::clear_guest();
             if (resident_party_enabled()) clear_resident_party();
@@ -3736,6 +3737,7 @@ namespace
         // Gameplay input belongs to the active visit, which can outlive an individual Pause offer.
         if (!stock_visit)
         {
+            silverfish::native_zone::clear_resident_guest();
             loot::clear_resident_runtime_crates(session::Seat::guest);
             resident_cash_popups.clear();
             clear_resident_tape_notice();

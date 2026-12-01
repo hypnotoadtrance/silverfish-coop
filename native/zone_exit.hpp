@@ -35,6 +35,7 @@ namespace silverfish::native_zone
     std::optional<ExitRequest> resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     bool release_resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     void clear_resident_host();
+    void clear_resident_guest();
 
     struct DreamGuard
     {
