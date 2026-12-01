@@ -53,6 +53,10 @@ class LocalCommandReplyUnavailable(RuntimeError):
     """The game could have executed the command before both replies were lost."""
 
 
+class LocalCommandInvalidPayload(ValueError):
+    """The worker rejected a command before submitting it to the game."""
+
+
 COMBAT_REPLY_WAIT = 0.75
 REPLY_RECOVERED = "bridge_reply_recovered"
 

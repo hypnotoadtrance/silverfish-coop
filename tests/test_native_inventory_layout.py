@@ -204,6 +204,40 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.native_checkpoint_unsafe)
         self.assertFalse(host.stopping)
 
+    async def test_layout_replays_a_bad_receipt_and_contains_a_preflight_rejection(self):
+        visit = layout.native_guest_inventory.Visit(SESSION, VISIT, AREA, OWNER, PAWN)
+        host = SimpleNamespace(
+            resident_native_host=True, last_seen=time.monotonic(), party={"wipe": None},
+            native_checkpoint_unsafe=False, stopping=False, transitioning=False,
+            control=SimpleNamespace(generation=SESSION, event=Mock()), zone_epoch=VISIT,
+            last_game={"state": "hosting", "map": AREA}, guest_lease_ids=lambda: {OWNER: "lease"},
+            native_recipients=lambda: {OWNER: {"connected": True, "pawn": PAWN}},
+            authenticated_guest=lambda _: ("guest", OWNER),
+        )
+        bridge = SimpleNamespace(local_bridge=object())
+        layouts = layout.HostLayouts()
+        first, second = layout.LayoutInput(SCOPE, 11, DELTA), layout.LayoutInput(SCOPE, 12, MOVE_BACK)
+        accepted = {"status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER}
+        answers = (layout.LayoutReceiptError("short reply"), accepted,
+                   layout.LocalCommandInvalidPayload("invalid bridge argument"), accepted)
+        self.assertEqual(layout.native_guest_inventory.HostSnapshots.visit(host, "guest", OWNER, SESSION, VISIT), visit)
+        with (patch.object(layout.native_inventory, "retain_guest_save", AsyncMock(return_value=True)),
+              patch.object(layout, "combat_command", AsyncMock(side_effect=answers)) as settle):
+            for request in (first, second):
+                operation = request.operation(NAMESPACE)
+                if request is second:
+                    with self.assertRaisesRegex(party.RuleError, "native_inventory_layout_invalid_request"):
+                        await layouts.apply(host, bridge, "guest", OWNER, operation, request.target)
+                    self.assertFalse(host.stopping)
+                    self.assertFalse(host.native_checkpoint_unsafe)
+                self.assertEqual(await layouts.apply(host, bridge, "guest", OWNER, operation, request.target), receipt(request))
+            self.assertEqual(settle.await_args_list[0], settle.await_args_list[1])
+            self.assertEqual(settle.await_count, 4)
+        host.control.event.assert_called_once_with("native_inventory_layout_receipt_retry", character_id=OWNER,
+                                                  operation_id=first.operation(NAMESPACE), reason="short reply")
+        self.assertFalse(host.stopping)
+        self.assertFalse(host.native_checkpoint_unsafe)
+
     def test_memory_input_router_keeps_personal_actions_ordered_and_separate_from_crates(self):
         bridge = runtime.Bridge(Path("."), None)
         crate = b"loot-crate-open\texact crate"
@@ -320,7 +354,10 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(game, host.last_game)
             host.pending_guest_saves[character] = pawn, {}
         host.queue_guest_save = Mock(side_effect=queue_save)
-        edit = layout.LayoutInput(SCOPE, 11, DELTA)
+        stack_data = "2829" * 240
+        split = f"pack|{FIRST},9,0,{AMMO_CLASS},{stack_data};{SECOND},0,1,{AMMO_CLASS},{stack_data}"
+        self.assertGreater(len(split), 1024)
+        edit = layout.LayoutInput(SCOPE, 11, split)
         commands = []
 
         async def command(payload, timeout, **kwargs):
@@ -330,7 +367,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(args, [PAWN, OWNER])
                 return (f"native-guest-save-retention-reply\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\taccepted\t"
                         "retained exact co-op guest inventory\n")
-            self.assertEqual(args, [PAWN, OWNER, DELTA, f"op:{edit.operation(NAMESPACE)}"])
+            self.assertEqual(args, [PAWN, OWNER, split, f"op:{edit.operation(NAMESPACE)}"])
             if len(commands) == 2:
                 raise TimeoutError
             return f"{layout.REPLY}\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\t{args[-1]}\talready-applied\n"
@@ -351,13 +388,14 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"ok": True, **receipt(edit, status="already-applied")})
         self.assertEqual(host.pending_guest_saves, {OWNER: (PAWN, {})})
         self.assertEqual(await dispatch(request), result)
-        conflict = dict(request, target=edit.target.replace(DELTA, MOVE_BACK))
+        conflict = dict(request, target=edit.target.replace(split, MOVE_BACK))
         self.assertEqual(await dispatch(conflict), {"ok": False, "error": "native_inventory_layout_sequence_conflict"})
         stale = dict(request, target=edit.target.replace(VISIT, "3" * 32))
         self.assertEqual(await dispatch(stale), {"ok": False, "error": "native_inventory_layout_host_unavailable"})
         self.assertEqual(len(commands), 3)
         self.assertEqual(commands[1], commands[2])
         self.assertFalse(host.native_checkpoint_unsafe)
+        self.assertFalse(host.stopping)
         host.queue_guest_save.assert_called_once()
         host.checkpoint_native.assert_not_awaited()
 

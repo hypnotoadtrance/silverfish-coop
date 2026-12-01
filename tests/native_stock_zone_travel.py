@@ -1162,13 +1162,20 @@ async def prove_guest_stash(shared, fixture, client, identity):
             break
     assert opened == b"stock_interact_pressed", opened
     try:
-        moved = await fixture.action(172, guid)
-        assert moved.split(b"\t")[:3] == [b"stock-stash-state", b"0", b"1"], moved
+        moved = await fixture.action(172, f"split|{guid}")
+        fields = moved.decode("ascii").split("\t")
+        assert len(fields) == 2 and fields[0] == "stock-stash-split" and re.fullmatch(r"[A-F0-9]{32}", fields[1]), moved
+        portion = fields[1]
+        item, local = await guest_reload_row(fixture, guid)
+        assert item == NINE_MM_BALL.item_path and "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=3" in local
+        stored = await fixture.action(173, portion)
+        assert stored.split(b"\t")[:3] == [b"stock-stash-state", b"0", b"1"], stored
         event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
                                              if row.get("event") == "native_inventory_layout_relayed"), None),
-                               "the guest private stash layout receipt", timeout=8)
-        runtime.write_json(shared / "a-stock-stash-moved.json",
-                           {**identity, "guid": guid, "sequence": event["sequence"], "operation": event["operation_id"]})
+                               "the guest split-to-stash receipt", timeout=8)
+        runtime.write_json(shared / "a-stock-stash-moved.json", {**identity, "guid": guid, "portion": portion,
+            "backpack_sha256": sha256(local.encode()).hexdigest(), "sequence": event["sequence"],
+            "operation": event["operation_id"]})
         acknowledged = await message(shared / "b-stock-stash-applied.json", match, timeout=9)
         from . import native_inventory_layout
 
@@ -1176,7 +1183,7 @@ async def prove_guest_stash(shared, fixture, client, identity):
         target = f"{identity['session']}@{identity['visit']}@{event['sequence']}@{acknowledged['delta']}"
         replay = await client.gameplay_action(native_inventory_layout.ACTION, operation, target)
         assert replay[native_inventory_layout.RESULT]["operation_id"] == operation, replay
-        assert await fixture.action(173, guid) == moved
+        assert await fixture.action(173, portion) == stored
         assert fingerprint(client.bridge.process.profile) == initial
     finally:
         assert await fixture.action(172, "close") == b"stock-stash-closed"
@@ -1194,28 +1201,45 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     assert await fixture.action(22, quick_slot_arguments(host, character, pawn, guid)) == b"stock_reload_reserve_seeded"
     seed = stock_reload_rows(await engine.bridge.capture_guest_inventory(*scope))[guid]
     assert seed[0] == "backpack", seed
-    runtime.write_json(shared / "b-stock-stash-staged.json", {**identity, "guid": guid})
-    for lane in range(4):
-        await message(shared / f"a-stock-stash-approach-{lane}.json", match, timeout=6)
-        positioned = await fixture.action(170, pawn)
-        assert positioned.startswith(b"stock-stash-approach\t"), positioned
-        runtime.write_json(shared / f"b-stock-stash-approach-{lane}.json", identity)
-        pressed = await message(shared / f"a-stock-stash-press-{lane}.json", match, timeout=6)
-        if pressed["opened"]:
-            break
-    else:
-        raise AssertionError("The stock Observatory stash did not open from any qualified approach")
-    moved = await message(shared / "a-stock-stash-moved.json", match, timeout=10)
+    command = engine.bridge.local_bridge.command
+    attempts = []
+
+    async def with_one_bad_receipt(payload, timeout, **kwargs):
+        reply = await command(payload, timeout, **kwargs)
+        fields = payload.split(b"\t", 5)
+        if (fields[1:2] == [b"native-resident-inventory-layout"] and fields[4].startswith(b"stash|")
+                and guid.encode("ascii") in fields[4]):
+            attempts.append((fields[4], fields[5], reply.split("\t")[-1].strip()))
+            if len(attempts) == 1:
+                return "truncated\n"
+        return reply
+
+    with patch.object(engine.bridge.local_bridge, "command", with_one_bad_receipt):
+        runtime.write_json(shared / "b-stock-stash-staged.json", {**identity, "guid": guid})
+        for lane in range(4):
+            await message(shared / f"a-stock-stash-approach-{lane}.json", match, timeout=6)
+            positioned = await fixture.action(170, pawn)
+            assert positioned.startswith(b"stock-stash-approach\t"), positioned
+            runtime.write_json(shared / f"b-stock-stash-approach-{lane}.json", identity)
+            pressed = await message(shared / f"a-stock-stash-press-{lane}.json", match, timeout=6)
+            if pressed["opened"]:
+                break
+        else:
+            raise AssertionError("The stock Observatory stash did not open from any qualified approach")
+        moved = await message(shared / "a-stock-stash-moved.json", match, timeout=12)
     _, sequence, operation, delta, _ = host.guest_inventory_layouts.completed[character]
     assert (sequence, operation) == (moved["sequence"], moved["operation"]) and moved["guid"] == guid
     assert delta.startswith("stash|248DE49340F13D2C5060A1BB4D0491C8|"), delta
+    assert len(delta) > 1024 and len(attempts) == 2 and attempts[0] == attempts[1] and attempts[0][2] == "applied", attempts
+    portion = moved["portion"]
 
     async def retained():
         current = await engine.bridge.capture_guest_inventory(*scope)
-        assert guid not in stock_reload_rows(current)
+        source = stock_reload_rows(current)[guid]
+        assert source[:2] == seed[:2] and sha256(source[2].encode()).hexdigest() == moved["backpack_sha256"]
         row, = [line.split("\t", 3) for line in current.decode("utf-8").splitlines()
-                if line.startswith(f"stash-item\t{guid}\t")]
-        assert tuple(row[2:]) == seed[1:], (row, seed)
+                if line.startswith(f"stash-item\t{portion}\t")]
+        assert row[2] == seed[1] and "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=6" in row[3], (row, seed)
 
     await retained()
     runtime.write_json(shared / "b-stock-stash-applied.json", {**identity, "delta": delta})
@@ -1226,8 +1250,10 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     current_revision = checkpoint(engine)["revision"]
     changes = sorted(name for name in saved.keys() | current.keys() if saved.get(name) != current.get(name))
     assert not changes and current_revision == revision, (changes, revision, current_revision)
+    assert not host.stopping and not host.native_checkpoint_unsafe
     runtime.write_json(shared / "b-stock-stash-proof.json", {**identity, "guid": guid, "verified": True,
-                                                           "host_storage_unchanged": True, "checkpoint_unchanged": True})
+        "portion": portion, "quantity": [3, 6], "delta_bytes": len(delta), "receipt_recovered": True,
+        "host_storage_unchanged": True, "checkpoint_unchanged": True})
 
 
 async def prove_guest_reload(shared, fixture, client, identity):

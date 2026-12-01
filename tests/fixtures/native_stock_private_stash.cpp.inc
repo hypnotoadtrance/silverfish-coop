@@ -17,7 +17,7 @@ namespace
             enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STASH_PROOF");
     }
 
-    std::string stock_stash_read(U::UObject* save, std::string_view identity)
+    std::string stock_stash_read(U::UObject* save, std::string_view identity, int expected_units = 0)
     {
         const auto wanted = stock_merchant_identity(identity);
         MerchantItems items;
@@ -50,7 +50,8 @@ namespace
                 const auto guid = items.identity(item);
                 if (guid == *wanted)
                 {
-                    if (!(stashes.combined->GetPropertyValueInContainer(save) ? site == 0 : id == stock_stash_id))
+                    if (!(stashes.combined->GetPropertyValueInContainer(save) ? site == 0 : id == stock_stash_id) ||
+                        (expected_units && items.rounds->GetPropertyValueInContainer(item) != expected_units))
                         return "stock_stash_fixture_wrong_site";
                     ++stored;
                 }
@@ -113,7 +114,9 @@ namespace
             return result->GetPropertyValueInContainer(&closed) ? "stock-stash-closed" : "stock_stash_fixture_close_refused";
         }
 
-        const auto wanted = stock_merchant_identity(request.pawn);
+        const auto argument = std::string_view{request.pawn};
+        const bool splitting = argument.starts_with("split|");
+        const auto wanted = stock_merchant_identity(splitting ? argument.substr(6) : argument);
         auto* manager = object_field(screen, STR("ItemManager"));
         auto* panel = object_field(screen, STR("BackpackPanel"));
         auto* hovered = field<U::FObjectProperty>(manager, STR("HoveredCard"));
@@ -141,6 +144,48 @@ namespace
         }
         if (!card) return "stock_stash_fixture_exact_card_unavailable";
         hovered->SetObjectPropertyValue(hovered->ContainerPtrToValuePtr<void>(manager), card);
+        if (splitting)
+        {
+            auto* destination = object_field(screen, STR("StashPanel"));
+            auto* begin = stock_merchant_method(manager, STR("BeginSplitStack"), 0, 0);
+            auto* confirm = stock_merchant_method(manager, STR("FinalSplitStack"), 1, 4);
+            auto* amount = field<U::FIntProperty>(confirm, STR("AmountToTake"));
+            auto* place = stock_merchant_method(manager, STR("InsertItem"), 2, 12);
+            if (!place) place = stock_merchant_method(manager, STR("InsertItem"), 2, 16);
+            auto* widget = field<U::FObjectProperty>(place, STR("InventoryWidget"));
+            auto* index = field<U::FIntProperty>(place, STR("Index"));
+            auto* held = field<U::FStructProperty>(manager, STR("HeldItem"));
+            if (!exact(destination, stock_merchant_backpack) || destination == panel ||
+                object_field(destination, STR("ItemManager")) != manager ||
+                !begin || !amount || amount->GetOffset_Internal() || !widget || widget->GetOffset_Internal() ||
+                !widget->GetPropertyClass().Get() || !destination->IsA(widget->GetPropertyClass().Get()) ||
+                !index || index->GetOffset_Internal() != 8 || !held || held->GetStruct().Get() != items.row)
+                return "stock_stash_fixture_split_schema_unavailable";
+            manager->ProcessEvent(begin, nullptr);
+            auto* popup = object_field(manager, STR("SplitStackPopup"));
+            auto* choose = stock_merchant_method(popup, STR("SetCount"), 1, 4);
+            auto* selected = field<U::FIntProperty>(popup, STR("Count"));
+            auto* count = field<U::FIntProperty>(choose, STR("Count"));
+            if (!exact(popup, STR("/Game/Classes/GUI/New/Components/SplitStackPopup.SplitStackPopup_C")) ||
+                object_field(popup, STR("ItemCard")) != card || !bool_field(manager, STR("IsSplittingStack"), true) ||
+                !selected || !count || count->GetOffset_Internal()) return "stock_stash_fixture_split_popup_unavailable";
+            std::int32_t units = 6;
+            popup->ProcessEvent(choose, &units);
+            if (selected->GetPropertyValueInContainer(popup) != units) return "stock_stash_fixture_split_count_unverified";
+            manager->ProcessEvent(confirm, &units);
+            const auto* row = held->ContainerPtrToValuePtr<void>(manager);
+            const auto portion = items.identity(row);
+            if (!bool_field(manager, STR("HoldingItem"), true) || portion == *wanted || portion == MerchantGuid{} ||
+                items.rounds->GetPropertyValueInContainer(row) != units)
+                return "stock_stash_fixture_split_cursor_unverified";
+            struct { U::UObject* panel; std::int32_t position; } arguments{destination, -1};
+            manager->ProcessEvent(place, &arguments);
+            const auto id = stock_merchant_identity(portion);
+            if (!bool_field(manager, STR("HoldingItem"), false) ||
+                !stock_stash_read(save, id, units).starts_with("stock-stash-state\t0\t1\t"))
+                return "stock_stash_fixture_split_destination_unverified";
+            return "stock-stash-split\t" + id;
+        }
         manager->ProcessEvent(move, nullptr);
         return stock_stash_read(save, request.pawn);
     }

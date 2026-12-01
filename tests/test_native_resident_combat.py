@@ -1,9 +1,10 @@
+from pathlib import Path
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_guest_inventory, native_resident_combat as combat
+from tools.silverfish import native_guest_inventory, native_resident_combat as combat, runtime
 
 
 AREA = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
@@ -25,7 +26,7 @@ DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
-    def test_reload_report_preserves_large_typed_stack_transfers(self):
+    async def test_reload_report_preserves_large_typed_stack_transfers(self):
         ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
         stacks = ";".join(f"{index:032X},2,1" for index in range(1, 65))
         body = f"{GUID}|{ammo}|0|64|128|64|{stacks}"
@@ -37,6 +38,17 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(len(wire(body)), 1536)
         record = combat.parse_input(wire(body))
         self.assertEqual(record.target, f"{SESSION}@{EPOCH}@2@{body}")
+
+        async def command(payload, timeout):
+            nonce, action, pawn, character, visit, sequence, sent, operation = payload.decode("ascii").rstrip("\n").split("\t")
+            self.assertEqual((action, pawn, character, visit, sequence, sent, operation),
+                             (combat.RELOAD, PAWN, OWNER, EPOCH, "2", body, f"op:{OP}"))
+            return f"{action}-reply\t1\t{nonce}\t{AREA}\t{pawn}\t{character}\t{visit}\t{sequence}\t{operation}\tapplied\t-\n"
+
+        bridge = runtime.Bridge(Path("."), None)
+        bridge.local_bridge = SimpleNamespace(command=command)
+        result = await combat.combat_command(bridge, (combat.RELOAD, PAWN, OWNER, EPOCH, "2", body), OP, timeout=2)
+        self.assertEqual(result["status"], "applied")
         for malformed in (body.replace("|128|64|", "|128|63|"), body + ";" + stacks.split(";")[0],
                           body.replace(stacks[:32], GUID), body.replace("|0|64|", "|00|64|"),
                           body.replace(ammo, ammo + "_unknown")):

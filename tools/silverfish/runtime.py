@@ -91,6 +91,7 @@ from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
 from . import udp_ownership
 from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, INPUT_CAPACITY, SPATIAL_CUE_RECEIPT_BYTES
+from .local_bridge import LocalCommandInvalidPayload
 
 REPO = Path(__file__).resolve().parents[2]
 MOD_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -5074,6 +5075,11 @@ class Bridge:
                        (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         def field_limit(index):
+            if self.local_bridge is not None:
+                if index == 4 and action == native_inventory_layout.ACTION:
+                    return native_inventory_layout.MAX_STASH_BYTES
+                if index == 6 and action == native_resident_combat.RELOAD:
+                    return native_resident_combat.MAX_RELOAD_BODY
             if index == 4 and action == native_resident_consumable.ACTION and self.local_bridge is not None:
                 return native_resident_consumable.MAX_CONTAINER_BODY
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
@@ -5094,7 +5100,7 @@ class Bridge:
 
         if any(len(value) > field_limit(index) or "\t" in value or "\r" in value or "\n" in value
                for index, value in enumerate(fields)):
-            raise ValueError("Invalid game bridge command value")
+            raise LocalCommandInvalidPayload("Invalid game bridge command value")
         request = "\t".join(fields) + "\n"
         header = request.encode("utf-8")
         barter_view = action in (native_resident_barter_guest.PAINT, native_resident_barter_guest.SETTLE,

@@ -104,13 +104,14 @@ class HostSnapshots:
                 del self.transfers[character]
 
     @staticmethod
-    def visit(host, guest_id, character, session, epoch):
+    def visit(host, guest_id, character, session, epoch, *, allow_unverified_checkpoint=False):
         owner = host.native_recipients().get(character)
         game = host.last_game
         area = game.get("map")
         identity = host.authenticated_guest(guest_id)
         if (not identity or identity[1] != character or not owner or not owner.get("connected")
-                or not owner.get("pawn") or host.transitioning or host.stopping or host.native_checkpoint_unsafe
+                or not owner.get("pawn") or host.transitioning or host.stopping
+                or (host.native_checkpoint_unsafe and not allow_unverified_checkpoint)
                 or game.get("state") != "hosting" or not valid_campaign_package(area)
                 or (session, epoch) != (host.control.generation, host.zone_epoch)):
             return None
