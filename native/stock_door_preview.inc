@@ -21,7 +21,8 @@
 
     void destroy_preview_component(U::UObject* actor, U::UObject* component)
     {
-        if (!live(component) || component->GetOuterPrivate() != actor || reflected::owner(component) != actor) return;
+        if (!live(actor) || reflected::flag(actor, STR("bActorIsBeingDestroyed")) != false ||
+            !live(component) || component->GetOuterPrivate() != actor || reflected::owner(component) != actor) return;
         reflected::Call destroy{component, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
         if (!destroy.object(STR("Object"), 0, object_type)) return;
         destroy.copy_at(0, actor);
@@ -36,8 +37,8 @@
         auto* panel = retiring.panel.Get();
         if (retiring.hidden && live(panel) && object(actor, STR("DoorMesh")) == panel &&
             panel->GetOuterPrivate() == actor) reflected::set_visible(panel, true);
-        destroy_preview_component(actor, retiring.visual.Get());
-        destroy_preview_component(actor, retiring.pivot.Get());
+        destroy_preview_component(retiring.actor.Get(), retiring.visual.Get());
+        destroy_preview_component(retiring.actor.Get(), retiring.pivot.Get());
     }
 
     bool copy_door_materials(U::UObject* source, U::UObject* visual)

@@ -593,39 +593,47 @@ namespace
         return level && static_cast<Unreal::AActor*>(actor)->GetLevel() == level;
     }
 
-    bool active_exit_level(Unreal::UObject* actor, Unreal::UWorld* world, bool visible_only = true)
+    Unreal::UObject* loaded_streaming_level(Unreal::UWorld* world, const Unreal::FName& package)
     {
-        if (!live_object(actor) || !live_object(world)) return false;
-        auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
-        if (!live_object(level)) return false;
-        if (level == read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world)) return true;
-        auto* visible = field<Unreal::FBoolProperty>(level, STR("bIsVisible"));
-        auto* subworld = level->GetOuterPrivate();
-        auto* package = live_object(subworld) ? subworld->GetOuterPrivate() : nullptr;
-        if (!live_object(package) || (visible_only && (!visible || !visible->GetPropertyValueInContainer(level))))
-            return false;
-
         auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* lookup = find<Unreal::UFunction>(STR("/Script/Engine.GameplayStatics:GetStreamingLevel"));
         auto* loaded = find<Unreal::UFunction>(STR("/Script/Engine.LevelStreaming:GetLoadedLevel"));
-        if (!statics || !lookup || !loaded) return false;
+        if (!statics || !lookup || !loaded) return nullptr;
         struct
         {
             Unreal::UObject* context;
             Unreal::FName package;
             Unreal::UObject* result{};
-        } args{world, package->GetFName()};
+        } args{world, package};
         Unreal::UObject* result{};
         if (lookup->GetNumParms() != 3 || lookup->GetParmsSize() != sizeof(args) ||
             !lookup->GetReturnProperty() || lookup->GetReturnProperty()->GetOffset_Internal() != offsetof(decltype(args), result) ||
             !field<Unreal::FObjectProperty>(lookup, STR("WorldContextObject")) ||
             !field<Unreal::FNameProperty>(lookup, STR("PackageName")) ||
             loaded->GetNumParms() != 1 || loaded->GetParmsSize() != sizeof(result) ||
-            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return false;
+            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return nullptr;
         statics->ProcessEvent(lookup, &args);
-        if (!live_object(args.result)) return false;
+        if (!live_object(args.result)) return nullptr;
         args.result->ProcessEvent(loaded, &result);
-        return result == level;
+        return live_object(result) ? result : nullptr;
+    }
+
+    bool level_visible(Unreal::UObject* level)
+    {
+        auto* visible = field<Unreal::FBoolProperty>(level, STR("bIsVisible"));
+        return visible && visible->GetPropertyValueInContainer(level);
+    }
+
+    bool active_exit_level(Unreal::UObject* actor, Unreal::UWorld* world, bool visible_only = true)
+    {
+        if (!live_object(actor) || !live_object(world)) return false;
+        auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
+        if (!live_object(level)) return false;
+        if (level == read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world)) return true;
+        if (visible_only && !level_visible(level)) return false;
+        auto* subworld = level->GetOuterPrivate();
+        auto* package = live_object(subworld) ? subworld->GetOuterPrivate() : nullptr;
+        return live_object(package) && loaded_streaming_level(world, package->GetFName()) == level;
     }
 
     bool exit_token(RC::StringViewType text)
@@ -2633,19 +2641,20 @@ namespace silverfish::native_zone
         const auto world_path = RC::to_utf8_string(world->GetPathName());
         if (!silverfish::world_path::package(package) || package == std::string_view{world_path}.substr(0, world_path.find('.')) ||
             !exit_token(RC::to_wstring(world_export)) || !exit_token(RC::to_wstring(leaf))) return nullptr;
-        auto& objects = Unreal::FUObjectHashTables::Get();
-        Unreal::UObject* parent{};
-        for (const auto token : {package, world_export, std::string_view{"PersistentLevel"}, leaf})
-        {
-            const auto label = RC::to_wstring(token);
-            const Unreal::FName name{label.c_str(), Unreal::FNAME_Find};
-            if (name.IsNone()) return nullptr;
-            parent = objects.StaticFindObjectFast(nullptr, parent, name);
-            if (!live_object(parent)) return nullptr;
-        }
-        auto* actor = Unreal::Cast<Unreal::AActor>(parent);
-        return actor && actor->GetOuterPrivate() == actor->GetLevel() &&
-            RC::to_utf8_string(actor->GetPathName()) == path && active_exit_level(actor, world, visible) ? actor : nullptr;
+        const auto package_name = RC::to_wstring(package);
+        const Unreal::FName loaded_name{package_name.c_str(), Unreal::FNAME_Find};
+        if (loaded_name.IsNone()) return nullptr;
+        auto* owned_level = loaded_streaming_level(world, loaded_name);
+        if (!owned_level || owned_level == read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world) ||
+            (visible && !level_visible(owned_level))) return nullptr;
+
+        const auto actor_name = RC::to_wstring(leaf);
+        const Unreal::FName name{actor_name.c_str(), Unreal::FNAME_Find};
+        if (name.IsNone()) return nullptr;
+        auto* found = Unreal::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, owned_level, name);
+        auto* actor = live_object(found) ? Unreal::Cast<Unreal::AActor>(found) : nullptr;
+        return actor && actor->GetOuterPrivate() == owned_level && actor->GetLevel() == owned_level &&
+            RC::to_utf8_string(actor->GetPathName()) == path ? actor : nullptr;
     }
 
     void install_hooks()
