@@ -12,6 +12,18 @@ namespace silverfish::native_stock_prop_motion
 {
     using Point = std::array<double, 3>;
 
+    enum class RestingReplicaResult
+    {
+        ineligible,
+        no_sleeping_pose,
+        body_unavailable,
+        rebase_unavailable,
+        sleep_unavailable,
+        movement_failed,
+        already_settled,
+        correction_applied,
+    };
+
     struct CorpseAnchor
     {
         int bone{-1};
@@ -36,7 +48,8 @@ namespace silverfish::native_stock_prop_motion
     RC::Unreal::UObject* runtime_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     RC::Unreal::UObject* authored_item_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     bool ordinary_host_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RC::Unreal::UObject* save);
-    void settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor);
+    RestingReplicaResult settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer,
+                                               RC::Unreal::UObject* actor);
     void observe_ordinary_guest(const session_observation::Snapshot& snapshot, std::string_view visit);
     void clear_ordinary_guest();
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);

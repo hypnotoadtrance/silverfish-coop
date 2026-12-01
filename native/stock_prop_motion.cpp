@@ -83,6 +83,7 @@ namespace
     } authored;
 
     using RigidPoint = silverfish::native_stock_prop_motion::Point;
+    using RestingReplicaResult = silverfish::native_stock_prop_motion::RestingReplicaResult;
     struct RestingPose
     {
         RigidPoint position, rotation;
@@ -433,12 +434,14 @@ namespace
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
     }
 
-    void apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose)
+    RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose)
     {
         const U::FWeakObjectPtr lifetime{actor}, body{root};
         auto& [position, rotation] = pose;
-        if (!simulating(root) || lifetime.Get() != actor || body.Get() != root ||
-            !localize_resting_position(actor, position) || lifetime.Get() != actor || body.Get() != root) return;
+        if (!simulating(root) || lifetime.Get() != actor || body.Get() != root)
+            return RestingReplicaResult::body_unavailable;
+        if (!localize_resting_position(actor, position)) return RestingReplicaResult::rebase_unavailable;
+        if (lifetime.Get() != actor || body.Get() != root) return RestingReplicaResult::body_unavailable;
 
         auto* placed = static_cast<U::AActor*>(actor);
         const auto current = placed->K2_GetActorLocation();
@@ -448,15 +451,20 @@ namespace
             std::abs(std::remainder(rotation[1] - facing.GetYaw(), 360.)) > 1. ||
             std::abs(std::remainder(rotation[2] - facing.GetRoll(), 360.)) > 1.;
         const auto awake = engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
-        if (!moved && !turned && awake != true) return;
+        if (!moved && !turned && awake != true)
+            return awake.has_value() ? RestingReplicaResult::already_settled : RestingReplicaResult::sleep_unavailable;
 
         constexpr auto bone = sizeof(U::FName);
         engine::Call sleep{root, STR("/Script/Engine.PrimitiveComponent:PutRigidBodyToSleep"), 1, bone};
-        if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty()) return;
-        if ((moved || turned) && !silverfish::native_actor_pose::set_location_rotation(placed, position, rotation)) return;
-        if (lifetime.Get() != actor || body.Get() != root || object_field(actor, STR("RootComponent")) != root) return;
+        if (!sleep.param<U::FNameProperty>(STR("BoneName"), 0, bone) || sleep.target->GetReturnProperty())
+            return RestingReplicaResult::sleep_unavailable;
+        if ((moved || turned) && !silverfish::native_actor_pose::set_location_rotation(placed, position, rotation))
+            return RestingReplicaResult::movement_failed;
+        if (lifetime.Get() != actor || body.Get() != root || object_field(actor, STR("RootComponent")) != root)
+            return RestingReplicaResult::body_unavailable;
         sleep.copy_at(0, U::FName{});
         sleep.invoke(root);
+        return RestingReplicaResult::correction_applied;
     }
 
     void check_guest_placed_prop(U::UWorld* world, U::UObject* viewer, GuestPlacedProp& entry, U::AActor* actor,
@@ -483,19 +491,21 @@ namespace
         // multiple physics updates while the received sleeping pose remains current.
         entry.next_check = now + resting_pose_check_period;
         --entry.checks;
-        apply_resting_pose(actor, root, *pose);
+        (void)apply_resting_pose(actor, root, *pose);
     }
 }
 
 namespace silverfish::native_stock_prop_motion
 {
-    void settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
+    RestingReplicaResult settle_placed_replica(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
-            !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true) return;
+            !actor->HasAnyFlags(U::RF_WasLoaded) || flag(actor, STR("bReplicateMovement")) != true)
+            return RestingReplicaResult::ineligible;
         auto* root = prop_root(actor, world, false);
-        if (!unheld_replica(viewer, actor, root)) return;
-        if (const auto pose = read_resting_pose(actor)) apply_resting_pose(actor, root, *pose);
+        if (!unheld_replica(viewer, actor, root)) return RestingReplicaResult::ineligible;
+        const auto pose = read_resting_pose(actor);
+        return pose ? apply_resting_pose(actor, root, *pose) : RestingReplicaResult::no_sleeping_pose;
     }
 
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)

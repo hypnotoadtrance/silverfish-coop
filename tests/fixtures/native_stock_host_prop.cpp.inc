@@ -1,5 +1,6 @@
 // Included after the private stock merchant and melee fixtures.
 #include "guest_melee.hpp"
+#include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 
 namespace
@@ -161,7 +162,8 @@ namespace
         const bool host = role == Role::host;
         const bool rest_probe = !host && request.action == 94 &&
             (request.pawn == "rest-arm" || request.pawn == "rest-observe");
-        if (!stock_host_prop_fixture_enabled() || (!rest_probe && request.pawn != "local") ||
+        const bool diagnose = !host && request.action == 94 && request.pawn == "rest-diagnose";
+        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && request.pawn != "local") ||
             session::world_package(world) != host_prop_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
@@ -192,6 +194,23 @@ namespace
         const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
         if (rest_probe) return stock_host_prop_rest_probe(world, actor, request.pawn == "rest-arm");
+        if (diagnose)
+        {
+            using silverfish::native_stock_prop_motion::RestingReplicaResult;
+            const auto result = silverfish::native_stock_prop_motion::settle_placed_replica(world, pawn, actor);
+            switch (result)
+            {
+            case RestingReplicaResult::ineligible: return "ineligible";
+            case RestingReplicaResult::no_sleeping_pose: return "no-sleeping-pose";
+            case RestingReplicaResult::body_unavailable: return "body-unavailable";
+            case RestingReplicaResult::rebase_unavailable: return "rebase-unavailable";
+            case RestingReplicaResult::sleep_unavailable: return "sleep-unavailable";
+            case RestingReplicaResult::movement_failed: return "movement-failed";
+            case RestingReplicaResult::already_settled: return "already-settled";
+            case RestingReplicaResult::correction_applied: return "correction-applied";
+            }
+            return "unexpected-result";
+        }
         if (request.action == 94)
         {
             const auto angles = stock_host_prop_angles(mesh);
