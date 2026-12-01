@@ -91,6 +91,7 @@ namespace
     }
 
 #include "stock_quest_dialogue_effects.inc"
+#include "stock_quest_triggers.inc"
 
     void publish_dialogue_activations(U::UWorld* world, U::UObject* save)
     {

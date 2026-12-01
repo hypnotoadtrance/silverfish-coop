@@ -13,6 +13,7 @@ void journal::install_photo_hooks()
             begin_narrative_note(component, function, channel);
             begin_dialogue_effects(component, function, channel);
             begin_scripted_dialogue(component, function, channel);
+            begin_quest_trigger(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
             auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
             if (visibility && visibility->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) &&
@@ -41,6 +42,7 @@ void journal::install_photo_hooks()
             complete_narrative_note(component, function, parameters, channel, ran);
             complete_dialogue_effects(component, function, channel, ran);
             complete_scripted_dialogue(component, function, parameters, channel, ran);
+            complete_quest_trigger(component, function, channel, ran);
             if (photo_guest.capture || photo_host.capture) complete_photo(component, function, channel, ran);
         }
         catch (const std::exception&)
@@ -50,6 +52,8 @@ void journal::install_photo_hooks()
             photo_guest.effects = {};
             photo_guest.narrative_channel = -1;
             photo_host.effects = {};
+            photo_guest.trigger.reset();
+            photo_host.trigger.reset();
         }
     };
     photo_hooks = {

@@ -2865,6 +2865,64 @@ def dialogue_reputation(status):
     return int(values.get(DIALOGUE_REPUTATION, 0))
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
+WALL_TAPE_QUEST = "QPO_WallTape"
+STOCK_QUEST_TRIGGER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUEST_TRIGGER_PROOF"
+
+
+async def load_wall_tape_trigger(fixture):
+    assert await fixture.action(212, "load") == b"stock-quest-trigger-loading"
+    async with asyncio.timeout(25):
+        while (ready := await fixture.action(212, "ready")) == b"stock-quest-trigger-waiting":
+            await asyncio.sleep(.15)
+    status, _, actor = ready.decode("ascii").partition("\t")
+    assert status == "stock-quest-trigger-ready" and actor.endswith(":PersistentLevel.Quest_Trigger_BP_C_1"), ready
+    return actor
+
+
+async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    actor = await load_wall_tape_trigger(fixture)
+    try:
+        prepared = await message(shared / "b-stock-wall-tape-trigger-ready.json", match, timeout=32)
+        assert prepared["actor"] == actor, prepared
+        await verify_guest_quest_row(client, WALL_TAPE_QUEST, f"{WALL_TAPE_QUEST}|1|2")
+        start = time.time()
+        assert await fixture.action(212, "insert") == b"stock-quest-trigger-advanced"
+        scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+        report_body = f"!step|{actor}|{WALL_TAPE_QUEST}|1|2"
+
+        def relay():
+            reports = [row for row in worker_events(client.control, since=start)
+                       if row.get("event") == "native_stock_dialogue_relayed"]
+            return reports[0] if len(reports) == 1 else None
+
+        receipt = await wait_for(relay, "the guest's stock tape objective to be accepted", timeout=12)
+        assert receipt["status"] == "applied", receipt
+        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], report_body)
+        replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
+        assert replay[report.result_key]["status"] == "already-applied", replay
+        await verify_guest_quest_row(client, WALL_TAPE_QUEST, f"{WALL_TAPE_QUEST}|2|2")
+        runtime.write_json(shared / "a-stock-wall-tape-trigger-proof.json",
+                           {**identity, "actor": actor, "quest": WALL_TAPE_QUEST, "step": 2, "replayed": True})
+    finally:
+        assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
+
+
+async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = checkpoint(engine)["revision"]
+    actor = await load_wall_tape_trigger(fixture)
+    try:
+        assert await fixture.action(212, "seed") == b"stock-quest-trigger-seeded"
+        runtime.write_json(shared / "b-stock-wall-tape-trigger-ready.json", {**identity, "actor": actor})
+        outcome = await message(shared / "a-stock-wall-tape-trigger-proof.json", match, timeout=20)
+        assert outcome["actor"] == actor and outcome["step"] == 2 and outcome["replayed"], outcome
+        frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
+        assert frame and frame["rows"].get(WALL_TAPE_QUEST) == [2, 2], frame
+        assert checkpoint(engine)["revision"] == baseline
+        runtime.write_json(shared / "b-stock-wall-tape-trigger-proof.json", {**outcome, "checkpoint_unchanged": True})
+    finally:
+        assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
 
 
 async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):
@@ -4575,6 +4633,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="board", area=OBSERVATORY)
         await run_optional(shared, identity, "a", prove_guest_simmi(shared, fixture, client, identity),
                            name="simmi", area=OBSERVATORY)
+        if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
+            await run_optional(shared, identity, "a", prove_guest_wall_tape_trigger(shared, fixture, client, identity),
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
@@ -5310,6 +5371,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                                                 checkpoint, engine), name="board", area=OBSERVATORY)
         await run_optional(shared, guest, "b", prove_host_simmi(shared, fixture, host, guest, character, pawn,
                                                                 checkpoint, engine), name="simmi", area=OBSERVATORY)
+        if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
+            await run_optional(shared, guest, "b",
+                               prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup

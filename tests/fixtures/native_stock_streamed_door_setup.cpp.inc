@@ -42,7 +42,7 @@ namespace
         }
     };
 
-    U::UObject* load_dock_door_stream(U::UObject* world)
+    U::UObject* load_proof_level(U::UObject* world, const U::TCHAR* package_name, const U::TCHAR* instance_name)
     {
         auto* api = find<U::UObject>(STR("/Script/Engine.Default__LevelStreamingDynamic"));
         // Exact Steam UE 5.4 native signature from the stock reflection dump.
@@ -61,8 +61,8 @@ namespace
             !call.set_bool(STR("bLoadAsTempPackage"), 0x68, false) ||
             !call.object(STR("ReturnValue"), 0x70, dock_stream_class, true)) return nullptr;
         DockStreamStrings strings{*package, *instance, call.data.data()};
-        *package->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{dock_stream_package};
-        *instance->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{STR("CoopDoorSublevel")};
+        *package->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{package_name};
+        *instance->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{instance_name};
         call.copy_at(0, world);
         call.copy_at(0x18, FixtureVector{50000., 50000., 8000.});
         call.copy_at(0x30, FixtureVector{});
@@ -120,7 +120,7 @@ namespace
         if (operation == "load")
         {
             if (dock_door_stream && dock_door_stream->current(seat)) return "streamed_door_already_requested";
-            auto* stream = load_dock_door_stream(world);
+            auto* stream = load_proof_level(world, dock_stream_package, STR("CoopDoorSublevel"));
             if (!stream) return "streamed_door_load_unavailable";
             dock_door_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
             return "streamed-door-loading";

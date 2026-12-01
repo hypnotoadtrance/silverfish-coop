@@ -188,6 +188,14 @@ def _note_frame(notes):
 def _dialogue_outcome(body):
     if isinstance(body, str) and body.startswith("!note|"):
         return _note(body[6:], minimum=2)
+    if isinstance(body, str) and body.startswith("!step|"):
+        fields = body[6:].split("|")
+        if len(fields) != 4:
+            return False
+        path, quest, source, destination = fields
+        before, after = _integer(source), _integer(destination)
+        return (actor_package(path) is not None and quest_id(quest)
+                and before is not None and after is not None and 0 < before < after)
     return _dialogue_effects(body) if isinstance(body, str) and body.startswith("!") else _dialogue_activation(body)
 
 

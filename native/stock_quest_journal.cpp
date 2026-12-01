@@ -8,6 +8,7 @@
 #include "stock_board_contract.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>

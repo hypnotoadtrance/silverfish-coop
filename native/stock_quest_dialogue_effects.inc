@@ -143,6 +143,8 @@
 
 #include "stock_scripted_dialogue.inc"
 
+    std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body);
+
     std::optional<journal::DialogueEffects> read_dialogue_effects(std::string_view body, FlagUpdate& update)
     {
         const auto divider = body.find('|');
@@ -185,6 +187,17 @@
             return "stock_dialogue_scope_unavailable";
         for (const auto& receipt : photo_host.dialogue_receipts)
             if (receipt.operation == operation) return receipt.body == body ? receipt.replay : "stock_dialogue_operation_conflict";
+
+        if (body.starts_with("!step|"))
+        {
+            photo_host.dialogue_receipts.push_back({std::string{operation}, std::string{body}});
+            auto result = std::string_view{"stock_dialogue_trigger_unavailable"};
+            try { result = settle_quest_trigger(host.world, save, body.substr(6)); }
+            catch (const std::exception&) {}
+            if (result != "applied" && result != "already-applied") photo_host.dialogue_receipts.pop_back();
+            if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
+            return result;
+        }
 
         if (body.starts_with("!note|"))
         {

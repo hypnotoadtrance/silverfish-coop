@@ -145,6 +145,14 @@
         int script_channel{-1}, mutation_channel{-1};
     };
 
+    struct QuestTriggerCapture
+    {
+        U::FWeakObjectPtr actor;
+        U::FName quest;
+        int channel{}, after{}, final{};
+        std::string report;
+    };
+
     struct PhotoGuest
     {
         U::FWeakObjectPtr world, save;
@@ -163,6 +171,7 @@
         std::optional<DialogueTurnIn> turnin;
         int narrative_channel{-1};
         DialogueEffectCapture effects;
+        std::optional<QuestTriggerCapture> trigger;
     } photo_guest;
 
     struct PhotoReceipt
@@ -184,6 +193,8 @@
         std::deque<DialogueReceipt> dialogue_receipts;
         std::deque<DialogueActivation> dialogue;
         DialogueEffectCapture effects;
+        std::optional<QuestTriggerCapture> trigger;
+        std::deque<std::string> trigger_occurrences;
     } photo_host;
     std::uint64_t photo_host_visit{};
 

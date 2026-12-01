@@ -2325,7 +2325,7 @@ namespace
                 else if (request->action >= 44 && request->action <= 48 && stock_storm_fixture_enabled())
                     result = stock_storm_fixture_run(native_scene->seat, request->action, lease->role);
                 else if (((request->action >= 49 && request->action <= 53) ||
-                          (request->action >= 66 && request->action <= 69) || request->action == 73) &&
+                          (request->action >= 66 && request->action <= 69) || request->action == 73 || request->action == 212) &&
                          stock_board_fixture_enabled())
                     result = stock_board_fixture_run(native_scene->seat, *request, lease->role);
                 else if (((request->action >= 70 && request->action <= 72) || request->action == 74) &&
@@ -2477,7 +2477,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= fixture_package_class(action) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= 36 && action <= 43) && stock_weather_fixture_enabled();
     action_enabled |= (action >= 44 && action <= 48) && stock_storm_fixture_enabled();
-    action_enabled |= ((action >= 49 && action <= 53) || (action >= 66 && action <= 69) || action == 73) &&
+    action_enabled |= ((action >= 49 && action <= 53) || (action >= 66 && action <= 69) || action == 73 || action == 212) &&
         stock_board_fixture_enabled();
     action_enabled |= ((action >= 70 && action <= 72) || action == 74) && stock_board_turnin_fixture_enabled();
     action_enabled |= (action >= 54 && action <= 56) && stock_cooked_meal_fixture_enabled();
