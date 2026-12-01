@@ -4,7 +4,7 @@ Use the same ZIP on both PCs. These builds are for coordinated testing and bug r
 
 ## Latest test build
 
-[Download Silverfish-Coop-RC-df22fac.zip](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261201.193547.0-rc.gdf22fac/Silverfish-Coop-RC-df22fac.zip) Â· [December 1, 2026 Release Candidate rc-df22fac](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261201.193547.0-rc.gdf22fac)
+[Download Silverfish-Coop-RC-df22fac.zip](https://github.com/hypnotoadtrance/silverfish-coop/releases/download/v20261201.193547.0-rc.gdf22fac/Silverfish-Coop-RC-df22fac.zip) · [December 1, 2026 Release Candidate rc-df22fac](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261201.193547.0-rc.gdf22fac)
 
 ## Download history
 
