@@ -82,7 +82,7 @@ namespace
         std::int32_t id{};
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
-        Clock::time_point next_attempt{};
+        Clock::time_point next_attempt{}, head_retry{};
         bool seen{}, owns_body{};
         EyeMaterial eyes;
     };
@@ -365,6 +365,7 @@ namespace
         entry.applied.reset();
         entry.owns_body = false;
         entry.revision = 0;
+        entry.head_retry = {};
     }
 
     bool set_part(U::FWeakObjectPtr& slot, U::AActor* pawn, U::UObject* parent, U::FName socket,
@@ -388,31 +389,47 @@ namespace
         return false;
     }
 
+    bool attach_to_neck(Peer& entry, U::AActor* pawn, U::UObject* body, U::FName helmet)
+    {
+        const U::FName neck{STR("Head"), U::FNAME_Find};
+        Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
+        if (neck.IsNone() || !index.name(STR("BoneName"), neck) || index.int_result() < 0) return false;
+        const auto location = [body](U::FName socket) {
+            Call query{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
+            return query.name(STR("InSocketName"), socket) ? query.structure_result<Vector>(vector_type) : std::nullopt;
+        };
+        const auto joint = location(neck), origin = location(helmet);
+        // A newly assigned skeletal mesh can return the component origin for the neck until its first pose.
+        if (!joint || !origin || !(std::hypot((*joint)[0] - (*origin)[0], (*joint)[1] - (*origin)[1],
+                (*joint)[2] - (*origin)[2]) <= 30.)) return false;
+
+        auto* head = entry.head.Get();
+        U::FWeakObjectPtr pivot{bind_component(pawn, body, scene_class, helmet)};
+        if (!pivot.Get()) return false;
+        // UE computes the mesh's authored offset when we reparent it to the neck.
+        if (attach_component(pivot.Get(), body, neck, 2, 1, 0) &&
+            attach_component(head, pivot.Get(), U::FName{}, 1, 1, 1))
+        {
+            entry.head_pivot = pivot;
+            return true;
+        }
+        if (reflect::object_field(head, STR("AttachParent")) == pivot.Get()) attach_component(head, body, helmet);
+        destroy(pivot, pawn);
+        return false;
+    }
+
     bool apply_head(Peer& entry, U::AActor* pawn, U::UObject* body, U::UObject* mesh)
     {
         const U::FName helmet{STR("HelmetSocket"), U::FNAME_Find};
         if (helmet.IsNone() || !has_socket(body, helmet)) return false;
-        auto* head = entry.head.Get();
-        auto* old_pivot = entry.head_pivot.Get();
-        if (head && old_pivot && reflect::object_field(head, STR("AttachParent")) == old_pivot)
-            attach_component(head, body, helmet);
+        if (auto* old_pivot = entry.head_pivot.Get(); old_pivot &&
+            reflect::object_field(entry.head.Get(), STR("AttachParent")) == old_pivot)
+            attach_component(entry.head.Get(), body, helmet);
         if (!set_part(entry.head, pawn, body, helmet, mesh, false)) return false;
-        head = entry.head.Get();
         destroy(entry.head_pivot, pawn);
-
-        const U::FName neck{STR("Head"), U::FNAME_Find};
-        Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
-        if (!neck.IsNone() && index.name(STR("BoneName"), neck) && index.int_result() >= 0)
-        {
-            auto* pivot = bind_component(pawn, body, scene_class, helmet);
-            entry.head_pivot = pivot;
-            // UE computes the mesh's authored offset when we reparent it to the neck.
-            if (pivot && attach_component(pivot, body, neck, 2, 1, 0) &&
-                attach_component(head, pivot, U::FName{}, 1, 1, 1)) return true;
-        }
-        const bool attached = set_part(entry.head, pawn, body, helmet, mesh, false);
-        destroy(entry.head_pivot, pawn);
-        return attached;
+        entry.head_retry = attach_to_neck(entry, pawn, body, helmet) ? Clock::time_point{} :
+            frame.now + std::chrono::milliseconds{125};
+        return true;
     }
 
     bool apply(Peer& entry, U::AActor* pawn, U::UObject* movement,
@@ -544,6 +561,11 @@ namespace
             if (entry.revision == target.revision || same_look(*entry.applied, target.look))
             {
                 entry.revision = target.revision;
+                if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
+                {
+                    entry.head_retry = {};
+                    attach_to_neck(entry, pawn, entry.body.Get(), U::FName{STR("HelmetSocket"), U::FNAME_Find});
+                }
                 return;
             }
         }
