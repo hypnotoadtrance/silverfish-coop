@@ -30,6 +30,7 @@
 #include <format>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -2801,9 +2802,10 @@ namespace silverfish::native_guest_primary_input
                 const auto& eye = *view.eye;
                 const double dx = center.X() - eye[0], dy = center.Y() - eye[1];
                 const double distance = std::hypot(dx, dy);
-                if (distance < 175.0 || distance > 440.0) return false;
+                if (distance < (destructible ? 100.0 : 175.0) || distance > 440.0) return false;
                 constexpr double degrees = 180.0 / std::numbers::pi;
-                for (const double height : {20.0, 45.0, -20.0})
+                const std::array heights{20.0, 45.0, -20.0, 0.0, 70.0, -45.0};
+                for (const double height : std::span{heights}.first(destructible ? heights.size() : 3))
                 {
                     const double dz = center.Z() + height - eye[2];
                     const camera_pose::StockCameraPose candidate{
@@ -2825,18 +2827,21 @@ namespace silverfish::native_guest_primary_input
                 {1., 0.}, {0., 1.}, {-1., 0.}, {0., -1.},
                 {0.707, 0.707}, {-0.707, 0.707}, {-0.707, -0.707}, {0.707, -0.707},
             }};
-            for (const double distance : {260.0, 340.0})
-            {
-                if (clear) break;
+            const auto try_ring = [&](double distance, double elevation) {
                 for (const auto& offset : directions)
                 {
                     const U::FVector candidate{center.X() + distance * offset[0],
-                        center.Y() + distance * offset[1], center.Z() + 10.0};
+                        center.Y() + distance * offset[1], center.Z() + elevation};
                     if (!shooter->K2_TeleportTo(candidate, position.rotation)) continue;
                     position.moved = true;
-                    if ((clear = try_local())) break;
+                    if (try_local()) return true;
                 }
-            }
+                return false;
+            };
+            clear = clear || try_ring(260.0, 10.0) || try_ring(340.0, 10.0);
+            // A randomized jammer can sit on raised terrain with an angled hull.
+            if (!clear && destructible)
+                clear = try_ring(150.0, 50.0) || try_ring(260.0, 135.0) || try_ring(340.0, 180.0);
             if (!clear) return {false, "native_resident_shot_fixture_target_lane_unavailable", before};
         }
         else
