@@ -8267,7 +8267,7 @@ namespace
         };
         if (action == NativeCommand::resident_board_view)
         {
-            publish(board_view::apply_ordinary(world, fields));
+            publish(board_view::apply_ordinary(world, fields, body ? std::string_view{*body} : std::string_view{}));
             return;
         }
         if (action == NativeCommand::resident_quest_xp)
@@ -9431,7 +9431,7 @@ namespace
                 action == NativeCommand::resident_barter_view || action == NativeCommand::resident_reputation_project ||
                 action == NativeCommand::resident_bag_frame || action == NativeCommand::resident_bag_apply ||
                 action == NativeCommand::resident_matrix_stock || action == NativeCommand::resident_avatar ||
-                action == NativeCommand::resident_quest_project)
+                action == NativeCommand::resident_quest_project || action == NativeCommand::resident_board_view)
                 typed_body = typed_command_body;
         }
         std::shared_ptr<const std::string> snapshot;
@@ -10397,14 +10397,17 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool bag_ticket = bag_frame_ticket || bag_apply_ticket;
     const bool matrix_body = has_verb(matrix_stock_action) && request.size() > header.size();
     const bool journal_body = has_verb(quest_project_action) && request.size() > header.size();
+    const bool board_body = has_verb(board_open_action) && request.size() > header.size();
+    const bool quest_body = journal_body || board_body;
     std::shared_ptr<const std::string> typed_body;
     std::string large_catalog;
     if (inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-        journal_body)
+        quest_body)
     {
         namespace items = silverfish::native_guest_item;
         const auto body = request.substr(header.size());
-        const auto limit = journal_body ? journal::body_limit : matrix_body ? matrix_body_limit :
+        const auto limit = board_body ? board_view::catalog_body_limit :
+            journal_body ? journal::body_limit : matrix_body ? matrix_body_limit :
             reputation_ticket ? reputation_body_limit :
             avatar_ticket ? avatar_body_limit : sewer_ticket ? silverfish::native_resident_sewer::maximum_body :
             barter_ticket ? 512 * 1024 : bag_frame_ticket ? 20 * 1024 : items::inventory_bootstrap_max_bytes;
@@ -10425,7 +10428,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_guest = native_resident_owner == ResidentOwner::guest;
     const auto native_action = native_title_attached ? native_title_action :
         classify_native_command(inventory_ticket || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket ||
-            bag_ticket || matrix_body || journal_body ||
+            bag_ticket || matrix_body || quest_body ||
             (resident_guest && shop_ticket) ? header : request,
             native_resident_owner);
     const bool clock_fixture = native_action == NativeCommand::clock_fixture;
@@ -10531,7 +10534,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     if (native_resident_owner != ResidentOwner::none || inventory_capture)
     {
         const bool header_only = inventory_apply || barter_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-            journal_body || (resident_shop_view && shop_ticket);
+            quest_body || (resident_shop_view && shop_ticket);
         const auto parsed = parse_native_command(header_only ? header : request,
             native_field_limit(native_action));
         if (!parsed || (resident_clock && !parse_clock_command({parsed->values.data(), parsed->count}, native_action)) ||
@@ -10566,6 +10569,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_avatar && parsed->count != 5) ||
             (resident_quest && !resident_quest_field_count(native_action, parsed->count)) ||
             (native_action == NativeCommand::resident_quest_project && ((parsed->values[4] == "body") != journal_body)) ||
+            (native_action == NativeCommand::resident_board_view && parsed->values[1] == board_open_action &&
+                ((parsed->values[5] == "@" && parsed->values[6] == "@") != board_body)) ||
             (resident_shop_view && !shop_view_field_count(parsed->values[1], parsed->count)) ||
             (resident_shop_item && !shop_item_field_count({parsed->values.data(), parsed->count})) ||
             (resident_merchant && !merchant_field_count(parsed->values[1], parsed->count)) ||
@@ -10580,7 +10585,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (inventory_apply && parsed->count != 8) || (inventory_capture && parsed->count != 7)) return 0;
     }
     if (inventory_apply || barter_ticket || sewer_ticket || reputation_ticket || avatar_ticket || bag_ticket || matrix_body ||
-        journal_body || (resident_shop_view && shop_ticket))
+        quest_body || (resident_shop_view && shop_ticket))
     {
         if (resident_shop_view && shop_ticket)
         {

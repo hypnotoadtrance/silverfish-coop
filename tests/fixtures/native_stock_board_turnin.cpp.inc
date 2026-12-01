@@ -55,6 +55,29 @@ namespace
                 [this](const void* raw) { return key->GetValueTypeHash(raw); },
                 [this](const void* left, const void* right) { return key->Identical(left, right); });
         }
+
+        void* add(U::FName name, U::FProperty* value) const
+        {
+            return map->FindOrAdd(&name, layout,
+                [this](const void* raw) { return key->GetValueTypeHash(raw); },
+                [this](const void* left, const void* right) { return key->Identical(left, right); },
+                [&](void* slot, void* entry) {
+                    key->InitializeValue(slot);
+                    key->SetPropertyValue(slot, name);
+                    value->InitializeValue(entry);
+                });
+        }
+
+        bool remove(U::FName name, U::FProperty* value) const
+        {
+            const auto index = map->FindPairIndex(&name, layout,
+                [this](const void* raw) { return key->GetValueTypeHash(raw); },
+                [this](const void* left, const void* right) { return key->Identical(left, right); });
+            if (index < 0) return false;
+            value->DestroyValue(row(name));
+            map->RemoveAt(index, layout);
+            return !row(name);
+        }
     };
 
     struct BoardTurnInWitness
@@ -194,11 +217,60 @@ namespace
         return std::format("stock-board-balances\t{}\t{}\t{}", *host, *guest, *wallet);
     }
 
+    constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
+    constexpr auto mounted_quest_name = STR("SFCoop_MountedQuestFixture");
+    U::FWeakObjectPtr mounted_board, mounted_configure;
+
+    std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
+        auto* table = find<U::UDataTable>(mounted_table_path);
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        const U::FName name{mounted_quest_name, U::FNAME_Find};
+        TurninMap contracts;
+        auto* value = board ? contracts.bind<U::FStructProperty>(board, STR("Contracts")) : nullptr;
+        if (!value || !table || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
+            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(name))
+            return "stock_mounted_board_fixture_unavailable";
+        if (role == Role::client && action == "mounted-board-pick")
+        {
+            if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
+            return stock_board_click(seat, board, false, "SFCoop_MountedQuestFixture", true);
+        }
+        if (role != Role::host) return "stock_mounted_board_fixture_invalid";
+        if (action == "mounted-board-disable")
+        {
+            mounted_board.Reset();
+            mounted_configure.Reset();
+            if (contracts.row(name) && !contracts.remove(name, value)) return "stock_mounted_board_cleanup_unverified";
+            return "stock-mounted-board-disabled";
+        }
+        auto* function = find<U::UFunction>(STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:Configure_Stock"));
+        if (action != "mounted-board-enable" || !function || mounted_board.Get())
+            return "stock_mounted_board_fixture_invalid";
+        static const auto hook = Hooks::RegisterProcessEventPostCallback(
+            [](auto&, U::UObject* receiver, U::UFunction* called, void*) {
+                if (receiver != mounted_board.Get() || called != mounted_configure.Get()) return;
+                auto* source = find<U::UDataTable>(mounted_table_path);
+                const U::FName quest{mounted_quest_name, U::FNAME_Find};
+                TurninMap offers;
+                auto* property = offers.bind<U::FStructProperty>(receiver, STR("Contracts"));
+                if (!property || !source || property->GetStruct().Get() != source->GetRowStruct().Get()) return;
+                const auto* definition = source->FindRowUnchecked(quest);
+                if (definition)
+                    if (auto* entry = offers.add(quest, property)) property->CopyCompleteValue(entry, definition);
+            }, {false, true, STR("SilverfishCoopNative"), STR("Stage one isolated mounted board offer")});
+        if (hook == Hooks::ERROR_ID) return "stock_mounted_board_hook_unavailable";
+        mounted_board = board;
+        mounted_configure = function;
+        return "stock-mounted-board-enabled";
+    }
+
     std::string stock_mounted_journal_fixture(U::UObject* save, std::string_view action, Role role)
     {
-        constexpr auto table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
         constexpr auto stock_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
-        const U::FName name{STR("SFCoop_MountedQuestFixture"), U::FNAME_Add};
+        const U::FName name{mounted_quest_name, U::FNAME_Add};
         TurninMap active;
         auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
@@ -208,7 +280,7 @@ namespace
         if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !title)
             return "stock_mounted_journal_schema_unavailable";
 
-        auto* table = find<U::UDataTable>(table_path);
+        auto* table = find<U::UDataTable>(mounted_table_path);
         if ((role == Role::host && action == "mounted-seed") || (role == Role::client && action == "mounted-mount"))
         {
             auto* stock = find<U::UDataTable>(stock_path);
@@ -218,20 +290,14 @@ namespace
                 return "stock_mounted_journal_source_unavailable";
             table = U::UObjectGlobals::NewObject<U::UDataTable>(stock->GetOuterPrivate(), stock->GetClassPrivate(),
                 U::FName{STR("SFCoopMountedQuestFixture"), U::FNAME_Add}, U::RF_MarkAsRootSet);
-            if (!table || table->GetPathName() != table_path) return "stock_mounted_journal_table_unavailable";
+            if (!table || table->GetPathName() != mounted_table_path) return "stock_mounted_journal_table_unavailable";
             table->GetRowStruct() = schema;
             table->AddRow(name, definition, schema);
-            const auto* mounted = table->FindRowUnchecked(name);
+            auto* mounted = table->FindRowUnchecked(name);
             if (!mounted) return "stock_mounted_journal_template_unavailable";
+            step->SetPropertyValueInContainer(mounted, 1);
             if (role == Role::client) return "stock-mounted-journal-mounted";
-            auto* entry = active.map->FindOrAdd(&name, active.layout,
-                [&](const void* raw) { return active.key->GetValueTypeHash(raw); },
-                [&](const void* left, const void* right) { return active.key->Identical(left, right); },
-                [&](void* key, void* value) {
-                    active.key->InitializeValue(key);
-                    active.key->SetPropertyValue(key, name);
-                    row->InitializeValue(value);
-                });
+            auto* entry = active.add(name, row);
             if (!entry) return "stock_mounted_journal_active_unavailable";
             row->CopyCompleteValue(entry, mounted);
             step->SetPropertyValueInContainer(entry, 1);
@@ -239,15 +305,7 @@ namespace
         }
         auto* entry = active.row(name);
         if (role == Role::host && action == "mounted-retire")
-        {
-            const auto index = active.map->FindPairIndex(&name, active.layout,
-                [&](const void* raw) { return active.key->GetValueTypeHash(raw); },
-                [&](const void* left, const void* right) { return active.key->Identical(left, right); });
-            if (!entry || index < 0) return "stock_mounted_journal_active_unavailable";
-            row->DestroyValue(entry);
-            active.map->RemoveAt(index, active.layout);
-            return active.row(name) ? "stock_mounted_journal_removal_unverified" : "stock-mounted-journal-absent";
-        }
+            return active.remove(name, row) ? "stock-mounted-journal-absent" : "stock_mounted_journal_removal_unverified";
         if (role != Role::client || action != "mounted-view") return "stock_mounted_journal_fixture_invalid";
         if (!entry) return "stock-mounted-journal-absent";
         const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
@@ -266,7 +324,9 @@ namespace
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
-            request.pawn.starts_with("mounted-")) return stock_mounted_journal_fixture(canonical, request.pawn, role);
+            request.pawn.starts_with("mounted-"))
+            return request.pawn.starts_with("mounted-board-") ? stock_mounted_board_fixture(seat, request.pawn, role)
+                : stock_mounted_journal_fixture(canonical, request.pawn, role);
         if (request.action == 72 && role == Role::host)
         {
             if (request.pawn == "callback") return finish_turnin_witness();

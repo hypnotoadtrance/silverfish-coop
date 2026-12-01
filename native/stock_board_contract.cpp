@@ -4,6 +4,7 @@
 #include "content_paths.hpp"
 #include "quest_rewards.hpp"
 #include "session_observation.hpp"
+#include "stock_quest_journal.hpp"
 #include "world_path.hpp"
 #include "zone_exit.hpp"
 
@@ -1161,17 +1162,22 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         !quest_map(offers, room->board.actor, STR("Contracts"), max_menu, fields.schema) ||
         !flags.bind<U::FNameProperty, U::FIntProperty>(room->save, room->save, STR("Flags"), max_journal)) return refusal("catalog_extent");
 
-    std::vector<std::string> available, ready;
+    std::vector<silverfish::native_stock_quest_journal::OfferedTemplate> available;
+    std::vector<std::string> ready;
     Inventory inventory;
     const bool inventory_ready = inventory.bind(room->receiving);
     const bool ordinary_turn_in = !room->board.authored_turn_in ||
         turn_in_callbacks(room->board.actor, room->world, true).has_value();
-    const auto catalogued = offers.visit([&](const void* entry, void* row) {
+    const auto offers_read = offers.visit([&](const void* entry, void* row) {
         const auto key = static_cast<U::FNameProperty*>(offers.key)->GetPropertyValue(entry);
         auto id = quest_text(key);
-        if (quest_id(std::string_view{id}) && !active.get(key) && fields.start(row)) available.push_back(std::move(id));
+        if (quest_id(std::string_view{id}) && !active.get(key) && fields.start(row))
+            available.push_back({std::move(id), row, {}});
         return true;
-    }) && active.visit([&](const void* entry, void* row) {
+    });
+    if (!offers_read) return refusal("catalog_scope_changed");
+    silverfish::native_stock_quest_journal::match_offer_tables(static_cast<U::FStructProperty*>(offers.value), available);
+    const auto catalogued = active.visit([&](const void* entry, void* row) {
         const auto key = static_cast<U::FNameProperty*>(active.key)->GetPropertyValue(entry);
         auto id = quest_text(key);
         if (!quest_id(std::string_view{id}) || std::ranges::find(*excluded_ids, id) != excluded_ids->end() ||
@@ -1202,12 +1208,19 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         return true;
     });
     if (!catalogued || !unchanged(*room, host, pawn, board)) return refusal("catalog_scope_changed");
-    std::ranges::sort(available);
+    std::ranges::sort(available, {}, &silverfish::native_stock_quest_journal::OfferedTemplate::id);
+    std::vector<std::string> offered;
+    offered.reserve(available.size());
+    for (auto& entry : available)
+    {
+        if (!entry.table.empty()) entry.id.append("|").append(entry.table);
+        offered.push_back(std::move(entry.id));
+    }
     std::ranges::sort(ready);
     if (ready.size() > max_menu) ready.resize(max_menu);
     return {true, "Verified the current stock board options",
         std::format("native-board-contract-catalog\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", host.map, pawn, board,
-            available.size(), ready.size(), csv(available), csv(ready))};
+            offered.size(), ready.size(), csv(offered), csv(ready))};
 }
 
 board_contract::Result board_contract::action(const Snapshot& host, std::string_view pawn, std::string_view board,

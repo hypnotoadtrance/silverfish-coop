@@ -7,7 +7,7 @@
 #include <string>
 #include <string_view>
 
-namespace RC::Unreal { class UWorld; class UObject; }
+namespace RC::Unreal { class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_quest_journal
@@ -22,6 +22,18 @@ namespace silverfish::native_stock_quest_journal
         std::string_view status;
         std::size_t count{};
     };
+
+    struct OfferedTemplate
+    {
+        std::string id;
+        const void* row{};
+        std::string table;
+    };
+
+    // Resolve display sources while the authored rows are still bound to the current board.
+    void match_offer_tables(RC::Unreal::FStructProperty* offer_type, std::span<OfferedTemplate> offers);
+    bool valid_offer_table(std::string_view path);
+    const void* loaded_offer(RC::Unreal::UScriptStruct* schema, std::string_view id, std::string_view path);
 
     // The caller supplies the authenticated local snapshot on Unreal's game thread.
     std::string canonical_rows(const session_observation::Snapshot& host);

@@ -4,8 +4,7 @@ import re
 import time
 
 from . import native_guest_inventory, native_inventory_layout, party
-from .content_paths import actor_package, quest_id
-from .native_map_preflight import valid_campaign_package
+from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, quest_id, table_object_path
 
 
 CAPTURE = "native-stock-quest-journal-capture"
@@ -15,9 +14,7 @@ HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 MAX_ROWS = 128
-_TABLE_PATH_LIMIT = 180
-BODY_LIMIT = MAX_ROWS * (129 + _TABLE_PATH_LIMIT)
-_TABLE_LEAF = re.compile(r"[A-Za-z0-9_]+")
+BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT)
 PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
 PHOTO_RESULT = "native_resident_stock_photo"
@@ -59,18 +56,11 @@ def parse_photo_reply(raw, fields):
     return {PHOTO_RESULT: outcome}
 
 
-def _table_path(path):
-    if not isinstance(path, str) or len(path) > _TABLE_PATH_LIMIT:
-        return False
-    package, _, asset = path.partition(".")
-    return valid_campaign_package(package) and _TABLE_LEAF.fullmatch(asset) is not None
-
-
 def _rows(records):
     rows, templates = {}, {}
     for record in records:
         if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
-                or len(record) == 5 and not _table_path(record[4])):
+                or len(record) == 5 and not table_object_path(record[4])):
             raise RuntimeError("The stock journal returned an invalid quest row")
         try:
             step, final = map(int, record[2:4])
@@ -216,7 +206,7 @@ class GuestView:
             return
         templates = frame.get("templates", {})
         if (not isinstance(templates, dict) or not templates.keys() <= rows.keys()
-                or any(not _table_path(path) for path in templates.values())):
+                or any(not table_object_path(path) for path in templates.values())):
             return
         payload = _encode(rows, templates)
         if self.applied == payload or time.monotonic() < self.retry_at:

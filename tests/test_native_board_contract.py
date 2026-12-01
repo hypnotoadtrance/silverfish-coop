@@ -466,6 +466,42 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Invalid stock board catalog entries"):
             board.parse_catalog((*fields[:4], "2", *fields[5:]))
 
+    def test_catalog_keeps_exact_templates_for_offered_rows(self):
+        source = "/ContentPack/QuestData/Contracts.MarketContracts"
+        offers = UNREGISTERED_KILL + "|" + source
+        fields = (board.CATALOG, SHOPKEEP, PAWN, BOARD, "1", "1", offers, EYE)
+        catalog = board.parse_catalog(fields)
+        self.assertEqual(catalog["templates"], {UNREGISTERED_KILL: source})
+        self.assertEqual(board.catalog_wire(catalog["offers"], catalog["turnins"], catalog["templates"]), (offers, EYE))
+        for other in (EYE + "|" + source, UNREGISTERED_KILL.lower()):
+            with self.subTest(entry=other), self.assertRaises(ValueError):
+                board.parse_catalog((*fields[:-1], other))
+        with self.assertRaises(ValueError):
+            board.catalog_wire([UNREGISTERED_KILL], [EYE], {EYE: source})
+
+    async def test_resident_stock_menu_sends_the_large_catalog_as_a_body(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        offer_ids = [f"Unregistered_Quest_Number_{index}" for index in range(100)]
+        source = "/ContentPack/Imported/Content/QuestData/Spring/Contracts.MarketContracts"
+        offers, ready = board.catalog_wire(offer_ids, [EYE], {name: source for name in offer_ids})
+        body = f"{offers}\t{ready}\n".encode("ascii")
+        self.assertGreater(len(body), 8192)
+
+        async def reply(request, timeout):
+            header, remainder = request.split(b"\n", 1)
+            nonce, *fields = header.decode("ascii").split("\t")
+            self.assertEqual(fields, [board.MENU_OPEN, "12", SHOPKEEP, PAWN, "@", "@"])
+            self.assertEqual(remainder, body)
+            return (f"{board.MENU_REPLY}\t1\t{nonce}\tconnected\t{SHOPKEEP}\taccepted\tverified\n"
+                    f"native-wire-board-stock\t{SHOPKEEP}\t{PAWN}\t{BOARD}\t-\tvisible\t12\t12\n")
+
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=reply))
+        answer = await bridge.command(board.MENU_OPEN, "12", SHOPKEEP, PAWN, "@", "@", catalog_body=body)
+        self.assertEqual(answer[board.MENU_KEY]["open"], 12)
+        with self.assertRaisesRegex(ValueError, "Invalid native bounty board catalog body"):
+            await bridge.command(board.MENU_OPEN, "12", SHOPKEEP, PAWN, "@", "@", catalog_body=b"a\tb\tc\n")
+        bridge.local_bridge.command.assert_awaited_once()
+
     async def test_gunsmith_catalog_requires_an_allowed_map_and_reads_the_exact_board(self):
         host = self.host()
         area = "/Game/Classes/Maps/Maps_SafeZones/Shop_Gunsmith_P"

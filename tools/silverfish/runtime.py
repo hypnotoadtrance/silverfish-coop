@@ -4819,7 +4819,8 @@ class Bridge:
     @staticmethod
     def _local_board_menu_reply(raw: str, fields: tuple[str, ...]) -> dict:
         tag = native_board_contract.MENU_REPLY
-        rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= 32768 and raw.endswith("\n") else []
+        limit = native_board_contract.MAX_CATALOG_BODY if fields[1] == native_board_contract.CATALOG else 32768
+        rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= limit and raw.endswith("\n") else []
         if not rows or len(rows[0]) != 7 or rows[0][:3] != [tag, "1", fields[0]]:
             raise RuntimeError("The stock board receipt did not match the request")
         _, _, nonce, phase, area, result, message = rows[0]
@@ -5154,6 +5155,10 @@ class Bridge:
             if (self.local_bridge is None or len(arguments) != 3 or arguments[2] != "body"
                     or not native_stock_quest_journal.valid_body(catalog_body)):
                 raise ValueError("Invalid native quest journal body")
+        elif action == native_board_contract.MENU_OPEN and catalog_body is not None:
+            if (self.local_bridge is None or len(arguments) != 5 or arguments[3:] != ("@", "@")
+                    or not native_board_contract.valid_catalog_body(catalog_body)):
+                raise ValueError("Invalid native bounty board catalog body")
         elif catalog_body is not None and not barter_view and action not in native_resident_bags.BODY_COMMANDS and action != MATRIX_STOCK:
             raise ValueError("This command does not accept a catalog body")
         if self.local_bridge is None:

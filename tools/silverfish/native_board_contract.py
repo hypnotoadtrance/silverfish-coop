@@ -3,7 +3,7 @@
 import re
 import time
 
-from .content_paths import item_class_name, quest_id
+from .content_paths import item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_inventory, native_loot, native_rewards, party
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
@@ -29,6 +29,7 @@ STREAM_PREFIX = "stream:"
 COMPLETE = -10
 MAX_OBJECTIVES = 16
 MAX_FOLLOWUPS = 16
+MAX_CATALOG_BODY = 64 * 1024
 _INSPECTED_FIELDS = ("step_before", "expected_step", "cash", "xp", "remaining")
 
 
@@ -157,18 +158,42 @@ def parse_catalog(fields):
     if len(fields) != 8:
         raise ValueError("Invalid stock board catalog")
 
-    def ids(raw, size):
+    def entries(raw, size):
         records = [] if raw == "-" else raw.split(",")
         if (not size.isascii() or not size.isdigit() or len(size) > 3 or int(size) > 128
-                or len(records) != int(size) or not all(map(quest_id, records)) or len(set(records)) != len(records)):
+                or len(records) != int(size)):
             raise ValueError("Invalid stock board catalog entries")
         return records
 
     area, pawn, board, offers_count, ready_count, offers, ready = fields[1:]
-    offers, ready = ids(offers, offers_count), ids(ready, ready_count)
-    if set(offers) & set(ready):
-        raise ValueError("A board contract cannot be both offered and ready")
-    return {"map": area, "pawn": pawn, "board": board, "offers": offers, "turnins": ready}
+    available, templates = [], {}
+    for entry in entries(offers, offers_count):
+        name, separator, source = entry.partition("|")
+        available.append(name)
+        if separator:
+            templates[name] = source
+    completed = entries(ready, ready_count)
+    catalog_wire(available, completed, templates)
+    return {"map": area, "pawn": pawn, "board": board, "offers": available, "turnins": completed,
+            **({"templates": templates} if templates else {})}
+
+
+def catalog_wire(offers, turnins, templates):
+    if (not isinstance(offers, list) or not isinstance(turnins, list)
+            or len(offers) > 128 or len(turnins) > 128 or not all(map(quest_id, offers + turnins))
+            or not isinstance(templates, dict) or not templates.keys() <= set(offers)
+            or not all(map(table_object_path, templates.values()))):
+        raise ValueError("Invalid stock board catalog entries")
+    if len({name.lower() for name in offers + turnins}) != len(offers) + len(turnins):
+        raise ValueError("A board contract cannot be listed twice or be both offered and ready")
+    return (",".join(f"{name}|{templates[name]}" if name in templates else name for name in offers) or "-",
+            ",".join(turnins) or "-")
+
+
+def valid_catalog_body(body):
+    return (isinstance(body, bytes) and 3 < len(body) <= MAX_CATALOG_BODY and body.isascii()
+            and body.endswith(b"\n") and body.count(b"\t") == 1
+            and b"\n" not in body[:-1] and b"\r" not in body and b"\0" not in body)
 
 
 def scope(host, actor, selected_board):

@@ -281,13 +281,13 @@ namespace
     }
 
     std::string mounted_source(const QuestMap& quests, std::span<const LoadedQuestTable> tables,
-        U::FName key, const void* active)
+        U::FName key, const void* active, U::FStructProperty* offer_type = nullptr)
     {
         std::string result;
         for (const auto& source : tables)
         {
             const auto* row = source.table->FindRowUnchecked(key);
-            if (!row || !quests.same_display(row, active)) continue;
+            if (!row || !quests.same_display(row, active) || (offer_type && !offer_type->Identical(row, active))) continue;
             if (!result.empty()) return {};
             result = source.path;
         }
@@ -615,6 +615,38 @@ bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest,
     if (key.IsNone()) return true;
     const auto* entry = rows.entries.find_value(rows.entries.data(canonical), key);
     return !entry || rows.step->GetPropertyValueInContainer(entry) == step;
+}
+
+void journal::match_offer_tables(U::FStructProperty* offer_type, std::span<OfferedTemplate> offers)
+{
+    QuestMap quests;
+    quests.type = offer_type->GetStruct().Get();
+    auto* stock = stock_table(quests);
+    std::optional<std::vector<LoadedQuestTable>> sources;
+    for (auto& offer : offers)
+    {
+        const auto key = known_name(offer.id);
+        if (!key || !offer.row || (stock && stock->FindRowUnchecked(*key))) continue;
+        if (!sources)
+            sources = quests.bind_display() ? mounted_quest_tables(quests, stock) : std::vector<LoadedQuestTable>{};
+        offer.table = mounted_source(quests, *sources, *key, offer.row, offer_type);
+    }
+}
+
+bool journal::valid_offer_table(std::string_view path)
+{
+    return valid_table_path(path);
+}
+
+const void* journal::loaded_offer(U::UScriptStruct* schema, std::string_view id, std::string_view path)
+{
+    if (!valid_table_path(path)) return nullptr;
+    QuestMap quests;
+    quests.type = schema;
+    auto* table = mounted_table(quests, path);
+    const auto key = known_name(id);
+    const auto* row = table && key ? table->FindRowUnchecked(*key) : nullptr;
+    return row && quests.bind_display() && quests.valid_details(row) ? row : nullptr;
 }
 
 std::optional<int> journal::active_step(U::UObject* canonical, std::string_view quest)

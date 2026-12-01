@@ -2842,7 +2842,7 @@ MOUNTED_JOURNAL_QUEST = "SFCoop_MountedQuestFixture"
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
 
 
-async def prove_guest_mounted_journal(shared, fixture, client, identity, stock):
+async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):
     journal = native_stock_quest_journal
     match = lambda row: quick_slot_match(identity, row)
     seeded = await message(shared / "b-mounted-journal-seeded.json", match, timeout=10)
@@ -2875,9 +2875,24 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock):
     runtime.write_json(shared / "a-mounted-journal-proof.json", {
         **identity, "verified": True, "row": expected, "stock_projected_without_template": True, "retired": True,
     })
+    await message(shared / "b-mounted-board-enabled.json", match, timeout=10)
+    menu, _ = await open_stock_board(fixture, client, identity, after=prior_menu)
+    catalog = await client.gameplay_action(native_board_contract.CATALOG, uuid.uuid4().hex, menu["board"])
+    assert catalog[native_board_contract.CATALOG_KEY]["templates"].get(MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE
+    click = (await fixture.action(74, "mounted-board-pick")).decode("ascii")
+    assert click.startswith(f"stock-board-accept-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), click
+    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
+    assert await fixture.action(74, "mounted-view") == f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
+    runtime.write_json(shared / "a-mounted-board-proof.json", {
+        **identity, "verified": True, "accepted": click, "row": expected,
+    })
+    await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
+    await wait_for(lambda: client.stock_quest_journal.applied and
+                   MOUNTED_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
+                   "retirement of the fixture quest after board acceptance", timeout=8)
 
 
-async def prove_host_mounted_journal(shared, fixture, identity):
+async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged):
     seed = (await fixture.action(72, "mounted-seed")).decode("ascii").split("\t")
     assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
     match = lambda row: quick_slot_match(identity, row)
@@ -2886,6 +2901,15 @@ async def prove_host_mounted_journal(shared, fixture, identity):
     assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
     runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
     await message(shared / "a-mounted-journal-proof.json", match, timeout=14)
+    assert await fixture.action(72, "mounted-board-enable") == b"stock-mounted-board-enabled"
+    runtime.write_json(shared / "b-mounted-board-enabled.json", identity)
+    try:
+        await message(shared / "a-mounted-board-proof.json", match, timeout=34)
+    finally:
+        assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"
+    assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
+    assert checkpoint_unchanged(), "Board acceptance changed the disk checkpoint"
+    runtime.write_json(shared / "b-mounted-board-cleaned.json", identity)
 
 
 async def prove_guest_board(shared, fixture, client, identity):
@@ -2972,7 +2996,7 @@ async def prove_guest_board(shared, fixture, client, identity):
                 break
             await asyncio.sleep(.1)
     runtime.write_json(shared / "a-stock-board-proof.json", {**evidence, "guest_wallet_reported": True})
-    await prove_guest_mounted_journal(shared, fixture, client, identity, quest)
+    await prove_guest_mounted_journal(shared, fixture, client, identity, quest, menu["open"])
 
 
 async def prove_host_board(shared, fixture, host, identity, character, pawn, checkpoint, engine):
@@ -3057,7 +3081,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         assert baseline == checkpoint(engine)["revision"]
         runtime.write_json(shared / f"b-stock-board-wallet-{operation}.json", identity)
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
-    await prove_host_mounted_journal(shared, fixture, identity)
+    await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"])
 
 
 async def prove_guest_simmi(shared, fixture, client, identity):

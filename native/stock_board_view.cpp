@@ -4,6 +4,7 @@
 #include "guest_join.hpp"
 #include "session_observation.hpp"
 #include "stock_board_contract.hpp"
+#include "stock_quest_journal.hpp"
 #include "weather_reflection.hpp"
 
 #include <Unreal/Engine/UDataTable.hpp>
@@ -29,6 +30,7 @@ namespace
     namespace guest = silverfish::native_guest_join;
     namespace observation = silverfish::session_observation;
     namespace board = silverfish::stock_board_contract;
+    namespace journal = silverfish::native_stock_quest_journal;
     using Clock = std::chrono::steady_clock;
     using engine::field;
     using engine::find;
@@ -291,16 +293,26 @@ namespace
         return silverfish::content_paths::quest_id(std::string_view{id}) ? std::move(id) : std::string{};
     }
 
-    std::optional<std::vector<U::FName>> parse_tags(std::string_view wire, std::vector<std::string>& seen)
+    struct Tag
     {
-        std::vector<U::FName> tags;
+        U::FName key;
+        std::string_view id, table;
+    };
+
+    std::optional<std::vector<Tag>> parse_tags(std::string_view wire, bool permit_table, std::vector<std::string>& seen)
+    {
+        std::vector<Tag> tags;
         if (wire == "-") return tags;
-        if (wire.empty() || wire.size() > 8192) return {};
+        if (wire.empty() || wire.size() > journal::body_limit) return {};
         while (true)
         {
             const auto comma = wire.find(',');
-            const auto id = wire.substr(0, comma);
-            if (tags.size() >= max_quests || !silverfish::content_paths::quest_id(id)) return {};
+            const auto option = wire.substr(0, comma);
+            const auto split = option.find('|');
+            const auto id = option.substr(0, split);
+            const auto table = split == option.npos ? std::string_view{} : option.substr(split + 1);
+            if (tags.size() >= max_quests || !silverfish::content_paths::quest_id(id) ||
+                (split != option.npos && (!permit_table || !journal::valid_offer_table(table)))) return {};
             std::string lower(id);
             std::ranges::transform(lower, lower.begin(), [](char c) {
                 return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
@@ -310,7 +322,7 @@ namespace
             const auto name = std::wstring{id.begin(), id.end()};
             auto key = U::FName{name.c_str(), U::FNAME_Find};
             if (canonical(key) != id) key = U::FName{};
-            tags.push_back(key);
+            tags.push_back({key, id, table});
             if (comma == wire.npos) break;
             wire.remove_prefix(comma + 1);
         }
@@ -401,7 +413,7 @@ namespace
             return native.map->Identical(map, contracts.get()) && native.array->Identical(array, validated.get());
         }
 
-        bool install(U::UObject* target, Screen& screen, const std::vector<U::FName>& offers, const std::vector<U::FName>& ready)
+        bool install(U::UObject* target, Screen& screen, const std::vector<Tag>& offers, const std::vector<Tag>& ready)
         {
             if (!native.bind(target)) return false;
             auto* original = native.map->ContainerPtrToValuePtr<U::FScriptMap>(target);
@@ -421,20 +433,27 @@ namespace
             auto* table = find<U::UDataTable>(quest_table);
             if (!exact(table, STR("/Script/Engine.DataTable")) || table->GetRowStruct().Get() != native.schema) table = nullptr;
             auto* proposed_map = static_cast<U::FScriptMap*>(proposed_contracts.get());
-            for (const auto& key : offers)
+            for (const auto& offer : offers)
             {
+                const auto key = offer.key;
                 if (key.IsNone()) continue;
-                const auto* data = original->FindValue(&key, native.layout, native.hash(), native.equal());
-                if (!data && table) data = table->FindRowUnchecked(key);
+                const void* data{};
+                if (!offer.table.empty()) data = journal::loaded_offer(native.schema, offer.id, offer.table);
+                else
+                {
+                    data = original->FindValue(&key, native.layout, native.hash(), native.equal());
+                    if (!data && table) data = table->FindRowUnchecked(key);
+                }
                 if (!data) continue;
                 native.insert(*proposed_map, key, data);
                 screen.offers.push_back(key);
             }
 
             U::FScriptArrayHelper proposed_array(native.array, proposed_validated.get());
-            for (const auto& key : ready)
+            for (const auto& turnin : ready)
             {
-                if (key.IsNone()) continue;
+                const auto key = turnin.key;
+                if (key.IsNone() || !journal::active_step(screen.save.Get(), turnin.id)) continue;
                 native.redeemed->SetPropertyValue(proposed_array.GetRawPtr(proposed_array.AddValues(1)), key);
                 screen.turnins.push_back(key);
             }
@@ -503,7 +522,7 @@ namespace
         return hide(screen);
     }
 
-    bool draw(Screen& screen, const std::vector<U::FName>& offers, const std::vector<U::FName>& ready)
+    bool draw(Screen& screen, const std::vector<Tag>& offers, const std::vector<Tag>& ready)
     {
         if (!screen.menu.Get() && !open_native(screen)) return false;
         auto* menu = screen.menu.Get();
@@ -565,7 +584,7 @@ namespace
         return top_menu(screen.controller.Get()) == widget && stock_menu(screen, widget);
     }
 
-    std::string apply(U::UWorld* world, std::span<const std::string_view> fields)
+    std::string apply(U::UWorld* world, std::span<const std::string_view> fields, std::string_view body)
     {
         constexpr auto stale = "wire_board_stock_scope_stale";
         if (fields.size() != 7 || !refresh(world))
@@ -579,8 +598,19 @@ namespace
         {
             if (*sequence != screen.opened || screen.visible)
                 return reply(fields[0], phase, screen.map, "wire_board_stock_open_stale");
+            auto offered = fields[5], completed = fields[6];
+            if (!body.empty())
+            {
+                if (offered != "@" || completed != "@" || !body.ends_with('\n') || body.size() > silverfish::stock_board_view::catalog_body_limit)
+                    return reply(fields[0], phase, screen.map, "wire_board_catalog_invalid");
+                body.remove_suffix(1);
+                const auto tab = body.find('\t');
+                if (tab == body.npos) return reply(fields[0], phase, screen.map, "wire_board_catalog_invalid");
+                offered = body.substr(0, tab);
+                completed = body.substr(tab + 1);
+            }
             std::vector<std::string> seen;
-            const auto offers = parse_tags(fields[5], seen), ready = parse_tags(fields[6], seen);
+            const auto offers = parse_tags(offered, true, seen), ready = parse_tags(completed, false, seen);
             if (!offers || !ready) return reply(fields[0], phase, screen.map, "wire_board_catalog_invalid");
             if (!draw(screen, *offers, *ready))
             {
@@ -635,10 +665,10 @@ namespace silverfish::stock_board_view
         catch (const std::exception&) { release(true); return {}; }
     }
 
-    std::string apply_ordinary(U::UWorld* world, std::span<const std::string_view> fields)
+    std::string apply_ordinary(U::UWorld* world, std::span<const std::string_view> fields, std::string_view body)
     {
         if (!U::IsInGameThreadRaw() || fields.empty()) return {};
-        try { return apply(world, fields); }
+        try { return apply(world, fields, body); }
         catch (const std::exception&)
         {
             release(true);
