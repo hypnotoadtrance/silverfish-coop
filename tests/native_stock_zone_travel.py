@@ -3044,7 +3044,10 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
         assert unheld["input"] == "host-impulse" and stock_prop_pose_matches(origin, unheld["origin"]), unheld
         settled_unheld = await observe_host_prop_settlement(
             shared, fixture, identity, "unheld", "The guest's body after the unheld host impulse",
-            accepts=lambda pose: math.dist(pose["location"], origin["location"]) >= 20)
+            accepts=lambda pose: (
+                math.dist(pose["location"], origin["location"]) >= 20
+                and pose["network"]["sleeping"] and pose["network"]["awake"] == 0
+            ))
     finally:
         effect = (await fixture.action(94, "rest-observe")).decode("ascii").split("\t")
         runtime.write_json(shared / "a-stock-host-prop-rest-notice.json", {**identity, "witness": effect})

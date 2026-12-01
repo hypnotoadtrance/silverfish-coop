@@ -44,9 +44,9 @@ For an offline parity check, build the [test shim](../../tests/fixtures/native_g
 
 ## Gameplay snapshot comparison
 
-The worker compares ordinary typed snapshot values in C++ before building each delta. It uses the existing Python comparison for reordered dictionaries, non-wire containers, and deeply nested values. Snapshot revisions and their wire format remain compatible.
+The worker compares ordinary typed snapshot values and builds changed rows and removal lists in C++. It also copies gameplay views so optimistic local edits cannot modify the last confirmed network state. Python handles reordered dictionaries during comparisons, custom objects, and copies beyond the native nesting limit. Snapshot revisions and their wire format remain compatible.
 
-Build the [snapshot comparison shim](../../tests/fixtures/native_snapshot_compare_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_snapshot_compare_v1.pyd`. Add its directory to `PYTHONPATH` and run `python -B -m unittest tests.test_native_snapshot_compare tests.test_session_input_scheduling`.
+Build the [snapshot test shim](../../tests/fixtures/native_snapshot_compare_module.cpp) with the same x64 CPython headers and `Py_NO_LINK_LIB`, as `_silverfish_snapshot_compare_v1.pyd`. Add its directory to `PYTHONPATH` and run `python -B -m unittest tests.test_native_snapshot_compare tests.test_session_input_scheduling`.
 
 ## Startup
 
