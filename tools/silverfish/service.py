@@ -151,7 +151,8 @@ GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start"
                         native_stash.LIST, native_stash.MOVE,
                         native_guest_ui.ACTION, native_guest_inventory.ACTION, native_inventory_layout.ACTION,
                          native_resident_consumable.ACTION, native_resident_passives.ACTION, native_sealed_package.ACTION,
-                         native_stock_quest_journal.PHOTO, native_flare.RESIDENT, *native_resident_combat.ACTIONS,
+                         native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
+                         native_flare.RESIDENT, *native_resident_combat.ACTIONS,
                         native_wallet.REPORT, native_inventory_grant.REPORT,
                         "native-loot-inspect", "native-loot-open", "native-loot-claim", native_loot.LOCKPICK, native_crate_outcome.REPORT,
                         *native_loot.PRY_TOOL_ACTIONS.values(),
@@ -3056,7 +3057,7 @@ class Host:
             native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
             native_sealed_package.ACTION,
             native_guest_consumable.COOKED_MEAL,
-            native_stock_quest_journal.PHOTO,
+            native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
             native_flare.RESIDENT, *native_resident_combat.ACTIONS,
             native_guest_weapon.SELECT_EQUIPMENT, native_guest_weapon.RELOAD, native_stock_switch.REPORT,
             native_board_contract.CATALOG, "native-quest-start", "native-quest-turnin", *native_finite_shop.ACTIONS,
@@ -3352,6 +3353,9 @@ class Host:
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action == native_stock_quest_journal.PHOTO:
                 result = await self.stock_quest_journal.record_photo(
+                    self, bridge, guest_id, character, request["operation_id"], target)
+            elif action == native_stock_quest_journal.DIALOGUE:
+                result = await self.stock_quest_journal.record_dialogue(
                     self, bridge, guest_id, character, request["operation_id"], target)
             elif action in native_resident_combat.ACTIONS:
                 result = await self.resident_combat.apply(

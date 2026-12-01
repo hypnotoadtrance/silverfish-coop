@@ -7,6 +7,7 @@
 #include "guest_item.hpp"
 #include "resident_party_view.hpp"
 #include "stock_board_view.hpp"
+#include "stock_quest_journal.hpp"
 #include "content_paths.hpp"
 #include "critter_view.hpp"
 #include "resident_critter.hpp"
@@ -2092,16 +2093,15 @@ namespace
     void observe_resident_broker_response(Iteration& iteration, Unreal::UObject* response, Unreal::UFunction* function,
         const void* parameters)
     {
-        if (!resident.binding.generation || resident.binding.host ||
-            (resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_BlackMarket_01" &&
-             resident.map != "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01") ||
-            !function || iteration.OriginalFunctionCallPrevented()) return;
+        if (!resident.binding.generation || !function || iteration.OriginalFunctionCallPrevented()) return;
         static const Unreal::FName click{STR("BndEvt__PlayerResponce_Widget_Button_0_K2Node_ComponentBoundEvent_1_OnButtonClickedEvent__DelegateSignature")};
         static const Unreal::FName graph{STR("ExecuteUbergraph_PlayerResponce_Widget")};
         const auto name = function->GetFName();
         if (name != click && name != graph) return;
         if (!live(response) || function->GetOuterPrivate() != response->GetClassPrivate() ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
+        namespace journal = silverfish::native_stock_quest_journal;
         if (name == graph)
         {
             auto* entry = input<Unreal::FIntProperty>(function, STR("EntryPoint"), 0);
@@ -2112,11 +2112,15 @@ namespace
 
         auto* pawn = resident.binding.pawn.Get();
         if (!silverfish::native_interaction_input::resident_loose_pickup_active(pawn)) return;
-        auto* world = static_cast<Unreal::UWorld*>(resident.binding.world.Get());
         auto* menu = top_menu_for(resident.binding.controller.Get());
         namespace broker = silverfish::native_broker_input;
-        const auto* offer = broker::selected_offer(world, pawn, menu, response);
-        if (!offer) return;
+        const auto* offer = resident.binding.host ? nullptr : broker::selected_offer(world, pawn, menu, response);
+        if (!offer)
+        {
+            auto quests = broker::selected_table_quests(world, pawn, menu, response);
+            if (!quests.empty()) journal::observe_dialogue_choice(world, resident.binding.host, quests);
+            return;
+        }
 
         const auto now = Clock::now();
         prune_resident_presses(now);

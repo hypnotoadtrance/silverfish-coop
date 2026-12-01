@@ -2,9 +2,11 @@
 
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace RC::LuaMadeSimple { class Lua; }
 namespace RC::Unreal { class UObject; class UWorld; }
+namespace silverfish::native_stock_quest_journal { struct DialogueQuest; }
 
 namespace silverfish::native_broker_input
 {
@@ -32,4 +34,6 @@ namespace silverfish::native_broker_input
     // Menu comes from the current local controller's actual top menu.
     const Quest* selected_offer(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
+    std::vector<silverfish::native_stock_quest_journal::DialogueQuest> selected_table_quests(
+        RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* menu, RC::Unreal::UObject* response);
 }

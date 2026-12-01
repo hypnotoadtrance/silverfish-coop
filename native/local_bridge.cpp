@@ -207,6 +207,7 @@ namespace
     constexpr std::string_view board_result_action = "native-wire-board-stock-result";
     constexpr std::string_view quest_capture_action = "native-stock-quest-journal-capture";
     constexpr std::string_view quest_photo_action = "native-resident-stock-photo";
+    constexpr std::string_view quest_dialogue_action = "native-resident-stock-dialogue";
     constexpr std::string_view quest_project_action = "native-stock-quest-journal-project";
     constexpr std::string_view quest_xp_action = "native-resident-quest-xp";
     constexpr std::string_view quest_xp_projection_action = "native-resident-quest-xp-project";
@@ -270,7 +271,7 @@ namespace
         campaign_map_package,
         resident_world_view, resident_lightning, resident_siren, resident_storm, resident_weapon_cues, resident_voice, resident_avatar,
         resident_board_catalog, resident_board_contract, resident_broker_station, resident_broker_offer, resident_board_view, resident_quest_capture,
-        resident_quest_project, resident_quest_photo, resident_quest_xp, resident_quest_xp_project,
+        resident_quest_project, resident_quest_photo, resident_quest_dialogue, resident_quest_xp, resident_quest_xp_project,
         resident_shop_view, resident_shop_item, resident_merchant, resident_take_ammo_host, resident_take_ammo_guest,
         resident_wallet_sync, resident_wallet_report, resident_reputation_project, resident_barter_catalog, resident_barter_exchange, resident_barter_view,
         resident_sewer_host, resident_sewer_guest,
@@ -531,6 +532,7 @@ namespace
             action == NativeCommand::resident_broker_station || action == NativeCommand::resident_broker_offer ||
             action == NativeCommand::resident_board_view || action == NativeCommand::resident_quest_capture ||
             action == NativeCommand::resident_quest_project || action == NativeCommand::resident_quest_photo ||
+            action == NativeCommand::resident_quest_dialogue ||
             action == NativeCommand::resident_quest_xp ||
             action == NativeCommand::resident_quest_xp_project;
     }
@@ -546,6 +548,7 @@ namespace
             case NativeCommand::resident_board_view: return count == 7;
             case NativeCommand::resident_quest_capture: return count == 3;
             case NativeCommand::resident_quest_photo: return count == 10;
+            case NativeCommand::resident_quest_dialogue: return count == 8;
             case NativeCommand::resident_quest_project: return count == 5;
             case NativeCommand::resident_quest_xp: return count == 7;
             case NativeCommand::resident_quest_xp_project: return count == 8;
@@ -681,6 +684,7 @@ namespace
                 if (action == broker_offer_action) return NativeCommand::resident_broker_offer;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == quest_photo_action) return NativeCommand::resident_quest_photo;
+                if (action == quest_dialogue_action) return NativeCommand::resident_quest_dialogue;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
                 if (action == rest_apply_action) return NativeCommand::resident_rest_apply;
                 if (action == quest_xp_action) return NativeCommand::resident_quest_xp;
@@ -8367,6 +8371,24 @@ namespace
         const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
         const auto* connection = host && host->phase == observation::Phase::hosting && host->connection
             ? &*host->connection : nullptr;
+        if (action == NativeCommand::resident_quest_dialogue)
+        {
+            namespace saves = silverfish::native_host_guest_save;
+            auto result = std::string_view{"stock_dialogue_scope_unavailable"};
+            const auto visit = unsigned_field(fields[5]);
+            if (connection && host->roster && !connection->pawns.empty() && area == fields[2] &&
+                native_scope_id(fields[3]) && visit && *visit &&
+                saves::find_live(*host->roster, connection->pawns.front().save, host->scope, fields[6], fields[7]))
+            {
+                try { result = journal::settle_dialogue(*connection, *visit, fields[3], fields[4]); }
+                catch (const std::exception&) { result = "stock_dialogue_journal_unavailable"; }
+            }
+            std::string reply;
+            append_loot_columns(reply, {"native-resident-stock-dialogue-reply", "1", fields[0],
+                fields[2], fields[3], fields[4], fields[5], fields[6], fields[7], result});
+            publish(std::move(reply));
+            return;
+        }
         if (action == NativeCommand::resident_quest_photo)
         {
             namespace saves = silverfish::native_host_guest_save;

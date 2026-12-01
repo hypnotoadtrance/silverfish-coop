@@ -32,6 +32,11 @@ namespace silverfish::native_stock_quest_journal
         std::string source;
     };
 
+    struct DialogueQuest
+    {
+        std::string id, table;
+    };
+
     // Capture the offer while the authored rows are still bound to the current board.
     void describe_offers(RC::Unreal::FStructProperty* offer_type, std::span<QuestTemplate> offers);
     bool paint_runtime_offer(RC::Unreal::UScriptStruct* schema, void* prepared_row, std::string_view source);
@@ -72,6 +77,9 @@ namespace silverfish::native_stock_quest_journal
     void uninstall_photo_hooks();
     void observe_guest_photo(const session_observation::Snapshot& guest);
     std::uint64_t observe_host_photo(const session_observation::Snapshot& host);
+    void observe_dialogue_choice(RC::Unreal::UWorld* world, bool host, std::span<DialogueQuest> quests);
+    std::string_view settle_dialogue(const session_observation::Snapshot& host, std::uint64_t visit,
+        std::string_view operation, std::string_view activation);
     std::string_view settle_photo(const session_observation::Snapshot& host, std::uint64_t visit, std::string_view operation,
         std::string_view actor, std::string_view component, std::string_view quest);
 }

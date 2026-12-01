@@ -84,6 +84,7 @@ void journal::observe_guest_photo(const census::Snapshot& guest)
         photo_guest = {guest.world, visit->save, std::string{visit->session}, std::string{visit->visit},
             std::string{visit->scope}, std::string{visit->map}, pawn};
     }
+    publish_dialogue_activations(guest.world, visit->save);
     while (!photo_guest.pending.empty() && silverfish::local_bridge::queue_input(photo_guest.pending.front()))
         photo_guest.pending.pop_front();
 }

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <exception>
@@ -920,6 +921,7 @@ std::string journal::guest_rows(U::UWorld* world)
     catch (const std::exception&) { return {}; }
 }
 
+#include "stock_quest_dialogue.inc"
 #include "stock_quest_photo_hooks.inc"
 
 void journal::clear(U::UWorld* world)

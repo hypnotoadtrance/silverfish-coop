@@ -1466,7 +1466,7 @@ class Bridge:
                     self._local_resident_sealed_host.append(record)
                 elif record.startswith((native_inventory_layout.INPUT, native_resident_consumable.INPUT, native_sealed_package.INPUT,
                                         native_resident_passives.INPUT,
-                                        native_stock_quest_journal.PHOTO_INPUT, native_flare.RESIDENT_INPUT,
+                                        native_stock_quest_journal.PHOTO_INPUT, native_stock_quest_journal.DIALOGUE_INPUT, native_flare.RESIDENT_INPUT,
                                         *native_resident_combat.INPUTS)):
                     self._local_personal_inventory_records.append(record)
                 elif record.startswith(b"stock-door-settled\t"):
@@ -1576,6 +1576,7 @@ class Bridge:
                          or native_sealed_package.parse_input(record)
                          or native_resident_passives.parse_input(record)
                          or native_stock_quest_journal.parse_photo_input(record)
+                         or native_stock_quest_journal.parse_dialogue_input(record)
                          or native_flare.parse_resident_input(record)
                          or native_resident_combat.parse_input(record)):
                 records.append(entry)
@@ -5184,7 +5185,8 @@ class Bridge:
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
             if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
-                          native_stock_quest_journal.PHOTO, native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
+                          native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
+                          native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
                           native_flare.RESIDENT,
                           native_mindcore_carry.RESIDENT, native_mindcore_carry.RESIDENT_LEASE,
                           native_resident_tape.AUTHORITY, native_resident_tape.PROJECT, native_resident_tape.NOTICE,
@@ -5430,6 +5432,8 @@ class Bridge:
                 return native_stock_quest_journal.parse_reply(raw, fields, catalog_body)
             if action == native_stock_quest_journal.PHOTO:
                 return native_stock_quest_journal.parse_photo_reply(raw, fields)
+            if action == native_stock_quest_journal.DIALOGUE:
+                return native_stock_quest_journal.parse_dialogue_reply(raw, fields)
             if (action in (native_dead_drop.PROJECT, native_dead_drop.CLEAR)
                     and raw.startswith(native_dead_drop.REPLY + "\t")):
                 return native_dead_drop.parse_projection_reply(raw, fields)

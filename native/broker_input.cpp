@@ -1,5 +1,7 @@
 #include "broker_input.hpp"
+#include "content_paths.hpp"
 #include "interaction_input.hpp"
+#include "stock_quest_journal.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -518,6 +520,55 @@ namespace silverfish::native_broker_input
         for (const auto& offer : quests)
             if (const auto* expected = cooked_offer(world, offer); expected && entry->Identical(data, expected)) return &offer;
         return nullptr;
+    }
+
+    std::vector<silverfish::native_stock_quest_journal::DialogueQuest> selected_table_quests(
+        U::UWorld* world, U::UObject* pawn, U::UObject* menu, U::UObject* response)
+    {
+        namespace journal = silverfish::native_stock_quest_journal;
+        constexpr int quest_limit = 8;
+        auto* entry = field<U::FStructProperty>(response, STR("Entry"));
+        auto* schema = entry ? entry->GetStruct().Get() : nullptr;
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));
+        auto* activate = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+        auto* item = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
+        if (!schema || schema != find<U::UScriptStruct>(response_type) || !handle || !quest_schema || !item ||
+            item->GetStruct().Get() != handle) return {};
+        const auto* data = entry->ContainerPtrToValuePtr<void>(response);
+        U::FScriptArrayHelper offered(activate, activate->ContainerPtrToValuePtr<void>(data));
+        if (offered.Num() < 1 || offered.Num() > quest_limit || !selected_response(world, pawn, menu, response)) return {};
+        for (const auto* name : {STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23"),
+                STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"), STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
+        {
+            auto* effects = field<U::FArrayProperty>(schema, name);
+            if (!effects || U::FScriptArrayHelper(effects, effects->ContainerPtrToValuePtr<void>(data)).Num() != 0) return {};
+        }
+        for (const auto* name : {STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
+                STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F")})
+        {
+            const auto* effects = field<U::FMapProperty>(schema, name);
+            if (!effects || effects->ContainerPtrToValuePtr<U::FScriptMap>(data)->Num() != 0) return {};
+        }
+        auto* table_field = field<U::FObjectProperty>(handle, STR("DataTable"));
+        auto* row_field = field<U::FNameProperty>(handle, STR("RowName"));
+        if (!table_field || !row_field) return {};
+        std::vector<journal::DialogueQuest> result;
+        for (int index = 0; index < offered.Num(); ++index)
+        {
+            const auto* value = offered.GetRawPtr(index);
+            auto* table = U::Cast<U::UDataTable>(read(table_field, value));
+            const auto row = row_field->GetPropertyValueInContainer(value);
+            if (!live(table) || table->GetRowStruct().Get() != quest_schema || row.IsNone() ||
+                !table->FindRowUnchecked(row)) return {};
+            auto id = RC::to_utf8_string(row.ToString());
+            if (id == "Note_FarmHouse") id = "Note_Farmhouse";
+            auto path = RC::to_utf8_string(table->GetPathName());
+            if (!content_paths::quest_id(std::string_view{id}) || !journal::valid_template_table(path) ||
+                std::ranges::find(result, id, &journal::DialogueQuest::id) != result.end()) return {};
+            result.push_back({std::move(id), std::move(path)});
+        }
+        return result;
     }
 
     U::UObject* resident_station(U::UWorld* world, U::UObject* component)

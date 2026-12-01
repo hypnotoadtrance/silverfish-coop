@@ -1,0 +1,132 @@
+namespace
+{
+    constexpr std::string_view dialogue_action = "native-resident-stock-dialogue";
+    constexpr auto dialogue_lifetime = std::chrono::seconds{2};
+    constexpr std::uint64_t sequence_limit = (std::uint64_t{1} << 53) - 1;
+
+    U::UObject* dialogue_save(U::UWorld* world, bool host)
+    {
+        if (host) return current_photo_host_save(world);
+        auto* save = guest_save(world, photo_guest.visit, photo_guest.map);
+        return photo_guest.world.Get() == world && photo_guest.save.Get() == save ? save : nullptr;
+    }
+
+    void* insert_quest(QuestMap& quests, U::FScriptMap* active, const U::FName& key, const void* source, int step)
+    {
+        if (active->Num() >= sparse_limit) return nullptr;
+        auto* row = quests.entries.add(active, key, quests.row);
+        if (!row) return nullptr;
+        quests.row->CopyCompleteValue(row, source);
+        quests.step->SetPropertyValueInContainer(row, step);
+        return row;
+    }
+
+    void publish_dialogue_activations(U::UWorld* world, U::UObject* save)
+    {
+        if (photo_guest.dialogue.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        QuestMap quests;
+        if (guest_save(world, photo_guest.visit, photo_guest.map) != save ||
+            !quests.bind(save) || !quests.bind_display()) return;
+        auto* active = quests.entries.data(save);
+        for (auto activation = photo_guest.dialogue.begin(); activation != photo_guest.dialogue.end();)
+        {
+            if (activation->expires <= now)
+            {
+                activation = photo_guest.dialogue.erase(activation);
+                continue;
+            }
+            if (photo_guest.pending.size() >= photo_queue_limit || photo_guest.serial == sequence_limit) break;
+            const auto& quest = activation->quest;
+            const auto key = known_name(quest.id);
+            const auto* row = key ? quests.entries.find_value(active, *key) : nullptr;
+            const auto step = row ? quests.step->GetPropertyValueInContainer(row) : 0;
+            if (step <= 0 || step > quests.final->GetPropertyValueInContainer(row))
+            {
+                ++activation;
+                continue;
+            }
+            const auto* source = journal::loaded_template(quests.type, quest.id, quest.table);
+            if (!source || !quests.same_display(source, row))
+            {
+                activation = photo_guest.dialogue.erase(activation);
+                continue;
+            }
+            photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}|{}|{}\n",
+                dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
+                photo_guest.pawn, ++photo_guest.serial, quest.id, quest.table, step));
+            activation = photo_guest.dialogue.erase(activation);
+        }
+    }
+}
+
+void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<DialogueQuest> offered)
+{
+    if (!U::IsInGameThreadRaw()) return;
+    auto* save = dialogue_save(world, host);
+    QuestMap quests;
+    if (!save || !quests.bind(save)) return;
+    auto& pending = host ? photo_host.dialogue : photo_guest.dialogue;
+    auto* active = quests.entries.data(save);
+    const auto now = std::chrono::steady_clock::now();
+    auto* stock = stock_table(quests);
+    if (!stock) return;
+    std::erase_if(pending, [now](const auto& activation) { return activation.expires <= now; });
+    for (auto& quest : offered)
+    {
+        if (pending.size() >= photo_queue_limit) break;
+        const auto key = known_name(quest.id);
+        if (!key || quests.entries.find_value(active, *key) ||
+            std::ranges::any_of(pending, [&](const auto& entry) { return entry.quest.id == quest.id; })) continue;
+        if (!stock->FindRowUnchecked(*key))
+        {
+            const auto* source = loaded_template(quests.type, quest.id, quest.table);
+            if (!source) continue;
+            const auto step = quests.step->GetPropertyValueInContainer(source);
+            if (step <= 0 || step > quests.final->GetPropertyValueInContainer(source)) continue;
+            // The selected stock card carries a table handle, but its activation looks up
+            // only the row name in the base table. Supply the row before the stock call.
+            if (!insert_quest(quests, active, *key, source, step)) continue;
+        }
+        if (!host) pending.push_back({std::move(quest), now + dialogue_lifetime});
+    }
+}
+
+std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uint64_t visit,
+    std::string_view operation, std::string_view activation)
+{
+    if (!U::IsInGameThreadRaw() || operation.size() != 32) return "stock_dialogue_scope_unavailable";
+    const auto first = activation.find('|');
+    const auto second = first == activation.npos ? activation.npos : activation.find('|', first + 1);
+    if (second == activation.npos) return "stock_dialogue_activation_invalid";
+    const auto id = activation.substr(0, first);
+    const auto path = activation.substr(first + 1, second - first - 1);
+    const auto step = number(activation.substr(second + 1));
+    if (!valid_id(id) || !valid_table_path(path) || !step || *step < 1) return "stock_dialogue_activation_invalid";
+    auto* save = host_save(host);
+    if (!save || photo_host.visit != visit || photo_host.save.Get() != save || photo_host.world.Get() != host.world)
+        return "stock_dialogue_scope_unavailable";
+    for (const auto& [recorded, body] : photo_host.dialogue_receipts)
+        if (recorded == operation) return body == activation ? "already-applied" : "stock_dialogue_operation_conflict";
+
+    QuestMap quests;
+    if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
+    const auto key = known_name(id);
+    const auto* source = loaded_template(quests.type, id, path);
+    if (!key || !source || *step > quests.final->GetPropertyValueInContainer(source))
+        return "stock_dialogue_template_unavailable";
+    auto* active = quests.entries.data(save);
+    std::string_view result = "already-applied";
+    if (!quests.entries.find_value(active, *key))
+    {
+        if (host_save(host) != save) return "stock_dialogue_journal_unavailable";
+        const auto* row = insert_quest(quests, active, *key, source, *step);
+        if (!row) return "stock_dialogue_journal_unavailable";
+        if (quests.step->GetPropertyValueInContainer(row) != *step)
+            return "stock_dialogue_result_unverified";
+        result = "applied";
+    }
+    photo_host.dialogue_receipts.emplace_back(operation, activation);
+    if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
+    return result;
+}

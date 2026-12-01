@@ -25,6 +25,11 @@ PHOTO_VISIT = "native_stock_photo_visit"
 _PHOTO_BODY_LIMIT = 578
 _PHOTO_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,95}")
 _PHOTO_REFUSAL = re.compile(r"stock_photo_[a-z_]{1,48}")
+DIALOGUE = "native-resident-stock-dialogue"
+DIALOGUE_INPUT = DIALOGUE.encode("ascii") + b"\t"
+DIALOGUE_RESULT = "native_resident_stock_dialogue"
+_DIALOGUE_BODY_LIMIT = 288
+_DIALOGUE_REFUSAL = re.compile(r"stock_dialogue_[a-z_]{1,48}")
 
 
 class PhotoInput(native_inventory_layout.PersonalInput):
@@ -32,6 +37,38 @@ class PhotoInput(native_inventory_layout.PersonalInput):
     result_key = PHOTO_RESULT
     body_key = "target"
     affects_quest_journal = True
+
+
+class DialogueInput(native_inventory_layout.PersonalInput):
+    action = DIALOGUE
+    result_key = DIALOGUE_RESULT
+    body_key = "activation"
+    affects_quest_journal = True
+
+
+def _dialogue_activation(body):
+    if not isinstance(body, str) or len(body) > _DIALOGUE_BODY_LIMIT:
+        return None
+    fields = body.split("|")
+    if (len(fields) == 3 and quest_id(fields[0]) and table_object_path(fields[1]) and fields[2].isascii()
+            and fields[2].isdigit() and 0 < int(fields[2]) <= 2_147_483_647 and fields[2] == str(int(fields[2]))):
+        return tuple(fields)
+    return None
+
+
+def parse_dialogue_input(raw):
+    fields = native_inventory_layout.scoped_input(raw, DIALOGUE_INPUT)
+    return DialogueInput(*fields) if fields and _dialogue_activation(fields[2]) else None
+
+
+def parse_dialogue_reply(raw, fields):
+    row = raw[:-1].split("\t") if len(raw) <= 2048 and raw.endswith("\n") and raw.isascii() else ()
+    if len(row) != 10 or len(fields) != 8 or tuple(row[:-1]) != (DIALOGUE + "-reply", "1", fields[0], *fields[2:]):
+        raise RuntimeError("The stock dialogue reply did not match its request")
+    outcome = row[-1]
+    if outcome not in native_inventory_layout.ACCEPTED and not _DIALOGUE_REFUSAL.fullmatch(outcome):
+        raise RuntimeError("The stock dialogue reply returned an unknown outcome")
+    return {DIALOGUE_RESULT: outcome}
 
 
 def _photo_target(body):
@@ -164,6 +201,33 @@ class HostView:
 
     def frame(self, area, epoch):
         return self.snapshot if self.snapshot and (self.snapshot["map"], self.snapshot["epoch"]) == (area, epoch) else None
+
+    async def record_dialogue(self, host, bridge, guest_id, character, operation, target):
+        parsed = native_inventory_layout.scoped_target(target, _DIALOGUE_BODY_LIMIT)
+        if not parsed or not _dialogue_activation(parsed[3]) or not native_inventory_layout._token(operation):
+            raise party.RuleError("stock_dialogue_activation_invalid")
+        session, epoch, sequence, activation = parsed
+        lookup = native_guest_inventory.HostSnapshots.visit
+        visit = lookup(host, guest_id, character, session, epoch)
+        native_visit = host.last_game.get(PHOTO_VISIT)
+        if (visit is None or type(native_visit) is not int or native_visit <= 0
+                or not host.resident_native_host or bridge.local_bridge is None
+                or host.party.get("wipe") or time.monotonic() - host.last_seen > 3):
+            raise party.RuleError("stock_dialogue_scope_unavailable")
+        try:
+            reply = await bridge.command(DIALOGUE, visit.area, operation, activation,
+                                         str(native_visit), character, visit.pawn, timeout=2, update_status=False)
+            outcome = reply[DIALOGUE_RESULT]
+        except (OSError, RuntimeError, KeyError) as error:
+            raise party.RuleError("stock_dialogue_reply_unavailable") from error
+        if lookup(host, guest_id, character, session, epoch) != visit or host.last_game.get(PHOTO_VISIT) != native_visit:
+            raise party.RuleError("stock_dialogue_scope_unavailable")
+        if outcome not in native_inventory_layout.ACCEPTED:
+            raise party.RuleError(outcome)
+        self.next_capture = 0.
+        return {DIALOGUE_RESULT: {"session": session, "visit": epoch, "map": visit.area, "character": character,
+                                 "sequence": sequence, "operation_id": operation, "activation": activation,
+                                 "status": outcome}}
 
     async def record_photo(self, host, bridge, guest_id, character, operation, target):
         parsed = native_inventory_layout.scoped_target(target, _PHOTO_BODY_LIMIT)

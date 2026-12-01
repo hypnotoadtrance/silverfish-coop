@@ -213,6 +213,40 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "unknown outcome"):
             journal.parse_photo_reply(wire((*reply[:-1], "accepted")), fields)
 
+    def test_dialogue_input_and_receipt_bind_the_exact_quest_table_and_visit(self):
+        activation = "CustomContact|/CustomCampaign/Quests/SharedQuests.SharedQuests|1"
+        fields = (journal.DIALOGUE, *PHOTO_SCOPE, "7", activation)
+        record = journal.DialogueInput(PHOTO_SCOPE, 7, activation)
+        self.assertEqual(journal.parse_dialogue_input("\t".join(fields).encode()), record)
+        for wrong in ("invalid/" + activation, activation.replace(".SharedQuests", ""), activation[:-1] + "01",
+                      activation[:-1] + "0", activation + "|surplus"):
+            with self.subTest(wrong=wrong):
+                self.assertIsNone(journal.parse_dialogue_input("\t".join((*fields[:-1], wrong)).encode()))
+        command = (NONCE, journal.DIALOGUE, PHOTO_MAP, record.operation(UUID(CHARACTER)), activation, *PHOTO_BINDING)
+        reply = (journal.DIALOGUE + "-reply", "1", NONCE, *command[2:], "applied")
+        self.assertEqual(journal.parse_dialogue_reply(wire(reply), command), {journal.DIALOGUE_RESULT: "applied"})
+        for index, wrong in ((3, CROSSROADS), (5, activation[:-1] + "2"), (6, "18")):
+            with self.subTest(index=index), self.assertRaisesRegex(RuntimeError, "match its request"):
+                journal.parse_dialogue_reply(wire((*reply[:index], wrong, *reply[index + 1:])), command)
+
+    async def test_dialogue_relays_an_observed_activation_only_for_the_current_guest(self):
+        host = self.photo_host()
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value={journal.DIALOGUE_RESULT: "applied"}))
+        view = journal.HostView()
+        view.next_capture = 42.
+        activation = "CustomContact|/CustomCampaign/Quests/SharedQuests.SharedQuests|1"
+        record = journal.DialogueInput(PHOTO_SCOPE, 7, activation)
+        operation = record.operation(UUID(CHARACTER))
+        with patch.object(journal.time, "monotonic", return_value=20.1):
+            with self.assertRaisesRegex(party.RuleError, "stock_dialogue_scope_unavailable"):
+                await view.record_dialogue(host, bridge, "unauthorized", CHARACTER, operation, record.target)
+            bridge.command.assert_not_awaited()
+            result = await view.record_dialogue(host, bridge, "photographer", CHARACTER, operation, record.target)
+        self.assertTrue(record.verifies(result[journal.DIALOGUE_RESULT], CHARACTER, operation))
+        bridge.command.assert_awaited_once_with(journal.DIALOGUE, PHOTO_MAP, operation, activation, *PHOTO_BINDING,
+                                                timeout=2, update_status=False)
+        self.assertEqual(view.next_capture, 0.)
+
     @staticmethod
     def photo_host():
         return SimpleNamespace(

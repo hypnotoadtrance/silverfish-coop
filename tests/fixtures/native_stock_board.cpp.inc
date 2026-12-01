@@ -322,7 +322,53 @@ namespace
         return std::format("{}\t{}\t{}", position, before, after);
     }
 
-    std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board)
+    std::string stock_simmi_activate(const Seat& seat, U::UObject* response, U::UObject* menu)
+    {
+        auto* entry = field<U::FStructProperty>(response, STR("Entry"));
+        auto* schema = entry ? entry->GetStruct().Get() : nullptr;
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"));
+        auto* activate = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
+        auto* item = activate ? U::CastField<U::FStructProperty>(activate->GetInner()) : nullptr;
+        auto* terminate = field<U::FBoolProperty>(schema, STR("Terminate_Convo_5_BAA128604982D7FC877B498C6500026C"));
+        auto* source = field<U::FObjectProperty>(handle, STR("DataTable"));
+        auto* row = field<U::FNameProperty>(handle, STR("RowName"));
+        auto* click = stock_board_button(response, stock_dialogue_click);
+        if (!exact(response, stock_dialogue_response) || object_field(response, STR("ParentWidget_Ref")) != menu ||
+            !click || !schema || !handle || !exact(table, STR("/Script/Engine.DataTable")) ||
+            !item || item->GetStruct().Get() != handle || !terminate || !source || !row)
+            return "simmi_fixture_stock_activation_unavailable";
+        const auto destroy = [entry](void* data) { entry->DestroyAndFreeValue(data); };
+        const std::unique_ptr<void, decltype(destroy)> original(entry->AllocateAndInitializeValue(), destroy);
+        const std::unique_ptr<void, decltype(destroy)> prepared(entry->AllocateAndInitializeValue(), destroy);
+        if (!original || !prepared) return "simmi_fixture_stock_activation_staging";
+        auto* destination = entry->ContainerPtrToValuePtr<void>(response);
+        entry->CopyCompleteValue(original.get(), destination);
+        terminate->SetPropertyValueInContainer(prepared.get(), true);
+        U::FScriptArrayHelper list(activate, activate->ContainerPtrToValuePtr<void>(prepared.get()));
+        for (const auto* name : {STR("SFCoop_MountedQuestFixture"), STR("SFCoop_MountedQuestFollowup")})
+        {
+            const U::FName key{name, U::FNAME_Find};
+            if (key.IsNone()) return "simmi_fixture_stock_activation_template_unavailable";
+            auto* value = list.GetRawPtr(list.AddValues(1));
+            source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value), table);
+            row->SetPropertyValueInContainer(value, key);
+        }
+        const U::FWeakObjectPtr live_response{response};
+        entry->CopyCompleteValue(destination, prepared.get());
+        namespace broker = silverfish::native_broker_input;
+        namespace journal = silverfish::native_stock_quest_journal;
+        const auto observed = broker::selected_table_quests(static_cast<U::UWorld*>(seat.world.Get()), seat.pawn.Get(), menu, response);
+        response->ProcessEvent(click, nullptr);
+        if (auto* current = live_response.Get(); live(current) && field<U::FStructProperty>(current, STR("Entry")) == entry)
+            entry->CopyCompleteValue(entry->ContainerPtrToValuePtr<void>(current), original.get());
+        auto* save = object_field(seat.pawn.Get(), STR("Save"));
+        return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.size(),
+            journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
+            journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0));
+    }
+
+    std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board, bool activate_quests)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto& conversation = simmi_conversation;
@@ -352,6 +398,12 @@ namespace
         count.invoke(responses);
         const int size = length->GetPropertyValueInContainer(count.data.data());
         if (size <= 0 || size > 8) return "stock-simmi-waiting-dialogue";
+        if (activate_quests)
+        {
+            child.copy_at(0, 0);
+            child.invoke(responses);
+            return stock_simmi_activate(seat, child.output(8), menu);
+        }
 
         auto* schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/DialogueResponce_Struct.DialogueResponce_Struct"));
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
@@ -446,7 +498,7 @@ namespace
             return "simmi_fixture_exact_stock_actors_unavailable";
         if (request.action == 73) return stock_simmi_close(seat, simmi, board);
         if (!bool_field(simmi, STR("Alive"), true)) return "simmi_fixture_stock_speaker_unavailable";
-        if (request.action == 68) return stock_simmi_advance(seat, simmi, board);
+        if (request.action == 68) return stock_simmi_advance(seat, simmi, board, request.pawn == "activate-quests");
         if (request.action == 69)
         {
             if (!simmi_conversation.chose_jobs || simmi_conversation.world.Get() != world ||

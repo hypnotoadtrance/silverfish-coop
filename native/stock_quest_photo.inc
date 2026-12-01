@@ -130,6 +130,12 @@
         std::string body;
     };
 
+    struct DialogueActivation
+    {
+        journal::DialogueQuest quest;
+        std::chrono::steady_clock::time_point expires;
+    };
+
     struct PhotoGuest
     {
         U::FWeakObjectPtr world, save;
@@ -137,6 +143,7 @@
         std::optional<PhotoCapture> capture;
         std::deque<std::string> pending;
         std::uint64_t serial{};
+        std::deque<DialogueActivation> dialogue;
     } photo_guest;
 
     struct PhotoReceipt
@@ -150,6 +157,8 @@
         std::deque<PhotoReceipt> receipts;
         std::optional<PhotoCapture> capture;
         std::uint64_t visit{};
+        std::deque<std::pair<std::string, std::string>> dialogue_receipts;
+        std::deque<DialogueActivation> dialogue;
     } photo_host;
     std::uint64_t photo_host_visit{};
 
