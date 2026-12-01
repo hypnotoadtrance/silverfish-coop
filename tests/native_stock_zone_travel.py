@@ -1707,17 +1707,25 @@ async def read_bandage_vitals(fixture, target):
     return float(health), float(regen)
 
 
+async def reopen_stock_inventory(fixture, item):
+    for _ in range(8):
+        menu = await fixture.action(20)
+        if menu.startswith(b"stock-inventory\topen\t"):
+            return
+        if menu == b"stock-inventory\tclosed\t0":
+            assert await fixture.action(18) == b"stock_inventory_tab_invoked"
+        # Stock item use can consume Tab while its inventory is still closing.
+        await asyncio.sleep(.6)
+    raise AssertionError(f"The stock inventory did not reopen for {item}: {menu!r}")
+
+
 async def prove_guest_bandage(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     match = lambda row: quick_slot_match(identity, row)
     seed = await message(shared / "b-stock-bandage-seed.json", match, timeout=12)
     guid = seed["guid"]
     assert await fixture.action(201, guid) == b"stock_bandage_seeded"
-    menu = await fixture.action(20)
-    assert menu.startswith(b"stock-inventory\t"), menu
-    if menu == b"stock-inventory\tclosed\t0":
-        assert await fixture.action(18) == b"stock_inventory_tab_invoked"
-    await wait_for(lambda: bool(client.last_game.get("native_inventory_view")), "the stock Bandage card", timeout=6)
+    await reopen_stock_inventory(fixture, "the Bandage")
     baseline = time.time()
     raw = await fixture.action(202, guid)
     tag, item, start, finish, remaining = raw.split(b"\t")
@@ -1768,16 +1776,7 @@ async def prove_guest_ammo_kit(shared, fixture, client, identity):
     if seed["seed_ball"]:
         assert await fixture.action(22, ball) == b"stock_reload_reserve_seeded"
     assert await fixture.action(32, kit) == b"stock_ammo_kit_seeded"
-    for _ in range(8):
-        menu = await fixture.action(20)
-        if menu.startswith(b"stock-inventory\topen\t"):
-            break
-        if menu == b"stock-inventory\tclosed\t0":
-            assert await fixture.action(18) == b"stock_inventory_tab_invoked"
-        # Stock use can consume a Tab press while its final menu closes.
-        await asyncio.sleep(.6)
-    else:
-        raise AssertionError(f"The stock inventory did not reopen for the ammunition kit: {menu!r}")
+    await reopen_stock_inventory(fixture, "the ammunition kit")
     baseline = time.time()
     stock = await fixture.action(33, kit)
     assert stock == b"stock-ammo-kit-use\t" + kit.encode("ascii"), stock
@@ -1857,15 +1856,7 @@ async def prove_guest_packages(shared, fixture, client, identity):
                              lambda row: quick_slot_match(identity, row), timeout=14)
         guid = seed["guid"]
         assert await fixture.action(seed_action, guid) == b"stock_package_seeded"
-        for _ in range(8):
-            menu = await fixture.action(20)
-            if menu.startswith(b"stock-inventory\topen\t"):
-                break
-            if menu == b"stock-inventory\tclosed\t0":
-                assert await fixture.action(18) == b"stock_inventory_tab_invoked"
-            await asyncio.sleep(.6)
-        else:
-            raise AssertionError(f"The stock inventory did not open for {guid}: {menu!r}")
+        await reopen_stock_inventory(fixture, guid)
         seen = {row.get("operation_id") for row in worker_events(client.control)}
         assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
         outcome = await wait_for(lambda: next((row for row in worker_events(client.control)

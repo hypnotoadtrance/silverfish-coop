@@ -310,14 +310,31 @@ namespace
         }
         if (before.powered == desired) return true;
         auto* function = method(device, STR("Toggle_Power"), 1, 1);
-        // Radio and TV take an absolute state. A circuit switch takes a mute flag
-        // and runs its authored power links only on the host.
-        const bool circuit = device.profile->circuit();
-        auto* value = parameter<U::FBoolProperty>(function, circuit ? STR("Mute") : STR("power"), 0);
+        auto* value = parameter<U::FBoolProperty>(function, STR("power"), 0);
         if (!value) return false;
         std::uint8_t args{};
-        value->SetPropertyValueInContainer(&args, circuit ? !cue : desired);
+        value->SetPropertyValueInContainer(&args, desired);
         device.actor->ProcessEvent(function, &args);
+        return live(device.actor) && state(device).powered == desired;
+    }
+
+    bool settle_circuit(const Device& device, U::UObject* guest_pawn, bool desired)
+    {
+        if (state(device).powered == desired) return true;
+        // The stock interaction changes Powered before calling Toggle_Power
+        // to animate the lever and notify the authored links.
+        auto* function = method(device, STR("SendInteractionToActor"), 2, 2 * sizeof(void*));
+        auto* player = parameter<U::FObjectProperty>(function, STR("Player"), 0);
+        auto* hit = parameter<U::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
+        auto* pawn_class = player ? player->GetPropertyClass().Get() : nullptr;
+        auto* hit_class = hit ? hit->GetPropertyClass().Get() : nullptr;
+        if (!pawn_class || !hit_class || !guest_pawn->IsA(pawn_class) || !device.hit->IsA(hit_class) ||
+            player->HasAnyPropertyFlags(U::CPF_OutParm) || hit->HasAnyPropertyFlags(U::CPF_OutParm))
+            return false;
+        std::array<U::UObject*, 2> args{};
+        player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(args.data()), guest_pawn);
+        hit->SetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(args.data()), device.hit);
+        device.actor->ProcessEvent(function, args.data());
         return live(device.actor) && state(device).powered == desired;
     }
 
@@ -704,7 +721,9 @@ namespace silverfish::native_stock_power
         const auto device = locate(seat, actor);
         if (!device) return {{}, "stock_switch_unavailable"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
-        if (!set_power(*device, desired, true, false)) return {{}, "stock_switch_toggle_unverified"};
+        const bool applied = device->profile->circuit() ? settle_circuit(*device, guest_pawn, desired)
+            : set_power(*device, desired, true, false);
+        if (!applied) return {{}, "stock_switch_toggle_unverified"};
         if (matches(seat, host))
         {
             const auto* level = device->actor->GetLevel();
