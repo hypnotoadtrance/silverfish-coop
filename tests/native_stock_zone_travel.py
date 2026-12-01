@@ -3036,13 +3036,20 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     where = await await_stock_guest_prop_approach(client, staged["position"], identity=identity)
     origin = await settled_stock_host_prop(fixture, host=False, label="The guest's starting body",
                                            accepts=lambda pose: stock_prop_pose_matches(pose, staged["pose"]))
+    assert await fixture.action(94, "rest-arm") == b"stock-host-prop-rest-armed"
     runtime.write_json(shared / "a-stock-host-prop-initial.json", {**identity, "pose": origin, "position": where})
 
-    unheld = await message(shared / "b-stock-host-prop-unheld.json", match, timeout=18)
-    assert unheld["input"] == "host-impulse" and stock_prop_pose_matches(origin, unheld["origin"]), unheld
-    settled_unheld = await observe_host_prop_settlement(
-        shared, fixture, identity, "unheld", "The guest's body after the unheld host impulse",
-        accepts=lambda pose: math.dist(pose["location"], origin["location"]) >= 20)
+    try:
+        unheld = await message(shared / "b-stock-host-prop-unheld.json", match, timeout=18)
+        assert unheld["input"] == "host-impulse" and stock_prop_pose_matches(origin, unheld["origin"]), unheld
+        settled_unheld = await observe_host_prop_settlement(
+            shared, fixture, identity, "unheld", "The guest's body after the unheld host impulse",
+            accepts=lambda pose: math.dist(pose["location"], origin["location"]) >= 20)
+    finally:
+        effect = (await fixture.action(94, "rest-observe")).decode("ascii").split("\t")
+        runtime.write_json(shared / "a-stock-host-prop-rest-notice.json", {**identity, "witness": effect})
+    assert effect[0] == "stock-host-prop-rest-observed" and int(effect[1]) > 0, effect
+    assert settled_unheld["network"]["sleeping"] and settled_unheld["network"]["awake"] == 0, settled_unheld
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-unheld.json", {
         **identity, "verified": True, "input": unheld["input"], "origin": origin, "pose": settled_unheld,

@@ -115,13 +115,54 @@ namespace
             awake ? (*awake ? 1 : 0) : -1);
     }
 
+    struct HostPropRestNotice
+    {
+        U::FWeakObjectPtr world, actor, function;
+        Clock::time_point expires{};
+        unsigned omitted{};
+    } host_prop_rest_notice;
+
+    std::string stock_host_prop_rest_probe(U::UWorld* world, U::AActor* actor, bool arm)
+    {
+        auto& probe = host_prop_rest_notice;
+        if (!arm)
+        {
+            if (probe.world.Get() != world || probe.actor.Get() != actor) return "stock_host_prop_fixture_rest_scope";
+            const auto count = probe.omitted;
+            probe = {};
+            return std::format("stock-host-prop-rest-observed\t{}", count);
+        }
+        auto* function = find<U::UFunction>(STR("/Script/Engine.Actor:OnRep_ReplicatedMovement"));
+        if (!function) return "stock_host_prop_fixture_rest_notify";
+        static const auto hook = Hooks::RegisterProcessEventPreCallback(
+            [](Iteration& iteration, U::UObject* context, U::UFunction* callee, void*) {
+                auto& trial = host_prop_rest_notice;
+                if (Clock::now() >= trial.expires || trial.actor.Get() != context || trial.function.Get() != callee ||
+                    !live(context) || context->GetWorld() != trial.world.Get() || iteration.OriginalFunctionCallPrevented())
+                    return;
+                auto* movement = field<U::FStructProperty>(context, STR("ReplicatedMovement"));
+                auto* type = movement ? movement->GetStruct().Get() : nullptr;
+                auto* asleep = type ? U::CastField<U::FBoolProperty>(
+                    type->GetPropertyByNameInChain(STR("bSimulatedPhysicSleep"))) : nullptr;
+                if (!asleep || !asleep->GetPropertyValueInContainer(movement->ContainerPtrToValuePtr<void>(context))) return;
+                iteration.PreventOriginalFunctionCall();
+                if (iteration.OriginalFunctionCallPrevented()) ++trial.omitted;
+            }, {false, false, STR("SilverfishCoopPrivate"), STR("Isolate placed prop physics readback")});
+        if (hook == Hooks::ERROR_ID) return "stock_host_prop_fixture_rest_hook";
+        probe = {world, actor, function, Clock::now() + std::chrono::seconds{25}};
+        return "stock-host-prop-rest-armed";
+    }
+
     std::string stock_host_prop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         auto* controller = seat.controller.Get();
         const bool host = role == Role::host;
-        if (!stock_host_prop_fixture_enabled() || request.pawn != "local" || session::world_package(world) != host_prop_map ||
+        const bool rest_probe = !host && request.action == 94 &&
+            (request.pawn == "rest-arm" || request.pawn == "rest-observe");
+        if (!stock_host_prop_fixture_enabled() || (!rest_probe && request.pawn != "local") ||
+            session::world_package(world) != host_prop_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
             return "stock_host_prop_fixture_scope_unavailable";
@@ -150,6 +191,7 @@ namespace
         if (!other_holder) return "stock_host_prop_fixture_stock_body_owner_unavailable";
         const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
+        if (rest_probe) return stock_host_prop_rest_probe(world, actor, request.pawn == "rest-arm");
         if (request.action == 94)
         {
             const auto angles = stock_host_prop_angles(mesh);
