@@ -1084,7 +1084,9 @@ namespace
             row->CopyCompleteValue(slot, staged.get());
             if (!row->Identical(slot, staged.get())) return "quick_slot_fixture_seed_readback_failed";
         }
-        if (item_type(slot) != pistol || identity_of(slot) != wanted || ammo->GetPropertyValueInContainer(slot) != 7)
+        const auto rounds = ammo->GetPropertyValueInContainer(slot);
+        if (item_type(slot) != pistol || identity_of(slot) != wanted || rounds < 0 ||
+            (request.action != 17 && rounds != 7))
             return "quick_slot_fixture_exact_stock_row_missing";
         const auto index = selected->GetPropertyValueInContainer(save);
         if (request.action == 16)

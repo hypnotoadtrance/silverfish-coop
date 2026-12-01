@@ -209,15 +209,19 @@ def quick_slot_arguments(host, character, pawn, guid):
     return "|".join((host.last_game["save_scope"], character, pawn, guid))
 
 
-async def quick_slot_canonical(engine, host, character, pawn, guid, area):
+async def quick_slot_canonical(engine, host, character, pawn, guid, area, expected_rounds=7):
     body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, area, character, pawn)
     header, *rows = body.splitlines()
     layout, _, _, selected, _ = header.split(b"\t")
     assert layout == b"inventory-layout" and selected == b"1", header
     row, = [entry.split(b"\t", 5) for entry in rows
             if entry.startswith(b"item\tequipment\t1\t" + guid.encode("ascii") + b"\t")]
-    assert row[4] == QUICK_SLOT_PISTOL and b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=7" in row[5], row
-    return sha256(row[5]).hexdigest()
+    count = re.search(rb"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b", row[5])
+    assert row[4] == QUICK_SLOT_PISTOL and count, row
+    assert int(count[1]) == expected_rounds, row
+    # Travel preserves the rest of the original equipment row after a round is spent.
+    normalized = row[5][:count.start(1)] + b"7" + row[5][count.end(1):]
+    return sha256(normalized).hexdigest()
 
 
 async def observe_stock_ladder(fixture, actor, state):
@@ -895,10 +899,21 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         target = native_flood_jammer.CROSSROADS_JAMMER.jammer.split(" ", 1)[1]
         defeated = next((row for row in contacts if row["effect"] == "defeated" and f"|{target}|" in row["contact"]), None)
         assert defeated, contacts
+        firing = int(defeated["contact"].split("|", 1)[0])
+        shot = receipts[firing][1][native_resident_combat.ShotInput.result_key]
+        rounds = int(shot["shot"].rsplit("|", 1)[1])
+        def journal_row():
+            frame = worker.stock_quest_journal.frame(CROSSROADS, identity["visit"])
+            row = frame["rows"].get(native_flood_jammer.CROSSROADS_JAMMER.quest) if frame else None
+            return row if row and row[0] in (2, -7) else None
+        step, final = await wait_for(journal_row, "the host's completed stock jammer journal", timeout=6)
+        journal = f"{native_flood_jammer.CROSSROADS_JAMMER.quest}|{step}|{final}"
+        runtime.write_json(shared / "b-stock-jammer-journal.json", {**identity, "row": journal})
         result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
-        assert result["verified"] and result["state"] == "hidden", result
+        assert result["verified"] and result["state"] == "hidden" and result["journal"] == journal, result
         runtime.write_json(host_proof, {
-            **identity, "state": pose, "destroyed_state": "hidden", "contact": defeated, "verified": True,
+            **identity, "state": pose, "destroyed_state": "hidden", "contact": defeated,
+            "journal": journal, "rounds": rounds, "verified": True,
         })
     else:
         reported = await message(host_proof, exact, timeout=12)
@@ -919,7 +934,9 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
                 break
             result = await fixture.action(211, f"fire|{guid}")
             if not result.startswith(b"stock-jammer-shot\t"):
-                if await fixture.action(211, "view") in {b"stock-jammer-hidden", b"stock-jammer-absent"}:
+                if shots and result in {b"stock-jammer-exact-placement-unavailable",
+                                        b"native_resident_shot_fixture_target_unavailable"}:
+                    # A fatal local shot can retire the target before the host projects destruction.
                     break
                 raise AssertionError((result, shots))
             _, sequence, before, after = result.decode("ascii").split("\t")
@@ -933,12 +950,14 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
                        "the guest's native jammer destruction receipt", timeout=12)
         state = await fixture.action(211, "view")
         assert state in {b"stock-jammer-hidden", b"stock-jammer-absent"}, state
+        journal = await message(shared / "b-stock-jammer-journal.json", exact, timeout=8)
+        stock_journal = await verify_guest_quest_row(worker, native_flood_jammer.CROSSROADS_JAMMER.quest, journal["row"])
         runtime.write_json(shared / "a-stock-jammer-destroyed.json", {
-            **identity, "state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
+            **identity, "state": "hidden", "stock_readback": state.decode("ascii"), "journal": stock_journal, "verified": True,
         })
         runtime.write_json(guest_proof, {
             **identity, "state": pose, "destroyed_state": "hidden", "stock_readback": state.decode("ascii"),
-            "shots": shots, "verified": True,
+            "journal": stock_journal, "shots": shots, "verified": True,
         })
 
 
@@ -4962,7 +4981,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             try:
                 guid = seed["host"]["guid"]
-                payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination)
+                rounds = 7
+                jammer_proof = shared / "b-stock-jammer-proof.json"
+                if index > 1 and jammer_proof.is_file():
+                    previous_shot = runtime.read_json(jammer_proof)
+                    rounds = previous_shot.get("rounds", rounds)
+                payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
                 assert payload == seed["host"]["payload_sha256"]
