@@ -1,6 +1,7 @@
 """Prove ordinary Lua-free Host, Guest, and Host roles on one process."""
 
 import asyncio
+import math
 import os
 from pathlib import Path
 import traceback
@@ -20,9 +21,9 @@ from ._native_resident_host_detached_save_fixture import (
     ARMORED_CREATOR_PROFILE, CAMPAIGN, CREATOR_APPEARANCE, CREATOR_ARMOR, CREATOR_PROFILE,
     CREATOR_WATCHDOG, CREATOR_WATCHDOG_INPUT,
     CREATOR_WATCHDOG_PROOF, NEW_CAMPAIGN, SELECTABLE_SETTINGS, STOCK_HOST_CREATOR_FLAG, character_state, fingerprint,
-    message, stock_pause_exit, wait_for, workspace,
+    message, stock_pause_exit, wait_for, worker_events, workspace,
 )
-from ._native_stock_zone_travel_fixture import STOCK_ZONE_TRAVEL_FLAG, travel_guest, travel_host
+from ._native_stock_zone_travel_fixture import StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, travel_guest, travel_host
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE_PROOF"
@@ -30,6 +31,7 @@ SETTINGS = SELECTABLE_SETTINGS
 NEUTRAL = runtime.NATIVE_RESIDENT_TITLE_STATUS
 ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RESIDENT_GUEST_STATUS}
 NAME = "Selectable role scout"
+FIRST_ARRIVAL = "first_guest_arrival"
 
 
 def context(work):
@@ -64,6 +66,74 @@ def stock_files(engine):
     return {path: value for path, value in fingerprint(engine.profile).items() if Path(path).parent == directory}
 
 
+def pawn_position(frame, slot, pawn):
+    current = frame.get("pawns", {}).get(slot, {})
+    point = current.get("location", ())
+    if (frame.get("map") == OBSERVATORY and current.get("name") == pawn and isinstance(point, (tuple, list))
+            and len(point) == 3
+            and all(type(axis) in (float, int) and math.isfinite(axis) for axis in point)):
+        return tuple(point)
+    return None
+
+
+async def stage_first_arrival(host, pause_exit, pawn):
+    origin = pawn_position(host.last_game, "local", pawn)
+    assert origin is not None and host.last_game["remote_clients"] == 0, host.last_game.get("pawns")
+    fixture = StockZoneFixture(host, pause_exit, "host")
+    moved = await fixture.action(5, pawn)
+    assert moved == b"stock_door_approach_positioned", moved
+
+    def host_at_door():
+        point = pawn_position(host.last_game, "local", pawn)
+        return point if point and math.dist(origin, point) >= 1500 else None
+
+    anchor = await wait_for(host_at_door, "the host at least 15 metres from their spawn before joining", timeout=8)
+    return {"origin": origin, "anchor": anchor}
+
+
+async def verify_first_arrival_on_host(shared, host, identity, character, guest_pawn):
+    staged = identity[FIRST_ARRIVAL]
+    assert "error" not in staged, staged
+
+    def arrival():
+        if (host.control.generation, host.zone_epoch) != (identity["session"], identity["visit"]):
+            return None
+        owner = host.native_recipients().get(character, {})
+        anchor = pawn_position(host.last_game, "local", identity["pawn"])
+        point = pawn_position(host.last_game, owner.get("alias"), guest_pawn)
+        if owner.get("pawn") == guest_pawn and anchor and point and math.dist(anchor, point) <= 300:
+            return anchor, point
+        return None
+
+    anchor, position = await wait_for(arrival, "the host's view of the first guest beside their pawn", timeout=9)
+    assert math.dist(anchor, staged["anchor"]) < 25 and math.dist(position, staged["origin"]) > 1000
+    events = [event for event in worker_events(host.control) if event.get("event") == "native_guest_travel_arrival"
+              and event.get("character_id") == character and event.get("pawn") == guest_pawn
+              and event.get("map") == OBSERVATORY]
+    assert [event["result"] for event in events] == ["guest_join_near_host"], events
+    runtime.write_json(shared / "b-first-guest-position.json", {
+        "session": identity["session"], "visit": identity["visit"], "map": OBSERVATORY, "character": character,
+        "anchor": anchor, "position": position, "distance_from_start": math.dist(staged["origin"], position),
+        "distance_from_host": math.dist(anchor, position),
+    })
+
+
+async def verify_first_arrival_on_guest(shared, client, identity):
+    host = await message(shared / "b-first-guest-position.json", lambda row: all(row.get(key) == identity[key]
+                         for key in ("session", "visit", "map", "character")), timeout=12)
+
+    def placed():
+        if (client.host_session, client.zone_epoch) != (identity["session"], identity["visit"]):
+            return None
+        point = pawn_position(client.last_game, "local", identity["pawn"])
+        return point if point and math.dist(host["position"], point) <= 50 else None
+
+    position = await wait_for(placed, "the first guest's local position matching the host's view", timeout=9)
+    runtime.write_json(shared / "a-first-guest-position.json", {
+        **identity, "position": position, "distance_from_host_view": math.dist(host["position"], position),
+    })
+
+
 async def observe_host(work, engine, host, pause_exit):
     shared, replica = context(work)
     frame = host.last_game
@@ -94,6 +164,12 @@ async def observe_host(work, engine, host, pause_exit):
         })
         return
 
+    options = runtime.read_json(shared / SETTINGS)
+    if options.get(FIRST_ARRIVAL) is True:
+        try:
+            evidence[FIRST_ARRIVAL] = await stage_first_arrival(host, pause_exit, pawn)
+        except AssertionError as error:
+            evidence[FIRST_ARRIVAL] = {"error": str(error)}
     runtime.write_json(shared / "b-host-ready.json", evidence)
     joined = await message(shared / "a-guest-joined.json", lambda row: row.get("session") == evidence["session"],
                            timeout=60)
@@ -123,6 +199,12 @@ async def observe_host(work, engine, host, pause_exit):
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
         **admission,
     })
+    if options.get(FIRST_ARRIVAL) is True:
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, {**evidence, "map": OBSERVATORY}, "b",
+                           verify_first_arrival_on_host(shared, host, evidence, character, guest_pawn),
+                           name="first-guest-arrival", area=OBSERVATORY, timeout=27)
     if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
         guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
                                        NAME, checkpoint, bound)
@@ -167,6 +249,12 @@ async def observe_guest(client, pause_exit):
     admission = await message(shared / "b-guest-bound.json", lambda row: (
         row.get("character"), row.get("session"), row.get("visit")) == (
             character, identity["session"], identity["visit"]))
+    if runtime.read_json(shared / SETTINGS).get(FIRST_ARRIVAL) is True:
+        from ._native_stock_door_live_fixture import run_optional
+
+        arrival = {**identity, "map": OBSERVATORY}
+        await run_optional(shared, arrival, "a", verify_first_arrival_on_guest(shared, client, arrival),
+                           name="first-guest-arrival", area=OBSERVATORY, timeout=27)
     if runtime.read_json(shared / SETTINGS).get("armored_guest") is True:
         assert admission.get("starter_armor") == CREATOR_ARMOR.decode("ascii"), admission
         await wait_for(lambda: client.guest_inventory_bootstrap.ready(client),
