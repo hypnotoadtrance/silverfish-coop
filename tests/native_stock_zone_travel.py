@@ -902,6 +902,8 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         firing = int(defeated["contact"].split("|", 1)[0])
         shot = receipts[firing][1][native_resident_combat.ShotInput.result_key]
         rounds = int(shot["shot"].rsplit("|", 1)[1])
+        runtime.write_json(host_proof, {**identity, "state": pose, "contact": defeated, "rounds": rounds})
+
         def journal_row():
             frame = worker.stock_quest_journal.frame(CROSSROADS, identity["visit"])
             row = frame["rows"].get(native_flood_jammer.CROSSROADS_JAMMER.quest) if frame else None

@@ -826,7 +826,6 @@ namespace silverfish::native_flood_jammer
         {
             auto* jammer = qualified_jammer(world, *profile, true, JammerRead::playback_hidden);
             if (!jammer) return !live(silverfish::weather_reflection::find(profile->jammer));
-            if (projection.destroying->GetPropertyValueInContainer(jammer)) return true;
             jammer->SetActorEnableCollision(false);
             jammer->SetActorHiddenInGame(true);
             set_jammer_audio(jammer, true);
