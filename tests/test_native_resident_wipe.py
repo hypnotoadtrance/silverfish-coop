@@ -134,7 +134,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 worker = SimpleNamespace(draft=object() if has_draft else None, advance=AsyncMock())
                 host = SimpleNamespace(
                     stopping=False, last_game=game, native_checkpoint_unsafe=unsafe, transitioning=False,
-                    wire_board_enabled=False, observe=AsyncMock(), stock_doors=SimpleNamespace(settle=Mock()),
+                    wire_board_enabled=False, native_loot_input=False, observe=AsyncMock(), stock_doors=SimpleNamespace(settle=Mock()),
                     mindcore_carry=Mock(spec_set=native_mindcore_carry.Authority),
                     sync_native_health_limits=Mock(), project_guest_sprints=AsyncMock(), remember_resident_guest_states=Mock(),
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
@@ -174,7 +174,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     worker.advance.assert_not_awaited()
                 expected.append(call.publish(transport, bridge))
                 self.assertEqual(order.mock_calls, expected)
-                bridge.wait_for_interaction.assert_awaited_once_with(.25, wake_event=host.native_request_ready)
+                bridge.wait_for_interaction.assert_awaited_once_with(.25, wake_event=host.native_request_ready, wake_if=None)
 
     async def test_guest_continue_keeps_party_downed_until_both_prepare(self):
         host = PartyHost()

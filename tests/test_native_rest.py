@@ -41,6 +41,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
     async def test_resident_host_loop_consumes_stock_rest_before_travel(self):
         host = self.host
         host.wire_board_enabled = False
+        host.native_loot_input = False
         host.observe = AsyncMock()
         host.stock_doors = SimpleNamespace(settle=Mock())
         host.mindcore_carry = None
