@@ -19,7 +19,7 @@ from tools.silverfish import (
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
     native_resident_transport,
     native_stock_switch, native_storm_ambience,
-    native_weather_view, native_world_loot, runtime, steam_cloud,
+    native_weather_view, native_world_loot, resident_avatar, runtime, steam_cloud,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
@@ -41,6 +41,12 @@ STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
+STOCK_GAS_LAMP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF"
+STOCK_AVATAR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_AVATAR_PROOF"
+OBSERVATORY_GAS_LAMPS = tuple(
+    f"Prop_GassLight_{variant}_C {OBSERVATORY}.Observitory_P:PersistentLevel.Prop_GassLight_{variant}_C_1"
+    for variant in ("01", "02")
+)
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 STOCK_HOST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF"
 STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
@@ -1619,6 +1625,93 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint):
     runtime.write_json(shared / "b-stock-power-proof.json", {
         **applied, "verified": True, "checkpoint_unchanged": True, "initially_powered": state,
     })
+
+
+async def read_gas_lamps(fixture, expected=None):
+    latest = {}
+
+    async def settled():
+        for actor in OBSERVATORY_GAS_LAMPS:
+            latest[actor] = (await fixture.action(28, actor)).decode("ascii")
+        states = tuple(latest[actor] for actor in OBSERVATORY_GAS_LAMPS)
+        valid = {f"power\t{state}\tnone\tlight\t{state}" for state in (0, 1)}
+        if set(states) <= valid:
+            lights = tuple(state.endswith("\t1") for state in states)
+            if expected is None or lights == expected:
+                return lights
+        return None
+
+    try:
+        async with asyncio.timeout(7):
+            while (lights := await settled()) is None:
+                await asyncio.sleep(.08)
+            return lights
+    except TimeoutError as error:
+        raise AssertionError(f"Expected both gas lamp power and light states {expected}. Last exact reads {latest}") from error
+
+
+async def prove_host_gas_lamps(shared, fixture, engine, identity, checkpoint):
+    initial = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    baseline = expected = await read_gas_lamps(fixture)
+    runtime.write_json(shared / "b-gas-lamps-0.json", {**identity, "lights": expected})
+
+    for index in range(1, 5):
+        last = await message(shared / f"a-gas-lamps-{index - 1}.json",
+                             lambda row: quick_slot_match(identity, row), timeout=10)
+        assert tuple(last["lights"]) == expected, last
+        target = (index - 1) // 2
+        actor = OBSERVATORY_GAS_LAMPS[target]
+        result = await fixture.action(201, actor)
+        assert result == b"stock_gas_lamp_interaction_invoked", (actor, result)
+        expected = tuple(not state if index % 2 and lamp == target else state for lamp, state in enumerate(baseline))
+        assert await read_gas_lamps(fixture, expected) == expected
+        runtime.write_json(shared / f"b-gas-lamps-{index}.json", {**identity, "actor": actor, "lights": expected})
+
+    last = await message(shared / "a-gas-lamps-4.json", lambda row: quick_slot_match(identity, row), timeout=10)
+    assert tuple(last["lights"]) == baseline
+    assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
+
+
+async def prove_guest_gas_lamps(shared, fixture, client, identity):
+    initial = fingerprint(client.bridge.process.profile)
+    for index in range(5):
+        step = await message(shared / f"b-gas-lamps-{index}.json",
+                             lambda row: quick_slot_match(identity, row), timeout=12)
+        lights = await read_gas_lamps(fixture, tuple(step["lights"]))
+        if index == 4:
+            assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / f"a-gas-lamps-{index}.json", {**identity, "lights": lights})
+
+
+async def prove_remote_avatar(shared, fixture, worker, identity, side):
+    def local():
+        row = resident_avatar.local_row(worker.last_game)
+        return resident_avatar.decode_row(row) if row else None
+
+    own, _ = await wait_for(local, f"the {side} stock appearance and PlayerState ID", timeout=8)
+    runtime.write_json(shared / f"{side}-avatar-owner.json", {**identity, "owner": own})
+    other = "b" if side == "a" else "a"
+    advertised = await message(shared / f"{other}-avatar-owner.json", lambda row: quick_slot_match(identity, row))
+    target = advertised["owner"]
+    assert own != target, advertised
+    latest = ""
+    try:
+        async with asyncio.timeout(9):
+            while True:
+                latest = (await fixture.action(202, str(target))).decode("ascii")
+                if latest.startswith("avatar\t"):
+                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached = latest.split("\t")
+                    assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
+                    if pawn_visible == body_visible == "true" and (
+                        owns_body == "false" or head_visible == attached == "true"
+                    ):
+                        return
+                await asyncio.sleep(.05)
+    except TimeoutError as error:
+        raise AssertionError(f"The {side} observer never saw the exact visible remote avatar. Last read {latest}") from error
+    finally:
+        runtime.write_json(shared / f"{side}-avatar-view.json", {**identity, "owner": target, "native_view": latest})
 
 
 async def prove_personal_time_shift(fixture):
@@ -3708,6 +3801,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     before = expected = await local_inventory(fixture, name)
     identity = {**identity, "map": OBSERVATORY, "inventory": before}
     runtime.write_json(shared / "a-travel-0.json", identity)
+    if os.environ.get(STOCK_AVATAR_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_remote_avatar(shared, fixture, client, identity, "a"),
+                           name="remote-avatar", area=OBSERVATORY, timeout=23)
     if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
 
@@ -3746,6 +3844,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_power(shared, fixture, client, identity),
                            name="power", area=OBSERVATORY)
+        if os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
+            await run_optional(shared, identity, "a", prove_guest_gas_lamps(shared, fixture, client, identity),
+                               name="gas-lamps", area=OBSERVATORY, timeout=48)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -4398,6 +4499,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(STOCK_AVATAR_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_remote_avatar(shared, fixture, host, guest, "b"),
+                           name="remote-avatar", area=OBSERVATORY, timeout=23)
     if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
 
@@ -4446,6 +4552,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", prove_host_power(shared, fixture, engine, host, guest, checkpoint),
                            name="power", area=OBSERVATORY)
+        if os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
+            await run_optional(shared, guest, "b", prove_host_gas_lamps(shared, fixture, engine, guest, checkpoint),
+                               name="gas-lamps", area=OBSERVATORY, timeout=48)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

@@ -104,7 +104,10 @@ namespace
     constexpr auto lantern_class = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C");
     constexpr auto door_latch_class = STR("/Game/Assets/StaticMeshes/Doors/DoorLatch_BP.DoorLatch_BP_C");
     constexpr auto linked_door_class = STR("/Game/Assets/StaticMeshes/Doors/BasicDoor_Master.BasicDoor_Master_C");
-    constexpr auto gas_lamp_class = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C");
+    constexpr std::array gas_lamp_classes{
+        STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"),
+        STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_02.Prop_GassLight_02_C"),
+    };
     constexpr auto lantern_interaction = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C:SendInteractionToActor");
     constexpr auto lantern_ignite = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C:SetOnFire");
     constexpr auto lantern_extinguish = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C:Extinguish");
@@ -1415,7 +1418,7 @@ namespace
         {
             const auto path = klass->GetPathName();
             if (path == lantern_class) return SwitchKind::Lantern;
-            if (path == gas_lamp_class) return SwitchKind::GasLamp;
+            if (std::ranges::find(gas_lamp_classes, path) != gas_lamp_classes.end()) return SwitchKind::GasLamp;
             if (path == door_latch_class) return SwitchKind::DoorLatch;
             if (std::ranges::find(candles, path) != candles.end()) return SwitchKind::Candle;
             if (std::ranges::find(power_switches, path) != power_switches.end()) return SwitchKind::Power;

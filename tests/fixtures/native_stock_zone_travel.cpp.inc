@@ -7,6 +7,7 @@
 #include "inventory_view.hpp"
 #include "loot_escrow.hpp"
 #include "local_bridge.hpp"
+#include "resident_avatar_view.hpp"
 #include "session_observation.hpp"
 #include "zone_exit.hpp"
 #ifdef SILVERFISH_PRIVATE_NATURAL_GC
@@ -35,6 +36,7 @@ namespace silverfish::stock_power_fixture
     std::string discover_tv(const native_stock_power::Seat&);
     std::string press(const native_stock_power::Seat&, std::string_view);
     std::string read(const native_stock_power::Seat&, std::string_view);
+    std::string toggle_host_gas_lamp(const native_stock_power::Seat&, std::string_view);
 }
 namespace silverfish::stock_door_fixture
 {
@@ -1010,6 +1012,43 @@ namespace
         return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF");
     }
 
+    constexpr unsigned host_gas_lamp_action = 201;
+    constexpr unsigned remote_avatar_read_action = 202;
+
+    bool stock_gas_lamp_fixture_enabled()
+    {
+        return stock_power_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF");
+    }
+
+    bool stock_avatar_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_AVATAR_PROOF");
+    }
+
+    std::string stock_avatar_fixture_read(const Seat& seat, std::string_view player)
+    {
+        std::int32_t id{};
+        const auto parsed = std::from_chars(player.data(), player.data() + player.size(), id);
+        if (parsed.ec != std::errc{} || parsed.ptr != player.data() + player.size() || id < 0)
+            return "stock_avatar_player_id_unavailable";
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        const auto view = silverfish::resident_avatar_view::components(world, id);
+        if (!view) return "stock_avatar_view_pending";
+        if (view->pawn == seat.pawn.Get() || view->pawn->GetWorld() != world)
+            return "stock_avatar_observer_mismatch";
+        const bool pawn_visible = bool_field(view->pawn, STR("bHidden"), false);
+        const auto visible = [](U::UObject* component) {
+            return live(component) && bool_field(component, STR("bVisible"), true) &&
+                bool_field(component, STR("bHiddenInGame"), false) && bool_field(component, STR("bOnlyOwnerSee"), false);
+        };
+        auto* socket = field<U::FNameProperty>(view->head, STR("AttachSocketName"));
+        const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->body &&
+            socket->GetPropertyValueInContainer(view->head) == U::FName{STR("HelmetSocket"), U::FNAME_Find};
+        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}", id,
+            RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible, visible(view->body),
+            view->owns_body, visible(view->head), attached);
+    }
+
     std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
     {
         namespace power = silverfish::stock_power_fixture;
@@ -1018,6 +1057,7 @@ namespace
             seat.driver.Get(), seat.connection.Get(), seat.controller.Get(), pawn, object_field(pawn, STR("Save"))};
         if (request.action == 26) return power::discover_tv(live_seat);
         if (request.action == 27) return power::press(live_seat, request.pawn);
+        if (request.action == host_gas_lamp_action) return power::toggle_host_gas_lamp(live_seat, request.pawn);
         return power::read(live_seat, request.pawn);
     }
 
@@ -2075,8 +2115,11 @@ namespace
                 else
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-                if (request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled())
+                if ((request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled()) ||
+                    (request->action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled()))
                     result = stock_power_fixture_run(native_scene->seat, *request);
+                else if (request->action == remote_avatar_read_action && stock_avatar_fixture_enabled())
+                    result = stock_avatar_fixture_read(native_scene->seat, request->pawn);
                 else if ((request->action == 29 || request->action == 34) && stock_primary_fixture_enabled() &&
                     lease->role == Role::client)
                     result = stock_primary_fixture_run(native_scene->seat, *request);
@@ -2226,7 +2269,9 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action >= 18 && action <= 21 && stock_inventory_fixture_enabled();
     action_enabled |= (action >= 23 && action <= 25) && stock_personal_use_fixture_enabled();
     action_enabled |= (action >= seed_bandage && action <= read_regen) && stock_personal_use_fixture_enabled();
-    action_enabled |= (action >= 26 && action <= 28) && stock_power_fixture_enabled();
+    action_enabled |= action >= 26 && action <= 28 && stock_power_fixture_enabled();
+    action_enabled |= action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled();
+    action_enabled |= action == remote_avatar_read_action && stock_avatar_fixture_enabled();
     action_enabled |= (action == 29 || action == 34 || action == 35) && stock_primary_fixture_enabled();
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();

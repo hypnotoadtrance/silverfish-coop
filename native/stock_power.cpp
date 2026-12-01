@@ -46,6 +46,7 @@ namespace
         Profile{STR("/Game/Classes/ScriptingActors/LightSwitch_BP.LightSwitch_BP_C"), STR("Powered"), Kind::light_switch},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"), STR("Lit"), Kind::gas_lamp},
+        Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_02.Prop_GassLight_02_C"), STR("Lit"), Kind::gas_lamp},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_01.Prop_Candle_01_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_02.Prop_Candle_02_C"), STR("Lit"), Kind::candle},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Candle_03.Prop_Candle_03_C"), STR("Lit"), Kind::candle},

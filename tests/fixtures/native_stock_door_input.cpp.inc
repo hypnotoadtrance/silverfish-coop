@@ -397,8 +397,41 @@ namespace silverfish::stock_power_fixture
             return std::format("circuit\t{}\t{}\t{}", state->powered ? 1 : 0, bulbs, visible);
         }
         constexpr std::array lamps{"none", "intact", "broken", "removed"};
-        return std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
+        auto result = std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
             lamps.at(static_cast<std::size_t>(state->lamp));
+        auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        auto* light = object_field(actor, STR("PointLight"));
+        auto* visible = field<U::FBoolProperty>(light, STR("bVisible"));
+        if (field<U::FBoolProperty>(actor, STR("Lit")) && visible && light->GetOuterPrivate() == actor)
+            result += visible->GetPropertyValueInContainer(light) ? "\tlight\t1" : "\tlight\t0";
+        return result;
+    }
+
+    std::string toggle_host_gas_lamp(const power::Seat& seat, std::string_view name)
+    {
+        if (seat.server || !qualified(seat, name) || !power::read(seat, name))
+            return "stock_gas_lamp_scope_unavailable";
+        auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name ||
+            std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) == gas_lamp_classes.end())
+            return "stock_gas_lamp_actor_unavailable";
+        auto* component = object_field(actor, STR("PropMesh"));
+        const auto event = U::FName{STR("SendInteractionToActor"), U::FNAME_Find};
+        auto* method = actor->GetClassPrivate()->GetFunctionByNameInChain(event);
+        auto* player = input<U::FObjectProperty>(method, STR("Player"), 0);
+        auto* hit = input<U::FObjectProperty>(method, STR("HitComponent"), sizeof(void*));
+        auto* player_type = player ? player->GetPropertyClass().Get() : nullptr;
+        auto* hit_type = hit ? hit->GetPropertyClass().Get() : nullptr;
+        if (!live(component) || component->GetOuterPrivate() != actor || !player_type || !hit_type ||
+            method->GetNumParms() != 2 || method->GetParmsSize() != 2 * sizeof(void*) ||
+            method->GetReturnProperty() || method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            !seat.pawn->IsA(player_type) || !component->IsA(hit_type))
+            return "stock_gas_lamp_interaction_unavailable";
+        alignas(void*) std::array<std::byte, 2 * sizeof(void*)> args{};
+        player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(args.data()), seat.pawn);
+        hit->SetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(args.data()), component);
+        actor->ProcessEvent(method, args.data());
+        return "stock_gas_lamp_interaction_invoked";
     }
 
     std::string press(const power::Seat& seat, std::string_view name)
