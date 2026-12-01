@@ -757,12 +757,15 @@ namespace
         const auto level = read->level->GetPathName();
         auto* trigger = find<U::AActor>((level + STR(".Quest_Trigger_BP_C_1")).c_str());
         auto* uploader = find<U::AActor>((level + STR(".DataTape_Uploader_BP_C_1")).c_str());
+        auto* branch = find<U::AActor>((level + STR(".BasicBranch_BP_C_1")).c_str());
         if (!exact(trigger, STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C")) ||
             !exact(uploader, STR("/Game/Classes/Actors/DataTape_Uploader_BP.DataTape_Uploader_BP_C")) ||
+            !live(branch) || branch->GetLevel() != read->level ||
             trigger->GetLevel() != read->level || uploader->GetLevel() != read->level ||
             !trigger->HasAnyFlags(U::RF_WasLoaded)) return "quest_trigger_fixture_actors_missing";
         if (operation == "ready") return "stock-quest-trigger-ready\t" + RC::to_utf8_string(trigger->GetPathName());
         const auto step = journal::active_step(save, wall_tape_quest);
+        if (operation == "step") return std::format("stock-quest-trigger-step\t{}", step.value_or(0));
         if (operation == "seed" && role == Role::host && !step)
         {
             auto* instance = object_field(world, STR("OwningGameInstance"));
@@ -793,7 +796,7 @@ namespace
         {
             if (!map->IsValidIndex(index)) continue;
             const auto* entry = static_cast<const std::byte*>(map->GetData(index, layout));
-            if (value->GetObjectPropertyValue(entry + layout.ValueOffset) == trigger)
+            if (value->GetObjectPropertyValue(entry + layout.ValueOffset) == branch)
             {
                 if (tape) return "quest_trigger_fixture_ambiguous_tape";
                 tape = U::Cast<U::UClass>(key->GetObjectPropertyValue(entry));
@@ -806,8 +809,7 @@ namespace
             insert->GetNumParms() != 1 || insert->GetParmsSize() != sizeof(void*) || parameter->GetOffset_Internal() != 0)
             return "quest_trigger_fixture_stock_insert_unavailable";
         uploader->ProcessEvent(insert, &tape);
-        return journal::active_step(save, wall_tape_quest) == 2 ? "stock-quest-trigger-advanced" :
-            "quest_trigger_fixture_stock_insert_no_progress";
+        return "stock-quest-trigger-inserted";
     }
 
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)

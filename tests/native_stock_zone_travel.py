@@ -2887,9 +2887,26 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         assert prepared["actor"] == actor, prepared
         await verify_guest_quest_row(client, WALL_TAPE_QUEST, f"{WALL_TAPE_QUEST}|1|2")
         start = time.time()
-        assert await fixture.action(212, "insert") == b"stock-quest-trigger-advanced"
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         report_body = f"!step|{actor}|{WALL_TAPE_QUEST}|1|2"
+        released = asyncio.Event()
+        send = client.gameplay_action
+
+        async def after_local_step(action, operation, target, *args, **kwargs):
+            if action == native_stock_quest_journal.DIALOGUE and target.endswith("@" + report_body):
+                await released.wait()
+            return await send(action, operation, target, *args, **kwargs)
+
+        with patch.object(client, "gameplay_action", new=after_local_step):
+            try:
+                inserted = await fixture.action(212, "insert")
+                assert inserted == b"stock-quest-trigger-inserted", inserted
+                async with asyncio.timeout(6):
+                    while (local := await fixture.action(212, "step")) == b"stock-quest-trigger-step\t1":
+                        await asyncio.sleep(.1)
+                assert local == b"stock-quest-trigger-step\t2", local
+            finally:
+                released.set()
 
         def relay():
             reports = [row for row in worker_events(client.control, since=start)
