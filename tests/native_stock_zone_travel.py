@@ -872,6 +872,7 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
     exact = lambda row: quick_slot_match(identity, row)
     host_proof = shared / "b-stock-jammer-proof.json"
     guest_proof = shared / "a-stock-jammer-proof.json"
+    guest_placed = shared / "a-stock-jammer-placed.json"
     if side == "b":
         def observed_state():
             current = worker.last_game
@@ -884,13 +885,13 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         pose = await wait_for(observed_state, "the host's exact stock Crossroads jammer", timeout=10)
         assert pose.startswith("pose,1,") and await fixture.action(211, "view") == b"stock-jammer-intact", pose
         runtime.write_json(host_proof, {**identity, "state": pose})
-        observed = await message(guest_proof, exact, timeout=12)
+        observed = await message(guest_placed, exact, timeout=12)
         assert observed["state"] == pose, observed
         assert await fixture.action(211, "break") == b"stock-jammer-destroyed"
         await wait_for(lambda: observed_state() == "hidden", "the host's destroyed jammer state", timeout=8)
         result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
         assert result["verified"] and result["state"] == "hidden", result
-        runtime.write_json(host_proof, {**identity, "initial": pose, "state": "hidden", "verified": True})
+        runtime.write_json(host_proof, {**identity, "state": pose, "destroyed_state": "hidden", "verified": True})
     else:
         reported = await message(host_proof, exact, timeout=12)
         pose = reported["state"]
@@ -898,13 +899,16 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], (pose,)),
                        "the guest's verified native jammer placement", timeout=10)
         assert await fixture.action(211, "view") == b"stock-jammer-intact"
-        runtime.write_json(guest_proof, {**identity, "state": pose})
+        runtime.write_json(guest_placed, {**identity, "state": pose})
         await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
                        "the guest's native jammer destruction receipt", timeout=12)
         state = await fixture.action(211, "view")
         assert state in {b"stock-jammer-hidden", b"stock-jammer-absent"}, state
         runtime.write_json(shared / "a-stock-jammer-destroyed.json", {
             **identity, "state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
+        })
+        runtime.write_json(guest_proof, {
+            **identity, "state": pose, "destroyed_state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
         })
 
 
