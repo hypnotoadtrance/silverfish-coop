@@ -127,7 +127,7 @@ namespace
 
     Schema schema;
     Clock::time_point next_lookup{};
-    std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID};
+    std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
     std::atomic<bool> installed{};
     std::atomic<bool> lua_owner{};
 
@@ -349,9 +349,24 @@ namespace
         }
     }
 
-    void intercept(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, const void* parameters)
+    struct ForwardedWrapper
     {
-        if (!installed.load(std::memory_order_acquire) || !Unreal::IsInGameThreadRaw() || !pawn || !function) return;
+        Unreal::UObject* pawn{};
+        Unreal::UFunction* function{};
+        const Unreal::FFrame* frame{};
+    };
+    thread_local ForwardedWrapper forwarded;
+
+    void finish_forwarded_wrapper(Unreal::UObject* pawn, Unreal::UFunction* function, const Unreal::FFrame* frame)
+    {
+        if (forwarded.pawn == pawn && forwarded.function == function && forwarded.frame == frame) forwarded = {};
+    }
+
+    void intercept(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, const void* parameters,
+        const Unreal::FFrame* frame)
+    {
+        if (!installed.load(std::memory_order_acquire) || !Unreal::IsInGameThreadRaw() || !pawn || !function ||
+            (forwarded.pawn == pawn && forwarded.function == function)) return;
 
         static const auto names = [] {
             std::array<Unreal::FName, event_paths.size()> result;
@@ -387,6 +402,9 @@ namespace
         const auto index = match - names.begin();
         const auto& event = schema.events[index];
         if (event.function.Get() != function || !owns_reload(pawn)) return;
+        // ProcessEvent and the Blueprint dispatcher can see the same wrapper.
+        // Track the outer stock call so the inner hook never consumes its edge.
+        const auto allow_stock_wrapper = [&] { forwarded = {pawn, function, frame}; };
         const bool valid_event = parameters && event.elapsed && event.triggered && event.source &&
             schema.input.Get() && standing_autonomous(pawn) &&
             event.source->GetObjectPropertyValue(event.source->ContainerPtrToValuePtr<void>(parameters)) == schema.input.Get();
@@ -405,6 +423,7 @@ namespace
         {
             // The stock Completed wrapper only clears this flag while the selector is open.
             cancel_press();
+            allow_stock_wrapper();
             return;
         }
         const bool current = press.pawn.Get() == pawn && now < press.expires;
@@ -417,6 +436,7 @@ namespace
                 press.runs_locally = false;
             }
             press.expires = now + press_timeout;
+            allow_stock_wrapper();
             return;
         }
 
@@ -437,7 +457,11 @@ namespace
                     {
                         clear_local_result();
                         press.runs_locally = items::begin_local_reload(pawn, save, press.weapon.guid);
-                        if (press.runs_locally) return;
+                        if (press.runs_locally)
+                        {
+                            allow_stock_wrapper();
+                            return;
+                        }
                     }
                 }
             }
@@ -448,6 +472,7 @@ namespace
         {
             press = {};
             local_result = {pawn, now + result_timeout};
+            allow_stock_wrapper();
             return;
         }
 
@@ -740,12 +765,20 @@ namespace silverfish::native_guest_reload_input
         if (!enabled() || installed.load(std::memory_order_acquire)) return;
         callbacks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& iteration, Unreal::UObject* object, Unreal::UFunction* function, void* arguments) {
-                intercept(iteration, object, function, arguments);
+                intercept(iteration, object, function, arguments, nullptr);
             }, {false, false, owner, STR("Guard the stock local guest reload input")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& iteration, Unreal::UObject* object, Unreal::FFrame& frame, void*) {
-                intercept(iteration, object, frame.Node(), frame.Locals());
+                intercept(iteration, object, frame.Node(), frame.Locals(), &frame);
             }, {false, false, owner, STR("Guard Blueprint guest reload input")});
+        callbacks[2] = Hook::RegisterProcessEventPostCallback(
+            [](Iteration&, Unreal::UObject* object, Unreal::UFunction* function, void*) {
+                finish_forwarded_wrapper(object, function, nullptr);
+            }, {false, false, owner, STR("Retire forwarded stock guest reload input")});
+        callbacks[3] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
+            [](Iteration&, Unreal::UObject* object, Unreal::FFrame& frame, void*) {
+                if (forwarded.pawn) finish_forwarded_wrapper(object, frame.Node(), &frame);
+            }, {false, false, owner, STR("Retire forwarded Blueprint guest reload input")});
         if (std::ranges::find(callbacks, Hook::ERROR_ID) == callbacks.end())
             installed.store(true, std::memory_order_release);
         else

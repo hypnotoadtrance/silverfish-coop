@@ -1178,7 +1178,12 @@ async def prove_guest_reload(shared, fixture, client, identity):
             stock = await client.bridge.command("native-guest-reload-input-fixture", identity["pawn"], timeout=3)
             press = stock["native_guest_reload_fixture"]
             assert (press["map"], press["pawn"], press["stock_wrappers"]) == (OBSERVATORY, identity["pawn"], 2), press
-            await asyncio.wait_for(sent.wait(), timeout=6)
+            try:
+                await asyncio.wait_for(sent.wait(), timeout=6)
+            except TimeoutError as error:
+                stored_magazine = int(RELOAD_ROUNDS.search((await guest_reload_row(fixture, guid))[1])[1])
+                stored_reserve = int(RELOAD_ROUNDS.search((await guest_reload_row(fixture, reserve))[1])[1])
+                raise AssertionError((stock.get("ack"), stored_magazine, stored_reserve)) from error
             session, visit, sequence, report = first_report["target"].split("@", 3)
             assert (session, visit) == (identity["session"], identity["visit"])
             item, ammo, before, after, reserve_before, reserve_after, stacks = native_resident_combat.parse_body(

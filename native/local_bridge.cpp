@@ -4464,8 +4464,7 @@ namespace
         auto* world = startup::command_world(engine);
         const auto map = silverfish::session_observation::world_package(world);
         const auto proof = reload::probe_ordinary(world, fields[2]);
-        observe_resident_ack(fields[0], {proof.accepted, false, proof.accepted ?
-            "stock guest reload input verified" : proof.message});
+        observe_resident_ack(fields[0], {proof.accepted, false, proof.message});
         std::shared_ptr<const std::string> frame;
         tick_native_resident_guest(engine, &frame);
         if (frame && proof.accepted)
