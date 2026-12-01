@@ -8347,7 +8347,7 @@ namespace
         }
         if (action == NativeCommand::resident_quest_project)
         {
-            std::array<std::string_view, journal::row_limit + journal::dialogue_flag_limit + journal::note_limit> entries{};
+            std::array<std::string_view, journal::row_limit + journal::campaign_flag_limit + journal::note_limit> entries{};
             auto text = fields[4];
             if (body && body->ends_with('\n')) text = std::string_view{*body}.substr(0, body->size() - 1);
             const auto count = journal_entries(text, entries);

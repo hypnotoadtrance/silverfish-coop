@@ -25,8 +25,9 @@ namespace silverfish::native_stock_quest_journal
     inline constexpr std::size_t flag_name_limit = 96;
     inline constexpr std::size_t dialogue_effect_limit = 8;
     inline constexpr std::size_t dialogue_flag_limit = 128;
-    inline constexpr std::size_t body_limit = row_limit * (129 + table_path_limit) + runtime_body_limit +
-        dialogue_flag_limit * (flag_name_limit + 15) + note_body_limit;
+    inline constexpr std::size_t campaign_flag_limit = dialogue_flag_limit + row_limit;
+    inline constexpr std::size_t body_limit = row_limit * (131 + table_path_limit + flag_name_limit) +
+        runtime_body_limit + campaign_flag_limit * (flag_name_limit + 15) + note_body_limit;
 
     struct Projection
     {

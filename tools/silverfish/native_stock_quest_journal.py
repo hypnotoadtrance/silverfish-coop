@@ -15,7 +15,7 @@ ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 FLAG_ROW = "native-stock-dialogue-flag"
 MAX_ROWS = 128
-MAX_FLAGS = 128
+MAX_FLAGS = 128 + MAX_ROWS
 MAX_EFFECTS = 8
 NOTE_ROW = "native-stock-journal-note"
 _NOTES_UNAVAILABLE = "#~"
@@ -28,7 +28,7 @@ _FLAG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
 _INTEGER = re.compile(r"0|-?[1-9][0-9]{0,9}")
 RUNTIME_ROW_LIMIT = 3 * 1024
 RUNTIME_BODY_LIMIT = 16 * 1024
-BODY_LIMIT = (MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT
+BODY_LIMIT = (MAX_ROWS * (131 + TABLE_OBJECT_PATH_LIMIT + 96) + RUNTIME_BODY_LIMIT
               + MAX_FLAGS * (96 + 15) + MAX_NOTE_BODY)
 _RUNTIME_SOURCE = re.compile(r"~[\x20-\x2b\x2d-\x7b\x7d-\x7e]+")
 PHOTO = "native-resident-stock-photo"
@@ -245,7 +245,7 @@ def runtime_source(value):
 
 
 def _rows(records):
-    rows, templates, displays, flags = {}, {}, {}, {}
+    rows, templates, displays, flags, trackers = {}, {}, {}, {}, {}
     flag_keys = set()
     notes = []
     for record in records:
@@ -266,8 +266,13 @@ def _rows(records):
             continue
         if len(rows) >= MAX_ROWS:
             raise RuntimeError("The stock journal returned too many quest rows")
-        if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
-                or (len(record) == 5 and not (table_object_path(record[4]) or runtime_source(record[4])))):
+        if not 4 <= len(record) <= 6 or record[0] != ROW or not quest_id(record[1]) or record[1] in rows:
+            raise RuntimeError("The stock journal returned an invalid quest row")
+        sources = record[4:]
+        tracker = sources[-1][1:] if sources and sources[-1].startswith("!") else None
+        if tracker is not None:
+            sources = sources[:-1]
+        if len(sources) > 1 or (sources and not (table_object_path(sources[0]) or runtime_source(sources[0]))):
             raise RuntimeError("The stock journal returned an invalid quest row")
         try:
             step, final = map(int, record[2:4])
@@ -277,21 +282,33 @@ def _rows(records):
                 or not 0 < final <= 2_147_483_647):
             raise RuntimeError("The stock journal returned an invalid quest step")
         rows[record[1]] = [step, final]
-        if len(record) == 5:
-            sources = displays if record[4].startswith("~") else templates
-            sources[record[1]] = record[4]
+        if sources:
+            source = sources[0]
+            (displays if source.startswith("~") else templates)[record[1]] = source
+        if tracker is not None:
+            trackers[record[1]] = tracker
+    if not _valid_trackers(trackers, rows, flags):
+        raise RuntimeError("The stock journal returned an invalid quest tracker")
     if not _note_frame(notes):
         raise RuntimeError("The stock journal returned invalid narrative pages")
     if sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT:
         raise RuntimeError("The stock journal returned too much runtime display data")
     return {"rows": rows, **({"templates": templates} if templates else {}),
             **({"displays": displays} if displays else {}), **({"flags": flags} if flags else {}),
-            **({"notes": notes} if notes else {})}
+            **({"notes": notes} if notes else {}), **({"trackers": trackers} if trackers else {})}
 
 
-def _encode(rows, templates=None, displays=None, flags=None, notes=()):
+def _valid_trackers(trackers, rows, flags):
+    return (isinstance(trackers, dict) and trackers.keys() <= rows.keys()
+            and all(_flag_name(flag) and flag in flags and rows[quest][0] >= 0
+                    and (flags[flag] is None or flags[flag] == rows[quest][0]) for quest, flag in trackers.items()))
+
+
+def _encode(rows, templates=None, displays=None, flags=None, notes=(), trackers=None):
     sources = (templates or {}) | (displays or {})
+    trackers = trackers or {}
     quests = [f"{name}|{step}|{final}" + (f"|{sources[name]}" if name in sources else "")
+              + (f"|!{trackers[name]}" if name in trackers else "")
               for name, (step, final) in sorted(rows.items())]
     shared = [f"!{name}|{points if points is not None else '-'}" for name, points in sorted((flags or {}).items())]
     return ",".join((*quests, *shared, *notes)) or "-"
@@ -320,15 +337,18 @@ def parse_reply(raw, fields, body=None):
                 or lines[1] != [HEADER + "-guest", visit, count]):
             raise RuntimeError("The stock guest journal receipt did not match its visit or applied rows")
         rows = _rows(lines[2:])
-        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"), rows.get("flags"), rows.get("notes", ()))
+        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"), rows.get("flags"),
+                          rows.get("notes", ()), rows.get("trackers"))
         if status == "applied":
             if encoded != payload:
                 raise RuntimeError("The stock guest journal readback did not match the host rows")
         else:
             got = set() if encoded == "-" else set(encoded.split(","))
             notes = [entry for entry in wanted if entry.startswith("#")]
+            omitted = [entry.split("|", 4) for entry in set(wanted) - got]
             if (notes != rows.get("notes", []) or not got <= set(wanted)
-                    or any(entry.startswith(("!", "#")) or entry.count("|") != 3 for entry in set(wanted) - got)):
+                    or any(fields[0].startswith(("!", "#")) or len(fields) < 4
+                           or not (table_object_path(fields[3]) or runtime_source(fields[3])) for fields in omitted)):
                 raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
             rows["partial"] = True
         return {KEY: {"map": area, "epoch": visit, **rows}}
@@ -488,6 +508,9 @@ class GuestView:
                        (type(points) is not int or not -(2**31) <= points < 2**31)) for name, points in flags.items())
                 or len({name.lower() for name in flags}) != len(flags)):
             return
+        trackers = frame.get("trackers", {})
+        if not _valid_trackers(trackers, rows, flags):
+            return
         notes = frame.get("notes", [])
         if not isinstance(notes, list):
             return
@@ -495,7 +518,7 @@ class GuestView:
             if not _note_frame(notes):
                 return
             self.checked_notes = notes.copy()
-        payload = _encode(rows, templates, displays, flags, notes)
+        payload = _encode(rows, templates, displays, flags, notes, trackers)
         if self.applied == payload or time.monotonic() < self.retry_at:
             return
         try:

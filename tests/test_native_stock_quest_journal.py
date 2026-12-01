@@ -266,6 +266,27 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(journal.parse_dialogue_input(report(path, quest, first, last)))
 
+    def test_tracked_quest_round_trips_with_its_counter_including_zero_and_absence(self):
+        quest, flag = "Sab_Fuel_01", "Kill_ForestTank"
+        for step, value in ((0, "0"), (6, "6"), (1, "-")):
+            with self.subTest(step=step, value=value):
+                row = (journal.ROW, quest, str(step), "7", "!" + flag)
+                counter = (journal.FLAG_ROW, flag, value)
+                frame = journal.parse_reply(captured(row, counter), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+                self.assertEqual(frame["trackers"], {quest: flag})
+                payload = journal._encode(frame["rows"], flags=frame["flags"], trackers=frame["trackers"])
+                self.assertEqual(payload, f"{quest}|{step}|7|!{flag},!{flag}|{value}")
+                fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, payload)
+                projected_frame = journal.parse_reply(projected(row, counter), fields)[journal.KEY]
+                self.assertEqual(projected_frame["trackers"], frame["trackers"])
+                self.assertEqual(projected_frame["flags"], frame["flags"])
+        active = (journal.ROW, quest, "1", "7", "!" + flag)
+        retired = (journal.ROW, quest, "-10", "7", "!" + flag)
+        for records in ((active,), (active, (journal.FLAG_ROW, flag, "2")),
+                        (retired, (journal.FLAG_ROW, flag, "1"))):
+            with self.assertRaisesRegex(RuntimeError, "invalid quest tracker"):
+                journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))
+
     async def test_note_submission_waits_for_the_host_snapshot_that_contains_the_write(self):
         view = journal.GuestView()
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}, "note_revision": 1}

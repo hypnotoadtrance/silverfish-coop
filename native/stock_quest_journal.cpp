@@ -198,14 +198,13 @@ namespace
             });
         }
 
-        void write_display(void* destination, const void* source, int current, int objective_step) const
+        void write_display(void* destination, const void* source, int current, int objective_step,
+            const U::FName& tracker) const
         {
             for (auto* property : display)
                 property->CopyCompleteValue(property->ContainerPtrToValuePtr<void>(destination),
                     property->ContainerPtrToValuePtr<void>(source));
-            // The stock Journal refreshes tracked steps using Flags. The guest
-            // displays the resolved campaign step instead of consulting a local flag.
-            track->SetPropertyValueInContainer(destination, U::FName{});
+            track->SetPropertyValueInContainer(destination, tracker);
             step->SetPropertyValueInContainer(destination, current);
             final->SetPropertyValueInContainer(destination, objective_step);
         }
@@ -223,6 +222,7 @@ namespace
         std::string id;
         int step{}, final{};
         std::string source;
+        std::string tracker;
         bool operator==(const Row&) const = default;
     };
 
@@ -350,10 +350,33 @@ namespace
         const auto table_start = text.find('|', step_end + 1);
         const auto final = number(text.substr(step_end + 1,
             table_start == text.npos ? text.npos : table_start - step_end - 1));
-        const auto source = table_start == text.npos ? std::string_view{} : text.substr(table_start + 1);
-        if (!step || !final || *final <= 0 || (table_start != text.npos &&
-            (source.starts_with("~") ? source.size() > journal::runtime_row_limit : !valid_table_path(source)))) return {};
-        return Row{std::string{text.substr(0, name_end)}, *step, *final, std::string{source}};
+        if (!step || !final || *final <= 0) return {};
+        auto source = table_start == text.npos ? std::string_view{} : text.substr(table_start + 1);
+        std::string_view tracker;
+        if (!source.starts_with('!'))
+        {
+            const auto next = source.find('|');
+            if (next != source.npos)
+            {
+                if (next == 0) return {};
+                tracker = source.substr(next + 1);
+                source = source.substr(0, next);
+                if (!tracker.starts_with('!')) return {};
+            }
+        }
+        else
+        {
+            tracker = source;
+            source = {};
+        }
+        if ((!source.empty() && (source.starts_with('~') ? source.size() > journal::runtime_row_limit : !valid_table_path(source))) ||
+            (source.empty() && tracker.empty() && table_start != text.npos)) return {};
+        if (!tracker.empty())
+        {
+            tracker.remove_prefix(1);
+            if (*step < 0 || !journal::valid_dialogue_flag(tracker)) return {};
+        }
+        return Row{std::string{text.substr(0, name_end)}, *step, *final, std::string{source}, std::string{tracker}};
     }
 
     void append_rows(std::string& data, std::span<const Row> rows)
@@ -362,6 +385,7 @@ namespace
         {
             data.append(std::format("native-stock-quest-row\t{}\t{}\t{}", row.id, row.step, row.final));
             if (!row.source.empty()) data.append("\t").append(row.source);
+            if (!row.tracker.empty()) data.append("\t!").append(row.tracker);
             data.push_back('\n');
         }
     }
@@ -398,15 +422,9 @@ namespace
 #include "stock_quest_campaign_flags.inc"
 #include "stock_quest_photo.inc"
 
-    std::optional<std::vector<Row>> collect(U::UObject* save, QuestMap& quests, U::UDataTable* table)
+    std::optional<std::vector<Row>> collect(U::UObject* save, QuestMap& quests, U::UDataTable* table,
+        const DialogueFlagMap& flags, std::vector<journal::DialogueFlag>& shared)
     {
-        NameMap flags;
-        U::FIntProperty* flag_value{};
-        auto* property = field<U::FMapProperty>(save, STR("Flags"));
-        flag_value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
-        if (!flag_value || flag_value->GetSize() != sizeof(int) ||
-            !flags.bind(save, STR("Flags"), flag_value, flag_limit)) return {};
-
         std::optional<std::vector<LoadedQuestTable>> mounted;
         const auto* rows = quests.entries.data(save);
         std::vector<Row> result;
@@ -440,17 +458,26 @@ namespace
                 }
             }
             auto step = quests.step->GetPropertyValueInContainer(data);
-            if (step > 0)
+            std::string tracker;
+            const auto flag = quests.track->GetPropertyValueInContainer(data);
+            if (!flag.IsNone())
             {
-                const auto flag = quests.track->GetPropertyValueInContainer(data);
-                if (!flag.IsNone())
-                    if (const auto* value = flags.find_value(flags.data(save), flag))
-                        step = flag_value->GetPropertyValue(value);
+                const auto points = flags.read(flag);
+                if (step >= 0 && points) step = *points;
+                auto name = RC::to_utf8_string(flag.ToString());
+                if (journal::valid_dialogue_flag(name))
+                {
+                    if (std::ranges::find(shared, name, &journal::DialogueFlag::name) == shared.end())
+                        shared.push_back({name, points});
+                    // The stock menu can otherwise replace a completed or failed step with the counter.
+                    if (step >= 0) tracker = std::move(name);
+                }
             }
             if (result.size() == journal::row_limit) return {};
-            result.push_back({std::move(id), step, final, std::move(source)});
+            result.push_back({std::move(id), step, final, std::move(source), std::move(tracker)});
         }
         std::ranges::sort(result, {}, &Row::id);
+        std::ranges::sort(shared, {}, &journal::DialogueFlag::name);
         return result;
     }
 
@@ -539,7 +566,7 @@ namespace
     journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
         std::span<const std::string_view> rows)
     {
-        if (rows.size() > journal::row_limit + journal::dialogue_flag_limit + journal::note_limit ||
+        if (rows.size() > journal::row_limit + journal::campaign_flag_limit + journal::note_limit ||
             !silverfish::world_path::package(map))
             return {"native_quest_journal_invalid_payload"};
         auto* save = guest_save(world, visit, map);
@@ -570,7 +597,7 @@ namespace
             if (text.starts_with('!'))
             {
                 auto flag = parse_dialogue_flag(text.substr(1), '|', true);
-                if (!flag || flags.size() == journal::dialogue_flag_limit)
+                if (!flag || flags.size() == journal::campaign_flag_limit)
                     return {"native_quest_journal_invalid_payload"};
                 flags.emplace_back(std::move(*flag));
                 continue;
@@ -634,9 +661,19 @@ namespace
         expected.reserve(requested.size());
         for (const auto& entry : requested)
         {
+            U::FName tracker;
+            if (!entry.row.tracker.empty())
+            {
+                const auto shared = std::ranges::find(flags, entry.row.tracker, &journal::DialogueFlag::name);
+                if (shared == flags.end() || (shared->points && *shared->points != entry.row.step))
+                    return {"native_quest_journal_invalid_payload"};
+                tracker = U::FName{RC::to_wstring(entry.row.tracker).c_str(), U::FNAME_Add};
+                if (RC::to_utf8_string(tracker.ToString()) != entry.row.tracker)
+                    return {"native_quest_journal_invalid_payload"};
+            }
             auto* display = quests.entries.add(replacement, entry.key, quests.row);
             if (!display) return {"native_quest_journal_staging_unavailable"};
-            quests.write_display(display, entry.definition, entry.row.step, entry.row.final);
+            quests.write_display(display, entry.definition, entry.row.step, entry.row.final, tracker);
             expected.push_back(entry.row);
         }
         const bool preserve_notes = notes.size() == 1 && notes.front() == unavailable_notes;
@@ -651,9 +688,18 @@ namespace
         ProjectionState next{world, save, std::string{visit}, std::string{map},
             std::move(expected), std::move(flags), std::move(notes)};
         if (guest_save(world, visit, map) != save) return {"native_quest_journal_scope_unavailable"};
+        DialogueFlagMap projected_flags;
+        PropertyValue replacement_flags{nullptr, {nullptr}};
+        if (!next.flags.empty())
+        {
+            if (!projected_flags.bind(save)) return {"native_quest_journal_scope_unavailable"};
+            replacement_flags = projected_flags.stage(next.flags, FlagUpdate::project);
+            if (!replacement_flags) return {"native_quest_journal_flag_readback_mismatch"};
+        }
+        PropertyValue previous{nullptr, {quests.entries.map}};
         if (!quests.entries.map->Identical(current, replacement))
         {
-            PropertyValue previous{quests.entries.map->AllocateAndInitializeValue(), {quests.entries.map}};
+            previous.reset(quests.entries.map->AllocateAndInitializeValue());
             if (!previous) return {"native_quest_journal_staging_unavailable"};
             quests.entries.map->CopyCompleteValue(previous.get(), current);
             try
@@ -671,20 +717,16 @@ namespace
                 return {"native_quest_journal_readback_mismatch"};
             }
         }
+        if (replacement_flags && !projected_flags.commit(replacement_flags))
+        {
+            if (previous) quests.entries.map->CopyCompleteValue(current, previous.get());
+            return {"native_quest_journal_flag_readback_mismatch"};
+        }
         if (map == "/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01")
         {
             if (guest_save(world, visit, map) != save || !sync_mosby_progress(save, next.rows))
                 return {"native_quest_journal_mosby_unavailable"};
             silverfish::native_quest_rewards::update_scientist_guest_drives(world, save);
-        }
-        if (!next.flags.empty())
-        {
-            DialogueFlagMap projected_flags;
-            if (guest_save(world, visit, map) != save || !projected_flags.bind(save))
-                return {"native_quest_journal_scope_unavailable"};
-            const auto replacement_flags = projected_flags.stage(next.flags, FlagUpdate::project);
-            if (!replacement_flags || !projected_flags.commit(replacement_flags))
-                return {"native_quest_journal_flag_readback_mismatch"};
         }
         if (staged_pages && (guest_save(world, visit, map) != save || !pages.apply(staged_pages)))
             return {"native_quest_journal_note_readback_mismatch"};
@@ -939,15 +981,14 @@ std::string journal::canonical_rows(const census::Snapshot& host)
         auto* save = host_save(host);
         QuestMap quests;
         if (!quests.bind(save)) return {};
-        auto* table = stock_table(quests);
-        const auto rows = table ? collect(save, quests, table) : std::nullopt;
-        if (!rows) return {};
         DialogueFlagMap flags;
-        const auto shared = flags.bind(save) ? flags.known() : std::nullopt;
+        auto shared = flags.bind(save) ? flags.known() : std::nullopt;
+        auto* table = stock_table(quests);
+        const auto rows = table && shared ? collect(save, quests, table, flags, *shared) : std::nullopt;
+        if (!rows) return {};
         NarrativeJournal pages;
         const auto notes = pages.bind(save) ? pages.capture().value_or(std::vector<std::string>{std::string{unavailable_notes}})
                                           : std::vector<std::string>{std::string{unavailable_notes}};
-        if (!shared) return {};
         auto result = std::format("native-stock-quest-journal\t{}\n", rows->size() + shared->size() + notes.size());
         append_rows(result, *rows);
         append_dialogue_flags(result, *shared);
@@ -979,8 +1020,10 @@ std::string journal::guest_rows(U::UWorld* world)
         {
             const auto key = known_name(expected.id);
             const auto* value = key ? quests.entries.find_value(current, *key) : nullptr;
+            const auto tracker = value ? quests.track->GetPropertyValueInContainer(value) : U::FName{};
             if (!value || quests.step->GetPropertyValueInContainer(value) != expected.step ||
-                quests.final->GetPropertyValueInContainer(value) != expected.final) return {};
+                quests.final->GetPropertyValueInContainer(value) != expected.final ||
+                (tracker.IsNone() ? std::string{} : RC::to_utf8_string(tracker.ToString())) != expected.tracker) return {};
         }
         DialogueFlagMap flags;
         if (!last.flags.empty() && (!flags.bind(save) || !flags.matches(last.flags))) return {};

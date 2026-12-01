@@ -478,6 +478,91 @@ namespace
             final->GetPropertyValueInContainer(entry));
     }
 
+    std::string stock_counter_fixture(const Seat& seat, U::UObject* save, std::string_view operation, Role role)
+    {
+        constexpr auto updater_class = STR("/Game/Classes/ScriptingActors/SaveFlag_Updater_BP.SaveFlag_Updater_BP_C");
+        const U::FName quest{STR("Sab_Fuel_01"), U::FNAME_Find};
+        const U::FName key{STR("Kill_ForestTank"), U::FNAME_Add};
+        TurninMap quests, flags;
+        auto* row = quests.bind<U::FStructProperty>(save, STR("ActiveQuests"));
+        auto* count = flags.bind<U::FIntProperty>(save, STR("Flags"));
+        auto* schema = row ? row->GetStruct().Get() : nullptr;
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* track = field<U::FNameProperty>(schema, STR("TrackFlag_ForStep_111_31112EA54B887C1D869E1291BC819774"));
+        if (!step || !track || !count || quest.IsNone()) return "stock_counter_fixture_layout_unavailable";
+        auto* active = quests.row(quest);
+        const auto* counter = flags.row(key);
+        if (operation == "counter-read")
+        {
+            if (!active) return "stock-counter-quest-absent";
+            return std::format("stock-counter\t{}\t{}\t{}", step->GetPropertyValueInContainer(active),
+                counter ? std::to_string(count->GetPropertyValue(counter)) : "-",
+                RC::to_utf8_string(track->GetPropertyValueInContainer(active).ToString()));
+        }
+        if (role != Role::host) return "stock_counter_fixture_role_unavailable";
+        if (operation == "counter-seed" && !active && !counter)
+        {
+            auto* stock = find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
+            const auto* authored = stock && stock->GetRowStruct().Get() == schema ? stock->FindRowUnchecked(quest) : nullptr;
+            if (!authored || track->GetPropertyValueInContainer(authored) != key)
+                return "stock_counter_fixture_recipe_unavailable";
+            auto* target = quests.add(quest, row);
+            auto* value = flags.add(key, count);
+            if (!target || !value) return "stock_counter_fixture_seed_unavailable";
+            row->CopyCompleteValue(target, authored);
+            // Exercise a saved row whose stock Journal already recorded a count of zero.
+            step->SetPropertyValueInContainer(target, 0);
+            count->SetPropertyValue(value, 0);
+            return "stock-counter-seeded";
+        }
+        if (!active || !counter) return "stock_counter_fixture_seed_missing";
+        if (operation == "counter-complete")
+        {
+            step->SetPropertyValueInContainer(active, -10);
+            return "stock-counter-completed";
+        }
+        if (operation == "counter-clear")
+            return flags.remove(key, count) ? "stock-counter-cleared" : "stock_counter_fixture_remove_failed";
+        if (operation != "counter-increment") return "stock_counter_fixture_action_unavailable";
+
+        auto* type = load_simmi_script_class(updater_class);
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        if (!type || !live(pawn)) return "stock_counter_fixture_updater_class_unavailable";
+        std::string_view diagnostic;
+        auto* actor = stock_weather_spawn(U::Cast<U::UWorld>(seat.world.Get()), pawn, type,
+            pawn->K2_GetActorLocation(), 1, [&](U::AActor* updater) {
+                auto* flag = field<U::FNameProperty>(updater, STR("Key ID"));
+                auto* amount = field<U::FIntProperty>(updater, STR("Value"));
+                auto* overwrite = field<U::FBoolProperty>(updater, STR("Overwrite"));
+                if (!flag || !amount || !overwrite) return false;
+                flag->SetPropertyValueInContainer(updater, key);
+                amount->SetPropertyValueInContainer(updater, 1);
+                overwrite->SetPropertyValueInContainer(updater, false);
+                return true;
+            }, nullptr, &diagnostic);
+        if (!actor) return std::string(diagnostic);
+        auto* signal = actor->GetFunctionByNameInChain(U::FName{STR("Send_PowerSignal"), U::FNAME_Find});
+        auto* powered = field<U::FBoolProperty>(signal, STR("Powered"));
+        auto* instigator = field<U::FObjectProperty>(signal, STR("Instigator"));
+        const bool qualified = powered && instigator && signal->GetOuterPrivate() == type &&
+            signal->GetNumParms() == 2 && signal->GetParmsSize() == 16 &&
+            powered->GetOffset_Internal() == 0 && instigator->GetOffset_Internal() == 8 &&
+            instigator->GetPropertyClass().Get() == find<U::UClass>(STR("/Script/Engine.Actor"));
+        const int before = count->GetPropertyValue(counter);
+        if (qualified)
+        {
+            alignas(8) std::array<std::byte, 16> args{};
+            powered->SetPropertyValueInContainer(args.data(), true);
+            instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args.data()), pawn);
+            actor->ProcessEvent(signal, args.data());
+        }
+        actor->K2_DestroyActor();
+        if (!qualified) return "stock_counter_fixture_signal_schema";
+        counter = flags.row(key);
+        return counter && count->GetPropertyValue(counter) == before + 1 ?
+            "stock-counter-advanced" : "stock_counter_fixture_increment_failed";
+    }
+
     std::string stock_board_turnin_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -486,6 +571,9 @@ namespace
             !bool_field(seat.pawn.Get(), STR("Dead"), false) || !exact(canonical, turnin_save_type) ||
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
+        if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
+            request.pawn.starts_with("counter-"))
+            return stock_counter_fixture(seat, canonical, request.pawn, role);
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
             request.pawn.starts_with("mounted-"))
         {

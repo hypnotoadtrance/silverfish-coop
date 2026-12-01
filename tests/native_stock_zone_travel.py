@@ -2867,6 +2867,44 @@ MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMoun
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
 WALL_TAPE_QUEST = "QPO_WallTape"
 STOCK_QUEST_TRIGGER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUEST_TRIGGER_PROOF"
+FUEL_TANK_QUEST = "Sab_Fuel_01"
+FUEL_TANK_COUNTER = "Kill_ForestTank"
+
+
+async def prove_guest_campaign_counter(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    checkpoints = ((0, "0", FUEL_TANK_COUNTER), (1, "1", FUEL_TANK_COUNTER),
+                   (-10, "1", "None"), (-10, "-", "None"))
+    for index, (step, value, tracker) in enumerate(checkpoints):
+        await message(shared / f"b-stock-campaign-counter-{index}.json", match, timeout=18)
+        row = f"{FUEL_TANK_QUEST}|{step}|7" + (f"|!{tracker}" if tracker != "None" else "")
+        await verify_guest_quest_row(client, FUEL_TANK_QUEST, row)
+        encoding = f"!{FUEL_TANK_COUNTER}|{value}"
+        await wait_for(lambda: encoding in (client.stock_quest_journal.applied or "").split(","),
+                       "the shared stock fuel-tank counter in the guest save", timeout=10)
+        actual = await fixture.action(74, "counter-read")
+        assert actual.decode("ascii") == f"stock-counter\t{step}\t{value}\t{tracker}", actual
+        runtime.write_json(shared / f"a-stock-campaign-counter-{index}.json",
+                           {**identity, "row": row, "counter": value})
+
+
+async def prove_host_campaign_counter(shared, fixture, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = checkpoint(engine)["revision"]
+    stages = (("seed", b"stock-counter-seeded"), ("increment", b"stock-counter-advanced"),
+              ("complete", b"stock-counter-completed"), ("clear", b"stock-counter-cleared"))
+    for index, (name, expected) in enumerate(stages):
+        state = await fixture.action(72, "counter-" + name)
+        assert state == expected, state
+        if name == "increment":
+            read = await fixture.action(72, "counter-read")
+            assert read == f"stock-counter\t0\t1\t{FUEL_TANK_COUNTER}".encode("ascii"), read
+        runtime.write_json(shared / f"b-stock-campaign-counter-{index}.json", identity)
+        await message(shared / f"a-stock-campaign-counter-{index}.json", match, timeout=18)
+    assert checkpoint(engine)["revision"] == baseline
+    runtime.write_json(shared / "b-stock-campaign-counter-proof.json",
+                       {**identity, "verified": True, "quest": FUEL_TANK_QUEST,
+                        "raw_counts": [0, 1, 1, None], "steps": [0, 1, -10, -10], "checkpoint_unchanged": True})
 
 
 async def load_wall_tape_trigger(fixture):
@@ -4653,6 +4691,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_wall_tape_trigger(shared, fixture, client, identity),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+            await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
+                               name="campaign-counter", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
@@ -5392,6 +5432,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+            await run_optional(shared, guest, "b",
+                               prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),
+                               name="campaign-counter", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup
