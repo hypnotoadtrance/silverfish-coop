@@ -83,7 +83,6 @@ namespace
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
         Clock::time_point next_attempt{}, head_retry{};
-        std::optional<std::uint8_t> head_tick_option;
         bool seen{}, owns_body{};
         EyeMaterial eyes;
     };
@@ -367,7 +366,6 @@ namespace
         entry.owns_body = false;
         entry.revision = 0;
         entry.head_retry = {};
-        entry.head_tick_option.reset();
     }
 
     bool set_part(U::FWeakObjectPtr& slot, U::AActor* pawn, U::UObject* parent, U::FName socket,
@@ -391,25 +389,7 @@ namespace
         return false;
     }
 
-    std::uint8_t* head_tick_option(U::UObject* body)
-    {
-        auto* option = reflect::member<U::FEnumProperty>(body, STR("VisibilityBasedAnimTickOption"));
-        return option && option->GetSize() == 1 &&
-            option->GetEnum().Get() == reflect::find<U::UEnum>(STR("/Script/Engine.EVisibilityBasedAnimTickOption")) &&
-            U::CastField<U::FByteProperty>(option->GetUnderlyingProperty()) ?
-            option->ContainerPtrToValuePtr<std::uint8_t>(body) : nullptr;
-    }
-
-    void end_head_pose_refresh(Peer& entry)
-    {
-        if (entry.head_tick_option)
-            if (auto* option = head_tick_option(entry.body.Get()); option && *option == 0)
-                *option = *entry.head_tick_option;
-        entry.head_tick_option.reset();
-        entry.head_retry = {};
-    }
-
-    bool attach_to_neck(Peer& entry, U::AActor* pawn, U::UObject* body, U::FName helmet)
+    bool attach_to_neck(Peer& entry, U::AActor* pawn, U::UObject* body, U::FName head_socket)
     {
         const U::FName neck{STR("Head"), U::FNAME_Find};
         Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
@@ -418,13 +398,13 @@ namespace
             Call query{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
             return query.name(STR("InSocketName"), socket) ? query.structure_result<Vector>(vector_type) : std::nullopt;
         };
-        const auto joint = location(neck), origin = location(helmet);
+        const auto joint = location(neck), origin = location(head_socket);
         // A newly assigned skeletal mesh can return the component origin for the neck until its first pose.
         if (!joint || !origin || !(std::hypot((*joint)[0] - (*origin)[0], (*joint)[1] - (*origin)[1],
                 (*joint)[2] - (*origin)[2]) <= 30.)) return false;
 
         auto* head = entry.head.Get();
-        U::FWeakObjectPtr pivot{bind_component(pawn, body, scene_class, helmet)};
+        U::FWeakObjectPtr pivot{bind_component(pawn, body, scene_class, head_socket)};
         if (!pivot.Get()) return false;
         // UE computes the mesh's authored offset when we reparent it to the neck.
         if (attach_component(pivot.Get(), body, neck, 2, 1, 0) &&
@@ -433,32 +413,23 @@ namespace
             entry.head_pivot = pivot;
             return true;
         }
-        if (reflect::object_field(head, STR("AttachParent")) == pivot.Get()) attach_component(head, body, helmet);
+        if (reflect::object_field(head, STR("AttachParent")) == pivot.Get()) attach_component(head, body, head_socket);
         destroy(pivot, pawn);
         return false;
     }
 
     bool apply_head(Peer& entry, U::AActor* pawn, U::UObject* body, U::UObject* mesh)
     {
-        end_head_pose_refresh(entry);
-        const U::FName helmet{STR("HelmetSocket"), U::FNAME_Find};
-        if (helmet.IsNone() || !has_socket(body, helmet)) return false;
+        // The stock player's HelmetSocket sits 155 cm from the Head bone.
+        const U::FName head_socket{STR("HeadSocket"), U::FNAME_Find};
+        if (head_socket.IsNone() || !has_socket(body, head_socket)) return false;
         if (auto* old_pivot = entry.head_pivot.Get(); old_pivot &&
             reflect::object_field(entry.head.Get(), STR("AttachParent")) == old_pivot)
-            attach_component(entry.head.Get(), body, helmet);
-        if (!set_part(entry.head, pawn, body, helmet, mesh, false)) return false;
+            attach_component(entry.head.Get(), body, head_socket);
+        if (!set_part(entry.head, pawn, body, head_socket, mesh, false)) return false;
         destroy(entry.head_pivot, pawn);
-        if (!attach_to_neck(entry, pawn, body, helmet))
-        {
-            // The new observer mesh may remain outside the renderer's bone update budget.
-            // Refresh its pose for the retry, then restore the component's ordinary tick mode.
-            if (auto* option = head_tick_option(body); option && *option != 0)
-            {
-                entry.head_tick_option = *option;
-                *option = 0; // AlwaysTickPoseAndRefreshBones
-            }
-            entry.head_retry = frame.now + std::chrono::milliseconds{125};
-        }
+        entry.head_retry = attach_to_neck(entry, pawn, body, head_socket) ? Clock::time_point{} :
+            frame.now + std::chrono::milliseconds{125};
         return true;
     }
 
@@ -593,8 +564,8 @@ namespace
                 entry.revision = target.revision;
                 if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
                 {
-                    attach_to_neck(entry, pawn, entry.body.Get(), U::FName{STR("HelmetSocket"), U::FNAME_Find});
-                    end_head_pose_refresh(entry);
+                    entry.head_retry = {};
+                    attach_to_neck(entry, pawn, entry.body.Get(), U::FName{STR("HeadSocket"), U::FNAME_Find});
                 }
                 return;
             }

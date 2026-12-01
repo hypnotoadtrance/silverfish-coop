@@ -24,7 +24,7 @@ from ._native_resident_host_detached_save_fixture import (
     message, stock_pause_exit, wait_for, worker_events, workspace,
 )
 from ._native_stock_zone_travel_fixture import (
-    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, local_inventory, travel_guest, travel_host,
+    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, local_inventory, quick_slot_proof, quick_slot_row, travel_guest, travel_host,
 )
 
 
@@ -194,8 +194,12 @@ async def verify_saved_arrival_on_guest(shared, client, pause_exit, identity):
     assert before["pawn"] != identity["pawn"] and before["character"] == identity["character"], (before, identity)
     await verify_guest_arrival_on_guest(shared, client, identity, case="saved")
     await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the restored guest's stock inventory", timeout=12)
-    inventory = await local_inventory(StockZoneFixture(client, pause_exit, "guest"), NAME)
+    fixture = StockZoneFixture(client, pause_exit, "guest")
+    inventory = await local_inventory(fixture, NAME)
     assert inventory == before["inventory"], (before["inventory"], inventory)
+    if guid := before.get("sidearm_guid"):
+        restored = quick_slot_row(await fixture.action(17, guid), guid, selected=None)
+        runtime.write_json(shared / "a-saved-guest-sidearm.json", {**identity, "stock_slot": restored})
 
 
 async def observe_host(work, engine, host, pause_exit):
@@ -361,10 +365,20 @@ async def observe_guest(client, pause_exit):
                     })
                     raise AssertionError("Stock Guest Quit is blocked by the still-active party wipe") from error
     if options.get(SAVED_ARRIVAL) is True:
-        inventory = await local_inventory(StockZoneFixture(client, pause_exit, "guest"), NAME)
+        fixture = StockZoneFixture(client, pause_exit, "guest")
+        inventory = await local_inventory(fixture, NAME)
+        launch_state = {**identity, "inventory": inventory}
+        previous = quick_slot_proof(shared)
+        selection = client.last_game.get("native_guest_equipment_selection", {})
+        if previous and previous.get("verified") is True and (
+            selection.get("pawn"), selection.get("guid")
+        ) == (identity["pawn"], previous["guest"]["guid"]):
+            guid = previous["guest"]["guid"]
+            quick_slot_row(await fixture.action(17, guid), guid, selected=None)
+            launch_state["sidearm_guid"] = guid
         position = pawn_position(client.last_game, "local", identity["pawn"])
         assert position is not None, client.last_game.get("pawns")
-        runtime.write_json(shared / "a-saved-guest-before-quit.json", {**identity, "position": position, "inventory": inventory})
+        runtime.write_json(shared / "a-saved-guest-before-quit.json", {**launch_state, "position": position})
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure
