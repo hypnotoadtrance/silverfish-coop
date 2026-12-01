@@ -2022,7 +2022,10 @@ namespace
         auto actor = silverfish::native_guest_melee::player_contact_identity(target);
         const bool player = !actor.empty();
         std::string bone;
-        if (!player)
+        const bool destructible = !player && items::is_authored_destructible_contact(target, world);
+        if (destructible)
+            actor = items::shared_contact_identity(target);
+        else if (!player)
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             if (!alive || !alive->GetPropertyValueInContainer(target) ||
@@ -2045,7 +2048,8 @@ namespace
             STR("/Script/CoreUObject.Vector"));
         if (actor.empty() || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        if (!player && !resident_shots.contact && silverfish::campaign_npc::is_authored_stock_character_npc(target))
+        if (!player && !destructible && !resident_shots.contact &&
+            silverfish::campaign_npc::is_authored_stock_character_npc(target))
         {
             auto* role = field<U::FByteProperty>(target, STR("Role"));
             auto* health = field<U::FDoubleProperty>(target, STR("Health"));
@@ -2681,8 +2685,9 @@ namespace silverfish::native_guest_primary_input
     ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,
                                                U::AActor* target, bool aim_through_release)
     {
+        const bool jammer_proof = env("SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF");
         const bool named_proof = env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") ||
-            env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF");
+            env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF") || jammer_proof;
         if (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_GUEST_RELOAD_FIXTURES") || !named_proof)
             return {false, "native_resident_shot_fixture_disabled"};
         if (!U::IsInGameThreadRaw() || !resident_shot_hooks_ready || !pawn || !save ||
@@ -2782,7 +2787,9 @@ namespace silverfish::native_guest_primary_input
             const auto actor = native_guest_item::shared_contact_identity(target);
             const bool marked = env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") &&
                 actor.starts_with("npc:") && silverfish::campaign_npc::is_spawned_stock_npc(target);
-            if ((!placed_enemy(target) && !marked) || actor.empty() || !alive || !alive->GetPropertyValueInContainer(target) ||
+            const bool destructible = jammer_proof && native_guest_item::is_authored_destructible_contact(target, world);
+            const bool active_npc = (placed_enemy(target) || marked) && alive && alive->GetPropertyValueInContainer(target);
+            if ((!destructible && !active_npc) || actor.empty() ||
                 !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
                 return {false, "native_resident_shot_fixture_target_unavailable", before};
             const auto center = target->K2_GetActorLocation();

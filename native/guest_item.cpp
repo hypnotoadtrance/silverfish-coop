@@ -1652,6 +1652,24 @@ namespace
         return true;
     }
 
+    constexpr auto authored_destructible_class =
+        STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C");
+    constexpr auto authored_destructible_damage =
+        STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C:DealDamage");
+
+    bool authored_destructible(Unreal::UObject* actor, Unreal::UWorld* world)
+    {
+        if (!live(actor) || !actor->HasAnyFlags(Unreal::RF_WasLoaded)) return false;
+        auto* base = find<Unreal::UClass>(authored_destructible_class);
+        auto* damage = find<Unreal::UFunction>(authored_destructible_damage);
+        if (!base || !damage || !actor->IsA(base) || !available_projectile_target(actor, world) ||
+            actor->GetFunctionByNameInChain(damage->GetFName()) != damage) return false;
+        auto* health = field<Unreal::FDoubleProperty>(actor, STR("Health"));
+        auto* destroying = field<Unreal::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
+        const double hp = health ? health->GetPropertyValueInContainer(actor) : 0.;
+        return destroying && !destroying->GetPropertyValueInContainer(actor) && std::isfinite(hp) && hp > 0.;
+    }
+
     bool takes_projectile_damage(Unreal::UObject* actor)
     {
         const Unreal::FName damage_function{STR("DealDamage"), Unreal::FNAME_Find};
@@ -1808,11 +1826,10 @@ namespace
         Unreal::FBoolProperty *breacher{}, *lethal{};
         Unreal::FDoubleProperty *total{}, *kinetic{}, *penetration{};
 
-        bool bind(Unreal::UObject* target, Unreal::UObject* pawn, bool player)
+        bool bind(Unreal::UObject* target, Unreal::UObject* pawn, const Unreal::TCHAR* stock_damage)
         {
             const Unreal::FName name{STR("DealDamage"), Unreal::FNAME_Find};
-            auto* base = find<Unreal::UFunction>(player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
-                : STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage"));
+            auto* base = find<Unreal::UFunction>(stock_damage);
             function = target->GetFunctionByNameInChain(name);
             if (!base || !function || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
                 function->GetNumParms() != 7 || function->GetReturnProperty() ||
@@ -1960,6 +1977,17 @@ namespace
         const bool player = identity.starts_with("player:");
         auto* target = player ? silverfish::native_guest_melee::player_contact_target(identity, context.world)
                               : resolve_shared_npc(identity, context.world);
+        bool destructible = false;
+        if (!target && !player && !contact_number(identity) && valid_contact_path(identity))
+        {
+            const auto path = RC::to_generic_string(identity);
+            auto* placed = find<Unreal::UObject>(path.c_str());
+            if (authority(placed) && placed->GetPathName() == path && authored_destructible(placed, context.world))
+            {
+                target = placed;
+                destructible = true;
+            }
+        }
         if (!target) return "native_weapon_contact_target";
         if (player && !silverfish::native_death::friendly_fire_pair(context.pawn, target))
             return "native_weapon_contact_friendly_fire_disabled";
@@ -1967,15 +1995,18 @@ namespace
         auto* health = field<Unreal::FDoubleProperty>(owner, player ? STR("PlayerHealth") : STR("Health"));
         const double before = health ? health->GetPropertyValueInContainer(owner) : 0.0;
         if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
+        if ((player || destructible) && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
+        const auto* stock_damage = player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
+            : destructible ? authored_destructible_damage
+            : STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage");
         ResidentDamageCall call;
-        if (!call.bind(target, context.pawn, player)) return "native_weapon_contact_stock_schema";
+        if (!call.bind(target, context.pawn, stock_damage)) return "native_weapon_contact_stock_schema";
         AimParameters arguments;
         arguments.initialize(call.damage);
         arguments.initialize(call.hit);
         auto* data = arguments.data.data();
         if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
             return "native_weapon_contact_component";
-        if (player && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
         if (!bone.empty()) enrich_resident_projectile_bone(target, call.hit, data, bone);
         auto* channels = call.damage->ContainerPtrToValuePtr<void>(data);
         // The stock projectile sets every non-ballistic channel to zero.
@@ -2009,7 +2040,8 @@ namespace
             after = health->GetPropertyValueInContainer(remaining);
             if (!std::isfinite(after)) return "mutation_unverified_guest_weapon_contact";
         }
-        if (after <= 0 || (player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
+        if (after <= 0 || (destructible ? call.lethal->GetPropertyValueInContainer(data)
+                : player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
             return "defeated";
         return after < before ? "damaged" : "native_weapon_contact_no_damage";
     }
@@ -8200,6 +8232,11 @@ Unreal::UObject* silverfish::native_guest_item::shared_npc_target(std::string_vi
 Unreal::UObject* silverfish::native_guest_item::shared_npc_reference(std::string_view identity, Unreal::UWorld* world)
 {
     return resolve_npc_reference(identity, world);
+}
+
+bool silverfish::native_guest_item::is_authored_destructible_contact(Unreal::UObject* target, Unreal::UWorld* world)
+{
+    return Unreal::IsInGameThreadRaw() && authored_destructible(target, world);
 }
 
 std::string silverfish::native_guest_item::shared_contact_identity(Unreal::UObject* target)

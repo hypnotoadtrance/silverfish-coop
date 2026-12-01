@@ -1180,6 +1180,13 @@ namespace
                 bool_field(actor, STR("bHidden"), false)) return "stock-jammer-intact";
             return "stock-jammer-transition";
         }
+        if (role == Role::client && request.pawn.starts_with("fire|"))
+        {
+            const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(
+                pawn, object_field(pawn, STR("Save")), std::string_view{request.pawn}.substr(5), jammer);
+            if (!shot.accepted) return std::string{shot.message};
+            return std::format("stock-jammer-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
+        }
         if (request.pawn != "break" || role != Role::host || health->GetPropertyValueInContainer(actor) <= 0)
             return "stock-jammer-break-unavailable";
         auto* deal = find<U::UFunction>(

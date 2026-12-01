@@ -887,11 +887,19 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         runtime.write_json(host_proof, {**identity, "state": pose})
         observed = await message(guest_placed, exact, timeout=12)
         assert observed["state"] == pose, observed
-        assert await fixture.action(211, "break") == b"stock-jammer-destroyed"
-        await wait_for(lambda: observed_state() == "hidden", "the host's destroyed jammer state", timeout=8)
+        await wait_for(lambda: observed_state() == "hidden", "the host's destroyed jammer state", timeout=25)
+        visit, receipts = worker.resident_combat.completed.get(identity["character"], (None, {}))
+        assert visit is not None and visit.epoch == identity["visit"]
+        contacts = [result[native_resident_combat.ContactInput.result_key] for _, result in receipts.values()
+                    if native_resident_combat.ContactInput.result_key in result]
+        target = native_flood_jammer.CROSSROADS_JAMMER.jammer.split(" ", 1)[1]
+        defeated = next((row for row in contacts if row["effect"] == "defeated" and f"|{target}|" in row["contact"]), None)
+        assert defeated, contacts
         result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
         assert result["verified"] and result["state"] == "hidden", result
-        runtime.write_json(host_proof, {**identity, "state": pose, "destroyed_state": "hidden", "verified": True})
+        runtime.write_json(host_proof, {
+            **identity, "state": pose, "destroyed_state": "hidden", "contact": defeated, "verified": True,
+        })
     else:
         reported = await message(host_proof, exact, timeout=12)
         pose = reported["state"]
@@ -900,6 +908,27 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
                        "the guest's verified native jammer placement", timeout=10)
         assert await fixture.action(211, "view") == b"stock-jammer-intact"
         runtime.write_json(guest_placed, {**identity, "state": pose})
+        guid = quick_slot_proof(shared)["host"]["guid"]
+        slot = quick_slot_row(await fixture.action(17, guid), guid, selected=None)
+        if slot["selected"] != 1:
+            assert await fixture.action(16, guid) == b"stock_sidearm_started"
+            await observe_guest_sidearm(fixture, worker, identity, guid)
+        shots = []
+        for _ in range(8):
+            if worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)):
+                break
+            result = await fixture.action(211, f"fire|{guid}")
+            if not result.startswith(b"stock-jammer-shot\t"):
+                if await fixture.action(211, "view") in {b"stock-jammer-hidden", b"stock-jammer-absent"}:
+                    break
+                raise AssertionError((result, shots))
+            _, sequence, before, after = result.decode("ascii").split("\t")
+            assert int(before) == int(after) + 1, result
+            shots.append(int(sequence))
+            if not int(after):
+                break
+            await asyncio.sleep(.65)
+        assert shots, "The guest did not fire a stock shot"
         await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
                        "the guest's native jammer destruction receipt", timeout=12)
         state = await fixture.action(211, "view")
@@ -908,7 +937,8 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
             **identity, "state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
         })
         runtime.write_json(guest_proof, {
-            **identity, "state": pose, "destroyed_state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
+            **identity, "state": pose, "destroyed_state": "hidden", "stock_readback": state.decode("ascii"),
+            "shots": shots, "verified": True,
         })
 
 
