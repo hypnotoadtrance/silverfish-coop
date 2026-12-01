@@ -3259,9 +3259,9 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             async with asyncio.timeout(12):
                 while (pressed := await fixture.action(68, "turn-in-quest")) == b"stock-simmi-waiting-dialogue":
                     await asyncio.sleep(.1)
-            (*quest_result, first_selection, second_selection) = pressed.decode("ascii").split("\t")
-            assert quest_result == ["stock-simmi-turnins-pressed", "2", "2", "2", "1", "1", "7", "1"], pressed
-            selections = [first_selection, second_selection]
+            parts = pressed.decode("ascii").split("\t")
+            assert len(parts) == 10 and parts[:8] == ["stock-simmi-turnins-pressed", "2", "2", "2", "1", "1", "7", "1"], pressed
+            selections = parts[8:]
             selected = [native_stock_quest_journal.dialogue_turnin_selection(target) for target in selections]
             assert all(selected) and tuple(quest for _, quest in selected) == eligible, pressed
             speaker = selected[0][0]

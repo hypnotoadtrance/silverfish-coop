@@ -4,6 +4,7 @@
 #include "stock_wallet.hpp"
 #include "weather_reflection.hpp"
 #include <Unreal/FText.hpp>
+#include <Unreal/SoftObjectPtr.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 
 namespace silverfish::stock_door_fixture
@@ -390,7 +391,24 @@ namespace
         }
     };
 
-    bool stock_simmi_clue(const Seat& seat, U::UScriptStruct* schema, void* response, SimmiClueFixture& spawned)
+    U::UClass* load_simmi_clue_class(const U::TCHAR* path)
+    {
+        if (auto* loaded = find<U::UClass>(path)) return loaded;
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        board_calls::Call load{library, STR("/Script/Engine.KismetSystemLibrary:LoadClassAsset_Blocking"), 2, 48, true};
+        auto* reference = load.param<U::FSoftClassProperty>(STR("AssetClass"), 0, U::FSoftObjectPtr::StaticSize());
+        auto* result = load.param<U::FClassProperty>(STR("ReturnValue"), 40, sizeof(void*), true);
+        if (!reference || reference->GetSize() != 40 || !result) return nullptr;
+        const U::FSoftObjectPtr asset{U::FSoftObjectPath{U::FString{path}}};
+        reference->InitializeValue(load.data.data());
+        reference->SetPropertyValueInContainer(load.data.data(), asset);
+        load.invoke(library);
+        reference->DestroyValue(load.data.data());
+        auto* type = U::Cast<U::UClass>(load.output(40));
+        return type && type->GetPathName() == path ? type : nullptr;
+    }
+
+    std::string_view stock_simmi_clue(const Seat& seat, U::UScriptStruct* schema, void* response, SimmiClueFixture& spawned)
     {
         constexpr auto ping = STR("CoopFixtureClue");
         constexpr auto receiver_path = STR("/Game/Classes/ScriptingActors/GlobalPing_ScriptingReciver_BP.GlobalPing_ScriptingReciver_BP_C");
@@ -398,10 +416,12 @@ namespace
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         auto* receiver_type = find<U::UClass>(receiver_path);
-        auto* clue_type = load_fixture_item_class(clue_path, STR("/Game/Classes/ScriptingActors/Clue_Updater_BP.Clue_Updater_BP"));
+        auto* clue_type = load_simmi_clue_class(clue_path);
         auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
         auto* entry = pings ? U::CastField<U::FNameProperty>(pings->GetInner()) : nullptr;
-        if (!entry || !receiver_type || !clue_type || !live(pawn)) return false;
+        if (!entry || !receiver_type || !live(pawn)) return "simmi_fixture_clue_context_unavailable";
+        if (!clue_type) return "simmi_fixture_clue_class_unavailable";
+        std::string_view diagnostic;
         const auto location = pawn->K2_GetActorLocation();
         auto* clue = stock_weather_spawn(world, pawn, clue_type, location, 1, [](U::AActor* actor) {
             auto* topic = field<U::FNameProperty>(actor, STR("Clue_Topic_Flag"));
@@ -413,8 +433,8 @@ namespace
             empty.CopyBorrowedTo(buffer.data());
             header->CopyCompleteValue(header->ContainerPtrToValuePtr<void>(actor), buffer.data());
             return true;
-        });
-        if (!clue) return false;
+        }, nullptr, &diagnostic);
+        if (!clue) return diagnostic;
         spawned.clue = clue;
         auto* receiver = stock_weather_spawn(world, pawn, receiver_type, location, 1, [&](U::AActor* actor) {
             auto* label = field<U::FStrProperty>(actor, STR("Ping_ID"));
@@ -427,12 +447,12 @@ namespace
             targets.EmptyValues();
             object_type->SetObjectPropertyValue(targets.GetRawPtr(targets.AddValues(1)), clue);
             return true;
-        });
-        if (!receiver) return false;
+        }, nullptr, &diagnostic);
+        if (!receiver) return diagnostic;
         spawned.receiver = receiver;
         U::FScriptArrayHelper events(pings, pings->ContainerPtrToValuePtr<void>(response));
         entry->SetPropertyValue(events.GetRawPtr(events.AddValues(1)), U::FName{ping, U::FNAME_Add});
-        return true;
+        return {};
     }
 
     std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
@@ -474,7 +494,9 @@ namespace
         SimmiClueFixture clue;
         if (redeem)
         {
-            if (!stock_simmi_clue(seat, schema, prepared.get(), clue) || !stock_simmi_narrative(schema, prepared.get()) ||
+            if (const auto failure = stock_simmi_clue(seat, schema, prepared.get(), clue); !failure.empty())
+                return std::string{failure};
+            if (!stock_simmi_narrative(schema, prepared.get()) ||
                 !stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
                     STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
                     U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
