@@ -1251,8 +1251,8 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     changes = sorted(name for name in saved.keys() | current.keys() if saved.get(name) != current.get(name))
     assert not changes and current_revision == revision, (changes, revision, current_revision)
     assert not host.stopping and not host.native_checkpoint_unsafe
-    runtime.write_json(shared / "b-stock-stash-proof.json", {**identity, "guid": guid, "verified": True,
-        "portion": portion, "quantity": [3, 6], "delta_bytes": len(delta), "receipt_recovered": True,
+    runtime.write_json(shared / "b-stock-stash-proof.json", {**identity, "guid": portion, "verified": True,
+        "source": guid, "quantity": [3, 6], "delta_bytes": len(delta), "receipt_recovered": True,
         "host_storage_unchanged": True, "checkpoint_unchanged": True})
 
 
@@ -4079,6 +4079,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                 assert prior["session"] == identity["session"] and prior["visit"] != identity["visit"]
                 state = await fixture.action(173, prior["guid"])
                 assert state.split(b"\t")[:3] == [b"stock-stash-state", b"0", b"1"], state
+                _, backpack = await guest_reload_row(fixture, prior["source"])
+                assert "Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=3" in backpack
                 runtime.write_json(shared / "a-stock-stash-proof.json",
                                    {**identity, "guid": prior["guid"], "verified": True, "restored_after_travel": True})
         if index == 1 and os.environ.get(CROSSROADS_TRANSPORT_FLAG) == "1":
