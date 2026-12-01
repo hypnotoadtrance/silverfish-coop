@@ -1138,6 +1138,10 @@ def resident_vehicle(crate, area):
     return bool(area) and CRATES.get(crate) == area and crate.partition(" ")[0] in {"Loot_Car_01_BP_C", "Loot_Car_02_BP_C"}
 
 
+def resident_dumpster(crate, area):
+    return bool(area) and CRATES.get(crate) == area and crate.startswith("Loot_Dumpster_BP_C ")
+
+
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,
                   fixture_nonempty: bool = False, pried: bool = False, tool_receipt=None,
                   power_sequence: int | None = None, defer_save: bool = False, resident: bool = False,
@@ -1389,7 +1393,9 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
             if runtime_crate(crate):
                 roll["runtime_visit"] = host.zone_epoch
             lid_evidence = {}
-            if lid := random_lid(crate):
+            # The resident dumpster uses its stock ClearLoot animation on each seat.
+            # Its random pitch does not gate the opening or the shared roll.
+            if (lid := random_lid(crate)) and not (resident_host and resident_dumpster(crate, area)):
                 if resident_open and host.zone_epoch != epoch:
                     raise RuntimeError("The stock trunk visit changed before lid confirmation")
                 angle = proof.get("lid_target")

@@ -401,7 +401,7 @@ class HostWipe:
         if not self.draft:
             return None
         return (self.draft.identifier, self.draft.ready, len(self.draft.choices), self.recovery is not None,
-                len(self.draft.plans), tuple(self.travel.placements) if self.travel else ())
+                len(self.draft.plans), self.draft.can_commit, tuple(self.travel.placements) if self.travel else ())
 
     def view(self, host, owner):
         draft = self.draft

@@ -684,6 +684,8 @@ async def prove_guest_wipe(shared, fixture, client, identity):
         assert done["wipe"] == accepted["id"], (done, accepted)
         current = await _wipe_state(fixture, "local")
         _wipe_recovered(current, before, staging, own[0])
+        _write(shared, f"a-{names}-continued", identity, verified=True, wipe=done["wipe"],
+               selected=selection, after=current)
         bag = done.get("guest_bag")
         if mode == "extract":
             assert own[1] in bag["dropped"], bag

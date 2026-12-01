@@ -854,14 +854,14 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         raise frame_error
 
 
-async def prove_stock_authored_containers(shared, fixture, worker, identity, side):
+async def prove_stock_authored_containers(shared, fixture, worker, profile, identity, side):
     from ._native_stock_crate_live_fixture import prove_stock_container
     from ._native_stock_door_live_fixture import run_optional
 
     for leaf, opener, name in (("LootLocker_Small_BP_C_2", "a", "unlocked-locker"),
                                ("Loot_Dumpster_BP_C_1", "b", "dumpster")):
         await run_optional(shared, identity, side, prove_stock_container(
-            shared, fixture, worker, identity, side, leaf, opener), name=name, timeout=56)
+            shared, fixture, worker, profile, identity, side, leaf, opener), name=name, timeout=56)
 
 
 async def prove_stock_jammer_projection(shared, fixture, worker, identity, side):
@@ -4169,7 +4169,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             await run_optional(shared, identity, "a", prove_stock_jammer_projection(shared, fixture, client, identity, "a"),
                                name="jammer", timeout=42)
         if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
-            await prove_stock_authored_containers(shared, fixture, client, identity, "a")
+            await prove_stock_authored_containers(shared, fixture, client, client.bridge.process.profile, identity, "a")
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -4963,7 +4963,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b", prove_stock_jammer_projection(shared, fixture, host, guest, "b"),
                                name="jammer", timeout=42)
         if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
-            await prove_stock_authored_containers(shared, fixture, host, guest, "b")
+            await prove_stock_authored_containers(shared, fixture, host, engine.profile, guest, "b")
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

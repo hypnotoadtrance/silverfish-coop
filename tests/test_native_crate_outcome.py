@@ -74,6 +74,15 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         f"{runtime_crate(3)}|{OBSERVATORY}.Observitory_P:PersistentLevel"):
             self.assertFalse(transfer.supported(invalid, OBSERVATORY, resident=True), invalid)
 
+    def test_resident_dumpster_accepts_a_shared_roll_without_a_lid_angle(self):
+        crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
+                  and name.startswith("Loot_Dumpster_BP_C ") and name.endswith(".Loot_Dumpster_BP_C_1"))
+        outcome = {**self.outcome, "items": [], "typed": [], "trait_calls": 6}
+        body = transfer.report_body(self.epoch, crate, outcome)
+        self.assertEqual(transfer.decode_report(body, CROSSROADS, resident=True)["items"], [])
+        self.assertFalse(transfer.supported(crate, OBSERVATORY, resident=True))
+        self.assertFalse(transfer.supported(crate, CROSSROADS))
+
     async def test_resident_trunk_reports_preserve_the_first_exact_lid_and_escrow(self):
         crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
                   and name.endswith(":PersistentLevel.StaticMeshActor_1937"))

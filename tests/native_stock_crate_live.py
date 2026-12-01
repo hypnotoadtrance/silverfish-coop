@@ -1418,9 +1418,9 @@ async def stock_trunk_view(fixture, leaf, *, vehicle=True):
             "collision": int(collision), "rotation": rotation}
 
 
-async def prove_stock_container(shared, fixture, worker, identity, side, leaf, opener):
+async def prove_stock_container(shared, fixture, worker, profile, identity, side, leaf, opener):
     stem = f"stock-container-{leaf}"
-    before_files = fingerprint(worker.bridge.process.profile)
+    before_files = fingerprint(profile)
     before = await stock_trunk_view(fixture, leaf, vehicle=False)
     crate = before["crate"]
     assert not before["looted"] and not before["locked"] and before["collision"] in {1, 3}, before
@@ -1479,7 +1479,7 @@ async def prove_stock_container(shared, fixture, worker, identity, side, leaf, o
                 ):
                     break
                 await asyncio.sleep(.075)
-        assert fingerprint(worker.bridge.process.profile) == before_files
+        assert fingerprint(profile) == before_files
         runtime.write_json(shared / f"{side}-{stem}-proof.json", {
             **identity, "before": before, "after": after, "roll": roll, "save_files_unchanged": True,
         })

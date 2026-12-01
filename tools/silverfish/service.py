@@ -6162,7 +6162,8 @@ class Host:
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
-                 voice_revision, avatar_rows, game.get(native_mushrooms.KEY))
+                 voice_revision, avatar_rows, game.get(native_mushrooms.KEY),
+                 game.get(native_flood_jammer.RESIDENT_STATE) == "hidden")
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
             character: (tuple(self.guest_wallet_receipts.get(character, ())),

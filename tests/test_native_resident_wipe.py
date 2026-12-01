@@ -52,6 +52,20 @@ class WipeDraftTests(unittest.TestCase):
         self.draft.prepare(NEAR, (GUEST_ITEM,))
         self.assertTrue(self.draft.can_commit)
 
+    def test_final_guest_preparation_changes_the_departure_notice(self):
+        host = wipe.HostWipe()
+        host.draft = self.draft
+        self.draft.confirm("host", OPERATION, (HOST_ITEM,))
+        self.draft.confirm(NEAR, SESSION, (GUEST_ITEM,))
+        self.draft.record_partition("host", wipe.PreparedPartition((HOST_ITEM, LOCKED), (), (), None))
+        self.draft.record_partition(NEAR, wipe.PreparedPartition((GUEST_ITEM,), (), (), None))
+        self.draft.prepare("host", (HOST_ITEM,))
+        before = host.signature()
+        self.assertFalse(self.draft.can_commit)
+        self.draft.prepare(NEAR, (GUEST_ITEM,))
+        self.assertTrue(self.draft.can_commit)
+        self.assertNotEqual(host.signature(), before)
+
     def test_bag_keeps_verified_source_generation_between_checkpoints(self):
         draft = self.draft
         draft.rules = wipe.Rules(2, True, False)

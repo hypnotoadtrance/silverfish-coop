@@ -33,7 +33,7 @@ def supported(crate, area, *, resident=False):
             and (not resident or crate in native_loot.CRATES or native_loot.runtime_crate(crate))
             and (not native_loot.lockable_container(crate, area)
                  or resident and crate.partition(" ")[0] in KEYED_LOCK_CLASSES)
-            and not native_loot.random_lid(crate)
+            and (not native_loot.random_lid(crate) or resident and native_loot.resident_dumpster(crate, area))
             and not crate.startswith("ElectronicLocker_01_BP_C "))
 
 

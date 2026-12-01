@@ -146,8 +146,9 @@ namespace silverfish::stock_door_fixture
                                         )
     {
         const std::string_view flag{private_flag};
-        const bool detail = host && (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" ||
-                                     flag == "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF");
+        const bool wipe = flag == "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF";
+        const bool door = host && flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF";
+        const bool detail = wipe || door;
         const auto unready = [detail](std::string_view reason) -> std::string_view {
             return detail ? reason : "door_fixture_stock_input_not_ready";
         };
@@ -178,15 +179,12 @@ namespace silverfish::stock_door_fixture
             if (!binding.completed.function.Get()) return unready("door_fixture_stock_completed_wrapper_unavailable");
             if (!factory.bind(action, binding.started.value->GetStruct().Get()))
                 return unready("door_fixture_stock_input_value_unavailable");
-            if constexpr (host)
+            // These isolated checks can inherit a held input from an earlier scripted press.
+            if ((door || wipe) && held->GetPropertyValueInContainer(pawn))
             {
-                // An earlier isolated check can leave Interact held between scripted presses.
-                if (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" && held->GetPropertyValueInContainer(pawn))
-                {
-                    factory.dispatch(pawn, action, binding.completed, false);
-                    if (!current()) return "door_fixture_input_owner_changed";
-                    held->SetPropertyValueInContainer(pawn, false);
-                }
+                factory.dispatch(pawn, action, binding.completed, false);
+                if (!current()) return "door_fixture_input_owner_changed";
+                held->SetPropertyValueInContainer(pawn, false);
             }
             if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");
         }
