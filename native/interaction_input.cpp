@@ -306,7 +306,7 @@ namespace
         std::size_t first{}, count{}, event_depth{};
         Receipt event_press;
         Unreal::FWeakObjectPtr revive_target;
-        Clock::time_point revive_started{};
+        Clock::time_point revive_started{}, revive_last_focus{};
         std::uint64_t revive_injury{};
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
         std::string_view revive_fixture_status = "awaiting-press";
@@ -1671,7 +1671,7 @@ namespace
         return std::isfinite(distance) && distance <= reach * reach;
     }
 
-    Unreal::UObject* resident_revive_peer(Unreal::UObject* pawn)
+    Unreal::UObject* resident_revive_peer(Unreal::UObject* pawn, Unreal::UObject* held_target = nullptr)
     {
         if (resident.peers_count == 0 || Clock::now() >= resident.binding.expires ||
             live(object_field(pawn, STR("HeldObject")))) return nullptr;
@@ -1682,7 +1682,7 @@ namespace
             Unreal::FScriptArrayHelper{stack, stack->ContainerPtrToValuePtr<void>(controller)}.Num() != 0) return nullptr;
 
         namespace reflected = silverfish::weather_reflection;
-        auto* component = object_field(pawn, STR("InteractionTarget_Component"));
+        auto* component = pressed_focus(pawn, false).Get();
         auto* focus = live(component) ? reflected::owner(component) : nullptr;
         if (live(component) && !focus) return nullptr;
         auto* look = object_field(pawn, STR("ActorBeingLookedAt"));
@@ -1696,10 +1696,10 @@ namespace
             return resident_revive_in_reach(pawn, peer) &&
                 observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(peer));
         };
-        if (auto* exact = focus ? focus : look; exact &&
+        if (auto* exact = focus ? focus : look; exact && (!held_target || held_target == exact) &&
             std::ranges::any_of(candidates, [exact](const auto& peer) { return peer.Get() == exact; }))
             return eligible(exact) ? exact : nullptr;
-        if (focus) return nullptr;
+        if (focus && !held_target) return nullptr;
 
         // Some stock player capsules do not block the interaction ray. Use the
         // same camera and stop at the obstruction reported by the stock trace.
@@ -1730,6 +1730,7 @@ namespace
         for (const auto& entry : candidates)
         {
             auto* peer = entry.Get();
+            if (held_target && held_target != peer) continue;
             if (!eligible(peer)) continue;
             const auto point = static_cast<Unreal::AActor*>(peer)->K2_GetActorLocation();
             const Vector delta{point.X() - eye.X(), point.Y() - eye.Y(), point.Z() + 18. - eye.Z()};
@@ -1749,6 +1750,7 @@ namespace
         if (resident.revive_started == Clock::time_point{}) return;
         resident.revive_target.Reset();
         resident.revive_started = {};
+        resident.revive_last_focus = {};
         resident.revive_injury = 0;
         silverfish::native_resident_party_view::clear_revive_progress();
     }
@@ -1804,7 +1806,7 @@ namespace
             cancel_revive_hold();
             return;
         }
-        if (!casualty || resident_revive_peer(pawn) != casualty ||
+        if (!resident_revive_in_reach(pawn, casualty) ||
             party::observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(casualty)) !=
                 resident.revive_injury)
         {
@@ -1812,6 +1814,17 @@ namespace
             cancel_revive_hold();
             return;
         }
+        if (resident_revive_peer(pawn, casualty) != casualty)
+        {
+            // Let a transient stock trace miss settle. Finish only on a frame that sees the same casualty.
+            if (now - resident.revive_last_focus >= std::chrono::milliseconds{150})
+            {
+                revive_fixture_status("aim-lost");
+                cancel_revive_hold();
+            }
+            return;
+        }
+        resident.revive_last_focus = now;
         constexpr double seconds = 5.;
         const auto elapsed = std::chrono::duration<double>(now - resident.revive_started).count();
         if (elapsed < seconds)
@@ -2151,6 +2164,7 @@ namespace
             if (!injury) return;
             resident.revive_target = casualty;
             resident.revive_started = now;
+            resident.revive_last_focus = now;
             resident.revive_injury = injury;
             revive_fixture_status("holding");
             return;
