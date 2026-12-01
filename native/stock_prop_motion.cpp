@@ -27,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace
@@ -104,6 +105,13 @@ namespace
         std::deque<GuestPlacedProp> bodies;
     } guest_placed;
     constexpr std::size_t guest_placed_per_observation = 8;
+    struct GuestRestWork
+    {
+        U::FWeakObjectPtr viewer;
+        std::array<U::FWeakObjectPtr, guest_placed_per_observation> actors;
+        std::size_t count{};
+    };
+    thread_local GuestRestWork guest_rest_work;
     constexpr unsigned resting_pose_checks = 5;
     constexpr auto resting_pose_check_period = std::chrono::milliseconds{250};
     constexpr auto settled_pose_check_period = std::chrono::seconds{2};
@@ -477,8 +485,7 @@ namespace
         return RestingReplicaResult::sleep_requested;
     }
 
-    void check_guest_placed_prop(U::UWorld* world, U::UObject* viewer, GuestPlacedProp& entry, U::AActor* actor,
-                                 Clock::time_point now)
+    void check_guest_placed_prop(GuestPlacedProp& entry, U::AActor* actor, Clock::time_point now)
     {
         const auto pose = flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt;
         if (pose != entry.latest)
@@ -487,15 +494,10 @@ namespace
             entry.checks = pose ? resting_pose_checks : 0;
             entry.next_check = now;
         }
-        if (!pose || now < entry.next_check) return;
-        // Once the initial correction has had time to settle, keep checking
-        // slowly. Physics or a late movement update can wake an aligned body
-        // without changing its received sleeping pose.
+        if (!pose || now < entry.next_check || guest_rest_work.count >= guest_rest_work.actors.size()) return;
         entry.next_check = now + (entry.checks ? resting_pose_check_period : settled_pose_check_period);
-        auto* root = prop_root(actor, world, false);
-        if (!unheld_replica(viewer, actor, root)) return;
         if (entry.checks) --entry.checks;
-        (void)apply_resting_pose(actor, root, *pose);
+        guest_rest_work.actors[guest_rest_work.count++] = actor;
     }
 }
 
@@ -521,6 +523,7 @@ namespace silverfish::native_stock_prop_motion
             guest_placed.server.Get() != snapshot.server_connection)
         {
             guest_placed = {};
+            guest_rest_work = {};
             index.world = snapshot.world;
             index.driver = snapshot.driver;
             index.scope = visit;
@@ -548,6 +551,7 @@ namespace silverfish::native_stock_prop_motion
             if (live(candidate.Get())) guest_placed.bodies.push_back({candidate});
             if (Clock::now() >= cutoff) break;
         }
+        guest_rest_work.viewer = snapshot.pawns.front().actor;
         const auto count = std::min(guest_placed.bodies.size(), guest_placed_per_observation);
         for (std::size_t i = 0; i < count && Clock::now() < cutoff; ++i)
         {
@@ -555,14 +559,40 @@ namespace silverfish::native_stock_prop_motion
             guest_placed.bodies.pop_front();
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
             if (!live(actor)) continue;
-            check_guest_placed_prop(snapshot.world, snapshot.pawns.front().actor, entry, actor, now);
+            check_guest_placed_prop(entry, actor, now);
             guest_placed.bodies.push_back(std::move(entry));
         }
     }
 
+    bool guest_rests_pending()
+    {
+        return guest_rest_work.count != 0;
+    }
+
+    void settle_guest_after_physics(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw() || !guest_rests_pending()) return;
+        const auto work = std::exchange(guest_rest_work, {});
+        const auto& index = guest_placed.index;
+        auto* viewer = static_cast<U::AActor*>(work.viewer.Get());
+        auto* driver = index.driver.Get();
+        if (!live(world) || index.world.Get() != world || !live(viewer) || viewer->GetWorld() != world ||
+            !driver || object_field(world, STR("NetDriver")) != driver || !guest_placed.server.Get() ||
+            object_field(driver, STR("ServerConnection")) != guest_placed.server.Get()) return;
+
+        // The engine advances Chaos after the bridge captures the replicated
+        // pose. Apply the bounded batch at the end of the frame, after those
+        // physics updates and any changes in custody have been processed.
+        const auto cutoff = Clock::now() + guest_placed_budget;
+        for (std::size_t i = 0; i < work.count && Clock::now() < cutoff; ++i)
+            (void)settle_placed_replica(world, viewer, work.actors[i].Get());
+    }
+
     void clear_ordinary_guest()
     {
-        if (U::IsInGameThreadRaw()) guest_placed = {};
+        if (!U::IsInGameThreadRaw()) return;
+        guest_rest_work = {};
+        guest_placed = {};
     }
 
     U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)

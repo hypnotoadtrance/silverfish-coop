@@ -399,6 +399,7 @@ namespace
     std::atomic<NativeCommand> native_queued{};
     std::atomic<bool> native_dispatch_installed{};
     Hooks::GlobalCallbackId native_dispatch_hook = Hooks::ERROR_ID;
+    Hooks::GlobalCallbackId native_prop_settlement_hook = Hooks::ERROR_ID;
     struct FastBridgeProfile
     {
         std::int64_t skips{}, invocations{}, takes{}, claims{};
@@ -10822,6 +10823,13 @@ namespace silverfish::local_bridge
         if (native_dispatch_hook != Hooks::ERROR_ID) native_player_callouts::install_hooks();
         if (native_dispatch_hook != Hooks::ERROR_ID) native_guest_hurt::install_hooks();
         if (native_dispatch_hook != Hooks::ERROR_ID) journal::install_photo_hooks();
+        if (native_dispatch_hook != Hooks::ERROR_ID)
+            native_prop_settlement_hook = Hooks::RegisterEngineTickPostCallback(
+                [](auto&, RC::Unreal::UEngine* engine, float, bool) {
+                    namespace props = silverfish::native_stock_prop_motion;
+                    if (props::guest_rests_pending())
+                        props::settle_guest_after_physics(silverfish::native_title_startup::command_world(engine));
+                }, {false, false, STR("SilverfishCoopNative"), STR("Settle placed guest props after physics")});
     }
 
     void uninstall_native_dispatch()
@@ -10833,6 +10841,9 @@ namespace silverfish::local_bridge
         }
         if (native_dispatch_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(native_dispatch_hook);
         native_dispatch_hook = Hooks::ERROR_ID;
+        if (native_prop_settlement_hook != Hooks::ERROR_ID) Hooks::UnregisterCallback(native_prop_settlement_hook);
+        native_prop_settlement_hook = Hooks::ERROR_ID;
+        silverfish::native_stock_prop_motion::clear_ordinary_guest();
         native_host_weather::uninstall_hooks();
         native_guest_hurt::uninstall_hooks();
         native_player_callouts::uninstall_hooks();

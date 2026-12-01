@@ -53,6 +53,8 @@ namespace silverfish::native_stock_prop_motion
     RestingReplicaResult settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer,
                                                RC::Unreal::UObject* actor);
     void observe_ordinary_guest(const session_observation::Snapshot& snapshot, std::string_view visit);
+    bool guest_rests_pending();
+    void settle_guest_after_physics(RC::Unreal::UWorld* world);
     void clear_ordinary_guest();
     void observe_ordinary_host(const session_observation::Snapshot& snapshot, std::string_view scope);
     void clear_ordinary_host();
