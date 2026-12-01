@@ -185,6 +185,7 @@ namespace silverfish::stock_door_fixture
                 {
                     factory.dispatch(pawn, action, binding.completed, false);
                     if (!current()) return "door_fixture_input_owner_changed";
+                    held->SetPropertyValueInContainer(pawn, false);
                 }
             }
             if (held->GetPropertyValueInContainer(pawn)) return unready("door_fixture_stock_interact_held");

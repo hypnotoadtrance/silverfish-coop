@@ -1216,7 +1216,7 @@ namespace
         using namespace silverfish::authored_loot;
         // Only the cooked SpawnLoot branches with nonzero JunkChance and the
         // standard randomized, non-floating, collision-tested placement.
-        constexpr std::array ordinary{&small_crate, &cult_crate, &loot_stash, &suitcase, &trunk, &toolbox,
+        constexpr std::array ordinary{&small_crate, &cult_crate, &loot_stash, &suitcase, &trunk, &toolbox, &dumpster,
             &cargo_crate, &small_cabinet, &fancy_cabinet, &low_table, &tool_cabinet, &medical_cabinet,
             &shelf_cabinet, &fridge, &car_01, &car_02};
         if (std::ranges::find(ordinary, stock) != ordinary.end()) return stock->slots;
@@ -2140,7 +2140,7 @@ namespace silverfish::shared_loot
             const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
                 type == &authored_loot::armor_locker;
             if ((type->pry_entry && !ordinary_lock && !(include_vehicle && authored_resident_vehicle(*profile))) ||
-                type == &authored_loot::dumpster || electronic_locker::is_electronic(*profile)) return nullptr;
+                electronic_locker::is_electronic(*profile)) return nullptr;
             return checked_crate_world(actor, profile, world) ? profile : nullptr;
         }
 
@@ -2486,7 +2486,7 @@ namespace silverfish::shared_loot
     static constexpr std::array stock_clear_families{
         &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
         &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
-        &authored_loot::secure_locker,
+        &authored_loot::small_locker, &authored_loot::secure_locker, &authored_loot::dumpster,
     };
 
     static std::optional<bool> owns_container_box(Unreal::UObject* actor, Unreal::UClass* type,
@@ -2724,7 +2724,7 @@ namespace silverfish::shared_loot
             for (auto* current = type; live(current); current = current->GetSuperClass())
             {
                 if (const auto family = families.find(current->GetPathName()); family != families.end())
-                    return family->second->pry_entry || family->second == &authored_loot::dumpster ? nullptr : family->second;
+                    return family->second->pry_entry ? nullptr : family->second;
                 // A data-only child can change defaults and meshes while retaining the stock graph.
                 const Unreal::TFieldRange<Unreal::UFunction> functions(current, Unreal::EFieldIterationFlags::None);
                 if (!current->HasAnyClassFlags(Unreal::CLASS_CompiledFromBlueprint) ||
