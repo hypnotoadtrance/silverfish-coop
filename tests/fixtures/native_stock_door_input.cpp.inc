@@ -147,8 +147,8 @@ namespace silverfish::stock_door_fixture
     {
         const std::string_view flag{private_flag};
         const bool wipe = flag == "SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF";
-        const bool door = host && flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF";
-        const bool detail = wipe || door;
+        const bool detail = wipe || (host && (flag == "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF" ||
+                                             flag == "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"));
         const auto unready = [detail](std::string_view reason) -> std::string_view {
             return detail ? reason : "door_fixture_stock_input_not_ready";
         };
@@ -180,7 +180,7 @@ namespace silverfish::stock_door_fixture
             if (!factory.bind(action, binding.started.value->GetStruct().Get()))
                 return unready("door_fixture_stock_input_value_unavailable");
             // These isolated checks can inherit a held input from an earlier scripted press.
-            if ((door || wipe) && held->GetPropertyValueInContainer(pawn))
+            if ((host || wipe) && held->GetPropertyValueInContainer(pawn))
             {
                 factory.dispatch(pawn, action, binding.completed, false);
                 if (!current()) return "door_fixture_input_owner_changed";

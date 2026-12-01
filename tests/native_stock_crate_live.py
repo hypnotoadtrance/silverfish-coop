@@ -1454,7 +1454,8 @@ async def prove_stock_container(shared, fixture, worker, profile, identity, side
                 if raw == PRESSED:
                     break
                 assert raw in {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob",
-                               b"door_fixture_stock_input_not_ready", b"door_fixture_guest_input_not_ready"} or raw.startswith(
+                               b"door_fixture_stock_input_not_ready", b"door_fixture_guest_input_not_ready",
+                               b"door_fixture_stock_input_busy", b"door_fixture_stock_interact_held"} or raw.startswith(
                                    b"crate_fixture_stock_approach_not_found:"), raw
                 await asyncio.sleep(.08)
             else:
