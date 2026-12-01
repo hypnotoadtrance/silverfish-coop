@@ -30,6 +30,10 @@ MERCHANTS = {
     SMUGGLER: f"Shop_BP_C {SMUGGLER}.Shop_Smuggler_P:PersistentLevel.Shop_BP_C_1",
 }
 ACTIONS = ("native-finite-shop-list", "native-finite-shop-buy", "native-finite-shop-sale-quote", "native-finite-shop-sell")
+TRADE_REPORTS = {
+    "native-finite-shop-buy": "native_finite_purchase",
+    "native-finite-shop-sell": "native_finite_sale",
+}
 COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity")
 REPLY = "native-finite-shop-reply"
 PURCHASED_ROW = "native-finite-shop-purchased-row"
@@ -178,6 +182,19 @@ def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *
                 raise RuntimeError("The Scientist Shop did not return an exact qualified stock offer")
         guids.add(guid)
     return report
+
+
+async def read_trade_catalog(bridge, transfer: dict) -> dict | None:
+    """Read optional presentation after the transaction has committed."""
+    area, pawn, actor = (transfer[key] for key in ("map", "pawn", "actor"))
+    snapshot = await bridge.command(ACTIONS[0], pawn, actor, timeout=.05, update_status=False, skip_if_busy=True)
+    listing = matching_report(snapshot, area, pawn, "listed", guest=True, merchant=actor, resident=True)
+    revision = snapshot.get(STOCK_REVISION, {}).get(actor)
+    if (not snapshot.get(REPLY) or not valid_stock_revision(revision)
+            or listing["wallet_before"] != listing["wallet_after"]
+            or listing["merchant_cash_before"] != listing["merchant_cash_after"]):
+        return None
+    return dict(listing, stock_revision=revision)
 
 
 async def perform(host, bridge, character: str, action: str, target: str | None, operation_id: str, *, merchant=None) -> dict:

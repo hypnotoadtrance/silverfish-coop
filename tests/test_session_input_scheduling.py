@@ -2716,6 +2716,45 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                                            host.guest_lease_ids()[identity[1]], host.native_request_visit(), None)
         host.native_requests.put_nowait(entry)
 
+    async def test_optional_shop_catalog_failures_preserve_committed_trade(self):
+        shop = service.native_finite_shop
+        actor = shop.MERCHANTS[OBSERVATORY]
+        operation = "a" * 32
+        request = {"action": "native-finite-shop-sell", "target": f"{'A' * 32}@100",
+                   "merchant": actor, "operation_id": operation}
+        trade = {"native_finite_sale": {"map": OBSERVATORY, "actor": actor, "pawn": "guest pawn"}}
+        catalog = {"map": OBSERVATORY, "actor": actor, "wallet_after": 500,
+                   "count": 0, "offers": [], "stock_revision": 10}
+        for condition in ("available", "busy", "oversize", "travel"):
+            with self.subTest(condition=condition):
+                host = self.host_native_queue()
+                host.native_shop_view = True
+                host.last_game[service.NATIVE_RESIDENT_HOST_STATUS] = True
+                response = asyncio.get_running_loop().create_future()
+                self.stage_native_request(host, "guest", request, response)
+
+                async def read(*args):
+                    if condition == "busy":
+                        raise service.LocalCommandDeferred("bridge busy")
+                    if condition == "oversize":
+                        return dict(catalog, offers=["x" * 32768], count=1)
+                    if condition == "travel":
+                        host.zone_epoch = "next visit"
+                    return catalog
+
+                with (patch.object(shop, "perform", AsyncMock(return_value=trade)) as perform,
+                      patch.object(shop, "read_trade_catalog", AsyncMock(side_effect=read)) as fetch):
+                    await host.service_guest_native_requests(Mock())
+                    perform.assert_awaited_once()
+                    fetch.assert_awaited_once()
+                expected = {"ok": True, **trade}
+                if condition == "available":
+                    expected["native_finite_shop"] = catalog
+                self.assertEqual(response.result(), expected)
+                self.assertNotIn("native_finite_shop", trade)
+                self.assertFalse(host.native_checkpoint_unsafe)
+                self.assertFalse(host.stopping)
+
     async def test_host_checks_source_visit_before_admitting_the_action(self):
         host = self.host_native_queue()
         host.zone_epoch = "a" * 32

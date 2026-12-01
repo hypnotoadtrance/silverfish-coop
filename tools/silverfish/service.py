@@ -3499,10 +3499,21 @@ class Host:
                 if reply["ok"] and (cue := self.pickup_audio.frame(
                         self.last_game, self.zone_epoch, operation=request["operation_id"])):
                     reply[native_pickup_audio.KEY] = cue
+                if (action in native_finite_shop.TRADE_REPORTS and self.native_shop_view and self.resident_native_host
+                        and (transfer := reply.get(native_finite_shop.TRADE_REPORTS[action]))
+                        and request.get("merchant") == transfer["actor"]
+                        and entry.visit == self.native_request_visit()):
+                    with contextlib.suppress(LocalCommandDeferred, TimeoutError, link.LinkError):
+                        catalog = await native_finite_shop.read_trade_catalog(bridge, transfer)
+                        if catalog is not None and entry.visit == self.native_request_visit():
+                            combined = {**reply, "native_finite_shop": catalog}
+                            link._encode_action(combined)
+                            reply = combined
             except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS) as error:
                 # Optional presentation cannot replace a completed action's receipt.
                 self.log_guest_request_fault(request, error, stage="reply_metadata", effect=None, contained=True)
-            future.set_result(reply)
+            if not future.done():
+                future.set_result(reply)
             if timed:
                 with contextlib.suppress(OSError):
                     self.control.event("host_interaction_finished", action=action,

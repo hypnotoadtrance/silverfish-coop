@@ -2278,6 +2278,7 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-merchant-unloaded.json", {**identity, "guid": guid, "ammo": unload["new_guid"]})
     await message(shared / "b-stock-merchant-unloaded.json", lambda row: quick_slot_match(identity, row), timeout=10)
 
+    sale_started = time.monotonic_ns()
     press = await fixture.action(61, guid)
     assert press == f"stock-shop-sell-pressed\t{guid}".encode("ascii"), press
     sale = await wait_for(lambda: outcome("native_shop_view_sold"), "the same empty rifle sale", timeout=12)
@@ -2285,11 +2286,13 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     price = vendor["wallet_after"] - vendor["wallet_before"]
     assert price > 0 and vendor["offers"][0]["guid"] == guid and vendor["offers"][0]["ammo"] == 0, vendor
     sold = await merchant_guest_screen(fixture, client, guid)
+    sale_ready_ms = (time.monotonic_ns() - sale_started) / 1e6
     assert (sold["menu"], sold["rifles"], sold["reserve"], sold["cash"]) == (
         before["menu"], 0, before["reserve"] + 4, before["cash"] + price), sold
     runtime.write_json(shared / "a-stock-merchant-sold.json", {**identity, "guid": guid, "price": price})
     await message(shared / "b-stock-merchant-sold.json", lambda row: quick_slot_match(identity, row), timeout=10)
 
+    purchase_started = time.monotonic_ns()
     press = await fixture.action(65, guid)
     assert press == f"stock-shop-buyback-pressed\t{guid}".encode("ascii"), press
     purchase = await wait_for(lambda: outcome("native_shop_view_purchased"), "the same exact rifle buying back", timeout=12)
@@ -2297,12 +2300,16 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     paid = receipt["wallet_before"] - receipt["wallet_after"]
     assert paid > 0 and receipt["inventory_row"]["guid"] == guid, receipt
     replaced = await merchant_guest_screen(fixture, client, guid)
+    purchase_ready_ms = (time.monotonic_ns() - purchase_started) / 1e6
     assert (replaced["menu"], replaced["rifles"], replaced["rounds"], replaced["reserve"], replaced["cash"]) == (
         before["menu"], 1, 0, before["reserve"] + 4, sold["cash"] - paid), replaced
     assert await fixture.action(63) == b"stock-shop-closed"
     runtime.write_json(shared / "a-stock-merchant-proof.json", {
         **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied, "sold": sold, "price": price,
         "bought_back": replaced, "paid": paid,
+        "sale_ready_ms": sale_ready_ms, "purchase_ready_ms": purchase_ready_ms,
+        "sale_catalog_in_reply": sale.get("catalog_in_reply", False),
+        "purchase_catalog_in_reply": purchase.get("catalog_in_reply", False),
     })
 
 

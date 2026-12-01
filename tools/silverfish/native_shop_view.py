@@ -10,8 +10,8 @@ import uuid
 from . import native_inventory
 from .content_paths import item_class_name
 from .native_finite_shop import (
-    CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, merchant_in_map, parse_purchased_row, stock_merchant,
-    valid_stock_revision,
+    CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
+    stock_merchant, valid_stock_revision,
 )
 from .native_gold import valid_guid
 
@@ -245,10 +245,12 @@ class ShopView:
             if kind == "unload":
                 await self._settle_unload(client, scope, operation, event, guid, view["rounds"])
                 return
+            catalog = None
             if kind in {"buy", "sell"}:
+                action = f"native-finite-shop-{kind}"
                 try:
                     options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
-                    result = await client.gameplay_action(f"native-finite-shop-{kind}", operation, f"{guid}@{price}", **options)
+                    result = await client.gameplay_action(action, operation, f"{guid}@{price}", **options)
                 except ValueError as error:
                     if str(error) not in _REFRESH_AFTER_REFUSAL:
                         raise
@@ -256,9 +258,11 @@ class ShopView:
                 else:
                     if resident:
                         await self._project_transfer(client, scope, kind, guid, result)
+                        catalog = self._trade_catalog(client, scope, result.get("native_finite_shop"))
                     client.control.event("native_shop_view_sold" if kind == "sell" else "native_shop_view_purchased",
-                                         operation_id=operation, **result)
-            await self._render(client, scope, operation, event)
+                                         operation_id=operation, catalog_in_reply=catalog is not None,
+                                         **{TRADE_REPORTS[action]: result[TRADE_REPORTS[action]]})
+            await self._render(client, scope, operation, event, catalog=catalog)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
             self.rendered = None
             client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error))
@@ -403,11 +407,15 @@ class ShopView:
         adopt_menu_reply(client, snapshot)
 
     async def _listing(self, client, scope, operation):
-        _, _, _, area, _, actor = scope
+        actor = scope[5]
         resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
         options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
         response = await client.gameplay_action("native-finite-shop-list", operation, None, **options)
-        listing = response["native_finite_shop"]
+        return self._checked_listing(scope, response["native_finite_shop"])
+
+    @staticmethod
+    def _checked_listing(scope, listing):
+        area, actor = scope[3], scope[5]
         total, wallet, offers = listing["count"], listing["wallet_after"], listing["offers"]
         if (type(total) is not int or not 0 <= total <= MAX_OFFERS or type(wallet) is not int
                 or not 0 <= wallet <= MAX_PRICE or type(offers) is not list or len(offers) != total
@@ -415,8 +423,25 @@ class ShopView:
             raise ValueError("The host returned an invalid native merchant catalog")
         return listing
 
-    async def _render(self, client, scope, operation, event):
-        listing = await self._listing(client, scope, operation)
+    def _trade_catalog(self, client, scope, listing):
+        if not isinstance(listing, dict) or not valid_stock_revision(revision := listing.get("stock_revision")):
+            return None
+        _, visit, _, area, _, actor = scope
+        current = client.gameplay.get(STOCK_REVISION)
+        if isinstance(current, dict) and (current.get("epoch"), current.get("map")) == (visit, area):
+            revisions = current.get("revisions")
+            observed = revisions.get(actor) if isinstance(revisions, dict) else None
+            if valid_stock_revision(observed) and observed > revision:
+                return None
+        if self.stock_revision is not None and self.stock_revision > revision:
+            return None
+        try:
+            return self._checked_listing(scope, listing)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    async def _render(self, client, scope, operation, event, *, catalog=None):
+        listing = catalog if catalog is not None else await self._listing(client, scope, operation)
         revision = listing.get("stock_revision")
         if revision is not None and not valid_stock_revision(revision):
             raise ValueError("The host returned an invalid native merchant revision")

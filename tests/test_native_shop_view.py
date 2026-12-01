@@ -386,6 +386,59 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay_action.assert_awaited_once_with("native-finite-shop-list", operation, None)
         view._render_stock.assert_awaited_once_with(client, scope, operation, 2, 500, offers, None)
 
+    async def test_trade_uses_current_catalog_from_its_reply_or_requests_a_fresher_one(self):
+        actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
+        guid = "A" * 32
+        base = {"sequence": 1, "map": GUNSMITH, "pawn": pawn, "actor": actor}
+        scope = ("host", "visit", 1, GUNSMITH, pawn, actor)
+        catalog = {"map": GUNSMITH, "actor": actor, "wallet_after": 400, "count": 0,
+                   "offers": [], "stock_revision": 10}
+        for kind in ("buy", "sell"):
+            for revision in (9, 11):
+                with self.subTest(kind=kind, published_revision=revision):
+                    action = f"native-finite-shop-{kind}"
+                    report = native_finite_shop.TRADE_REPORTS[action]
+                    event = (2, 1, kind, GUNSMITH, pawn, actor, guid, "100")
+                    bridge = SimpleNamespace(native_shop_view_requests=Mock(return_value=[event]),
+                                             input_namespace=uuid.UUID(int=1))
+                    game = {"map": GUNSMITH, "pawns": {"local": {"name": pawn}},
+                            "native_resident_guest_status": True,
+                            "native_shop_view": {**base, "stock": True, "state": native_shop_view.WAITING[kind],
+                                                 "guid": guid, "price": 100},
+                            "native_shop_view_request": {**base, "pending_event": 2}}
+                    newer = dict(catalog, stock_revision=11, wallet_after=350)
+                    request = AsyncMock(side_effect=[{report: {}, "native_finite_shop": catalog},
+                                                    {"native_finite_shop": newer}])
+                    client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
+                                             gameplay={native_finite_shop.STOCK_REVISION: {
+                                                 "epoch": "visit", "map": GUNSMITH, "revisions": {actor: revision}}},
+                                             stopping=False, gameplay_action=request, control=Mock())
+                    view = ShopView()
+                    view.rendered = (scope, {guid: 100} if kind == "buy" else {})
+                    view._project_transfer = AsyncMock()
+                    view._render_stock = AsyncMock()
+                    await view.sync(client, True)
+                    expected = [action] if revision == 9 else [action, native_finite_shop.ACTIONS[0]]
+                    self.assertEqual([call.args[0] for call in request.await_args_list], expected)
+                    view._project_transfer.assert_awaited_once()
+                    wanted = catalog if revision == 9 else newer
+                    self.assertEqual(view._render_stock.await_args.args[-3:],
+                                     (wanted["wallet_after"], wanted["offers"], wanted["stock_revision"]))
+
+    async def test_optional_catalog_reads_current_counter_without_waiting_for_a_busy_lane(self):
+        actor, pawn = MERCHANTS[GUNSMITH], "host guest pawn"
+        trade = {"map": GUNSMITH, "actor": actor, "pawn": pawn}
+        report = dict(trade, state="listed", count=0, offers=[], wallet_before=400, wallet_after=400,
+                      merchant_cash_before=100, merchant_cash_after=100)
+        snapshot = {"state": "hosting", "map": GUNSMITH, native_finite_shop.REPLY: True,
+                    native_finite_shop.STOCK_REVISION: {actor: 10}, "native_finite_shop": report}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=snapshot))
+        self.assertEqual(await native_finite_shop.read_trade_catalog(bridge, trade), dict(report, stock_revision=10))
+        bridge.command.assert_awaited_once_with(native_finite_shop.ACTIONS[0], pawn, actor, timeout=.05,
+                                                update_status=False, skip_if_busy=True)
+        snapshot[native_finite_shop.STOCK_REVISION] = {}
+        self.assertIsNone(await native_finite_shop.read_trade_catalog(bridge, trade))
+
     async def test_fresh_client_process_can_buy_the_same_reusable_offer_again(self):
         actor, pawn = MERCHANTS[GUNSMITH], "Player_FP_C exact same guest"
         row = {"guid": "A" * 32, "quantity": 200, "price": 100, "class_path": BALL_AMMO}
