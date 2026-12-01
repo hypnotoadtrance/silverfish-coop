@@ -6,6 +6,7 @@
 #include "guest_item.hpp"
 #include "guest_join.hpp"
 #include "guest_melee.hpp"
+#include "guest_reload_input.hpp"
 #include "guest_weapon_registry.hpp"
 #include "host_resume.hpp"
 #include "local_bridge.hpp"
@@ -1553,11 +1554,13 @@ namespace
         bool has_bone{};
     };
 
+    using WeaponRecordKind = silverfish::native_guest_primary_input::WeaponRecordKind;
+
     struct ShotRecord
     {
         std::uint64_t sequence;
         std::string body;
-        bool contact;
+        WeaponRecordKind kind;
         int births{};
         std::uint64_t pellet_shot{};
         std::size_t pellet_offset{};
@@ -1657,7 +1660,7 @@ namespace
         if (!impact.bone.empty()) body.append("|").append(impact.bone);
         if (impact.fatal) append_fatal_npc_outcome(body, !impact.bone.empty(), *impact.fatal);
         const auto pellet_offset = pellet ? body.find('#') : 0;
-        resident_shots.records.push_back({++resident_shot_sequence, std::move(body), true, 0,
+        resident_shots.records.push_back({++resident_shot_sequence, std::move(body), WeaponRecordKind::contact, 0,
             pellet ? shot : 0, pellet_offset});
         return resident_shot_sequence;
     }
@@ -2152,7 +2155,7 @@ namespace
         {
             auto& records = resident_shots.records;
             const auto record = std::ranges::find(records, sample.report, &ShotRecord::sequence);
-            if (record != records.end() && record->contact && !record->frozen)
+            if (record != records.end() && record->kind == WeaponRecordKind::contact && !record->frozen)
                 append_fatal_npc_outcome(record->body, sample.has_bone, outcome);
         }
         else if (auto& active = resident_shots.active; active)
@@ -2197,6 +2200,8 @@ namespace
             return;
         }
         if (name != fire_name) return;
+        if (resident_shots.seat.pawn.Get() && object_field(resident_shots.seat.pawn.Get(), STR("EquipedItem")) == receiver)
+            silverfish::native_guest_reload_input::observe_local_result();
         if (auto& active = resident_shots.active; active)
         {
             if (active->call == source && active->frame == frame && active->fire == function &&
@@ -2253,6 +2258,14 @@ namespace
     void resident_shot_post(Iteration& call, U::UObject* receiver, U::UFunction* function, ShotCall source,
         const U::FFrame* frame = nullptr)
     {
+        namespace reload = silverfish::native_guest_reload_input;
+        if (reload::local_result_pending() && function && receiver && U::IsInGameThreadRaw())
+        {
+            static const U::FName update_mag{STR("Update_Mag")};
+            if (function->GetFName() == update_mag && !call.OriginalFunctionCallPrevented() &&
+                object_field(resident_shots.seat.pawn.Get(), STR("EquipedItem")) == receiver)
+                reload::observe_local_result();
+        }
         if (observing_blowtorch)
             observing_blowtorch = silverfish::native_loot_crate_input::finish_blowtorch_use(receiver, function,
                 call.OriginalFunctionCallPrevented(), source, frame);
@@ -2286,7 +2299,7 @@ namespace
 
         const auto serial = ++resident_shot_sequence;
         resident_shots.records.push_back({serial, std::format("{}|{}|{}", shot_guid(shot.guid), shot.before, after),
-            false, shot.births});
+            WeaponRecordKind::shot, shot.births});
         if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == serial)
         {
             witness->projectile = shot.projectiles.front().actor;
@@ -2388,7 +2401,8 @@ namespace
                 resident_shot_pre(call, receiver, frame.Node(), frame.Locals(), source, &frame);
         };
         const auto script_post = [](Iteration& call, U::UObject* receiver, U::FFrame& frame, ShotCall source) {
-            if (resident_shots.active || resident_shots.contact || observing_blowtorch)
+            if (resident_shots.active || resident_shots.contact || observing_blowtorch ||
+                silverfish::native_guest_reload_input::local_result_pending())
                 resident_shot_post(call, receiver, frame.Node(), source, &frame);
             end_shot_presentation(call);
             capture_swing_cue(call, receiver, frame.Node());
@@ -2585,6 +2599,22 @@ namespace silverfish::native_guest_primary_input
         return true;
     }
 
+    bool can_queue_local_reload(U::UObject* pawn, U::UObject* save)
+    {
+        return U::IsInGameThreadRaw() && resident_shot_hooks_ready && pawn && save &&
+            resident_shots.seat.pawn.Get() == pawn && resident_shots.save.Get() == save &&
+            resident_shots.records.size() < resident_shot_limit && resident_shot_sequence < max_sequence &&
+            current_resident_shooter();
+    }
+
+    std::uint64_t queue_local_reload(U::UObject* pawn, U::UObject* save, std::string& body)
+    {
+        if (body.empty() || !can_queue_local_reload(pawn, save)) return 0;
+        const auto serial = ++resident_shot_sequence;
+        resident_shots.records.push_back({serial, std::move(body), WeaponRecordKind::reload});
+        return serial;
+    }
+
     std::optional<ResidentShot> observe_resident_shot(const session_observation::Snapshot& snapshot, U::UObject* save)
     {
         if (!U::IsInGameThreadRaw() || !resident_shot_hooks_ready) return {};
@@ -2634,7 +2664,7 @@ namespace silverfish::native_guest_primary_input
         if (current.records.empty()) return {};
         freeze_contact_batch(current.records);
         const auto& first = current.records.front();
-        return ResidentShot{first.sequence, first.body, first.contact};
+        return ResidentShot{first.sequence, first.body, first.kind};
     }
 
     void consume_resident_shot(std::uint64_t sequence)
@@ -2976,7 +3006,7 @@ namespace silverfish::native_guest_primary_input
         if (updated && after == before - 1 && updated->ammo->GetPropertyValueInContainer(updated->row) == after)
         {
             const auto receipt = std::ranges::find(resident_shots.records, previous_sequence + 1, &ShotRecord::sequence);
-            if (receipt != resident_shots.records.end() && !receipt->contact && receipt->births == expected_births &&
+            if (receipt != resident_shots.records.end() && receipt->kind == WeaponRecordKind::shot && receipt->births == expected_births &&
                 receipt->body == std::format("{}|{}|{}", guid, before, after))
                 return {true, "stock resident primary input fired", before, after, receipt->sequence, receipt->births};
         }

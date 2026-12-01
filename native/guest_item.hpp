@@ -212,6 +212,22 @@ namespace silverfish::native_guest_item
         std::int32_t before, after;
     };
 
+    struct ReloadTransfer
+    {
+        std::string_view guid, ammo_class;
+        std::int32_t rounds_before, rounds_after, reserve_before, reserve_after;
+        std::span<const ReloadAmmoDebit> stacks;
+    };
+
+    // Mirror a guest's already-completed primary reload into its detached host save.
+    std::string_view apply_detached_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        const ReloadTransfer& reload);
+    inline constexpr std::size_t resident_reload_body_limit = 4096;
+
+    bool begin_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view guid);
+    std::string read_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    void clear_local_reload();
+
     struct ReloadProjection
     {
         std::string_view session, visit, map, scope, pawn, guid, ammo_class;

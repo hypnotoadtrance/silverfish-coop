@@ -116,6 +116,7 @@ _INTERACTION_CATEGORIES = {
     native_stock_switch.ACTION: "device",
     native_stock_switch.REPORT: "device",
     native_resident_combat.SHOT: "weapon_shot",
+    native_resident_combat.RELOAD: "weapon_reload",
     native_resident_combat.CONTACT: "weapon_contact",
     native_resident_combat.MELEE: "melee",
 }

@@ -32,6 +32,8 @@ namespace silverfish::native_guest_reload_input
     // The snapshot, record and its string views belong to the game thread.
     std::optional<Intent> observe_ordinary(const session_observation::Snapshot& snapshot);
     void retire_ordinary();
+    bool local_result_pending();
+    void observe_local_result();
     FixtureResult probe_ordinary(RC::Unreal::UWorld* world, std::string_view pawn_name);
 
     void install_hooks();

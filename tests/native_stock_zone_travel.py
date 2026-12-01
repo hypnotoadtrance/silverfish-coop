@@ -1155,25 +1155,59 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
 
 async def prove_guest_reload(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
-    expected = await message(shared / "b-stock-reload-seed.json", lambda row: quick_slot_match(identity, row), timeout=12)
-    seeded = await fixture.action(22, expected["reserve_guid"])
+    match = lambda row: quick_slot_match(identity, row)
+    expected = await message(shared / "b-stock-reload-seed.json", match, timeout=12)
+    guid, reserve = expected["weapon_guid"], expected["reserve_guid"]
+    seeded = await fixture.action(22, reserve)
     assert seeded == b"stock_reload_reserve_seeded", seeded
-    stock = await client.bridge.command("native-guest-reload-input-fixture", identity["pawn"], timeout=3)
-    press = stock["native_guest_reload_fixture"]
-    assert (press["map"], press["pawn"], press["stock_wrappers"]) == (OBSERVATORY, identity["pawn"], 2), press
-    reload = await wait_for(lambda: next((row for row in worker_events(client.control)
-                                          if row.get("sequence") == press["sequence"]
-                                          and row.get("event") in ("native_guest_reload_input",
-                                                                   "native_guest_reload_input_rejected")), None),
-                            "the guest's native reload and magazine update", timeout=12)
-    assert reload["event"] == "native_guest_reload_input", reload
-    result, view = reload["native_guest_weapon"], reload["native_guest_reload_projection"]
-    guid = expected["weapon_guid"]
-    assert (result["guid"], result["before"], result["after"]) == (guid, 7, 8), result
-    assert (view["guid"], view["rounds"], view["reserve"]) == (guid, 8, result["reserve_after"]), view
-    assert result["transfer"].endswith("@" + expected["reserve_guid"] + ",9,8"), result
+    sent = asyncio.Event()
+    release = asyncio.Event()
+    request = client.transport.request
+    first_report = {}
+
+    async def hold_reload(report, *args, **kwargs):
+        if report.get("action") == native_resident_combat.RELOAD and not first_report:
+            first_report.update(report)
+            sent.set()
+            await release.wait()
+        return await request(report, *args, **kwargs)
+
+    start = time.time()
+    try:
+        with patch.object(client.transport, "request", hold_reload):
+            stock = await client.bridge.command("native-guest-reload-input-fixture", identity["pawn"], timeout=3)
+            press = stock["native_guest_reload_fixture"]
+            assert (press["map"], press["pawn"], press["stock_wrappers"]) == (OBSERVATORY, identity["pawn"], 2), press
+            await asyncio.wait_for(sent.wait(), timeout=6)
+            session, visit, sequence, report = first_report["target"].split("@", 3)
+            assert (session, visit) == (identity["session"], identity["visit"])
+            item, ammo, before, after, reserve_before, reserve_after, stacks = native_resident_combat.parse_body(
+                native_resident_combat.RELOAD, report, int(sequence))
+            assert (item, ammo, before, after) == (guid, NINE_MM_BALL.item_path, 7, 8), report
+            assert stacks == f"{reserve},9,8", report
+            assert await guest_reload_row(fixture, guid) != await guest_reload_row(fixture, reserve)
+            _, loaded_row = await guest_reload_row(fixture, guid)
+            _, reserve_row = await guest_reload_row(fixture, reserve)
+            assert int(RELOAD_ROUNDS.search(loaded_row)[1]) == int(RELOAD_ROUNDS.search(reserve_row)[1]) == 8
+            assert all(row.get("event") != "native_guest_reload_input" for row in worker_events(client.control, since=start))
+            runtime.write_json(shared / "a-stock-local-reload-ready.json", {**identity, "report": report})
+            await message(shared / "b-stock-local-reload-before-relay.json", match, timeout=8)
+            release.set()
+            receipt = await wait_for(lambda: next((row for row in worker_events(client.control, since=start)
+                                                  if row.get("operation_id") == first_report["operation_id"]
+                                                  and row.get("event", "").startswith("native_weapon_reload_result_")), None),
+                                     "the guest's native reload result receipt", timeout=10)
+    finally:
+        release.set()
+    assert receipt["event"] == "native_weapon_reload_result_relayed", receipt
+    reply = await client.gameplay_action(native_resident_combat.RELOAD, first_report["operation_id"], first_report["target"])
+    proof = reply[native_resident_combat.ReloadInput.result_key]
+    assert proof["reload"] == report and proof["sequence"] == int(sequence), proof
     assert fingerprint(client.bridge.process.profile) == initial
-    runtime.write_json(shared / "a-stock-reload-applied.json", {**identity, "result": result, "projection": view})
+    result = {"guid": guid, "before": before, "after": after, "reserve_before": reserve_before,
+              "reserve_after": reserve_after, "proof": proof}
+    runtime.write_json(shared / "a-stock-reload-applied.json", {**identity, "result": result,
+                                                               "guest_reloaded_before_send": True})
 
 
 async def prove_host_reload(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -1192,7 +1226,15 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     baseline = time.time()
     runtime.write_json(shared / "b-stock-reload-seed.json",
                        {**identity, "weapon_guid": weapon_guid, "reserve_guid": reserve_guid})
-    evidence = await message(shared / "a-stock-reload-applied.json", lambda row: quick_slot_match(identity, row), timeout=23)
+    match = lambda row: quick_slot_match(identity, row)
+    await message(shared / "a-stock-local-reload-ready.json", match, timeout=14)
+    visit = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+    retained = stock_reload_rows(await engine.bridge.capture_guest_inventory(*visit))
+    assert int(RELOAD_ROUNDS.search(retained[weapon_guid][2])[1]) == 7
+    assert int(RELOAD_ROUNDS.search(retained[reserve_guid][2])[1]) == 9
+    runtime.write_json(shared / "b-stock-local-reload-before-relay.json", {**identity, "host_loaded": 7, "host_reserve": 9})
+    evidence = await message(shared / "a-stock-reload-applied.json", match, timeout=14)
+    assert evidence["guest_reloaded_before_send"] is True
     body = await engine.bridge.capture_guest_inventory(
         host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     rows = [row.split(b"\t", 5) for row in body.splitlines() if row.startswith(b"item\t")]
@@ -1202,13 +1244,12 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     assert stack[1] == b"backpack" and stack[4].endswith(b".Ammo_Pistol_BP_C"), stack
     units = b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=8"
     assert units in sidearm[5] and units in stack[5], (sidearm, stack)
-    clip = evidence["projection"]["clip"]
-    assert clip, evidence
     cycle = await wait_for(lambda: next((row for row in worker_events(host.control, since=baseline)
                                          if row.get("event") == "native_avatar_cycle_played"
                                          and host.zone_epoch == identity["visit"]
-                                         and (row.get("player_id"), row.get("weapon"), row.get("clip"))
-                                         == (player, QUICK_SLOT_PISTOL.decode(), clip)), None),
+                                         and (row.get("player_id"), row.get("weapon"))
+                                         == (player, QUICK_SLOT_PISTOL.decode())
+                                         and "reload" in row.get("clip", "").lower()), None),
                            "the host's stock observer reload pose", timeout=5)
     assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == initial
     runtime.write_json(shared / "b-stock-reload-proof.json",

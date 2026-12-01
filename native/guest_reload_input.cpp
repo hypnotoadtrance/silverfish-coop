@@ -1,6 +1,7 @@
 #include "guest_reload_input.hpp"
 #include "guest_item.hpp"
 #include "guest_join.hpp"
+#include "guest_primary_input.hpp"
 #include "local_bridge.hpp"
 #include "weather_reflection.hpp"
 
@@ -34,6 +35,8 @@ namespace
     namespace Unreal = RC::Unreal;
     namespace Hook = Unreal::Hook;
     namespace reload = silverfish::native_guest_reload_input;
+    namespace items = silverfish::native_guest_item;
+    namespace weapons = silverfish::native_guest_primary_input;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hook::TCallbackIterationData<void>;
     using Clock = std::chrono::steady_clock;
@@ -53,6 +56,7 @@ namespace
     };
     constexpr auto press_timeout = std::chrono::seconds(2);
     constexpr auto intent_timeout = std::chrono::seconds(3);
+    constexpr auto result_timeout = std::chrono::seconds(6);
     constexpr std::uint64_t max_sequence = (std::uint64_t{1} << 53) - 1;
 
     template <typename T>
@@ -157,11 +161,32 @@ namespace
         Clock::time_point expires{};
         ReloadWeapon weapon;
         std::string ammo;
+        bool runs_locally{};
     };
 
     Input press;
     Input pending;
     std::uint64_t sequence{};
+
+    struct LocalResult
+    {
+        Unreal::FWeakObjectPtr pawn;
+        Clock::time_point expires;
+        std::string unsent;
+    };
+    thread_local LocalResult local_result;
+
+    void clear_local_result()
+    {
+        local_result = {};
+        items::clear_local_reload();
+    }
+
+    void cancel_press()
+    {
+        if (press.runs_locally) items::clear_local_reload();
+        press = {};
+    }
 
     struct OrdinaryScope
     {
@@ -370,7 +395,7 @@ namespace
         if (!std::isfinite(elapsed) || elapsed < 0 || !std::isfinite(triggered) || triggered < 0)
         {
             iteration.PreventOriginalFunctionCall();
-            press = {};
+            cancel_press();
             return;
         }
 
@@ -379,31 +404,66 @@ namespace
         if (index == 2 && changing_ammo && changing_ammo->GetPropertyValueInContainer(pawn))
         {
             // The stock Completed wrapper only clears this flag while the selector is open.
-            press = {};
+            cancel_press();
             return;
         }
         const bool current = press.pawn.Get() == pawn && now < press.expires;
         if (index == 1 && current && press.weapon.matches(reload_weapon(pawn)))
         {
             // Triggered opens the stock selector at its original threshold.
+            if (press.runs_locally)
+            {
+                items::clear_local_reload();
+                press.runs_locally = false;
+            }
             press.expires = now + press_timeout;
+            return;
+        }
+
+        if (index == 0)
+        {
+            cancel_press();
+            reload::observe_local_result();
+            if (ordinary_can_begin_reload(pawn))
+            {
+                press.weapon = reload_weapon(pawn);
+                if (!press.weapon.guid.empty())
+                {
+                    press.pawn = pawn;
+                    press.expires = now + press_timeout;
+                    auto* save = ordinary.save.Get();
+                    if (!press.weapon.underbarrel && local_result.unsent.empty() && ordinary_matches(pawn) &&
+                        weapons::can_queue_local_reload(pawn, save))
+                    {
+                        clear_local_result();
+                        press.runs_locally = items::begin_local_reload(pawn, save, press.weapon.guid);
+                        if (press.runs_locally) return;
+                    }
+                }
+            }
+            iteration.PreventOriginalFunctionCall();
+            return;
+        }
+        if (current && index == 2 && press.runs_locally && press.weapon.matches(reload_weapon(pawn)))
+        {
+            press = {};
+            local_result = {pawn, now + result_timeout};
             return;
         }
 
         iteration.PreventOriginalFunctionCall();
         if (!iteration.OriginalFunctionCallPrevented()) return;
-        if (index == 0)
+        if (!current || index != 2 || sequence == max_sequence)
         {
-            press = {};
-            if (!ordinary_can_begin_reload(pawn)) return;
-            press.weapon = reload_weapon(pawn);
-            if (press.weapon.guid.empty()) return;
-            press.pawn = pawn;
-            press.expires = now + press_timeout;
+            if (index == 2) cancel_press();
             return;
         }
-        if (!current || index != 2 || sequence == max_sequence) return;
         auto started = std::exchange(press, {});
+        if (started.runs_locally)
+        {
+            items::clear_local_reload();
+            return;
+        }
         if (!ordinary_can_begin_reload(pawn) || !started.weapon.matches(reload_weapon(pawn))) return;
         pending = {started.pawn, now + intent_timeout, std::move(started.weapon)};
         ++sequence;
@@ -530,7 +590,10 @@ namespace
                 return {false, "native_guest_reload_fixture_selector_did_not_open"};
             return {true, "stock_selector_opened", sequence, 2};
         }
+        const bool local = press.runs_locally;
         dispatch_fixture(pawn, completed, factory, false);
+        if (local && !press.pawn.Get() && local_result.pawn.Get() == pawn && sequence == before && owns_reload(pawn))
+            return {true, "stock_reloading_locally", sequence, 2};
         if (press.pawn.Get() || pending.pawn.Get() != pawn || sequence != before + 1 || !owns_reload(pawn))
         {
             press = {};
@@ -633,12 +696,34 @@ namespace silverfish::native_guest_reload_input
         return Intent{sequence, pending.weapon.guid, pending.ammo, pending.weapon.underbarrel};
     }
 
+    bool local_result_pending()
+    {
+        return local_result.expires != Clock::time_point{};
+    }
+
+    void observe_local_result()
+    {
+        if (!local_result_pending() || !Unreal::IsInGameThreadRaw()) return;
+        auto* pawn = local_result.pawn.Get();
+        if (!ordinary_matches(pawn) || (local_result.unsent.empty() && Clock::now() >= local_result.expires))
+        {
+            clear_local_result();
+            return;
+        }
+        auto* save = ordinary.save.Get();
+        if (local_result.unsent.empty())
+            local_result.unsent = items::read_local_reload(pawn, save);
+        if (!local_result.unsent.empty() && weapons::queue_local_reload(pawn, save, local_result.unsent))
+            local_result.unsent.clear();
+    }
+
     void retire_ordinary()
     {
         if (!Unreal::IsInGameThreadRaw() || ordinary.scope.empty()) return;
         ordinary = {};
         press = {};
         pending = {};
+        clear_local_result();
     }
 
     FixtureResult probe_ordinary(Unreal::UWorld* world, std::string_view pawn_name)

@@ -253,7 +253,7 @@ namespace
         resident_door_dispatch, resident_door_project, resident_door_preview_cancel, resident_lockpick, resident_lockpick_project,
         resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_passive_tick,
-        resident_weapon_shot, resident_weapon_contact, resident_melee_contact, resident_dig_contact, resident_throwable,
+        resident_weapon_shot, resident_weapon_contact, resident_weapon_reload_result, resident_melee_contact, resident_dig_contact, resident_throwable,
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
         resident_breakables_project, resident_acid_project, resident_fixed_project, resident_drum_fire_project,
         resident_mobile_canisters_project, resident_stock_explosion_play, resident_electrodes_project, resident_angler_project,
@@ -689,6 +689,9 @@ namespace
                 if (action == resident_passive_tick_action) return NativeCommand::resident_passive_tick;
                 if (action == resident_personal_consumable_action && id_end + 1 + payload.size() <= resident_item_use_limit)
                     return NativeCommand::resident_personal_consumable;
+                if (action == "native-resident-weapon-reload-result" &&
+                    id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_reload_body_limit + 1024)
+                    return NativeCommand::resident_weapon_reload_result;
                 if (action == "native-resident-inventory-layout" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_stash_report_limit + 1024)
                     return NativeCommand::resident_inventory_layout;
@@ -3642,13 +3645,16 @@ namespace
                 }
                 if (items::inventory_bootstrap_ready(visit->save))
                 {
-                    // Preserve every observed shot and late contact until it enters the worker's ordered queue.
+                    silverfish::native_guest_reload_input::observe_local_result();
+                    // Preserve captured reloads, shots and late contacts in the worker's ordered queue.
                     for (int index = 0; index < 8; ++index)
                     {
                         const auto shot = weapon_input::observe_resident_shot(connection, visit->save);
                         if (!shot) break;
-                        auto row = resident_input_prefix(shot->contact ? "native-resident-weapon-contact" :
-                            "native-resident-weapon-shot", *visit, pawn.name);
+                        const auto action = shot->kind == weapon_input::WeaponRecordKind::reload ? "native-resident-weapon-reload-result" :
+                            shot->kind == weapon_input::WeaponRecordKind::contact ? "native-resident-weapon-contact" :
+                            "native-resident-weapon-shot";
+                        auto row = resident_input_prefix(action, *visit, pawn.name);
                         row.append(std::to_string(shot->sequence)).push_back('\t');
                         row.append(shot->body).push_back('\n');
                         if (!silverfish::local_bridge::queue_input(std::move(row))) break;
@@ -3960,6 +3966,7 @@ namespace
         RC::Unreal::FWeakObjectPtr world, pawn, save, projectile;
         std::string visit, guid, operation, body;
         std::int64_t sequence{};
+        NativeCommand action;
         std::string shot_status;
         int projectile_count{};
         unsigned contact_ordinals{};
@@ -7214,18 +7221,21 @@ namespace
         return outcome;
     }
 
-    ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, bool contact, std::string_view visit,
+    ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, NativeCommand action, std::string_view visit,
         std::int64_t sequence, std::string_view operation, std::string_view body)
     {
         namespace items = silverfish::native_guest_item;
+        const bool contact = action == NativeCommand::resident_weapon_contact;
+        const bool reloading = action == NativeCommand::resident_weapon_reload_result;
         auto& receipts = resident_shot_receipts;
         const auto first = body.find('|');
         const auto second = first == std::string_view::npos ? std::string_view::npos : body.find('|', first + 1);
         if (second == std::string_view::npos) return {"native_weapon_shot_payload"};
-        const auto shot = contact ? std::nullopt : split_fixed_fields<3>(body, '|');
-        if (!contact && !shot) return {"native_weapon_shot_payload"};
+        const auto shot = action == NativeCommand::resident_weapon_shot ? split_fixed_fields<3>(body, '|') : std::nullopt;
+        const auto reload = reloading ? split_fixed_fields<7>(body, '|') : std::nullopt;
+        if (!contact && !shot && !reload) return {"native_weapon_shot_payload"};
         const auto firing = contact ? unsigned_field(body.substr(0, first)) : std::optional{sequence};
-        const auto guid = contact ? body.substr(first + 1, second - first - 1) : (*shot)[0];
+        const auto guid = contact ? body.substr(first + 1, second - first - 1) : body.substr(0, first);
         if (!firing || *firing <= 0 || (contact && *firing >= sequence)) return {"native_weapon_shot_sequence"};
         const auto owner = [&](const ResidentShotReceipt& entry) {
             return entry.world.Get() == guest.host.world && entry.pawn.Get() == guest.pawn &&
@@ -7236,34 +7246,57 @@ namespace
         });
         if (contact)
         {
-            if (found == receipts.end() || found->shot_status != "applied" || found->guid != guid)
+            if (found == receipts.end() || found->action != NativeCommand::resident_weapon_shot ||
+                found->shot_status != "applied" || found->guid != guid)
                 return {"native_weapon_contact_shot_unavailable"};
             return settle_resident_contacts(guest, *found, operation, body, body.substr(second + 1));
         }
 
         if (found != receipts.end())
-            return found->operation == operation && found->body == body
+            return found->action == action && found->operation == operation && found->body == body
                 ? ResidentShotOutcome{found->shot_status} : ResidentShotOutcome{"native_weapon_shot_operation_conflict"};
         if (std::ranges::any_of(receipts, [&](const auto& entry) { return owner(entry) && entry.sequence > sequence; }))
             return {"native_weapon_shot_sequence"};
-        const auto before = title_number<int>((*shot)[1]), after = title_number<int>((*shot)[2]);
-        if (!before || !after || *after < 0 || *before <= 0 || *before > 32768 || *after != *before - 1)
-            return {"native_weapon_shot_payload"};
-        const auto result = items::debit_detached_shot(guest.pawn, guest.save, guid, *before, *after);
-        const std::string outcome = result.accepted ? "applied" : std::string{result.status};
-        if (result.accepted || outcome.starts_with("mutation_unverified_"))
+        std::string_view status;
+        RC::Unreal::UClass* projectile{};
+        int projectile_count{}, loaded{};
+        if (reload)
+        {
+            const auto before = title_number<int>((*reload)[2]), after = title_number<int>((*reload)[3]);
+            const auto reserve_before = title_number<int>((*reload)[4]), reserve_after = title_number<int>((*reload)[5]);
+            std::array<items::ReloadAmmoDebit, 64> stacks;
+            const auto count = read_reload_debits((*reload)[6], stacks);
+            if (!before || !after || !reserve_before || !reserve_after || !count)
+                return {"native_weapon_reload_payload"};
+            status = items::apply_detached_reload(guest.pawn, guest.save, {guid, (*reload)[1], *before, *after,
+                *reserve_before, *reserve_after, std::span{stacks.data(), *count}});
+            loaded = *after;
+        }
+        else
+        {
+            const auto before = title_number<int>((*shot)[1]), after = title_number<int>((*shot)[2]);
+            if (!before || !after || *after < 0 || *before <= 0 || *before > 32768 || *after != *before - 1)
+                return {"native_weapon_shot_payload"};
+            const auto result = items::debit_detached_shot(guest.pawn, guest.save, guid, *before, *after);
+            status = result.accepted ? "applied" : result.status;
+            projectile = result.projectile;
+            projectile_count = result.projectile_count;
+            loaded = result.after;
+        }
+        const std::string outcome{status};
+        if (status == "applied" || status.starts_with("mutation_unverified_"))
         {
             if (receipts.size() >= 192) receipts.pop_front();
-            receipts.push_back(ResidentShotReceipt{guest.host.world, guest.pawn, guest.save, result.projectile,
+            receipts.push_back(ResidentShotReceipt{guest.host.world, guest.pawn, guest.save, projectile,
                 std::string{visit}, std::string{guid}, std::string{operation}, std::string{body},
-                sequence, outcome, result.projectile_count});
+                sequence, action, outcome, projectile_count});
         }
-        if (result.accepted)
+        if (status == "applied")
         {
             if (const auto held = std::ranges::find_if(resident_held, [&](const auto& entry) {
                     return entry.world.Get() == guest.host.world && entry.pawn.Get() == guest.pawn &&
                         entry.save.Get() == guest.save && entry.guid == guid;
-                }); held != resident_held.end()) held->rounds = result.after;
+                }); held != resident_held.end()) held->rounds = loaded;
         }
         return {outcome};
     }
@@ -7278,15 +7311,19 @@ namespace
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = silverfish::session_observation::world_package(world);
         ResidentShotOutcome outcome{"native_weapon_shot_owner_unavailable"};
-        if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= 640 &&
+        const auto limit = action == NativeCommand::resident_weapon_reload_result
+            ? silverfish::native_guest_item::resident_reload_body_limit : 640;
+        if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= limit &&
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
-                outcome = settle_resident_shot(*guest, contact, fields[4], *sequence, operation, body);
+                outcome = settle_resident_shot(*guest, action, fields[4], *sequence, operation, body);
         }
         std::string output;
-        append_loot_columns(output, {contact ? "native-resident-weapon-contact-reply" : "native-resident-weapon-shot-reply",
+        const auto tag = action == NativeCommand::resident_weapon_reload_result ? "native-resident-weapon-reload-result-reply" :
+            contact ? "native-resident-weapon-contact-reply" : "native-resident-weapon-shot-reply";
+        append_loot_columns(output, {tag,
             "1", fields[0], area, fields[2], fields[3], fields[4], fields[5], operation, outcome.status, outcome.effect});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
@@ -9295,7 +9332,8 @@ namespace
         else if (action == NativeCommand::resident_personal_consumable || action == NativeCommand::resident_cooked_meal ||
                  action == NativeCommand::resident_passive_tick)
             dispatch_resident_personal_consumable(ticket, action, fields, *snapshot, engine);
-        else if (action == NativeCommand::resident_weapon_shot || action == NativeCommand::resident_weapon_contact)
+        else if (action == NativeCommand::resident_weapon_shot || action == NativeCommand::resident_weapon_contact ||
+                 action == NativeCommand::resident_weapon_reload_result)
             dispatch_resident_weapon_shot(ticket, action, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_melee_contact)
             dispatch_resident_melee(ticket, fields, *snapshot, engine);
@@ -10269,7 +10307,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_consumable = native_action == NativeCommand::resident_personal_consumable ||
         native_action == NativeCommand::resident_cooked_meal || native_action == NativeCommand::resident_passive_tick;
     const bool resident_combat = native_action == NativeCommand::resident_weapon_shot ||
-        native_action == NativeCommand::resident_weapon_contact || native_action == NativeCommand::resident_melee_contact ||
+        native_action == NativeCommand::resident_weapon_reload_result || native_action == NativeCommand::resident_weapon_contact || native_action == NativeCommand::resident_melee_contact ||
         native_action == NativeCommand::resident_dig_contact || native_action == NativeCommand::resident_throwable;
     const bool power_report = native_action == NativeCommand::resident_power_report;
     const bool power_project = native_action == NativeCommand::resident_power_project;
@@ -10834,7 +10872,10 @@ namespace silverfish::local_bridge
              (native_resident_owner == ResidentOwner::host && (record.starts_with("native-resident-inventory-drop-host\t") ||
                 record.starts_with("native-resident-enemy-drop-host\t") ||
                 record.starts_with("native-resident-buried-drop-host\t"))));
+        const bool resident_reload_result = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
+            record.starts_with("native-resident-weapon-reload-result\t");
         const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
+            resident_reload_result ? silverfish::native_guest_item::resident_reload_body_limit + 1024 :
             resident_large_layout ? silverfish::native_guest_item::resident_stash_report_limit + 1024 :
             resident_crate_outcome || (crate_outcome_input_enabled && record.starts_with("loot-crate-open\t"))
             ? crate_outcome_input_limit : input_limit;

@@ -4,7 +4,8 @@ from collections import OrderedDict
 import re
 import time
 
-from . import native_guest_inventory, native_guest_melee, native_host_dig_live, native_inventory, native_inventory_layout, party
+from . import (native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
+               native_inventory, native_inventory_layout, party)
 from .content_paths import actor_source_map, named_actor
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
@@ -14,16 +15,20 @@ SHOT = "native-resident-weapon-shot"
 CONTACT = "native-resident-weapon-contact"
 MELEE = "native-resident-melee-contact"
 DIG = "native-resident-dig-contact"
-ACTIONS = (SHOT, CONTACT, MELEE, DIG)
+RELOAD = "native-resident-weapon-reload-result"
+ACTIONS = (SHOT, CONTACT, MELEE, DIG, RELOAD)
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
 MAX_MELEE_BODY = 768
+MAX_RELOAD_BODY = 4096
+_BODY_LIMITS = {MELEE: MAX_MELEE_BODY, RELOAD: MAX_RELOAD_BODY}
+_RELOAD_COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
 _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
 _PELLET_EFFECT = re.compile(r"pellets:[dkx]{1,9}")
-_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
+_REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
 class ShotInput(native_inventory_layout.PersonalInput):
@@ -56,11 +61,17 @@ class DigInput(native_inventory_layout.PersonalInput):
     body_key = "contact"
 
 
-_REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput, DIG: DigInput}
+class ReloadInput(native_inventory_layout.PersonalInput):
+    action = RELOAD
+    result_key = "native_resident_weapon_reload_result"
+    body_key = "reload"
+
+
+_REPORT = {SHOT: ShotInput, CONTACT: ContactInput, MELEE: MeleeContactInput, DIG: DigInput, RELOAD: ReloadInput}
 
 
 def parse_body(action: str, body: str, sequence: int) -> tuple:
-    limit = MAX_MELEE_BODY if action == MELEE else MAX_BODY
+    limit = _BODY_LIMITS.get(action, MAX_BODY)
     if not isinstance(body, str) or not 0 < len(body) <= limit or not body.isascii():
         raise ValueError("Invalid native stock shot report")
     if action == MELEE:
@@ -74,6 +85,16 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         if not valid_guid(guid) or ground is None:
             raise ValueError("Invalid native stock shovel contact")
         return guid, *ground
+    if action == RELOAD:
+        guid, ammo, *counts, stacks = body.split("|")
+        if (not valid_guid(guid) or len(counts) != 4
+                or any(not _RELOAD_COUNT.fullmatch(value) for value in counts)
+                or any(row.startswith(guid + ",") for row in stacks.split(";"))):
+            raise ValueError("Invalid stock reload result")
+        before, after, reserve_before, reserve_after = map(int, counts)
+        native_guest_weapon.reload_transfer(dict(transfer=f"same@{ammo}@{stacks}",
+            before=before, after=after, reserve_before=reserve_before, reserve_after=reserve_after))
+        return guid, ammo, before, after, reserve_before, reserve_after, stacks
     if action == SHOT:
         guid, before, after = body.split("|")
         if (not valid_guid(guid) or not all(_ROUNDS.fullmatch(value) for value in (before, after))
@@ -140,7 +161,8 @@ def _contact_effect(body: str, effect: str) -> bool:
 
 def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
     for action, prefix in zip(ACTIONS, INPUTS, strict=True):
-        if fields := native_inventory_layout.scoped_input(record, prefix):
+        if fields := native_inventory_layout.scoped_input(record, prefix,
+                record_limit=MAX_RELOAD_BODY + 1024 if action == RELOAD else native_inventory_layout.INPUT_LIMIT):
             try:
                 parse_body(action, fields[2], fields[1])
             except ValueError:
@@ -183,7 +205,7 @@ class HostCombat:
         self.quarantined = {}
 
     async def apply(self, host, bridge, guest_id, character, operation, target, action):
-        parts = native_inventory_layout.scoped_target(target, MAX_MELEE_BODY if action == MELEE else MAX_BODY)
+        parts = native_inventory_layout.scoped_target(target, _BODY_LIMITS.get(action, MAX_BODY))
         if (action not in ACTIONS or parts is None or not isinstance(operation, str)
                 or not native_inventory_layout._token(operation)):
             raise party.RuleError("native_weapon_shot_invalid_report")

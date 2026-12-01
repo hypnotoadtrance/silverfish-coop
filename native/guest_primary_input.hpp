@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
@@ -18,14 +19,19 @@ namespace silverfish::native_guest_primary_input
         const std::array<double, 3>& point, const std::array<double, 3>& rotation, const std::array<double, 3>& size);
     void observe_weapon_cycle(RC::Unreal::UObject* rig, RC::Unreal::UObject* animation);
 
+    enum class WeaponRecordKind { shot, contact, reload };
+
     struct ResidentShot
     {
         std::uint64_t sequence;
         std::string_view body;
-        bool contact;
+        WeaponRecordKind kind;
     };
 
-    // Both kinds of record share one game-thread FIFO. Pop only after the bridge accepts the row.
+    bool can_queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
+    std::uint64_t queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string& body);
+
+    // Shots, reloads and contacts share one game-thread FIFO. Pop after the bridge accepts the row.
     std::optional<ResidentShot> observe_resident_shot(const session_observation::Snapshot& snapshot,
         RC::Unreal::UObject* save);
     void consume_resident_shot(std::uint64_t sequence);

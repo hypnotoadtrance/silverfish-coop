@@ -45,7 +45,8 @@ namespace silverfish::local_bridge
                   record.starts_with("native-resident-lockpick-input\t") ||
                   record.starts_with("native-resident-world-loot-press\t") ||
                   record.starts_with("native-resident-placed-pickup-guest\t") ||
-                  record.starts_with("native-guest-reload-intent\t");
+                  record.starts_with("native-guest-reload-intent\t") ||
+                  record.starts_with("native-resident-weapon-reload-result\t");
             if (!relevant) return;
             ++revision_;
             changed_.notify_one();

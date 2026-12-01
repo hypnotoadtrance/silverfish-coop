@@ -25,6 +25,53 @@ DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    def test_reload_report_preserves_large_typed_stack_transfers(self):
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        stacks = ";".join(f"{index:032X},2,1" for index in range(1, 65))
+        body = f"{GUID}|{ammo}|0|64|128|64|{stacks}"
+
+        def wire(report):
+            return "\t".join((combat.RELOAD, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "2",
+                              report)).encode("ascii")
+
+        self.assertGreater(len(wire(body)), 1536)
+        record = combat.parse_input(wire(body))
+        self.assertEqual(record.target, f"{SESSION}@{EPOCH}@2@{body}")
+        for malformed in (body.replace("|128|64|", "|128|63|"), body + ";" + stacks.split(";")[0],
+                          body.replace(stacks[:32], GUID), body.replace("|0|64|", "|00|64|"),
+                          body.replace(ammo, ammo + "_unknown")):
+            with self.subTest(report=malformed[:112]):
+                self.assertIsNone(combat.parse_input(wire(malformed)))
+
+    async def test_reload_and_subsequent_shot_share_a_sequence_and_replay(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
+                               party={"players": {OWNER: {}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        reload = f"{GUID}|{ammo}|7|8|9|8|{'1' * 32},9,8"
+        receipt = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "-"}
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
+            patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
+                combat.ShotReceiptError("retry the expired bridge reply"), receipt, receipt,
+            )) as dispatch,
+        ):
+            before = f"{SESSION}@{EPOCH}@1@{reload}"
+            after = f"{SESSION}@{EPOCH}@2@{SHOT}"
+            settled = await state.apply(host, bridge, "peer", OWNER, OP, before, combat.RELOAD)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, before, combat.RELOAD), settled)
+            self.assertEqual(settled[combat.ReloadInput.result_key]["reload"], reload)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, OP, after.replace("@2@", "@1@"), combat.SHOT)
+            await state.apply(host, bridge, "peer", OWNER, "4" * 32, after, combat.SHOT)
+            self.assertEqual([call.args[1][0] for call in dispatch.await_args_list],
+                             [combat.RELOAD, combat.RELOAD, combat.SHOT])
+            self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
+
     def test_resident_melee_accepts_bounded_runtime_prop_references(self):
         guid, hit = MELEE_CONTACT.replace(TARGET, "runtime:65535").rsplit(";", 1)[0].split("|")
         body = f"{guid}|{hit};-"
