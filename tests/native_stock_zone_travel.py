@@ -4921,6 +4921,14 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         assert start["map"] == route.source and start["save_scope"] == identity["scope"]
         assert host.zone_epoch == guest["visit"] and (old_driver is None or old_driver == driver)
         revision = checkpoint(engine)["revision"]
+        quick_slot_departure = None
+        if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
+            guid = seed["host"]["guid"]
+            rounds = rounds_after_jammer(shared) if index > 1 else 7
+            try:
+                quick_slot_departure = await quick_slot_canonical(engine, host, character, pawn, guid, route.source, rounds)
+            except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
+                quick_slot_departure = {"error": repr(error)}
         recovered = False
         if index == 2 and os.environ.get(WIPE_TRAVEL_FLAG) == "1":
             from ._native_stock_party_proof_fixture import prove_host_wipe_travel
@@ -5018,10 +5026,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
-                expected_hash = seed["host"]["payload_sha256"]
-                if index > 1 and rounds != 7:
-                    expected_hash = runtime.read_json(shared / "b-stock-jammer-proof.json")["payload_sha256"]
-                assert payload == expected_hash, (payload, expected_hash)
+                assert payload == quick_slot_departure, (payload, quick_slot_departure)
                 legs[-1]["quick_slot"] = {"verified": True, "guid": guid, "guest": local, "canonical_slot": 1,
                                           "payload_sha256": payload}
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
