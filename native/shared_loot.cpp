@@ -2128,6 +2128,17 @@ namespace silverfish::shared_loot
             ~VehicleLidTarget() { active_vehicle_lid = nullptr; }
         };
 
+        bool has_stock_clear(const authored_loot::StockClass* family)
+        {
+            // These ClearLoot graphs retire Box and animate the lid without rolling loot.
+            static constexpr std::array families{
+                &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
+                &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
+                &authored_loot::small_locker, &authored_loot::secure_locker, &authored_loot::dumpster,
+            };
+            return std::ranges::find(families, family) != families.end();
+        }
+
         const authored_loot::Profile* resident_crate_profile(Unreal::UObject* actor, Unreal::UWorld* world,
             bool known_only = false, bool include_vehicle = false)
         {
@@ -2151,7 +2162,8 @@ namespace silverfish::shared_loot
             auto* actor = box->GetOuterPrivate();
             const auto* profile = resident_crate_profile(actor, world, known_only, include_vehicle);
             if (!profile || object_field(actor, STR("Box")) != box ||
-                (profile->stock_class->pry_entry && !(include_vehicle && authored_resident_vehicle(*profile)) &&
+                (profile->stock_class->pry_entry && !has_stock_clear(profile->stock_class) &&
+                    !(include_vehicle && authored_resident_vehicle(*profile)) &&
                     !read_bool(actor, STR("Locked"), false))) return nullptr;
             return profile;
         }
@@ -2481,14 +2493,6 @@ namespace silverfish::shared_loot
         return retired;
     }
 
-    // These cooked ClearLoot graphs remove Box and animate the existing lids/doors
-    // without entering the spawner, unlock, or Resolve_Respawn branches.
-    static constexpr std::array stock_clear_families{
-        &authored_loot::toolbox, &authored_loot::small_crate, &authored_loot::suitcase,
-        &authored_loot::cargo_crate, &authored_loot::small_cabinet, &authored_loot::large_cabinet,
-        &authored_loot::small_locker, &authored_loot::secure_locker, &authored_loot::dumpster,
-    };
-
     static std::optional<bool> owns_container_box(Unreal::UObject* actor, Unreal::UClass* type,
         Unreal::UObject* box)
     {
@@ -2514,7 +2518,8 @@ namespace silverfish::shared_loot
             !live(stock) ||
             object_field(pawn, STR("Save")) != stock || object_field(actor, STR("As Game Instance FP")) != instance ||
             !check_crate_settings(actor, profile) ||
-            (profile->stock_class->pry_entry && !read_bool(actor, STR("Locked"), false)))
+            (profile->stock_class->pry_entry && !has_stock_clear(profile->stock_class) &&
+                !read_bool(actor, STR("Locked"), false)))
             return "native_loot_outcome_scope_unavailable";
         auto* looted = field<Unreal::FBoolProperty>(actor, STR("Looted"));
         auto* spawned = field<Unreal::FIntProperty>(actor, STR("SpawnedValue"));
@@ -2530,7 +2535,7 @@ namespace silverfish::shared_loot
 
         Unreal::UFunction* clear{};
         const auto* family = profile->stock_class;
-        if (std::ranges::find(stock_clear_families, family) != stock_clear_families.end())
+        if (has_stock_clear(family))
         {
             auto* stock_type = find<Unreal::UClass>(family->actor_class);
             auto* mesh_type = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));
