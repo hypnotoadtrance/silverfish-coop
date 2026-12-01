@@ -385,7 +385,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     prior->bound = true;
     prior->downed = downed;
     if (!request.generation.empty()) campaign->generation_owners.try_emplace(std::string{request.generation}, character);
-    return {detached, {}, rebound, !prior->loaded_slot.empty(), summary->backpack, summary->equipment, !rebound};
+    return {detached, {}, rebound, !prior->loaded_slot.empty(), summary->backpack, summary->equipment, true};
 }
 
 U::UObject* guest::find_live(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,

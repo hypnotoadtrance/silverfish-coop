@@ -3943,7 +3943,7 @@ class Host:
         self.last_game, self.last_seen = state, time.monotonic()
 
     async def bind_guest_save(self, bridge: Bridge, pawn: str, character: str, saved: dict,
-                              health: str, *, binding=None, role: str | None = None) -> None:
+                              health: str, *, binding=None, role: str | None = None, near_host: bool = False) -> None:
         area = self.last_game.get("map")
         frame = saved.get("native_guest_save")
         arguments = ()
@@ -3966,6 +3966,8 @@ class Host:
                 arguments = ("-", *appearance.split("|"))
                 if profile:
                     arguments += (profile, self.store.character_names({character})[character])
+            if self.resident_native_host and near_host:
+                arguments += ("near-host",)
             snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
                                             binding.connection, character, health, *arguments, timeout=7)
         elif self.resident_native_host:
@@ -4025,7 +4027,7 @@ class Host:
                     raise RuntimeError("The authenticated native guest save scope is unavailable")
             try:
                 await self.bind_guest_save(bridge, pawn["name"], self.guest["character_id"], self.guest["restore"],
-                                           health, binding=binding)
+                                           health, binding=binding, near_host=not self.guest.get("entered"))
             except (OSError, RuntimeError, ValueError) as error:
                 if not self.resident_native_host:
                     raise

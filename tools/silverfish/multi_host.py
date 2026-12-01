@@ -387,7 +387,7 @@ class MultiHost(Host):
         health = member.restore.get("health")
         await self.bind_guest_save(bridge, binding.pawn, member.character_id, member.restore,
                                    str(health) if type(health) in (int, float) and math.isfinite(health) else "-",
-                                   binding=binding, role=member.role)
+                                   binding=binding, role=member.role, near_host=member.spawn_near_host)
         if not self.resident_native_host:
             snapshot = await self._place_member(bridge, member, observation, near_host=member.spawn_near_host)
             self.last_game, self.last_seen = snapshot, time.monotonic()

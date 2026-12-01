@@ -204,9 +204,9 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.reset_mock()
         await host.bind_guest_save(bridge, pawn, character, {
             "creator_appearance": appearance, "creator_profile": profile,
-        }, "-", binding=binding)
+        }, "-", binding=binding, near_host=True)
         bridge.command.assert_awaited_once_with("native-guest-bind-exact", pawn, controller, connection, character,
-                                              "-", "creator", "Custom guest", appearance, profile, timeout=7)
+                                              "-", "creator", "Custom guest", appearance, profile, "near-host", timeout=7)
 
     def test_stock_pawn_departure_queues_only_the_last_exact_private_save(self):
         host = object.__new__(Host)

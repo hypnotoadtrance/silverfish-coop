@@ -133,11 +133,15 @@ async def verify_guest_arrival_on_host(shared, host, identity, character, guest_
     assert arrivals == ["guest_join_near_host"], events
     if saved_slot:
         restored = [event["slot"] for event in events if event.get("event") == "native_guest_save_restored"]
-        assert restored == [saved_slot], events
+        rebound = host.last_game.get("native_guest_save_rebound", {}).get(character) == guest_pawn
+        if rebound:
+            assert host.pending_guest_saves[character][0] == guest_pawn, events
+        else:
+            assert restored == [saved_slot], events
     runtime.write_json(shared / f"b-{case}-guest-position.json", {
         "session": identity["session"], "visit": identity["visit"], "map": OBSERVATORY, "character": character,
         "anchor": anchor, "position": position, "distance_from_start": math.dist(staged["origin"], position),
-        "distance_from_host": math.dist(anchor, position), "restored_slot": saved_slot,
+        "distance_from_host": math.dist(anchor, position), "saved_slot": saved_slot,
     })
 
 

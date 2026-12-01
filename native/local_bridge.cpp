@@ -4673,14 +4673,17 @@ namespace
 
         if (action == NativeCommand::host_guest_bind)
         {
+            const bool near_host = (fields.count == 8 || fields.count == 9 || fields.count == 12) &&
+                value[fields.count - 1] == "near-host";
+            const auto count = fields.count - (near_host ? 1 : 0);
             std::optional<guests::CreatorProfile> creator;
             std::string_view generation;
-            if (fields.count == 11 && value[7] == "creator" && !value[8].empty() && value[8].size() <= 256 &&
+            if (count == 11 && value[7] == "creator" && !value[8].empty() && value[8].size() <= 256 &&
                 !value[9].empty() && value[9].size() <= 1280 && !value[10].empty() && value[10].size() <= 1000)
                 creator = guests::CreatorProfile{value[8], value[9], value[10]};
-            else if (fields.count == 8 && stock_generation(value[7]))
+            else if (count == 8 && stock_generation(value[7]))
                 generation = value[7];
-            else if (fields.count != 7 && !(fields.count == 8 && value[7] == "-"))
+            else if (count != 7 && !(count == 8 && value[7] == "-"))
                 return refuse("The native guest save generation or creator profile did not match");
 
             std::optional<double> health;
@@ -4697,9 +4700,9 @@ namespace
             const auto bound = guests::bind(roster, stock, request);
             if (!bound.save) return refuse(bound.reason);
             const auto arrival = silverfish::native_host_resume::place_ordinary_returning_guest(roster, request, bound.save);
-            // Fresh admissions can restore a saved character. A retained binding
-            // already has a position, and party travel supplies its own arrival.
-            if (arrival == "native guest save bound" && bound.initialized && !bound.rebound)
+            // Admission owns placement. A fresh seat can attach a save retained
+            // in memory, and party travel can supply a specific destination.
+            if (arrival == "native guest save bound" && bound.attached && near_host)
             {
                 std::string_view diagnostic;
                 const bool placed = silverfish::native_host_travel::place_joining_guest(roster, request.pawn, diagnostic);
