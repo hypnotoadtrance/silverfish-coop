@@ -10,6 +10,7 @@ void journal::install_photo_hooks()
             call.OriginalFunctionCallPrevented()) return;
         try
         {
+            begin_narrative_note(component, function, channel);
             begin_dialogue_effects(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
             auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
@@ -31,11 +32,12 @@ void journal::install_photo_hooks()
         }
         catch (const std::exception&) {}
     };
-    const auto end = [](Call& call, U::UObject* component, U::UFunction* function, int channel) {
+    const auto end = [](Call& call, U::UObject* component, U::UFunction* function, const void* parameters, int channel) {
         if (!U::IsInGameThreadRaw()) return;
         const bool ran = !call.OriginalFunctionCallPrevented();
         try
         {
+            complete_narrative_note(component, function, parameters, channel, ran);
             complete_dialogue_effects(component, function, channel, ran);
             if (photo_guest.capture || photo_host.capture) complete_photo(component, function, channel, ran);
         }
@@ -44,6 +46,7 @@ void journal::install_photo_hooks()
             photo_guest.capture.reset();
             photo_host.capture.reset();
             photo_guest.effects = {};
+            photo_guest.narrative_channel = -1;
             photo_host.effects = {};
         }
     };
@@ -51,20 +54,20 @@ void journal::install_photo_hooks()
         H::RegisterProcessEventPreCallback([begin](Call& c, U::UObject* o, U::UFunction* f, void* args) {
             begin(c, o, f, args, nullptr, 0);
         }, {false, false, mod, STR("Observe reflected camera objective input")}),
-        H::RegisterProcessEventPostCallback([end](Call& c, U::UObject* o, U::UFunction* f, void*) {
-            end(c, o, f, 0);
+        H::RegisterProcessEventPostCallback([end](Call& c, U::UObject* o, U::UFunction* f, void* args) {
+            end(c, o, f, args, 0);
         }, {false, false, mod, STR("Read reflected camera objective progress")}),
         H::RegisterProcessLocalScriptFunctionPreCallback([begin](Call& c, U::UObject* o, U::FFrame& f, void*) {
             begin(c, o, f.Node(), nullptr, &f, 1);
         }, {false, false, mod, STR("Observe Blueprint camera objective input")}),
         H::RegisterProcessLocalScriptFunctionPostCallback([end](Call& c, U::UObject* o, U::FFrame& f, void*) {
-            end(c, o, f.Node(), 1);
+            end(c, o, f.Node(), f.Locals(), 1);
         }, {false, false, mod, STR("Read Blueprint camera objective progress")}),
         H::RegisterProcessInternalPreCallback([begin](Call& c, U::UObject* o, U::FFrame& f, void*) {
             begin(c, o, f.Node(), nullptr, &f, 2);
         }, {false, false, mod, STR("Observe stock camera target input")}),
         H::RegisterProcessInternalPostCallback([end](Call& c, U::UObject* o, U::FFrame& f, void*) {
-            end(c, o, f.Node(), 2);
+            end(c, o, f.Node(), f.Locals(), 2);
         }, {false, false, mod, STR("Read stock camera objective result")}),
     };
     if (std::ranges::any_of(photo_hooks, [](auto hook) { return hook == H::ERROR_ID; })) uninstall_photo_hooks();

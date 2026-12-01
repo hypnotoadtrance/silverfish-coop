@@ -160,6 +160,7 @@
             std::chrono::steady_clock::time_point expires;
         };
         std::optional<DialogueTurnIn> turnin;
+        int narrative_channel{-1};
         DialogueEffectCapture effects;
     } photo_guest;
 

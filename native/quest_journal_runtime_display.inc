@@ -17,12 +17,12 @@
             descriptions->GetInner()->GetSize() == size;
     }
 
-    bool plain_display_byte(unsigned char ch)
+    bool plain_display_byte(unsigned char ch, bool escape_scope = false)
     {
-        return ch >= 32 && ch < 127 && ch != '%' && ch != ';' && ch != ',' && ch != '|' && ch != '^';
+        return ch >= 32 && ch < 127 && ch != '%' && ch != ';' && ch != ',' && ch != '|' && ch != '^' && (!escape_scope || ch != '@');
     }
 
-    std::optional<std::string> encode_display_text(U::FProperty* property, const void* value)
+    std::optional<std::string> encode_display_text(U::FProperty* property, const void* value, bool escape_scope = false)
     {
         alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
         property->InitializeValue(buffer.data());
@@ -35,7 +35,7 @@
         for (const unsigned char ch : RC::to_utf8_string(std::wstring_view{wide}))
         {
             if (!ch) return {};
-            if (plain_display_byte(ch)) result.push_back(static_cast<char>(ch));
+            if (plain_display_byte(ch, escape_scope)) result.push_back(static_cast<char>(ch));
             else
             {
                 result.push_back('%');
@@ -47,7 +47,7 @@
         return result;
     }
 
-    std::optional<std::wstring> decode_display_text(std::string_view encoded)
+    std::optional<std::wstring> decode_display_text(std::string_view encoded, bool escape_scope = false)
     {
         std::string text;
         text.reserve(encoded.size());
@@ -55,14 +55,14 @@
         for (std::size_t i = 0; i < encoded.size(); ++i)
         {
             const unsigned char ch = encoded[i];
-            if (plain_display_byte(ch)) text.push_back(static_cast<char>(ch));
+            if (plain_display_byte(ch, escape_scope)) text.push_back(static_cast<char>(ch));
             else
             {
                 if (ch != '%' || encoded.size() - i < 3) return {};
                 const auto high = hex.find(encoded[i + 1]), low = hex.find(encoded[i + 2]);
                 if (high == hex.npos || low == hex.npos) return {};
                 const auto raw = static_cast<unsigned char>((high << 4) | low);
-                if (!raw || plain_display_byte(raw)) return {};
+                if (!raw || plain_display_byte(raw, escape_scope)) return {};
                 text.push_back(static_cast<char>(raw));
                 i += 2;
             }

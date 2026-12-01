@@ -223,6 +223,47 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             client.bridge.command.assert_awaited_with(journal.PROJECT, NEXT_VISIT, OBSERVATORY,
                                                       "Jmr_CrossRoads|1|3", timeout=1)
 
+    def test_narrative_page_validates_scope_and_preserves_stock_sections(self):
+        code = "#Contact;Contact;Meet at the relay%2C by sign %40A%0Aren%C3%A9"
+        page = (journal.NOTE_ROW, code)
+        host = journal.parse_reply(captured(*QUESTS, page), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        payload = journal._encode(host["rows"], notes=host["notes"])
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, payload)
+        self.assertEqual(journal.parse_reply(projected(*QUESTS, page), fields)[journal.KEY]["notes"], [code])
+        with self.assertRaises(RuntimeError):
+            journal.parse_reply(projected(*QUESTS, status="partial"), fields)
+        with self.assertRaises(RuntimeError):
+            journal.parse_reply(captured(page, (journal.NOTE_ROW, "#~")), (NONCE, journal.CAPTURE, OBSERVATORY))
+
+        raw = lambda note: "\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", "!note|" + note)).encode()
+        long_note = code + "x" * 1700
+        record = journal.parse_dialogue_input(raw(long_note))
+        self.assertTrue(record.journal_note)
+        self.assertEqual(record.target, f"{SESSION}@{VISIT}@12@!note|{long_note}")
+        for malformed in (code.replace("%40", "@"), code.replace("%40", "%00"), code.replace("%40", "%41"),
+                          code.replace("%C3%A9", "%FF"), code.replace("%2C", "%2c"), "#Missing;section",
+                          "#~", code + "x" * journal.MAX_NOTE_BYTES):
+            with self.subTest(malformed=malformed[:70]):
+                self.assertIsNone(journal.parse_dialogue_input(raw(malformed)))
+
+    async def test_note_submission_waits_for_the_host_snapshot_that_contains_the_write(self):
+        view = journal.GuestView()
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}, "note_revision": 1}
+        scope = Mock(return_value=(SESSION, VISIT, OBSERVATORY, "a" * 32))
+        client = SimpleNamespace(stock_interaction_scope=scope, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}},
+                                 bridge=Mock(command=AsyncMock()), control=Mock())
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            view.expect_note(client, 2)
+            await view.refresh(client)
+            client.bridge.command.assert_not_awaited()
+            page = "#Relay Notes;Relay Notes;New message"
+            frame.update(notes=[page], note_revision=2)
+            await view.refresh(client)
+            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, page, timeout=1)
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 1)
+
     def test_photo_needs_an_exact_scoped_actor_and_objective(self):
         fields = (journal.PHOTO, *PHOTO_SCOPE, "7", PHOTO_BODY)
         self.assertEqual(journal.parse_photo_input("\t".join(fields).encode("ascii")),

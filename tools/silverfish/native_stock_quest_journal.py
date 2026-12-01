@@ -17,11 +17,19 @@ FLAG_ROW = "native-stock-dialogue-flag"
 MAX_ROWS = 128
 MAX_FLAGS = 128
 MAX_EFFECTS = 8
+NOTE_ROW = "native-stock-journal-note"
+_NOTES_UNAVAILABLE = "#~"
+MAX_NOTES = 128
+MAX_NOTE_BYTES = 4096
+MAX_NOTE_BODY = 48 * 1024
+MAX_NOTE_REPORT = MAX_NOTE_BYTES + len("!note|")
+_NOTE_RESERVED = b"%;,|^@"
 _FLAG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
 _INTEGER = re.compile(r"0|-?[1-9][0-9]{0,9}")
 RUNTIME_ROW_LIMIT = 3 * 1024
 RUNTIME_BODY_LIMIT = 16 * 1024
-BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT + MAX_FLAGS * (96 + 15)
+BODY_LIMIT = (MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT
+              + MAX_FLAGS * (96 + 15) + MAX_NOTE_BODY)
 _RUNTIME_SOURCE = re.compile(r"~[\x20-\x2b\x2d-\x7b\x7d-\x7e]+")
 PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
@@ -54,6 +62,14 @@ class DialogueInput(native_inventory_layout.PersonalInput):
     result_key = DIALOGUE_RESULT
     body_key = "activation"
     affects_quest_journal = True
+
+    @property
+    def journal_note(self):
+        return self.body.startswith("!note|")
+
+    def verifies(self, proof, character, operation) -> bool:
+        return super().verifies(proof, character, operation) and (not self.journal_note
+            or type(proof.get("note_revision")) is int and proof["note_revision"] > 0)
 
 
 class DialogueTurnIn(native_inventory_layout.PersonalInput):
@@ -127,17 +143,61 @@ def _dialogue_effects(body):
     return True
 
 
+def _plain_note_byte(byte):
+    return 32 <= byte < 127 and byte not in _NOTE_RESERVED
+
+
+def _note(code, minimum=1):
+    if not isinstance(code, str) or not code.startswith("#") or len(code) > MAX_NOTE_BYTES or not code.isascii():
+        return False
+    parts = code[1:].split(";")
+    if not minimum <= len(parts) - 1 <= 16:
+        return False
+    for part in parts:
+        # Uppercase escapes stand for reserved delimiters, control bytes and UTF-8.
+        index = 0
+        raw = bytearray()
+        while index < len(part):
+            byte = ord(part[index])
+            if byte == ord("%"):
+                digits = part[index + 1:index + 3]
+                if len(digits) != 2 or any(digit not in "0123456789ABCDEF" for digit in digits):
+                    return False
+                byte = int(digits, 16)
+                if not byte or _plain_note_byte(byte):
+                    return False
+                index += 2
+            elif not _plain_note_byte(byte):
+                return False
+            raw.append(byte)
+            index += 1
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    return True
+
+
+def _note_frame(notes):
+    if notes == [_NOTES_UNAVAILABLE]:
+        return True
+    return (len(notes) <= MAX_NOTES and all(_note(note) for note in notes)
+            and sum(map(len, notes)) <= MAX_NOTE_BODY)
+
+
 def _dialogue_outcome(body):
+    if isinstance(body, str) and body.startswith("!note|"):
+        return _note(body[6:], minimum=2)
     return _dialogue_effects(body) if isinstance(body, str) and body.startswith("!") else _dialogue_activation(body)
 
 
 def parse_dialogue_input(raw):
-    fields = native_inventory_layout.scoped_input(raw, DIALOGUE_INPUT)
+    fields = native_inventory_layout.scoped_input(raw, DIALOGUE_INPUT, record_limit=MAX_NOTE_REPORT + 1024)
     return DialogueInput(*fields) if fields and _dialogue_outcome(fields[2]) else None
 
 
 def parse_dialogue_reply(raw, fields):
-    row = raw[:-1].split("\t") if len(raw) <= 2048 and raw.endswith("\n") and raw.isascii() else ()
+    row = raw[:-1].split("\t") if len(raw) <= MAX_NOTE_REPORT + 1024 and raw.endswith("\n") and raw.isascii() else ()
     if len(row) != 10 or len(fields) != 8 or tuple(row[:-1]) != (DIALOGUE + "-reply", "1", fields[0], *fields[2:]):
         raise RuntimeError("The stock dialogue reply did not match its request")
     outcome = row[-1]
@@ -179,7 +239,13 @@ def runtime_source(value):
 def _rows(records):
     rows, templates, displays, flags = {}, {}, {}, {}
     flag_keys = set()
+    notes = []
     for record in records:
+        if record[0] == NOTE_ROW:
+            if len(record) != 2 or len(notes) >= MAX_NOTES:
+                raise RuntimeError("The stock journal returned an invalid narrative page")
+            notes.append(record[1])
+            continue
         if record[0] == FLAG_ROW:
             if len(record) != 3 or not _flag_name(record[1]) or record[1].lower() in flag_keys or len(flags) >= MAX_FLAGS:
                 raise RuntimeError("The stock journal returned an invalid dialogue flag")
@@ -206,18 +272,21 @@ def _rows(records):
         if len(record) == 5:
             sources = displays if record[4].startswith("~") else templates
             sources[record[1]] = record[4]
+    if not _note_frame(notes):
+        raise RuntimeError("The stock journal returned invalid narrative pages")
     if sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT:
         raise RuntimeError("The stock journal returned too much runtime display data")
     return {"rows": rows, **({"templates": templates} if templates else {}),
-            **({"displays": displays} if displays else {}), **({"flags": flags} if flags else {})}
+            **({"displays": displays} if displays else {}), **({"flags": flags} if flags else {}),
+            **({"notes": notes} if notes else {})}
 
 
-def _encode(rows, templates=None, displays=None, flags=None):
+def _encode(rows, templates=None, displays=None, flags=None, notes=()):
     sources = (templates or {}) | (displays or {})
     quests = [f"{name}|{step}|{final}" + (f"|{sources[name]}" if name in sources else "")
               for name, (step, final) in sorted(rows.items())]
     shared = [f"!{name}|{points if points is not None else '-'}" for name, points in sorted((flags or {}).items())]
-    return ",".join(quests + shared) or "-"
+    return ",".join((*quests, *shared, *notes)) or "-"
 
 
 def parse_reply(raw, fields, body=None):
@@ -227,7 +296,7 @@ def parse_reply(raw, fields, body=None):
     _, _, _, role, area, visit, result, status, count = lines[0]
     if result != "accepted":
         raise RuntimeError(status or "The stock journal request was refused")
-    if not 2 <= len(lines) <= MAX_ROWS + MAX_FLAGS + 2:
+    if not 2 <= len(lines) <= MAX_ROWS + MAX_FLAGS + MAX_NOTES + 2:
         raise RuntimeError("The stock journal receipt has an invalid row count")
     if fields[1] == PROJECT:
         payload = fields[4]
@@ -243,14 +312,15 @@ def parse_reply(raw, fields, body=None):
                 or lines[1] != [HEADER + "-guest", visit, count]):
             raise RuntimeError("The stock guest journal receipt did not match its visit or applied rows")
         rows = _rows(lines[2:])
-        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"), rows.get("flags"))
+        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"), rows.get("flags"), rows.get("notes", ()))
         if status == "applied":
             if encoded != payload:
                 raise RuntimeError("The stock guest journal readback did not match the host rows")
         else:
             got = set() if encoded == "-" else set(encoded.split(","))
-            if not got <= set(wanted) or any(entry.startswith("!") or entry.count("|") != 3
-                                             for entry in set(wanted) - got):
+            notes = [entry for entry in wanted if entry.startswith("#")]
+            if (notes != rows.get("notes", []) or not got <= set(wanted)
+                    or any(entry.startswith(("!", "#")) or entry.count("|") != 3 for entry in set(wanted) - got)):
                 raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
             rows["partial"] = True
         return {KEY: {"map": area, "epoch": visit, **rows}}
@@ -271,6 +341,8 @@ class HostView:
         self.snapshot = None
         self.scope = None
         self.next_capture = 0.
+        self.note_revision = 0
+        self.note_operations = {}
 
     async def refresh(self, host, bridge):
         area, epoch = host.last_game.get("map"), host.zone_epoch
@@ -282,6 +354,7 @@ class HostView:
         if now < self.next_capture:
             return
         self.next_capture = now + 1
+        note_revision = self.note_revision
         try:
             reply = await bridge.command(CAPTURE, area, timeout=1)
         except (OSError, RuntimeError) as error:
@@ -290,12 +363,14 @@ class HostView:
         frame = reply[KEY]
         if (area, epoch) == (host.last_game.get("map"), host.zone_epoch) and not host.transitioning:
             self.snapshot = {**frame, "epoch": epoch}
+            if note_revision:
+                self.snapshot["note_revision"] = note_revision
 
     def frame(self, area, epoch):
         return self.snapshot if self.snapshot and (self.snapshot["map"], self.snapshot["epoch"]) == (area, epoch) else None
 
     async def record_dialogue(self, host, bridge, guest_id, character, operation, target):
-        parsed = native_inventory_layout.scoped_target(target, _DIALOGUE_BODY_LIMIT)
+        parsed = native_inventory_layout.scoped_target(target, MAX_NOTE_REPORT)
         if not parsed or not _dialogue_outcome(parsed[3]) or not native_inventory_layout._token(operation):
             raise party.RuleError("stock_dialogue_activation_invalid")
         session, epoch, sequence, activation = parsed
@@ -317,9 +392,16 @@ class HostView:
         if outcome not in native_inventory_layout.ACCEPTED:
             raise party.RuleError(outcome)
         self.next_capture = 0.
-        return {DIALOGUE_RESULT: {"session": session, "visit": epoch, "map": visit.area, "character": character,
-                                 "sequence": sequence, "operation_id": operation, "activation": activation,
-                                 "status": outcome}}
+        receipt = {"session": session, "visit": epoch, "map": visit.area, "character": character,
+                   "sequence": sequence, "operation_id": operation, "activation": activation, "status": outcome}
+        if activation.startswith("!note|"):
+            if operation not in self.note_operations:
+                self.note_revision += 1
+                if len(self.note_operations) >= 128:
+                    del self.note_operations[next(iter(self.note_operations))]
+                self.note_operations[operation] = self.note_revision
+            receipt["note_revision"] = self.note_operations[operation]
+        return {DIALOGUE_RESULT: receipt}
 
     async def record_photo(self, host, bridge, guest_id, character, operation, target):
         parsed = native_inventory_layout.scoped_target(target, _PHOTO_BODY_LIMIT)
@@ -354,6 +436,15 @@ class GuestView:
         self.applied = None
         self.scope = None
         self.retry_at = 0.
+        self.note_scope = None
+        self.note_revision = 0
+        self.checked_notes = []
+
+    def expect_note(self, client, revision):
+        scope = client.stock_interaction_scope()
+        if self.note_scope != scope:
+            self.note_scope, self.note_revision = scope, 0
+        self.note_revision = max(self.note_revision, revision)
 
     async def refresh(self, client):
         scope = client.stock_interaction_scope()
@@ -364,6 +455,9 @@ class GuestView:
             self.scope, self.applied, self.retry_at = scope, None, 0.
         frame = client.gameplay.get("host_world", {}).get(KEY)
         if not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, visit):
+            return
+        if self.note_scope == scope and (type(frame.get("note_revision")) is not int
+                                        or frame["note_revision"] < self.note_revision):
             return
         rows = frame.get("rows")
         if (not isinstance(rows, dict) or len(rows) > MAX_ROWS
@@ -386,7 +480,14 @@ class GuestView:
                        (type(points) is not int or not -(2**31) <= points < 2**31)) for name, points in flags.items())
                 or len({name.lower() for name in flags}) != len(flags)):
             return
-        payload = _encode(rows, templates, displays, flags)
+        notes = frame.get("notes", [])
+        if not isinstance(notes, list):
+            return
+        if notes != self.checked_notes:
+            if not _note_frame(notes):
+                return
+            self.checked_notes = notes.copy()
+        payload = _encode(rows, templates, displays, flags, notes)
         if self.applied == payload or time.monotonic() < self.retry_at:
             return
         try:

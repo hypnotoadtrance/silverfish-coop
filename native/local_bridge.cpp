@@ -686,7 +686,9 @@ namespace
                 if (action == broker_offer_action) return NativeCommand::resident_broker_offer;
                 if (action == quest_capture_action) return NativeCommand::resident_quest_capture;
                 if (action == quest_photo_action) return NativeCommand::resident_quest_photo;
-                if (action == quest_dialogue_action) return NativeCommand::resident_quest_dialogue;
+                if (action == quest_dialogue_action && id_end + 1 + payload.size() <=
+                    silverfish::native_stock_quest_journal::note_report_limit + 1024)
+                    return NativeCommand::resident_quest_dialogue;
                 if (action == dialogue_turnin_action) return NativeCommand::resident_dialogue_turnin;
                 if (action == rest_inspect_action) return NativeCommand::resident_rest_inspect;
                 if (action == rest_apply_action) return NativeCommand::resident_rest_apply;
@@ -8345,7 +8347,7 @@ namespace
         }
         if (action == NativeCommand::resident_quest_project)
         {
-            std::array<std::string_view, journal::row_limit + journal::dialogue_flag_limit> entries{};
+            std::array<std::string_view, journal::row_limit + journal::dialogue_flag_limit + journal::note_limit> entries{};
             auto text = fields[4];
             if (body && body->ends_with('\n')) text = std::string_view{*body}.substr(0, body->size() - 1);
             const auto count = journal_entries(text, entries);
@@ -11057,9 +11059,12 @@ namespace silverfish::local_bridge
              (native_resident_owner == ResidentOwner::host && (record.starts_with("native-resident-inventory-drop-host\t") ||
                 record.starts_with("native-resident-enemy-drop-host\t") ||
                 record.starts_with("native-resident-buried-drop-host\t"))));
+        const bool resident_note = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
+            record.starts_with("native-resident-stock-dialogue\t") && layout_body.starts_with("!note|");
         const bool resident_reload_result = native_resident_owner == ResidentOwner::guest && !coop_lua_registered &&
             record.starts_with("native-resident-weapon-reload-result\t");
         const auto limit = resident_drop ? resident_drop_input_limit : resident_container ? resident_item_use_limit :
+            resident_note ? silverfish::native_stock_quest_journal::note_report_limit + 1024 :
             resident_reload_result ? silverfish::native_guest_item::resident_reload_body_limit + 1024 :
             resident_large_layout ? silverfish::native_guest_item::resident_stash_report_limit + 1024 :
             resident_crate_outcome || (crate_outcome_input_enabled && record.starts_with("loot-crate-open\t"))

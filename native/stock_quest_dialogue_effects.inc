@@ -1,3 +1,59 @@
+    bool exact_narrative_callback(U::UFunction* function)
+    {
+        static const U::FName name{STR("Add_JournalEntry")};
+        return function && function->GetFName() == name && function == find<U::UFunction>(add_narrative);
+    }
+
+    void begin_narrative_note(U::UObject* instance, U::UFunction* function, int channel)
+    {
+        if (photo_guest.session.empty() || photo_guest.narrative_channel >= 0 || !exact_narrative_callback(function) ||
+            !turnins_fit(1)) return;
+        auto* world = U::Cast<U::UWorld>(photo_guest.world.Get());
+        if (instance == object(world, STR("OwningGameInstance")) && dialogue_save(world, false))
+            photo_guest.narrative_channel = channel;
+    }
+
+    void complete_narrative_note(U::UObject* instance, U::UFunction* function, const void* parameters, int channel, bool ran)
+    {
+        if (photo_guest.narrative_channel != channel || !exact_narrative_callback(function)) return;
+        photo_guest.narrative_channel = -1;
+        if (!ran || !parameters || !turnins_fit(1)) return;
+        auto* world = U::Cast<U::UWorld>(photo_guest.world.Get());
+        auto* save = dialogue_save(world, false);
+        NarrativeRow schema;
+        if (!save || instance != object(world, STR("OwningGameInstance")) || !schema.bind()) return;
+        auto* entry = narrative_parameter(instance, function, schema);
+        if (!entry || schema.sections(parameters) < 2) return;
+        if (auto code = schema.encode(parameters))
+            photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t!note|{}\n",
+                dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
+                photo_guest.pawn, ++photo_guest.serial, *code));
+    }
+
+    std::string_view settle_narrative_note(U::UWorld* world, U::UObject* save, std::string_view code)
+    {
+        auto* instance = object(world, STR("OwningGameInstance"));
+        auto* function = find<U::UFunction>(add_narrative);
+        NarrativeJournal journal;
+        if (!live(instance) || !journal.bind(save)) return "stock_dialogue_journal_unavailable";
+        auto* entry = narrative_parameter(instance, function, journal.schema);
+        if (!entry) return "stock_dialogue_journal_unavailable";
+        const auto previous = journal.copy();
+        PropertyValue arguments{entry->AllocateAndInitializeValue(), {entry}};
+        if (!previous || !arguments || !journal.schema.write(arguments.get(), code, 2))
+            return "stock_dialogue_journal_invalid";
+
+        // Stock appends a section or adds a page and sends the normal journal notice.
+        try
+        {
+            instance->ProcessEvent(function, arguments.get());
+            if (current_photo_host_save(world) == save && journal.bind(save) && journal.capture()) return "applied";
+        }
+        catch (const std::exception&) {}
+        return current_photo_host_save(world) == save && journal.restore(previous)
+            ? "stock_dialogue_journal_unavailable" : "stock_dialogue_journal_unverified";
+    }
+
     enum class DialogueEffect { none, flags, reputation };
 
     DialogueEffect dialogue_callback(U::UFunction* function)
@@ -121,6 +177,17 @@
         for (const auto& receipt : photo_host.dialogue_receipts)
             if (receipt.operation == operation) return receipt.body == body ? receipt.replay : "stock_dialogue_operation_conflict";
 
+        if (body.starts_with("!note|"))
+        {
+            photo_host.dialogue_receipts.push_back({std::string{operation}, std::string{body}});
+            auto& receipt = photo_host.dialogue_receipts.back();
+            receipt.replay = "stock_dialogue_journal_unverified";
+            const auto outcome = settle_narrative_note(host.world, save, body.substr(6));
+            if (outcome != receipt.replay && outcome != "applied") photo_host.dialogue_receipts.pop_back();
+            else if (outcome == "applied") receipt.replay = "already-applied";
+            if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
+            return outcome;
+        }
         const auto request = read_dialogue_effects(body);
         if (!request) return "stock_dialogue_effects_invalid";
         DialogueFlagMap flags;

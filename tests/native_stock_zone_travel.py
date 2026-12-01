@@ -2846,6 +2846,15 @@ STOCK_DIALOGUE_START = "Photo_BrnzQuarry"
 DIALOGUE_FLAG = "DialogueFixture_Heard"
 DIALOGUE_REPUTATION = "Rep_Commune"
 DIALOGUE_REP_DELTA = 9
+DIALOGUE_NOTE_PREFIX = "#Co-op Field Record;Co-op Field Record;"
+DIALOGUE_NOTE_SECTIONS = ("First entry %40 the relay%2C recorded.", "Second entry " + "x" * 1700)
+
+
+def dialogue_page(notes):
+    pages = [note for note in notes if note.startswith(DIALOGUE_NOTE_PREFIX)]
+    if len(pages) == 1 and all(pages[0].count(section) == 1 for section in DIALOGUE_NOTE_SECTIONS):
+        return pages[0]
+    return None
 
 
 def dialogue_reputation(status):
@@ -3286,17 +3295,24 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         def starts_relayed():
             relayed = [row for row in worker_events(client.control, since=turnin_start)
                        if row.get("event") == "native_stock_dialogue_relayed"]
-            if len(relayed) == len(started) + 2:
+            if len(relayed) == len(started) + 4:
                 return relayed
             return None
 
-        flag_receipt, rep_receipt, *activation_receipts = await wait_for(
-            starts_relayed, "the authored flag, reputation and two quest activations", timeout=8)
-        assert flag_receipt["sequence"] == results[0]["sequence"] - 1
+        flag_receipt, first_page, second_page, rep_receipt, *activation_receipts = await wait_for(
+            starts_relayed, "the authored flag, pages, reputation and two quest activations", timeout=8)
+        assert [row["sequence"] for row in (flag_receipt, first_page, second_page)] == list(
+            range(results[0]["sequence"] - 3, results[0]["sequence"]))
         assert rep_receipt["sequence"] == results[-1]["sequence"] + 1
         assert [row["sequence"] for row in activation_receipts] == [rep_receipt["sequence"] + 1, rep_receipt["sequence"] + 2]
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
-        for receipt, body in ((flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"), (rep_receipt, f"!rep|2:{DIALOGUE_REP_DELTA}")):
+        effects = (
+            (flag_receipt, f"!flags|{DIALOGUE_FLAG}:7"),
+            (first_page, "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[0]),
+            (second_page, "!note|" + DIALOGUE_NOTE_PREFIX + DIALOGUE_NOTE_SECTIONS[1]),
+            (rep_receipt, f"!rep|2:{DIALOGUE_REP_DELTA}"),
+        )
+        for receipt, body in effects:
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
             replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
             assert replay[report.result_key]["status"] == "already-applied", replay
@@ -3304,6 +3320,9 @@ async def prove_guest_simmi(shared, fixture, client, identity):
                        "the stock dialogue flag read back from the guest save", timeout=8)
         await wait_for(lambda: dialogue_reputation(client.guest_reputation.applied) == paid["reputation"],
                        "canonical faction reputation projected to the guest", timeout=8)
+        page = await wait_for(lambda: dialogue_page((client.stock_quest_journal.applied or "").split(",")),
+                              "the merged stock journal page verified in the guest save", timeout=8)
+        assert page == paid["page"]
         for result, selection in reversed(list(zip(results, selections, strict=True))):
             turnin = native_stock_quest_journal.DialogueTurnIn(scope, result["sequence"], selection)
             replay = await client.gameplay_action(turnin.action, result["operation_id"], turnin.target)
@@ -3313,6 +3332,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             "followup": followup, "rewards": paid["rewards"], "replayed": True, "lost_receipt_recovered": True,
             "activations": started, "operations": [row["sequence"] for row in (*results, *activation_receipts)],
             "campaign_flag": {DIALOGUE_FLAG: 7}, "faction_reputation": {DIALOGUE_REPUTATION: paid["reputation"]},
+            "merged_narrative": page, "note_replayed": True,
         })
         await message(shared / "b-stock-simmi-dialogue-retired.json", match, timeout=12)
         await fixture.action(73)
@@ -3405,11 +3425,17 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     after_rep = before_rep + DIALOGUE_REP_DELTA
     await wait_for(lambda: dialogue_reputation(host.last_game.get("native-resident-reputation")) == after_rep,
                    "the stock faction reputation adjustment on the host", timeout=8)
+    def narrative():
+        frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
+        return dialogue_page(frame.get("notes", [])) if frame else None
+
+    page = await wait_for(narrative, "one stock journal page containing both guest-authored sections", timeout=8)
     runtime.write_json(shared / "b-stock-simmi-turnin-paid.json", {
-        **identity, "speaker": speaker, "rewards": rewards, "reputation": after_rep,
+        **identity, "speaker": speaker, "rewards": rewards, "reputation": after_rep, "page": page,
     })
     await message(shared / "a-stock-simmi-turnin-proof.json", match, timeout=24)
     assert dialogue_reputation(host.last_game.get("native-resident-reputation")) == after_rep
+    assert narrative() == page
 
     def completed():
         frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])

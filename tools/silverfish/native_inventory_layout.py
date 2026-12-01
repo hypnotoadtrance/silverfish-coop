@@ -163,6 +163,7 @@ class PersonalInput:
     body_key: ClassVar[str]
     affects_health: ClassVar[bool] = False
     affects_quest_journal: ClassVar[bool] = False
+    journal_note: ClassVar[bool] = False
     scope: tuple[str, str, str, str, str]
     sequence: int
     body: str
@@ -438,6 +439,8 @@ class GuestPersonalActions:
                 return True
         if record.affects_health:
             self.health_after = max(self.health_after, proof["health_after"])
+        if record.journal_note:
+            client.stock_quest_journal.expect_note(client, proof["note_revision"])
         client.control.event(f"{record.event}_relayed", sequence=record.sequence, operation_id=operation,
                              status=proof["status"])
         return False

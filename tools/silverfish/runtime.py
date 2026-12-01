@@ -5087,6 +5087,8 @@ class Bridge:
             if self.local_bridge is not None:
                 if index == 4 and action == native_inventory_layout.ACTION:
                     return native_inventory_layout.MAX_STASH_BYTES
+                if index == 4 and action == native_stock_quest_journal.DIALOGUE:
+                    return native_stock_quest_journal.MAX_NOTE_REPORT
                 if index == 6 and action == native_resident_combat.RELOAD:
                     return native_resident_combat.MAX_RELOAD_BODY
             if index == 4 and action == native_resident_consumable.ACTION and self.local_bridge is not None:

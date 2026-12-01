@@ -3,6 +3,8 @@
 #include "stock_board_view.hpp"
 #include "stock_wallet.hpp"
 #include "weather_reflection.hpp"
+#include <Unreal/FText.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
 
 namespace silverfish::stock_door_fixture
 {
@@ -347,6 +349,37 @@ namespace
         return true;
     }
 
+    constexpr auto narrative_test_heading = STR("Co-op Field Record");
+
+    bool stock_simmi_narrative(U::UScriptStruct* schema, void* response)
+    {
+        auto* property = field<U::FArrayProperty>(schema, STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"));
+        auto* item = property ? U::CastField<U::FStructProperty>(property->GetInner()) : nullptr;
+        auto* type = item ? item->GetStruct().Get() : nullptr;
+        auto* header = field<U::FTextProperty>(type, STR("Header_2_F519DEE247621F4BFF89E2BF92B4DE49"));
+        auto* body = field<U::FArrayProperty>(type, STR("Body_6_0085FFB14DEABEFA900A46A1A53AC532"));
+        auto* text = body ? U::CastField<U::FTextProperty>(body->GetInner()) : nullptr;
+        if (!text || !header || type != find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/JournalEntry_Struct.JournalEntry_Struct")) ||
+            text->GetSize() != U::FText::StaticSize() || header->GetSize() != U::FText::StaticSize()) return false;
+        U::FScriptArrayHelper notes(property, property->ContainerPtrToValuePtr<void>(response));
+        const auto set = [](U::FProperty* member, void* slot, const U::TCHAR* content) {
+            const U::FText value{content};
+            alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+            value.CopyBorrowedTo(buffer.data());
+            member->CopyCompleteValue(slot, buffer.data());
+        };
+        const std::wstring extended = std::wstring{STR("Second entry ")} + std::wstring(1700, L'x');
+        for (const auto* content : {STR("First entry @ the relay, recorded."), extended.c_str()})
+        {
+            auto* row = notes.GetRawPtr(notes.AddValues(1));
+            U::FScriptArrayHelper paragraphs(body, body->ContainerPtrToValuePtr<void>(row));
+            set(header, header->ContainerPtrToValuePtr<void>(row), narrative_test_heading);
+            set(text, paragraphs.GetRawPtr(paragraphs.AddValues(1)), narrative_test_heading);
+            set(text, paragraphs.GetRawPtr(paragraphs.AddValues(1)), content);
+        }
+        return true;
+    }
+
     std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
     {
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
@@ -385,7 +418,8 @@ namespace
         }
         if (redeem)
         {
-            if (!stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
+            if (!stock_simmi_narrative(schema, prepared.get()) ||
+                !stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
                     STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
                     U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
                 !stock_simmi_effect<U::FByteProperty>(schema, prepared.get(),

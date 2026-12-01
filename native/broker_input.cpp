@@ -589,13 +589,9 @@ namespace silverfish::native_broker_input
         if (starts.Num() < 0 || starts.Num() > quest_limit || returns.Num() < 0 || returns.Num() > quest_limit ||
             (!starts.Num() && !returns.Num())) return effects;
 
-        for (const auto* name : {STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"),
-                STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
-        {
-            auto* entries = field<U::FArrayProperty>(schema, name);
-            if (!entries || U::FScriptArrayHelper(entries, entries->ContainerPtrToValuePtr<void>(data)).Num() != 0)
-                return effects;
-        }
+        auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
+        if (!pings || U::FScriptArrayHelper(pings, pings->ContainerPtrToValuePtr<void>(data)).Num() != 0)
+            return effects;
 
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
         auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));

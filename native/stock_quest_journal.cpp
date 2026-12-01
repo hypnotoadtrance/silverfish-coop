@@ -231,6 +231,7 @@ namespace
         std::string visit, map;
         std::vector<Row> rows;
         std::vector<journal::DialogueFlag> flags;
+        std::vector<std::string> notes;
     };
 
     ProjectionState last;
@@ -392,6 +393,7 @@ namespace
         return seat && current_save(world, seat->pawn, seat->controller, seat->save) ? seat->save : nullptr;
     }
 
+#include "stock_narrative_journal.inc"
 #include "stock_quest_campaign_flags.inc"
 #include "stock_quest_photo.inc"
 
@@ -536,7 +538,8 @@ namespace
     journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
         std::span<const std::string_view> rows)
     {
-        if (rows.size() > journal::row_limit + journal::dialogue_flag_limit || !silverfish::world_path::package(map))
+        if (rows.size() > journal::row_limit + journal::dialogue_flag_limit + journal::note_limit ||
+            !silverfish::world_path::package(map))
             return {"native_quest_journal_invalid_payload"};
         auto* save = guest_save(world, visit, map);
         QuestMap quests;
@@ -551,8 +554,18 @@ namespace
         std::size_t runtime_bytes{};
         std::size_t quest_count{};
         std::vector<journal::DialogueFlag> flags;
+        std::vector<std::string> notes;
+        std::size_t note_bytes{};
         for (const auto text : rows)
         {
+            if (text.starts_with('#'))
+            {
+                note_bytes += text.size();
+                if (notes.size() == journal::note_limit || note_bytes > journal::note_body_limit)
+                    return {"native_quest_journal_invalid_payload"};
+                notes.emplace_back(text);
+                continue;
+            }
             if (text.starts_with('!'))
             {
                 auto flag = parse_dialogue_flag(text.substr(1), '|', true);
@@ -625,7 +638,17 @@ namespace
             quests.write_display(display, entry.definition, entry.row.step, entry.row.final);
             expected.push_back(entry.row);
         }
-        ProjectionState next{world, save, std::string{visit}, std::string{map}, std::move(expected), std::move(flags)};
+        const bool preserve_notes = notes.size() == 1 && notes.front() == unavailable_notes;
+        NarrativeJournal pages;
+        PropertyValue staged_pages{nullptr, {nullptr}};
+        if (!preserve_notes)
+        {
+            if (!pages.bind(save)) return {"native_quest_journal_note_schema_unavailable"};
+            staged_pages = pages.stage(notes);
+            if (!staged_pages) return {"native_quest_journal_invalid_notes"};
+        }
+        ProjectionState next{world, save, std::string{visit}, std::string{map},
+            std::move(expected), std::move(flags), std::move(notes)};
         if (guest_save(world, visit, map) != save) return {"native_quest_journal_scope_unavailable"};
         if (!quests.entries.map->Identical(current, replacement))
         {
@@ -662,8 +685,11 @@ namespace
             if (!replacement_flags || !projected_flags.commit(replacement_flags))
                 return {"native_quest_journal_flag_readback_mismatch"};
         }
+        if (staged_pages && (guest_save(world, visit, map) != save || !pages.apply(staged_pages)))
+            return {"native_quest_journal_note_readback_mismatch"};
         last = std::move(next);
-        return {last.rows.size() == quest_count ? "applied" : "partial", last.rows.size() + last.flags.size()};
+        return {last.rows.size() == quest_count ? "applied" : "partial",
+            last.rows.size() + last.flags.size() + last.notes.size()};
     }
 }
 
@@ -917,10 +943,14 @@ std::string journal::canonical_rows(const census::Snapshot& host)
         if (!rows) return {};
         DialogueFlagMap flags;
         const auto shared = flags.bind(save) ? flags.known() : std::nullopt;
+        NarrativeJournal pages;
+        const auto notes = pages.bind(save) ? pages.capture().value_or(std::vector<std::string>{std::string{unavailable_notes}})
+                                          : std::vector<std::string>{std::string{unavailable_notes}};
         if (!shared) return {};
-        auto result = std::format("native-stock-quest-journal\t{}\n", rows->size() + shared->size());
+        auto result = std::format("native-stock-quest-journal\t{}\n", rows->size() + shared->size() + notes.size());
         append_rows(result, *rows);
         append_dialogue_flags(result, *shared);
+        append_narrative_notes(result, notes);
         return result;
     }
     catch (const std::exception&) { return {}; }
@@ -953,10 +983,14 @@ std::string journal::guest_rows(U::UWorld* world)
         }
         DialogueFlagMap flags;
         if (!last.flags.empty() && (!flags.bind(save) || !flags.matches(last.flags))) return {};
+        NarrativeJournal pages;
+        if ((last.notes.size() != 1 || last.notes.front() != unavailable_notes) &&
+            (!pages.bind(save) || pages.capture() != std::optional{last.notes})) return {};
         auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n",
-            last.visit, last.rows.size() + last.flags.size());
+            last.visit, last.rows.size() + last.flags.size() + last.notes.size());
         append_rows(result, last.rows);
         append_dialogue_flags(result, last.flags);
+        append_narrative_notes(result, last.notes);
         return result;
     }
     catch (const std::exception&) { return {}; }

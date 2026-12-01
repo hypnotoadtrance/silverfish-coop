@@ -10225,7 +10225,8 @@ class Client:
                 self.last_game = await self.wire_board.sync(
                     self.last_game, epoch, current, self.gameplay_action, visit=self.zone_epoch,
                 )
-                if current and self.last_game.get("native_resident_guest_status"):
+                notes_pending = any(record.journal_note for record in self.guest_personal_actions.pending)
+                if current and self.last_game.get("native_resident_guest_status") and not notes_pending:
                     await self.stock_quest_journal.refresh(self)
             if self.dialogue_view:
                 current = active and not self.stopping and self.host_session and self.zone_epoch and time.monotonic() - self.gameplay_seen < 2
