@@ -1418,7 +1418,7 @@ async def stock_trunk_view(fixture, leaf, *, vehicle=True):
             "collision": int(collision), "rotation": rotation}
 
 
-async def prove_stock_container(shared, fixture, worker, profile, identity, side, leaf, opener):
+async def prove_stock_container(shared, fixture, worker, profile, identity, side, leaf, opener, *, host_guest_pawn=None):
     stem = f"stock-container-{leaf}"
     before_files = fingerprint(profile)
     if leaf.startswith("LootLocker_Small_BP_C_"):
@@ -1434,7 +1434,8 @@ async def prove_stock_container(shared, fixture, worker, profile, identity, side
     try:
         if side == "b":
             stage_attempted = True
-            raw = (await fixture.action(9, f"trunk-stage|{leaf}|{identity['pawn']}")).decode("ascii").split("\t")
+            assert host_guest_pawn is not None
+            raw = (await fixture.action(9, f"trunk-stage|{leaf}|{host_guest_pawn}")).decode("ascii").split("\t")
             assert len(raw) == 7 and raw[0] == "stock-trunk-staged", raw
             staged = True
             runtime.write_json(shared / f"b-{stem}-stage.json", {**identity, "position": list(map(float, raw[1:4]))})

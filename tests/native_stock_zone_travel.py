@@ -854,7 +854,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         raise frame_error
 
 
-async def prove_stock_authored_containers(shared, fixture, worker, profile, identity, side):
+async def prove_stock_authored_containers(shared, fixture, worker, profile, identity, side, *, host_guest_pawn=None):
     from ._native_stock_crate_live_fixture import prove_stock_container
     from ._native_stock_door_live_fixture import run_optional
 
@@ -863,7 +863,8 @@ async def prove_stock_authored_containers(shared, fixture, worker, profile, iden
                                ("LootLocker_Small_BP_C_3", "b", "host-unlocked-locker"),
                                ("Loot_Dumpster_BP_C_3", "a", "guest-dumpster")):
         await run_optional(shared, identity, side, prove_stock_container(
-            shared, fixture, worker, profile, identity, side, leaf, opener), name=name, timeout=56)
+            shared, fixture, worker, profile, identity, side, leaf, opener, host_guest_pawn=host_guest_pawn),
+            name=name, timeout=56)
 
 
 async def prove_stock_jammer_projection(shared, fixture, worker, identity, side):
@@ -4965,7 +4966,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b", prove_stock_jammer_projection(shared, fixture, host, guest, "b"),
                                name="jammer", timeout=42)
         if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
-            await prove_stock_authored_containers(shared, fixture, host, engine.profile, guest, "b")
+            await prove_stock_authored_containers(shared, fixture, host, engine.profile, guest, "b", host_guest_pawn=pawn)
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
