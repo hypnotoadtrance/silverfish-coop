@@ -3202,7 +3202,9 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     finally:
         failure = sys.exception()
         effect = (await fixture.action(94, "rest-observe")).decode("ascii").split("\t")
-        runtime.write_json(shared / "a-stock-host-prop-rest-notice.json", {**identity, "witness": effect})
+        runtime.write_json(shared / "a-stock-host-prop-rest-notice.json", {
+            **identity, "mode": "stock-notify", "witness": effect,
+        })
         if failure is not None:
             try:
                 before = await stock_host_prop_fixture(fixture, 94)
@@ -3221,7 +3223,8 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
                 failure.add_note(f"Could not diagnose the guest's resting prop: {capture_error!r}")
     assert effect[0] == "stock-host-prop-rest-observed" and int(effect[1]) > 0, effect
     assert settled_unheld["network"]["sleeping"] and settled_unheld["network"]["awake"] == 0, settled_unheld
-    # Let the initial checks expire and wake only the guest's aligned body.
+    # Stock replication handles the impulse. Wake only the aligned guest body
+    # after the initial checks expire to exercise the fallback on its own.
     await asyncio.sleep(2.25)
     assert await fixture.action(94, "rest-wake") == b"stock-host-prop-woke"
     started = time.monotonic()

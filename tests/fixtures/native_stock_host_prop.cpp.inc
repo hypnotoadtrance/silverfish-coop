@@ -120,7 +120,7 @@ namespace
     {
         U::FWeakObjectPtr world, actor, function;
         Clock::time_point expires{};
-        unsigned omitted{};
+        unsigned sleeping_updates{};
     } host_prop_rest_notice;
 
     std::string stock_host_prop_rest_probe(U::UWorld* world, U::AActor* actor, bool arm)
@@ -129,7 +129,7 @@ namespace
         if (!arm)
         {
             if (probe.world.Get() != world || probe.actor.Get() != actor) return "stock_host_prop_fixture_rest_scope";
-            const auto count = probe.omitted;
+            const auto count = probe.sleeping_updates;
             probe = {};
             return std::format("stock-host-prop-rest-observed\t{}", count);
         }
@@ -146,9 +146,8 @@ namespace
                 auto* asleep = type ? U::CastField<U::FBoolProperty>(
                     type->GetPropertyByNameInChain(STR("bSimulatedPhysicSleep"))) : nullptr;
                 if (!asleep || !asleep->GetPropertyValueInContainer(movement->ContainerPtrToValuePtr<void>(context))) return;
-                iteration.PreventOriginalFunctionCall();
-                if (iteration.OriginalFunctionCallPrevented()) ++trial.omitted;
-            }, {false, false, STR("SilverfishCoopPrivate"), STR("Isolate placed prop physics readback")});
+                ++trial.sleeping_updates;
+            }, {false, false, STR("SilverfishCoopPrivate"), STR("Observe stock placed prop sleep notifications")});
         if (hook == Hooks::ERROR_ID) return "stock_host_prop_fixture_rest_hook";
         probe = {world, actor, function, Clock::now() + std::chrono::seconds{25}};
         return "stock-host-prop-rest-armed";
