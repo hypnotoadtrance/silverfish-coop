@@ -94,7 +94,7 @@ namespace
     {
         U::FWeakObjectPtr actor;
         std::optional<RestingPose> latest;
-        Clock::time_point next_check{}, check_until{};
+        Clock::time_point next_check{};
         unsigned checks{};
     };
     struct GuestPlacedProps
@@ -106,7 +106,7 @@ namespace
     constexpr std::size_t guest_placed_per_observation = 8;
     constexpr unsigned resting_pose_checks = 5;
     constexpr auto resting_pose_check_period = std::chrono::milliseconds{250};
-    constexpr auto resting_pose_check_window = std::chrono::seconds{2};
+    constexpr auto settled_pose_check_period = std::chrono::seconds{2};
     constexpr auto guest_placed_budget = std::chrono::microseconds{750};
 
     struct RuntimeReferences
@@ -486,21 +486,15 @@ namespace
             entry.latest = pose;
             entry.checks = pose ? resting_pose_checks : 0;
             entry.next_check = now;
-            entry.check_until = now + resting_pose_check_window;
         }
-        if (!entry.checks || !pose || now >= entry.check_until) return;
+        if (!pose || now < entry.next_check) return;
+        // Once the initial correction has had time to settle, keep checking
+        // slowly. Physics or a late movement update can wake an aligned body
+        // without changing its received sleeping pose.
+        entry.next_check = now + (entry.checks ? resting_pose_check_period : settled_pose_check_period);
         auto* root = prop_root(actor, world, false);
-        if (!unheld_replica(viewer, actor, root))
-        {
-            // A new authoritative pose is required after local or remote custody ends.
-            entry.checks = 0;
-            return;
-        }
-        if (now < entry.next_check) return;
-        // Pending physics work can displace the first correction. Pace the follow-up across
-        // multiple physics updates while the received sleeping pose remains current.
-        entry.next_check = now + resting_pose_check_period;
-        --entry.checks;
+        if (!unheld_replica(viewer, actor, root)) return;
+        if (entry.checks) --entry.checks;
         (void)apply_resting_pose(actor, root, *pose);
     }
 }
@@ -549,7 +543,9 @@ namespace silverfish::native_stock_prop_motion
         {
             const auto candidate = index.pending.front();
             index.pending.pop_front();
-            if (prop_root(candidate.Get(), snapshot.world, false)) guest_placed.bodies.push_back({candidate});
+            // Loaded actors can gain their replica role after the host opens
+            // their channels. Requalify the role and root before any correction.
+            if (live(candidate.Get())) guest_placed.bodies.push_back({candidate});
             if (Clock::now() >= cutoff) break;
         }
         const auto count = std::min(guest_placed.bodies.size(), guest_placed_per_observation);
