@@ -3604,6 +3604,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", sample_crossroads_transport(shared, fixture, client, identity, "a"),
                                name="crossroads-transport", timeout=CROSSROADS_TIMING_TIMEOUT)
+        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+            from ._native_stock_party_proof_fixture import prove_guest_crossroads_fall
+
+            await run_optional(shared, identity, "a", prove_guest_crossroads_fall(shared, fixture, client, identity),
+                               name="crossroads-fall", timeout=60)
         if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
@@ -3668,12 +3674,6 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="guest-prop")
             await run_optional(shared, identity, "a", prove_guest_stock_ladder(shared, fixture, client, identity),
                                name="ladder", timeout=55)
-        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
-            from ._native_stock_door_live_fixture import run_optional
-            from ._native_stock_party_proof_fixture import prove_guest_crossroads_fall
-
-            await run_optional(shared, identity, "a", prove_guest_crossroads_fall(shared, fixture, client, identity),
-                               name="crossroads-fall", timeout=60)
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
@@ -4352,6 +4352,14 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await run_optional(shared, guest, "b", sample_crossroads_transport(shared, fixture, host, guest, "b"),
                                name="crossroads-transport", timeout=CROSSROADS_TIMING_TIMEOUT)
+        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+            from ._native_stock_party_proof_fixture import prove_host_crossroads_fall
+
+            await run_optional(shared, guest, "b",
+                               prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint,
+                                                          host_scope=identity["scope"]),
+                               name="crossroads-fall", timeout=60)
         if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
@@ -4421,14 +4429,6 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="guest-prop")
             await run_optional(shared, guest, "b", prove_host_stock_ladder(shared, fixture, engine, guest, pawn, checkpoint),
                                name="ladder", timeout=55)
-        if index == 1 and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
-            from ._native_stock_door_live_fixture import run_optional
-            from ._native_stock_party_proof_fixture import prove_host_crossroads_fall
-
-            await run_optional(shared, guest, "b",
-                               prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint,
-                                                          host_scope=identity["scope"]),
-                               name="crossroads-fall", timeout=60)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
