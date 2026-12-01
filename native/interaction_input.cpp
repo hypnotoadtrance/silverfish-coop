@@ -16,6 +16,7 @@
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
 #include "stock_power.hpp"
+#include "stock_footsteps.hpp"
 #include "stock_prop_motion.hpp"
 #include "subway_valve.hpp"
 #include "weather_reflection.hpp"
@@ -281,6 +282,7 @@ namespace
         std::string_view broker_offer;
         bool host_crate{}, host_crate_published{}, host_vehicle_pry{}, guest_vehicle_pry{};
         bool nearby_pickup{};
+        std::uint64_t revive_injury{};
     };
 
     struct ResidentInteraction
@@ -303,6 +305,9 @@ namespace
         std::size_t peers_count{};
         std::size_t first{}, count{}, event_depth{};
         Receipt event_press;
+        Unreal::FWeakObjectPtr revive_target;
+        Clock::time_point revive_started{};
+        std::uint64_t revive_injury{};
         bool event_stock_interact{};
     };
 
@@ -547,7 +552,7 @@ namespace
         next.generation = generation.load(std::memory_order_acquire);
         next.started = bind_wrapper(pawn_type, action, started_path, 2);
         if (!next.started.function.Get()) return "stock_interact_started_schema_unavailable";
-        if (fixture_enabled()) next.completed = bind_wrapper(pawn_type, action, completed_path, 16);
+        next.completed = bind_wrapper(pawn_type, action, completed_path, 16);
         return live_scope(next) ? std::string_view{} : "stock_interact_net_role_unavailable";
     }
 
@@ -1668,36 +1673,82 @@ namespace
         auto* component = object_field(pawn, STR("InteractionTarget_Component"));
         auto* focus = live(component) ? reflected::owner(component) : nullptr;
         if (live(component) && !focus) return nullptr;
+        auto* look = object_field(pawn, STR("ActorBeingLookedAt"));
+        auto* world = Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get());
+        using silverfish::native_resident_party_view::observed_casualty;
         const auto candidates = std::span{resident.peers}.first(resident.peers_count);
-        const auto candidate = std::ranges::find_if(candidates, [&](const auto& other) {
-            auto* peer = other.Get();
-            return (!focus || focus == peer) && resident_revive_in_reach(pawn, peer);
-        });
-        if (candidate == candidates.end()) return nullptr;
-
         auto* widget = object_field(pawn, STR("WidgetInteraction"));
         if (reflected::read_bool(widget, STR("/Script/UMG.WidgetInteractionComponent:IsOverInteractableWidget")) != false)
             return nullptr;
-        // The stock fallback can still grab a physics object when no stock interaction component exists.
-        auto* look = object_field(pawn, STR("ActorBeingLookedAt"));
-        auto* root = object_field(look, STR("RootComponent"));
-        if (!focus && live(root) && look != candidate->Get())
+        const auto eligible = [&](Unreal::UObject* peer) {
+            return resident_revive_in_reach(pawn, peer) &&
+                observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(peer));
+        };
+        if (auto* exact = focus ? focus : look; exact &&
+            std::ranges::any_of(candidates, [exact](const auto& peer) { return peer.Get() == exact; }))
+            return eligible(exact) ? exact : nullptr;
+        if (focus) return nullptr;
+
+        // Some stock player capsules do not block the interaction ray. Use the
+        // same camera and stop at the obstruction reported by the stock trace.
+        using Vector = Unreal::FVector;
+        auto* camera = object_field(pawn, STR("Camera"));
+        if (!live(camera) || reflected::owner(camera) != pawn) return nullptr;
+        reflected::Call view{camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(Vector)};
+        reflected::Call facing{camera, STR("/Script/Engine.SceneComponent:GetForwardVector"), 1, sizeof(Vector)};
+        constexpr auto vector_type = STR("/Script/CoreUObject.Vector");
+        if (!view.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type) ||
+            !facing.structure(STR("ReturnValue"), 0, sizeof(Vector), vector_type)) return nullptr;
+        view.invoke(camera);
+        facing.invoke(camera);
+        Vector eye, forward;
+        std::memcpy(&eye, view.data.data(), sizeof(Vector));
+        std::memcpy(&forward, facing.data.data(), sizeof(Vector));
+        double limit = 250.;
+        if (live(look))
         {
-            auto* looked_distance = field<Unreal::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
-            auto* interaction_range = field<Unreal::FDoubleProperty>(pawn, STR("InteractionRange"));
-            if (!looked_distance || !interaction_range) return nullptr;
-            const auto distance = looked_distance->GetPropertyValueInContainer(pawn);
-            const auto range = interaction_range->GetPropertyValueInContainer(pawn);
-            if (!std::isfinite(distance) || !std::isfinite(range)) return nullptr;
-            if (distance >= range) return candidate->Get();
-            reflected::Call physics{root, STR("/Script/Engine.SceneComponent:IsSimulatingPhysics"), 2, 9};
-            auto* bone = physics.param<Unreal::FNameProperty>(STR("BoneName"), 0, sizeof(Unreal::FName));
-            auto* simulating = physics.param<Unreal::FBoolProperty>(STR("ReturnValue"), 8, 1, true);
-            if (!bone || !simulating) return nullptr;
-            physics.invoke(root);
-            if (simulating->GetPropertyValueInContainer(physics.data.data())) return nullptr;
+            auto* depth = field<Unreal::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
+            if (!depth) return nullptr;
+            const auto obstruction = depth->GetPropertyValueInContainer(pawn);
+            if (!std::isfinite(obstruction) || obstruction <= 0) return nullptr;
+            limit = std::min(limit, obstruction);
         }
-        return candidate->Get();
+        double best = .965925826; // 15 degrees from the camera's aim.
+        Unreal::UObject* selected{};
+        for (const auto& entry : candidates)
+        {
+            auto* peer = entry.Get();
+            if (!eligible(peer)) continue;
+            const auto point = static_cast<Unreal::AActor*>(peer)->K2_GetActorLocation();
+            const Vector delta{point.X() - eye.X(), point.Y() - eye.Y(), point.Z() + 18. - eye.Z()};
+            const double depth = delta.X() * forward.X() + delta.Y() * forward.Y() + delta.Z() * forward.Z();
+            const double cosine = depth / std::hypot(delta.X(), delta.Y(), delta.Z());
+            if (depth <= limit && cosine > best)
+            {
+                best = cosine;
+                selected = peer;
+            }
+        }
+        return selected;
+    }
+
+    void cancel_revive_hold()
+    {
+        if (resident.revive_started == Clock::time_point{}) return;
+        resident.revive_target.Reset();
+        resident.revive_started = {};
+        resident.revive_injury = 0;
+        silverfish::native_resident_party_view::clear_revive_progress();
+    }
+
+    void cancel_revive_on_release(Unreal::UObject* pawn, Unreal::UFunction* function, const void* parameters)
+    {
+        const auto& binding = resident.binding;
+        if (resident.revive_started != Clock::time_point{} && parameters && function &&
+            pawn == binding.pawn.Get() && function == binding.completed.function.Get() &&
+            binding.completed.source->GetObjectPropertyValue(
+                binding.completed.source->ContainerPtrToValuePtr<void>(parameters)) == binding.action.Get())
+            cancel_revive_hold();
     }
 
     void discard_resident_press()
@@ -1715,6 +1766,44 @@ namespace
                 resident_revive_in_reach(resident.binding.pawn.Get(), press.revive_peer.Get()))) break;
             discard_resident_press();
         }
+    }
+
+    void advance_revive_hold(Clock::time_point now)
+    {
+        if (resident.revive_started == Clock::time_point{}) return;
+        namespace party = silverfish::native_resident_party_view;
+        auto* pawn = resident.binding.pawn.Get();
+        auto* world = Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get());
+        auto* casualty = resident.revive_target.Get();
+        auto* held = field<Unreal::FBoolProperty>(pawn, STR("Holding_Interact"));
+        if (now >= resident.binding.expires || !live_scope(resident.binding) || !resident_visit_matches() ||
+            !standing(pawn) || party::downed(world, Unreal::Cast<Unreal::AActor>(pawn)) ||
+            !held || !held->GetPropertyValueInContainer(pawn) || !casualty || resident_revive_peer(pawn) != casualty ||
+            party::observed_casualty(world, Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(casualty)) !=
+                resident.revive_injury)
+        {
+            cancel_revive_hold();
+            return;
+        }
+        constexpr double seconds = 5.;
+        const auto elapsed = std::chrono::duration<double>(now - resident.revive_started).count();
+        if (elapsed < seconds)
+        {
+            party::show_revive_progress(world, Unreal::Cast<Unreal::AActor>(pawn),
+                Unreal::Cast<Unreal::AActor>(casualty), elapsed / seconds);
+            return;
+        }
+        prune_resident_presses(now);
+        if (resident.count == pending_limit) return;
+        if (resident_sequence != max_sequence)
+        {
+            auto& complete = resident.receipts[(resident.first + resident.count) % pending_limit];
+            complete = {
+                ++resident_sequence, now + receipt_lifetime, {}, {}, casualty};
+            complete.revive_injury = resident.revive_injury;
+            ++resident.count;
+        }
+        cancel_revive_hold();
     }
 
     Receipt* pending_loose_pickup(Unreal::UObject* component)
@@ -2001,6 +2090,7 @@ namespace
     {
         if (silverfish::native_resident_party_view::downed(Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()),
             Unreal::Cast<Unreal::AActor>(pawn))) return {};
+        if (auto* casualty = resident_revive_peer(pawn)) return {0, {}, {}, {}, casualty};
         namespace power = silverfish::native_stock_power;
         if (resident.binding.host)
         {
@@ -2008,14 +2098,14 @@ namespace
             auto* component = focus.Get();
             if (component && silverfish::native_guest_drop_projection::owns_actor(component->GetOuterPrivate()))
                 return {0, {}, focus};
-            return {0, {}, {}, {}, resident_revive_peer(pawn)};
+            return {};
         }
         const auto seat = resident_power_seat(pawn);
         auto focus = pressed_focus(pawn, false);
         if (!focus.Get())
             focus = power::lantern_focus(seat, object_field(pawn, STR("ActorBeingLookedAt")));
         if (focus.Get()) return {0, {}, focus, power::capture_press(seat, focus.Get())};
-        return {0, {}, {}, {}, resident_revive_peer(pawn)};
+        return {};
     }
 
     void record_resident(Iteration& iteration, Unreal::UObject* pawn, const void* parameters, Receipt press)
@@ -2024,6 +2114,17 @@ namespace
         if (press.revive_peer.Get() && live(object_field(pawn, STR("HeldObject")))) press.revive_peer.Reset();
         if ((!live(press.focus.Get()) && !live(press.revive_peer.Get())) || resident_sequence == max_sequence ||
             !valid_press(iteration, resident.binding, pawn, parameters, now) || !resident_visit_matches()) return;
+        if (auto* casualty = press.revive_peer.Get())
+        {
+            namespace party = silverfish::native_resident_party_view;
+            const auto injury = party::observed_casualty(Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()),
+                Unreal::Cast<Unreal::AActor>(pawn), Unreal::Cast<Unreal::AActor>(casualty));
+            if (!injury) return;
+            resident.revive_target = casualty;
+            resident.revive_started = now;
+            resident.revive_injury = injury;
+            return;
+        }
         prune_resident_presses(now);
         if (resident.count == pending_limit) return;
         press.sequence = ++resident_sequence;
@@ -2099,6 +2200,7 @@ namespace
     void event_pre(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        cancel_revive_on_release(pawn, function, parameters);
         if (resident.binding.generation && exact_dispatch(pawn, function, resident.binding))
         {
             if (resident.event_depth++ == 0)
@@ -2180,6 +2282,7 @@ namespace
         // ProcessEvent owns its whole synchronous dispatch, including the VM.
         // Script-to-script invocations can reach the wrapper without ProcessEvent.
         if (!available() || frame.Object() != pawn) return;
+        cancel_revive_on_release(pawn, frame.Node(), frame.Locals());
         if (resident.binding.generation && exact_dispatch(pawn, frame.Node(), resident.binding))
         {
             if (!resident.event_depth && action_source_matches(resident.binding, frame.Locals()))
@@ -4084,8 +4187,10 @@ namespace silverfish::native_interaction_input
 
     std::optional<ResidentPress> peek_resident_interaction(std::uint64_t inspected_sequence)
     {
-        if (!available() || !resident.count || resident.receipts[resident.first].sequence == inspected_sequence) return {};
+        if (!available()) return {};
         const auto now = Clock::now();
+        advance_revive_hold(now);
+        if (!resident.count || resident.receipts[resident.first].sequence == inspected_sequence) return {};
         auto* pawn = resident.binding.pawn.Get();
         if (now >= resident.binding.expires || !live_scope(resident.binding) ||
             !standing(pawn) || !resident_visit_matches())
@@ -4096,9 +4201,12 @@ namespace silverfish::native_interaction_input
         prune_resident_presses(now);
         if (!resident.count) return {};
         const auto& press = resident.receipts[resident.first];
-        return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, press.revive_peer.Get() != nullptr,
+        const auto casualty = Unreal::Cast<Unreal::AActor>(press.revive_peer.Get());
+        const auto revive = casualty ? silverfish::native_stock_footsteps::player_id(
+            Unreal::Cast<Unreal::UWorld>(resident.binding.world.Get()), casualty) : std::nullopt;
+        return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, revive,
             press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published,
-            press.host_vehicle_pry, press.guest_vehicle_pry, press.nearby_pickup};
+            press.host_vehicle_pry, press.guest_vehicle_pry, press.nearby_pickup, press.revive_injury};
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)
@@ -4256,7 +4364,11 @@ namespace silverfish::native_interaction_input
     void clear_resident_interaction()
     {
         release_resident_prop_movement();
-        if (Unreal::IsInGameThreadRaw()) resident = {};
+        if (Unreal::IsInGameThreadRaw())
+        {
+            cancel_revive_hold();
+            resident = {};
+        }
     }
 
     bool has_current_host_press(Unreal::UObject* pawn)

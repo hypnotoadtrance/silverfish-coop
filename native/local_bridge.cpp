@@ -3031,7 +3031,7 @@ namespace
         const auto press = door_input::peek_resident_interaction(resident_early_stock_checked);
         if (!press) return;
         resident_early_stock_checked = press->sequence;
-        if (!silverfish::weather_reflection::live(press->component) || press->desired_power || press->revive_candidate ||
+        if (!silverfish::weather_reflection::live(press->component) || press->desired_power || press->revive_player ||
             press->broker_station || !press->broker_offer.empty() || press->pawn != resident_doors.pawn.Get()) return;
         auto* world = RC::Unreal::Cast<RC::Unreal::UWorld>(resident_doors.world.Get());
         auto* save = resident_doors.save.Get();
@@ -3198,11 +3198,13 @@ namespace
                 auto event = shop_view::begin(seat.world, seat.pawn, shop, visit.visit);
                 if (!event.empty()) shop_event = std::move(event);
             }
-            else if (inventory_ready && resident_party_enabled() && press->revive_candidate)
+            else if (inventory_ready && resident_party_enabled() && press->revive_player)
             {
                 std::string row{"native-resident-party-revive-input\t"};
                 row.append(visit.map).append("\t").append(visit.scope).append("\t").append(visit.visit).append("\t")
-                    .append(std::to_string(press->sequence)).append("\t").append(pawn).push_back('\n');
+                    .append(std::to_string(press->sequence)).append("\t").append(pawn).append("\t")
+                    .append(std::to_string(*press->revive_player)).append("\t")
+                    .append(std::to_string(press->revive_injury)).push_back('\n');
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
             }
             else if (auto intent = door::from_press(seat, press->component))
@@ -3509,6 +3511,7 @@ namespace
                 }
                 std::string board_event, shop_event;
                 resident_ladder::observe_guest(connection, *visit);
+                if (stock_visit && resident_party_enabled()) party_view::observe_markers(connection, {}, visit->visit);
                 publish_resident_stock_presses(seat, connection, *visit, board_event, shop_event);
                 if (stock_visit)
                     silverfish::native_resident_sewer::publish_input(connection, visit->session, visit->visit,
@@ -3531,7 +3534,6 @@ namespace
                         frame.append("native-resident-party-guest\t1\nnative-resident-wipe\t1\n");
                         const std::array admitted{pawn.actor};
                         party_view::maintain(connection.world, admitted);
-                        party_view::observe_markers(connection, {}, visit->visit);
                     }
                 }
                 append_resident_board_menu(frame, connection, visit->visit, std::move(board_event));
@@ -8715,16 +8717,18 @@ namespace
                 row.append(host.scope).append("\t").append(host.map).append("\t").append(local.name).push_back('\t');
                 if (!publish_placed_pickup_press(connection.world, *press, std::move(row))) break;
             }
-            else if (projected && !press->revive_candidate)
+            else if (projected && !press->revive_player)
             {
                 if (const auto pickup = world_loot::resident_pickup(seat, *press))
                     if (!publish_resident_drop_pickup(*pickup, pickup_prefix)) break;
             }
-            else if (press->revive_candidate && !party_visit.empty())
+            else if (press->revive_player && !party_visit.empty())
             {
                 std::string row{"native-resident-party-revive-input\t"};
                 row.append(host.map).append("\t").append(host.scope).append("\t").append(party_visit).append("\t")
-                    .append(std::to_string(press->sequence)).append("\t").append(local.name).push_back('\n');
+                    .append(std::to_string(press->sequence)).append("\t").append(local.name).append("\t")
+                    .append(std::to_string(*press->revive_player)).append("\t")
+                    .append(std::to_string(press->revive_injury)).push_back('\n');
                 if (!silverfish::local_bridge::queue_input(std::move(row))) break;
             }
             if (!door_input::consume_resident_interaction(press->sequence)) break;
@@ -9040,7 +9044,7 @@ namespace
             return "native_party_fatal_scope_unavailable";
         if (prior == resident_party_projections.end() && resident_party_projections.size() >= observation::host_roster_limit + 1)
             return "native_party_projection_capacity";
-        const auto outcome = party_view::project(target, state, health);
+        const auto outcome = party_view::project(target, state, health, sequence);
         if (!outcome.view || outcome.view->state != state)
             return outcome.reason.empty() ? "native_party_projection_unverified" : outcome.reason;
         if (visit && state == party_view::State::standing &&
@@ -9072,7 +9076,7 @@ namespace
         {
             const auto target = resident_party_guest_target(world, fields[2], fields[3], fields[4], fields[5], fields[6]);
             if (!resident_party_enabled() || !target) return respond("native_party_marker_scope_unavailable");
-            std::array<int, party_view::marker_limit> players{};
+            std::array<party_view::Casualty, party_view::marker_limit> players{};
             std::size_t count{};
             auto ids = fields[7];
             if (ids != "-")
@@ -9080,12 +9084,17 @@ namespace
                 for (;;)
                 {
                     const auto delimiter = ids.find(',');
-                    const auto value = title_number<int>(ids.substr(0, delimiter));
+                    const auto pair = ids.substr(0, delimiter);
+                    const auto colon = pair.find(':');
+                    const auto player = title_number<int>(pair.substr(0, colon));
+                    const auto injury = colon == pair.npos ? std::nullopt :
+                        title_number<std::uint64_t>(pair.substr(colon + 1));
                     const auto existing = std::span{players}.first(count);
-                    if (!value || *value < 0 || count == players.size() ||
-                        std::ranges::find(existing, *value) != existing.end())
+                    if (!player || *player < 0 || !injury || !*injury || *injury >= (1ULL << 53) ||
+                        count == players.size() ||
+                        std::ranges::find(existing, *player, &party_view::Casualty::player) != existing.end())
                         return respond("native_party_marker_arguments");
-                    players[count++] = *value;
+                    players[count++] = {*player, *injury};
                     if (delimiter == ids.npos) break;
                     ids.remove_prefix(delimiter + 1);
                 }

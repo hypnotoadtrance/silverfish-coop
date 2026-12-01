@@ -3029,8 +3029,12 @@ class Host:
         if self.resident_native_host and action == native_resident_party.REVIVE:
             if set(request) != {"action", "operation_id", "target"}:
                 return {"ok": False, "error": "native_resident_party_invalid_request"}
+            requested = request["target"]
+            target = requested.split("@") if isinstance(requested, str) else ()
+            if len(target) != 3:
+                return {"ok": False, "error": "native_resident_party_invalid_request"}
             try:
-                return {"ok": True, **self.resident_party.revive(self, character, request["operation_id"], request["target"])}
+                return {"ok": True, **self.resident_party.revive(self, character, request["operation_id"], *target)}
             except party.RuleError as error:
                 return {"ok": False, "error": str(error)}
         if self.resident_native_host and action == resident_drops.MOTION:

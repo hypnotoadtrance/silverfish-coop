@@ -28,12 +28,13 @@ namespace silverfish::native_interaction_input
         RC::Unreal::UObject* pawn{};
         RC::Unreal::UObject* component{};
         std::optional<bool> desired_power;
-        bool revive_candidate{};
+        std::optional<int> revive_player;
         bool placed_loose_pickup{};
         bool broker_station{};
         std::string_view broker_offer;
         bool host_crate{}, host_crate_published{}, host_vehicle_pry{}, guest_vehicle_pry{};
         bool nearby_pickup{};
+        std::uint64_t revive_injury{};
     };
     bool configure_resident_interaction(const session_observation::Snapshot& snapshot);
     bool configure_resident_host_interaction(const session_observation::Snapshot& snapshot, std::string_view scope);

@@ -4,6 +4,7 @@
 #include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
+#include "stock_alert.hpp"
 #include "stock_footsteps.hpp"
 #include "weather_reflection.hpp"
 
@@ -239,6 +240,7 @@ namespace
         party::Seat seat{};
         Physiology physiology;
         Prior prior{};
+        std::uint64_t injury{};
     };
 
     constexpr auto binding_limit = session::host_roster_limit + 1;
@@ -559,7 +561,7 @@ namespace
     }
 }
 
-party::Result party::project(const Target& target, State state, std::optional<double> health)
+party::Result party::project(const Target& target, State state, std::optional<double> health, std::uint64_t injury)
 {
     if (const auto error = qualification_error(target); !error.empty()) return {{}, error};
     if (health && (!std::isfinite(*health) || (state == State::standing ? *health <= 0 : *health != 0)))
@@ -611,7 +613,7 @@ party::Result party::project(const Target& target, State state, std::optional<do
         if (!prior) return {{}, "party_projection_stock_movement_unavailable"};
         Binding next{target.world, target.driver, target.server_connection, target.pawn, target.controller,
             target.save, target.canonical_save, movement, std::string{target.scope}, std::string{target.visit},
-            std::string{target.map}, target.seat, *schema, *prior};
+            std::string{target.map}, target.seat, *schema, *prior, injury};
         // Stock Blueprint can travel or replace the pawn. Keep the staged
         // posture out of retained state until the exact owner reads back.
         if (!apply_downed(next))
@@ -623,6 +625,7 @@ party::Result party::project(const Target& target, State state, std::optional<do
         refresh_gate();
     }
 
+    if (state == State::downed && applied_down) (*bound)->injury = injury;
     const auto readback = read_view(target, state);
     return readback ? Result{readback, {}} : Result{{}, "party_projection_readback_unavailable"};
 }
@@ -643,13 +646,73 @@ bool party::downed(U::UWorld* world, const U::AActor* pawn)
     });
 }
 
-bool party::lease_guest_markers(const Target& viewer, std::span<const int> players)
+bool party::lease_guest_markers(const Target& viewer, std::span<const Casualty> players)
 {
     if (viewer.seat != Seat::guest || players.size() > marker_limit || !qualification_error(viewer).empty()) return false;
     guest_markers = {viewer.world, viewer.pawn, viewer.driver, {}, players.size(),
         MarkerClock::now() + std::chrono::seconds{2}, std::string{viewer.visit}};
     std::ranges::copy(players, guest_markers.players.begin());
     return true;
+}
+
+std::uint64_t party::observed_casualty(U::UWorld* world, const U::AActor* viewer, const U::AActor* target)
+{
+    if (!available() || !world || !viewer || !target || target == viewer) return 0;
+    if (world == guest_markers.world.Get() && viewer == guest_markers.pawn.Get())
+    {
+        if (world != marker_world.Get() || viewer != marker_viewer.Get() || MarkerClock::now() >= guest_markers.expires)
+            return 0;
+        const auto marker = std::ranges::find_if(markers, [target](const auto& row) { return row.pawn.Get() == target; });
+        return marker == markers.end() ? 0 : marker->injury;
+    }
+    for (const auto& binding : bindings)
+        if (binding && binding->world.Get() == world && binding->pawn.Get() == target && session_still_owned(*binding))
+            return binding->injury;
+    return 0;
+}
+
+void party::clear_revive_progress()
+{
+    if (!available()) return;
+    stock_alert::remove(revive_progress.alert.Get());
+    auto* bar = U::Cast<U::AActor>(revive_progress.bar.Get());
+    if (actor_here(bar, U::Cast<U::UWorld>(revive_progress.world.Get()))) bar->K2_DestroyActor();
+    revive_progress = {};
+}
+
+void party::show_revive_progress(U::UWorld* world, U::AActor* viewer, U::AActor* target, double progress)
+{
+    if (!available() || !actor_here(viewer, world) || !actor_here(target, world) || !(0. <= progress && progress <= 1.))
+        return;
+    const auto point = target->K2_GetActorLocation();
+    const auto eye = viewer->K2_GetActorLocation();
+    const double dx = eye.X() - point.X(), dy = eye.Y() - point.Y();
+    const double length = std::hypot(dx, dy);
+    if (!std::isfinite(length) || !std::isfinite(point.Z()) || length < 1.) return;
+    constexpr double width = 55., height = 151., radians_to_degrees = 57.29577951308232;
+    const double offset = width * (1. - progress) * .5;
+    const U::FVector position{point.X() + offset * dy / length, point.Y() - offset * dx / length, point.Z() + height};
+    const U::FVector scale{std::max(.01, progress * width / 100.), .035, .04};
+    if (revive_progress.world.Get() != world || revive_progress.viewer.Get() != viewer ||
+        revive_progress.target.Get() != target)
+    {
+        clear_revive_progress();
+        revive_progress.world = world;
+        revive_progress.viewer = viewer;
+        revive_progress.target = target;
+        revive_progress.alert = stock_alert::show(viewer, STR("Hold Interact to revive teammate."));
+        auto* mesh = loaded_marker_asset(STR("/Engine/BasicShapes/Cube.Cube"), STR("/Script/Engine.StaticMesh"));
+        auto* material = loaded_marker_asset(STR("/Game/Assets/Materials/M_Light_Yellow.M_Light_Yellow"),
+            STR("/Script/Engine.MaterialInterface"));
+        if (mesh) revive_progress.bar = spawn_marker(world, position, mesh, material, scale);
+    }
+    auto* bar = U::Cast<U::AActor>(revive_progress.bar.Get());
+    if (!actor_here(bar, world)) return;
+    U::FHitResult hit{};
+    bar->K2_SetActorLocation(position, false, hit, true);
+    bar->K2_SetActorRotation({0., std::atan2(dx, -dy) * radians_to_degrees, 0.}, true);
+    bar->SetActorScale3D(scale);
+    bar->SetActorHiddenInGame(false);
 }
 
 void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* const> admitted, std::string_view guest_visit)
@@ -664,6 +727,7 @@ void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* 
     }
     const auto now = MarkerClock::now();
     std::array<U::AActor*, marker_limit> targets{};
+    std::array<std::uint64_t, marker_limit> injuries{};
     std::size_t count{};
     if (guest_visit.empty())
     {
@@ -674,16 +738,20 @@ void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* 
         guest_markers.driver.Get() == seat.driver && guest_markers.visit == guest_visit &&
         now < guest_markers.expires && guest_markers.count)
     {
-        for (const int id : std::span{guest_markers.players}.first(guest_markers.count))
+        for (const auto casualty : std::span{guest_markers.players}.first(guest_markers.count))
         {
             U::AActor* match{};
             for (const auto& pawn : seat.pawns)
             {
-                if (silverfish::native_stock_footsteps::player_id(seat.world, pawn.actor) != id) continue;
+                if (silverfish::native_stock_footsteps::player_id(seat.world, pawn.actor) != casualty.player) continue;
                 if (match) { match = nullptr; break; }
                 match = pawn.actor;
             }
-            if (match && match != local) targets[count++] = match;
+            if (match && match != local)
+            {
+                injuries[count] = casualty.injury;
+                targets[count++] = match;
+            }
         }
     }
     const auto visible = std::span{targets}.first(count);
@@ -693,14 +761,16 @@ void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* 
             remove_marker_parts(marker);
             marker = {};
         }
-    for (auto* pawn : visible)
+    for (std::size_t index = 0; index < visible.size(); ++index)
     {
+        auto* pawn = visible[index];
         if (!actor_here(pawn, seat.world)) continue;
         auto marker = std::ranges::find_if(markers, [pawn](const auto& row) { return row.pawn.Get() == pawn; });
         if (marker == markers.end())
             marker = std::ranges::find_if(markers, [](const auto& row) { return !row.pawn.Get(); });
         if (marker == markers.end()) continue;
         marker->pawn = pawn;
+        marker->injury = injuries[index];
         update_marker(*marker, seat.world, pawn, now);
     }
 }
@@ -722,7 +792,11 @@ void party::clear(U::UWorld* world)
     if (!available()) return;
     for (auto& bound : bindings)
         if (bound && (!world || bound->world.Get() == world)) discard(bound);
-    if (!world || marker_world.Get() == world) clear_markers();
+    if (!world || marker_world.Get() == world)
+    {
+        clear_markers();
+        clear_revive_progress();
+    }
     if (!world || guest_markers.world.Get() == world) guest_markers = {};
 }
 

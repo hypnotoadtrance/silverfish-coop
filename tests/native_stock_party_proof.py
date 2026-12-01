@@ -63,6 +63,16 @@ async def _action(fixture, action, pawn):
     return answer.decode("utf-8").split("\t")
 
 
+async def _revive_hold(fixture, action, pawn, *, duration=5.4):
+    started = await _action(fixture, action, pawn)
+    assert started == ["stock-party-revive-interact", pawn], started
+    try:
+        await asyncio.sleep(duration)
+    finally:
+        released = await _action(fixture, action, "release-revive")
+        assert released == ["stock-party-revive-released"], released
+
+
 async def _posture(fixture, pawn, *, action=102):
     row = await _action(fixture, action, pawn)
     assert len(row) == 8 and row[0] == "stock-party-posture", row
@@ -156,8 +166,10 @@ async def prove_host_party(shared, fixture, engine, host, identity, character, p
     downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True))
     _write(shared, "b-stock-party-downed", identity, posture=downed)
     await _read(shared, "a-stock-party-downed", identity)
-    interacted = await _action(fixture, 103, pawn)
-    assert interacted == ["stock-party-revive-interact", pawn], interacted
+    await _revive_hold(fixture, 103, pawn, duration=.2)
+    await asyncio.sleep(.35)
+    assert not receipts("revive") and (await _posture(fixture, pawn))["downed_gate"]
+    await _revive_hold(fixture, 103, pawn)
     acknowledgments = await wait_for(lambda: receipts("revive"), "the stock teammate Interact revive", timeout=10)
     health = max(1., float(maximum) * .10)
     assert len(acknowledgments) == 1 and math.isclose(acknowledgments[0]["health"], health), acknowledgments
@@ -294,8 +306,7 @@ async def prove_host_downed_travel_arrival(shared, fixture, engine, host, source
     guest = await _travel_read(shared, "a-stock-downed-travel-arrival", identity, timeout=18)
     peer = host.native_recipients()[character]
     maximum = host.last_game["pawns"][peer["alias"]]["max_health"]
-    replied = await _action(fixture, 177, pawn)
-    assert replied == ["stock-party-revive-interact", pawn], replied
+    await _revive_hold(fixture, 177, pawn)
     revived = await wait_for(lambda: _travel_party_receipts(host, character, prior, "revive"),
                              "the stock teammate Interact after reattachment", timeout=10)
     health = max(1., float(maximum) * .10)
@@ -333,7 +344,7 @@ async def _prepare_crossroads_posture(shared, fixture, host, identity, character
         for attempt in range(2):
             # The first press can miss while the moved pawn is still settling.
             if (await _posture(fixture, pawn, action=176))["downed_gate"]:
-                assert await _action(fixture, 177, pawn) == ["stock-party-revive-interact", pawn]
+                await _revive_hold(fixture, 177, pawn)
             try:
                 current = await _await_posture(fixture, pawn, lambda row: _standing_before_trial(row, pawn),
                                                action=176, timeout=3 if attempt == 0 else 10)
@@ -414,8 +425,7 @@ async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, ch
     recovered = await wait_for(recovered_pawn, "the exact stock Crossroads overlap and safe relocation", timeout=14)
     downed = await _await_posture(fixture, pawn, lambda row: _down(row, baseline, mirror=True), action=176)
     await _read(shared, "a-stock-crossroads-fall-downed", identity, timeout=12)
-    interacted = await _action(fixture, 177, pawn)
-    assert interacted == ["stock-party-revive-interact", pawn], interacted
+    await _revive_hold(fixture, 177, pawn)
     acknowledgments = await wait_for(lambda: receipts("revive"), "the stock Crossroads teammate revive", timeout=10)
     health = max(1., float(maximum) * .10)
     assert len(acknowledgments) == 1 and math.isclose(acknowledgments[0]["health"], health), acknowledgments

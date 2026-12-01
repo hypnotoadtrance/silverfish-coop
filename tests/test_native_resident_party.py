@@ -25,8 +25,8 @@ def fatal(owner, name, sequence, *, area=AREA, save=SAVE, visit=HOST_VISIT):
     return recovery.FATAL + "\t".join((area, save, visit, sequence, owner, name)).encode()
 
 
-def press(name, sequence, *, area=AREA, save=SAVE, visit=HOST_VISIT):
-    return recovery.PRESS + "\t".join((area, save, visit, sequence, name)).encode()
+def press(name, sequence, *, area=AREA, save=SAVE, visit=HOST_VISIT, player="7", injury="11"):
+    return recovery.PRESS + "\t".join((area, save, visit, sequence, name, player, injury)).encode()
 
 
 class PartyHost:
@@ -116,15 +116,17 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_count, 2)
 
         with self.assertRaisesRegex(party.RuleError, "native_resident_party_visit_unavailable"):
-            self.recovery.revive(self.host, "host", OPERATION, "f" * 32)
+            self.recovery.revive(self.host, "host", OPERATION, "f" * 32, NEAR, "11")
         with self.assertRaisesRegex(party.RuleError, "no_downed_teammate_in_range"):
-            self.recovery.revive(self.host, "host", OPERATION, EPOCH, FAR)
+            self.recovery.revive(self.host, "host", OPERATION, EPOCH, FAR, "12")
+        with self.assertRaisesRegex(party.RuleError, "no_downed_teammate_in_range"):
+            self.recovery.revive(self.host, "host", OPERATION, EPOCH, NEAR, "10")
 
-        result = self.recovery.revive(self.host, "host", OPERATION, EPOCH)
+        result = self.recovery.revive(self.host, "host", OPERATION, EPOCH, NEAR, "11")
         self.assertEqual(result, {"effect": "revive", "target": NEAR, "health": 10})
-        self.assertEqual(self.recovery.revive(self.host, "host", OPERATION, EPOCH, NEAR), result)
+        self.assertEqual(self.recovery.revive(self.host, "host", OPERATION, EPOCH, NEAR, "11"), result)
         with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
-            self.recovery.revive(self.host, "host", OPERATION, EPOCH, FAR)
+            self.recovery.revive(self.host, "host", OPERATION, EPOCH, FAR, "12")
         self.assertTrue(self.host.party["players"][FAR]["downed"])
         self.assertEqual(self.recovery.frame(self.host)["rows"], [[FAR, FAR_PAWN, 12, True, 0]])
 
@@ -138,7 +140,9 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_host_stock_press_matches_current_pawn_and_visit(self):
         self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
         await self.recovery.project(self.host, self.bridge)
-        self.recovery.host_presses(self.host, self.bridge, [press(NEAR_PAWN, "20"), press(HOST_PAWN, "21", visit="40")])
+        self.host.last_game[recovery.CASUALTIES] = {NEAR_PAWN: 7}
+        self.recovery.host_presses(self.host, self.bridge, [press(NEAR_PAWN, "20"), press(HOST_PAWN, "21", visit="40"),
+                                                           press(HOST_PAWN, "23", injury="10")])
         self.assertTrue(self.host.party["players"][NEAR]["downed"])
 
         stock_press = press(HOST_PAWN, "22")
@@ -178,7 +182,8 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                                     "0", "carry", "0", timeout=1, update_status=False)
         self.assertEqual(self.host.act.call_count, 1)
         self.assertEqual(self.recovery.frame(self.host)["rows"], [[NEAR, guest_pawn, 21, True, 0]])
-        self.recovery.host_presses(self.host, self.bridge, [press(host_pawn, "22", area=area, visit="42")])
+        self.host.last_game[recovery.CASUALTIES] = {guest_pawn: 7}
+        self.recovery.host_presses(self.host, self.bridge, [press(host_pawn, "22", area=area, visit="42", injury="21")])
         self.bridge.command.return_value = True
         await self.recovery.project(self.host, self.bridge)
 
@@ -269,16 +274,20 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_guest_stock_press_requires_current_scope_and_a_downed_teammate(self):
-        stock_press = press(LOCAL_GUEST_PAWN, "21", visit=EPOCH)
+        stock_press = press(LOCAL_GUEST_PAWN, "21", visit=EPOCH, injury="12")
         self.frame([[NEAR, NEAR_PAWN, 11, True, 0]])
         await self.recovery.presses(self.client, [stock_press])
         self.client.gameplay_action.assert_not_awaited()
 
         self.frame([["host", HOST_PAWN, 12, True, 0]])
+        self.client.gameplay[recovery.FRAME]["observers"] = {"host": 7}
         await self.recovery.presses(self.client, [press(LOCAL_GUEST_PAWN, "20", visit="f" * 32),
-                                                 press(HOST_PAWN, "21", visit=EPOCH), stock_press])
+                                                 press(HOST_PAWN, "21", visit=EPOCH, injury="12"),
+                                                 press(LOCAL_GUEST_PAWN, "22", visit=EPOCH, injury="11"),
+                                                 press(LOCAL_GUEST_PAWN, "23", visit=EPOCH, player="8", injury="12"),
+                                                 stock_press])
         operation = uuid.uuid5(BRIDGE, f"{SESSION}:{EPOCH}:{SAVE}:revive:21").hex
-        self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, EPOCH)
+        self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, f"{EPOCH}@host@12")
 
     async def test_guest_refreshes_only_teammate_markers_and_clears_after_revive(self):
         self.frame([[NEAR, NEAR_PAWN, 11, True, 0], ["host", HOST_PAWN, 12, True, 0]])
@@ -286,7 +295,7 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.recovery.observe_casualties(self.client)
         await self.recovery.observe_casualties(self.client)
         options = {"timeout": .18, "update_status": False, "skip_if_busy": True}
-        lease = (recovery.MARKERS, SESSION, EPOCH, AREA, SAVE, LOCAL_GUEST_PAWN, "23")
+        lease = (recovery.MARKERS, SESSION, EPOCH, AREA, SAVE, LOCAL_GUEST_PAWN, "23:12")
         self.client.bridge.command.assert_awaited_once_with(*lease, **options)
 
         self.clock.return_value = 101.0

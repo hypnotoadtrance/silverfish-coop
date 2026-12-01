@@ -5,6 +5,7 @@
     struct Marker
     {
         U::FWeakObjectPtr pawn;
+        std::uint64_t injury{};
         std::array<U::FWeakObjectPtr, marker_height.size()> parts{};
         MarkerClock::time_point retry{};
     };
@@ -12,7 +13,7 @@
     struct GuestMarkers
     {
         U::FWeakObjectPtr world, pawn, driver;
-        std::array<int, party::marker_limit> players{};
+        std::array<party::Casualty, party::marker_limit> players{};
         std::size_t count{};
         MarkerClock::time_point expires{};
         std::string visit;
@@ -21,6 +22,11 @@
     GuestMarkers guest_markers;
     U::FWeakObjectPtr marker_world, marker_viewer;
     std::array<Marker, party::marker_limit> markers;
+    struct ReviveProgress
+    {
+        U::FWeakObjectPtr world, viewer, target, alert, bar;
+    };
+    ReviveProgress revive_progress;
 
     void remove_marker_parts(Marker& marker)
     {
@@ -55,7 +61,8 @@
         return engine::live(asset) && expected && asset->IsA(expected) ? asset : nullptr;
     }
 
-    U::AActor* spawn_marker(U::UWorld* world, const U::FVector& at, U::UObject* mesh, U::UObject* material, double scale)
+    U::AActor* spawn_marker(U::UWorld* world, const U::FVector& at, U::UObject* mesh, U::UObject* material,
+        const U::FVector& scale)
     {
         auto* type = engine::find<U::UClass>(marker_actor_class);
         if (!type) return nullptr;
@@ -86,7 +93,7 @@
             actor->K2_DestroyActor();
             return nullptr;
         }
-        actor->SetActorScale3D({.09, .09, scale});
+        actor->SetActorScale3D(scale);
         if (material)
         {
             engine::Call tint{part, STR("/Script/Engine.PrimitiveComponent:SetMaterial"), 2, 16};
@@ -131,7 +138,7 @@
         for (std::size_t index = 0; index < marker.parts.size(); ++index)
         {
             auto* actor = spawn_marker(world, {point.X(), point.Y(), point.Z() + marker_height[index]},
-                mesh, material, marker_scale[index]);
+                mesh, material, {.09, .09, marker_scale[index]});
             if (!actor)
             {
                 remove_marker_parts(marker);

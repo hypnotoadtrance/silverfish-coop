@@ -116,7 +116,7 @@ namespace
     }
 
     bool stock_party_input_pair(U::AActor* pawn, const U::TCHAR* action_path, const U::TCHAR* start_path,
-                                const U::TCHAR* finish_path)
+                                const U::TCHAR* finish_path, std::optional<bool> edge = {})
     {
         constexpr auto input_type = STR("/Script/EnhancedInput.InputActionValue");
         auto* input = find<U::UObject>(action_path);
@@ -151,10 +151,12 @@ namespace
         const U::FWeakObjectPtr lifetime{pawn};
         for (const auto& event : {*started, *completed})
         {
+            const bool pressing = event.function == started->function;
+            if (edge && *edge != pressing) continue;
             alignas(16) std::array<std::byte, 0x30> args{};
             value->InitializeValue_InContainer(make.data.data());
             event.value->InitializeValue_InContainer(args.data());
-            x->SetPropertyValueInContainer(make.data.data(), event.function == started->function ? 1. : 0.);
+            x->SetPropertyValueInContainer(make.data.data(), pressing ? 1. : 0.);
             make.invoke(library);
             event.value->CopyCompleteValue(args.data(), value->ContainerPtrToValuePtr<void>(make.data.data()));
             event.source->SetObjectPropertyValue(event.source->ContainerPtrToValuePtr<void>(args.data()), input);
@@ -166,19 +168,25 @@ namespace
         return true;
     }
 
-    bool stock_party_interact(U::AActor* pawn)
+    bool stock_party_interact(U::AActor* pawn, bool press)
     {
         auto* held = field<U::FBoolProperty>(pawn, STR("Holding_Interact"));
-        if (!held || held->GetPropertyValueInContainer(pawn)) return false;
+        if (!held || held->GetPropertyValueInContainer(pawn) == press) return false;
         const U::FWeakObjectPtr owner{pawn};
         if (!stock_party_input_pair(pawn, STR("/Game/Classes/Player/Player_Inputs/IA_Interact.IA_Interact"),
             STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_19"),
-            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21")) ||
+            STR("/Game/Classes/Player/Player_FP.Player_FP_C:InpActEvt_IA_Interact_K2Node_EnhancedInputActionEvent_21"), press) ||
             owner.Get() != pawn) return false;
-        // Match the private stock Interact fixture's release after the synthetic edges.
-        held->SetPropertyValueInContainer(pawn, false);
-        return true;
+        return held->GetPropertyValueInContainer(pawn) == press;
     }
+
+    struct StockReviveHold
+    {
+        U::FWeakObjectPtr world, pawn, camera;
+        FixtureVector control;
+        melee_fixture::StockCameraPose pose;
+    };
+    StockReviveHold stock_revive_hold;
 
     constexpr auto stock_party_primary = STR("/Game/Classes/Player/Player_Inputs/IA_Use_Primary.IA_Use_Primary");
     constexpr auto stock_party_primary_start =
@@ -903,6 +911,18 @@ namespace
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
+        if (stock_revive_hold.world.Get() != world || stock_revive_hold.pawn.Get() != local)
+            stock_revive_hold = {};
+        if (revive && owner == "release-revive")
+        {
+            if (stock_revive_hold.pawn.Get() != local) return "stock_party_fixture_hold_missing";
+            const auto hold = std::exchange(stock_revive_hold, {});
+            const bool released = stock_party_interact(local, false);
+            const bool control_restored = stock_melee_control(controller, hold.control);
+            if (!melee_fixture::restore_stock_camera_pose(hold.camera.Get(), hold.pose) || !control_restored || !released)
+                return "stock_party_fixture_revive_release_unverified";
+            return "stock-party-revive-released";
+        }
 
         if (travel && (request.action == 101 || request.action == 105) && (!host || !stock_party_cross_map_witness ||
                 stock_party_cross_map_witness->source.Get() != world ||
@@ -1024,7 +1044,8 @@ namespace
                     "stock_party_regroup_publish_unavailable" : "stock_party_regroup_restore_unverified";
             return "stock-party-regrouped\t" + name;
         }
-        if (!revive || !party_fixture::downed(world, pawn) || !(stock_party_distance(local, pawn) <= 225.))
+        if (!revive || stock_revive_hold.pawn.Get() || !party_fixture::downed(world, pawn) ||
+            !(stock_party_distance(local, pawn) <= 225.))
             return "stock_party_fixture_revive_target_unavailable";
         auto* camera = object_field(local, STR("Camera"));
         const auto eye = zone_fixture_vector(camera, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
@@ -1033,7 +1054,6 @@ namespace
         const auto center = pawn->K2_GetActorLocation();
         const double dx = center.X() - (*eye)[0], dy = center.Y() - (*eye)[1], dz = center.Z() - (*eye)[2];
         constexpr double degrees = 180. / std::numbers::pi;
-        bool invoked = false;
         for (const auto height : {18., 0., 35., 75.})
         {
             const FixtureVector aim{std::atan2(dz + height, std::hypot(dx, dy)) * degrees,
@@ -1050,12 +1070,15 @@ namespace
             auto* looked = object_field(local, STR("ActorBeingLookedAt"));
             const bool clear_focus = !live(component) && !live(looked);
             if (clear_focus || (exact_focus && (!live(component) || party_calls::owner(component) == pawn)))
-                invoked = stock_party_interact(local);
+                if (stock_party_interact(local, true))
+                {
+                    stock_revive_hold = {world, local, camera, *original, previous};
+                    return "stock-party-revive-interact\t" + name;
+                }
             const bool control_restored = stock_melee_control(controller, *original);
             if (!melee_fixture::restore_stock_camera_pose(camera, previous) || !control_restored)
                 return "stock_party_fixture_revive_view_restore_unverified";
             (void)stock_melee_focus(local, pawn);
-            if (invoked) return "stock-party-revive-interact\t" + name;
         }
         return "stock_party_fixture_revive_focus_unavailable";
     }
