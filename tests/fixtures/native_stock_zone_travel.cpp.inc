@@ -1157,6 +1157,25 @@ namespace
         return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF");
     }
 
+    bool stock_jammer_fixture_components_hidden(U::AActor* actor)
+    {
+        auto* primitive = find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
+        auto* collision = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"));
+        if (!primitive || !collision || collision->GetParmsSize() != 1 ||
+            !U::CastField<U::FByteProperty>(collision->GetReturnProperty())) return false;
+        const auto components = actor->K2_GetComponentsByClass(primitive);
+        if (components.Num() < 0 || components.Num() > 32) return false;
+        for (auto* component : components)
+        {
+            if (!live(component)) continue;
+            if (component->GetOuterPrivate() != actor || !bool_field(component, STR("bVisible"), false)) return false;
+            std::uint8_t enabled{255};
+            component->ProcessEvent(collision, &enabled);
+            if (enabled != 0) return false;
+        }
+        return true;
+    }
+
     std::string stock_jammer_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         constexpr std::string_view crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
@@ -1176,7 +1195,8 @@ namespace
         if (!health) return "stock-jammer-health-unavailable";
         if (request.pawn == "view")
         {
-            if (bool_field(actor, STR("bHidden"), true) && !jammer->GetActorEnableCollision())
+            if ((bool_field(actor, STR("bHidden"), true) && !jammer->GetActorEnableCollision()) ||
+                (bool_field(actor, STR("bActorIsBeingDestroyed"), true) && stock_jammer_fixture_components_hidden(jammer)))
                 return "stock-jammer-hidden";
             if (health->GetPropertyValueInContainer(actor) > 0 && jammer->GetActorEnableCollision() &&
                 bool_field(actor, STR("bHidden"), false)) return "stock-jammer-intact";

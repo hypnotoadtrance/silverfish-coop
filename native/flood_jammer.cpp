@@ -280,6 +280,31 @@ namespace
         return projection.hidden->GetPropertyValueInContainer(jammer) && !jammer->GetActorEnableCollision();
     }
 
+    bool hide_retiring_jammer_components(U::AActor* jammer)
+    {
+        namespace reflect = silverfish::weather_reflection;
+        auto* primitive = reflect::find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
+        if (!primitive) return false;
+        const auto components = jammer->K2_GetComponentsByClass(primitive);
+        if (components.Num() < 0 || components.Num() > 32) return false;
+        for (auto* component : components)
+        {
+            if (!live(component)) continue;
+            if (component->GetOuterPrivate() != jammer || !component->IsA(primitive)) return false;
+            reflect::Call disable{component, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+            if (!disable.param<U::FByteProperty>(STR("NewType"), 0, 1) || disable.target->GetReturnProperty()) return false;
+            disable.invoke(component);
+            if (!reflect::set_visible(component, false)) return false;
+            reflect::Call collision{component, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+            auto* value = collision.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+            if (!value) return false;
+            collision.invoke(component);
+            if (value->GetPropertyValueInContainer(collision.data.data()) != 0 ||
+                reflect::read_bool(component, STR("/Script/Engine.SceneComponent:IsVisible")) != false) return false;
+        }
+        return true;
+    }
+
     struct MutedJammer
     {
         U::FWeakObjectPtr actor, audio;
@@ -829,7 +854,8 @@ namespace silverfish::native_flood_jammer
             jammer->SetActorEnableCollision(false);
             jammer->SetActorHiddenInGame(true);
             set_jammer_audio(jammer, true);
-            return hidden_jammer(jammer);
+            return hidden_jammer(jammer) ||
+                (projection.destroying->GetPropertyValueInContainer(jammer) && hide_retiring_jammer_components(jammer));
         }
         auto* jammer = qualified_jammer(world, *profile, true);
         if (!jammer || (!state.starts_with("pose,0,") && !state.starts_with("pose,1,"))) return false;
