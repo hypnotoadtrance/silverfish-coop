@@ -15,6 +15,7 @@
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
@@ -375,8 +376,8 @@ namespace
                         result.reputation.push_back({faction, adjustment});
                 });
         auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
-        auto* key = pings ? U::CastField<U::FNameProperty>(pings->GetInner()) : nullptr;
-        if (key && key->GetArrayDim() == 1 && key->GetSize() == sizeof(U::FName))
+        auto* key = pings ? U::CastField<U::FStrProperty>(pings->GetInner()) : nullptr;
+        if (key && key->GetArrayDim() == 1 && key->GetSize() == 16)
         {
             const int count = U::FScriptArrayHelper(pings, pings->ContainerPtrToValuePtr<void>(data)).Num();
             result.scripted = count > 0 && count <= 32;

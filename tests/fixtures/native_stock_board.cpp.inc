@@ -391,7 +391,7 @@ namespace
         }
     };
 
-    U::UClass* load_simmi_clue_class(const U::TCHAR* path)
+    U::UClass* load_simmi_script_class(const U::TCHAR* path)
     {
         if (auto* loaded = find<U::UClass>(path)) return loaded;
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
@@ -438,11 +438,12 @@ namespace
         constexpr auto clue_path = STR("/Game/Classes/ScriptingActors/Clue_Updater_BP.Clue_Updater_BP_C");
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
-        auto* receiver_type = find<U::UClass>(receiver_path);
-        auto* clue_type = load_simmi_clue_class(clue_path);
+        auto* receiver_type = load_simmi_script_class(receiver_path);
+        auto* clue_type = load_simmi_script_class(clue_path);
         auto* pings = field<U::FArrayProperty>(schema, STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD"));
-        auto* entry = pings ? U::CastField<U::FNameProperty>(pings->GetInner()) : nullptr;
-        if (!entry || !receiver_type || !live(pawn)) return "simmi_fixture_clue_context_unavailable";
+        auto* entry = pings ? U::CastField<U::FStrProperty>(pings->GetInner()) : nullptr;
+        if (!entry || entry->GetSize() != 16 || !live(pawn)) return "simmi_fixture_clue_context_unavailable";
+        if (!receiver_type) return "simmi_fixture_ping_receiver_class_unavailable";
         if (!clue_type) return "simmi_fixture_clue_class_unavailable";
         std::string_view diagnostic;
         const auto location = pawn->K2_GetActorLocation();
@@ -474,7 +475,7 @@ namespace
         if (!receiver) return diagnostic;
         spawned.receiver = receiver;
         U::FScriptArrayHelper events(pings, pings->ContainerPtrToValuePtr<void>(response));
-        entry->SetPropertyValue(events.GetRawPtr(events.AddValues(1)), U::FName{ping, U::FNAME_Add});
+        entry->SetPropertyValue(events.GetRawPtr(events.AddValues(1)), U::FString{ping});
         return {};
     }
 
