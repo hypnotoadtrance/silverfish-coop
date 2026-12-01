@@ -23,7 +23,7 @@ namespace silverfish::native_stock_quest_journal
         std::size_t count{};
     };
 
-    struct OfferedTemplate
+    struct QuestTemplate
     {
         std::string id;
         const void* row{};
@@ -31,9 +31,11 @@ namespace silverfish::native_stock_quest_journal
     };
 
     // Resolve display sources while the authored rows are still bound to the current board.
-    void match_offer_tables(RC::Unreal::FStructProperty* offer_type, std::span<OfferedTemplate> offers);
-    bool valid_offer_table(std::string_view path);
-    const void* loaded_offer(RC::Unreal::UScriptStruct* schema, std::string_view id, std::string_view path);
+    void match_offer_tables(RC::Unreal::FStructProperty* offer_type, std::span<QuestTemplate> offers);
+    void resolve_followup_tables(RC::Unreal::UScriptStruct* schema, std::string_view parent,
+        const void* active_parent, std::span<QuestTemplate> children);
+    bool valid_template_table(std::string_view path);
+    const void* loaded_template(RC::Unreal::UScriptStruct* schema, std::string_view id, std::string_view path);
 
     // The caller supplies the authenticated local snapshot on Unreal's game thread.
     std::string canonical_rows(const session_observation::Snapshot& host);

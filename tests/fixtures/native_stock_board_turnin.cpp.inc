@@ -219,6 +219,7 @@ namespace
 
     constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
     constexpr auto mounted_quest_name = STR("SFCoop_MountedQuestFixture");
+    constexpr auto mounted_child_name = STR("SFCoop_MountedQuestFollowup");
     U::FWeakObjectPtr mounted_board, mounted_configure;
 
     std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
@@ -233,10 +234,10 @@ namespace
         if (!value || !table || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
             table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(name))
             return "stock_mounted_board_fixture_unavailable";
-        if (role == Role::client && action == "mounted-board-pick")
+        if (role == Role::client && (action == "mounted-board-pick" || action == "mounted-board-turnin"))
         {
             if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
-            return stock_board_click(seat, board, false, "SFCoop_MountedQuestFixture", true);
+            return stock_board_click(seat, board, action == "mounted-board-turnin", "SFCoop_MountedQuestFixture", true);
         }
         if (role != Role::host) return "stock_mounted_board_fixture_invalid";
         if (action == "mounted-board-disable")
@@ -270,7 +271,8 @@ namespace
     std::string stock_mounted_journal_fixture(U::UObject* save, std::string_view action, Role role)
     {
         constexpr auto stock_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
-        const U::FName name{mounted_quest_name, U::FNAME_Add};
+        const bool child = action == "mounted-view-child" || action == "mounted-retire-child";
+        const U::FName name{child ? mounted_child_name : mounted_quest_name, U::FNAME_Add};
         TurninMap active;
         auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
@@ -296,6 +298,15 @@ namespace
             auto* mounted = table->FindRowUnchecked(name);
             if (!mounted) return "stock_mounted_journal_template_unavailable";
             step->SetPropertyValueInContainer(mounted, 1);
+            const U::FName followup{mounted_child_name, U::FNAME_Add};
+            table->AddRow(followup, mounted, schema);
+            auto* next = table->FindRowUnchecked(followup);
+            auto* follows = field<U::FArrayProperty>(schema, STR("Add_Quests_OnComplete_66_06ACA8C44193595C2DFAD8A85B7FC8B9"));
+            auto* follows_name = follows ? U::CastField<U::FNameProperty>(follows->GetInner()) : nullptr;
+            if (!next || !follows_name) return "stock_mounted_journal_followup_unavailable";
+            U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));
+            if (sequence.Num() != 0) return "stock_mounted_journal_source_changed";
+            follows_name->SetPropertyValue(sequence.GetRawPtr(sequence.AddValues(1)), followup);
             if (role == Role::client) return "stock-mounted-journal-mounted";
             auto* entry = active.add(name, row);
             if (!entry) return "stock_mounted_journal_active_unavailable";
@@ -304,9 +315,22 @@ namespace
             return std::format("stock-mounted-journal-seeded\t{}\t{}", 1, final->GetPropertyValueInContainer(entry));
         }
         auto* entry = active.row(name);
-        if (role == Role::host && action == "mounted-retire")
+        if (role == Role::host && (action == "mounted-retire" || action == "mounted-retire-child"))
             return active.remove(name, row) ? "stock-mounted-journal-absent" : "stock_mounted_journal_removal_unverified";
-        if (role != Role::client || action != "mounted-view") return "stock_mounted_journal_fixture_invalid";
+        if (role == Role::host && action == "mounted-finish")
+        {
+            if (!entry || step->GetPropertyValueInContainer(entry) != 1 ||
+                active.row(U::FName{mounted_child_name, U::FNAME_Find})) return "stock_mounted_journal_finish_unavailable";
+            const int end = final->GetPropertyValueInContainer(entry);
+            auto* reward = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+            auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+            if (end <= 1 || !reward || !xp) return "stock_mounted_journal_reward_unavailable";
+            step->SetPropertyValueInContainer(entry, end);
+            return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
+                reward->GetPropertyValueInContainer(entry), xp->GetPropertyValueInContainer(entry));
+        }
+        if (role != Role::client || (action != "mounted-view" && action != "mounted-view-child"))
+            return "stock_mounted_journal_fixture_invalid";
         if (!entry) return "stock-mounted-journal-absent";
         const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
         if (!definition || !title->Identical(title->ContainerPtrToValuePtr<void>(entry),

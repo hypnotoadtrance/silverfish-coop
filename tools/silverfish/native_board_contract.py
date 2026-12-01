@@ -3,7 +3,7 @@
 import re
 import time
 
-from .content_paths import item_class_name, quest_id, table_object_path
+from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_inventory, native_loot, native_rewards, party
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
@@ -131,19 +131,28 @@ def parse(fields):
 def _parse_followups(raw, proof):
     if raw == "-":
         return []
-    if len(raw) > MAX_FOLLOWUPS * 111 or proof["verb"] != "turnin" or proof["state"] == "already":
+    if (len(raw) > MAX_FOLLOWUPS * (112 + TABLE_OBJECT_PATH_LIMIT) or proof["verb"] != "turnin"
+            or proof["state"] == "already"):
         raise ValueError("Unexpected stock board follow-ups")
     records = []
-    seen = {proof["quest"], "None"}
+    seen = {proof["quest"].lower()}
     for entry in raw.split(","):
-        quest, step, present = entry.split(":")
-        number = int(step)
-        if (len(records) >= MAX_FOLLOWUPS or not quest_id(quest) or quest in seen or present not in {"0", "1"}
-                or step != str(number) or not -2_147_483_648 <= number <= 2_147_483_647
-                or present == "0" and number < 1):
+        fields = entry.split(":")
+        if len(fields) not in (3, 4):
             raise ValueError("Invalid stock board follow-up")
-        records.append({"quest_id": quest, "step": number, "present": present == "1"})
-        seen.add(quest)
+        quest, step, present = fields[:3]
+        template = fields[3] if len(fields) == 4 else None
+        number = int(step)
+        if (len(records) >= MAX_FOLLOWUPS or not quest_id(quest) or quest.lower() in seen or present not in {"0", "1"}
+                or step != str(number) or not -2_147_483_648 <= number <= 2_147_483_647
+                or (present == "0" and number < 1)
+                or (template is not None and (present != "0" or not table_object_path(template)))):
+            raise ValueError("Invalid stock board follow-up")
+        record = {"quest_id": quest, "step": number, "present": present == "1"}
+        if template is not None:
+            record["template"] = template
+        records.append(record)
+        seen.add(quest.lower())
     return records
 
 
@@ -288,7 +297,8 @@ def apply_arguments(proof):
     if additional:
         inspected = f"{inspected}|{additional}"
     if followups := proof.get("followups"):
-        entries = ",".join(f"{row['quest_id']}:{row['step']}:{int(row['present'])}" for row in followups)
+        entries = ",".join(f"{row['quest_id']}:{row['step']}:{int(row['present'])}" +
+                           (f":{row['template']}" if "template" in row else "") for row in followups)
         inspected = f"{inspected}|followups={entries}"
     fields = (proof["guid"], encode(proof["units"]), inspected)
     return (*fields, ",".join(proof["item_rewards"])) if proof["item_rewards"] else fields

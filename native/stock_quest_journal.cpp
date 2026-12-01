@@ -617,7 +617,7 @@ bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest,
     return !entry || rows.step->GetPropertyValueInContainer(entry) == step;
 }
 
-void journal::match_offer_tables(U::FStructProperty* offer_type, std::span<OfferedTemplate> offers)
+void journal::match_offer_tables(U::FStructProperty* offer_type, std::span<QuestTemplate> offers)
 {
     QuestMap quests;
     quests.type = offer_type->GetStruct().Get();
@@ -633,12 +633,56 @@ void journal::match_offer_tables(U::FStructProperty* offer_type, std::span<Offer
     }
 }
 
-bool journal::valid_offer_table(std::string_view path)
+void journal::resolve_followup_tables(U::UScriptStruct* schema, std::string_view parent,
+    const void* active_parent, std::span<QuestTemplate> children)
+{
+    QuestMap quests;
+    quests.type = schema;
+    if (children.empty() || !quests.bind_display()) return;
+    auto* stock = stock_table(quests);
+    const auto tables = mounted_quest_tables(quests, stock);
+    const auto parent_key = known_name(parent);
+    const auto parent_path = parent_key && active_parent && (!stock || !stock->FindRowUnchecked(*parent_key))
+        ? mounted_source(quests, tables, *parent_key, active_parent) : std::string{};
+    const auto preferred = std::ranges::find(tables, parent_path, &LoadedQuestTable::path);
+
+    for (auto& child : children)
+    {
+        const auto key = known_name(child.id);
+        if (!key) continue;
+        const LoadedQuestTable* source{};
+        const void* definition = preferred != tables.end() ? preferred->table->FindRowUnchecked(*key) : nullptr;
+        if (definition) source = &*preferred;
+        else
+        {
+            for (const auto& candidate : tables)
+            {
+                if (const auto* row = candidate.table->FindRowUnchecked(*key))
+                {
+                    if (source)
+                    {
+                        source = nullptr;
+                        break;
+                    }
+                    source = &candidate;
+                    definition = row;
+                }
+            }
+        }
+        if (source && quests.valid_details(definition))
+        {
+            child.table = source->path;
+            child.row = definition;
+        }
+    }
+}
+
+bool journal::valid_template_table(std::string_view path)
 {
     return valid_table_path(path);
 }
 
-const void* journal::loaded_offer(U::UScriptStruct* schema, std::string_view id, std::string_view path)
+const void* journal::loaded_template(U::UScriptStruct* schema, std::string_view id, std::string_view path)
 {
     if (!valid_table_path(path)) return nullptr;
     QuestMap quests;

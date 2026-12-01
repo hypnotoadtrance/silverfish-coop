@@ -312,7 +312,7 @@ namespace
             const auto id = option.substr(0, split);
             const auto table = split == option.npos ? std::string_view{} : option.substr(split + 1);
             if (tags.size() >= max_quests || !silverfish::content_paths::quest_id(id) ||
-                (split != option.npos && (!permit_table || !journal::valid_offer_table(table)))) return {};
+                (split != option.npos && (!permit_table || !journal::valid_template_table(table)))) return {};
             std::string lower(id);
             std::ranges::transform(lower, lower.begin(), [](char c) {
                 return static_cast<char>(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
@@ -438,7 +438,7 @@ namespace
                 const auto key = offer.key;
                 if (key.IsNone()) continue;
                 const void* data{};
-                if (!offer.table.empty()) data = journal::loaded_offer(native.schema, offer.id, offer.table);
+                if (!offer.table.empty()) data = journal::loaded_template(native.schema, offer.id, offer.table);
                 else
                 {
                     data = original->FindValue(&key, native.layout, native.hash(), native.equal());

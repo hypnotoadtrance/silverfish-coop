@@ -38,6 +38,7 @@ namespace
 {
     namespace U = RC::Unreal;
     namespace rewards = silverfish::native_quest_rewards;
+    namespace journal = silverfish::native_stock_quest_journal;
     using silverfish::session_observation::Snapshot;
     using silverfish::content_paths::quest_id;
     using Guid = rewards::BoardObjectiveGuid;
@@ -516,6 +517,7 @@ namespace
         U::FName key;
         std::optional<int> step;
         bool present{};
+        std::string table;
     };
 
     std::optional<std::vector<Followup>> followups(const QuestFields& fields, const Map& active, U::FName parent, const void* row)
@@ -523,6 +525,7 @@ namespace
         U::FScriptArrayHelper authored(fields.followups, fields.followups->ContainerPtrToValuePtr<void>(row));
         if (authored.Num() < 0 || authored.Num() > 16) return {};
         std::vector<Followup> result;
+        std::vector<journal::QuestTemplate> mounted;
         auto* table = authored.Num() ? quest_table(fields.schema) : nullptr;
         const void* parent_template = table ? table->FindRowUnchecked(parent) : nullptr;
         for (int index = 0; index < authored.Num(); ++index)
@@ -531,24 +534,38 @@ namespace
             if (name == parent || !quest_id(std::string_view{quest_text(name)}) ||
                 std::ranges::find(result, name, &Followup::key) != result.end()) return {};
             if (const auto* existing = active.get(name))
-                result.push_back({name, fields.step->GetPropertyValueInContainer(existing), true});
-            else if (const auto* row = table ? table->FindRowUnchecked(name) : nullptr)
+                result.push_back({name, fields.step->GetPropertyValueInContainer(existing), true, {}});
+            else if (const auto* definition = table ? table->FindRowUnchecked(name) : nullptr)
             {
-                const auto step = fields.start(row);
+                const auto step = fields.start(definition);
                 if (!step) return {};
-                result.push_back({name, step, false});
+                result.push_back({name, step, false, {}});
             }
             else
             {
-                if (!parent_template) return {};
-                U::FScriptArrayHelper stock(fields.followups, fields.followups->ContainerPtrToValuePtr<void>(parent_template));
-                if (stock.Num() != authored.Num()) return {};
-                for (int i = 0; i < stock.Num(); ++i)
-                    if (fields.followup_key->GetPropertyValue(stock.GetRawPtr(i)) !=
-                        fields.followup_key->GetPropertyValue(authored.GetRawPtr(i))) return {};
-                result.push_back({name, {}, false});
+                mounted.push_back({quest_text(name), nullptr, {}});
+                result.push_back({name, {}, false, {}});
             }
         }
+        journal::resolve_followup_tables(fields.schema, quest_text(parent), row, mounted);
+        const auto* authored_values = fields.followups->ContainerPtrToValuePtr<void>(row);
+        const bool matches_stock_chain = !mounted.empty() && parent_template && fields.followups->Identical(authored_values,
+            fields.followups->ContainerPtrToValuePtr<void>(parent_template));
+        auto missing = mounted.begin();
+        for (auto& next : result)
+        {
+            if (next.step) continue;
+            if (missing->row)
+            {
+                next.step = fields.start(missing->row);
+                if (!next.step) return {};
+                next.table = std::move(missing->table);
+            }
+            else if (!matches_stock_chain) return {};
+            ++missing;
+        }
+        if (std::ranges::count_if(result, [](const auto& next) { return next.step && !next.present; }) >
+            max_journal - active.rows->Num()) return {};
         return result;
     }
 
@@ -1162,7 +1179,7 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         !quest_map(offers, room->board.actor, STR("Contracts"), max_menu, fields.schema) ||
         !flags.bind<U::FNameProperty, U::FIntProperty>(room->save, room->save, STR("Flags"), max_journal)) return refusal("catalog_extent");
 
-    std::vector<silverfish::native_stock_quest_journal::OfferedTemplate> available;
+    std::vector<journal::QuestTemplate> available;
     std::vector<std::string> ready;
     Inventory inventory;
     const bool inventory_ready = inventory.bind(room->receiving);
@@ -1176,7 +1193,7 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         return true;
     });
     if (!offers_read) return refusal("catalog_scope_changed");
-    silverfish::native_stock_quest_journal::match_offer_tables(static_cast<U::FStructProperty*>(offers.value), available);
+    journal::match_offer_tables(static_cast<U::FStructProperty*>(offers.value), available);
     const auto catalogued = active.visit([&](const void* entry, void* row) {
         const auto key = static_cast<U::FNameProperty*>(active.key)->GetPropertyValue(entry);
         auto id = quest_text(key);
@@ -1208,7 +1225,7 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
         return true;
     });
     if (!catalogued || !unchanged(*room, host, pawn, board)) return refusal("catalog_scope_changed");
-    std::ranges::sort(available, {}, &silverfish::native_stock_quest_journal::OfferedTemplate::id);
+    std::ranges::sort(available, {}, &journal::QuestTemplate::id);
     std::vector<std::string> offered;
     offered.reserve(available.size());
     for (auto& entry : available)
@@ -1363,7 +1380,12 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         }
         std::vector<std::string> followups;
         for (const auto& chain : qualifying->followups)
-            if (chain.step) followups.push_back(std::format("{}:{}:{}", quest_text(chain.key), *chain.step, chain.present ? 1 : 0));
+        {
+            if (!chain.step) continue;
+            auto entry = std::format("{}:{}:{}", quest_text(chain.key), *chain.step, chain.present ? 1 : 0);
+            if (!chain.table.empty()) entry.append(":").append(chain.table);
+            followups.push_back(std::move(entry));
+        }
         proof.followups = csv(followups);
         proof.expected = complete;
         proof.cash = qualifying->cash;
@@ -1423,9 +1445,22 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 const auto actual = inventory.objectives(room->receiving, qualifying->objectives);
                 if (!actual || *actual != owned) return unverified();
             }
+            if (std::ranges::any_of(qualifying->followups, [](const auto& next) { return !next.table.empty(); }) &&
+                (!still_bound() || !verify_result())) return unverified();
             for (const auto& next : qualifying->followups)
             {
                 const auto* row = active.get(next.key);
+                if (!next.table.empty())
+                {
+                    const auto* definition = journal::loaded_template(fields.schema, quest_text(next.key), next.table);
+                    if (!definition || fields.start(definition) != next.step) return unverified();
+                    if (!row)
+                    {
+                        if (!active.add(next.key, definition)) return unverified();
+                        row = active.get(next.key);
+                    }
+                    if (!row || !active.value->Identical(row, definition)) return unverified();
+                }
                 if (next.step ? !row || fields.step->GetPropertyValueInContainer(row) != *next.step : row != nullptr)
                     return unverified();
             }

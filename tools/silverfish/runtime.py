@@ -5074,6 +5074,8 @@ class Bridge:
                        if action in (native_world_loot.PRESENT_CLAIM, native_loose_pickup.PRESENT_CLAIM)
                        and self.local_bridge is not None else
                        (12,) if action == native_shop_view.PROJECT_ITEM and self.local_bridge is not None else
+                       (9, 10) if action in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
+                                             native_board_contract.BROKER_OFFER_COMMAND) and self.local_bridge is not None else
                        (10,) if action == native_board_contract.COMMAND else ())
         def field_limit(index):
             if self.local_bridge is not None:

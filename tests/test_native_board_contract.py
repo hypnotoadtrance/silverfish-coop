@@ -245,6 +245,30 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 result(EYE, "turnin", "inspect", 2, -10, followups=invalid)
 
+    async def test_mounted_followup_proofs_bind_table_paths_and_reach_the_bridge(self):
+        source = "/ContentPack/QuestData/Followups.MarketFollowups"
+        entries = ",".join(f"MountedQuestFollowup_{index:02}:1:0:{source}" for index in range(board.MAX_FOLLOWUPS))
+        before = result(EYE, "turnin", "inspect", 2, -10, followups=entries)[board.KEY]
+        applied = result(EYE, "turnin", "apply", 2, -10, followups=entries)[board.KEY]
+        self.assertEqual(board._receipt("guest", before, applied)["followups"][0], {
+            "quest_id": "MountedQuestFollowup_00", "step": 1, "present": False, "template": source,
+        })
+        changed = entries.replace(source, source + "Replacement", 1)
+        with self.assertRaisesRegex(RuntimeError, "inspected follow-ups"):
+            board._receipt("guest", before, result(EYE, "turnin", "apply", 2, -10, followups=changed)[board.KEY])
+        for invalid in (f"Next:1:1:{source}", "Next:1:0:/ContentPack/Invalid", f"Next:1:0:{source}:extra"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                result(EYE, "turnin", "inspect", 2, -10, followups=invalid)
+
+        arguments = board.apply_arguments(before)
+        self.assertGreater(len(arguments[2]), 1024)
+        self.assertTrue(arguments[2].endswith("|followups=" + entries))
+        bridge = runtime.Bridge(Path("unused"), None)
+        bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=RuntimeError("received by native bridge")))
+        with self.assertRaisesRegex(RuntimeError, "received by native bridge"):
+            await bridge.command(board.COMMAND, "turnin", "apply", PAWN, BOARD, EYE, *arguments)
+        bridge.local_bridge.command.assert_awaited_once()
+
     def test_largest_supported_objective_receipt_survives_parsing(self):
         deposited = ",".join(f"{index:032X}:2147483647:2147483646:{index + 100:032X}"
                              for index in range(1, board.MAX_OBJECTIVES))

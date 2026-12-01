@@ -2839,6 +2839,7 @@ async def verify_guest_quest_row(client, quest, expected):
 
 
 MOUNTED_JOURNAL_QUEST = "SFCoop_MountedQuestFixture"
+MOUNTED_JOURNAL_FOLLOWUP = "SFCoop_MountedQuestFollowup"
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
 
 
@@ -2886,13 +2887,44 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     runtime.write_json(shared / "a-mounted-board-proof.json", {
         **identity, "verified": True, "accepted": click, "row": expected,
     })
+    ready = await message(shared / "b-mounted-board-ready.json", match, timeout=12)
+    completed = f"{MOUNTED_JOURNAL_QUEST}|{native_board_contract.COMPLETE}|{final}|{MOUNTED_JOURNAL_TABLE}"
+    followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
+    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST,
+                                 f"{MOUNTED_JOURNAL_QUEST}|{final}|{final}|{MOUNTED_JOURNAL_TABLE}")
+    assert await fixture.action(74, "mounted-view-child") == b"stock-mounted-journal-absent"
+    menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
+    began = time.time()
+    redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
+    assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
+    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
+    await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
+    assert await fixture.action(74, "mounted-view-child") == f"stock-mounted-journal-visible\t1\t{final}".encode("ascii")
+
+    def completion():
+        return next((row for row in worker_events(client.control, since=began)
+                     if row.get("event") == "native_wire_board_interaction" and row.get("state") == "completed"
+                     and row.get("quest") == MOUNTED_JOURNAL_QUEST), None)
+
+    event = await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8)
+    target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
+    replay = await client.gameplay_action("native-quest-turnin", event["operation_id"], target)
+    assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
+        native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
+    assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
+                                   "template": MOUNTED_JOURNAL_TABLE}], replay
+    runtime.write_json(shared / "a-mounted-followup-proof.json", {
+        **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
+        "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
+    })
     await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
-                   MOUNTED_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
-                   "retirement of the fixture quest after board acceptance", timeout=8)
+                   all(name + "|" not in client.stock_quest_journal.applied
+                       for name in (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_FOLLOWUP)),
+                   "retirement of the test quest chain", timeout=8)
 
 
-async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged):
+async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged, stock_balances):
     seed = (await fixture.action(72, "mounted-seed")).decode("ascii").split("\t")
     assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
     match = lambda row: quick_slot_match(identity, row)
@@ -2905,10 +2937,18 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     runtime.write_json(shared / "b-mounted-board-enabled.json", identity)
     try:
         await message(shared / "a-mounted-board-proof.json", match, timeout=34)
+        host_xp, guest_xp, shared_cash = await stock_balances()
+        finished = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
+        assert len(finished) == 4 and finished[0] == "stock-mounted-journal-finished", finished
+        _, cash, xp = map(int, finished[1:])
+        runtime.write_json(shared / "b-mounted-board-ready.json", {**identity, "cash": cash, "xp": xp})
+        await message(shared / "a-mounted-followup-proof.json", match, timeout=38)
+        assert await stock_balances() == (host_xp + xp, guest_xp + xp, shared_cash + cash)
     finally:
         assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"
     assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
-    assert checkpoint_unchanged(), "Board acceptance changed the disk checkpoint"
+    assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
+    assert checkpoint_unchanged(), "The mounted quest chain changed the disk checkpoint"
     runtime.write_json(shared / "b-mounted-board-cleaned.json", identity)
 
 
@@ -3081,7 +3121,8 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         assert baseline == checkpoint(engine)["revision"]
         runtime.write_json(shared / f"b-stock-board-wallet-{operation}.json", identity)
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
-    await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"])
+    await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"],
+                                    stock_balances)
 
 
 async def prove_guest_simmi(shared, fixture, client, identity):
