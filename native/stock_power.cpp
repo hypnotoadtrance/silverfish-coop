@@ -371,15 +371,12 @@ namespace
             auto* toggle = target->GetClassPrivate()->GetFunctionByNameInChain(STR("TogglePower"));
             if (!powered || !bulb || !live(toggle) || toggle->GetOuterPrivate() != base ||
                 toggle->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || toggle->GetReturnProperty() ||
-                toggle->GetNumParms() != (spot ? 0 : 1) || toggle->GetParmsSize() != (spot ? 0 : 1)) continue;
-            auto* lit = spot ? nullptr : parameter<U::FBoolProperty>(toggle, STR("Lit"), 0);
-            if (!spot && !lit) continue;
+                toggle->GetNumParms() != 0 || toggle->GetParmsSize() != 0) continue;
             if (powered->GetPropertyValueInContainer(target) == desired && flag(bulb, STR("bVisible")) == desired)
                 continue;
-            std::uint8_t args{};
-            if (lit) lit->SetPropertyValueInContainer(&args, desired);
             powered->SetPropertyValueInContainer(target, desired);
-            target->ProcessEvent(toggle, spot ? nullptr : &args);
+            target->ProcessEvent(toggle, nullptr);
+            if (!live(bulb) || flag(bulb, STR("bVisible")) != desired) return false;
         }
         return live(device.actor) && state(device).powered == desired;
     }

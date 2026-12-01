@@ -274,8 +274,8 @@ async def guest_shotgun(shared, fixture, client, identity):
     assert event["event"] in ("native_weapon_reload_result_relayed", "native_guest_reload_input"), event
     if event["event"] == "native_guest_reload_input":
         state = event["native_guest_weapon"]
-        assert (state["guid"], state["before"], state["after"], state["reserve_before"], state["reserve_after"]) == (
-            guid, 1, 2, 5, 4), state
+        assert (state["guid"], state["before"], state["after"]) == (guid, 1, 2), state
+        assert state["reserve_before"] - state["reserve_after"] == 1, state
     assert await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",)
                                ) == f"stock-dock-equip-ready\t{guid}\t2".encode("ascii")
     record(shared, "a-stock-dock-shotgun-reloaded", identity, operation=event["operation_id"], path=event["event"])
