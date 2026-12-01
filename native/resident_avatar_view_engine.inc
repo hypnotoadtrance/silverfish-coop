@@ -271,18 +271,22 @@
 
     std::optional<Vector> head_mesh_offset(U::UObject* body, U::FName bone, U::FName helmet)
     {
-        const auto neck = socket_transform(body, bone, 2);
-        const auto origin = socket_transform(body, helmet, 2);
+        Call location{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
+        if (!location.name(STR("InSocketName"), bone)) return {};
+        const auto neck = location.structure_result<Vector>(vector_type);
+        const auto origin = socket_transform(body, helmet, 0);
         if (!neck || !origin) return {};
         const Vector scale{origin->Scale3D.X, origin->Scale3D.Y, origin->Scale3D.Z};
-        if (!std::ranges::all_of(scale, [](double value) { return std::isfinite(value) && std::abs(value) > .01; }))
+        if (!std::ranges::all_of(scale, [](double value) { return std::isfinite(value) && std::abs(value) > .000001; }))
+            return {};
+        const Vector displacement{origin->Translation.X - (*neck)[0], origin->Translation.Y - (*neck)[1],
+            origin->Translation.Z - (*neck)[2]};
+        if (!std::ranges::all_of(displacement, [](double value) { return std::isfinite(value) && std::abs(value) < 50.; }))
             return {};
         const auto& q = origin->Rotation;
-        auto offset = rotate_vector({origin->Translation.X - neck->Translation.X,
-            origin->Translation.Y - neck->Translation.Y, origin->Translation.Z - neck->Translation.Z},
-            {-q.X, -q.Y, -q.Z}, q.W);
+        auto offset = rotate_vector(displacement, {-q.X, -q.Y, -q.Z}, q.W);
         for (std::size_t i = 0; i < offset.size(); ++i) offset[i] /= scale[i];
-        return std::ranges::all_of(offset, [](double value) { return std::isfinite(value) && std::abs(value) < 50.; }) ?
+        return std::ranges::all_of(offset, [](double value) { return std::isfinite(value) && std::abs(value) < 5000.; }) ?
             std::optional{offset} : std::nullopt;
     }
 

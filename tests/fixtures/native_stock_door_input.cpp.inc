@@ -400,6 +400,21 @@ namespace silverfish::stock_power_fixture
         auto result = std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
             lamps.at(static_cast<std::size_t>(state->lamp));
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (state->lamp == power::LampCondition::broken && live(actor) &&
+            std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) != gas_lamp_classes.end())
+        {
+            namespace reflected = silverfish::weather_reflection;
+            auto* mesh = object_field(actor, STR("PropMesh"));
+            reflected::Call material{mesh, STR("/Script/Engine.PrimitiveComponent:GetMaterial"), 2, 16};
+            if (!material.param<U::FIntProperty>(STR("ElementIndex"), 0, 4) ||
+                !material.object(STR("ReturnValue"), 8, STR("/Script/Engine.MaterialInterface"), true))
+                return "stock_gas_lamp_glass_unavailable";
+            material.copy_at(0, std::int32_t{1});
+            material.invoke(mesh);
+            auto* glass = material.output(8);
+            return result + (live(glass) && glass->GetPathName() ==
+                STR("/Game/Assets/Materials/Mat_Misc/M_Invisible.M_Invisible") ? "\tglass\t0" : "\tglass\t1");
+        }
         auto* light = object_field(actor, STR("PointLight"));
         auto* visible = field<U::FBoolProperty>(light, STR("bVisible"));
         if (field<U::FBoolProperty>(actor, STR("Lit")) && visible && light->GetOuterPrivate() == actor)
@@ -409,12 +424,36 @@ namespace silverfish::stock_power_fixture
 
     std::string toggle_host_gas_lamp(const power::Seat& seat, std::string_view name)
     {
-        if (seat.server || !qualified(seat, name) || !power::read(seat, name))
+        const bool break_lamp = name.starts_with("break@");
+        if (break_lamp) name.remove_prefix(6);
+        const auto state = !seat.server && qualified(seat, name) ? power::read(seat, name) : std::nullopt;
+        if (!state)
             return "stock_gas_lamp_scope_unavailable";
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name ||
             std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) == gas_lamp_classes.end())
             return "stock_gas_lamp_actor_unavailable";
+        if (break_lamp)
+        {
+            if (state->powered || state->lamp != power::LampCondition::intact) return "stock_gas_lamp_not_unlit";
+            const U::FName entry{STR("PropBroken"), U::FNAME_Find};
+            auto* method = actor->GetClassPrivate()->GetFunctionByNameInChain(entry);
+            auto* location = input<U::FStructProperty>(method, STR("HitLoc"), 0);
+            auto* instigator = input<U::FObjectProperty>(method, STR("Instigator"), 24);
+            auto* instigator_type = instigator ? instigator->GetPropertyClass().Get() : nullptr;
+            if (!location || location->GetSize() != 24 ||
+                location->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+                !instigator_type || !seat.pawn->IsA(instigator_type) || method->GetNumParms() != 2 ||
+                method->GetParmsSize() != 32 || method->GetReturnProperty() ||
+                method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return "stock_gas_lamp_break_unavailable";
+            alignas(8) std::array<std::byte, 32> args{};
+            const auto point = static_cast<U::AActor*>(actor)->K2_GetActorLocation();
+            const std::array coords{point.X(), point.Y(), point.Z()};
+            std::memcpy(args.data(), coords.data(), 24);
+            instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args.data()), seat.pawn);
+            actor->ProcessEvent(method, args.data());
+            return "stock_gas_lamp_break_invoked";
+        }
         auto* component = object_field(actor, STR("PropMesh"));
         const auto event = U::FName{STR("SendInteractionToActor"), U::FNAME_Find};
         auto* method = actor->GetClassPrivate()->GetFunctionByNameInChain(event);

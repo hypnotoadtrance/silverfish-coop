@@ -1731,7 +1731,7 @@ async def read_gas_lamps(fixture, expected=None):
         for actor in OBSERVATORY_GAS_LAMPS:
             latest[actor] = (await fixture.action(28, actor)).decode("ascii")
         states = tuple(latest[actor] for actor in OBSERVATORY_GAS_LAMPS)
-        valid = {f"power\t{state}\tnone\tlight\t{state}" for state in (0, 1)}
+        valid = {f"power\t{state}\tintact\tlight\t{state}" for state in (0, 1)}
         if set(states) <= valid:
             lights = tuple(state.endswith("\t1") for state in states)
             if expected is None or lights == expected:
@@ -1767,6 +1767,13 @@ async def prove_host_gas_lamps(shared, fixture, engine, identity, checkpoint):
 
     last = await message(shared / "a-gas-lamps-4.json", lambda row: quick_slot_match(identity, row), timeout=10)
     assert tuple(last["lights"]) == baseline
+    for actor, powered in zip(OBSERVATORY_GAS_LAMPS, baseline, strict=True):
+        if powered:
+            assert await fixture.action(STOCK_GAS_LAMP_ACTION, actor) == b"stock_gas_lamp_interaction_invoked"
+        assert await fixture.action(STOCK_GAS_LAMP_ACTION, f"break@{actor}") == b"stock_gas_lamp_break_invoked"
+    await prove_broken_gas_lamps(fixture)
+    runtime.write_json(shared / "b-gas-lamps-break.json", identity)
+    await message(shared / "a-gas-lamps-break.json", lambda row: quick_slot_match(identity, row), timeout=12)
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
 
 
@@ -1779,6 +1786,20 @@ async def prove_guest_gas_lamps(shared, fixture, client, identity):
         if index == 4:
             assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / f"a-gas-lamps-{index}.json", {**identity, "lights": lights})
+    await message(shared / "b-gas-lamps-break.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    await prove_broken_gas_lamps(fixture)
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-gas-lamps-break.json", identity)
+
+
+async def prove_broken_gas_lamps(fixture):
+    expected = b"power\t0\tbroken\tglass\t0"
+    async with asyncio.timeout(8):
+        while True:
+            states = [await fixture.action(28, actor) for actor in OBSERVATORY_GAS_LAMPS]
+            if states == [expected] * len(OBSERVATORY_GAS_LAMPS):
+                return
+            await asyncio.sleep(.08)
 
 
 async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):

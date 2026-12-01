@@ -37,7 +37,8 @@ namespace
     {
         const U::TCHAR *type, *power;
         Kind kind;
-        bool flame() const { return kind == Kind::lantern || kind == Kind::gas_lamp || kind == Kind::candle; }
+        bool breakable_lamp() const { return kind == Kind::lantern || kind == Kind::gas_lamp; }
+        bool flame() const { return breakable_lamp() || kind == Kind::candle; }
         bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch; }
     };
 
@@ -160,15 +161,18 @@ namespace
         device.hit = component(actor, STR("Sphere"), STR("/Script/Engine.SphereComponent"));
         device.mesh = component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent"));
         device.light = component(actor, STR("PointLight"), STR("/Script/Engine.PointLightComponent"));
-        if (kind->kind == Kind::lantern)
+        if (kind->breakable_lamp())
         {
             device.broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
             if (!device.broken) return {};
             // Stock break retires the trigger, flame, and glass before we sample it.
             if (device.broken->GetPropertyValueInContainer(actor) && device.mesh &&
                 object(actor, STR("RootComponent")) == device.mesh) return device;
-            device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
-            if (!device.glass) return {};
+            if (kind->kind == Kind::lantern)
+            {
+                device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
+                if (!device.glass) return {};
+            }
         }
         if (!device.hit || !device.mesh || !device.light || object(actor, STR("RootComponent")) != device.mesh ||
             !component(actor, STR("FX_CandleFlame_01_Converted"), STR("/Script/Niagara.NiagaraComponent"))) return {};
@@ -282,6 +286,38 @@ namespace
         if (!parameter<U::FByteProperty>(function, STR("NewType"), 0) || function->GetReturnProperty()) return false;
         mesh->ProcessEvent(function, &mode);
         return collision_mode(mesh) == mode;
+    }
+
+    constexpr auto material_type = STR("/Script/Engine.MaterialInterface");
+
+    U::UObject* invisible_glass_material()
+    {
+        return find<U::UObject>(STR("/Game/Assets/Materials/Mat_Misc/M_Invisible.M_Invisible"));
+    }
+
+    U::UObject* gas_glass_material(U::UObject* mesh)
+    {
+        namespace reflected = silverfish::weather_reflection;
+        reflected::Call get{mesh, STR("/Script/Engine.PrimitiveComponent:GetMaterial"), 2, 16};
+        if (!get.param<U::FIntProperty>(STR("ElementIndex"), 0, 4) ||
+            !get.object(STR("ReturnValue"), 8, material_type, true)) return nullptr;
+        get.copy_at(0, std::int32_t{1});
+        get.invoke(mesh);
+        return get.output(8);
+    }
+
+    bool set_gas_glass_material(U::UObject* mesh, U::UObject* material)
+    {
+        namespace reflected = silverfish::weather_reflection;
+        auto* type = find<U::UClass>(material_type);
+        reflected::Call set{mesh, STR("/Script/Engine.PrimitiveComponent:SetMaterial"), 2, 16};
+        if (!live(material) || !type || !material->IsA(type) ||
+            !set.param<U::FIntProperty>(STR("ElementIndex"), 0, 4) ||
+            !set.object(STR("Material"), 8, material_type)) return false;
+        set.copy_at(0, std::int32_t{1});
+        set.copy_at(8, material);
+        set.invoke(mesh);
+        return gas_glass_material(mesh) == material;
     }
 
     bool set_power(const Device& device, bool desired, bool stop_burn, bool cue)
@@ -411,6 +447,7 @@ namespace
         bool overlap_suppressed{}, hidden{}, collision{}, retired{};
         bool projected_break{}, glass_visible{};
         std::uint8_t sphere_collision{};
+        U::FWeakObjectPtr gas_glass_material;
     };
     struct GuestView
     {
@@ -443,10 +480,16 @@ namespace
             {
                 auto* broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
                 auto* glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
-                if (broken && broken->GetPropertyValueInContainer(actor) && glass &&
-                    !flag(glass, STR("bVisible")) && collision_mode(sphere) == 0 &&
-                    set_visible(glass, entry.glass_visible) && set_collision(sphere, entry.sphere_collision))
-                    broken->SetPropertyValueInContainer(actor, false);
+                if (broken && broken->GetPropertyValueInContainer(actor) && collision_mode(sphere) == 0)
+                {
+                    auto* mesh = component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent"));
+                    auto* invisible = entry.gas_glass_material.Get() ? invisible_glass_material() : nullptr;
+                    const bool restored = glass ? !flag(glass, STR("bVisible")) && set_visible(glass, entry.glass_visible) :
+                        invisible && gas_glass_material(mesh) == invisible &&
+                            set_gas_glass_material(mesh, entry.gas_glass_material.Get());
+                    if (restored && set_collision(sphere, entry.sphere_collision))
+                        broken->SetPropertyValueInContainer(actor, false);
+                }
             }
             if (entry.overlap_suppressed && live(sphere) && sphere->GetOuterPrivate() == actor &&
                 !flag(sphere, STR("bGenerateOverlapEvents"))) set_overlap(sphere, true);
@@ -497,17 +540,25 @@ namespace
         {
             const auto original_collision = collision_mode(device.hit);
             const auto original_visibility = flag(device.glass, STR("bVisible"));
-            if (!original_collision || !set_power(device, false, false, false) || !set_visible(device.glass, false))
+            const bool gas = device.profile->kind == Kind::gas_lamp;
+            auto* original_material = gas ? gas_glass_material(device.mesh) : nullptr;
+            auto* invisible = gas ? invisible_glass_material() : nullptr;
+            if (!original_collision || (gas && (!original_material || !invisible)) ||
+                !set_power(device, false, false, false))
                 return "stock_switch_lamp_break_unverified";
-            if (!set_collision(device.hit, 0))
+            const bool hid_glass = gas ? set_gas_glass_material(device.mesh, invisible) : set_visible(device.glass, false);
+            if (!hid_glass || !set_collision(device.hit, 0))
             {
-                set_visible(device.glass, original_visibility);
+                if (gas) set_gas_glass_material(device.mesh, original_material);
+                else set_visible(device.glass, original_visibility);
                 set_collision(device.hit, *original_collision);
+                set_power(device, current.powered, false, false);
                 return "stock_switch_lamp_break_unverified";
             }
             mirror->projected_break = true;
             mirror->glass_visible = original_visibility;
             mirror->sphere_collision = *original_collision;
+            mirror->gas_glass_material = original_material;
             device.broken->SetPropertyValueInContainer(device.actor, true);
         }
         if (expected.lamp == Lamp::removed)
@@ -668,7 +719,7 @@ namespace silverfish::native_stock_power
             std::optional<State> current;
             if (const auto device = qualify(seat, actor, entry.profile, level))
                 current = state(*device);
-            else if (entry.profile->kind == Kind::lantern && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
+            else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                 current = State{false, Lamp::removed};
             if (current && current != entry.published)
             {
