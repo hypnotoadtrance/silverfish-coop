@@ -104,6 +104,25 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(body=malformed), self.assertRaisesRegex(RuntimeError, "valid request body"):
                 journal.parse_reply(projected(*QUESTS, mounted), fields, malformed)
 
+    def test_runtime_display_round_trips_alongside_table_backed_rows(self):
+        source = "~2;Caf%C3%A9%3B marker;Guide;-;1;One%2C two%0AThree;1;-;0"
+        runtime_row = (journal.ROW, "RuntimeQuest", "1", "2", source)
+        table = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        mounted = (journal.ROW, "MountedQuest", "2", "4", table)
+        records = (*QUESTS, mounted, runtime_row)
+        host = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        self.assertEqual(host["displays"], {"RuntimeQuest": source})
+        self.assertEqual(host["templates"], {"MountedQuest": table})
+        body = (journal._encode(host["rows"], host["templates"], host["displays"]) + "\n").encode("ascii")
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, "body")
+        self.assertEqual(journal.parse_reply(projected(*records), fields, body)[journal.KEY], {**host, "epoch": VISIT})
+        for damaged in (source + "|surplus", source + ",surplus", source + "é", "~" + "A" * journal.RUNTIME_ROW_LIMIT):
+            with self.subTest(source=damaged[:80]), self.assertRaisesRegex(RuntimeError, "invalid quest row"):
+                journal.parse_reply(captured((*runtime_row[:-1], damaged)), (NONCE, journal.CAPTURE, OBSERVATORY))
+        over_limit = tuple((journal.ROW, f"RuntimeQuest{i}", "1", "2", "~" + "A" * 3000) for i in range(6))
+        with self.assertRaisesRegex(RuntimeError, "too much runtime display data"):
+            journal.parse_reply(captured(*over_limit), (NONCE, journal.CAPTURE, OBSERVATORY))
+
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
         templates = {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests" for name in rows}

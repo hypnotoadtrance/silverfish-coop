@@ -14,7 +14,10 @@ HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 MAX_ROWS = 128
-BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT)
+RUNTIME_ROW_LIMIT = 3 * 1024
+RUNTIME_BODY_LIMIT = 16 * 1024
+BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT
+_RUNTIME_SOURCE = re.compile(r"~[\x20-\x2b\x2d-\x7b\x7d-\x7e]+")
 PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
 PHOTO_RESULT = "native_resident_stock_photo"
@@ -56,11 +59,16 @@ def parse_photo_reply(raw, fields):
     return {PHOTO_RESULT: outcome}
 
 
+def _runtime_source(value):
+    return (isinstance(value, str) and len(value) <= RUNTIME_ROW_LIMIT
+            and _RUNTIME_SOURCE.fullmatch(value) is not None)
+
+
 def _rows(records):
-    rows, templates = {}, {}
+    rows, templates, displays = {}, {}, {}
     for record in records:
         if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
-                or len(record) == 5 and not table_object_path(record[4])):
+                or (len(record) == 5 and not (table_object_path(record[4]) or _runtime_source(record[4])))):
             raise RuntimeError("The stock journal returned an invalid quest row")
         try:
             step, final = map(int, record[2:4])
@@ -71,13 +79,17 @@ def _rows(records):
             raise RuntimeError("The stock journal returned an invalid quest step")
         rows[record[1]] = [step, final]
         if len(record) == 5:
-            templates[record[1]] = record[4]
-    return {"rows": rows, "templates": templates} if templates else {"rows": rows}
+            sources = displays if record[4].startswith("~") else templates
+            sources[record[1]] = record[4]
+    if sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT:
+        raise RuntimeError("The stock journal returned too much runtime display data")
+    return {"rows": rows, **({"templates": templates} if templates else {}),
+            **({"displays": displays} if displays else {})}
 
 
-def _encode(rows, templates=None):
-    templates = templates or {}
-    return ",".join(f"{name}|{step}|{final}" + (f"|{templates[name]}" if name in templates else "")
+def _encode(rows, templates=None, displays=None):
+    sources = (templates or {}) | (displays or {})
+    return ",".join(f"{name}|{step}|{final}" + (f"|{sources[name]}" if name in sources else "")
                     for name, (step, final) in sorted(rows.items())) or "-"
 
 
@@ -104,7 +116,7 @@ def parse_reply(raw, fields, body=None):
                 or lines[1] != [HEADER + "-guest", visit, count]):
             raise RuntimeError("The stock guest journal receipt did not match its visit or applied rows")
         rows = _rows(lines[2:])
-        encoded = _encode(rows["rows"], rows.get("templates"))
+        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"))
         if status == "applied":
             if encoded != payload:
                 raise RuntimeError("The stock guest journal readback did not match the host rows")
@@ -205,10 +217,14 @@ class GuestView:
                        for name, steps in rows.items())):
             return
         templates = frame.get("templates", {})
+        displays = frame.get("displays", {})
         if (not isinstance(templates, dict) or not templates.keys() <= rows.keys()
-                or any(not table_object_path(path) for path in templates.values())):
+                or any(not table_object_path(path) for path in templates.values())
+                or not isinstance(displays, dict) or not displays.keys() <= rows.keys() or templates.keys() & displays.keys()
+                or any(not _runtime_source(source) for source in displays.values())
+                or sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT):
             return
-        payload = _encode(rows, templates)
+        payload = _encode(rows, templates, displays)
         if self.applied == payload or time.monotonic() < self.retry_at:
             return
         try:

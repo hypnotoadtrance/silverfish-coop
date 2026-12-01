@@ -1,5 +1,6 @@
 #include "stock_quest_journal.hpp"
 
+#include "content_paths.hpp"
 #include "guest_join.hpp"
 #include "local_bridge.hpp"
 #include "quest_rewards.hpp"
@@ -16,6 +17,7 @@
 #include <format>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <utility>
 #include <vector>
 
@@ -26,12 +28,17 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FText.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
 
 namespace journal = silverfish::native_stock_quest_journal;
 
@@ -212,15 +219,8 @@ namespace
     {
         std::string id;
         int step{}, final{};
-        std::string table;
+        std::string source;
         bool operator==(const Row&) const = default;
-    };
-
-    struct RequestRow
-    {
-        Row row;
-        U::FName key;
-        const void* definition;
     };
 
     struct ProjectionState
@@ -319,6 +319,23 @@ namespace
         return result;
     }
 
+#include "quest_journal_runtime_display.inc"
+
+    struct PropertyDeleter
+    {
+        U::FProperty* property;
+        void operator()(void* value) const { property->DestroyAndFreeValue(value); }
+    };
+    using PropertyValue = std::unique_ptr<void, PropertyDeleter>;
+
+    struct RequestRow
+    {
+        Row row;
+        U::FName key;
+        const void* definition;
+        PropertyValue runtime_definition;
+    };
+
     std::optional<Row> parse(std::string_view text)
     {
         const auto name_end = text.find('|');
@@ -328,9 +345,10 @@ namespace
         const auto table_start = text.find('|', step_end + 1);
         const auto final = number(text.substr(step_end + 1,
             table_start == text.npos ? text.npos : table_start - step_end - 1));
-        const auto table = table_start == text.npos ? std::string_view{} : text.substr(table_start + 1);
-        if (!step || !final || *final <= 0 || (table_start != text.npos && !valid_table_path(table))) return {};
-        return Row{std::string{text.substr(0, name_end)}, *step, *final, std::string{table}};
+        const auto source = table_start == text.npos ? std::string_view{} : text.substr(table_start + 1);
+        if (!step || !final || *final <= 0 || (table_start != text.npos &&
+            (source.starts_with("~") ? source.size() > journal::runtime_row_limit : !valid_table_path(source)))) return {};
+        return Row{std::string{text.substr(0, name_end)}, *step, *final, std::string{source}};
     }
 
     void append_rows(std::string& data, std::span<const Row> rows)
@@ -338,7 +356,7 @@ namespace
         for (const auto& row : rows)
         {
             data.append(std::format("native-stock-quest-row\t{}\t{}\t{}", row.id, row.step, row.final));
-            if (!row.table.empty()) data.append("\t").append(row.table);
+            if (!row.source.empty()) data.append("\t").append(row.source);
             data.push_back('\n');
         }
     }
@@ -385,6 +403,8 @@ namespace
         std::optional<std::vector<LoadedQuestTable>> mounted;
         const auto* rows = quests.entries.data(save);
         std::vector<Row> result;
+        std::size_t runtime_bytes{};
+        bool display_bound{};
         for (int index = 0; index < rows->GetMaxIndex(); ++index)
         {
             if (!rows->IsValidIndex(index)) continue;
@@ -393,16 +413,25 @@ namespace
             auto id = wire_id(key);
             if (id.empty()) continue;
             const auto* data = quests.row->ContainerPtrToValuePtr<void>(entry);
+            const auto final = quests.final->GetPropertyValueInContainer(data);
+            if (final <= 0) continue;
             std::string source;
             if (!table->FindRowUnchecked(key))
             {
                 if (!mounted)
-                    mounted = quests.bind_display() ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
+                {
+                    display_bound = quests.bind_display();
+                    mounted = display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
+                }
                 source = mounted_source(quests, *mounted, key, data);
-                if (source.empty()) continue;
+                if (source.empty())
+                {
+                    if (!display_bound || runtime_bytes >= journal::runtime_body_limit) continue;
+                    source = capture_runtime_display(quests, data);
+                    if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes) continue;
+                    runtime_bytes += source.size();
+                }
             }
-            const auto final = quests.final->GetPropertyValueInContainer(data);
-            if (final <= 0) continue;
             auto step = quests.step->GetPropertyValueInContainer(data);
             if (step > 0)
             {
@@ -417,13 +446,6 @@ namespace
         std::ranges::sort(result, {}, &Row::id);
         return result;
     }
-
-    struct PropertyDeleter
-    {
-        U::FProperty* property;
-        void operator()(void* value) const { property->DestroyAndFreeValue(value); }
-    };
-    using PropertyValue = std::unique_ptr<void, PropertyDeleter>;
 
     constexpr std::array scientist_topics{STR("Topic_PostHuman"), STR("Topic_Threshold"), STR("Topic_EatherDrill"),
         STR("Topic_DrillData"), STR("Topic_MicroDrill"), STR("Topic_DrillLab"), STR("Topic_DrillReverseOrder")};
@@ -522,6 +544,7 @@ namespace
         std::vector<std::string> received;
         requested.reserve(rows.size());
         received.reserve(rows.size());
+        std::size_t runtime_bytes{};
         for (const auto text : rows)
         {
             auto value = parse(text);
@@ -529,15 +552,29 @@ namespace
                 return {"native_quest_journal_invalid_payload"};
             received.push_back(value->id);
 
-            auto* source = value->table.empty() ? table : mounted_table(quests, value->table);
+            if (value->source.starts_with("~"))
+            {
+                runtime_bytes += value->source.size();
+                auto display = decode_runtime_display(value->source);
+                if (!display || runtime_bytes > journal::runtime_body_limit)
+                    return {"native_quest_journal_invalid_payload"};
+                const auto wide = RC::to_wstring(value->id);
+                const U::FName key{wide.c_str(), U::FNAME_Add};
+                if (wire_id(key) != value->id || !runtime_text_layout(quests)) continue;
+                PropertyValue definition{quests.row->AllocateAndInitializeValue(), {quests.row}};
+                if (!definition || !write_runtime_display(quests, definition.get(), *display)) continue;
+                requested.push_back({std::move(*value), key, definition.get(), std::move(definition)});
+                continue;
+            }
+            auto* source = value->source.empty() ? table : mounted_table(quests, value->source);
             const auto key = known_name(value->id);
             const auto* definition = source && key ? source->FindRowUnchecked(*key) : nullptr;
             if (!definition || !quests.valid_details(definition))
             {
-                if (!value->table.empty()) continue;
+                if (!value->source.empty()) continue;
                 return {"native_quest_journal_invalid_payload"};
             }
-            requested.push_back({std::move(*value), *key, definition});
+            requested.push_back({std::move(*value), *key, definition, {}});
         }
         std::ranges::sort(requested, {}, [](const RequestRow& row) -> const auto& { return row.row.id; });
 
@@ -556,7 +593,7 @@ namespace
             if (table->FindRowUnchecked(key) && !id.empty()) continue;
             if (std::ranges::any_of(requested, [&](const auto& entry) { return entry.key == key; })) continue;
             if (last.save.Get() == save && std::ranges::any_of(last.rows, [&](const auto& prior) {
-                    return !prior.table.empty() && prior.id == id;
+                    return !prior.source.empty() && prior.id == id;
                 })) continue;
             if (replacement->Num() + requested.size() >= sparse_limit)
                 return {"native_quest_journal_staging_limit"};

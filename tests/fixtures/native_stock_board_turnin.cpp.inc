@@ -3,6 +3,7 @@
 #include "save_scope.hpp"
 #include "stock_wallet.hpp"
 #include <Unreal/Engine/UDataTable.hpp>
+#include <Unreal/FText.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 
 namespace
@@ -220,6 +221,9 @@ namespace
     constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
     constexpr auto mounted_quest_name = STR("SFCoop_MountedQuestFixture");
     constexpr auto mounted_child_name = STR("SFCoop_MountedQuestFollowup");
+    constexpr auto runtime_quest_name = STR("SFCoop_RuntimeQuestFixture");
+    constexpr auto runtime_quest_title = STR("Caf\u00e9; mark | target 50%");
+    constexpr auto runtime_quest_details = STR("First visit, confirm.\nThen report.");
     U::FWeakObjectPtr mounted_board, mounted_configure;
 
     std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
@@ -339,6 +343,62 @@ namespace
             final->GetPropertyValueInContainer(entry));
     }
 
+    std::string stock_runtime_journal_fixture(U::UObject* save, std::string_view action, Role role)
+    {
+        TurninMap active;
+        auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+        auto* title = field<U::FTextProperty>(schema, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
+        auto* details = field<U::FArrayProperty>(schema, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
+        auto* description = details ? U::CastField<U::FTextProperty>(details->GetInner()) : nullptr;
+        const auto size = U::FText::StaticSize();
+        if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !title || !description ||
+            size <= 0 || size > U::FText::MaxStorageSize || title->GetSize() != size || description->GetSize() != size)
+            return "stock_runtime_journal_schema_unavailable";
+        const U::FName name{runtime_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
+        auto* entry = active.row(name);
+        if (role == Role::host && action == "mounted-runtime-seed")
+        {
+            auto* table = find<U::UDataTable>(mounted_table_path);
+            const U::FName child{mounted_child_name, U::FNAME_Find};
+            const auto* definition = table ? table->FindRowUnchecked(child) : nullptr;
+            if (entry || !definition || table->GetRowStruct().Get() != schema) return "stock_runtime_journal_unavailable";
+            entry = active.add(name, row);
+            if (!entry) return "stock_runtime_journal_unavailable";
+            row->CopyCompleteValue(entry, definition);
+            step->SetPropertyValueInContainer(entry, 1);
+            U::FScriptArrayHelper lines(details, details->ContainerPtrToValuePtr<void>(entry));
+            lines.EmptyValues();
+            const auto set = [](U::FTextProperty* property, void* destination, const U::TCHAR* value) {
+                const U::FText text{value};
+                alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+                text.CopyBorrowedTo(buffer.data());
+                property->CopyCompleteValue(destination, buffer.data());
+            };
+            set(title, title->ContainerPtrToValuePtr<void>(entry), runtime_quest_title);
+            set(description, lines.GetRawPtr(lines.AddValues(1)), runtime_quest_details);
+            return std::format("stock-runtime-journal-seeded\t1\t{}", final->GetPropertyValueInContainer(entry));
+        }
+        if (role == Role::host && action == "mounted-runtime-retire")
+            return active.remove(name, row) ? "stock-runtime-journal-absent" : "stock_runtime_journal_retire_failed";
+        if (role != Role::client || action != "mounted-runtime-view") return "stock_runtime_journal_fixture_invalid";
+        if (!entry) return "stock-runtime-journal-absent";
+        U::FScriptArrayHelper lines(details, details->ContainerPtrToValuePtr<void>(entry));
+        const auto get = [](U::FTextProperty* property, const void* source) {
+            alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+            property->InitializeValue(buffer.data());
+            property->CopySingleValue(buffer.data(), source);
+            return U::FText::StealFromBuffer(buffer.data()).ToString();
+        };
+        if (lines.Num() != 1 || get(title, title->ContainerPtrToValuePtr<void>(entry)) != runtime_quest_title ||
+            get(description, lines.GetRawPtr(0)) != runtime_quest_details)
+            return "stock_runtime_journal_text_unverified";
+        return std::format("stock-runtime-journal-visible\t{}\t{}", step->GetPropertyValueInContainer(entry),
+            final->GetPropertyValueInContainer(entry));
+    }
+
     std::string stock_board_turnin_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -349,8 +409,11 @@ namespace
             return "stock_board_turnin_fixture_scope_unavailable";
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
             request.pawn.starts_with("mounted-"))
-            return request.pawn.starts_with("mounted-board-") ? stock_mounted_board_fixture(seat, request.pawn, role)
-                : stock_mounted_journal_fixture(canonical, request.pawn, role);
+        {
+            if (request.pawn.starts_with("mounted-board-")) return stock_mounted_board_fixture(seat, request.pawn, role);
+            if (request.pawn.starts_with("mounted-runtime-")) return stock_runtime_journal_fixture(canonical, request.pawn, role);
+            return stock_mounted_journal_fixture(canonical, request.pawn, role);
+        }
         if (request.action == 72 && role == Role::host)
         {
             if (request.pawn == "callback") return finish_turnin_witness();
