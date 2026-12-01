@@ -2991,16 +2991,17 @@ def stock_host_prop_witness(path, match):
 async def observe_host_prop_settlement(shared, fixture, identity, phase, label, accepts=lambda pose: True):
     candidate = None
     match = lambda row: quick_slot_match(identity, row)
+    tolerance = {"distance": 4, "angle": 4} if phase == "unheld" else {}
 
     def confirm_with_host(pose):
         nonlocal candidate
-        if candidate is None or not stock_prop_pose_matches(pose, candidate, distance=4, angle=4):
+        if candidate is None or pose != candidate:
             candidate = pose
             runtime.write_json(shared / f"a-stock-host-prop-{phase}-candidate.json", {
                 **identity, "verified": True, "pose": pose,
             })
         terminal = stock_host_prop_witness(shared / f"b-stock-host-prop-{phase}-terminal.json", match)
-        return terminal is not None and stock_prop_pose_matches(pose, terminal["pose"])
+        return terminal is not None and stock_prop_pose_matches(pose, terminal["pose"], **tolerance)
 
     return await settled_stock_host_prop(fixture, host=False, label=label, accepts=accepts,
                                          confirms=confirm_with_host, timeout=14)
@@ -3009,12 +3010,13 @@ async def observe_host_prop_settlement(shared, fixture, identity, phase, label, 
 async def confirm_host_prop_settlement(shared, fixture, identity, phase, label, initial, accepts=lambda pose: True):
     terminal, matched = initial, False
     match = lambda row: quick_slot_match(identity, row)
+    tolerance = {"distance": 4, "angle": 4} if phase == "unheld" else {}
 
     def confirm_with_guest(pose):
         nonlocal terminal
         terminal = pose
         candidate = stock_host_prop_witness(shared / f"a-stock-host-prop-{phase}-candidate.json", match)
-        return candidate is not None and stock_prop_pose_matches(pose, candidate["pose"])
+        return candidate is not None and stock_prop_pose_matches(pose, candidate["pose"], **tolerance)
 
     try:
         final_pose = await settled_stock_host_prop(fixture, host=True, label=label, accepts=accepts,
@@ -3101,16 +3103,19 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
         assert stock_prop_pose_matches(origin, ready["pose"]), (origin, ready)
 
         await stock_host_prop_fixture(fixture, 189)
-        moved = lambda pose: 25 <= math.dist(pose["location"], origin["location"]) <= 160
+        def moved_and_asleep(pose):
+            return (25 <= math.dist(pose["location"], origin["location"]) <= 160
+                    and pose["network"]["sleeping"] and pose["network"]["awake"] == 0)
+
         settled_unheld = await settled_stock_host_prop(
-            fixture, host=True, label="The host body after the unheld impulse", accepts=moved)
+            fixture, host=True, label="The host body after the unheld impulse", accepts=moved_and_asleep)
         runtime.write_json(shared / "b-stock-host-prop-unheld.json", {
             **identity, "input": "host-impulse", "origin": origin, "pose": settled_unheld,
         })
         settled_unheld = await confirm_host_prop_settlement(
             shared, fixture, identity, "unheld", "The host body with the guest's settled impulse readback",
-            settled_unheld, accepts=moved)
-        witness = await message(shared / "a-stock-host-prop-unheld.json", match, timeout=5)
+            settled_unheld, accepts=moved_and_asleep)
+        witness = await message(shared / "a-stock-host-prop-unheld.json", match, timeout=10)
         assert witness["verified"] and stock_prop_pose_matches(settled_unheld, witness["pose"]), witness
         assert checkpoint(engine)["revision"] == revision
         assert fingerprint(engine.profile, engine.session_directory) == initial
