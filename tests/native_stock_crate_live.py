@@ -24,7 +24,6 @@ from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 CLAIM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_CLAIM_PROOF"
 RUNTIME_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF"
-CABINET_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF"
 RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C runtime:"
 RUNTIME_SMALL_CABINET = (
     "LootCabnet_Small_BP_C /Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C runtime:"
@@ -348,7 +347,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     gameplay_action = client.gameplay_action
 
     async def hold_report(action, operation, target, *args, **kwargs):
-        if action == native_crate_outcome.REPORT:
+        if action == native_crate_outcome.REPORT and not cabinet:
             await release_report.wait()
         return await gameplay_action(action, operation, target, *args, **kwargs)
 
@@ -384,21 +383,32 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
             for side in (1, 2):
                 staged = await wait_message(shared, f"b-{stem}-stage-{side}.json", identity)
                 if area == CROSSROADS or cabinet:
-                    await await_stock_guest_prop_approach(client, staged["position"], identity=identity, tolerance=35,
-                                                          label="the guest's exact crate approach")
+                    position = await await_stock_guest_prop_approach(
+                        client, staged["position"], identity=identity, tolerance=35, label="the guest's exact crate approach")
+                    if cabinet:
+                        runtime.write_json(shared / f"a-{stem}-at-{side}.json", {**identity, "position": position})
                 async with sample_guest_ticks(fixture) as sample:
-                    for _ in range(15):
+                    attempts = []
+                    for _ in range(6 if cabinet else 15):
                         requested_us = time.monotonic_ns() // 1000
                         requested = time.time()
-                        pressed = await fixture.action(12, "input-timing" if sample_projection else "")
+                        raw = await fixture.action(12, "input-timing" if sample_projection else "")
+                        pressed = raw.split(b"\t", 1)[0] if cabinet else raw
+                        if cabinet:
+                            attempts.append(raw.decode("ascii", errors="backslashreplace"))
+                            runtime.write_json(shared / f"a-{stem}-attempts-{side}.json", {**identity, "results": attempts})
                         if pressed not in RETRY:
                             break
                         await asyncio.sleep(.1)
                     assert pressed == PRESSED or pressed in RETRY, pressed
+                    runtime.write_json(shared / f"a-{stem}-press-{side}.json",
+                                       {**identity, "result": pressed.decode("ascii")})
                     if pressed == PRESSED:
                         rolled = await wait_for(lambda: local_roll(client.control, crate), "the exact stock local crate roll")
                         sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
-                        if rolled["item_count"] == 0:
+                        if cabinet:
+                            assert rolled["item_count"] > 0, ("The cabinet must roll loot for the pickup check", rolled)
+                        elif rolled["item_count"] == 0:
                             assert lid_before is not None, rolled
                             lid_open = await wait_for_crate_lid_motion(fixture, lid_before)
                             preview = pending_preview(rolled["operation_id"])
@@ -421,8 +431,6 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                                 sample["local_projection"] = projection_intervals(
                                     projection_capture, rolled, item, requested_us, observed_us)
                         release_report.set()
-                runtime.write_json(shared / f"a-{stem}-press-{side}.json",
-                                   {**identity, "result": pressed.decode("ascii")})
                 if pressed == PRESSED:
                     break
     finally:
@@ -491,7 +499,7 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
         else:
             assert len(stage) == 1, stage
         runtime.write_json(shared / f"b-{stem}-stage-{side}.json", {**identity, **details})
-        pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity)
+        pressed = await wait_message(shared, f"a-{stem}-press-{side}.json", identity, timeout=22 if cabinet else 12)
         if pressed["result"] == PRESSED.decode():
             break
     assert pressed["result"] == PRESSED.decode(), pressed

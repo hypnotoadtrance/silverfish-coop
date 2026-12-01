@@ -1376,6 +1376,13 @@ namespace
         if (request.action == 12 && role == Role::client)
         {
             arm_crate_breakdown(seat, crate, box);
+            if (observatory_cabinet)
+            {
+                std::array<std::string, 2> focus{"-", "-"};
+                const auto result = silverfish::stock_door_fixture::press_with_exact_focus(
+                    pawn, box, *point, stock_crate_flag, focus);
+                return std::format("{}\t{}\t{}", result, focus[0], focus[1]);
+            }
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
             if (crossroads && request.crate_submit_us)
                 return std::string(silverfish::stock_door_fixture::press_timed(

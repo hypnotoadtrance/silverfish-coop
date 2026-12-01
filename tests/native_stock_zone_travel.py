@@ -36,6 +36,7 @@ from ._native_resident_host_detached_save_fixture import (
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
 STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
+STOCK_OBSERVATORY_CABINET_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF"
 STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
@@ -3824,7 +3825,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from . import _native_stock_crate_live_fixture as crates
 
         initial = {**identity, "map": OBSERVATORY}
-        crate = crates.OBSERVATORY_CABINET if os.environ.get(crates.CABINET_FLAG) == "1" else crates.CRATE
+        crate = crates.OBSERVATORY_CABINET if os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) == "1" else crates.CRATE
         await crates.run_optional(shared, initial, "a", crates.guest(shared, fixture, client, initial, crate=crate),
                                   name="crate", area=OBSERVATORY)
         if os.environ.get(crates.CLAIM_FLAG) == "1":
@@ -3973,7 +3974,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_crossroads_fall(shared, fixture, client, identity),
                                name="crossroads-fall", timeout=60)
-        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1":
             from . import _native_stock_crate_live_fixture as crates
 
             await crates.run_optional(shared, identity, "a", crates.guest(
@@ -4526,7 +4527,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
 
-        crate = crates.OBSERVATORY_CABINET if os.environ.get(crates.CABINET_FLAG) == "1" else crates.CRATE
+        crate = crates.OBSERVATORY_CABINET if os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) == "1" else crates.CRATE
         await crates.run_optional(shared, guest, "b", crates.host(shared, fixture, engine, host, guest,
                                                                  character, pawn, checkpoint, crate=crate),
                                   name="crate", area=OBSERVATORY)
@@ -4750,7 +4751,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint,
                                                           host_scope=identity["scope"]),
                                name="crossroads-fall", timeout=60)
-        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1":
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1":
             from . import _native_stock_crate_live_fixture as crates
 
             await crates.run_optional(shared, guest, "b", crates.host(
