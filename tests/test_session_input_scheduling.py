@@ -1834,8 +1834,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(marked.wait(), 1)
             crate_operation = uuid.uuid5(identity, f"{session}:{epoch}:guest:crate:12:{crate}").hex
             self.assertEqual([entry.args[0] for entry in request.await_args_list], [
-                {"action": "native-loot-open", "operation_id": crate_operation, "target": crate},
-                {"action": native_stock_door.ACTION, "operation_id": operation, "target": f"{epoch}@{door}"},
+                {"action": "native-loot-open", "operation_id": crate_operation, "target": crate, "zone_epoch": epoch},
+                {"action": native_stock_door.ACTION, "operation_id": operation, "target": f"{epoch}@{door}",
+                 "zone_epoch": epoch},
             ])
             client.control.event.assert_any_call("native_stock_crate_interaction", sequence=12,
                                                  operation_id=crate_operation, crate=crate, input_source="memory_input")
@@ -2651,6 +2652,31 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         entry = service.NativeGuestRequest(guest, request, response, identity,
                                            host.guest_lease_ids()[identity[1]], host.native_request_visit(), None)
         host.native_requests.put_nowait(entry)
+
+    async def test_host_checks_source_visit_before_admitting_the_action(self):
+        host = self.host_native_queue()
+        host.zone_epoch = "a" * 32
+        host.enqueue_native_request = AsyncMock(return_value={"ok": True})
+        request = {"action": service.native_loose_pickup.CLAIM, "target": "item", "operation_id": "a" * 32}
+        refused = {"ok": False, "error": "game_snapshot_unavailable"}
+        self.assertEqual(host.guest_request("guest", request), refused)
+        self.assertEqual(host.guest_request("guest", {**request, "zone_epoch": "b" * 32}), refused)
+        host.enqueue_native_request.assert_not_called()
+        current = {**request, "zone_epoch": host.zone_epoch}
+        self.assertEqual(await host.guest_request("guest", current), {"ok": True})
+        host.enqueue_native_request.assert_awaited_once_with("guest", request)
+        self.assertIn("zone_epoch", current)
+
+    async def test_guest_never_stamps_a_source_pawn_with_the_destination_visit(self):
+        request = AsyncMock(return_value={"ok": True})
+        client = self.guest(request)
+        client.zone_epoch, client.expected_zone, client.host_session = "b" * 32, OBSERVATORY, "session"
+        client.last_game = {"state": "connected", "map": OBSERVATORY}
+        client.game_visit = ("session", "a" * 32, OBSERVATORY)
+        client.transport.connected = True
+        with self.assertRaisesRegex(RuntimeError, "game_connection_unavailable"):
+            await client.gameplay_action("native-loot-open", "c" * 32, "source-crate")
+        request.assert_not_called()
 
     async def test_host_skips_stale_queued_work_before_the_next_valid_action(self):
         action = service.native_loose_pickup.CLAIM

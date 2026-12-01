@@ -401,6 +401,9 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         host.smg_holds, host.native_requests = None, asyncio.Queue()
         host.native_request_ready = asyncio.Event()
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        host.native_request_visit = lambda: service.Host.native_request_visit(host)
+        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
+        host.guest_lease_ids = lambda: {character: "lease"}
         host.pickup_audio = SimpleNamespace(frame=lambda *args, **kwargs: None)
         host.pending_guest_saves = {character: (pawn, {})}
 
@@ -421,7 +424,7 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
         host.last_game["native_guest_save_retention"] = True
         before = host.last_game
 
-        request = {"action": native_guest_weapon.SELECT_EQUIPMENT, "target": f"current@{guid}", "operation_id": operation}
+        request = {"action": native_guest_weapon.SELECT_EQUIPMENT, "target": f"current@{guid}", "operation_id": operation, "zone_epoch": "current"}
         self.assertEqual(service.Host.guest_request(host, "unknown", request), {"ok": False, "error": "guest_not_active"})
         rejected = service.Host.guest_request(host, "peer", dict(request, action="native-guest-weapon-fire"))
         self.assertEqual(rejected, {"ok": False, "error": "native_host_action_unavailable"})
@@ -454,7 +457,7 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         command.side_effect = reload_reply
         request = {"action": native_guest_weapon.RELOAD, "target": f"{guid}@current@same-ammo",
-                   "operation_id": reload_operation}
+                   "operation_id": reload_operation, "zone_epoch": "current"}
         with self.assertRaisesRegex(party.RuleError, "native_guest_reload_stock_round_required"):
             await native_guest_weapon.perform(host, bridge, character, reload_operation, native_guest_weapon.RELOAD,
                                               f"{guid}@current")

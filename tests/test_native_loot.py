@@ -119,10 +119,10 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         character = "11aa22bb-33cc-44dd-88ee-9900aabbccdd"
         host = SimpleNamespace(stopping=False, resident_native_host=True,
             authenticated_guest=Mock(return_value=("guest", character)), guest_leave_pending=lambda _: False,
-            enqueue_native_request=Mock(return_value={"ok": True}))
+            zone_epoch="a" * 32, enqueue_native_request=Mock(return_value={"ok": True}))
         request = {"action": native_loot.LOCKPICK, "operation_id": OPERATION,
                    "target": "@".join(("a" * 32, crate, "B" * 32, "1", "2", "1", "crate"))}
-        self.assertEqual(Host.guest_request(host, "connected guest", request), {"ok": True})
+        self.assertEqual(Host.guest_request(host, "connected guest", {**request, "zone_epoch": host.zone_epoch}), {"ok": True})
         host.enqueue_native_request.assert_called_once_with("connected guest", request)
         host.authenticated_guest.return_value = None
         self.assertEqual(Host.guest_request(host, "unadmitted guest", request), {"ok": False, "error": "guest_not_active"})

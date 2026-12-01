@@ -328,7 +328,8 @@ class GuestInput:
         target = "@".join((stroke.epoch, stroke.guid, stroke.token, str(sequence), view))
         try:
             reply = await self.client.transport.request(
-                {"action": AIM_ACTION, "operation_id": operation, "target": target}, timeout=.5)
+                {"action": AIM_ACTION, "operation_id": operation, "target": target,
+                 "zone_epoch": stroke.epoch}, timeout=.5)
         except (OSError, RuntimeError, ValueError):
             return
         if reply.get("ok") and self.stroke == stroke:

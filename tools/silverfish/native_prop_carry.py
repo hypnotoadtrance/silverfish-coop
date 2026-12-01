@@ -531,7 +531,7 @@ class Guest:
                     service.control.event("native_prop_carry_local_release_failed", reason=str(failure))
 
     async def _pose(self, target):
-        request = dict(action=AIM, operation_id=uuid.uuid4().hex, target=target)
+        request = dict(action=AIM, operation_id=uuid.uuid4().hex, target=target, zone_epoch=self.service.zone_epoch)
         try:
             reply = await self.service.transport.request(request, timeout=.7)
             reason = None if reply.get("ok") else reply.get("error", "native_prop_carry_pose_refused")

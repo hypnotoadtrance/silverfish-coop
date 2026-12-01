@@ -43,6 +43,9 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
             pickup_audio=SimpleNamespace(frame=lambda *args, **kwargs: None),
         )
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        host.native_request_visit = lambda: service.Host.native_request_visit(host)
+        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
+        host.guest_lease_ids = lambda: {CHARACTER: "lease"}
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[
             {"ack": {"message": "mounted"}},
             RuntimeError(native_ladder.WAITING_FOR_SNAP),
@@ -50,7 +53,7 @@ class NativeLadderTests(unittest.IsolatedAsyncioTestCase):
         ]))
 
         def request(edge, visit=VISIT):
-            return {"action": native_ladder.ACTION, "operation_id": uuid.uuid4().hex,
+            return {"action": native_ladder.ACTION, "operation_id": uuid.uuid4().hex, "zone_epoch": VISIT,
                     "target": f"{visit}@ladder:{edge}:5,-7,9"}
 
         async def dispatch(body):

@@ -86,7 +86,7 @@ from .runtime import (Bridge, MAP, MENU, NATIVE_RESIDENT_GUEST_STATUS, NATIVE_RE
 from .udp_ownership import owns_udp_port
 
 
-PROTOCOL = 2
+PROTOCOL = 3
 MENU_HOST_GUEST_LIMIT = 4
 _MENU_CHECKPOINT_BYTES = 8 * 1024**2
 _MENU_NATIVE_SAVE_BYTES = 128 * 1024**2
@@ -123,6 +123,10 @@ _NATIVE_REQUESTS_PER_PASS = 3
 _NATIVE_REQUEST_CAPACITY = 8
 _REQUEST_HANDLER_ERRORS = (AttributeError, LookupError, TypeError)
 _NATIVE_REQUEST_PASS_SECONDS = .025
+# The wipe coordinator already validates the source or destination visit
+# together with its wipe ID. Those acknowledgments drive the transition itself.
+_WIPE_TRAVEL_ACTIONS = (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED,
+                        native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED)
 _GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
@@ -3007,8 +3011,7 @@ class Host:
             return self.enqueue_native_request(guest_id, request)
         if self.guest_leave_pending(guest_id):
             return {"ok": False, "error": "native_session_leave_pending"}
-        if action in (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED,
-                      native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED):
+        if action in _WIPE_TRAVEL_ACTIONS:
             if (not self.last_game.get(native_resident_wipe.CAPABILITY)
                     or set(request) != {"action", "operation_id", "target"}):
                 return {"ok": False, "error": "native_wipe_scope_unavailable"}
@@ -3017,6 +3020,11 @@ class Host:
                     self, character, action, request["operation_id"], request["target"])}
             except party.RuleError as error:
                 return {"ok": False, "error": str(error)}
+        # Admit shared actions against the visit where the guest sent them.
+        # Keep the operation payload unchanged for existing receipts and handlers.
+        if request.get("zone_epoch") != self.zone_epoch:
+            return {"ok": False, "error": "game_snapshot_unavailable"}
+        request = {key: value for key, value in request.items() if key != "zone_epoch"}
         if self.resident_native_host and action == native_resident_party.REVIVE:
             if set(request) != {"action", "operation_id", "target"}:
                 return {"ok": False, "error": "native_resident_party_invalid_request"}
@@ -6779,7 +6787,7 @@ def validate_invite(invite: dict, build: str, *, catalog: bool = False) -> dict:
         required.add("character_id")
     if type(invite) is not dict or not required.issubset(invite) or invite["schema"] != 1:
         raise ValueError("Unrecognized invitation file")
-    if invite["game_build"] != build or invite["protocol_version"] not in {1, PROTOCOL}:
+    if invite["game_build"] != build or invite["protocol_version"] not in {1, 2, PROTOCOL}:
         raise ValueError("Invitation and staged game/mod build are incompatible")
     if not isinstance(invite["host"], str) or type(invite["port"]) is not int or not 0 < invite["port"] < 65536:
         raise ValueError("Invitation has an invalid endpoint")
@@ -7397,6 +7405,11 @@ class Client:
         if not self.transport.connected or (action != "keep" and self.last_game.get("state") != "connected"):
             raise RuntimeError("game_connection_unavailable")
         area, epoch, session = self.last_game.get("map"), self.zone_epoch, self.host_session
+        if action != "keep" and action not in _WIPE_TRAVEL_ACTIONS and (
+                self.needs_travel or self.server_transitioning
+                or self.expected_zone and area != self.expected_zone
+                or self.game_visit and self.game_visit != (session, epoch, area)):
+            raise RuntimeError("game_connection_unavailable")
         authored_visit = None
         door_visit = None
         crate_visit = None
@@ -7442,6 +7455,8 @@ class Client:
             if same_round:
                 target = f"{target}@{native_guest_weapon.SAME_AMMO}"
         request = {"action": action, "operation_id": operation_id, "target": target}
+        if action not in _WIPE_TRAVEL_ACTIONS:
+            request["zone_epoch"] = epoch
         if merchant is not None:
             request["merchant"] = merchant
         if action == "keep":

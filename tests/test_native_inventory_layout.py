@@ -314,6 +314,8 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             pickup_audio=SimpleNamespace(frame=Mock(return_value=None)), checkpoint_native=AsyncMock(),
         )
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        host.native_request_visit = lambda: service.Host.native_request_visit(host)
+        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         def queue_save(character, pawn, *, game):
             self.assertIs(game, host.last_game)
             host.pending_guest_saves[character] = pawn, {}
@@ -336,7 +338,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         bridge = runtime.Bridge(Path("."), None)
         bridge.local_bridge = SimpleNamespace(command=command)
         bridge.resident_host_native_status = True
-        request = {"action": layout.ACTION, "target": edit.target, "operation_id": edit.operation(NAMESPACE)}
+        request = {"action": layout.ACTION, "target": edit.target, "operation_id": edit.operation(NAMESPACE), "zone_epoch": VISIT}
 
         async def dispatch(request):
             current = asyncio.create_task(service.Host.guest_request(host, "peer", request))
@@ -458,7 +460,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_consumable_settles_once_in_the_exact_retained_save(self):
         event = consumable.ConsumableInput(SCOPE, 1, MEAL.replace("|2|", "|1|"))
-        request = {"action": consumable.ACTION, "operation_id": event.operation(NAMESPACE), "target": event.target}
+        request = {"action": consumable.ACTION, "operation_id": event.operation(NAMESPACE), "target": event.target, "zone_epoch": VISIT}
         host = SimpleNamespace(
             resident_native_host=True, stopping=False, native_checkpoint_unsafe=False, transitioning=False,
             native_requests=asyncio.Queue(), native_request_ready=asyncio.Event(), last_seen=time.monotonic(),
@@ -473,6 +475,8 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             native_pickup=SimpleNamespace(forget_committed_row=Mock()),
         )
         host.enqueue_native_request = lambda *args: service.Host.enqueue_native_request(host, *args)
+        host.native_request_visit = lambda: service.Host.native_request_visit(host)
+        host.next_guest_native_request = lambda: service.Host.next_guest_native_request(host)
         def queue_save(character, pawn, *, game):
             self.assertIs(game, host.last_game)
             host.pending_guest_saves[character] = pawn, {}

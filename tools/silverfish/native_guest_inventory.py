@@ -272,8 +272,8 @@ class GuestBootstrap:
             incoming = Incoming(visit, operation)
             while self.visit(client) == visit:
                 target = f"{visit.session}@{visit.epoch}@{incoming.index}"
-                reply = await client.transport.request({"action": ACTION, "operation_id": operation, "target": target},
-                                                       timeout=5)
+                reply = await client.transport.request({"action": ACTION, "operation_id": operation, "target": target,
+                                                       "zone_epoch": visit.epoch}, timeout=5)
                 if self.visit(client) != visit:
                     return
                 if not isinstance(reply, dict) or reply.get("ok") is not True:

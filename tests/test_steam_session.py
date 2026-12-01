@@ -298,6 +298,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         authority.last_game = {"state": "hosting", "map": OBSERVATORY}
         authority.zone_epoch = epoch
         authority.authenticated_guest = Mock(return_value=("guest", "fixture-character"))
+        authority.guest_lease_ids = Mock(return_value={"fixture-character": "fixture-lease"})
         request = {"guest_id": "fixture-guest", "credential": "x" * 32, "character_id": "fixture-character",
                    "protocol_version": service.PROTOCOL, "game_build": BUILD}
 
@@ -314,7 +315,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(loose, "claim", AsyncMock(return_value={"fixture": "private_item"})))
         async with host.playing(role="host", network_run=host_control.run):
             server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, admit,
-                                           on_request=authority.enqueue_native_request)
+                                           on_request=authority.guest_request)
             self.addAsyncCleanup(server.close)
             await host.transport.host(server.address[1], fingerprint=sha256(identity.certificate_pem.encode()).hexdigest())
             route = guest._route = await guest.transport.join(LOBBY)
@@ -329,6 +330,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     client.zone_epoch, client.expected_zone, client.host_session = epoch, OBSERVATORY, "session"
                     client.last_game = {"state": "connected", "map": OBSERVATORY}
                     target = f"loose:{OBSERVATORY}.Observitory_P:PersistentLevel.Case_Test_C_1"
+                    late = await wire.request({"action": loose.CLAIM, "operation_id": "c" * 32,
+                                               "target": target, "zone_epoch": "d" * 32})
+                    self.assertEqual(late, {"ok": False, "error": "game_snapshot_unavailable"})
+                    loose.claim.assert_not_called()
                     self.assertEqual(await client.gameplay_action(loose.CLAIM, "b" * 32, target),
                                      {"fixture": "private_item"})
                     await queued
