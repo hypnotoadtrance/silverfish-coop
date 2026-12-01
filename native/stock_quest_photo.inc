@@ -151,6 +151,9 @@
         U::FName quest;
         int channel{}, after{}, final{};
         std::string report;
+        bool rewards{};
+        std::vector<U::FName> reward_flags;
+        PropertyValue flags_before;
     };
 
     struct PhotoGuest

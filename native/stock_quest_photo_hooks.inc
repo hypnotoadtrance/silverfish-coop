@@ -12,6 +12,7 @@ void journal::install_photo_hooks()
         {
             begin_narrative_note(component, function, channel);
             begin_dialogue_effects(component, function, channel);
+            if (defer_guest_trigger_rewards(call, component, function)) return;
             begin_scripted_dialogue(component, function, channel);
             begin_quest_trigger(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;

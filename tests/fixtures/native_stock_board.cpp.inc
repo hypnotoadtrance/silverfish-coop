@@ -325,8 +325,8 @@ namespace
         return std::format("{}\t{}\t{}", position, before, after);
     }
 
-    template <typename Key, typename Value>
-    bool stock_simmi_effect(U::UScriptStruct* schema, void* response, const U::TCHAR* field_name, Value key_value, int points)
+    template <typename Key, typename Schema, typename Value>
+    bool stock_fixture_effect(Schema* schema, void* object, const U::TCHAR* field_name, Value key_value, int points)
     {
         auto* property = field<U::FMapProperty>(schema, field_name);
         auto* key = property ? U::CastField<Key>(property->GetKeyProp()) : nullptr;
@@ -336,7 +336,7 @@ namespace
         const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
             value->GetSize(), value->GetMinAlignment());
         if (value->GetOffset_Internal() != layout.ValueOffset) return false;
-        auto* rows = property->ContainerPtrToValuePtr<U::FScriptMap>(response);
+        auto* rows = property->template ContainerPtrToValuePtr<U::FScriptMap>(object);
         auto* entry = rows->FindOrAdd(&key_value, layout,
             [key](const void* item) { return key->GetValueTypeHash(item); },
             [key](const void* left, const void* right) { return key->Identical(left, right); },
@@ -521,10 +521,10 @@ namespace
             if (const auto failure = stock_simmi_clue(seat, schema, prepared.get(), clue); !failure.empty())
                 return std::string{failure};
             if (!stock_simmi_narrative(schema, prepared.get()) ||
-                !stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
+                !stock_fixture_effect<U::FNameProperty>(schema, prepared.get(),
                     STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
                     U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
-                !stock_simmi_effect<U::FByteProperty>(schema, prepared.get(),
+                !stock_fixture_effect<U::FByteProperty>(schema, prepared.get(),
                     STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F"), std::uint8_t{2}, 9))
                 return "simmi_fixture_stock_effects_unavailable";
             auto* starts = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
@@ -766,6 +766,25 @@ namespace
         if (operation == "ready") return "stock-quest-trigger-ready\t" + RC::to_utf8_string(trigger->GetPathName());
         const auto step = journal::active_step(save, wall_tape_quest);
         if (operation == "step") return std::format("stock-quest-trigger-step\t{}", step.value_or(0));
+        if (operation == "rewards")
+            return std::format("stock-quest-trigger-rewards\t{}\t{}\t{}",
+                journal::save_flag(save, "WallTapeFixture_Flag").value_or(0),
+                journal::save_flag(save, "Rep_Commune").value_or(0),
+                journal::save_flag(save, "Adv_Commune").value_or(0));
+        if (operation == "configure-rewards")
+        {
+            auto* forced = field<U::FBoolProperty>(trigger, STR("ForceComplete"));
+            auto* overwrite = field<U::FBoolProperty>(trigger, STR("Overwrite"));
+            if (!forced || !overwrite ||
+                !stock_fixture_effect<U::FNameProperty>(trigger, trigger, STR("Set_SaveFlags"),
+                    U::FName{STR("WallTapeFixture_Flag"), U::FNAME_Add}, 7) ||
+                !stock_fixture_effect<U::FByteProperty>(trigger, trigger, STR("Rep_OnComplete"), std::uint8_t{2}, 9) ||
+                !stock_fixture_effect<U::FByteProperty>(trigger, trigger, STR("Adv_OnComplete"), std::uint8_t{2}, 5))
+                return "quest_trigger_fixture_rewards_schema";
+            forced->SetPropertyValueInContainer(trigger, true);
+            overwrite->SetPropertyValueInContainer(trigger, false);
+            return "stock-quest-trigger-configured";
+        }
         if (operation == "seed" && role == Role::host && !step)
         {
             auto* instance = object_field(world, STR("OwningGameInstance"));

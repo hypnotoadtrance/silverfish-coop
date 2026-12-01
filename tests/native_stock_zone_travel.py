@@ -2866,6 +2866,8 @@ def dialogue_reputation(status):
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
 WALL_TAPE_QUEST = "QPO_WallTape"
+WALL_TAPE_FLAG = "WallTapeFixture_Flag"
+WALL_TAPE_ADVANTAGE = "Adv_Commune"
 STOCK_QUEST_TRIGGER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUEST_TRIGGER_PROOF"
 FUEL_TANK_QUEST = "Sab_Fuel_01"
 FUEL_TANK_COUNTER = "Kill_ForestTank"
@@ -2917,13 +2919,22 @@ async def load_wall_tape_trigger(fixture):
     return actor
 
 
+async def wall_tape_rewards(fixture):
+    response = await fixture.action(212, "rewards")
+    status, *points = response.decode("ascii").split("\t")
+    assert status == "stock-quest-trigger-rewards" and len(points) == 3, response
+    return [int(value) for value in points]
+
+
 async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     actor = await load_wall_tape_trigger(fixture)
     try:
         prepared = await message(shared / "b-stock-wall-tape-trigger-ready.json", match, timeout=32)
         assert prepared["actor"] == actor, prepared
+        assert await fixture.action(212, "configure-rewards") == b"stock-quest-trigger-configured"
         await verify_guest_quest_row(client, WALL_TAPE_QUEST, f"{WALL_TAPE_QUEST}|1|2")
+        before = await wall_tape_rewards(fixture)
         start = time.time()
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         report_body = f"!step|{actor}|{WALL_TAPE_QUEST}|1|2"
@@ -2943,6 +2954,7 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
                     while (local := await fixture.action(212, "step")) == b"stock-quest-trigger-step\t1":
                         await asyncio.sleep(.1)
                 assert local == b"stock-quest-trigger-step\t2", local
+                assert await wall_tape_rewards(fixture) == before
             finally:
                 released.set()
 
@@ -2956,9 +2968,17 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], report_body)
         replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
         assert replay[report.result_key]["status"] == "already-applied", replay
+        # A second peer can report the same occurrence with a different operation ID.
+        duplicate = await client.gameplay_action(report.action, uuid.uuid4().hex, report.target)
+        assert duplicate[report.result_key]["status"] == "already-applied", duplicate
         await verify_guest_quest_row(client, WALL_TAPE_QUEST, f"{WALL_TAPE_QUEST}|2|2")
+        expected = prepared["rewards"]
+        async with asyncio.timeout(10):
+            while (rewards := await wall_tape_rewards(fixture)) != expected:
+                await asyncio.sleep(.15)
         runtime.write_json(shared / "a-stock-wall-tape-trigger-proof.json",
-                           {**identity, "actor": actor, "quest": WALL_TAPE_QUEST, "step": 2, "replayed": True})
+                           {**identity, "actor": actor, "quest": WALL_TAPE_QUEST, "step": 2, "replayed": True,
+                            "rewards_before": before, "rewards_after": rewards})
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
 
@@ -2969,11 +2989,18 @@ async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoi
     actor = await load_wall_tape_trigger(fixture)
     try:
         assert await fixture.action(212, "seed") == b"stock-quest-trigger-seeded"
-        runtime.write_json(shared / "b-stock-wall-tape-trigger-ready.json", {**identity, "actor": actor})
+        assert await fixture.action(212, "configure-rewards") == b"stock-quest-trigger-configured"
+        before = await wall_tape_rewards(fixture)
+        expected = [before[0] + 7, before[1] + 9, before[2] + 5]
+        runtime.write_json(shared / "b-stock-wall-tape-trigger-ready.json",
+                           {**identity, "actor": actor, "rewards": expected})
         outcome = await message(shared / "a-stock-wall-tape-trigger-proof.json", match, timeout=20)
         assert outcome["actor"] == actor and outcome["step"] == 2 and outcome["replayed"], outcome
         frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
         assert frame and frame["rows"].get(WALL_TAPE_QUEST) == [2, 2], frame
+        assert frame["flags"].get(WALL_TAPE_FLAG) == expected[0], frame
+        assert frame["flags"].get(WALL_TAPE_ADVANTAGE) == expected[2], frame
+        assert await wall_tape_rewards(fixture) == outcome["rewards_after"] == expected
         assert checkpoint(engine)["revision"] == baseline
         runtime.write_json(shared / "b-stock-wall-tape-trigger-proof.json", {**outcome, "checkpoint_unchanged": True})
     finally:

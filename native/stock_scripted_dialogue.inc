@@ -45,6 +45,8 @@
         if (active.mutation_channel >= 0) return;
         const auto kind = script_mutation(function);
         if (kind == ScriptMutation::none || (host && kind == ScriptMutation::reputation)) return;
+        const auto& trigger = host ? photo_host.trigger : photo_guest.trigger;
+        if (trigger && trigger->rewards) return;
         auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());
         if (target == object(world, STR("OwningGameInstance")) && dialogue_save(world, host))
             active.mutation_channel = channel;

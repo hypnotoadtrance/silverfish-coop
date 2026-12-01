@@ -194,7 +194,8 @@
             auto result = std::string_view{"stock_dialogue_trigger_unavailable"};
             try { result = settle_quest_trigger(host.world, save, body.substr(6)); }
             catch (const std::exception&) {}
-            if (result != "applied" && result != "already-applied") photo_host.dialogue_receipts.pop_back();
+            if (result == "stock_dialogue_trigger_unverified") photo_host.dialogue_receipts.back().replay = result;
+            else if (result != "applied" && result != "already-applied") photo_host.dialogue_receipts.pop_back();
             if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
             return result;
         }
