@@ -460,6 +460,60 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         reshown = await door.project(bridge, hidden, frame, self.epoch, resident_visit=visit)
         self.assertEqual(reshown[door.KEY][streamed], opened)
 
+    async def test_resident_projection_advances_past_unloaded_doors_and_retries_them(self):
+        session, save_scope = "c" * 32, "d" * 32
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        visit = session, self.epoch, save_scope, pawn
+        game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": save_scope,
+                "pawns": {"local": {"name": pawn}}}
+        opened = dict(self.closed, open=True, yaw=90)
+        unloaded = [f"stream:Door_C /WorkshopPack/Rooms/Lab_{i}.Lab:PersistentLevel.Door_C_11"
+                    for i in range(18)]
+        visible = self.actor
+        doors = dict.fromkeys([*unloaded, visible], opened)
+        frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 9, "doors": doors}
+        observed = []
+        loaded = {visible}
+
+        async def command(action, area, scope, *rows, timeout):
+            names = [row.partition("|")[0] for row in rows]
+            observed.append(names)
+            deferred = "".join(f"|{i}" for i, actor in enumerate(names, 1) if actor not in loaded)
+            return dict(game, native_stock_doors={actor: opened for actor in names if actor in loaded},
+                        sequence=9, ack={"message": "stock door flags and hinge transform synchronized" + deferred},
+                        **{door.LOCAL_SCOPE: pawn})
+
+        bridge = SimpleNamespace(command=command)
+        view = door.GuestView()
+
+        async def project(current, snapshot):
+            return await door.project(bridge, current, snapshot, self.epoch, resident_visit=visit, resident_view=view)
+
+        self.assertIs(await project(game, frame), game)
+        first_batch = observed[-1]
+        self.assertTrue(first_batch)
+        self.assertNotIn(visible, first_batch)
+        self.assertEqual(view.project_cursor, len(first_batch))
+
+        exact = {**frame, "doors": {visible: opened}}
+        self.assertEqual((await project(game, exact))[door.KEY], {visible: opened})
+        self.assertEqual(view.project_cursor, len(first_batch))
+
+        current = game
+        for _ in range(len(doors)):
+            current = await project(current, frame)
+            if visible in current.get(door.KEY, {}):
+                break
+        self.assertIn(visible, current.get(door.KEY, {}))
+        self.assertNotEqual(observed[2], first_batch)
+
+        loaded.add(first_batch[0])
+        for _ in range(len(doors)):
+            current = await project(current, frame)
+            if first_batch[0] in current[door.KEY]:
+                break
+        self.assertEqual(current[door.KEY], {visible: opened, first_batch[0]: opened})
+
     def test_resident_press_keeps_exact_session_visit_save_and_pawn(self):
         session, save_scope, pawn = "c" * 32, "d" * 32, "local pawn"
         target = f"{door.TARGET_PREFIX}{self.actor}|open"

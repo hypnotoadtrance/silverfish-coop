@@ -139,12 +139,14 @@ class GuestView:
         self.scope = None
         self.snapshot_sequence = 0
         self.receipts = {}
+        self.project_cursor = 0
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
             self.scope = area, epoch
             self.snapshot_sequence = 0
             self.receipts.clear()
+            self.project_cursor = 0
 
     def accept(self, gameplay, delta, area, epoch, actor):
         if (not isinstance(delta, dict) or (delta.get("map"), delta.get("epoch")) != (area, epoch)
@@ -203,7 +205,7 @@ def observation_covers(row, settled_at, confirmed):
     return observed > settled_at or (observed == settled_at and matches(row, confirmed))
 
 
-async def project(bridge, game, frame, epoch, *, resident_visit=None):
+async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_view=None):
     area = game.get("map")
     if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
             or game.get("state") != "connected"):
@@ -226,7 +228,14 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None):
     limit = 24 if resident_visit is None else _RESIDENT_PROJECT_ROWS
     size = len("\t".join(("0" * 32, PROJECT, *arguments)).encode("utf-8")) + 1
     batch = []
-    for name, expected in doors.items():
+    candidates = list(doors.items())
+    rotate = resident_visit is not None and resident_view is not None and len(candidates) > 1
+    start = 0
+    if rotate:
+        resident_view._visit(area, epoch)
+        start = resident_view.project_cursor % len(candidates)
+    for index in range(len(candidates)):
+        name, expected = candidates[(start + index) % len(candidates)]
         eligible = matches_area(name, area) and (resident_visit is not None or name in local)
         if (not eligible or not isinstance(expected, dict)
                 or any(type(expected.get(flag)) is not bool for flag in _FLAGS)
@@ -241,6 +250,10 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None):
             break
         arguments.append(row)
         batch.append((name, expected))
+        if rotate:
+            # A host row can precede the guest's streamed level. Leave space
+            # for other doors on the next pass even if this row is deferred.
+            resident_view.project_cursor = start + index + 1
         if len(batch) == limit:
             break
     if not batch:

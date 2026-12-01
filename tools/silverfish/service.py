@@ -8486,6 +8486,7 @@ class Client:
         try:
             projected = await native_stock_door.project(
                 self.bridge, game, frame, epoch, resident_visit=(session, epoch, game.get("save_scope"), pawn),
+                resident_view=self.stock_door_view,
             )
         except (OSError, RuntimeError, ValueError) as error:
             if self.stock_interaction_scope() == visit:
