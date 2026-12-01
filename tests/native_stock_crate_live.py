@@ -24,6 +24,7 @@ from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 CLAIM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_CLAIM_PROOF"
 RUNTIME_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF"
+CABINET_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF"
 RUNTIME_TOOLBOX = "Loot_ToolBox_BP_C /Game/Classes/Actors/Lootables/Loot_ToolBox_BP.Loot_ToolBox_BP_C runtime:"
 RUNTIME_SMALL_CABINET = (
     "LootCabnet_Small_BP_C /Game/Classes/Actors/Lootables/LootCabnet_Small_BP.LootCabnet_Small_BP_C runtime:"
@@ -41,6 +42,7 @@ CABINET_PICKUP_STANCE_TOLERANCE = 3.
 CABINET_APPROACH_REFUSED = {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob"}
 CABINET_PICKUP_RETRY = {"door_fixture_guest_input_not_ready", "door_fixture_stock_input_not_ready"}
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
+OBSERVATORY_CABINET = f"LootCabnet_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCabnet_Small_BP_C_3"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
 COMPLETE = "b-stock-crate-proof.json"
 CLAIM_COMPLETE = "b-stock-crate-claim-proof.json"
@@ -335,6 +337,9 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     stem = f"stock-{name}"
     initial = fingerprint(client.bridge.process.profile)
     assert await fixture.action(9) == b"crate\t0\t0"
+    cabinet = crate == OBSERVATORY_CABINET
+    if cabinet:
+        assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
     lid_before = await crate_lid_pose(fixture) if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else None
     assert local_roll(client.control, crate) is None
     runtime.write_json(shared / f"a-{stem}-ready.json", identity)
@@ -378,9 +383,9 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
               capture_local_projection_timing(client, expected_scope, enabled=sample_projection) as projection_capture):
             for side in (1, 2):
                 staged = await wait_message(shared, f"b-{stem}-stage-{side}.json", identity)
-                if area == CROSSROADS:
+                if area == CROSSROADS or cabinet:
                     await await_stock_guest_prop_approach(client, staged["position"], identity=identity, tolerance=35,
-                                                          label="the guest's exact Crossroads crate approach")
+                                                          label="the guest's exact crate approach")
                 async with sample_guest_ticks(fixture) as sample:
                     for _ in range(15):
                         requested_us = time.monotonic_ns() // 1000
@@ -451,6 +456,8 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
         except (AssertionError, RuntimeError, TimeoutError, ValueError) as error:
             sample["stock_breakdown_error"] = repr(error)
     assert (await fixture.action(9)).startswith(b"crate\t1\t")
+    if cabinet:
+        sample["cabinet_doors"] = await wait_for_small_cabinet_doors(fixture, crate)
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / f"a-{stem}-adopted.json", {**identity, "roll": roll,
                        "local_event": rolled, "interaction": interaction, "timing": sample})
@@ -465,6 +472,11 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     assert await fixture.action(9) == b"crate\t0\t0"
+    cabinet = crate == OBSERVATORY_CABINET
+    if cabinet:
+        assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
+        observer = await fixture.action(9, "cabinet-observer")
+        assert observer == b"stock_crate_approach_positioned", observer
     assert crate not in host.party.get(native_loot.STATE_KEY, {})
     await wait_message(shared, f"a-{stem}-ready.json", identity)
     for side, action in ((1, 10), (2, 11)):
@@ -472,7 +484,7 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
         stage = result.decode("ascii").split("\t")
         assert stage[0] == "stock_crate_approach_positioned", (action, result, pawn)
         details = {"action": action, "result": result.decode("ascii")}
-        if area == CROSSROADS:
+        if area == CROSSROADS or cabinet:
             assert len(stage) == 4, stage
             details["position"] = list(map(float, stage[1:]))
             assert all(map(math.isfinite, details["position"])), details
@@ -497,9 +509,12 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
                 if row.get("event") == "native_loot_roll_accepted" and row.get("id") == roll["id"]]
     assert adopted["origin"] == "player" and adopted["opener"] == character, adopted
     assert (await fixture.action(9)).startswith(b"crate\t1\t")
+    doors = await wait_for_small_cabinet_doors(fixture, crate) if cabinet else None
     runtime.write_json(shared / f"b-{stem}-adopted.json", {**identity, "roll": roll})
     peer = await wait_message(shared, f"a-{stem}-adopted.json", identity)
     assert peer["roll"] == roll
+    if cabinet:
+        assert small_cabinet_doors_open(peer["timing"]["cabinet_doors"]), peer["timing"]["cabinet_doors"]
     if area == CROSSROADS:
         mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
     else:
@@ -508,7 +523,8 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
         mirror = None
     return {**identity, "pid": engine.pid, "verified": True, "roll": roll, "accepted": adopted,
             "local_event": peer["local_event"], "interaction": peer["interaction"], "timing": peer["timing"],
-            "request_hash": request_hash, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror}
+            "request_hash": request_hash, "checkpoint_unchanged": True, "prior_checkpoint_mirror": mirror,
+            **({"cabinet_doors": doors} if cabinet else {})}
 
 
 async def host(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, crate=CRATE, name="crate"):
@@ -703,6 +719,21 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
     peer = await wait_message(shared, f"a-{stem}-claim-applied.json", identity, timeout=15)
     assert peer["retired"] and peer.get("inventory_sha256") == proof.get("inventory_sha256")
     assert (peer["crate"], peer["claim_operation"]) == (crate, claim["operation_id"]), peer
+    if crate == OBSERVATORY_CABINET:
+        assert not claim.get("wallet_credit"), ("The pickup sound check needs ordinary inventory loot", claim)
+        actor = next(row for row in host.last_game["pawns"].values() if row["name"] == pawn)
+        listener = host.last_game["pawns"]["local"]
+        distance = math.dist(actor["location"], listener["location"])
+        assert distance <= 450., ("The host needs to be beside the guest for the pickup cue", distance)
+
+        def host_pickup_sound():
+            played = [row for row in worker_events(host.control) if row.get("event") == "native_pickup_sound_played"
+                      and row.get("operation_id") == claim["operation_id"] and row.get("map") == OBSERVATORY]
+            assert len(played) <= 1, played
+            return played[0] if played else None
+
+        proof["host_pickup_sound"] = await wait_for(host_pickup_sound, "the exact spatial pickup cue on the host", timeout=4)
+        proof["listener_distance_cm"] = distance
     assert checkpoint(engine)["revision"] == initial_revision
     assert fingerprint(engine.profile, engine.session_directory) == original
     evidence = {**identity, **proof, "guest": peer, "pid": engine.pid, "checkpoint_unchanged": True, "verified": True}
@@ -878,7 +909,8 @@ async def stock_small_cabinet_roll_setup(shared, fixture, identity, crate, stem,
 
 
 async def stock_small_cabinet_pose(fixture, crate):
-    raw = (await fixture.action(197, f"cabinet-doors|{crate}")).decode("ascii", errors="backslashreplace")
+    action, target = (9, "cabinet-doors") if crate == OBSERVATORY_CABINET else (197, f"cabinet-doors|{crate}")
+    raw = (await fixture.action(action, target)).decode("ascii", errors="backslashreplace")
     fields = raw.split("\t")
     assert len(fields) == 5 and fields[0] == "runtime-crate-cabinet-doors", raw
     left_pos, left_rotation, right_pos, right_rotation = [list(map(float, row.split(","))) for row in fields[1:]]

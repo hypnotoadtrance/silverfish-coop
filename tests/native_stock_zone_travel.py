@@ -3824,7 +3824,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from . import _native_stock_crate_live_fixture as crates
 
         initial = {**identity, "map": OBSERVATORY}
-        await crates.run_optional(shared, initial, "a", crates.guest(shared, fixture, client, initial),
+        crate = crates.OBSERVATORY_CABINET if os.environ.get(crates.CABINET_FLAG) == "1" else crates.CRATE
+        await crates.run_optional(shared, initial, "a", crates.guest(shared, fixture, client, initial, crate=crate),
                                   name="crate", area=OBSERVATORY)
         if os.environ.get(crates.CLAIM_FLAG) == "1":
             await crates.run_optional(shared, initial, "a", crates.guest_claim(shared, fixture, client, initial),
@@ -4525,8 +4526,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
 
+        crate = crates.OBSERVATORY_CABINET if os.environ.get(crates.CABINET_FLAG) == "1" else crates.CRATE
         await crates.run_optional(shared, guest, "b", crates.host(shared, fixture, engine, host, guest,
-                                                                    character, pawn, checkpoint),
+                                                                 character, pawn, checkpoint, crate=crate),
                                   name="crate", area=OBSERVATORY)
         if os.environ.get(crates.CLAIM_FLAG) == "1":
             await crates.run_optional(shared, guest, "b", crates.host_claim(shared, fixture, engine, host, guest,

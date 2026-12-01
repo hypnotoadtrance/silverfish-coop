@@ -1281,6 +1281,8 @@ namespace
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         const auto map = session::world_package(world);
         const bool crossroads = map == stock_crossroads_crate_map;
+        const bool observatory_cabinet = map == stock_crate_map &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF");
         if ((!crossroads && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
         if (crossroads && request.action == 9 && request.pawn.starts_with("trunk-"))
@@ -1321,8 +1323,9 @@ namespace
                 }
             }
         }
-        const auto path = world->GetPathName() + (crossroads ? STR(":PersistentLevel.LootCrate_Small_BP_C_3")
-                                                            : STR(":PersistentLevel.LootCrate_Small_BP_C_1"));
+        const auto* suffix = crossroads ? STR(":PersistentLevel.LootCrate_Small_BP_C_3") :
+            observatory_cabinet ? STR(":PersistentLevel.LootCabnet_Small_BP_C_3") : STR(":PersistentLevel.LootCrate_Small_BP_C_1");
+        const auto path = world->GetPathName() + suffix;
         auto* crate = find<U::UObject>(path.c_str());
         if (!live(crate) || silverfish::shared_loot::authored_crate_world(crate) != world ||
             !silverfish::shared_loot::authored_profile(crate) ||
@@ -1331,6 +1334,20 @@ namespace
         if (request.action == 9)
         {
             if (role == Role::client && request.pawn == "open-breakdown") return take_crate_breakdown(seat, crate);
+            if (observatory_cabinet && request.pawn == "cabinet-doors") return stock_small_cabinet_doors(crate);
+            if (observatory_cabinet && role == Role::host && request.pawn == "cabinet-observer")
+            {
+                auto* box = object_field(crate, STR("Box"));
+                const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+                if (!center || !exact(box, stock_box_type) || box->GetOuterPrivate() != crate)
+                    return "crate_fixture_cabinet_observer_center_unavailable";
+                for (int turn : {75, -75, 55, -55})
+                {
+                    const auto staged = stock_crate_approach(pawn, pawn, crate, box, *center, false, {}, turn);
+                    if (!staged.starts_with("crate_fixture_stock_approach_not_found")) return staged;
+                }
+                return "crate_fixture_cabinet_observer_approach_unavailable";
+            }
             if (crossroads && role == Role::client && request.pawn == "lid-pose")
             {
                 auto* lid = object_field(crate, STR("SM_Prop_Cabinet_Small_Door_01"));
@@ -1369,8 +1386,9 @@ namespace
         if (!guest) return "crate_fixture_wrong_role";
         if (crossroads && !staged.world.Get())
             staged = {world, driver, guest, peer_connection, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
-        const auto result = stock_crate_approach(guest, pawn, crate, box, *point, request.action == 11);
-        if (!crossroads || result != "stock_crate_approach_positioned") return result;
+        const auto cabinet_turn = observatory_cabinet ? std::optional{request.action == 11 ? -30 : 0} : std::nullopt;
+        const auto result = stock_crate_approach(guest, pawn, crate, box, *point, request.action == 11, {}, cabinet_turn);
+        if ((!crossroads && !observatory_cabinet) || result != "stock_crate_approach_positioned") return result;
         if (!stock_fixture_publish_guest_pose(seat, guest)) return "crate_fixture_stage_publish_unavailable";
         const auto position = guest->K2_GetActorLocation();
         return std::format("stock_crate_approach_positioned\t{:.6f}\t{:.6f}\t{:.6f}",
