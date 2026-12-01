@@ -195,7 +195,8 @@ def _dialogue_outcome(body):
         path, quest, source, destination = fields
         before, after = _integer(source), _integer(destination)
         return (actor_package(path) is not None and quest_id(quest)
-                and before is not None and after is not None and 0 < before < after)
+                and before is not None and after is not None
+                and (0 < before < after or (before, after) == (0, -7)))
     return _dialogue_effects(body) if isinstance(body, str) and body.startswith("!") else _dialogue_activation(body)
 
 

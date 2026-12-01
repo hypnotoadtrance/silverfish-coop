@@ -152,6 +152,7 @@
         int channel{}, after{}, final{};
         std::string report;
         bool rewards{};
+        bool forced{};
         std::vector<U::FName> reward_flags;
         PropertyValue flags_before;
     };

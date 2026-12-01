@@ -2444,6 +2444,11 @@ class Bridge:
                     }
                 elif fields[0] == "native-guest-save-member" and len(fields) == 3:
                     data.setdefault("native_guest_save_members", {})[fields[2]] = {"state": fields[1], "pawn": fields[2]}
+                elif fields[0] == "native-guest-earned-quest-xp" and len(fields) == 3 and data.get("state") == "hosting":
+                    character = str(uuid.UUID(fields[1]))
+                    earned = int(fields[2])
+                    if 0 < earned <= native_rewards.MAX_XP:
+                        data.setdefault(native_rewards.HOST_EARNED, {})[character] = earned
                 elif fields == ["native-guest-xp-capability", "1"]:
                     data["native_guest_xp_ready"] = True
                 elif fields[0] == "native-guest-xp" and len(fields) == 5:

@@ -1,6 +1,8 @@
     constexpr auto trigger_type_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C");
     constexpr auto trigger_signal_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C:Send_PowerSignal");
     constexpr auto trigger_rewards_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C:QuestRewards");
+    constexpr auto trigger_xp_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GivePlayer_XP");
+    constexpr int nullified_quest_step = -7;
 
     bool quest_trigger_signal(U::UFunction* function)
     {
@@ -79,9 +81,12 @@
     struct QuestTriggerRecipe
     {
         U::FName key;
+        const void* definition;
         void* row;
         int required, increment, final;
+        bool tracked{};
         TriggerRewards rewards;
+        std::optional<int> forced_xp;
     };
 
     std::optional<QuestTriggerRecipe> quest_trigger_recipe(U::AActor* actor, U::UObject* save, QuestMap& journal)
@@ -98,19 +103,32 @@
         const auto* handle = tracked->ContainerPtrToValuePtr<void>(actor);
         const auto key = name->GetPropertyValueInContainer(handle);
         auto* configured = table->GetObjectPropertyValue(table->ContainerPtrToValuePtr<void>(handle));
-        auto* source = configured ? U::Cast<U::UDataTable>(configured) : stock_table(journal);
+        auto* stock = stock_table(journal);
+        auto* source = configured ? U::Cast<U::UDataTable>(configured) : stock;
         const auto* definition = source && live(source) && source->GetRowStruct().Get() == journal.type && !key.IsNone()
             ? source->FindRowUnchecked(key) : nullptr;
-        auto* row = definition ? journal.entries.find_value(journal.entries.data(save), key) : nullptr;
-        if (!row || !journal.track->GetPropertyValueInContainer(definition).IsNone()) return {};
+        if (!definition) return {};
+        auto* row = journal.entries.find_value(journal.entries.data(save), key);
         const int final = journal.final->GetPropertyValueInContainer(definition);
         const int change = increment->GetPropertyValueInContainer(actor);
         const int starts = required->GetPropertyValueInContainer(actor);
-        if (final <= 1 || journal.final->GetPropertyValueInContainer(row) != final ||
-            change <= 0 || (starts < 1 && starts != -1)) return {};
+        auto* forced = field<U::FBoolProperty>(actor, STR("ForceComplete"));
+        auto* xp = field<U::FIntProperty>(actor, STR("XP_IfForced"));
+        std::optional<int> forced_xp;
+        // Nullify_Quest looks up an absent row in the stock table.
+        if (source == stock && forced && xp && forced->GetPropertyValueInContainer(actor))
+            if (const int points = xp->GetPropertyValueInContainer(actor); points >= 0) forced_xp = points;
+        if (final <= 0 || (!row && !forced_xp) || (row && journal.final->GetPropertyValueInContainer(row) != final)) return {};
         auto rewards = quest_trigger_rewards(actor);
         if (!rewards) return {};
-        return QuestTriggerRecipe{key, row, starts, change, final, std::move(*rewards)};
+        return QuestTriggerRecipe{key, definition, row, starts, change, final,
+            !journal.track->GetPropertyValueInContainer(definition).IsNone(), std::move(*rewards), forced_xp};
+    }
+
+    bool active_trigger_step(const QuestTriggerRecipe& recipe, int step)
+    {
+        return !recipe.tracked && step >= 1 && step < recipe.final && recipe.increment > 0 &&
+            recipe.increment <= recipe.final - step && (recipe.required == -1 || recipe.required == step);
     }
 
     bool has_world_objective_handler(const U::FName& key)
@@ -160,21 +178,21 @@
         auto* save = dialogue_save(world, host);
         auto recipe = quest_trigger_recipe(actor, save, journal);
         if (!recipe || has_world_objective_handler(recipe->key)) return;
-        const int before = journal.step->GetPropertyValueInContainer(recipe->row);
-        if (before < 1 || before >= recipe->final || recipe->increment > recipe->final - before ||
-            (recipe->required != -1 && recipe->required != before)) return;
+        const bool forced = !recipe->row;
+        const int before = forced ? 0 : journal.step->GetPropertyValueInContainer(recipe->row);
+        if (!forced && !active_trigger_step(*recipe, before)) return;
         const auto path = RC::to_utf8_string(actor->GetPathName());
         const auto id = wire_id(recipe->key);
         if (path.size() > 384 || id.empty()) return;
-        const int after = before + recipe->increment;
+        const int after = forced ? nullified_quest_step : before + recipe->increment;
         PropertyValue flags_before;
-        if (host && recipe->rewards.present)
+        if (host && recipe->rewards.present && !forced)
         {
             DialogueFlagMap flags;
             if (!flags.bind(save) || !(flags_before = flags.copy())) return;
         }
         capture = QuestTriggerCapture{actor, recipe->key, channel, after, recipe->final,
-            std::format("{}|{}|{}|{}", path, id, before, after), recipe->rewards.present,
+            std::format("{}|{}|{}|{}", path, id, before, after), recipe->rewards.present, forced,
             std::move(recipe->rewards.flags), std::move(flags_before)};
     }
 
@@ -185,6 +203,9 @@
         occurrences.emplace_back(report);
         if (occurrences.size() > photo_receipt_limit) occurrences.pop_front();
     }
+
+    std::string_view complete_forced_trigger(U::UWorld* world, U::AActor* actor, U::UObject* save,
+        QuestMap& journal, QuestTriggerRecipe recipe, bool locally_created);
 
     void complete_quest_trigger(U::UObject* actor, U::UFunction* function, int channel, bool ran)
     {
@@ -206,19 +227,33 @@
             queue_dialogue_mutation("!step|" + capture->report);
             return;
         }
+        if (capture->forced)
+        {
+            if (auto recipe = quest_trigger_recipe(U::Cast<U::AActor>(actor), save, journal); recipe && recipe->forced_xp)
+                complete_forced_trigger(world, U::Cast<U::AActor>(actor), save, journal, std::move(*recipe), true);
+            return;
+        }
         remember_quest_trigger(capture->report);
         DialogueFlagMap flags;
         if (capture->rewards && flags.bind(save))
             observe_trigger_rewards(flags, capture->flags_before, capture->reward_flags);
     }
 
-    bool defer_guest_trigger_rewards(photo_hook::TCallbackIterationData<void>& call,
+    bool defer_trigger_rewards(photo_hook::TCallbackIterationData<void>& call,
         U::UObject* actor, U::UFunction* function)
     {
-        const auto& active = photo_guest.trigger;
+        const bool host = photo_guest.session.empty();
+        const auto& active = host ? photo_host.trigger : photo_guest.trigger;
+        if (!active || !function) return false;
         static const U::FName rewards{STR("QuestRewards")};
-        if (!active || !active->rewards || active->actor.Get() != actor || !function ||
-            function->GetFName() != rewards || function != find<U::UFunction>(trigger_rewards_path)) return false;
+        static const U::FName experience{STR("GivePlayer_XP")};
+        const auto name = function->GetFName();
+        auto* world = host ? photo_host.world.Get() : photo_guest.world.Get();
+        const bool shared_rewards = (!host || active->forced) && active->rewards &&
+            active->actor.Get() == actor && name == rewards && function == find<U::UFunction>(trigger_rewards_path);
+        const bool forced_xp = active->forced && name == experience && function == find<U::UFunction>(trigger_xp_path) &&
+            actor == object(world, STR("OwningGameInstance"));
+        if (!shared_rewards && !forced_xp) return false;
         call.PreventOriginalFunctionCall();
         return true;
     }
@@ -257,6 +292,78 @@
             unavailable : "stock_dialogue_trigger_unverified";
     }
 
+    std::string_view complete_forced_trigger(U::UWorld* world, U::AActor* actor, U::UObject* save,
+        QuestMap& quests, QuestTriggerRecipe recipe, bool locally_created)
+    {
+        namespace resume = silverfish::native_host_resume;
+        namespace guests = silverfish::native_host_guest_save;
+        namespace contract = silverfish::stock_board_contract;
+        constexpr std::string_view unavailable = "stock_dialogue_trigger_unavailable";
+        constexpr std::string_view unverified = "stock_dialogue_trigger_unverified";
+        struct Recipient
+        {
+            U::FWeakObjectPtr save;
+            DialogueFlagMap flags;
+            PropertyValue before;
+        };
+        DialogueFlagMap flags;
+        PropertyValue before;
+        std::vector<Recipient> recipients;
+        auto* rows = quests.entries.data(save);
+        const auto forget_row = [&] {
+            if (!recipe.row) return true;
+            const int index = rows->FindPairIndex(&recipe.key, quests.entries.layout, quests.entries.hash(),
+                quests.entries.equal());
+            if (index == U::INDEX_NONE || quests.entries.find_value(rows, recipe.key) != recipe.row ||
+                quests.step->GetPropertyValueInContainer(recipe.row) != nullified_quest_step) return false;
+            rows->RemoveAt(index, quests.entries.layout);
+            return !quests.entries.find_value(rows, recipe.key);
+        };
+        const auto settle = [&]() -> bool {
+            if (!recipe.forced_xp || current_photo_host_save(world) != save || !flags.bind(save) ||
+                !(before = flags.copy())) return false;
+            const int amount = *recipe.forced_xp;
+            const U::FName xp{STR("Player_Xp"), U::FNAME_Add};
+            const int start = flags.read(xp).value_or(0);
+            if (xp.IsNone() || start < 0 || amount > std::numeric_limits<int>::max() - start) return false;
+            if (amount > 0)
+            {
+                const auto owner = resume::observe_ordinary(world, std::nullopt);
+                if (!owner || owner->phase != census::Phase::hosting || !owner->roster ||
+                    !owner->connection || host_save(*owner->connection) != save) return false;
+                for (const auto& guest : guests::live_guests(*owner->roster, save, owner->scope))
+                {
+                    auto& recipient = recipients.emplace_back(Recipient{guest.save});
+                    if (!recipient.flags.bind(guest.save) || !(recipient.before = recipient.flags.copy())) return false;
+                }
+            }
+            if (!locally_created)
+                recipe.row = insert_quest(quests, rows, recipe.key, recipe.definition, nullified_quest_step);
+            if (!recipe.row || quests.step->GetPropertyValueInContainer(recipe.row) != nullified_quest_step) return false;
+            if (recipe.rewards.present &&
+                apply_trigger_rewards(world, actor, save, recipe, quests, nullified_quest_step) != "applied") return false;
+            for (const auto& guest : recipients)
+                if (!contract::grant_detached_quest_xp(guest.save.Get(), save, amount).applied) return false;
+            if (amount > 0)
+            {
+                auto* value = flags.flags.find_value(flags.live, xp);
+                if (!value && flags.live->GetMaxIndex() < flag_limit)
+                    value = flags.flags.add(flags.live, xp, flags.value);
+                if (!value) return false;
+                flags.value->SetPropertyValue(value, start + amount);
+                if (flags.read(xp) != start + amount) return false;
+            }
+            return true;
+        };
+        try { if (settle()) return "applied"; }
+        catch (const std::exception&) {}
+        if (current_photo_host_save(world) != save) return unverified;
+        bool restored = !before || flags.restore(before);
+        for (const auto& guest : recipients)
+            if (guest.before) restored = (guest.save.Get() && guest.flags.restore(guest.before)) && restored;
+        return forget_row() && restored ? unavailable : unverified;
+    }
+
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
     {
         std::array<std::string_view, 4> fields{};
@@ -268,8 +375,9 @@
         }
         const auto [path, id, old_step, new_step] = fields;
         const auto before = number(old_step), after = number(new_step);
+        const bool forced = before == 0 && after == nullified_quest_step;
         if (count != fields.size() || path.empty() || path.size() > 384 || !valid_id(id) ||
-            !before || !after || *before < 1 || *after <= *before ||
+            !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
         const auto prefix = RC::to_utf8_string(world->GetPathName()) + ":PersistentLevel.";
@@ -279,9 +387,15 @@
         if (!actor || RC::to_utf8_string(actor->GetPathName()) != path) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
-        if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id ||
-            *after > recipe->final || *after - *before != recipe->increment ||
-            (recipe->required != -1 && recipe->required != *before))
+        if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id)
+            return "stock_dialogue_trigger_unavailable";
+        if (forced)
+        {
+            if (!recipe->forced_xp) return "stock_dialogue_trigger_unavailable";
+            if (recipe->row) return "already-applied";
+            return complete_forced_trigger(world, actor, save, journal, *recipe, false);
+        }
+        if (!recipe->row || !active_trigger_step(*recipe, *before) || *after - *before != recipe->increment)
             return "stock_dialogue_trigger_unavailable";
         const int current = journal.step->GetPropertyValueInContainer(recipe->row);
         if (current < *before) return current < 1 ? "already-applied" : "stock_dialogue_trigger_out_of_order";

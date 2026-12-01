@@ -1,6 +1,7 @@
 #include "host_guest_save.hpp"
 #include "stock_guest_profile.hpp"
 #include "host_resume.hpp"
+#include "stock_board_contract.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -544,6 +545,8 @@ std::string guest::status_rows(const session::HostRoster& roster, U::UObject* st
             {
                 live_guests.push_back(&entry);
                 lines.append(std::format("native-guest-save-member\tbound\t{}\n", entry.pawn_name));
+                if (const auto xp = silverfish::stock_board_contract::read_quest_xp(entry.detached.Get()); xp && xp->earned > 0)
+                    lines.append(std::format("native-guest-earned-quest-xp\t{}\t{}\n", entry.character, xp->earned));
                 if (entry.frame && entry.frame->pawn == entry.pawn_name) append_frame(lines, "native-guest-save-member-frame", entry);
                 if (entry.rebound)
                     lines.append(std::format("native-guest-save-rebound\t{}\t{}\n", entry.character, entry.pawn_name));

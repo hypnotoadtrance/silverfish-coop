@@ -14,6 +14,7 @@ RESIDENT_REPLY = RESIDENT + "-reply"
 PROJECT = "native-resident-quest-xp-project"
 PROJECT_REPLY = PROJECT + "-reply"
 FRAME = "native_earned_quest_xp"
+HOST_EARNED = "native_guest_earned_quest_xp"
 MAX_XP = 2**31 - 1
 
 
@@ -78,7 +79,11 @@ class ResidentRewards:
         self.earned = {}
 
     def frame(self, host, character):
-        if (earned := self.earned.get(character)) is None:
+        # Native objectives update the detached save directly. A worker receipt
+        # can arrive before the next status frame, so keep the newer total.
+        native_earned = host.last_game.get(HOST_EARNED, {}).get(character, 0)
+        receipt_earned = self.earned.get(character, 0)
+        if not (earned := max(native_earned, receipt_earned)):
             return None
         return {"character": character, "session": host.control.generation, "visit": host.zone_epoch,
                 "map": host.last_game.get("map"), "earned": earned}

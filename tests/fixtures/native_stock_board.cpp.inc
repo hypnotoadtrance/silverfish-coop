@@ -725,17 +725,22 @@ namespace
 
     std::optional<DockDoorStream> quest_trigger_stream;
     constexpr auto wall_tape_quest = "QPO_WallTape";
+    std::string_view trigger_fixture_quest = wall_tape_quest;
 
     std::string stock_trigger_fixture(const Seat& seat, std::string_view operation, Role role)
     {
         auto* world = seat.world.Get();
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         namespace journal = silverfish::native_stock_quest_journal;
-        if (operation == "load")
+        if (operation == "load" || operation == "load-forced-guest" || operation == "load-forced-host")
         {
+            if (quest_trigger_stream) return "quest_trigger_fixture_already_loaded";
+            const bool guest = operation == "load-forced-guest";
+            const bool host = operation == "load-forced-host";
             auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_OverWorld/TheWall_01_P"),
-                STR("CoopQuestTriggerSublevel"));
+                guest ? STR("CoopForcedGuestTrigger") : host ? STR("CoopForcedHostTrigger") : STR("CoopQuestTriggerSublevel"));
             if (!stream) return "quest_trigger_fixture_load_failed";
+            trigger_fixture_quest = guest ? "Raid_Refinery" : host ? "Sab_Alter_01" : wall_tape_quest;
             quest_trigger_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
             return "stock-quest-trigger-loading";
         }
@@ -764,13 +769,19 @@ namespace
             trigger->GetLevel() != read->level || uploader->GetLevel() != read->level ||
             !trigger->HasAnyFlags(U::RF_WasLoaded)) return "quest_trigger_fixture_actors_missing";
         if (operation == "ready") return "stock-quest-trigger-ready\t" + RC::to_utf8_string(trigger->GetPathName());
-        const auto step = journal::active_step(save, wall_tape_quest);
+        const auto step = journal::active_step(save, trigger_fixture_quest);
         if (operation == "step") return std::format("stock-quest-trigger-step\t{}", step.value_or(0));
         if (operation == "rewards")
             return std::format("stock-quest-trigger-rewards\t{}\t{}\t{}",
                 journal::save_flag(save, "WallTapeFixture_Flag").value_or(0),
                 journal::save_flag(save, "Rep_Commune").value_or(0),
                 journal::save_flag(save, "Adv_Commune").value_or(0));
+        if (operation == "xp")
+        {
+            const auto xp = silverfish::stock_board_contract::read_quest_xp(save);
+            return xp ? std::format("stock-quest-trigger-xp\t{}\t{}", xp->balance, xp->earned)
+                : "quest_trigger_fixture_xp_unavailable";
+        }
         if (operation == "configure-rewards")
         {
             auto* forced = field<U::FBoolProperty>(trigger, STR("ForceComplete"));
@@ -783,6 +794,18 @@ namespace
                 return "quest_trigger_fixture_rewards_schema";
             forced->SetPropertyValueInContainer(trigger, true);
             overwrite->SetPropertyValueInContainer(trigger, false);
+            if (trigger_fixture_quest != wall_tape_quest)
+            {
+                auto* xp = field<U::FIntProperty>(trigger, STR("XP_IfForced"));
+                auto* cached = field<U::FNameProperty>(trigger, STR("QuestName"));
+                auto* tracked = field<U::FStructProperty>(trigger, STR("TrackedQuest"));
+                auto* row = tracked ? field<U::FNameProperty>(tracked->GetStruct().Get(), STR("RowName")) : nullptr;
+                const U::FName quest{RC::to_wstring(trigger_fixture_quest).c_str(), U::FNAME_Find};
+                if (!xp || !cached || !row || quest.IsNone()) return "quest_trigger_fixture_force_schema";
+                xp->SetPropertyValueInContainer(trigger, 3);
+                cached->SetPropertyValueInContainer(trigger, quest);
+                row->SetPropertyValueInContainer(tracked->ContainerPtrToValuePtr<void>(trigger), quest);
+            }
             return "stock-quest-trigger-configured";
         }
         if (operation == "seed" && role == Role::host && !step)
@@ -799,7 +822,8 @@ namespace
             return journal::active_step(save, wall_tape_quest) == 1 ? "stock-quest-trigger-seeded"
                 : "quest_trigger_fixture_seed_failed";
         }
-        if (operation != "insert" || step != 1) return "quest_trigger_fixture_step_unavailable";
+        if (operation != "insert" || (trigger_fixture_quest == wall_tape_quest ? step != 1 : step.has_value()))
+            return "quest_trigger_fixture_step_unavailable";
         auto* outputs = field<U::FMapProperty>(uploader, STR("Tape_OutPuts"));
         auto* key = outputs ? U::CastField<U::FClassProperty>(outputs->GetKeyProp()) : nullptr;
         auto* value = outputs ? U::CastField<U::FObjectProperty>(outputs->GetValueProp()) : nullptr;

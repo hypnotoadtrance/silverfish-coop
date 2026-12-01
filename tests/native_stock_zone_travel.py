@@ -2909,8 +2909,8 @@ async def prove_host_campaign_counter(shared, fixture, identity, checkpoint, eng
                         "raw_counts": [0, 1, 1, None], "steps": [0, 1, -10, -10], "checkpoint_unchanged": True})
 
 
-async def load_wall_tape_trigger(fixture):
-    assert await fixture.action(212, "load") == b"stock-quest-trigger-loading"
+async def load_wall_tape_trigger(fixture, operation="load"):
+    assert await fixture.action(212, operation) == b"stock-quest-trigger-loading"
     async with asyncio.timeout(25):
         while (ready := await fixture.action(212, "ready")) == b"stock-quest-trigger-waiting":
             await asyncio.sleep(.15)
@@ -2924,6 +2924,75 @@ async def wall_tape_rewards(fixture):
     status, *points = response.decode("ascii").split("\t")
     assert status == "stock-quest-trigger-rewards" and len(points) == 3, response
     return [int(value) for value in points]
+
+
+async def wall_tape_xp(fixture):
+    response = await fixture.action(212, "xp")
+    status, *points = response.decode("ascii").split("\t")
+    assert status == "stock-quest-trigger-xp" and len(points) == 2, response
+    return [int(value) for value in points]
+
+
+async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, initiator):
+    match = lambda row: quick_slot_match(identity, row)
+    side = "b" if host else "a"
+    other = "a" if host else "b"
+    prefix = f"forced-{initiator}-trigger"
+    quest = "Raid_Refinery" if initiator == "guest" else "Sab_Alter_01"
+    actor = await load_wall_tape_trigger(fixture, f"load-forced-{initiator}")
+    try:
+        assert await fixture.action(212, "configure-rewards") == b"stock-quest-trigger-configured"
+        assert await fixture.action(212, "step") == b"stock-quest-trigger-step\t0"
+        before = await wall_tape_xp(fixture)
+        rewards_before = await wall_tape_rewards(fixture)
+        runtime.write_json(shared / f"{side}-{prefix}-ready.json", {**identity, "actor": actor})
+        peer = await message(shared / f"{other}-{prefix}-ready.json", match, timeout=10)
+        assert peer["actor"] == actor, peer
+        acting = host == (initiator == "host")
+        if acting and host:
+            assert await fixture.action(212, "insert") == b"stock-quest-trigger-inserted"
+        elif acting:
+            report_body = f"!step|{actor}|{quest}|0|-7"
+            released = asyncio.Event()
+            send = worker.gameplay_action
+            start = time.time()
+
+            async def after_local_step(action, operation, target, *args, **kwargs):
+                if action == native_stock_quest_journal.DIALOGUE and target.endswith("@" + report_body):
+                    await released.wait()
+                return await send(action, operation, target, *args, **kwargs)
+
+            with patch.object(worker, "gameplay_action", new=after_local_step):
+                try:
+                    assert await fixture.action(212, "insert") == b"stock-quest-trigger-inserted"
+                    assert await fixture.action(212, "step") == b"stock-quest-trigger-step\t-7"
+                    assert await wall_tape_xp(fixture) == before
+                    assert await wall_tape_rewards(fixture) == rewards_before
+                finally:
+                    released.set()
+            receipt = await wait_for(lambda: next((row for row in worker_events(worker.control, since=start)
+                if row.get("event") == "native_stock_dialogue_relayed"), None), "the forced quest report", timeout=12)
+            assert receipt["status"] == "applied", receipt
+            scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+            report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], report_body)
+            for operation in (receipt["operation_id"], uuid.uuid4().hex):
+                replay = await worker.gameplay_action(report.action, operation, report.target)
+                assert replay[report.result_key]["status"] == "already-applied", replay
+
+        expected = [before[0] + 3, before[1] + (0 if host else 3)]
+        async with asyncio.timeout(12):
+            while (actual := await wall_tape_xp(fixture)) != expected:
+                await asyncio.sleep(.15)
+            while await fixture.action(212, "step") != b"stock-quest-trigger-step\t-7":
+                await asyncio.sleep(.15)
+            wanted = [value + award for value, award in zip(rewards_before, (7, 9, 5), strict=True)]
+            while await wall_tape_rewards(fixture) != wanted:
+                await asyncio.sleep(.15)
+        runtime.write_json(shared / f"{side}-{prefix}-proof.json",
+                           {**identity, "quest": quest, "xp": [before, actual], "verified": True})
+        await message(shared / f"{other}-{prefix}-proof.json", match, timeout=12)
+    finally:
+        assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
 
 
 async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
@@ -2981,6 +3050,8 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
                             "rewards_before": before, "rewards_after": rewards})
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
+    for initiator in ("guest", "host"):
+        await prove_forced_wall_trigger(shared, fixture, client, identity, host=False, initiator=initiator)
 
 
 async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoint, engine):
@@ -3005,6 +3076,9 @@ async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoi
         runtime.write_json(shared / "b-stock-wall-tape-trigger-proof.json", {**outcome, "checkpoint_unchanged": True})
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
+    for initiator in ("guest", "host"):
+        await prove_forced_wall_trigger(shared, fixture, host, identity, host=True, initiator=initiator)
+    assert checkpoint(engine)["revision"] == baseline
 
 
 async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):

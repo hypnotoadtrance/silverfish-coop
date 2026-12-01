@@ -39,6 +39,8 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         host.party = party.new_party()
         host.pending_host_save = None
         host.pending_guest_saves = {}
+        host.resident_bags = SimpleNamespace(pending=False)
+        host.resident_placed_pickups = SimpleNamespace(pending=False)
 
         self.live_xp = dict.fromkeys(self.pawns.values(), 10)
         self.slots = {}
@@ -88,6 +90,16 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         pending = {character: player.get(native_rewards.PENDING, 0)
                    for character, player in saved["world"]["party"]["players"].items()}
         return xp, pending
+
+    def test_native_earned_xp_projects_to_its_owner_and_keeps_a_newer_receipt(self):
+        rewards = native_rewards.ResidentRewards()
+        self.host.control.generation = "session"
+        self.host.zone_epoch = "visit"
+        self.base[native_rewards.HOST_EARNED] = {self.active: 3}
+        self.assertEqual(rewards.frame(self.host, self.active)["earned"], 3)
+        self.assertIsNone(rewards.frame(self.host, self.grace))
+        rewards.earned[self.active] = 4
+        self.assertEqual(rewards.frame(self.host, self.active)["earned"], 4)
 
     async def test_grace_keeps_queued_xp_until_the_same_guest_reconnects(self):
         self.members.disconnect(self.disconnected)

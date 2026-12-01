@@ -247,7 +247,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(malformed=malformed[:70]):
                 self.assertIsNone(journal.parse_dialogue_input(raw(malformed)))
 
-    def test_trigger_progress_uses_the_live_object_path_and_positive_transition(self):
+    def test_trigger_progress_uses_the_live_object_path_and_stock_transitions(self):
         actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Quest_Trigger_BP_C_1"
 
         def report(path, quest, first, last):
@@ -255,10 +255,14 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
 
         result = journal.parse_dialogue_input(report(actor, "QPO_WallTape", 1, 2))
         self.assertEqual(result.target, f"{SESSION}@{VISIT}@12@!step|{actor}|QPO_WallTape|1|2")
+        forced = journal.parse_dialogue_input(report(actor, "Raid_Refinery", 0, -7))
+        self.assertEqual(forced.target, f"{SESSION}@{VISIT}@12@!step|{actor}|Raid_Refinery|0|-7")
         for path, quest, first, last in (
             (actor.rsplit(":", 1)[0], "QPO_WallTape", 1, 2),
             (actor, "None", 1, 2),
             (actor, "QPO_WallTape", 0, 2),
+            (actor, "Raid_Refinery", 0, -10),
+            (actor, "Raid_Refinery", "00", -7),
             (actor, "QPO_WallTape", 2, 2),
             (actor, "QPO_WallTape", 1, -7),
             (actor, "QPO_WallTape", "01", 2),

@@ -2,6 +2,7 @@
 
 #include "content_paths.hpp"
 #include "guest_join.hpp"
+#include "host_resume.hpp"
 #include "local_bridge.hpp"
 #include "quest_rewards.hpp"
 #include "session_observation.hpp"
@@ -18,6 +19,7 @@
 #include <deque>
 #include <exception>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
