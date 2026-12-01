@@ -982,10 +982,18 @@ async def cabinet_ground(fixture, identity, *, host_pawn=None, client=None, orig
 
 
 async def cabinet_ground_before(shared, fixture, identity, side, *, host_pawn=None, client=None):
-    other = "a" if side == "b" else "b"
+    path = f"{side}-{CABINET_GROUND_STEM}-before.json"
+    if host_pawn is None:
+        # The preceding fixture restores the server pawn before its location
+        # reaches the owning client. Capture the guest's baseline at that pose.
+        peer = await wait_message(shared, f"b-{CABINET_GROUND_STEM}-before.json", identity)
+        before = await cabinet_ground(fixture, identity, client=client, original=peer["position"])
+        runtime.write_json(shared / path, {**identity, **before})
+        return before
+
     before = await cabinet_ground(fixture, identity, host_pawn=host_pawn, client=client)
-    runtime.write_json(shared / f"{side}-{CABINET_GROUND_STEM}-before.json", {**identity, **before})
-    peer = await wait_message(shared, f"{other}-{CABINET_GROUND_STEM}-before.json", identity)
+    runtime.write_json(shared / path, {**identity, **before})
+    peer = await wait_message(shared, f"a-{CABINET_GROUND_STEM}-before.json", identity)
     assert math.dist(before["position"], peer["position"]) < CABINET_GROUND_TOLERANCE, (before, peer)
     return before
 
