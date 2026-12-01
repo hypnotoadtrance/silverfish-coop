@@ -147,6 +147,16 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([entry for entry in self.host.party["receipts"]["host"]
                               if entry["result"]["effect"] == "revive"]), 1)
 
+    async def test_casualty_ids_are_published_only_for_projected_current_pawns(self):
+        self.host.last_game[recovery.CASUALTIES] = {NEAR_PAWN: 7, FAR_PAWN: 8}
+        self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
+        self.assertEqual(self.recovery.frame(self.host)["observers"], {})
+        await self.recovery.project(self.host, self.bridge)
+        self.assertEqual(self.recovery.frame(self.host)["observers"], {NEAR: 7})
+
+        self.host.recipients[NEAR]["pawn"] = LOCAL_GUEST_PAWN
+        self.assertEqual(self.recovery.frame(self.host)["observers"], {})
+
     async def test_down_survives_replacement_pawn_and_uses_stock_revive(self):
         self.recovery.capture(self.host, self.bridge, [fatal(NEAR, NEAR_PAWN, "11")])
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
@@ -269,6 +279,34 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                                  press(HOST_PAWN, "21", visit=EPOCH), stock_press])
         operation = uuid.uuid5(BRIDGE, f"{SESSION}:{EPOCH}:{SAVE}:revive:21").hex
         self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, EPOCH)
+
+    async def test_guest_refreshes_only_teammate_markers_and_clears_after_revive(self):
+        self.frame([[NEAR, NEAR_PAWN, 11, True, 0], ["host", HOST_PAWN, 12, True, 0]])
+        self.client.gameplay[recovery.FRAME]["observers"] = {NEAR: 17, "host": 23}
+        await self.recovery.observe_casualties(self.client)
+        await self.recovery.observe_casualties(self.client)
+        options = {"timeout": .18, "update_status": False, "skip_if_busy": True}
+        lease = (recovery.MARKERS, SESSION, EPOCH, AREA, SAVE, LOCAL_GUEST_PAWN, "23")
+        self.client.bridge.command.assert_awaited_once_with(*lease, **options)
+
+        self.clock.return_value = 101.0
+        await self.recovery.observe_casualties(self.client)
+        self.assertEqual(self.client.bridge.command.await_args_list, [call(*lease, **options)] * 2)
+        self.frame([["host", HOST_PAWN, 12, False, 10]])
+        await self.recovery.observe_casualties(self.client)
+        await self.recovery.observe_casualties(self.client)
+        self.assertEqual(self.client.bridge.command.await_count, 3)
+        self.client.bridge.command.assert_awaited_with(*lease[:-1], "-", **options)
+
+    async def test_guest_does_not_lease_stale_or_ambiguous_casualties(self):
+        injured = [["host", HOST_PAWN, 11, True, 0], [FAR, FAR_PAWN, 12, True, 0]]
+        self.frame(injured, epoch="f" * 32)
+        self.client.gameplay[recovery.FRAME]["observers"] = {"host": 23}
+        await self.recovery.observe_casualties(self.client)
+        self.frame(injured)
+        self.client.gameplay[recovery.FRAME]["observers"] = {"host": 23, FAR: 23}
+        await self.recovery.observe_casualties(self.client)
+        self.client.bridge.command.assert_not_awaited()
 
 
 class ProjectionReceiptTests(unittest.TestCase):

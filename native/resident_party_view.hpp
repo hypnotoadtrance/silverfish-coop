@@ -5,6 +5,7 @@
 #include <string_view>
 
 namespace RC::Unreal { class AActor; class UObject; class UWorld; }
+namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_resident_party_view
 {
@@ -41,6 +42,10 @@ namespace silverfish::native_resident_party_view
     Result project(const Target& target, State state, std::optional<double> health = {});
     bool downed(const Target& target);
     bool downed(RC::Unreal::UWorld* world, const RC::Unreal::AActor* pawn);
+    inline constexpr std::size_t marker_limit = 4;
+    bool lease_guest_markers(const Target& viewer, std::span<const int> players);
+    void observe_markers(const session_observation::Snapshot& seat,
+        std::span<RC::Unreal::AActor* const> admitted, std::string_view guest_visit = {});
     void maintain(RC::Unreal::UWorld* world, std::span<RC::Unreal::AActor* const> admitted);
     void clear(RC::Unreal::UWorld* world = nullptr);
     void uninstall_hooks();

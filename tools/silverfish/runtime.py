@@ -2355,6 +2355,10 @@ class Bridge:
                     data[fields[0]] = fields[1]
                 elif fields == [native_resident_party.GUEST_ROW, "1"] and data.get("state") == "connected":
                     data[fields[0]] = True
+                elif fields[0] == native_resident_party.CASUALTY_ROW and data.get("state") == "hosting":
+                    if (casualty := native_resident_party.parse_casualty(fields, data.get("map"))) is not None:
+                        name, player = casualty
+                        data.setdefault(native_resident_party.CASUALTIES, {})[name] = player
                 elif fields == [native_resident_wipe.CAPABILITY, "1"] and data.get("state") in ("hosting", "connected"):
                     data[fields[0]] = True
                 elif fields == ["native-zone-party-guard", "1"]:
@@ -5177,6 +5181,7 @@ class Bridge:
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
                           *native_resident_combat.ACTIONS,
                           *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS,
+                          native_resident_party.MARKERS,
                           native_resident_sewer.AUTHORITY, native_resident_sewer.VIEW, native_resident_sewer.SETTLE):
                 raise RuntimeError("Native personal inventory updates require the resident in-memory bridge")
             async with self._file_command_lock:
@@ -5393,7 +5398,7 @@ class Bridge:
                 return native_stock_reputation.parse_reply(raw, fields)
             if action in native_rest.RESIDENT_ACTIONS:
                 return native_rest.parse_resident_reply(raw, fields)
-            if action in (native_resident_party.HOST_PROJECT, native_resident_party.GUEST_PROJECT):
+            if action in (native_resident_party.HOST_PROJECT, native_resident_party.GUEST_PROJECT, native_resident_party.MARKERS):
                 return native_resident_party.parse_reply(raw, fields)
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST):
                 return native_resident_wipe.parse_reply(raw, fields)

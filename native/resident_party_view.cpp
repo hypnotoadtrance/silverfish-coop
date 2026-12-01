@@ -4,11 +4,13 @@
 #include "host_resume.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
+#include "stock_footsteps.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -18,10 +20,13 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
+#include <Unreal/FHitResult.hpp>
 #include <Unreal/FURL.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/FWorldContext.hpp>
 #include <Unreal/Hooks.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
@@ -534,6 +539,8 @@ namespace
         unwind(retiring);
     }
 
+#include "resident_party_markers.inc"
+
     std::optional<party::View> read_view(const party::Target& target, party::State state, bool revived = false)
     {
         auto* pawn = target.pawn;
@@ -636,6 +643,68 @@ bool party::downed(U::UWorld* world, const U::AActor* pawn)
     });
 }
 
+bool party::lease_guest_markers(const Target& viewer, std::span<const int> players)
+{
+    if (viewer.seat != Seat::guest || players.size() > marker_limit || !qualification_error(viewer).empty()) return false;
+    guest_markers = {viewer.world, viewer.pawn, viewer.driver, {}, players.size(),
+        MarkerClock::now() + std::chrono::seconds{2}, std::string{viewer.visit}};
+    std::ranges::copy(players, guest_markers.players.begin());
+    return true;
+}
+
+void party::observe_markers(const session::Snapshot& seat, std::span<U::AActor* const> admitted, std::string_view guest_visit)
+{
+    if (!available() || seat.pawns.empty()) return;
+    auto* local = seat.pawns.front().actor;
+    if (marker_world.Get() != seat.world || marker_viewer.Get() != local)
+    {
+        clear_markers();
+        marker_world = seat.world;
+        marker_viewer = local;
+    }
+    const auto now = MarkerClock::now();
+    std::array<U::AActor*, marker_limit> targets{};
+    std::size_t count{};
+    if (guest_visit.empty())
+    {
+        for (auto* pawn : admitted)
+            if (pawn != local && downed(seat.world, pawn) && count < targets.size()) targets[count++] = pawn;
+    }
+    else if (guest_markers.world.Get() == seat.world && guest_markers.pawn.Get() == local &&
+        guest_markers.driver.Get() == seat.driver && guest_markers.visit == guest_visit &&
+        now < guest_markers.expires && guest_markers.count)
+    {
+        for (const int id : std::span{guest_markers.players}.first(guest_markers.count))
+        {
+            U::AActor* match{};
+            for (const auto& pawn : seat.pawns)
+            {
+                if (silverfish::native_stock_footsteps::player_id(seat.world, pawn.actor) != id) continue;
+                if (match) { match = nullptr; break; }
+                match = pawn.actor;
+            }
+            if (match && match != local) targets[count++] = match;
+        }
+    }
+    const auto visible = std::span{targets}.first(count);
+    for (auto& marker : markers)
+        if (std::ranges::find(visible, marker.pawn.Get()) == visible.end())
+        {
+            remove_marker_parts(marker);
+            marker = {};
+        }
+    for (auto* pawn : visible)
+    {
+        if (!actor_here(pawn, seat.world)) continue;
+        auto marker = std::ranges::find_if(markers, [pawn](const auto& row) { return row.pawn.Get() == pawn; });
+        if (marker == markers.end())
+            marker = std::ranges::find_if(markers, [](const auto& row) { return !row.pawn.Get(); });
+        if (marker == markers.end()) continue;
+        marker->pawn = pawn;
+        update_marker(*marker, seat.world, pawn, now);
+    }
+}
+
 void party::maintain(U::UWorld* world, std::span<U::AActor* const> admitted)
 {
     if (!available()) return;
@@ -653,6 +722,8 @@ void party::clear(U::UWorld* world)
     if (!available()) return;
     for (auto& bound : bindings)
         if (bound && (!world || bound->world.Get() == world)) discard(bound);
+    if (!world || marker_world.Get() == world) clear_markers();
+    if (!world || guest_markers.world.Get() == world) guest_markers = {};
 }
 
 void party::uninstall_hooks()

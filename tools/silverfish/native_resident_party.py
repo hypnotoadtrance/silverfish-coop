@@ -10,14 +10,19 @@ from . import party
 
 VISIT_ROW = "native-resident-party-visit"
 GUEST_ROW = "native-resident-party-guest"
+CASUALTY_ROW = "native-resident-party-casualty"
+CASUALTIES = "native_resident_party_casualties"
 FATAL = b"native-resident-party-fatal\t"
 PRESS = b"native-resident-party-revive-input\t"
 FRAME = "native_resident_party"
 HOST_PROJECT = "native-resident-party-host-project"
 GUEST_PROJECT = "native-resident-party-guest-project"
+MARKERS = "native-resident-party-markers"
 PROJECT_REPLY = "native-resident-party-reply"
 REVIVE = "native-resident-party-revive"
 RETRY_DELAY = .25
+MARKER_HEARTBEAT = .65
+MARKER_LIMIT = 4
 
 
 def serial(value):
@@ -44,6 +49,18 @@ def body(value):
     return (isinstance(value, str) and value.startswith("Player_FP_C /Game/")
             and len(value) <= 420 and all(ord(letter) >= 32 for letter in value))
 
+
+def player_id(value):
+    return type(value) is int and 0 <= value <= 2**31 - 1
+
+
+def parse_casualty(fields, area):
+    if (len(fields) != 3 or not isinstance(area, str) or not body(fields[1])
+            or not fields[1].startswith(f"Player_FP_C {area}.")
+            or not fields[2].isascii() or not fields[2].isdecimal() or len(fields[2]) > 10):
+        return None
+    value = int(fields[2])
+    return (fields[1], value) if str(value) == fields[2] and player_id(value) else None
 
 def _fields(raw, name, count):
     try:
@@ -211,6 +228,8 @@ class HostRecovery:
         if self.visit is None or self.current(host) != self.visit:
             return None
         rows = []
+        observers = {}
+        native_ids = host.last_game.get(CASUALTIES, {})
         pawns = self.pawns(host)
         for owner, wound in self.casualties.items():
             player = host.party["players"].get(owner)
@@ -218,7 +237,10 @@ class HostRecovery:
                 state = "downed" if player["downed"] else "standing"
                 if wound.applied == state:
                     rows.append([owner, wound.pawn, int(wound.serial), player["downed"], player["health"]])
-        return {"session": host.control.generation, "epoch": host.zone_epoch, "map": self.visit[0], "rows": rows}
+                    if player["downed"] and player_id(value := native_ids.get(wound.pawn)):
+                        observers[owner] = value
+        return {"session": host.control.generation, "epoch": host.zone_epoch, "map": self.visit[0],
+                "rows": rows, "observers": observers}
 
     def revive(self, host, actor, operation, epoch, target=None):
         visit = self.current(host)
@@ -271,6 +293,8 @@ class GuestRecovery:
     def __init__(self):
         self.applied = None
         self.retry_at = 0.0
+        self.markers = None
+        self.markers_retry_at = 0.0
 
     @staticmethod
     def current(client):
@@ -318,6 +342,44 @@ class GuestRecovery:
             return
         if client.stock_interaction_scope() == (session, epoch, area, pawn) and client.last_game.get("save_scope") == save:
             self.applied = key
+
+    async def observe_casualties(self, client):
+        current = self.current(client)
+        if current is None:
+            self.markers = None
+            return
+        visit, rows = current
+        viewer = client.invite.get("character_id")
+        observers = client.gameplay[FRAME].get("observers", {})
+        downed = {owner for owner, _, _, injured, _ in rows if injured}
+        if (not isinstance(observers, dict) or observers.keys() - downed or
+                not all(player_id(value) for value in observers.values()) or
+                len(set(observers.values())) != len(observers)):
+            return
+        players = tuple(sorted(value for owner, value in observers.items() if owner != viewer))
+        if len(players) > MARKER_LIMIT:
+            return
+        key = visit, players
+        now = time.monotonic()
+        if self.markers is None and not players:
+            return
+        if self.markers == key and (not players or now < self.markers_retry_at):
+            return
+        if self.markers is not None and self.markers[0] != visit and not players:
+            self.markers = None
+            return
+        # Publish immediately on change and refresh the lease only while anyone is down.
+        self.markers = key
+        self.markers_retry_at = now + MARKER_HEARTBEAT
+        session, epoch, area, pawn, save = visit
+        try:
+            await client.bridge.command(MARKERS, session, epoch, area, save, pawn,
+                                        ",".join(map(str, players)) or "-", timeout=.18,
+                                        update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            if not players:
+                # Native expiry will remove a marker if the clear was missed.
+                self.markers = None
 
     async def presses(self, client, records):
         current = self.current(client)

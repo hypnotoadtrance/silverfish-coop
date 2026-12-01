@@ -2731,7 +2731,7 @@ class Host:
         if self.prop_carry_bridge is not None and native_prop_carry.HELD in self.last_game:
             if confirmation := self.prop_carry.grip_confirmation(character):
                 gameplay[native_prop_carry.FILTER] = confirmation
-        if "native_pawns" in gameplay:
+        if "native_pawns" in gameplay and not self.resident_native_host:
             positions = self.authoritative_pawns(roles) if not self.transitioning and self.last_game.get("state") == "hosting" else {}
             gameplay[native_downed_markers.KEY] = native_downed_markers.frame(
                 gameplay, positions, self.last_game["map"], self.zone_epoch, character)
@@ -8522,6 +8522,7 @@ class Client:
             if self.last_game.get(native_resident_party.GUEST_ROW):
                 if not wipe_capable or not self.resident_wipe.blocks_projection(self):
                     await self.resident_party.project(self)
+                await self.resident_party.observe_casualties(self)
                 await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
             if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
