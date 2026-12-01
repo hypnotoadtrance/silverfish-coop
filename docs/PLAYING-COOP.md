@@ -38,6 +38,8 @@ Host container pickups take effect immediately. The live campaign writes a check
 
 Inventory drops fall from the game's stock release point. Either player can pick the item up after it lands.
 
+A downed teammate is marked with an exclamation point. Get close, look at them, and hold **Interact** for five seconds to revive them. Release Interact, look away, or move out of range to cancel the hold.
+
 ### Manage multiplayer saves
 
 Open **Multiplayer → Host Game → Manage Saves** on the host PC. Select a campaign to open its details.
