@@ -322,6 +322,31 @@ namespace
         return std::format("{}\t{}\t{}", position, before, after);
     }
 
+    template <typename Key, typename Value>
+    bool stock_simmi_effect(U::UScriptStruct* schema, void* response, const U::TCHAR* field_name, Value key_value, int points)
+    {
+        auto* property = field<U::FMapProperty>(schema, field_name);
+        auto* key = property ? U::CastField<Key>(property->GetKeyProp()) : nullptr;
+        auto* value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+        if (!key || !value || key->GetSize() != sizeof(Value) || value->GetSize() != sizeof(int) ||
+            key->GetOffset_Internal() != 0 || !key->HasAnyPropertyFlags(U::CPF_HasGetValueTypeHash)) return false;
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            value->GetSize(), value->GetMinAlignment());
+        if (value->GetOffset_Internal() != layout.ValueOffset) return false;
+        auto* rows = property->ContainerPtrToValuePtr<U::FScriptMap>(response);
+        auto* entry = rows->FindOrAdd(&key_value, layout,
+            [key](const void* item) { return key->GetValueTypeHash(item); },
+            [key](const void* left, const void* right) { return key->Identical(left, right); },
+            [&](void* name, void* points_value) {
+                key->InitializeValue(name);
+                key->SetPropertyValue(name, key_value);
+                value->InitializeValue(points_value);
+            });
+        if (!entry) return false;
+        value->SetPropertyValue(entry, points);
+        return true;
+    }
+
     std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
     {
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
@@ -360,6 +385,12 @@ namespace
         }
         if (redeem)
         {
+            if (!stock_simmi_effect<U::FNameProperty>(schema, prepared.get(),
+                    STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
+                    U::FName{STR("DialogueFixture_Heard"), U::FNAME_Add}, 7) ||
+                !stock_simmi_effect<U::FByteProperty>(schema, prepared.get(),
+                    STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F"), std::uint8_t{1}, 9))
+                return "simmi_fixture_stock_effects_unavailable";
             auto* starts = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
             auto* started = starts ? U::CastField<U::FStructProperty>(starts->GetInner()) : nullptr;
             auto* stock = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
@@ -389,11 +420,12 @@ namespace
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         if (redeem)
         {
-            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}\t{}\t{}", observed.turnins.size(),
+            auto result = std::format("stock-simmi-turnins-pressed\t{}\t{}\t{}\t{}\t{}\t{}", observed.turnins.size(),
                 journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
                 journal::active_step(save, "SFCoop_MountedQuestCompanion").value_or(0),
                 journal::active_step(save, "SFCoop_MountedQuestDialogueStart").value_or(0),
-                journal::active_step(save, "Photo_BrnzQuarry").value_or(0));
+                journal::active_step(save, "Photo_BrnzQuarry").value_or(0),
+                journal::save_flag(save, "DialogueFixture_Heard").value_or(0));
             for (const auto& target : observed.turnins) result.append("\t").append(target);
             return result;
         }

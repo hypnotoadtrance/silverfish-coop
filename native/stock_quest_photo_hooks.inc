@@ -10,6 +10,7 @@ void journal::install_photo_hooks()
             call.OriginalFunctionCallPrevented()) return;
         try
         {
+            begin_dialogue_effects(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
             auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
             if (visibility && visibility->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) &&
@@ -31,9 +32,20 @@ void journal::install_photo_hooks()
         catch (const std::exception&) {}
     };
     const auto end = [](Call& call, U::UObject* component, U::UFunction* function, int channel) {
-        if (!U::IsInGameThreadRaw() || (!photo_guest.capture && !photo_host.capture)) return;
-        try { complete_photo(component, function, channel, !call.OriginalFunctionCallPrevented()); }
-        catch (const std::exception&) { photo_guest.capture.reset(); photo_host.capture.reset(); }
+        if (!U::IsInGameThreadRaw()) return;
+        const bool ran = !call.OriginalFunctionCallPrevented();
+        try
+        {
+            complete_dialogue_effects(component, function, channel, ran);
+            if (photo_guest.capture || photo_host.capture) complete_photo(component, function, channel, ran);
+        }
+        catch (const std::exception&)
+        {
+            photo_guest.capture.reset();
+            photo_host.capture.reset();
+            photo_guest.effects = {};
+            photo_host.effects = {};
+        }
     };
     photo_hooks = {
         H::RegisterProcessEventPreCallback([begin](Call& c, U::UObject* o, U::UFunction* f, void* args) {

@@ -90,6 +90,8 @@ namespace
         return true;
     }
 
+#include "stock_quest_dialogue_effects.inc"
+
     void publish_dialogue_activations(U::UWorld* world, U::UObject* save)
     {
         if (photo_guest.dialogue.empty()) return;
@@ -161,6 +163,16 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
     }
 }
 
+void journal::arm_dialogue_effects(U::UWorld* world, bool host, U::UObject* card, DialogueEffects effects)
+{
+    if (host) effects.reputation.clear();
+    if ((effects.flags.empty() && effects.reputation.empty()) ||
+        !U::IsInGameThreadRaw() || !live(card) || !dialogue_save(world, host)) return;
+    auto& active = host ? photo_host.effects : photo_guest.effects;
+    if (active.channel >= 0) return;
+    active = {card, std::move(effects), std::chrono::steady_clock::now() + dialogue_lifetime};
+}
+
 void journal::arm_dialogue_turnins(U::UWorld* world, U::UObject* card, std::vector<std::string> targets,
     std::vector<DialogueQuest> activations)
 {
@@ -173,6 +185,7 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
     std::string_view operation, std::string_view activation)
 {
     if (!U::IsInGameThreadRaw() || operation.size() != 32) return "stock_dialogue_scope_unavailable";
+    if (activation.starts_with('!')) return settle_dialogue_effects(host, visit, operation, activation);
     const auto first = activation.find('|');
     const auto second = first == activation.npos ? activation.npos : activation.find('|', first + 1);
     if (second == activation.npos) return "stock_dialogue_activation_invalid";
@@ -183,8 +196,8 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
     auto* save = host_save(host);
     if (!save || photo_host.visit != visit || photo_host.save.Get() != save || photo_host.world.Get() != host.world)
         return "stock_dialogue_scope_unavailable";
-    for (const auto& [recorded, body] : photo_host.dialogue_receipts)
-        if (recorded == operation) return body == activation ? "already-applied" : "stock_dialogue_operation_conflict";
+    for (const auto& receipt : photo_host.dialogue_receipts)
+        if (receipt.operation == operation) return receipt.body == activation ? receipt.replay : "stock_dialogue_operation_conflict";
 
     QuestMap quests;
     if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
@@ -203,7 +216,7 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
             return "stock_dialogue_result_unverified";
         result = "applied";
     }
-    photo_host.dialogue_receipts.emplace_back(operation, activation);
+    photo_host.dialogue_receipts.push_back({std::string{operation}, std::string{activation}});
     if (photo_host.dialogue_receipts.size() > photo_receipt_limit) photo_host.dialogue_receipts.pop_front();
     return result;
 }

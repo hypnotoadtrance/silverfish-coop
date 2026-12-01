@@ -332,6 +332,51 @@ namespace
         return true;
     }
 
+    template <typename Key, typename Collect>
+    void dialogue_effect_map(U::UScriptStruct* schema, const void* response, const U::TCHAR* member, Collect collect)
+    {
+        namespace journal = silverfish::native_stock_quest_journal;
+        auto* map = field<U::FMapProperty>(schema, member);
+        auto* key = map ? U::CastField<Key>(map->GetKeyProp()) : nullptr;
+        auto* value = map ? U::CastField<U::FIntProperty>(map->GetValueProp()) : nullptr;
+        if (!key || !value || key->GetArrayDim() != 1 || value->GetArrayDim() != 1 || value->GetSize() != sizeof(int))
+            return;
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            value->GetSize(), value->GetMinAlignment());
+        const auto* flags = map->ContainerPtrToValuePtr<U::FScriptMap>(response);
+        if (key->GetOffset_Internal() != 0 || value->GetOffset_Internal() != layout.ValueOffset ||
+            flags->Num() < 1 || flags->Num() > journal::dialogue_effect_limit ||
+            flags->GetMaxIndex() < flags->Num() || flags->GetMaxIndex() > 32) return;
+        for (int index = 0; index < flags->GetMaxIndex(); ++index)
+        {
+            if (!flags->IsValidIndex(index)) continue;
+            const auto* pair = flags->GetData(index, layout);
+            if (pair) collect(key, key->GetPropertyValue(pair), value->GetPropertyValueInContainer(pair));
+        }
+    }
+
+    silverfish::native_stock_quest_journal::DialogueEffects dialogue_effects(U::UScriptStruct* schema, const void* data)
+    {
+        namespace journal = silverfish::native_stock_quest_journal;
+        journal::DialogueEffects result;
+        dialogue_effect_map<U::FNameProperty>(schema, data, STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
+            [&](auto* key, const U::FName& name, int points) {
+                if (key->GetSize() != sizeof(U::FName) || name.IsNone()) return;
+                auto label = RC::to_utf8_string(name.ToString());
+                if (journal::valid_dialogue_flag(label)) result.flags.push_back({std::move(label), points});
+            });
+        auto* factions = find<U::UEnum>(STR("/Game/Classes/Libraries/Enums_Lib/Factions_Enum.Factions_Enum"));
+        if (factions)
+            dialogue_effect_map<U::FByteProperty>(schema, data, STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F"),
+                [&](auto* key, unsigned faction, int adjustment) {
+                    if (key->GetSize() != 1 || key->GetEnum().Get() != factions || !adjustment) return;
+                    const auto name = factions->GetNameByValue(faction);
+                    if (!name.IsNone() && !name.ToString().ends_with(STR("_MAX")))
+                        result.reputation.push_back({faction, adjustment});
+                });
+        return result;
+    }
+
     const void* cooked_offer(U::UWorld* world, const Quest& profile)
     {
         namespace broker = silverfish::native_broker_input;
@@ -531,34 +576,32 @@ namespace silverfish::native_broker_input
         constexpr int quest_limit = 8;
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
         auto* schema = entry ? entry->GetStruct().Get() : nullptr;
-        if (!schema || schema != find<U::UScriptStruct>(response_type)) return {};
+        if (!schema || schema != find<U::UScriptStruct>(response_type) || !selected_response(world, pawn, menu, response))
+            return {};
         const auto* data = entry->ContainerPtrToValuePtr<void>(response);
+        QuestResponse effects;
+        effects.effects = dialogue_effects(schema, data);
         auto* activate = field<U::FArrayProperty>(schema, STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
         auto* redeem = field<U::FArrayProperty>(schema, STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23"));
-        if (!activate || !redeem) return {};
+        if (!activate || !redeem) return effects;
         U::FScriptArrayHelper starts(activate, activate->ContainerPtrToValuePtr<void>(data));
         U::FScriptArrayHelper returns(redeem, redeem->ContainerPtrToValuePtr<void>(data));
         if (starts.Num() < 0 || starts.Num() > quest_limit || returns.Num() < 0 || returns.Num() > quest_limit ||
-            (!starts.Num() && !returns.Num()) || !selected_response(world, pawn, menu, response)) return {};
+            (!starts.Num() && !returns.Num())) return effects;
 
         for (const auto* name : {STR("Add_JournalEntries_17_E77934214DFD7B85991F729C59678191"),
                 STR("GlobalPings_38_DB12D37348CDE946D7BA20BD3DE97CDD")})
         {
-            auto* effects = field<U::FArrayProperty>(schema, name);
-            if (!effects || U::FScriptArrayHelper(effects, effects->ContainerPtrToValuePtr<void>(data)).Num() != 0) return {};
-        }
-        for (const auto* name : {STR("Add_SaveFlags_13_0FEB9B204B1F6F013B6309BF12311EF7"),
-                STR("Rep_Effect_33_CA3AB131482DEE2637F973B7480AA04F")})
-        {
-            const auto* effects = field<U::FMapProperty>(schema, name);
-            if (!effects || effects->ContainerPtrToValuePtr<U::FScriptMap>(data)->Num() != 0) return {};
+            auto* entries = field<U::FArrayProperty>(schema, name);
+            if (!entries || U::FScriptArrayHelper(entries, entries->ContainerPtrToValuePtr<void>(data)).Num() != 0)
+                return effects;
         }
 
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
         auto* quest_schema = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct"));
         auto* table_field = field<U::FObjectProperty>(handle, STR("DataTable"));
         auto* row_field = field<U::FNameProperty>(handle, STR("RowName"));
-        if (!handle || !quest_schema || !table_field || !row_field) return {};
+        if (!handle || !quest_schema || !table_field || !row_field) return effects;
         const auto collect = [&](U::FArrayProperty* property, U::FScriptArrayHelper& rows,
             std::vector<journal::DialogueQuest>& quests) {
             auto* item = U::CastField<U::FStructProperty>(property->GetInner());
@@ -585,14 +628,14 @@ namespace silverfish::native_broker_input
         if (!collect(activate, starts, selected.activations) || !collect(redeem, returns, candidates) ||
             std::ranges::any_of(candidates, [&](const auto& quest) {
                 return std::ranges::find(selected.activations, quest.id, &journal::DialogueQuest::id) != selected.activations.end();
-            })) return {};
+            })) return effects;
+        selected.effects = std::move(effects.effects);
         if (host || candidates.empty()) return selected;
 
         const auto ready = contract::dialogue_turnins(object(pawn, STR("Save")), candidates);
-        if (!ready) return {};
-        if (ready->empty()) return selected;
+        if (!ready || ready->empty()) return selected;
         const auto speaker = contract::dialogue_speaker_name(world, object(menu, STR("Speaking_NPC")));
-        if (speaker.empty()) return {};
+        if (speaker.empty()) return selected;
         selected.turnins.reserve(ready->size());
         for (const auto quest : *ready)
             selected.turnins.emplace_back(std::format("{}|{}", speaker, quest));

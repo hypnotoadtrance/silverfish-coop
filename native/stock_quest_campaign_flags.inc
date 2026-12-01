@@ -1,0 +1,156 @@
+    constexpr std::string_view dialogue_marker = "SFCoop_DialogueFlag_";
+
+    std::optional<journal::DialogueFlag> parse_dialogue_flag(std::string_view text, char separator, bool projection)
+    {
+        const auto split = text.find(separator);
+        const auto name = text.substr(0, split);
+        if (split == text.npos || !journal::valid_dialogue_flag(name)) return {};
+        const auto raw = text.substr(split + 1);
+        if (projection && raw == "-") return journal::DialogueFlag{std::string{name}, std::nullopt};
+        const auto value = number(raw);
+        if (!value || std::to_string(*value) != raw) return {};
+        return journal::DialogueFlag{std::string{name}, *value};
+    }
+
+    void append_dialogue_flags(std::string& output, std::span<const journal::DialogueFlag> flags)
+    {
+        for (const auto& flag : flags)
+            output.append(std::format("native-stock-dialogue-flag\t{}\t{}\n",
+                flag.name, flag.points ? std::to_string(*flag.points) : "-"));
+    }
+
+    enum class FlagUpdate { observe, settle, project };
+
+    struct DialogueFlagMap
+    {
+        NameMap flags;
+        U::FScriptMap* live{};
+        U::FIntProperty* value{};
+
+        bool bind(U::UObject* save)
+        {
+            if (!exact(save, save_path)) return false;
+            auto* property = field<U::FMapProperty>(save, STR("Flags"));
+            value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+            if (!value || value->GetSize() != sizeof(int) || !flags.bind(save, STR("Flags"), value, flag_limit))
+                return false;
+            live = flags.data(save);
+            return true;
+        }
+
+        PropertyValue copy() const
+        {
+            PropertyValue result{flags.map->AllocateAndInitializeValue(), {flags.map}};
+            if (result) flags.map->CopyCompleteValue(result.get(), live);
+            return result;
+        }
+
+        std::optional<int> read(const U::FName& name) const
+        {
+            const auto* entry = name.IsNone() ? nullptr : flags.find_value(live, name);
+            return entry ? std::optional{value->GetPropertyValue(entry)} : std::nullopt;
+        }
+
+        bool matches(std::span<const journal::DialogueFlag> rows) const
+        {
+            return std::ranges::all_of(rows, [&](const auto& row) {
+                const U::FName name{RC::to_wstring(row.name).c_str(), U::FNAME_Find};
+                return read(name) == row.points;
+            });
+        }
+
+        std::optional<std::vector<journal::DialogueFlag>> known() const
+        {
+            std::vector<journal::DialogueFlag> result;
+            constexpr auto marker = STR("SFCoop_DialogueFlag_");
+            for (int index = 0; index < live->GetMaxIndex(); ++index)
+            {
+                if (!live->IsValidIndex(index)) continue;
+                const auto* entry = live->GetData(index, flags.layout);
+                if (!entry) return {};
+                const auto label = flags.key->GetPropertyValue(entry).ToString();
+                const std::wstring_view text{label};
+                if (!text.starts_with(marker) || value->GetPropertyValueInContainer(entry) != 1) continue;
+                auto name = RC::to_utf8_string(text.substr(dialogue_marker.size()));
+                if (!journal::valid_dialogue_flag(name) || result.size() == journal::dialogue_flag_limit) return {};
+                const auto points = read(U::FName{RC::to_wstring(name).c_str(), U::FNAME_Find});
+                result.push_back({std::move(name), points});
+            }
+            std::ranges::sort(result, {}, &journal::DialogueFlag::name);
+            return result;
+        }
+
+        PropertyValue stage(std::span<const journal::DialogueFlag> rows, FlagUpdate update) const
+        {
+            PropertyValue failed{nullptr, {flags.map}};
+            auto staged = copy();
+            if (!staged) return failed;
+            auto* incoming = static_cast<U::FScriptMap*>(staged.get());
+            std::vector<U::FName> seen;
+            const auto tracked = update == FlagUpdate::project ? std::nullopt : known();
+            if (update != FlagUpdate::project && !tracked) return failed;
+            auto keys = tracked ? tracked->size() : 0;
+            const auto write = [&](const U::FName& name, int points) {
+                auto* entry = flags.find_value(incoming, name);
+                if (!entry && incoming->GetMaxIndex() < flag_limit) entry = flags.add(incoming, name, value);
+                if (!entry) return false;
+                value->SetPropertyValue(entry, points);
+                return value->GetPropertyValue(entry) == points;
+            };
+            for (const auto& row : rows)
+            {
+                if (!journal::valid_dialogue_flag(row.name)) return failed;
+                const U::FName name{RC::to_wstring(row.name).c_str(), U::FNAME_Add};
+                if (name.IsNone() || std::ranges::find(seen, name) != seen.end()) return failed;
+                seen.push_back(name);
+                if (update == FlagUpdate::project)
+                {
+                    if (row.points)
+                    {
+                        if (!write(name, *row.points)) return failed;
+                    }
+                    else
+                    {
+                        const auto index = incoming->FindPairIndex(&name, flags.layout, flags.hash(), flags.equal());
+                        if (index != U::INDEX_NONE) incoming->RemoveAt(index, flags.layout);
+                    }
+                    continue;
+                }
+                if (!row.points) return failed;
+                const auto previous = read(name);
+                if (update == FlagUpdate::observe && previous.value_or(0) < *row.points) continue;
+                if (update == FlagUpdate::settle && previous.value_or(0) < *row.points && !write(name, *row.points))
+                    return failed;
+                const auto label = RC::to_wstring(std::string{dialogue_marker} + row.name);
+                const U::FName marker{label.c_str(), U::FNAME_Add};
+                if (read(marker) != 1 && ++keys > journal::dialogue_flag_limit) return failed;
+                if (marker.IsNone() || !write(marker, 1)) return failed;
+            }
+            return staged;
+        }
+
+        bool restore(const PropertyValue& snapshot) const
+        {
+            try
+            {
+                if (!flags.map->Identical(live, snapshot.get())) flags.map->CopyCompleteValue(live, snapshot.get());
+                return flags.map->Identical(live, snapshot.get());
+            }
+            catch (const std::exception&) { return false; }
+        }
+
+        bool commit(const PropertyValue& replacement) const
+        {
+            if (flags.map->Identical(live, replacement.get())) return true;
+            const auto previous = copy();
+            if (!previous) return false;
+            try
+            {
+                flags.map->CopyCompleteValue(live, replacement.get());
+                if (flags.map->Identical(live, replacement.get())) return true;
+            }
+            catch (const std::exception&) {}
+            restore(previous);
+            return false;
+        }
+    };

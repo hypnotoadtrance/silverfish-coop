@@ -136,6 +136,14 @@
         std::chrono::steady_clock::time_point expires;
     };
 
+    struct DialogueEffectCapture
+    {
+        U::FWeakObjectPtr card;
+        journal::DialogueEffects effects;
+        std::chrono::steady_clock::time_point expires;
+        int channel{-1};
+    };
+
     struct PhotoGuest
     {
         U::FWeakObjectPtr world, save;
@@ -152,6 +160,7 @@
             std::chrono::steady_clock::time_point expires;
         };
         std::optional<DialogueTurnIn> turnin;
+        DialogueEffectCapture effects;
     } photo_guest;
 
     struct PhotoReceipt
@@ -165,8 +174,14 @@
         std::deque<PhotoReceipt> receipts;
         std::optional<PhotoCapture> capture;
         std::uint64_t visit{};
-        std::deque<std::pair<std::string, std::string>> dialogue_receipts;
+        struct DialogueReceipt
+        {
+            std::string operation, body;
+            std::string_view replay{"already-applied"};
+        };
+        std::deque<DialogueReceipt> dialogue_receipts;
         std::deque<DialogueActivation> dialogue;
+        DialogueEffectCapture effects;
     } photo_host;
     std::uint64_t photo_host_visit{};
 

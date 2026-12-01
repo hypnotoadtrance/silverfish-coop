@@ -59,6 +59,44 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 guest = journal.parse_reply(projected(*records), guest_fields)[journal.KEY]
                 self.assertEqual(guest, {**host, "epoch": VISIT})
 
+    def test_dialogue_flags_share_the_quest_frame_and_require_exact_readback(self):
+        flags = [(journal.FLAG_ROW, "Topic_Community", "7"), (journal.FLAG_ROW, "CustomStory_Reset", "-")]
+        records = [*QUESTS, *flags]
+        host = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        self.assertEqual(host["flags"], {"Topic_Community": 7, "CustomStory_Reset": None})
+        payload = journal._encode(host["rows"], flags=host["flags"])
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, payload)
+        self.assertEqual(journal.parse_reply(projected(*records), fields)[journal.KEY], {**host, "epoch": VISIT})
+        with self.assertRaises(RuntimeError):
+            journal.parse_reply(projected(*QUESTS, flags[1], status="partial"), fields)
+        for invalid in (
+            [(journal.FLAG_ROW, "Player_Debt", "1")],
+            [(journal.FLAG_ROW, "SFCoop_DialogueFlag_Test", "1")],
+            [(journal.FLAG_ROW, "customstory_reset", "1"), flags[1]],
+            [(journal.FLAG_ROW, "Topic_Community", "9999999999")],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                journal.parse_reply(captured(*invalid), (NONCE, journal.CAPTURE, OBSERVATORY))
+
+    def test_dialogue_effect_reports_share_existing_visit_and_operation_proof(self):
+        prefix = (journal.DIALOGUE, *PHOTO_SCOPE, "12")
+        for body in ("!flags|CustomStory_Stage:3,CustomStory_Met:0,CustomStory_Standing:-2", "!rep|1:9,8:-4"):
+            with self.subTest(body=body):
+                record = journal.parse_dialogue_input("\t".join((*prefix, body)).encode("ascii"))
+                self.assertEqual(record.scope, PHOTO_SCOPE)
+                self.assertEqual(record.target, f"{SESSION}@{VISIT}@12@{body}")
+                fields = (NONCE, journal.DIALOGUE, PHOTO_MAP, "e" * 32, body, *PHOTO_BINDING)
+                reply = wire((journal.DIALOGUE + "-reply", "1", NONCE, *fields[2:], "already-applied"))
+                self.assertEqual(journal.parse_dialogue_reply(reply, fields),
+                                 {journal.DIALOGUE_RESULT: "already-applied"})
+        for body in (
+            "!flags|player_cash:3", "!flags|rep_Strangers:1", "!flags|Marker:-0", "!flags|Marker:+2",
+            "!flags|Topic:1,topic:2", "!flags|Marker:2147483648", "!rep|1:0", "!rep|1:3,1:-4", "!rep|256:5",
+            "!rep|01:4", "!rep|1:5,", "!flags|", "!flags|none:3",
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(journal.parse_dialogue_input("\t".join((*prefix, body)).encode("ascii")))
+
     def test_rejects_malformed_quest_rows_and_count(self):
         fields = (NONCE, journal.CAPTURE, OBSERVATORY)
         for records in (

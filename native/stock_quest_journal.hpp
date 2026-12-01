@@ -18,7 +18,11 @@ namespace silverfish::native_stock_quest_journal
     inline constexpr std::size_t runtime_row_limit = 3 * 1024;
     inline constexpr std::size_t runtime_body_limit = 16 * 1024;
     inline constexpr std::size_t row_bytes_limit = 128 + runtime_row_limit;
-    inline constexpr std::size_t body_limit = row_limit * (129 + table_path_limit) + runtime_body_limit;
+    inline constexpr std::size_t flag_name_limit = 96;
+    inline constexpr std::size_t dialogue_effect_limit = 8;
+    inline constexpr std::size_t dialogue_flag_limit = 128;
+    inline constexpr std::size_t body_limit = row_limit * (129 + table_path_limit) + runtime_body_limit +
+        dialogue_flag_limit * (flag_name_limit + 15);
 
     struct Projection
     {
@@ -37,6 +41,27 @@ namespace silverfish::native_stock_quest_journal
     {
         std::string id, table;
     };
+
+    struct DialogueFlag
+    {
+        std::string name;
+        std::optional<int> points;
+        bool operator==(const DialogueFlag&) const = default;
+    };
+
+    struct DialogueReputation
+    {
+        unsigned faction{};
+        int adjustment{};
+    };
+
+    struct DialogueEffects
+    {
+        std::vector<DialogueFlag> flags;
+        std::vector<DialogueReputation> reputation;
+    };
+
+    bool valid_dialogue_flag(std::string_view name);
 
     // Capture the offer while the authored rows are still bound to the current board.
     void describe_offers(RC::Unreal::FStructProperty* offer_type, std::span<QuestTemplate> offers);
@@ -79,6 +104,7 @@ namespace silverfish::native_stock_quest_journal
     void observe_guest_photo(const session_observation::Snapshot& guest);
     std::uint64_t observe_host_photo(const session_observation::Snapshot& host);
     void observe_dialogue_choice(RC::Unreal::UWorld* world, bool host, std::span<DialogueQuest> quests);
+    void arm_dialogue_effects(RC::Unreal::UWorld* world, bool host, RC::Unreal::UObject* card, DialogueEffects effects);
     void arm_dialogue_turnins(RC::Unreal::UWorld* world, RC::Unreal::UObject* card, std::vector<std::string> targets,
         std::vector<DialogueQuest> activations);
     std::string_view settle_dialogue(const session_observation::Snapshot& host, std::uint64_t visit,

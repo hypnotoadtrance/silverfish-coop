@@ -2118,6 +2118,7 @@ namespace
         if (!offer)
         {
             auto quests = broker::selected_quest_response(world, pawn, menu, response, resident.binding.host);
+            journal::arm_dialogue_effects(world, resident.binding.host, response, std::move(quests.effects));
             if (!quests.turnins.empty())
                 journal::arm_dialogue_turnins(world, response, std::move(quests.turnins), std::move(quests.activations));
             else if (!quests.activations.empty())

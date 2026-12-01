@@ -44,6 +44,7 @@ _RETRYABLE = {
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
     "native_guest_flare_receipt_unavailable",
     "stock_photo_owner_unavailable", "stock_photo_reply_unavailable",
+    "stock_dialogue_reply_unavailable",
     "native_sealed_package_owner_unavailable", "native_sealed_package_reply_unavailable",
 }
 

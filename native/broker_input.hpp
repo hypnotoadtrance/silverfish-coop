@@ -40,6 +40,7 @@ namespace silverfish::native_broker_input
     {
         std::vector<native_stock_quest_journal::DialogueQuest> activations;
         std::vector<std::string> turnins;
+        native_stock_quest_journal::DialogueEffects effects;
     };
     QuestResponse selected_quest_response(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* menu, RC::Unreal::UObject* response, bool host);

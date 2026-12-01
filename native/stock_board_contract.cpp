@@ -868,7 +868,7 @@ namespace
         return amount >= 0 ? std::optional{amount} : std::nullopt;
     }
 
-    std::optional<U::FName> reputation_flag(const Context& context, U::FByteProperty* key, const void* entry)
+    std::optional<U::FName> reputation_flag(const Context& context, U::UEnum* factions, std::uint8_t value)
     {
         auto* library = find<U::UObject>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Characters.Default__FL_Characters_C"));
         if (!library || !library->HasAnyFlags(U::RF_ClassDefaultObject)) return {};
@@ -876,9 +876,9 @@ namespace
         auto* faction = call.param<U::FByteProperty>(STR("Faction"));
         auto* world = call.param<U::FObjectProperty>(STR("__WorldContext"));
         auto* result = call.param<U::FNameProperty>(STR("Name"), true);
-        if (!faction || !world || !result || !key->GetEnum() || faction->GetEnum().Get() != key->GetEnum().Get() ||
+        if (!faction || !world || !result || !factions || faction->GetEnum().Get() != factions ||
             call.function->GetReturnProperty() || call.function->GetOuterPrivate() != library->GetClassPrivate()) return {};
-        faction->SetPropertyValueInContainer(call.data.data(), key->GetPropertyValue(entry));
+        faction->SetPropertyValueInContainer(call.data.data(), value);
         world->SetObjectPropertyValue(world->ContainerPtrToValuePtr<void>(call.data.data()), context.host);
         call.invoke(library);
         const auto name = result->GetPropertyValueInContainer(call.data.data());
@@ -886,6 +886,13 @@ namespace
     }
 
     struct Effect { U::FName key; int amount{}; };
+
+    std::optional<int> adjusted_reputation(std::optional<int> previous, int delta, int instances)
+    {
+        const auto scaled = static_cast<std::int64_t>(delta) * (previous ? static_cast<std::int64_t>(instances) + 1 : 1);
+        const auto result = previous.value_or(0) + scaled;
+        return std::in_range<int>(scaled) && std::in_range<int>(result) ? std::optional{static_cast<int>(result)} : std::nullopt;
+    }
 
     std::optional<std::vector<Effect>> scientist_offer_effects(const QuestFields& fields, const Map& active,
         const Map& flags, const broker_input::Quest& offer, const void* row)
@@ -958,11 +965,12 @@ namespace
                 return add(static_cast<U::FNameProperty*>(set.key)->GetPropertyValue(key),
                     static_cast<U::FIntProperty*>(set.value)->GetPropertyValue(value));
             }) || !reputation.visit([&](const void* key, const void* value) {
-                const auto name = reputation_flag(context, static_cast<U::FByteProperty*>(reputation.key), key);
+                auto* faction = static_cast<U::FByteProperty*>(reputation.key);
+                const auto name = reputation_flag(context, faction->GetEnum().Get(), faction->GetPropertyValue(key));
                 if (!name) return false;
-                const auto prior = flag_value(flags, *name);
-                const auto delta = static_cast<std::int64_t>(static_cast<U::FIntProperty*>(reputation.value)->GetPropertyValue(value));
-                return add(*name, prior.value_or(0) + delta * (prior ? static_cast<std::int64_t>(*instances) + 1 : 1));
+                const auto delta = static_cast<U::FIntProperty*>(reputation.value)->GetPropertyValue(value);
+                const auto points = adjusted_reputation(flag_value(flags, *name), delta, *instances);
+                return points && add(*name, *points);
             })) return {};
         return result;
     }
@@ -1213,6 +1221,56 @@ std::optional<std::vector<std::string_view>> board_contract::dialogue_turnins(U:
             ready.emplace_back(quest.id);
     }
     return ready;
+}
+
+bool board_contract::apply_dialogue_reputation(U::UWorld* world, U::AActor* pawn, U::UObject* save,
+    std::span<const journal::DialogueReputation> effects)
+{
+    auto* instance = object(world, STR("OwningGameInstance"));
+    if (!live(instance) || object(instance, STR("SaveSlot_Ref")) != save || !live(pawn) || pawn->GetWorld() != world ||
+        object(pawn, STR("Save")) != save || effects.empty() || effects.size() > journal::dialogue_effect_limit) return false;
+    Context context;
+    context.world = world;
+    context.instance = instance;
+    context.host = pawn;
+    context.save = save;
+    auto* factions = find<U::UEnum>(STR("/Game/Classes/Libraries/Enums_Lib/Factions_Enum.Factions_Enum"));
+    Call apply(instance->GetClassPrivate(), STR("AddPlayerRep"), 2);
+    auto* faction = apply.param<U::FByteProperty>(STR("Faction"));
+    auto* adjustment = apply.param<U::FIntProperty>(STR("RepDifference"));
+    Map flags;
+    if (!factions || !faction || faction->GetEnum().Get() != factions || !adjustment ||
+        apply.function->GetOuterPrivate() != instance->GetClassPrivate() || apply.function->GetReturnProperty() ||
+        apply.function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+        !flags.bind<U::FNameProperty, U::FIntProperty>(save, save, STR("Flags"), max_journal)) return false;
+
+    const auto instances = reputation_instances(context);
+    if (!instances) return false;
+    std::vector<Effect> expected;
+    expected.reserve(effects.size());
+    for (auto effect : effects)
+    {
+        if (!std::in_range<std::uint8_t>(effect.faction) || !effect.adjustment) return false;
+        const auto index = static_cast<std::uint8_t>(effect.faction);
+        const auto enum_name = factions->GetNameByValue(index);
+        if (enum_name.IsNone() || enum_name.ToString().ends_with(STR("_MAX"))) return false;
+        const auto key = reputation_flag(context, factions, index);
+        if (!key || std::ranges::find(expected, *key, &Effect::key) != expected.end()) return false;
+        const auto target = adjusted_reputation(flag_value(flags, *key), effect.adjustment, *instances);
+        if (!target) return false;
+        expected.push_back({*key, *target});
+    }
+
+    for (auto effect : effects)
+    {
+        if (object(instance, STR("SaveSlot_Ref")) != save) return false;
+        faction->SetPropertyValueInContainer(apply.data.data(), static_cast<std::uint8_t>(effect.faction));
+        adjustment->SetPropertyValueInContainer(apply.data.data(), effect.adjustment);
+        apply.invoke(instance);
+    }
+    return object(instance, STR("SaveSlot_Ref")) == save && std::ranges::all_of(expected, [&](const auto& effect) {
+        return flag_value(flags, effect.key) == effect.amount;
+    });
 }
 
 bool board_contract::stock_turn_in_bindings(U::AActor* board, U::UWorld* world)

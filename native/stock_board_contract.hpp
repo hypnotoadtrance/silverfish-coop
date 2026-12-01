@@ -8,7 +8,7 @@
 
 namespace RC::Unreal { class AActor; class UObject; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
-namespace silverfish::native_stock_quest_journal { struct DialogueQuest; }
+namespace silverfish::native_stock_quest_journal { struct DialogueQuest; struct DialogueReputation; }
 
 namespace silverfish::stock_board_contract
 {
@@ -49,6 +49,9 @@ namespace silverfish::stock_board_contract
     std::string dialogue_speaker_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* speaker);
     std::optional<std::vector<std::string_view>> dialogue_turnins(RC::Unreal::UObject* save,
         std::span<const native_stock_quest_journal::DialogueQuest> quests);
+    // The current campaign save and party visit are checked by the dialogue journal.
+    bool apply_dialogue_reputation(RC::Unreal::UWorld* world, RC::Unreal::AActor* pawn,
+        RC::Unreal::UObject* save, std::span<const native_stock_quest_journal::DialogueReputation> effects);
     bool stock_turn_in_bindings(RC::Unreal::AActor* board, RC::Unreal::UWorld* world);
 
     // The bridge authenticates the stock selection in the current visit before calling these.

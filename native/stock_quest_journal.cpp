@@ -5,6 +5,7 @@
 #include "local_bridge.hpp"
 #include "quest_rewards.hpp"
 #include "session_observation.hpp"
+#include "stock_board_contract.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
 
@@ -229,6 +230,7 @@ namespace
         U::FWeakObjectPtr world, save;
         std::string visit, map;
         std::vector<Row> rows;
+        std::vector<journal::DialogueFlag> flags;
     };
 
     ProjectionState last;
@@ -390,6 +392,7 @@ namespace
         return seat && current_save(world, seat->pawn, seat->controller, seat->save) ? seat->save : nullptr;
     }
 
+#include "stock_quest_campaign_flags.inc"
 #include "stock_quest_photo.inc"
 
     std::optional<std::vector<Row>> collect(U::UObject* save, QuestMap& quests, U::UDataTable* table)
@@ -533,7 +536,7 @@ namespace
     journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
         std::span<const std::string_view> rows)
     {
-        if (rows.size() > journal::row_limit || !silverfish::world_path::package(map))
+        if (rows.size() > journal::row_limit + journal::dialogue_flag_limit || !silverfish::world_path::package(map))
             return {"native_quest_journal_invalid_payload"};
         auto* save = guest_save(world, visit, map);
         QuestMap quests;
@@ -546,8 +549,19 @@ namespace
         requested.reserve(rows.size());
         received.reserve(rows.size());
         std::size_t runtime_bytes{};
+        std::size_t quest_count{};
+        std::vector<journal::DialogueFlag> flags;
         for (const auto text : rows)
         {
+            if (text.starts_with('!'))
+            {
+                auto flag = parse_dialogue_flag(text.substr(1), '|', true);
+                if (!flag || flags.size() == journal::dialogue_flag_limit)
+                    return {"native_quest_journal_invalid_payload"};
+                flags.emplace_back(std::move(*flag));
+                continue;
+            }
+            if (++quest_count > journal::row_limit) return {"native_quest_journal_invalid_payload"};
             auto value = parse(text);
             if (!value || std::ranges::find(received, value->id) != received.end())
                 return {"native_quest_journal_invalid_payload"};
@@ -611,7 +625,7 @@ namespace
             quests.write_display(display, entry.definition, entry.row.step, entry.row.final);
             expected.push_back(entry.row);
         }
-        ProjectionState next{world, save, std::string{visit}, std::string{map}, std::move(expected)};
+        ProjectionState next{world, save, std::string{visit}, std::string{map}, std::move(expected), std::move(flags)};
         if (guest_save(world, visit, map) != save) return {"native_quest_journal_scope_unavailable"};
         if (!quests.entries.map->Identical(current, replacement))
         {
@@ -639,9 +653,28 @@ namespace
                 return {"native_quest_journal_mosby_unavailable"};
             silverfish::native_quest_rewards::update_scientist_guest_drives(world, save);
         }
+        if (!next.flags.empty())
+        {
+            DialogueFlagMap projected_flags;
+            if (guest_save(world, visit, map) != save || !projected_flags.bind(save))
+                return {"native_quest_journal_scope_unavailable"};
+            const auto replacement_flags = projected_flags.stage(next.flags, FlagUpdate::project);
+            if (!replacement_flags || !projected_flags.commit(replacement_flags))
+                return {"native_quest_journal_flag_readback_mismatch"};
+        }
         last = std::move(next);
-        return {last.rows.size() == rows.size() ? "applied" : "partial", last.rows.size()};
+        return {last.rows.size() == quest_count ? "applied" : "partial", last.rows.size() + last.flags.size()};
     }
+}
+
+bool journal::valid_dialogue_flag(std::string_view name)
+{
+    if (!valid_id(name) || name.size() > flag_name_limit) return false;
+    auto folded = std::string{name};
+    for (auto& letter : folded)
+        if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+    return folded != "none" && !folded.starts_with("player_") && !folded.starts_with("rep_") &&
+        !folded.starts_with("sfcoop_") && !folded.starts_with("silverfishcoop_");
 }
 
 bool journal::inactive_or_at_step(U::UObject* canonical, std::string_view quest, int step)
@@ -882,8 +915,12 @@ std::string journal::canonical_rows(const census::Snapshot& host)
         auto* table = stock_table(quests);
         const auto rows = table ? collect(save, quests, table) : std::nullopt;
         if (!rows) return {};
-        auto result = std::format("native-stock-quest-journal\t{}\n", rows->size());
+        DialogueFlagMap flags;
+        const auto shared = flags.bind(save) ? flags.known() : std::nullopt;
+        if (!shared) return {};
+        auto result = std::format("native-stock-quest-journal\t{}\n", rows->size() + shared->size());
         append_rows(result, *rows);
+        append_dialogue_flags(result, *shared);
         return result;
     }
     catch (const std::exception&) { return {}; }
@@ -914,8 +951,12 @@ std::string journal::guest_rows(U::UWorld* world)
             if (!value || quests.step->GetPropertyValueInContainer(value) != expected.step ||
                 quests.final->GetPropertyValueInContainer(value) != expected.final) return {};
         }
-        auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n", last.visit, last.rows.size());
+        DialogueFlagMap flags;
+        if (!last.flags.empty() && (!flags.bind(save) || !flags.matches(last.flags))) return {};
+        auto result = std::format("native-stock-quest-journal-guest\t{}\t{}\n",
+            last.visit, last.rows.size() + last.flags.size());
         append_rows(result, last.rows);
+        append_dialogue_flags(result, last.flags);
         return result;
     }
     catch (const std::exception&) { return {}; }

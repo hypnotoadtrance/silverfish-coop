@@ -13,10 +13,15 @@ REPLY = "native-stock-quest-journal-reply"
 HEADER = "native-stock-quest-journal"
 ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
+FLAG_ROW = "native-stock-dialogue-flag"
 MAX_ROWS = 128
+MAX_FLAGS = 128
+MAX_EFFECTS = 8
+_FLAG_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
+_INTEGER = re.compile(r"0|-?[1-9][0-9]{0,9}")
 RUNTIME_ROW_LIMIT = 3 * 1024
 RUNTIME_BODY_LIMIT = 16 * 1024
-BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT
+BODY_LIMIT = MAX_ROWS * (129 + TABLE_OBJECT_PATH_LIMIT) + RUNTIME_BODY_LIMIT + MAX_FLAGS * (96 + 15)
 _RUNTIME_SOURCE = re.compile(r"~[\x20-\x2b\x2d-\x7b\x7d-\x7e]+")
 PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
@@ -28,7 +33,8 @@ _PHOTO_REFUSAL = re.compile(r"stock_photo_[a-z_]{1,48}")
 DIALOGUE = "native-resident-stock-dialogue"
 DIALOGUE_INPUT = DIALOGUE.encode("ascii") + b"\t"
 DIALOGUE_RESULT = "native_resident_stock_dialogue"
-_DIALOGUE_BODY_LIMIT = 288
+_DIALOGUE_ACTIVATION_LIMIT = 288
+_DIALOGUE_BODY_LIMIT = 896
 _DIALOGUE_REFUSAL = re.compile(r"stock_dialogue_[a-z_]{1,48}")
 DIALOGUE_TURNIN = "native-resident-dialogue-turnin"
 DIALOGUE_TURNIN_INPUT = DIALOGUE_TURNIN.encode("ascii") + b"\t"
@@ -74,7 +80,7 @@ def parse_dialogue_turnin_input(raw):
 
 
 def _dialogue_activation(body):
-    if not isinstance(body, str) or len(body) > _DIALOGUE_BODY_LIMIT:
+    if not isinstance(body, str) or len(body) > _DIALOGUE_ACTIVATION_LIMIT:
         return None
     fields = body.split("|")
     if (len(fields) == 3 and quest_id(fields[0]) and table_object_path(fields[1]) and fields[2].isascii()
@@ -83,9 +89,51 @@ def _dialogue_activation(body):
     return None
 
 
+def _flag_name(name):
+    if not isinstance(name, str) or not _FLAG_NAME.fullmatch(name):
+        return False
+    identity = name.lower()
+    return identity != "none" and not identity.startswith(("player_", "rep_", "sfcoop_", "silverfishcoop_"))
+
+
+def _integer(text):
+    if not _INTEGER.fullmatch(text):
+        return None
+    value = int(text)
+    return value if -(2**31) <= value < 2**31 else None
+
+
+def _dialogue_effects(body):
+    if not isinstance(body, str) or not body.startswith(("!flags|", "!rep|")) or len(body) > _DIALOGUE_BODY_LIMIT:
+        return False
+    kind, _, payload = body.partition("|")
+    rows = payload.split(",")
+    if len(rows) > MAX_EFFECTS:
+        return False
+    keys = set()
+    for row in rows:
+        key, _, text = row.partition(":")
+        value = _integer(text)
+        if value is None or key.lower() in keys:
+            return False
+        if kind == "!flags":
+            if not _flag_name(key):
+                return False
+        else:
+            faction = _integer(key)
+            if faction is None or not 0 <= faction <= 255 or not value:
+                return False
+        keys.add(key.lower())
+    return True
+
+
+def _dialogue_outcome(body):
+    return _dialogue_effects(body) if isinstance(body, str) and body.startswith("!") else _dialogue_activation(body)
+
+
 def parse_dialogue_input(raw):
     fields = native_inventory_layout.scoped_input(raw, DIALOGUE_INPUT)
-    return DialogueInput(*fields) if fields and _dialogue_activation(fields[2]) else None
+    return DialogueInput(*fields) if fields and _dialogue_outcome(fields[2]) else None
 
 
 def parse_dialogue_reply(raw, fields):
@@ -129,8 +177,21 @@ def runtime_source(value):
 
 
 def _rows(records):
-    rows, templates, displays = {}, {}, {}
+    rows, templates, displays, flags = {}, {}, {}, {}
+    flag_keys = set()
     for record in records:
+        if record[0] == FLAG_ROW:
+            if len(record) != 3 or not _flag_name(record[1]) or record[1].lower() in flag_keys or len(flags) >= MAX_FLAGS:
+                raise RuntimeError("The stock journal returned an invalid dialogue flag")
+            name, raw = record[1:]
+            points = _integer(raw) if raw != "-" else None
+            if points is None and raw != "-":
+                raise RuntimeError("The stock journal returned an invalid dialogue flag value")
+            flags[name] = points
+            flag_keys.add(name.lower())
+            continue
+        if len(rows) >= MAX_ROWS:
+            raise RuntimeError("The stock journal returned too many quest rows")
         if (len(record) not in (4, 5) or record[0] != ROW or not quest_id(record[1]) or record[1] in rows
                 or (len(record) == 5 and not (table_object_path(record[4]) or runtime_source(record[4])))):
             raise RuntimeError("The stock journal returned an invalid quest row")
@@ -148,23 +209,25 @@ def _rows(records):
     if sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT:
         raise RuntimeError("The stock journal returned too much runtime display data")
     return {"rows": rows, **({"templates": templates} if templates else {}),
-            **({"displays": displays} if displays else {})}
+            **({"displays": displays} if displays else {}), **({"flags": flags} if flags else {})}
 
 
-def _encode(rows, templates=None, displays=None):
+def _encode(rows, templates=None, displays=None, flags=None):
     sources = (templates or {}) | (displays or {})
-    return ",".join(f"{name}|{step}|{final}" + (f"|{sources[name]}" if name in sources else "")
-                    for name, (step, final) in sorted(rows.items())) or "-"
+    quests = [f"{name}|{step}|{final}" + (f"|{sources[name]}" if name in sources else "")
+              for name, (step, final) in sorted(rows.items())]
+    shared = [f"!{name}|{points if points is not None else '-'}" for name, points in sorted((flags or {}).items())]
+    return ",".join(quests + shared) or "-"
 
 
 def parse_reply(raw, fields, body=None):
-    lines = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 65536 else []
+    lines = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= BODY_LIMIT + 16 * 1024 else []
     if not lines or len(lines[0]) != 9 or lines[0][:3] != [REPLY, "1", fields[0]]:
         raise RuntimeError("The stock journal receipt did not identify the request")
     _, _, _, role, area, visit, result, status, count = lines[0]
     if result != "accepted":
         raise RuntimeError(status or "The stock journal request was refused")
-    if not 2 <= len(lines) <= MAX_ROWS + 2:
+    if not 2 <= len(lines) <= MAX_ROWS + MAX_FLAGS + 2:
         raise RuntimeError("The stock journal receipt has an invalid row count")
     if fields[1] == PROJECT:
         payload = fields[4]
@@ -180,13 +243,14 @@ def parse_reply(raw, fields, body=None):
                 or lines[1] != [HEADER + "-guest", visit, count]):
             raise RuntimeError("The stock guest journal receipt did not match its visit or applied rows")
         rows = _rows(lines[2:])
-        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"))
+        encoded = _encode(rows["rows"], rows.get("templates"), rows.get("displays"), rows.get("flags"))
         if status == "applied":
             if encoded != payload:
                 raise RuntimeError("The stock guest journal readback did not match the host rows")
         else:
             got = set() if encoded == "-" else set(encoded.split(","))
-            if not got <= set(wanted) or any(entry.count("|") != 3 for entry in set(wanted) - got):
+            if not got <= set(wanted) or any(entry.startswith("!") or entry.count("|") != 3
+                                             for entry in set(wanted) - got):
                 raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
             rows["partial"] = True
         return {KEY: {"map": area, "epoch": visit, **rows}}
@@ -232,7 +296,7 @@ class HostView:
 
     async def record_dialogue(self, host, bridge, guest_id, character, operation, target):
         parsed = native_inventory_layout.scoped_target(target, _DIALOGUE_BODY_LIMIT)
-        if not parsed or not _dialogue_activation(parsed[3]) or not native_inventory_layout._token(operation):
+        if not parsed or not _dialogue_outcome(parsed[3]) or not native_inventory_layout._token(operation):
             raise party.RuleError("stock_dialogue_activation_invalid")
         session, epoch, sequence, activation = parsed
         lookup = native_guest_inventory.HostSnapshots.visit
@@ -316,7 +380,13 @@ class GuestView:
                 or any(not runtime_source(source) for source in displays.values())
                 or sum(map(len, displays.values())) > RUNTIME_BODY_LIMIT):
             return
-        payload = _encode(rows, templates, displays)
+        flags = frame.get("flags", {})
+        if (not isinstance(flags, dict) or len(flags) > MAX_FLAGS
+                or any(not _flag_name(name) or (points is not None and
+                       (type(points) is not int or not -(2**31) <= points < 2**31)) for name, points in flags.items())
+                or len({name.lower() for name in flags}) != len(flags)):
+            return
+        payload = _encode(rows, templates, displays, flags)
         if self.applied == payload or time.monotonic() < self.retry_at:
             return
         try:
