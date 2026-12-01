@@ -1073,6 +1073,52 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(protocol._stats.relay_queue_expired_frames, 0)
             self.assertEqual(protocol._stats.relay_queue_evicted_frames, 0)
 
+    async def test_small_interaction_leaves_congestion_budget_for_queued_game_packet(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(64)
+        protocol = self.host._protocols[self.request["guest_id"]]
+        quic = protocol._quic
+        game_packet = secrets.token_bytes(link._FRAGMENT_SIZE)
+        reply = link._encode_action({"ok": True, "opened": True})
+        snapshot = bytes(link._STREAM_RESERVATION_BYTES * 2)
+        pending = quic._datagrams_pending
+        now = protocol._loop.time()
+        # Leave enough room for the small reply and one encrypted game packet.
+        budget = len(game_packet) + link._FRAGMENT_HEADER.size + len(reply) + 110
+
+        with (patch.object(protocol._loop, "time", return_value=now),
+              patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+              patch.object(quic, "_write_ack_frame"),
+              patch.object(quic, "_write_connection_limits"),
+              patch.object(protocol._transport, "sendto"),
+              patch.object(protocol, "_transmit_soon") as reschedule,
+              patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + budget)):
+            with patch.object(protocol, "transmit"):
+                snapshot_id = quic.get_next_available_stream_id()
+                protocol._send_action_stream(snapshot_id, snapshot, snapshot=True)
+                reply_id = quic.get_next_available_stream_id()
+                protocol._send_action_stream(reply_id, reply)
+                protocol.forward_game_packet(game_packet)
+            snapshot_sender = quic._streams[snapshot_id].sender
+            reply_sender = quic._streams[reply_id].sender
+            reschedule.reset_mock()
+
+            protocol.transmit()
+            self.assertEqual(reply_sender.highest_offset, len(reply))
+            self.assertEqual(snapshot_sender.highest_offset, 0)
+            self.assertEqual(len(pending), 1)
+            reschedule.assert_called_once_with()
+
+            # The deferred pass sends the game packet without any new ACK or
+            # change to the congestion allowance.
+            protocol.transmit()
+            self.assertFalse(pending)
+            self.assertFalse(protocol._game_enqueued)
+
+        with patch.object(quic._loss._pacer, "next_send_time", return_value=None):
+            protocol.transmit()
+        self.assertGreater(snapshot_sender.highest_offset, 0)
+
     async def test_small_snapshot_responses_leave_queued_game_packets_eligible(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         await self.exchange(64)

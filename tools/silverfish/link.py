@@ -1098,12 +1098,18 @@ class _LinkProtocol(QuicConnectionProtocol):
                 ready.add(stream_id)
         return ready
 
-    def _transmit_without_datagrams(self, pending: deque[bytes]) -> None:
-        self._quic._datagrams_pending = deque()
+    def _transmit_priority_streams(self, pending: deque[bytes], stream_ids: set[int]) -> None:
+        quic = self._quic
+        queue = quic._streams_queue
+        quic._streams_queue = [stream for stream in queue if stream.stream_id in stream_ids]
+        quic._datagrams_pending = deque()
         try:
             super().transmit()
         finally:
-            self._quic._datagrams_pending = pending
+            quic._datagrams_pending = pending
+            # Keep aioquic's order and finished-stream removals for the streams it serviced.
+            deferred = [stream for stream in queue if stream.stream_id not in stream_ids]
+            quic._streams_queue = deferred + quic._streams_queue
 
     def _transmit_stream_reservation(self, stream_id: int, pending: deque[bytes], now: float) -> bool:
         quic = self._quic
@@ -1111,15 +1117,12 @@ class _LinkProtocol(QuicConnectionProtocol):
         sender = stream.sender
         before = sender.next_offset, sender._pending_eof
         remote_limit = stream.max_stream_data_remote
-        queue = quic._streams_queue
         # Give one large action or snapshot a bounded pass ahead of datagrams.
         # aioquic still applies the peer's flow limits and normal congestion control.
         stream.max_stream_data_remote = min(remote_limit, before[0] + _STREAM_RESERVATION_BYTES)
-        quic._streams_queue = [stream]
         try:
-            self._transmit_without_datagrams(pending)
+            self._transmit_priority_streams(pending, {stream_id})
         finally:
-            quic._streams_queue = [other for other in queue if other is not stream] + quic._streams_queue
             stream.max_stream_data_remote = remote_limit
         if before == (sender.next_offset, sender._pending_eof):
             return False
@@ -1265,15 +1268,15 @@ class _LinkProtocol(QuicConnectionProtocol):
         if self._interaction_streams and (ready := self._ready_streams(self._interaction_streams, now)):
             # aioquic 1.3 writes DATAGRAM frames before STREAM frames. Give a
             # small interaction a pass ahead of datagrams and bulk streams.
-            self._quic._streams_queue.sort(key=lambda stream: stream.stream_id not in ready)
             if pending:
                 self._stats.interaction_priority_passes += 1
-                self._transmit_without_datagrams(pending)
+                self._transmit_priority_streams(pending, ready)
                 # If congestion held back the stream, the next ACK or QUIC
                 # timer retries it. When it was sent, resume the datagram queue.
                 if not self._ready_streams(self._interaction_streams, now):
                     self._transmit_soon()
                 return
+            self._quic._streams_queue.sort(key=lambda stream: stream.stream_id not in ready)
         elif pending and reserved and now >= self._stream_reservation_at:
             oldest = min(reserved, key=lambda stream_id: (self._reserved_streams[stream_id].ready_at, stream_id))
             if self._transmit_stream_reservation(oldest, pending, now):
