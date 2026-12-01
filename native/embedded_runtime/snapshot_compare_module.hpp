@@ -20,6 +20,8 @@ namespace silverfish::snapshot_compare
         decltype(&PyList_New) list_new{};
         decltype(&PyList_Append) list_append{};
         decltype(&PyList_Sort) list_sort{};
+        decltype(&PySet_New) set_new{};
+        decltype(&PySet_Size) set_size{};
         decltype(&PyTuple_New) tuple_new{};
         decltype(&PyObject_RichCompareBool) equal{};
         decltype(&Py_GetConstant) constant{};
@@ -50,6 +52,7 @@ namespace silverfish::snapshot_compare
             load(api.dict_new, "PyDict_New") && load(api.dict_get, "PyDict_GetItemWithError") &&
             load(api.dict_set, "PyDict_SetItem") && load(api.list_new, "PyList_New") &&
             load(api.list_append, "PyList_Append") && load(api.list_sort, "PyList_Sort") &&
+            load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
             load(api.equal, "PyObject_RichCompareBool") && load(api.constant, "Py_GetConstant") &&
             load(api.borrowed_constant, "Py_GetConstantBorrowed") &&
@@ -208,6 +211,47 @@ namespace silverfish::snapshot_compare
         return true;
     }
 
+    inline PyObject* valid_patch(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        if (count != 3)
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        auto* previous = args[0];
+        auto* changed = args[1];
+        auto* removed = args[2];
+        if (Py_TYPE(previous) != api.dictionary || Py_TYPE(changed) != api.dictionary ||
+            Py_TYPE(removed) != api.list || !has_string_keys(changed))
+            return api.constant(Py_CONSTANT_NONE);
+
+        const auto length = PyList_GET_SIZE(removed);
+        if (length == 0) return api.constant(Py_CONSTANT_TRUE);
+        // Preserve Python semantics for objects with custom equality or iteration.
+        if (!has_string_keys(previous)) return api.constant(Py_CONSTANT_NONE);
+        for (Py_ssize_t index = 0; index < length; ++index)
+            if (Py_TYPE(PyList_GET_ITEM(removed, index)) != api.string)
+                return api.constant(Py_CONSTANT_NONE);
+
+        if (length > 1)
+        {
+            Owned unique(api.set_new(removed));
+            if (!unique) return nullptr;
+            const auto size = api.set_size(unique.get());
+            if (size < 0) return nullptr;
+            if (size != length) return api.constant(Py_CONSTANT_FALSE);
+        }
+        for (Py_ssize_t index = 0; index < length; ++index)
+        {
+            auto* key = PyList_GET_ITEM(removed, index);
+            if (!api.dict_get(previous, key))
+                return api.error() ? nullptr : api.constant(Py_CONSTANT_FALSE);
+            if (api.dict_get(changed, key)) return api.constant(Py_CONSTANT_FALSE);
+            if (api.error()) return nullptr;
+        }
+        return api.constant(Py_CONSTANT_TRUE);
+    }
+
     inline PyObject* difference(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
     {
         if (count != 2)
@@ -258,6 +302,7 @@ namespace silverfish::snapshot_compare
             {"same_value", std::bit_cast<PyCFunction>(&same_value), METH_FASTCALL, nullptr},
             {"copy_frame", &copy_frame, METH_O, nullptr},
             {"difference", std::bit_cast<PyCFunction>(&difference), METH_FASTCALL, nullptr},
+            {"valid_patch", std::bit_cast<PyCFunction>(&valid_patch), METH_FASTCALL, nullptr},
             {nullptr, nullptr, 0, nullptr},
         };
         static PyModuleDef module = {

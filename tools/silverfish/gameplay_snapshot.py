@@ -16,6 +16,11 @@ try:
 except ImportError:
     _native_copy_frame = _native_difference = None
 
+try:
+    from _silverfish_snapshot_compare_v1 import valid_patch as _native_valid_patch
+except ImportError:
+    _native_valid_patch = None
+
 
 BASE = "gameplay_base"
 REVISION = "gameplay_revision"
@@ -151,6 +156,10 @@ def _sequence(value):
 
 
 def _valid_patch(previous: dict, changed, removed) -> bool:
+    if _native_valid_patch is not None:
+        result = _native_valid_patch(previous, changed, removed)
+        if result is not None:
+            return result
     return (isinstance(changed, dict) and isinstance(removed, list)
             and all(isinstance(key, str) for key in changed)
             and all(isinstance(key, str) for key in removed)

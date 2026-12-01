@@ -1,11 +1,42 @@
 from copy import deepcopy
 import unittest
+from unittest.mock import patch
 
 from tools.silverfish import gameplay_snapshot as snapshot
 
 
 @unittest.skipIf(snapshot._native_same_value is None, "requires the native snapshot comparison shim")
 class NativeSnapshotComparisonTests(unittest.TestCase):
+    @unittest.skipIf(snapshot._native_valid_patch is None, "requires the native snapshot patch validator")
+    def test_patch_validation_keeps_python_acceptance_and_fallback(self):
+        class Text(str):
+            pass
+
+        class Rows(dict):
+            pass
+
+        baseline = {"existing": 1, "other": None}
+        cases = (
+            (baseline, {"new": 2}, [], True),
+            (baseline, {"new": 2}, ["existing"], True),
+            (baseline, {}, ["existing", "other"], True),
+            (baseline, {}, ["other", "other"], False),
+            (baseline, {}, ["missing"], False),
+            (baseline, {"other": 2}, ["other"], False),
+            (baseline, {7: 2}, [], None),
+            (baseline, {}, [[]], None),
+            (baseline, {}, ("existing",), None),
+            (baseline, {}, [Text("existing")], None),
+            (baseline, {Text("new"): 2}, [], None),
+            (Rows(baseline), {}, ["existing"], None),
+        )
+        for previous, changed, removed, native_result in cases:
+            with self.subTest(previous=previous, changed=changed, removed=removed):
+                self.assertIs(snapshot._native_valid_patch(previous, changed, removed), native_result)
+                default = snapshot._valid_patch(previous, changed, removed)
+                with patch.object(snapshot, "_native_valid_patch", None):
+                    self.assertIs(default, snapshot._valid_patch(previous, changed, removed))
+
     def test_wire_values_preserve_container_and_numeric_types(self):
         first = {"items": [{"quantity": 3, "enabled": True, "pose": (1.0, 2.0, 3.0)}], "note": None}
         same = deepcopy(first)
