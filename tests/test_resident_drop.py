@@ -83,7 +83,7 @@ class ResidentDropTests(unittest.TestCase):
         self.enterContext(patch.object(runtime, "qualified_authored_routes", return_value=True))
         self.enterContext(patch.object(install_stage, "_verify"))
         result = self.assemble("private.zip", include_loader=True, native_only=True,
-                               native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY", "STOCK_ZONE_TRAVEL",
+                               native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY", "STOCK_ZONE_TRAVEL", "STOCK_EXIT_WALL",
                                              "STOCK_MUSHROOM", "STOCK_LOCKPICK", "STOCK_JAMMER", "STOCK_GUEST_CLOCK",
                                              "STOCK_SCRIPTED_TRAVEL",
                                              "CROSSROADS_TRANSPORT"))
@@ -122,7 +122,7 @@ class ResidentDropTests(unittest.TestCase):
         self.assertEqual(configured["features"], boot["features"])
         for name in ("HEADLESS", "NATIVE_SELECTABLE_ROLE", "NATIVE_TITLE_FORMS", "NATIVE_LOOT",
                      "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF",
-                     "NATIVE_STOCK_ZONE_TRAVEL_PROOF", "NATIVE_STOCK_MUSHROOM_PROOF",
+                     "NATIVE_STOCK_ZONE_TRAVEL_PROOF", "NATIVE_STOCK_EXIT_WALL_PROOF", "NATIVE_STOCK_MUSHROOM_PROOF",
                      "NATIVE_STOCK_LOCKPICK_PROOF", "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_GUEST_CLOCK_PROOF",
                      "NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF",
                      "NATIVE_CROSSROADS_TRANSPORT_PROOF"):
