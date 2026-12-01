@@ -361,7 +361,9 @@
         bool restored = !before || flags.restore(before);
         for (const auto& guest : recipients)
             if (guest.before) restored = (guest.save.Get() && guest.flags.restore(guest.before)) && restored;
-        return forget_row() && restored ? unavailable : unverified;
+        // Keep the terminal row when a reward could not be rolled back. It
+        // prevents a second report with a new operation from paying again.
+        return restored && forget_row() ? unavailable : unverified;
     }
 
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
