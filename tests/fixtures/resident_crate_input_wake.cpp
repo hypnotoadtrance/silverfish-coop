@@ -25,6 +25,8 @@ int main()
         wake.published("native-resident-world-loot-press\t3");
         wake.published("native-resident-placed-pickup-guest\t4");
         assert(wake.wait(lock, token, cursor, 0ms) == 1 && cursor == 4);
+        wake.published("native-resident-lockpick-input\t5");
+        assert(wake.wait(lock, token, cursor, 0ms) == 1 && cursor == 5);
         assert(wake.wait(lock, token, cursor, 0ms) == 0);
     }
 
@@ -32,12 +34,12 @@ int main()
     std::jthread waiter([&] {
         std::unique_lock lock(mutex);
         blocked.set_value();
-        assert(wake.wait(lock, token, cursor, 2s) == 1 && cursor == 5);
+        assert(wake.wait(lock, token, cursor, 2s) == 1 && cursor == 6);
     });
     blocked.get_future().wait();
     {
         std::lock_guard lock(mutex);
-        wake.published("native-resident-lockpick-input\t5");
+        wake.published("native-guest-reload-intent\t6");
     }
     waiter.join();
 
@@ -56,6 +58,7 @@ int main()
         wake.retire(token);
         wake.published("native-resident-crate-press\t1");
         wake.published("native-resident-placed-pickup-guest\t2");
+        wake.published("native-guest-reload-intent\t3");
         std::uint64_t next{};
         assert(wake.wait(lock, replacement, next, 0ms) == 0 && next == 0);
         wake.published("native-resident-crate-host\t3");

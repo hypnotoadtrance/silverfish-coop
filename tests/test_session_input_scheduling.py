@@ -446,6 +446,68 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                         lane.cancel()
                         await asyncio.gather(lane, return_exceptions=True)
 
+    async def test_reload_wake_collects_the_next_edge_while_the_first_request_is_pending(self):
+        client = self.guest(AsyncMock())
+        pawn, guid = "Player_FP_C guest", "a" * 32
+        visit = ("session", "visit", OBSERVATORY, pawn)
+        client.last_game = {
+            "state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}},
+            service.NATIVE_RESIDENT_GUEST_STATUS: True,
+            "native_guest_equipment_selection": {"map": OBSERVATORY, "pawn": pawn, "guid": guid},
+        }
+        client.stock_interaction_scope = lambda: visit
+        client.bridge.snapshot.return_value = client.last_game
+        client.bridge.resident_personal_input_pending.return_value = False
+        client.guest_personal_actions.pending = []
+        notified, polling = asyncio.Event(), asyncio.Event()
+        captured = asyncio.Queue()
+        dispatched = asyncio.Queue()
+        completed = asyncio.Event()
+        inbox = []
+
+        def take_reload(area, local_pawn):
+            if not inbox:
+                return None
+            self.assertEqual((area, local_pawn), (OBSERVATORY, pawn))
+            intent = inbox.pop(0)
+            captured.put_nowait(intent["sequence"])
+            return intent
+
+        async def wait_for_event(ready, timeout):
+            if ready is notified:
+                polling.set()
+            # Exercise only the event path. A broken wake cannot pass by polling.
+            await ready.wait()
+            ready.clear()
+
+        async def reload(active, game):
+            if intent := game.get("native_guest_reload_intent"):
+                self.assertTrue(active)
+                sequence = intent["sequence"]
+                client.last_reload_intent = sequence
+                dispatched.put_nowait(sequence)
+                if sequence == 1:
+                    await completed.wait()
+
+        client.bridge.take_guest_reload_input.side_effect = take_reload
+        client.wait_stock_input = wait_for_event
+        client.service_reload_input = reload
+        lane = asyncio.create_task(client.run_stock_combat_inputs(notified))
+        try:
+            await asyncio.wait_for(polling.wait(), .5)
+            for sequence in (1, 2):
+                inbox.append({"map": OBSERVATORY, "pawn": pawn, "guid": guid, "sequence": sequence})
+                notified.set()
+                self.assertEqual(await asyncio.wait_for(captured.get(), .5), sequence)
+                if sequence == 1:
+                    self.assertEqual(await asyncio.wait_for(dispatched.get(), .5), 1)
+            self.assertTrue(dispatched.empty())
+            completed.set()
+            self.assertEqual(await asyncio.wait_for(dispatched.get(), .5), 2)
+        finally:
+            lane.cancel()
+            await asyncio.gather(lane, return_exceptions=True)
+
     async def test_native_reload_projects_only_on_the_visit_that_requested_it(self):
         session, epoch, character = "a" * 32, "b" * 32, uuid.UUID(hex="c" * 32)
         pawn, guid, stack = "Player_FP_C guest", "D" * 32, "E" * 32
@@ -2082,8 +2144,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         watched = []
 
         @asynccontextmanager
-        async def wake(stock_ready):
-            watched.append(stock_ready)
+        async def wake(stock_ready, combat_ready):
+            watched.extend((stock_ready, combat_ready))
             yield crate_ready
 
         bridge.local_bridge = SimpleNamespace(input_ready=lambda: bool(records), read_input=Mock(side_effect=drain),
@@ -2098,8 +2160,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.finish_crate_interaction = AsyncMock(side_effect=crate_finished)
         client.finish_resident_placed_pickup = AsyncMock(side_effect=pickup_finished)
 
-        async def run_lanes(stock_ready, attached_crate_ready):
+        async def run_lanes(stock_ready, attached_crate_ready, combat_ready):
             self.assertIs(stock_ready, watched[0])
+            self.assertIs(combat_ready, watched[1])
             self.assertIs(attached_crate_ready, crate_ready)
             lanes = (asyncio.create_task(client.run_stock_interactions(stock_ready)),
                      asyncio.create_task(client._run_stock_crates(crate_ready)))
@@ -2121,7 +2184,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(client, "_run_gameplay", run_lanes):
             await client.run()
-        self.assertEqual(len(watched), 1)
+        self.assertEqual(len(watched), 2)
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
         client.finish_resident_placed_pickup.assert_awaited_once_with(

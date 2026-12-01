@@ -9231,13 +9231,13 @@ class Client:
                         drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
 
     @staticmethod
-    async def wait_stock_input(ready: asyncio.Event | None) -> None:
+    async def wait_stock_input(ready: asyncio.Event | None, timeout: float = .012) -> None:
         if ready is None:
-            await asyncio.sleep(.012)
+            await asyncio.sleep(timeout)
             return
         # Keep polling visit changes, completed requests, and pending FIFO entries.
         with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(.012):
+            async with asyncio.timeout(timeout):
                 await ready.wait()
         ready.clear()
 
@@ -9896,8 +9896,9 @@ class Client:
                     self.bridge, self.control, self.last_game, shots, visit[1],
                     resident_session=visit[0] if self.bridge.resident_guest_native_status else None)
 
-    async def run_stock_combat_inputs(self) -> None:
+    async def run_stock_combat_inputs(self, ready: asyncio.Event | None = None) -> None:
         game, scope, pending_reload = self.last_game, None, None
+        reload_ready = asyncio.Event() if ready is not None else None
 
         def capture() -> None:
             nonlocal game, scope, pending_reload
@@ -9917,13 +9918,15 @@ class Client:
                     and (intent["map"], intent["pawn"], intent["guid"]) == weapon
                     and (pending_reload is None or intent["sequence"] > pending_reload[1]["sequence"])):
                 pending_reload = (scope, weapon), intent
+                if reload_ready is not None:
+                    reload_ready.set()
 
         async def collect_reload() -> None:
             # The input ring expires unread edges. Keep polling while a shot or
             # its stock reload presentation is awaiting a reply.
             while not self.stopping:
+                await self.wait_stock_input(ready, .02)
                 capture()
-                await asyncio.sleep(.02)
 
         capture()
         collector = asyncio.create_task(collect_reload())
@@ -9950,7 +9953,7 @@ class Client:
                     await self.service_reload_input(False, game)
                 else:
                     self.tube_reload = None
-                await asyncio.sleep(.02)
+                await self.wait_stock_input(reload_ready, .02)
         finally:
             collector.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -9959,14 +9962,18 @@ class Client:
     async def run(self) -> None:
         mailbox = self.bridge.local_bridge
         if mailbox is not None and self.bridge.resident_guest_native_status is True:
-            stock_ready = asyncio.Event()
-            # One native waiter wakes both lanes. They still read through Bridge's shared FIFO demux.
-            async with mailbox.resident_crate_input_wake(stock_ready) as crate_ready:
-                await self._run_gameplay(stock_ready if crate_ready is not None else None, crate_ready)
+            stock_ready, combat_ready = asyncio.Event(), asyncio.Event()
+            # One native waiter wakes the input lanes. They share Bridge's FIFO drain.
+            async with mailbox.resident_crate_input_wake(stock_ready, combat_ready) as crate_ready:
+                if crate_ready is None:
+                    await self._run_gameplay(None, None)
+                else:
+                    await self._run_gameplay(stock_ready, crate_ready, combat_ready)
         else:
             await self._run_gameplay(None, None)
 
-    async def _run_gameplay(self, stock_ready: asyncio.Event | None, crate_ready: asyncio.Event | None) -> None:
+    async def _run_gameplay(self, stock_ready: asyncio.Event | None, crate_ready: asyncio.Event | None,
+                            combat_ready: asyncio.Event | None = None) -> None:
         engine = self.bridge.process if isinstance(self.bridge.process, EmbeddedEngine) else None
         pause_exit = (native_session_exit.PauseExit(self.bridge, self.control, "guest", engine=engine)
                       if engine is not None and self.invite.get("native_zones") and self.bridge.local_bridge is not None
@@ -10035,7 +10042,7 @@ class Client:
                     if native is not True:
                         start_worker("crate-lid", self.crate_lids.run(self))
                 if self.guest_primary_input or native is True:
-                    start_worker("stock-combat", self.run_stock_combat_inputs())
+                    start_worker("stock-combat", self.run_stock_combat_inputs(combat_ready))
                 start_worker("weapon-cue-playback", self.run_weapon_cues())
                 start_worker("world-loot", self.run_world_loot())
             if self.prop_carry.has_local_pose_stream:
