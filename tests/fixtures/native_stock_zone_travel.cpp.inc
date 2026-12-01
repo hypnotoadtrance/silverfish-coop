@@ -56,6 +56,7 @@ namespace
     constexpr auto stock_bag_type = STR("/Game/Classes/Items/Random_GearBag_Starter.Random_GearBag_Starter_C");
     constexpr unsigned dock_wall_host_retreat = 206, dock_wall_guest_attempt = 207;
     constexpr unsigned dock_wall_guest_retreat = 208, dock_wall_host_attempt = 209, dock_wall_host_cross = 210;
+    constexpr unsigned stock_jammer_action = 211;
 
     struct ZoneFixtureRequest
     {
@@ -1149,6 +1150,69 @@ namespace
             visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance);
     }
 
+    bool stock_jammer_fixture_enabled()
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF");
+    }
+
+    std::string stock_jammer_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
+    {
+        constexpr std::string_view crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        if (session::world_package(world) != crossroads || !stock_actor(pawn, world, role == Role::host ? 3 : 2))
+            return "stock-jammer-seat-unavailable";
+        constexpr auto path = STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.SignalJammer_BP_C_1");
+        auto* actor = find<U::UObject>(path);
+        if (!live(actor) && request.pawn == "view") return "stock-jammer-absent";
+        if (!exact(actor, STR("/Game/Classes/ScriptingActors/Quest_Objectives/SignalJammer_BP.SignalJammer_BP_C")) ||
+            static_cast<U::AActor*>(actor)->GetWorld() != world ||
+            (role == Role::host && !stock_actor(actor, world, 3)) ||
+            !actor->HasAnyFlags(U::RF_WasLoaded)) return "stock-jammer-exact-placement-unavailable";
+        auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+        auto* jammer = static_cast<U::AActor*>(actor);
+        if (!health) return "stock-jammer-health-unavailable";
+        if (request.pawn == "view")
+        {
+            if (bool_field(actor, STR("bHidden"), true) && !jammer->GetActorEnableCollision())
+                return "stock-jammer-hidden";
+            if (health->GetPropertyValueInContainer(actor) > 0 && jammer->GetActorEnableCollision() &&
+                bool_field(actor, STR("bHidden"), false)) return "stock-jammer-intact";
+            return "stock-jammer-transition";
+        }
+        if (request.pawn != "break" || role != Role::host || health->GetPropertyValueInContainer(actor) <= 0)
+            return "stock-jammer-break-unavailable";
+        auto* deal = find<U::UFunction>(
+            STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C:DealDamage"));
+        auto* damage = field<U::FStructProperty>(deal, STR("Damage"));
+        auto* hit = field<U::FStructProperty>(deal, STR("Hit"));
+        auto* instigator = field<U::FObjectProperty>(deal, STR("Instigator"));
+        auto* lethal = field<U::FBoolProperty>(deal, STR("IsLethal"));
+        auto* damage_type = find<U::UScriptStruct>(STR("/Game/Classes/Libraries/Structs/Damage_Struct.Damage_Struct"));
+        auto* blunt = field<U::FDoubleProperty>(damage_type, STR("BluntForce_6_6923B3964740DE281BD773BCCAAC2772"));
+        const auto fits = [deal](U::FProperty* value) {
+            return value && value->HasAnyPropertyFlags(U::CPF_Parm) && value->GetOffset_Internal() >= 0 &&
+                value->GetOffset_Internal() + value->GetSize() <= deal->GetParmsSize();
+        };
+        if (!deal || deal->GetNumParms() != 7 || deal->GetParmsSize() > 512 ||
+            actor->GetFunctionByNameInChain(deal->GetFName()) != deal ||
+            !fits(damage) || !damage_type || damage->GetStruct().Get() != damage_type || !blunt ||
+            !fits(hit) || hit->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/Engine.HitResult")) ||
+            !fits(instigator) || !instigator->GetPropertyClass().Get() || !pawn->IsA(instigator->GetPropertyClass().Get()) ||
+            !fits(lethal) || !lethal->HasAnyPropertyFlags(U::CPF_OutParm))
+            return "stock-jammer-damage-schema-unavailable";
+        alignas(16) std::array<std::byte, 512> args{};
+        damage->InitializeValue_InContainer(args.data());
+        hit->InitializeValue_InContainer(args.data());
+        blunt->SetPropertyValueInContainer(damage->ContainerPtrToValuePtr<void>(args.data()), 2000.);
+        instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args.data()), pawn);
+        actor->ProcessEvent(deal, args.data());
+        const bool destroyed = lethal->GetPropertyValueInContainer(args.data());
+        hit->DestroyValue_InContainer(args.data());
+        damage->DestroyValue_InContainer(args.data());
+        return destroyed ? "stock-jammer-destroyed" : "stock-jammer-damage-did-not-break";
+    }
+
     std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
     {
         namespace power = silverfish::stock_power_fixture;
@@ -2220,6 +2284,8 @@ namespace
                     result = stock_power_fixture_run(native_scene->seat, *request);
                 else if (request->action == remote_avatar_read_action && stock_avatar_fixture_enabled())
                     result = stock_avatar_fixture_read(native_scene->seat, request->pawn);
+                else if (request->action == stock_jammer_action && stock_jammer_fixture_enabled())
+                    result = stock_jammer_fixture_run(native_scene->seat, *request, lease->role);
                 else if ((request->action == 29 || request->action == 34) && stock_primary_fixture_enabled() &&
                     lease->role == Role::client)
                     result = stock_primary_fixture_run(native_scene->seat, *request);
@@ -2375,6 +2441,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action >= 26 && action <= 28 && stock_power_fixture_enabled();
     action_enabled |= action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled();
     action_enabled |= action == remote_avatar_read_action && stock_avatar_fixture_enabled();
+    action_enabled |= action == stock_jammer_action && stock_jammer_fixture_enabled();
     action_enabled |= (action == 29 || action == 34 || action == 35) && stock_primary_fixture_enabled();
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();

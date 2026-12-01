@@ -403,7 +403,7 @@ namespace
     };
     StockTrunkApproach stock_trunk_approach;
 
-    std::string stock_trunk_probe(const Seat& seat, std::string_view request, Role role)
+    std::string stock_container_probe(const Seat& seat, std::string_view request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
@@ -447,6 +447,8 @@ namespace
         if (leaf == "StaticMeshActor_1937") type = &car_02;
         else if (leaf == "StaticMeshActor_488" || leaf == "Loot_Car_01_BP_C_1" ||
                  leaf == "Loot_Car_01_BP_C_3" || leaf == "Loot_Car_01_BP_C_5") type = &car_01;
+        else if (leaf == "Loot_Dumpster_BP_C_1") type = &dumpster;
+        else if (leaf == "LootLocker_Small_BP_C_2" || leaf == "LootLocker_Small_BP_C_3") type = &small_locker;
         if (!type) return "stock-trunk-unknown-placement";
         const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(leaf).c_str();
         auto* crate = find<U::UObject>(path.c_str());
@@ -489,10 +491,13 @@ namespace
             return std::format("stock-trunk-view\t{}\t{}\t{}\t{}\t{:.6f}\t{:.6f}\t{:.6f}", name,
                 secured ? 1 : 0, opened ? 1 : 0, collision, pose.GetPitch(), pose.GetYaw(), pose.GetRoll());
         }
-        if (!host || extra == target.npos || opened || secured || !owned_box || !collision)
+        if (opened || secured || !owned_box || !collision)
             return "stock-trunk-press-unavailable";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "stock-trunk-location-unavailable";
+        if (!host && verb == "trunk-guest-press" && extra == target.npos && (type == &small_locker || type == &dumpster))
+            return std::string(silverfish::stock_door_fixture::press(pawn, box, *center, stock_crate_flag));
+        if (!host || extra == target.npos) return "stock-trunk-press-unavailable";
         const auto argument = target.substr(extra + 1);
         if (verb == "trunk-stage")
         {
@@ -1286,7 +1291,7 @@ namespace
         if ((!crossroads && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
         if (crossroads && request.action == 9 && request.pawn.starts_with("trunk-"))
-            return stock_trunk_probe(seat, request.pawn, role);
+            return stock_container_probe(seat, request.pawn, role);
         if (role == Role::client && !crossroads && request.action == 13) return stock_crate_pickup(seat, request.pawn);
         if (role == Role::client && request.action == 14) return stock_crate_inventory(seat, request.pawn);
 

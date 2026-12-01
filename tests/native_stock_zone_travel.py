@@ -71,6 +71,7 @@ STOCK_MUSHROOM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MUSHROOM_PROOF"
 STOCK_LOCKPICK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LOCKPICK_PROOF"
 STOCK_STASH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STASH_PROOF"
 STOCK_JAMMER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF"
+STOCK_AUTHORED_CONTAINERS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_AUTHORED_CONTAINERS_PROOF"
 STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
 CROSSROADS_TRANSPORT_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
 CROSSROADS_STATUS_MEMORY_TRIAL = False
@@ -853,7 +854,17 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         raise frame_error
 
 
-async def prove_stock_jammer_projection(shared, worker, identity, side):
+async def prove_stock_authored_containers(shared, fixture, worker, identity, side):
+    from ._native_stock_crate_live_fixture import prove_stock_container
+    from ._native_stock_door_live_fixture import run_optional
+
+    for leaf, opener, name in (("LootLocker_Small_BP_C_2", "a", "unlocked-locker"),
+                               ("Loot_Dumpster_BP_C_1", "b", "dumpster")):
+        await run_optional(shared, identity, side, prove_stock_container(
+            shared, fixture, worker, identity, side, leaf, opener), name=name, timeout=56)
+
+
+async def prove_stock_jammer_projection(shared, fixture, worker, identity, side):
     key = native_flood_jammer.RESIDENT_STATE
     exact = lambda row: quick_slot_match(identity, row)
     host_proof = shared / "b-stock-jammer-proof.json"
@@ -868,16 +879,30 @@ async def prove_stock_jammer_projection(shared, worker, identity, side):
             return None
 
         pose = await wait_for(observed_state, "the host's exact stock Crossroads jammer", timeout=10)
-        runtime.write_json(host_proof, {**identity, "state": pose, "verified": True})
+        assert pose.startswith("pose,1,") and await fixture.action(211, "view") == b"stock-jammer-intact", pose
+        runtime.write_json(host_proof, {**identity, "state": pose})
         observed = await message(guest_proof, exact, timeout=12)
-        assert observed["verified"] and observed["state"] == pose
+        assert observed["state"] == pose, observed
+        assert await fixture.action(211, "break") == b"stock-jammer-destroyed"
+        await wait_for(lambda: observed_state() == "hidden", "the host's destroyed jammer state", timeout=8)
+        result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
+        assert result["verified"] and result["state"] == "hidden", result
+        runtime.write_json(host_proof, {**identity, "initial": pose, "state": "hidden", "verified": True})
     else:
         reported = await message(host_proof, exact, timeout=12)
         pose = reported["state"]
         visit = identity["session"], identity["visit"], CROSSROADS, identity["pawn"]
         await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], (pose,)),
                        "the guest's verified native jammer placement", timeout=10)
-        runtime.write_json(guest_proof, {**identity, "state": pose, "verified": True})
+        assert await fixture.action(211, "view") == b"stock-jammer-intact"
+        runtime.write_json(guest_proof, {**identity, "state": pose})
+        await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
+                       "the guest's native jammer destruction receipt", timeout=12)
+        state = await fixture.action(211, "view")
+        assert state in {b"stock-jammer-hidden", b"stock-jammer-absent"}, state
+        runtime.write_json(shared / "a-stock-jammer-destroyed.json", {
+            **identity, "state": "hidden", "stock_readback": state.decode("ascii"), "verified": True,
+        })
 
 
 async def prove_stock_guest_clock(shared, worker, identity, side):
@@ -4141,8 +4166,10 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
-            await run_optional(shared, identity, "a", prove_stock_jammer_projection(shared, client, identity, "a"),
-                               name="jammer", timeout=26)
+            await run_optional(shared, identity, "a", prove_stock_jammer_projection(shared, fixture, client, identity, "a"),
+                               name="jammer", timeout=42)
+        if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
+            await prove_stock_authored_containers(shared, fixture, client, identity, "a")
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -4933,8 +4960,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
-            await run_optional(shared, guest, "b", prove_stock_jammer_projection(shared, host, guest, "b"),
-                               name="jammer", timeout=26)
+            await run_optional(shared, guest, "b", prove_stock_jammer_projection(shared, fixture, host, guest, "b"),
+                               name="jammer", timeout=42)
+        if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
+            await prove_stock_authored_containers(shared, fixture, host, guest, "b")
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

@@ -1406,16 +1406,88 @@ TRUNK_TARGETS = ("StaticMeshActor_488", "StaticMeshActor_1937",
 TRUNK_STEM = "stock-host-trunk"
 
 
-async def stock_trunk_view(fixture, leaf):
+async def stock_trunk_view(fixture, leaf, *, vehicle=True):
     raw = (await fixture.action(9, f"trunk-view|{leaf}")).decode("ascii").split("\t")
     assert len(raw) == 8 and raw[0] == "stock-trunk-view", raw
     _, crate, locked, looted, collision, *angles = raw
-    assert native_loot.resident_vehicle(crate, CROSSROADS) and crate.endswith(f":PersistentLevel.{leaf}"), raw
+    assert crate.endswith(f":PersistentLevel.{leaf}") and (not vehicle or native_loot.resident_vehicle(crate, CROSSROADS)), raw
     assert locked in {"0", "1"} and looted in {"0", "1"} and collision in {"0", "1", "2", "3"}, raw
     rotation = list(map(float, angles))
     assert all(map(math.isfinite, rotation)), raw
     return {"crate": crate, "locked": locked == "1", "looted": looted == "1",
             "collision": int(collision), "rotation": rotation}
+
+
+async def prove_stock_container(shared, fixture, worker, identity, side, leaf, opener):
+    stem = f"stock-container-{leaf}"
+    before_files = fingerprint(worker.bridge.process.profile)
+    before = await stock_trunk_view(fixture, leaf, vehicle=False)
+    crate = before["crate"]
+    assert not before["looted"] and not before["locked"] and before["collision"] in {1, 3}, before
+    runtime.write_json(shared / f"{side}-{stem}-ready.json", {**identity, "crate": crate})
+    peer = "a" if side == "b" else "b"
+    ready = await wait_message(shared, f"{peer}-{stem}-ready.json", identity)
+    assert ready["crate"] == crate, (crate, ready)
+    stage_attempted = False
+    try:
+        if side == "b":
+            stage_attempted = True
+            raw = (await fixture.action(9, f"trunk-stage|{leaf}|{identity['pawn']}")).decode("ascii").split("\t")
+            assert len(raw) == 7 and raw[0] == "stock-trunk-staged", raw
+            runtime.write_json(shared / f"b-{stem}-stage.json", {**identity, "position": list(map(float, raw[1:4]))})
+            await wait_message(shared, f"a-{stem}-staged.json", identity)
+        else:
+            stage = await wait_message(shared, f"b-{stem}-stage.json", identity)
+            await await_stock_guest_prop_approach(worker, stage["position"], identity=identity, label=leaf)
+            runtime.write_json(shared / f"a-{stem}-staged.json", identity)
+
+        if side == opener:
+            commands = ([f"trunk-press|{leaf}|{turn}" for turn in (0, 45, -45, 90, -90, 135, -135, 180)] if side == "b"
+                        else [f"trunk-guest-press|{leaf}"] * 8)
+            for command in commands:
+                raw = await fixture.action(9, command)
+                if raw == PRESSED:
+                    break
+                assert raw in {b"door_fixture_stock_focus_missed_exact_knob", b"door_fixture_guest_not_at_knob",
+                               b"door_fixture_stock_input_not_ready", b"door_fixture_guest_input_not_ready"} or raw.startswith(
+                                   b"crate_fixture_stock_approach_not_found:"), raw
+                await asyncio.sleep(.08)
+            else:
+                raise AssertionError(f"Stock Interact could not focus {crate}, last result {raw!r}")
+
+        def received():
+            state = worker.party if side == "b" else worker.gameplay
+            roll = state.get(native_loot.STATE_KEY, {}).get(crate)
+            if not roll:
+                return None
+            assert (roll["crate"], roll["map"], roll["opener"]) == (
+                crate, CROSSROADS, "host" if opener == "b" else identity["character"]), roll
+            if side == "a":
+                expected = {native_world_loot.crate_identity(roll["id"], row["guid"]): row["class_path"]
+                            for row in roll["items"]}
+                items = worker.last_game.get(native_world_loot.KEY, {})
+                if any(items.get(key, {}).get("class_path") != value for key, value in expected.items()):
+                    return None
+            return native_loot.public_roll(roll)
+
+        roll = await wait_for(received, f"the shared stock roll for {leaf}", timeout=14)
+        async with asyncio.timeout(8):
+            while True:
+                after = await stock_trunk_view(fixture, leaf, vehicle=False)
+                if after["looted"] and after["collision"] == 0 and any(
+                    abs((end - start + 180) % 360 - 180) > 65 for start, end in zip(before["rotation"], after["rotation"])
+                ):
+                    break
+                await asyncio.sleep(.075)
+        assert fingerprint(worker.bridge.process.profile) == before_files
+        runtime.write_json(shared / f"{side}-{stem}-proof.json", {
+            **identity, "before": before, "after": after, "roll": roll, "save_files_unchanged": True,
+        })
+        observed = await wait_message(shared, f"{peer}-{stem}-proof.json", identity)
+        assert observed["roll"] == roll, (roll, observed)
+    finally:
+        if stage_attempted:
+            await fixture.action(9, "trunk-restore")
 
 
 async def stock_trunk_opened(fixture, leaf, roll):
