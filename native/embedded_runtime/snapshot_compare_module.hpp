@@ -3,6 +3,7 @@
 #include <Python.h>
 #include <Windows.h>
 #include <bit>
+#include <memory>
 #include <type_traits>
 
 namespace silverfish::snapshot_compare
@@ -13,10 +14,21 @@ namespace silverfish::snapshot_compare
     {
         decltype(&PyDict_Size) dict_size{};
         decltype(&PyDict_Next) dict_next{};
+        decltype(&PyDict_New) dict_new{};
+        decltype(&PyDict_GetItemWithError) dict_get{};
+        decltype(&PyDict_SetItem) dict_set{};
+        decltype(&PyList_New) list_new{};
+        decltype(&PyList_Append) list_append{};
+        decltype(&PyList_Sort) list_sort{};
+        decltype(&PyTuple_New) tuple_new{};
         decltype(&PyObject_RichCompareBool) equal{};
         decltype(&Py_GetConstant) constant{};
+        decltype(&Py_GetConstantBorrowed) borrowed_constant{};
+        decltype(&PyErr_Occurred) error{};
         decltype(&PyErr_BadArgument) bad_argument{};
         decltype(&PyModule_Create2) module_create{};
+        decltype(&Py_IncRef) retain{};
+        decltype(&Py_DecRef) release{};
         PyTypeObject* dictionary{};
         PyTypeObject* list{};
         PyTypeObject* tuple{};
@@ -35,8 +47,14 @@ namespace silverfish::snapshot_compare
             return slot != nullptr;
         };
         return load(api.dict_size, "PyDict_Size") && load(api.dict_next, "PyDict_Next") &&
+            load(api.dict_new, "PyDict_New") && load(api.dict_get, "PyDict_GetItemWithError") &&
+            load(api.dict_set, "PyDict_SetItem") && load(api.list_new, "PyList_New") &&
+            load(api.list_append, "PyList_Append") && load(api.list_sort, "PyList_Sort") &&
+            load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
             load(api.equal, "PyObject_RichCompareBool") && load(api.constant, "Py_GetConstant") &&
+            load(api.borrowed_constant, "Py_GetConstantBorrowed") &&
             load(api.bad_argument, "PyErr_BadArgument") && load(api.module_create, "PyModule_Create2") &&
+            load(api.retain, "Py_IncRef") && load(api.release, "Py_DecRef") &&
             load(api.dictionary, "PyDict_Type") && load(api.list, "PyList_Type") && load(api.tuple, "PyTuple_Type") &&
             load(api.string, "PyUnicode_Type") && load(api.integer, "PyLong_Type") &&
             load(api.floating, "PyFloat_Type") && load(api.boolean, "PyBool_Type");
@@ -117,10 +135,129 @@ namespace silverfish::snapshot_compare
         return nullptr;
     }
 
+    struct Release
+    {
+        void operator()(PyObject* value) const noexcept { api.release(value); }
+    };
+    using Owned = std::unique_ptr<PyObject, Release>;
+
+    inline PyObject* copy_wire_value(PyObject* value, PyObject* none, unsigned depth, bool& supported) noexcept
+    {
+        const auto* type = Py_TYPE(value);
+        if (type == api.string || type == api.integer || type == api.floating || type == api.boolean || value == none)
+        {
+            api.retain(value);
+            return value;
+        }
+        if (depth == 64)
+        {
+            supported = false;
+            return nullptr;
+        }
+        if (type == api.dictionary)
+        {
+            Owned result(api.dict_new());
+            if (!result) return nullptr;
+            Py_ssize_t position = 0;
+            PyObject *key{}, *child{};
+            while (api.dict_next(value, &position, &key, &child))
+            {
+                if (Py_TYPE(key) != api.string)
+                {
+                    supported = false;
+                    return nullptr;
+                }
+                Owned copy(copy_wire_value(child, none, depth + 1, supported));
+                if (!copy || api.dict_set(result.get(), key, copy.get()) < 0) return nullptr;
+            }
+            return result.release();
+        }
+        if (type == api.list || type == api.tuple)
+        {
+            const bool list = type == api.list;
+            const auto length = list ? PyList_GET_SIZE(value) : PyTuple_GET_SIZE(value);
+            Owned result(list ? api.list_new(length) : api.tuple_new(length));
+            if (!result) return nullptr;
+            for (Py_ssize_t i = 0; i < length; ++i)
+            {
+                auto* child = list ? PyList_GET_ITEM(value, i) : PyTuple_GET_ITEM(value, i);
+                auto* copy = copy_wire_value(child, none, depth + 1, supported);
+                if (!copy) return nullptr;
+                if (list) PyList_SET_ITEM(result.get(), i, copy);
+                else PyTuple_SET_ITEM(result.get(), i, copy);
+            }
+            return result.release();
+        }
+        supported = false;
+        return nullptr;
+    }
+
+    inline PyObject* copy_frame(PyObject*, PyObject* value) noexcept
+    {
+        bool supported = true;
+        auto* result = copy_wire_value(value, api.borrowed_constant(Py_CONSTANT_NONE), 0, supported);
+        return supported ? result : api.constant(Py_CONSTANT_NONE);
+    }
+
+    inline bool has_string_keys(PyObject* dictionary) noexcept
+    {
+        Py_ssize_t position = 0;
+        PyObject* key{};
+        while (api.dict_next(dictionary, &position, &key, nullptr))
+            if (Py_TYPE(key) != api.string) return false;
+        return true;
+    }
+
+    inline PyObject* difference(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        if (count != 2)
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        auto* before = args[0];
+        auto* after = args[1];
+        // Only exact string keys can be looked up without dispatching custom equality.
+        if (Py_TYPE(before) != api.dictionary || Py_TYPE(after) != api.dictionary ||
+            !has_string_keys(before) || !has_string_keys(after))
+            return api.constant(Py_CONSTANT_NONE);
+
+        Owned changed(api.dict_new());
+        if (!changed) return nullptr;
+        Py_ssize_t position = 0;
+        PyObject *key{}, *value{};
+        while (api.dict_next(after, &position, &key, &value))
+        {
+            auto* previous = api.dict_get(before, key);
+            if (!previous && api.error()) return nullptr;
+            const auto result = previous ? compare(previous, value, 0) : Result::different;
+            if (result == Result::use_python) return api.constant(Py_CONSTANT_NONE);
+            if (result == Result::error) return nullptr;
+            if (result == Result::different && api.dict_set(changed.get(), key, value) < 0) return nullptr;
+        }
+
+        Owned removed(api.list_new(0));
+        if (!removed) return nullptr;
+        position = 0;
+        while (api.dict_next(before, &position, &key, nullptr))
+        {
+            if (api.dict_get(after, key)) continue;
+            if (api.error() || api.list_append(removed.get(), key) < 0) return nullptr;
+        }
+        if (api.list_sort(removed.get()) < 0) return nullptr;
+        auto* result = api.tuple_new(2);
+        if (!result) return nullptr;
+        PyTuple_SET_ITEM(result, 0, changed.release());
+        PyTuple_SET_ITEM(result, 1, removed.release());
+        return result;
+    }
+
     inline PyObject* initialize() noexcept
     {
         static PyMethodDef methods[] = {
             {"same_value", std::bit_cast<PyCFunction>(&same_value), METH_FASTCALL, nullptr},
+            {"copy_frame", &copy_frame, METH_O, nullptr},
+            {"difference", std::bit_cast<PyCFunction>(&difference), METH_FASTCALL, nullptr},
             {nullptr, nullptr, 0, nullptr},
         };
         static PyModuleDef module = {

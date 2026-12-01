@@ -11,6 +11,11 @@ try:
 except ImportError:
     _native_same_value = None
 
+try:
+    from _silverfish_snapshot_compare_v1 import copy_frame as _native_copy_frame, difference as _native_difference
+except ImportError:
+    _native_copy_frame = _native_difference = None
+
 
 BASE = "gameplay_base"
 REVISION = "gameplay_revision"
@@ -80,21 +85,33 @@ def _same_value(first, second) -> bool:
     return _python_same_value(first, second)
 
 
-def _copy_frame(value):
+def _python_copy_frame(value):
     """Detach mutable wire containers without copying immutable leaves."""
     kind = type(value)
     if kind is dict:
-        return {key: _copy_frame(child) for key, child in value.items()}
+        return {key: _python_copy_frame(child) for key, child in value.items()}
     if kind is list:
-        return [_copy_frame(child) for child in value]
+        return [_python_copy_frame(child) for child in value]
     if kind is tuple:
-        return tuple(_copy_frame(child) for child in value)
+        return tuple(_python_copy_frame(child) for child in value)
     if kind in (str, int, float, bool) or value is None:
         return value
     return deepcopy(value)
 
 
+def _copy_frame(value):
+    if _native_copy_frame is not None:
+        result = _native_copy_frame(value)
+        if result is not None:
+            return result
+    return _python_copy_frame(value)
+
+
 def _difference(before: dict, after: dict) -> tuple[dict, list[str]]:
+    if _native_difference is not None:
+        result = _native_difference(before, after)
+        if result is not None:
+            return result
     return ({key: value for key, value in after.items() if key not in before or not _same_value(before[key], value)},
             sorted(before.keys() - after.keys()))
 

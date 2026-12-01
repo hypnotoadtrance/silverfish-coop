@@ -45,3 +45,55 @@ class NativeSnapshotComparisonTests(unittest.TestCase):
         self.assertTrue(snapshot._same_value(first, second))
         right.append(1)
         self.assertFalse(snapshot._same_value(first, second))
+
+
+@unittest.skipIf(snapshot._native_copy_frame is None, "requires the native snapshot processing shim")
+class NativeSnapshotProcessingTests(unittest.TestCase):
+    def test_copy_detaches_each_mutable_wire_container(self):
+        row = {"quantity": 3, "enabled": True, "pose": ([1.0, 2.0, 3.0], None)}
+        frame = {"doors": [row, row], "items": {"row": row}}
+        copy = snapshot._native_copy_frame(frame)
+        self.assertIs(snapshot._native_same_value(frame, copy), True)
+        self.assertEqual(list(copy), list(frame))
+        self.assertEqual(list(copy["doors"][0]), list(row))
+        copy["doors"][0]["pose"][0][0] = 5.0
+        self.assertEqual(copy["doors"][1], row)
+        self.assertEqual(copy["items"]["row"], row)
+        self.assertEqual(row["pose"][0][0], 1.0)
+
+    def test_copy_falls_back_for_custom_values_and_deep_frames(self):
+        class ModelRow(dict):
+            pass
+
+        custom = {"rows": [ModelRow({"quantity": 3})]}
+        self.assertIsNone(snapshot._native_copy_frame(custom))
+        copy = snapshot._copy_frame(custom)
+        self.assertIs(type(copy["rows"][0]), ModelRow)
+        self.assertIsNot(copy["rows"][0], custom["rows"][0])
+        self.assertIsNone(snapshot._native_copy_frame({1: []}))
+
+        value = []
+        for _ in range(70):
+            value = [value]
+        self.assertIsNone(snapshot._native_copy_frame(value))
+        self.assertEqual(snapshot._copy_frame(value), value)
+
+    def test_difference_preserves_wire_types_and_order(self):
+        before = {"z": 3, "vacuum": 9, "door": {"open": False}, "a": 1, "quantity": 3}
+        after = {"quantity": 3.0, "door": {"open": False}, "z": 3, "drop": ["bandage"]}
+        changed, removed = snapshot._native_difference(before, after)
+        self.assertEqual(list(changed), ["quantity", "drop"])
+        self.assertIs(type(changed["quantity"]), float)
+        self.assertIs(changed["drop"], after["drop"])
+        self.assertEqual(removed, ["a", "vacuum"])
+
+    def test_difference_falls_back_for_reordered_rows_and_custom_keys(self):
+        before = {"row": {"a": 1, "b": 2}}
+        after = {"row": {"b": 2, "a": 1}}
+        self.assertIsNone(snapshot._native_difference(before, after))
+        self.assertEqual(snapshot._difference(before, after), ({}, []))
+
+        class Key(str):
+            pass
+
+        self.assertIsNone(snapshot._native_difference({Key("row"): 1}, {"row": 1}))
