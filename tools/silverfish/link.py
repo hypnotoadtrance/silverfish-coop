@@ -54,6 +54,7 @@ host_action_current: ContextVar[Callable[[], bool] | None] = ContextVar("host_ac
 
 
 _ALPN = "silverfish-coop-direct/1"
+_COMPRESSED_REQUEST_ALPN = "silverfish-coop-direct/2"
 _TLS_NAME = "silverfish-coop.invalid"
 _ADMISSION_STREAM = 0
 _END_SESSION_STREAM = 1
@@ -429,7 +430,7 @@ def _configuration(is_client: bool) -> QuicConfiguration:
     packet_mix = _packet_mix_logger.get()
     return QuicConfiguration(
         is_client=is_client,
-        alpn_protocols=[_ALPN],
+        alpn_protocols=[_COMPRESSED_REQUEST_ALPN, _ALPN],
         idle_timeout=_IDLE_TIMEOUT,
         max_data=_MAX_ADMISSION + _MAX_ACTION_FRAME * (_MAX_ACTIONS - 1) + frame,
         max_stream_data=frame,
@@ -575,6 +576,8 @@ class _TransportStatistics:
     interaction_priority_passes: int = 0
     large_interaction_streams_queued: int = 0
     large_interaction_priority_passes: int = 0
+    interaction_requests_compressed: int = 0
+    interaction_request_bytes_saved: int = 0
     interaction_replies_compressed: int = 0
     interaction_reply_bytes_saved: int = 0
     snapshot_priority_passes: int = 0
@@ -613,6 +616,40 @@ class _TransportStatistics:
     snapshot_decode_max_ns: int = 0
 
 
+def _compress_frame(frame: bytes) -> bytes:
+    compressor = zlib.compressobj(level=1, zdict=_SNAPSHOT_DICTIONARY)
+    return _COMPRESSED_SNAPSHOT + compressor.compress(frame) + compressor.flush()
+
+
+def _decompress_frame(frame: bytes, maximum: int, *, kind: str) -> bytes:
+    decoder = zlib.decompressobj(zdict=_SNAPSHOT_DICTIONARY)
+    try:
+        data = decoder.decompress(frame[len(_COMPRESSED_SNAPSHOT):], maximum + 1)
+    except zlib.error:
+        raise LinkError(f"invalid compressed application {kind}") from None
+    if len(data) > maximum or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise LinkError(f"invalid compressed application {kind}")
+    return data
+
+
+def _encode_request(payload: Action, *, compress: bool, stats: _TransportStatistics) -> bytes:
+    body = _encode_action(payload)
+    if compress and len(body) > _FRAGMENT_SIZE:
+        compressed = _compress_frame(body)
+        saved = len(body) - len(compressed)
+        if saved >= max(24, len(body) // 8):
+            stats.interaction_requests_compressed += 1
+            stats.interaction_request_bytes_saved += saved
+            return compressed
+    return body
+
+
+def _decode_request(body: bytes, *, compressed_requests: bool) -> Action:
+    if compressed_requests and body.startswith(_COMPRESSED_SNAPSHOT):
+        body = _decompress_frame(body, _MAX_ACTION_BODY, kind="request")
+    return _decode_action(body)
+
+
 def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _MAX_SNAPSHOT_FRAME,
                      compress_interaction: bool = False, stats: _TransportStatistics | None = None) -> bytes:
     started = perf_counter_ns() if snapshot and stats is not None else None
@@ -629,8 +666,7 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
     # Use the existing response format and keep small replies on the plain path.
     compress_receipt = not snapshot and compress_interaction and plaintext_size > _FRAGMENT_SIZE
     if (snapshot and (rows or plaintext_size >= minimum)) or compress_receipt:
-        compressor = zlib.compressobj(level=1, zdict=_SNAPSHOT_DICTIONARY)
-        compressed = _COMPRESSED_SNAPSHOT + compressor.compress(frame) + compressor.flush()
+        compressed = _compress_frame(frame)
         saved = plaintext_size - len(compressed)
         if saved >= (max(24, plaintext_size // 8) if compress_receipt else 1):
             frame = compressed
@@ -662,14 +698,8 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
 
 def _decode_response(frame: bytes, *, snapshot: bool = True) -> Action:
     if frame.startswith(_COMPRESSED_SNAPSHOT):
-        decoder = zlib.decompressobj(zdict=_SNAPSHOT_DICTIONARY)
         maximum = _MAX_SNAPSHOT_BODY + 16 if snapshot else _MAX_ACTION_FRAME
-        try:
-            frame = decoder.decompress(frame[len(_COMPRESSED_SNAPSHOT):], maximum + 1)
-        except zlib.error:
-            raise LinkError("invalid compressed application response") from None
-        if len(frame) > maximum or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-            raise LinkError("invalid compressed application response")
+        frame = _decompress_frame(frame, maximum, kind="response")
     return _decode_action(frame)
 
 
@@ -1027,6 +1057,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         self.terminated = False
         self.authorized = False
         self.game_access = False
+        self.compressed_requests = False
         self._admission_buffer = bytearray()
         self._admission_finished = False
         self._reassembler: _Reassembler | None = None
@@ -1413,7 +1444,9 @@ class _HostProtocol(_LinkProtocol):
         return self._end_ack
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
-        if isinstance(event, events.StreamDataReceived):
+        if isinstance(event, events.HandshakeCompleted):
+            self.compressed_requests = event.alpn_protocol == _COMPRESSED_REQUEST_ALPN
+        elif isinstance(event, events.StreamDataReceived):
             if event.stream_id == _ADMISSION_STREAM:
                 payload = self._admission_payload(event)
                 if payload is not None:
@@ -1828,7 +1861,8 @@ class HostLink:
         if self._request_callback is None:
             return _encode_action({"error": "disabled"})
         try:
-            payload = _decode_action(bytes(action.body))
+            payload = _decode_request(bytes(action.body),
+                                      compressed_requests=protocol.game_access and protocol.compressed_requests)
         except LinkError:
             return _encode_action({"error": "invalid"})
         action.snapshot = payload.get("action") == "snapshot"
@@ -2109,6 +2143,7 @@ class _ClientProtocol(_LinkProtocol):
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
         if isinstance(event, events.HandshakeCompleted):
+            self.compressed_requests = event.alpn_protocol == _COMPRESSED_REQUEST_ALPN
             self.handshake.set()
         elif isinstance(event, events.PingAcknowledged) and not self.game_access:
             self._acknowledge_keepalive(event.uid)
@@ -2499,7 +2534,10 @@ class ClientLink:
         protocol = self._protocol
         if protocol is None or not protocol.authorized or protocol.terminated:
             raise LinkError("link is not admitted")
-        return await protocol.request(_encode_action(payload), timeout, snapshot=payload.get("action") == "snapshot")
+        snapshot = isinstance(payload, dict) and payload.get("action") == "snapshot"
+        body = _encode_request(payload, compress=protocol.game_access and protocol.compressed_requests and not snapshot,
+                               stats=self._stats)
+        return await protocol.request(body, timeout, snapshot=snapshot)
 
     def _from_game(self, data: bytes, address: Address) -> None:
         self.game_local_datagrams += 1

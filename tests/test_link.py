@@ -1399,6 +1399,70 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(LinkError):
             link._decode_response(wire, snapshot=False)
 
+    async def test_large_gameplay_request_uses_compression_and_leaves_unreal_packets_eligible(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(64)
+        protocol = self.client._protocol
+        self.assertTrue(protocol.compressed_requests)
+        self.assertTrue(self.host._protocols[self.request["guest_id"]].compressed_requests)
+        payload = {"action": "transfer", "target": "stock-item:" + "1A4C" * 500}
+        seen = []
+
+        async def received(_, request):
+            seen.append(request)
+            return {"ok": True}
+
+        self.application_handler = received
+        for index in range(4):
+            protocol.forward_game_packet(b"queued guest game packet " + bytes((index,)))
+        self.assertEqual(await self.client.request(payload), {"ok": True})
+        self.assertEqual(seen, [payload])
+        stats = self.client.statistics()
+        self.assertEqual(stats["interaction_requests_compressed"], 1)
+        self.assertGreater(stats["interaction_request_bytes_saved"], len(link._encode_action(payload)) - link._FRAGMENT_SIZE)
+        self.assertEqual(stats["large_interaction_streams_queued"], 0)
+        self.assertGreater(stats["interaction_priority_passes"], 0)
+        self.assertCountEqual([(await self.host_inbox.next())[0] for _ in range(4)],
+                              [b"queued guest game packet " + bytes((index,)) for index in range(4)])
+
+    async def test_legacy_alpn_keeps_gameplay_requests_plain(self):
+        configure = link._configuration
+
+        def legacy_client(*, is_client):
+            configuration = configure(is_client=is_client)
+            if is_client:
+                configuration.alpn_protocols = [link._ALPN]
+            return configuration
+
+        with patch.object(link, "_configuration", legacy_client):
+            self.assertTrue((await self.connect_guest())["accepted"])
+        self.assertFalse(self.client._protocol.compressed_requests)
+        self.assertFalse(self.host._protocols[self.request["guest_id"]].compressed_requests)
+        self.application_handler = AsyncMock(side_effect=lambda _, data: {"target": data["target"]})
+        target = "AD12" * 500
+        self.assertEqual((await self.client.request({"action": "transfer", "target": target}))["target"], target)
+        self.assertEqual(self.client.statistics()["interaction_requests_compressed"], 0)
+
+    def test_compressed_gameplay_requests_preserve_plain_limits_and_allow_one_frame(self):
+        stats = link._TransportStatistics()
+        payload = {"action": "transfer", "target": "AE69" * 500}
+        plain = link._encode_action(payload)
+        wire = link._encode_request(payload, compress=True, stats=stats)
+        self.assertEqual(link._decode_request(wire, compressed_requests=True), payload)
+        self.assertEqual(link._decode_request(plain, compressed_requests=False), payload)
+        self.assertEqual(link._encode_request({"action": "ping"}, compress=True, stats=stats), b'{"action":"ping"}')
+        oversize = {"target": "A" * link._MAX_ACTION_BODY}
+        with self.assertRaises(LinkError):
+            link._encode_request(oversize, compress=True, stats=stats)
+        for malformed in (wire + b"trailing", wire[:-1],
+                          link._compress_frame(b'{"target":"' + b"0" * link._MAX_ACTION_BODY + b'"}'),
+                          link._compress_frame(b'{"target":"A","target":"B"}')):
+            with self.subTest(prefix=malformed[:16]), self.assertRaises(LinkError):
+                link._decode_request(malformed, compressed_requests=True)
+        with self.assertRaises(LinkError):
+            link._decode_request(wire, compressed_requests=False)
+        self.assertEqual(stats.interaction_requests_compressed, 1)
+
     async def test_large_world_snapshot_is_compressed_and_game_datagrams_stay_independent(self):
         world = {"ok": True, "gameplay": {"loot_sources": [
             f"/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_{index}"

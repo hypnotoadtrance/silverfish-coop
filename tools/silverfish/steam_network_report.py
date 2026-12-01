@@ -43,6 +43,8 @@ LINK_COUNTERS = (
     "snapshot_priority_passes",
     "large_interaction_streams_queued",
     "large_interaction_priority_passes",
+    "interaction_requests_compressed",
+    "interaction_request_bytes_saved",
     "interaction_replies_compressed",
     "interaction_reply_bytes_saved",
     "snapshot_plaintext_bytes",
