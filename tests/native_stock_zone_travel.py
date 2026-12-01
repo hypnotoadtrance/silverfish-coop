@@ -219,9 +219,7 @@ async def quick_slot_canonical(engine, host, character, pawn, guid, area, expect
     count = re.search(rb"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b", row[5])
     assert row[4] == QUICK_SLOT_PISTOL and count, row
     assert int(count[1]) == expected_rounds, row
-    # Travel preserves the rest of the original equipment row after a round is spent.
-    normalized = row[5][:count.start(1)] + b"7" + row[5][count.end(1):]
-    return sha256(normalized).hexdigest()
+    return sha256(row[5]).hexdigest()
 
 
 async def observe_stock_ladder(fixture, actor, state):
@@ -871,7 +869,7 @@ async def prove_stock_authored_containers(shared, fixture, worker, profile, iden
             name=name, timeout=56)
 
 
-async def prove_stock_jammer_projection(shared, fixture, worker, identity, side):
+async def prove_stock_jammer_projection(shared, fixture, worker, identity, side, *, engine=None, host_pawn=None):
     key = native_flood_jammer.RESIDENT_STATE
     exact = lambda row: quick_slot_match(identity, row)
     host_proof = shared / "b-stock-jammer-proof.json"
@@ -901,8 +899,11 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         assert defeated, contacts
         firing = int(defeated["contact"].split("|", 1)[0])
         shot = receipts[firing][1][native_resident_combat.ShotInput.result_key]
-        rounds = int(shot["shot"].rsplit("|", 1)[1])
-        runtime.write_json(host_proof, {**identity, "state": pose, "contact": defeated, "rounds": rounds})
+        guid, _, magazine = shot["shot"].split("|")
+        rounds = int(magazine)
+        ready = await quick_slot_canonical(engine, worker, identity["character"], host_pawn, guid, CROSSROADS, rounds)
+        fired = {"contact": defeated, "rounds": rounds, "payload_sha256": ready}
+        runtime.write_json(host_proof, {**identity, "state": pose, **fired})
 
         def journal_row():
             frame = worker.stock_quest_journal.frame(CROSSROADS, identity["visit"])
@@ -914,8 +915,7 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side)
         result = await message(shared / "a-stock-jammer-destroyed.json", exact, timeout=14)
         assert result["verified"] and result["state"] == "hidden" and result["journal"] == journal, result
         runtime.write_json(host_proof, {
-            **identity, "state": pose, "destroyed_state": "hidden", "contact": defeated,
-            "journal": journal, "rounds": rounds, "verified": True,
+            **identity, "state": pose, "destroyed_state": "hidden", **fired, "journal": journal, "verified": True,
         })
     else:
         reported = await message(host_proof, exact, timeout=12)
@@ -5004,7 +5004,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
-                assert payload == seed["host"]["payload_sha256"]
+                expected_hash = seed["host"]["payload_sha256"]
+                if index > 1 and rounds != 7:
+                    expected_hash = runtime.read_json(shared / "b-stock-jammer-proof.json")["payload_sha256"]
+                assert payload == expected_hash, (payload, expected_hash)
                 legs[-1]["quick_slot"] = {"verified": True, "guid": guid, "guest": local, "canonical_slot": 1,
                                           "payload_sha256": payload}
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
@@ -5043,8 +5046,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
-            await run_optional(shared, guest, "b", prove_stock_jammer_projection(shared, fixture, host, guest, "b"),
-                               name="jammer", timeout=42)
+            await run_optional(shared, guest, "b", prove_stock_jammer_projection(
+                shared, fixture, host, guest, "b", engine=engine, host_pawn=pawn), name="jammer", timeout=42)
         if index == 1 and os.environ.get(STOCK_AUTHORED_CONTAINERS_FLAG) == "1":
             await prove_stock_authored_containers(shared, fixture, host, engine.profile, guest, "b", host_guest_pawn=pawn)
         if index == 1 and os.environ.get(STOCK_GUEST_CLOCK_FLAG) == "1":
