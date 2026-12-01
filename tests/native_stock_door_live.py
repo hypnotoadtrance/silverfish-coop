@@ -135,8 +135,8 @@ async def slide_sample(fixture, opens):
         raise AssertionError(f"Observatory sliding door did not settle open={opens}. Last readback was {result!r}") from error
 
 
-async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
-    side, other = ("b", "a") if host_pawn else ("a", "b")
+async def observatory_slider(shared, fixture, identity, *, host_roster=None):
+    side, other = ("b", "a") if host_roster else ("a", "b")
 
     def record(label, **values):
         runtime.write_json(shared / f"{side}-observatory-slide-{label}.json", {**identity, **values})
@@ -164,9 +164,8 @@ async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
                 result = "door_fixture_position_unavailable"
                 for approach in (5, 8):
                     stage = f"{step}-stage-{approach}"
-                    if host_pawn:
-                        pawn = host_pawn if actor == "b" else identity["pawn"]
-                        reply = await fixture.action(approach, pawn)
+                    if host_roster:
+                        reply = await fixture.action(approach, host_roster[actor])
                         ready = reply == APPROACH
                         record(stage, ready=ready, reply=reply.decode("utf-8"))
                     else:
@@ -189,7 +188,7 @@ async def observatory_slider(shared, fixture, identity, *, host_pawn=None):
                 assert result == PRESSED.decode("ascii"), (step, result)
                 await agree(step, state, baseline)
     finally:
-        if host_pawn:
+        if host_roster:
             restored = await fixture.action(7, "restore")
             assert restored == b"door_fixture_stream_restored", restored
 

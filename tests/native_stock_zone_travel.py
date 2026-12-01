@@ -4401,9 +4401,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     if os.environ.get(STOCK_DOOR_FLAG) == "1":
         from . import _native_stock_door_live_fixture as doors
 
-        await doors.run_optional(shared, guest, "b", doors.observatory_slider(shared, fixture, guest,
-                                                                              host_pawn=identity["pawn"]),
-                                 name="observatory-slider", area=OBSERVATORY)
+        await doors.run_optional(
+            shared, guest, "b", doors.observatory_slider(
+                shared, fixture, guest, host_roster={"a": pawn, "b": identity["pawn"]}),
+            name="observatory-slider", area=OBSERVATORY,
+        )
     if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
