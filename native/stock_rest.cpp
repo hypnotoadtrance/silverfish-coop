@@ -33,6 +33,7 @@
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -178,7 +179,10 @@ namespace
     template <typename T>
     T* find(const Unreal::TCHAR* path)
     {
-        return Unreal::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
+        // A bed class can be absent during travel. Keep that miss inside the
+        // validated hash table while Unreal loads and releases map objects.
+        if (!Unreal::FUObjectHashTables::IsAvailable()) return nullptr;
+        return Unreal::Cast<T>(Unreal::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
     }
 
     template <typename T>
