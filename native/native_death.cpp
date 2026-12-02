@@ -298,6 +298,9 @@ namespace
         Unreal::FBoolProperty *destroying{}, *dead{};
         Unreal::FDoubleProperty* health{};
         std::string name, character;
+        FallBinding fall;
+        FallEpisode fall_episode;
+        FallStatus fall_status;
         Unreal::FWeakObjectPtr melee_capsule;
         std::uint8_t melee_response{};
         std::uint64_t sequence{};
@@ -313,6 +316,9 @@ namespace
         ResidentMember host;
         std::array<ResidentMember, max_guests> guests;
         std::string save_scope;
+        Unreal::UFunction* fall_mode{};
+        Unreal::UFunction* fall_landed{};
+        Clock::time_point next_fall_sample{};
         std::uint64_t visit{};
         Clock::time_point expires{};
         bool intercept_fatal{}, allow_friendly_fire{};
@@ -1203,7 +1209,8 @@ namespace
         return params.result;
     }
 
-    void start_fall(ScopedGuest& guest, Unreal::UWorld* world)
+    template<typename Guest>
+    void start_fall(Guest& guest, Unreal::UWorld* world)
     {
         const auto& binding = guest.fall;
         const auto now = game_seconds(binding, world);
@@ -1215,36 +1222,52 @@ namespace
         }
     }
 
-    void sample_authoritative_falls()
+    template<typename Guest>
+    void sample_guest_fall(Guest& guest, Unreal::UWorld* world)
     {
-        if (!Unreal::IsInGameThreadRaw() || !fall_scope_current() || !death_scope.fall_landed) return;
-        const auto now = Clock::now();
-        if (now < death_scope.next_fall_sample) return;
-        death_scope.next_fall_sample = now + fall_sample_interval;
-        auto* world = static_cast<Unreal::UWorld*>(death_scope.world.Get());
-        for (auto& guest : death_scope.guests())
+        const auto& binding = guest.fall;
+        if (!binding.landed) return;
+        auto* pawn = guest.pawn.object.Get();
+        auto* movement = binding.movement.Get();
+        if (!live_object(pawn) || !live_object(movement) || read_object(binding.pawn_movement, pawn) != movement)
+            return;
+        const auto mode = binding.movement_mode->GetPropertyValueInContainer(movement);
+        guest.fall_status.mode = mode;
+        if (mode != falling_mode)
         {
-            const auto& binding = guest.fall;
-            if (!binding.landed) continue;
-            auto* pawn = guest.pawn.object.Get();
-            auto* movement = binding.movement.Get();
-            if (!live_object(movement) || read_object(binding.pawn_movement, pawn) != movement) continue;
-            const auto mode = binding.movement_mode->GetPropertyValueInContainer(movement);
-            guest.fall_status.mode = mode;
-            if (mode != falling_mode)
-            {
-                guest.fall_episode = {};
-                continue;
-            }
-            // A guest may already be airborne when the scope binds or renews.
-            // Recover timing from the authority pawn without accepting client damage claims.
-            if (guest.fall_episode.start < 0 && !binding.just_teleported->GetPropertyValueInContainer(movement) &&
-                qualified_roster(death_scope))
-                start_fall(guest, world);
+            guest.fall_episode = {};
+            return;
         }
+        // The guest's host-owned pawn can already be falling when its seat binds.
+        if (guest.fall_episode.start < 0 && !binding.just_teleported->GetPropertyValueInContainer(movement))
+            start_fall(guest, world);
     }
 
-    void observe_mode_change(ScopedGuest& guest, Unreal::UWorld* world, Unreal::UObject* movement, const void* parameters)
+    void sample_authoritative_falls()
+    {
+        if (!Unreal::IsInGameThreadRaw()) return;
+        const auto now = Clock::now();
+        auto& resident = resident_death_scope;
+        if (resident.fall_landed)
+        {
+            if (now < resident.next_fall_sample) return;
+            resident.next_fall_sample = now + fall_sample_interval;
+            auto* world = static_cast<Unreal::UWorld*>(resident.world.Get());
+            if (!world || !resident_visit_current(world)) return;
+            for (auto& guest : resident.guests)
+                if (guest.fall.landed && resident_guest_current(resident, guest, world))
+                    sample_guest_fall(guest, world);
+            return;
+        }
+        if (!fall_scope_current() || !death_scope.fall_landed || now < death_scope.next_fall_sample ||
+            !qualified_roster(death_scope)) return;
+        death_scope.next_fall_sample = now + fall_sample_interval;
+        auto* world = static_cast<Unreal::UWorld*>(death_scope.world.Get());
+        for (auto& guest : death_scope.guests()) sample_guest_fall(guest, world);
+    }
+
+    template<typename Guest>
+    void observe_mode_change(Guest& guest, Unreal::UWorld* world, Unreal::UObject* movement, const void* parameters)
     {
         auto& status = guest.fall_status;
         const auto& binding = guest.fall;
@@ -1260,7 +1283,8 @@ namespace
         if (previous != falling_mode && guest.fall_episode.start < 0) start_fall(guest, world);
     }
 
-    void observe_landing(ScopedGuest& guest, Unreal::UWorld* world, Unreal::UObject* movement, const void* parameters)
+    template<typename Guest>
+    void observe_landing(Guest& guest, Unreal::UWorld* world, Unreal::UObject* movement, const void* parameters)
     {
         auto* pawn = guest.pawn.object.Get();
         auto& status = guest.fall_status;
@@ -1319,30 +1343,38 @@ namespace
         }
     }
 
+    template<typename Guest>
+    void observe_guest_fall(Guest& guest, Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UFunction* callee, const void* parameters)
+    {
+        const auto& binding = guest.fall;
+        if (!binding.landed || (callee != binding.mode_changed && callee != binding.landed)) return;
+        auto* movement = binding.movement.Get();
+        if (!live_object(movement) || read_object(binding.pawn_movement, pawn) != movement)
+        {
+            guest.fall_episode = {};
+            return;
+        }
+        if (callee == binding.mode_changed) observe_mode_change(guest, world, movement, parameters);
+        else observe_landing(guest, world, movement, parameters);
+    }
+
     void observe_fall_event(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* callee, const void* parameters)
     {
-        if (!parameters || iteration.OriginalFunctionCallPrevented() || !fall_scope_current()) return;
+        if (!parameters || iteration.OriginalFunctionCallPrevented()) return;
+        auto& resident = resident_death_scope;
+        if (callee == resident.fall_mode || callee == resident.fall_landed)
+        {
+            auto* world = static_cast<Unreal::UWorld*>(resident.world.Get());
+            if (world && context != resident.host.pawn.object.Get())
+                if (auto* guest = resident_target(world, context))
+                    observe_guest_fall(*guest, world, context, callee, parameters);
+        }
+        if (!fall_scope_current()) return;
         const auto guests = death_scope.guests();
         auto match = std::ranges::find_if(guests, [context](const ScopedGuest& guest) { return guest.pawn.object.Get() == context; });
         if (match == guests.end() || !qualified_roster(death_scope)) return;
-
-        const auto& binding = match->fall;
-        if (!binding.landed || (callee != binding.mode_changed && callee != binding.landed)) return;
-        auto* movement = binding.movement.Get();
-        if (!live_object(movement) || read_object(binding.pawn_movement, context) != movement)
-        {
-            match->fall_episode = {};
-            return;
-        }
-        auto* world = static_cast<Unreal::UWorld*>(death_scope.world.Get());
-        if (callee == binding.mode_changed)
-        {
-            observe_mode_change(*match, world, movement, parameters);
-        }
-        else
-        {
-            observe_landing(*match, world, movement, parameters);
-        }
+        observe_guest_fall(*match, static_cast<Unreal::UWorld*>(death_scope.world.Get()), context, callee, parameters);
     }
 
     [[nodiscard]] DeathHit* hit_slot(std::uintptr_t address, std::uint64_t generation, std::int64_t token)
@@ -2044,7 +2076,8 @@ namespace
                 [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* callee, void* parameters) {
                     if (Unreal::IsInGameThreadRaw())
                     {
-                        if (callee && (callee == death_scope.fall_mode || callee == death_scope.fall_landed))
+                        if (callee && (callee == death_scope.fall_mode || callee == death_scope.fall_landed ||
+                                       callee == resident_death_scope.fall_mode || callee == resident_death_scope.fall_landed))
                         {
                             observe_fall_event(iteration, context, callee, parameters);
                         }
@@ -2308,6 +2341,12 @@ std::optional<std::uint64_t> silverfish::native_death::observe_resident_host(con
         auto member = bind_resident_member(host.world, scope.die, guest.pawn, guest.controller, guest.connection,
             guest.detached, guest.character);
         if (!member || !resident_guest_current(scope, *member, host.world)) continue;
+        member->fall = bind_fall(guest.pawn, guest.detached);
+        if (member->fall.landed)
+        {
+            scope.fall_mode = member->fall.mode_changed;
+            scope.fall_landed = member->fall.landed;
+        }
         auto entry = std::ranges::find_if(scope.guests, [](const ResidentMember& row) { return row.name.empty(); });
         if (entry != scope.guests.end()) *entry = std::move(*member);
     }
