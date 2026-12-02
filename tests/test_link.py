@@ -177,7 +177,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
     async def wait_for_host_release(self):
         async with asyncio.timeout(3):
-            while self.request["guest_id"] in self.host._protocols:
+            while (self.request["guest_id"] in self.host._protocols
+                   or self.request["guest_id"] in self.host._catalog_protocols):
                 await asyncio.sleep(0.01)
 
     async def exchange(self, size):
@@ -268,7 +269,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         catalog = await start_client()
         self.addAsyncCleanup(catalog.close)
         self.assertTrue((await self.connect_guest(request=dict(self.request, catalog=True), client=catalog))["accepted"])
-        catalog_host = self.host._protocols[self.request["guest_id"]]
+        catalog_host = self.host._catalog_protocols[self.request["guest_id"]]
         catalog_delay = catalog._protocol._quic._ack_delay
         self.assertLess(catalog_delay, link._GAME_ACK_DELAY)
         self.assertEqual(catalog_host._quic._ack_delay, catalog_delay)
@@ -1848,7 +1849,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.connect_guest(dict(self.request, catalog=True)))["accepted"])
         self.assertFalse(self.client.send_prop_pose(b"catalog grip"))
         self.assertFalse(self.client.send_avatar_pose(b"catalog body"))
-        protocol = self.host._protocols[guest_id]
+        protocol = self.host._catalog_protocols[guest_id]
         protocol.quic_event_received(DatagramFrameReceived(link._PROP_POSE_HEADER + b"catalog grip"))
         protocol.quic_event_received(DatagramFrameReceived(link._AVATAR_POSE_HEADER + b"catalog body"))
         self.host.send_avatar_pose(b"catalog host", lambda _: True)
@@ -2228,14 +2229,14 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(catalog.game_access)
         self.assertIsNone(self.host.guest_endpoint(guest_id))
         self.assertFalse(self.host.connected(guest_id))
-        self.assertEqual(await catalog.request({"action": "list"}), {"guest": guest_id, "action": "list"})
-        self.assertEqual((await self.connect_guest())["reason"], "guest_already_connected")
-
-        await catalog.disconnect()
-        await self.wait_for_host_release()
-        self.assertTrue(self.disconnected.empty())
+        self.assertEqual(await catalog.request({"action": "characters"}), {"guest": guest_id, "action": "characters"})
         self.assertTrue((await self.connect_guest())["accepted"])
         self.assertTrue(self.client.game_access)
+        with self.assertRaisesRegex(LinkError, "catalog links only serve character requests"):
+            await catalog.request({"action": "snapshot"})
+
+        await catalog.disconnect()
+        self.assertTrue(self.disconnected.empty())
         await self.exchange(1200)
 
     async def test_catalog_admission_drops_datagrams_with_preexisting_game_endpoints(self):

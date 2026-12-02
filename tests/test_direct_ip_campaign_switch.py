@@ -2,6 +2,7 @@ import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 import uuid
 
 from tools.silverfish import direct_ip, link, runtime
@@ -9,6 +10,35 @@ from tools.silverfish.campaign import CampaignStore
 
 
 class DirectIPCampaignSwitchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retry_after_lost_enrollment_reply_preserves_guest_and_save_revision(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve()
+        store = self.enterContext(CampaignStore(work / "campaign"))
+        identity = link.make_server_identity()
+        build, protocol = "a" * 64, 2
+        fingerprint = hashlib.sha256(identity.certificate_pem.encode("ascii")).hexdigest()
+        enrollment = direct_ip.Enrollment(store, identity, build, protocol, {}, "")
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", runtime.spare_udp_port(), identity,
+                                       lambda _: {"accepted": False}, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        replies = []
+        send_admission = link._HostProtocol.send_admission
+
+        def lose_first_enrollment_reply(peer, payload):
+            if "features" in link._decode(payload):
+                replies.append(store.status()["revision"])
+                if len(replies) == 1:
+                    return
+            send_admission(peer, payload)
+
+        with (patch.object(link._HostProtocol, "send_admission", lose_first_enrollment_reply),
+              patch.object(link, "_DIRECT_REQUEST_TIMEOUT", 1.5)):
+            connected = await direct_ip.connect(work / "guest", *server.address, "", build, protocol,
+                                                verified_fingerprint=fingerprint)
+
+        self.assertEqual(store.status()["guest_count"], 1)
+        self.assertEqual(replies, [store.status()["revision"]] * 2)
+        self.assertTrue(enrollment.authorized(connected.details["guest_id"]))
+
     async def test_same_endpoint_keeps_host_identity_and_separate_campaign_rosters(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve()
         profile = work / "guest"

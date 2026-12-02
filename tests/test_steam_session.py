@@ -550,11 +550,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 lost = gameplay._protocol
                 self.enterContext(patch.object(lost, "datagram_received", return_value=None))
                 self.enterContext(patch.object(lost._transport, "sendto", return_value=None))
-                # The first request is too early for the host to know that the previous peer vanished.
+                # Opening the list must succeed while the host still has the old game link.
                 self.assertTrue(server.connected(guest_id))
                 opened = await settings.connect_native(generation, route.host, str(route.port), "", fingerprint)
                 self.assertEqual(opened.characters, ((character, "Returning Scout"),))
-                self.assertFalse(server.connected(guest_id))
+                self.assertTrue(server.connected(guest_id))
+                self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
+                await self.ready(lambda: not server.connected(guest_id))
                 self.assertEqual(store.status()["revision"], revision)
                 self.assertFalse(authority.stopping)
                 reserved, = store.status()["leases"]

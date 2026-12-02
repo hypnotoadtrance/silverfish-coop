@@ -138,6 +138,7 @@ _QUEST_ACTIONS = {"native-quest-start", "native-quest-turnin"}
 _CHECKPOINT_QUESTS = {"Photo_DB_Turrets", "Clt_ComputerBoard", "Clt_CoupReport_01", "Clt_Brandy", "DepotDocs", "Jmr_FloodPlains", "Jmr_Lake", "Jmr_CrossRoads", "Asn_Lenny_01", "Asn_Spratt", "Clt_Molasis", "Clct_SavloKey", "Sub_Valve", "Clt_StolenBag", "DeadDrop_CrossRoads", "DeadDrop_Metro", "Clct_Radio_Scar", "Note_Farmhouse"}
 _MAX_CERTIFICATE = 8192
 _ADMISSION_TIMEOUT = 8.0
+_DIRECT_REQUEST_TIMEOUT = 7.0
 PEER_IDLE_TIMEOUT = 12.0
 _CATALOG_KEEPALIVE_INTERVAL = 3.0
 _MAX_CATALOG_KEEPALIVE_PROBES = 8
@@ -205,6 +206,7 @@ OnPropPose = Callable[[str, bytes], None]
 OnAvatarPose = Callable[[str, bytes], None]
 
 _ACTION_ERRORS = {
+    "catalog_only": "catalog links only serve character requests",
     "disabled": "application requests are disabled",
     "invalid": "invalid application request",
     "timed_out": "host application request timed out",
@@ -1621,6 +1623,7 @@ class HostLink:
         self._enroll = enroll
         self._guest_routes: dict[str, _GameRoute] = {}
         self._protocols: dict[str, _HostProtocol] = {}
+        self._catalog_protocols: dict[str, _HostProtocol] = {}
         self._native_admission: frozenset[str] | None = None
         self._game_route_holds = 0
         self._game_route_generation = 0
@@ -1779,16 +1782,15 @@ class HostLink:
         guest_id = request["guest_id"]
         catalog = request.get("catalog") is True
         runtime_id = request.get("runtime_id")
+        links = self._catalog_protocols if catalog else self._protocols
         async with self._lock:
             if self._closed or protocol.terminated:
                 return _encode(_rejection("host_unavailable"))
-            if guest_id in self._protocols:
+            if guest_id in links:
                 return _encode(_rejection("guest_already_connected"))
-            games = sum(current.game_access for current in self._protocols.values())
-            catalogs = len(self._protocols) - games
-            if catalog and catalogs >= _MAX_CATALOG_LINKS:
+            if catalog and len(links) >= _MAX_CATALOG_LINKS:
                 return _encode(_rejection("catalog_capacity"))
-            if not catalog and games >= self._max_game_guests:
+            if not catalog and len(links) >= self._max_game_guests:
                 reason = "guest_already_connected" if self._max_game_guests == 1 else "party_full"
                 return _encode(_rejection(reason))
 
@@ -1800,11 +1802,14 @@ class HostLink:
                     if inspect.isawaitable(response):
                         response = await response
                 if isinstance(response, dict) and response.get("accepted") is True:
+                    game_access = response.get("game_access") is not False
+                    if game_access == catalog:
+                        raise LinkError("admission granted access for the wrong link type")
                     # Take ownership of a game reservation before validating the
                     # result or opening a relay. Failures below release it.
                     protocol.guest_id = guest_id
-                    protocol.game_access = response.get("game_access") is not False
-                    self._protocols[guest_id] = protocol
+                    protocol.game_access = game_access
+                    links[guest_id] = protocol
                 _validate_response(response)
                 # The admission callback authorizes replacement only after its native roster check.
                 rotate = response.get("rotate_game_route", False)
@@ -1815,10 +1820,6 @@ class HostLink:
                 payload = _encode(response)
                 if not response["accepted"]:
                     return payload
-                if catalog and protocol.game_access:
-                    raise LinkError("catalog admission cannot grant Unreal access")
-                if not protocol.game_access and catalogs >= _MAX_CATALOG_LINKS:
-                    return _encode(_rejection("catalog_capacity"))
                 if protocol.terminated or self._closed:
                     return _encode(_rejection("host_unavailable"))
 
@@ -1842,7 +1843,7 @@ class HostLink:
                 _LOG.warning("Host link admission failed")
                 return _encode(_rejection("admission_failed"))
             finally:
-                if not protocol.authorized and self._protocols.get(guest_id) is protocol:
+                if not protocol.authorized and links.get(guest_id) is protocol:
                     if route is not None:
                         route.transport.close()
                     # The callback already verified that the old native seat can be replaced.
@@ -1853,9 +1854,11 @@ class HostLink:
 
     async def _run_action(self, protocol: _HostProtocol, action: _IncomingAction, snapshot_limit: int) -> bytes | None:
         guest_id = protocol.guest_id
+        links = self._protocols if protocol.game_access else self._catalog_protocols
+
         def current():
             return (not self._closed and protocol.authorized and not protocol.terminated and not action.abandoned
-                    and guest_id is not None and self._protocols.get(guest_id) is protocol)
+                    and guest_id is not None and links.get(guest_id) is protocol)
 
         if not current():
             return _encode_action({"error": "failed"})
@@ -1866,6 +1869,8 @@ class HostLink:
                                       compressed_requests=protocol.game_access and protocol.compressed_requests)
         except LinkError:
             return _encode_action({"error": "invalid"})
+        if not protocol.game_access and payload.get("action") not in ("characters", "create-character"):
+            return _encode_action({"error": "catalog_only"})
         action.snapshot = payload.get("action") == "snapshot"
         self._stats.snapshot_requests_received += action.snapshot
         token = host_action_current.set(current)
@@ -1894,9 +1899,10 @@ class HostLink:
 
     async def _release_locked(self, protocol: _HostProtocol) -> None:
         guest_id = protocol.guest_id
-        if guest_id is None or self._protocols.get(guest_id) is not protocol:
+        links = self._protocols if protocol.game_access else self._catalog_protocols
+        if guest_id is None or links.get(guest_id) is not protocol:
             return
-        del self._protocols[guest_id]
+        del links[guest_id]
         protocol.authorized = False
         was_game_link = protocol.game_access
         protocol.game_access = False
@@ -2060,7 +2066,7 @@ class HostLink:
             return
         self._closed = True
         async with self._lock:
-            for protocol in tuple(self._protocols.values()):
+            for protocol in (*self._protocols.values(), *self._catalog_protocols.values()):
                 await self._release_locked(protocol)
             self._server.close()
             for route in self._guest_routes.values():
@@ -2376,7 +2382,7 @@ async def _open_client_protocol(client: ClientLink, address: Address, configurat
 
 
 async def direct_request(host: str, port: int, request: Admission, *, certificate: str | None) -> Admission:
-    """Make one discovery or enrollment request without opening a game relay."""
+    """Discover or enroll without opening a game relay, retrying one transport timeout."""
     if certificate is None and request != {"direct": "discover"}:
         raise ValueError("Only public host identity discovery can run without a certificate pin")
     configuration = _configuration(is_client=True)
@@ -2384,24 +2390,28 @@ async def direct_request(host: str, port: int, request: Admission, *, certificat
     configuration.verify_mode = ssl.CERT_NONE if certificate is None else ssl.CERT_REQUIRED
     if certificate is not None:
         configuration.cadata, _ = _load_pinned_certificate(certificate)
-    client = ClientLink(catalog_only=True)
-    try:
-        async with asyncio.timeout(7):
-            async with _open_client_protocol(client, (host, port), configuration) as protocol:
-                await protocol.handshake.wait()
-                if protocol.terminated:
-                    raise LinkError("The host identity could not be verified")
-                protocol.send_admission(_encode(request))
-                await protocol.reply.wait()
-                if protocol.response is None or protocol.terminated:
-                    raise LinkError("The host did not answer the Direct IP request")
-                if protocol.response.get("game_access") is not False and protocol.response["accepted"]:
-                    raise LinkError("Direct IP enrollment unexpectedly opened game access")
-                return protocol.response
-    except (OSError, TimeoutError) as error:
-        if isinstance(error, LinkError):
+    # Enrollment is idempotent for the exact campaign and credential. A retry
+    # after a lost reply also keeps the original certificate pin.
+    for attempt in range(2):
+        client = ClientLink(catalog_only=True)
+        try:
+            async with asyncio.timeout(_DIRECT_REQUEST_TIMEOUT):
+                async with _open_client_protocol(client, (host, port), configuration) as protocol:
+                    await protocol.handshake.wait()
+                    if protocol.terminated:
+                        raise LinkError("The host identity could not be verified")
+                    protocol.send_admission(_encode(request))
+                    await protocol.reply.wait()
+                    if protocol.response is None or protocol.terminated:
+                        raise LinkError("The host did not answer the Direct IP request")
+                    if protocol.response.get("game_access") is not False and protocol.response["accepted"]:
+                        raise LinkError("Direct IP enrollment unexpectedly opened game access")
+                    return protocol.response
+        except LinkError:
             raise
-        raise LinkError("The Direct IP address or port could not be reached") from None
+        except OSError:
+            if attempt:
+                raise LinkError("The Direct IP address or port could not be reached") from None
 
 
 class ClientLink:

@@ -343,11 +343,14 @@ async def cold_host(shared, engine, worker, pause_exit, evidence, character, bou
     ready = {**current, "guest_pid": armed["pid"], "runtime": member.runtime_id, "revision": revision,
              "old_guest_pawn": pawn}
     runtime.write_json(shared / "b-cold-armed.json", ready)
-    await wait_for(lambda: old_link.terminated and member.disconnected_at is not None and
-                   _event(worker, stamp, "guest_link_lost", guest_id=member.guest_id),
-                   "the killed guest's transport loss", timeout=35)
+    lost = await wait_for(lambda: old_link.terminated and member.disconnected_at is not None and
+                          _event(worker, stamp, "guest_link_lost", guest_id=member.guest_id),
+                          "the killed guest's transport loss", timeout=35)
     runtime.write_json(shared / "b-cold-reserved.json", ready)
     returned = await message(shared / "a-cold-returned.json", lambda row: _matches(current, row), timeout=80)
+    catalogue = await message(shared / "a-cold-catalogue.json", lambda row: row.get("pid") == returned["pid"])
+    assert catalogue["character"] == character
+    assert stamp <= catalogue["opened_at"] <= lost["time_unix"], (catalogue, lost)
     assert returned["pid"] != ready["guest_pid"] and returned["runtime"] != ready["runtime"]
     new_pawn = await wait_for(bound, "the restarted guest's confirmed stock binding")
     resumed, = (entry for entry in worker.members.members if entry.character_id == character)
@@ -369,6 +372,7 @@ async def cold_host(shared, engine, worker, pause_exit, evidence, character, bou
     runtime.write_json(shared / "b-cold-restored.json", {
         **ready, "verified": True, "inventory": actual, "save_unchanged": True, "new_guest_pid": returned["pid"],
         "new_runtime": returned["runtime"], "new_guest_pawn": new_pawn, "host_stayed_in_world": True,
+        "catalogue_before_loss_seconds": round(lost["time_unix"] - catalogue["opened_at"], 3),
         "retirement_seconds": round(retired["time_unix"] - pending["time_unix"], 3),
     })
     departure = await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)

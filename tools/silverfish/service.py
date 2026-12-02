@@ -6877,8 +6877,8 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
                          queue: bool = False, on_wait=None) -> dict:
     """Retry only bounded, authenticated waiting states reported by the host."""
     windows = {"guest_already_connected": 2.0, "native_roster_unavailable": 5.0}
-    # A returning guest can reach the title while the host is still timing out
-    # the old QUIC peer. Keep catalogue access retrying through that idle timeout.
+    # A guest can reopen the creator while its previous catalogue link is
+    # timing out. That retry is independent of the gameplay link.
     catalogue = request.get("catalog") is True
     if catalogue:
         windows["guest_already_connected"] = link.PEER_IDLE_TIMEOUT + 2.0

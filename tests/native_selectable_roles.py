@@ -4,6 +4,7 @@ import asyncio
 import math
 import os
 from pathlib import Path
+import time
 import traceback
 import uuid
 
@@ -539,12 +540,15 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             b = await message(shared / "b-host-ready.json")
             before = None
             if (shared / "b-cold-armed.json").is_file():
-                before = await message(shared / "b-cold-reserved.json", timeout=42)
+                before = await message(shared / "b-cold-armed.json")
                 assert pid != before["guest_pid"]
             generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
             if before is not None:
                 assert tuple(catalogue.characters) == ((before["character"], NAME),), catalogue.characters
                 character = before["character"]
+                runtime.write_json(shared / "a-cold-catalogue.json", {
+                    "character": character, "pid": pid, "opened_at": time.time(),
+                })
             else:
                 assert not catalogue.characters
                 catalogue = await join_settings.create_native(
