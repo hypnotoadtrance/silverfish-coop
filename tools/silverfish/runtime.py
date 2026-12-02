@@ -1640,9 +1640,9 @@ class Bridge:
         return [request for raw in self._take_local_inputs(self._local_resident_transport_inputs)
                 if (request := parse_input(raw + b"\n", game)) is not None]
 
-    def resident_drop_inputs(self, area, *, host_epoch=None):
+    def resident_drop_inputs(self, area, *, host_epoch=None, limit=None):
         prefix = native_resident_inventory_drop.HOST_INPUT if host_epoch else native_resident_inventory_drop.INPUT
-        return [outcome for raw in self._take_local_inputs(self._local_resident_drop_inputs)
+        return [outcome for raw in self._take_local_inputs(self._local_resident_drop_inputs, limit=limit)
                 if raw.startswith(prefix)
                 and (outcome := native_resident_inventory_drop.parse_input(raw, area, host_epoch=host_epoch)) is not None]
 

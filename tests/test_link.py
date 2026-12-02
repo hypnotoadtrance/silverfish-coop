@@ -2156,7 +2156,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
         self.application_handler = on_request
         self.assertTrue((await self.connect_guest())["accepted"])
-        with self.assertRaisesRegex(LinkError, "application request timed out"):
+        with self.assertRaisesRegex(link.ActionTimeout, "^application request timed out$"):
             await self.client.request({"slow": True}, timeout=0.05)
         self.assertTrue(self.client.connected)
         self.assertEqual(await self.client.request({}), {"ok": True})
@@ -2186,7 +2186,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             checkout = asyncio.create_task(self.client.request(fingerprint, timeout=2))
             try:
                 await asyncio.wait_for(native_started.wait(), 2)
-                with self.assertRaisesRegex(LinkError, "^host application request timed out$"):
+                with self.assertRaisesRegex(link.ActionTimeout, "^host application request timed out$"):
                     await self.client.request({"action": "ordinary"}, timeout=2)
                 self.assertTrue(queued.cancelled())
             finally:

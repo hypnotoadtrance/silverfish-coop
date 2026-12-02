@@ -12,6 +12,7 @@ from . import native_guest_armor, native_guest_consumable
 from . import native_guest_stack_drop as probe
 from . import native_host_save, native_inventory, native_inventory_death, native_loot, native_pickup_audio, party
 from .content_paths import item_class_name
+from .link import ActionTimeout
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
 
@@ -276,7 +277,7 @@ async def settle_stock_action(client, area, epoch, operation, mode, entry, guid,
                 target = f"{guid}|{expected}" if action == native_guest_consumable.MISSING_CONTACT else guid
                 try:
                     reply = await client.gameplay_action(action, operation, target)
-                except TimeoutError:
+                except (ActionTimeout, TimeoutError):
                     if action != native_guest_consumable.STOCK_CONTAINER:
                         raise
                     check_visit()
@@ -311,7 +312,7 @@ async def settle_stock_action(client, area, epoch, operation, mode, entry, guid,
                 target = "|".join((target, epoch, *map(str, drop_origin)))
             try:
                 reply = await client.gameplay_action(DROP, operation, target)
-            except TimeoutError:
+            except (ActionTimeout, TimeoutError):
                 if (layout_preview != "dropped" or not current()
                         or client.zone_epoch != epoch or client.last_game.get("map") != area):
                     raise

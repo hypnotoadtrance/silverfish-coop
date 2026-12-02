@@ -747,6 +747,51 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(client.last_game, newer)
         client.bridge.command.assert_awaited_once_with("native-inventory-stock-drop-finish", epoch, "5", "0", timeout=5)
 
+    async def test_stock_backpack_reuses_operation_when_the_committed_receipt_times_out(self):
+        drop, record = service.native_guest_drop, service.native_guest_drop_record
+        consumable = service.native_guest_consumable
+        epoch, session, guid = "b" * 32, "c" * 32, "A" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        scope = session, epoch, OBSERVATORY, pawn
+        drop_receipt = {"state": "dropped", "owner": "guest", "guid": guid, "quantity": 1,
+                        "class_path": record.ITEM, "map": OBSERVATORY, "location": [0, 0, 0]}
+        package_receipt = {"state": "used", "map": OBSERVATORY, "guid": guid,
+                           "class_path": "/Game/Classes/Items/Item_AmmoKit.Item_AmmoKit_C",
+                           "quantity_before": 1, "quantity_after": 0,
+                           "rewards": [{"guid": "B" * 32, "quantity_before": 0, "quantity_after": 9}]}
+        for mode, entry, preview, action, key, receipt in (
+            ("drop", "context_menu", "dropped", drop.DROP, drop.RESULT, drop_receipt),
+            ("use", "use-stock-container", None, consumable.STOCK_CONTAINER,
+             consumable.RESULT[consumable.STOCK_CONTAINER], package_receipt),
+        ):
+            with self.subTest(mode=mode):
+                commits = {}
+
+                async def request(payload, *, timeout):
+                    self.assertEqual(payload["action"], action)
+                    operation = payload["operation_id"]
+                    if operation not in commits:
+                        commits[operation] = {**receipt, **({"drop_id": operation} if mode == "drop" else {})}
+                        raise service.link.ActionTimeout("application request timed out")
+                    return {"ok": True, key: commits[operation]}
+
+                client = self.guest(AsyncMock(side_effect=request))
+                client.transport.connected = client.transport.game_access = True
+                client.zone_epoch, client.host_session, client.expected_zone = epoch, session, OBSERVATORY
+                client.last_game = {"state": "connected", "map": OBSERVATORY, "sequence": 30,
+                                    "pawns": {"local": {"name": pawn}}}
+                client.bridge.command = AsyncMock(return_value=client.last_game)
+                client.guest_ui.refresh = AsyncMock()
+                result = await drop.settle_stock_action(client, OBSERVATORY, epoch, "d" * 32, mode, entry, guid,
+                                                        1, "5", "0", None, preview, visit=scope)
+
+                self.assertEqual(result[key], commits["d" * 32])
+                self.assertEqual(len(commits), 1)
+                first, retry = client.transport.request.await_args_list
+                self.assertEqual(first, retry)
+                client.bridge.command.assert_awaited_once_with(
+                    "native-inventory-stock-drop-finish", epoch, "5", "0", timeout=5)
+
     async def test_backpack_report_cannot_finish_in_another_visit(self):
         drop, record = service.native_guest_drop, service.native_guest_drop_record
         started = asyncio.Event()
@@ -2246,8 +2291,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         entered = asyncio.Queue()
         release = asyncio.Event()
 
-        async def report(visit, operation, target):
+        async def report(visit, save_scope, operation, target):
             self.assertEqual(visit, scope)
+            self.assertEqual(save_scope, selected)
             guid = json.loads(target)["guid"]
             entered.put_nowait(guid)
             if guid == portion:
@@ -2265,6 +2311,56 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker
+
+    async def test_resident_drop_report_recovers_from_link_loss_only_for_the_same_save_and_pawn(self):
+        drops = service.resident_drops
+        session, epoch, save_scope = "a" * 32, "b" * 32, "c" * 32
+        operation, target = "d" * 32, '{"actor":"stock-drop"}'
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = session, epoch, OBSERVATORY, pawn
+        for changed in (None, "pawn", "save"):
+            with self.subTest(changed=changed):
+                failed = asyncio.Event()
+                committed = {}
+                client = self.guest(AsyncMock())
+                client.transport.connected = client.transport.game_access = True
+                client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+                client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": save_scope,
+                                    "pawns": {"local": {"name": pawn}}}
+
+                async def request(payload, *, timeout):
+                    self.assertEqual((payload["action"], payload["operation_id"], payload["target"]),
+                                     (drops.REPORT, operation, target))
+                    if operation not in committed:
+                        committed[operation] = {"ok": True}
+                        client.last_game["state"] = "disconnected"
+                        client.transport.connected = client.transport.game_access = False
+                        failed.set()
+                        raise service.link.LinkError("link disconnected during application request")
+                    return committed[operation]
+
+                client.transport.request.side_effect = request
+                task = asyncio.create_task(client.finish_resident_drop_report(scope, save_scope, operation, target))
+                try:
+                    await asyncio.wait_for(failed.wait(), .5)
+                    await asyncio.sleep(.15)
+                    self.assertFalse(task.done())
+                    self.assertEqual(client.transport.request.await_count, 1)
+                    client.transport.connected = client.transport.game_access = True
+                    client.last_game["state"] = "connected"
+                    if changed == "pawn":
+                        client.last_game["pawns"]["local"]["name"] = pawn.removesuffix("1") + "2"
+                    elif changed == "save":
+                        client.last_game["save_scope"] = "e" * 32
+                    await asyncio.wait_for(task, .6)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+                self.assertEqual(len(committed), 1)
+                self.assertEqual(client.transport.request.await_count, 2 if changed is None else 1)
+                self.assertEqual(client.world_loot_wake.is_set(), changed is None)
+                client.bridge.command.assert_not_called()
 
     async def test_resident_stock_wake_feeds_pickup_and_crate_through_one_fifo_drain(self):
         client = self.guest(AsyncMock())

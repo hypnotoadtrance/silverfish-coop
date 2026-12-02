@@ -9411,24 +9411,36 @@ class Client:
             self.guest_ui.queue_stock_inventory(self)
             self.control.event("native_resident_placed_pickup_projection_deferred", operation_id=operation, reason=str(error))
 
-    async def finish_resident_drop_report(self, scope, operation, target):
+    async def finish_resident_drop_report(self, scope, save_scope, operation, target):
+        def same_visit():
+            game = self.last_game
+            pawn = game.get("pawns", {}).get("local", {}).get("name")
+            return (not self.stopping and not self.needs_travel and self.expected_zone == scope[2]
+                    and (self.host_session, self.zone_epoch, game.get("map"), pawn, game.get("save_scope"))
+                    == (*scope, save_scope) and game.get("state") in ("connected", "disconnected"))
+
         delay = .1
-        while self.stock_interaction_scope() == scope:
-            try:
-                await self.gameplay_action(resident_drops.REPORT, operation, target)
-                self.world_loot_wake.set()
-                return
-            except (OSError, RuntimeError, link.LinkError):
-                pass
-            except ValueError as error:
-                if str(error) != resident_drops.PENDING:
-                    if self.stock_interaction_scope() == scope and (metadata := self.resident_world_loot_metadata(scope)):
-                        actor = json.loads(target)["actor"]
-                        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
-                            await self.bridge.command(resident_drops.RELEASE, scope[1], actor, scope[2], metadata,
-                                                      timeout=1, update_status=False)
-                    self.control.event("native_resident_inventory_drop_refused", operation_id=operation, reason=str(error))
+        while same_visit():
+            # The stock event was consumed when it entered this worker. Keep its
+            # operation until the same pawn can send it again after a link interruption.
+            if not self.suspended and self.stock_interaction_scope() == scope:
+                try:
+                    await self.gameplay_action(resident_drops.REPORT, operation, target)
+                    self.world_loot_wake.set()
                     return
+                except (OSError, RuntimeError):
+                    pass
+                except ValueError as error:
+                    if str(error) not in (resident_drops.PENDING, "guest_not_active", "native_actions_busy",
+                                          "game_snapshot_unavailable", "native_drop_scope_unavailable"):
+                        if (same_visit() and self.stock_interaction_scope() == scope
+                                and (metadata := self.resident_world_loot_metadata(scope))):
+                            actor = json.loads(target)["actor"]
+                            with contextlib.suppress(OSError, RuntimeError):
+                                await self.bridge.command(resident_drops.RELEASE, scope[1], actor, scope[2], metadata,
+                                                          timeout=1, update_status=False)
+                        self.control.event("native_resident_inventory_drop_refused", operation_id=operation, reason=str(error))
+                        return
             await asyncio.sleep(delay)
             delay = min(.65, delay * 2)
 
@@ -9491,11 +9503,11 @@ class Client:
             async with power_slots:
                 await self.finish_stock_interaction(scope, operation, target)
 
-        async def report_drop(scope, operation, target, source, previous):
+        async def report_drop(scope, save_scope, operation, target, source, previous):
             try:
                 if previous is not None:
                     await asyncio.shield(previous)
-                await self.finish_resident_drop_report(scope, operation, target)
+                await self.finish_resident_drop_report(scope, save_scope, operation, target)
             finally:
                 if latest_drop_source.get(source) is asyncio.current_task():
                     latest_drop_source.pop(source)
@@ -9555,8 +9567,8 @@ class Client:
                             inputs.append((operation, native_board_contract.menu_target(scope[1], speaker, quest)))
                     if scope is not None:
                         selected = self.last_game.get("save_scope")
-                        if len(drop_requests) < _LOCAL_STOCK_INPUT_BACKLOG:
-                            for visit, save_scope, _, serial, target in self.bridge.resident_drop_inputs(scope[2]):
+                        if (room := _LOCAL_STOCK_INPUT_BACKLOG - len(drop_requests)) > 0:
+                            for visit, save_scope, _, serial, target in self.bridge.resident_drop_inputs(scope[2], limit=room):
                                 if visit != scope or save_scope != selected:
                                     continue
                                 operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:{save_scope}:stock-drop:{serial}").hex
@@ -9564,7 +9576,7 @@ class Client:
                                     report = json.loads(target)
                                     source = (scope, report.get("split", {}).get("source", report["guid"]))
                                     task = asyncio.create_task(report_drop(
-                                        scope, operation, target, source, latest_drop_source.get(source)))
+                                        scope, save_scope, operation, target, source, latest_drop_source.get(source)))
                                     drop_requests[operation] = latest_drop_source[source] = task
                         self.publish_resident_drop_motion(scope, selected, drop_requests)
                     for operation, target in placed_pickups:

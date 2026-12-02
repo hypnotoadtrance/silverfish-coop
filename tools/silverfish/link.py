@@ -49,7 +49,7 @@ from .gameplay_snapshot import WORLD_SECTION as GAMEPLAY_WORLD
 from .udp_ownership import verify_loopback_socket
 
 __all__ = [
-    "ClientLink", "HostLink", "LinkError", "ServerIdentity",
+    "ActionTimeout", "ClientLink", "HostLink", "LinkError", "ServerIdentity",
     "checkpoint_action_timeout", "load_server_identity", "make_server_identity", "measure_heartbeat_timing",
     "start_client", "start_host",
 ]
@@ -271,6 +271,10 @@ async def network_ticks(interval: float = STATE_INTERVAL, *, wake: asyncio.Event
 
 class LinkError(ConnectionError):
     """A link could not be opened or sent an invalid response."""
+
+
+class ActionTimeout(LinkError):
+    """An application receipt timed out and the action may have taken effect."""
 
 
 @dataclass(frozen=True)
@@ -2369,7 +2373,7 @@ class _ClientProtocol(_LinkProtocol):
                     self.transmit()
             if isinstance(error, TimeoutError):
                 self._stats.snapshot_client_timeouts += snapshot
-                raise LinkError("application request timed out") from None
+                raise ActionTimeout("application request timed out") from None
             raise
         finally:
             self._actions.pop(stream_id, None)
@@ -2412,6 +2416,8 @@ class _ClientProtocol(_LinkProtocol):
                 return
             error = envelope.get("error")
             if envelope.keys() == {"error"} and isinstance(error, str) and error in _ACTION_ERRORS:
+                if error == "timed_out":
+                    raise ActionTimeout(_ACTION_ERRORS[error])
                 raise LinkError(_ACTION_ERRORS[error])
             raise LinkError("invalid application response")
         except LinkError as error:
