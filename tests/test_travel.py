@@ -646,6 +646,40 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(destination, host.allowed_maps)
         self.assertIsNone(host.map_preflight)
 
+    async def test_mounted_map_wait_keeps_current_guest_actions_running(self):
+        host = self.host(SOURCE, SOURCE)
+        host.last_game[NATIVE_RESIDENT_HOST_STATUS] = True
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:world"}}),
+                      snapshot=Mock(return_value=None))
+        serviced = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def service_guest(bridge_used):
+            self.assertIs(bridge_used, bridge)
+            self.assertFalse(host.transitioning)
+            self.assertNotIn(destination, host.allowed_maps)
+            serviced.set()
+            await resume.wait()
+
+        host.service_guest_native_batch = AsyncMock(side_effect=service_guest)
+        check = asyncio.create_task(host.qualify_discovered_destination(bridge, destination, host.roles()))
+        try:
+            await asyncio.wait_for(serviced.wait(), timeout=1)
+            preflight = host.map_preflight
+            nonce, _ = preflight.offer("scout")
+            preflight.receive("scout", host.zone_epoch, [nonce, True])
+            self.assertFalse(check.done())
+            resume.set()
+            self.assertIsNone(await check)
+            self.assertIn(destination, host.allowed_maps)
+            host.service_guest_native_batch.assert_awaited_once_with(bridge)
+        finally:
+            if not check.done():
+                check.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await check
+
     async def test_crossing_cannot_survive_an_application_roster_change(self):
         route = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")
         host = self.host(route.source, route.destination)

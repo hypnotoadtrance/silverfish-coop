@@ -90,17 +90,19 @@ class Preflight:
         if self.missing or not self.pending:
             self.done.set()
 
-    async def wait(self, source_current) -> bool:
-        if self.pending and not self.done.is_set():
-            try:
-                async with asyncio.timeout(_VOTE_WINDOW):
-                    while not self.done.is_set():
-                        if not source_current():
-                            return False
-                        try:
-                            await asyncio.wait_for(self.done.wait(), timeout=.1)
-                        except TimeoutError:
-                            continue
-            except TimeoutError:
+    async def wait(self, source_current, service_source) -> bool:
+        deadline = asyncio.get_running_loop().time() + _VOTE_WINDOW
+        while self.pending and not self.done.is_set():
+            if not source_current():
                 return False
+            # Finish any stock report already sent to the game before checking
+            # the deadline. Cancelling a mutation here can lose its receipt.
+            await service_source()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return False
+            try:
+                await asyncio.wait_for(self.done.wait(), timeout=min(.05, remaining))
+            except TimeoutError:
+                continue
         return not self.pending and not self.missing

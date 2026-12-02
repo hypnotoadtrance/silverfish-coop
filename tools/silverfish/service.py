@@ -2012,8 +2012,13 @@ class Host:
             if observed and observed.get("sequence", 0) > self.last_game.get("sequence", 0):
                 self.observe_host_frame(observed)
             return (not self.stopping and self.transitioning == transitioning and self.last_game.get("state") == "hosting"
+                    and (transitioning or not getattr(self, "native_checkpoint_unsafe", False))
                     and self.native_request_visit() == source and self.roles() == roles and self.guest_lease_ids() == leases
                     and runtimes() == peers)
+
+        async def service_source():
+            if self.resident_native_host and not transitioning:
+                await self.service_guest_native_batch(bridge)
 
         if not await native_map_preflight.register(bridge, destination):
             return {"ok": False, "error": "destination_package_unavailable"}
@@ -2024,7 +2029,7 @@ class Host:
         try:
             if preflight.pending and relay:
                 relay.send_gameplay_change(preflight.epoch)
-            approved = await preflight.wait(source_current)
+            approved = await preflight.wait(source_current, service_source)
         finally:
             self.map_preflight = None
         if not source_current():

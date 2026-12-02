@@ -27,8 +27,10 @@
 #include <memory>
 #include <numbers>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
+#include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Property/FSoftObjectProperty.hpp>
+#include <Unreal/SoftObjectPtr.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
 
@@ -1448,30 +1450,43 @@ namespace
 
     std::string stock_discovered_door_fixture(const Seat& seat, const ZoneFixtureRequest& request)
     {
+        constexpr std::string_view observatory = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+        constexpr std::string_view shop = "/Game/Classes/Maps/Maps_SafeZones/Shop_Default";
         constexpr auto cistern = "/Game/Classes/Maps/Maps_Dungeons/Cistern_P";
         constexpr auto source = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:"
             "PersistentLevel.Dungeon_TransitionDoor_BP_C_1");
+        constexpr auto door_class = STR("/Game/Classes/Actors/Dungeon_TransitionDoor_BP.Dungeon_TransitionDoor_BP_C");
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
-        if (session::world_package(world) != cistern || !stock_actor(pawn, world, 3))
+        const auto area = session::world_package(world);
+        std::string_view guest = request.pawn;
+        const bool outbound = guest.starts_with("shop|");
+        const bool returning = guest.starts_with("return|");
+        const bool round_trip = outbound || returning;
+        if (round_trip)
+            guest.remove_prefix(outbound ? sizeof("shop|") - 1 : sizeof("return|") - 1);
+        if (area != (outbound ? observatory : returning ? shop : cistern) || !stock_actor(pawn, world, 3))
             return "stock_discovered_door_fixture_wrong_world";
-        const auto roster = session::observe_host_roster(world, cistern, seat.controller.Get(), pawn, 1);
+        const auto roster = session::observe_host_roster(world, area, seat.controller.Get(), pawn, 1);
         if (!roster.roster || roster.roster->guests.size() != 1 || !roster.roster->guests.front().pawn ||
-            roster.roster->guests.front().pawn_name != request.pawn)
+            roster.roster->guests.front().pawn_name != guest)
             return "stock_discovered_door_fixture_roster_missing";
-        auto* stock = find<U::UObject>(source);
-        auto* source_child = object_field(stock, STR("As Level Exit BP"));
-        auto* interact = stock ? stock->GetFunctionByNameInChain(U::FName(STR("SendInteractionToActor"), U::FNAME_Find)) : nullptr;
+        U::UObject* stock = round_trip ? nullptr : find<U::UObject>(source);
+        auto* source_child = stock ? object_field(stock, STR("As Level Exit BP")) : nullptr;
+        auto* type = stock ? stock->GetClassPrivate() : find<U::UClass>(door_class);
+        if (!type && round_trip)
+            type = U::Cast<U::UClass>(U::FSoftObjectPath{U::FString{door_class}}.TryLoad());
+        auto* interact = type ? type->GetFunctionByNameInChain(U::FName(STR("SendInteractionToActor"), U::FNAME_Find)) : nullptr;
         auto* input = field<U::FObjectProperty>(interact, STR("Player"));
         auto* hit = field<U::FObjectProperty>(interact, STR("HitComponent"));
-        if (!stock || !source_child || !interact || !input || !hit ||
+        if ((!round_trip && (!stock || !source_child)) || !interact || !input || !hit ||
             input->GetOffset_Internal() != 0 || hit->GetOffset_Internal() != sizeof(void*) ||
             interact->GetNumParms() != 2 || interact->GetParmsSize() != 2 * sizeof(void*) ||
-            interact->GetOuterPrivate() != stock->GetClassPrivate())
+            interact->GetOuterPrivate() != type)
             return "stock_discovered_door_fixture_input_unavailable";
 
         const auto position = pawn->K2_GetActorLocation();
-        auto* door = stock_weather_spawn(world, pawn, stock->GetClassPrivate(),
+        auto* door = stock_weather_spawn(world, pawn, type,
             U::FVector{position.X() + 165., position.Y(), position.Z()}, 1, [](U::AActor*) { return true; });
         if (!door) return "stock_discovered_door_fixture_spawn_failed";
         const auto fail = [&](const char* reason) {
@@ -1490,9 +1505,24 @@ namespace
             tag->SetPropertyValueInContainer(to, tag->GetPropertyValueInContainer(from));
             return true;
         };
-        if (!stock_actor(door, world, 3) || !live(box) || box->GetOuterPrivate() != door || !locked || !time ||
-            !copy_target(stock, door, STR("Next Level")) || !copy_target(source_child, child, STR("NextLevel")))
+        const auto assign_target = [&](U::UObject* actor, const U::TCHAR* level_name) {
+            auto* level = field<U::FSoftObjectProperty>(actor, level_name);
+            auto* tag = field<U::FStrProperty>(actor, STR("Entrance Tag"));
+            if (!live(actor) || !level || !tag || level->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/Engine.World")) ||
+                level->GetSize() != U::FSoftObjectPtr::StaticSize()) return false;
+            const U::FSoftObjectPath asset{U::FString{outbound
+                ? STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Default.Shop_Default")
+                : STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P")}};
+            *level->ContainerPtrToValuePtr<U::FSoftObjectPtr>(actor) = asset;
+            tag->SetPropertyValueInContainer(actor, U::FString{outbound ? STR("CoopFixtureShop") : STR("Obsv_Etr")});
+            return true;
+        };
+        if (!stock_actor(door, world, 3) || !live(box) || box->GetOuterPrivate() != door || !locked || !time)
             return fail("stock_discovered_door_fixture_setup_failed");
+        if (round_trip
+                ? !assign_target(door, STR("Next Level")) || !assign_target(child, STR("NextLevel"))
+                : !copy_target(stock, door, STR("Next Level")) || !copy_target(source_child, child, STR("NextLevel")))
+            return fail("stock_discovered_door_fixture_destination_unavailable");
         locked->SetPropertyValueInContainer(door, false);
         time->SetPropertyValueInContainer(child, 7.);
         const auto name = RC::to_utf8_string(door->GetName());

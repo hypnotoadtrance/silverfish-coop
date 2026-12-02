@@ -5869,6 +5869,100 @@ async def prove_host_map_package(shared, engine, host, identity, character, chec
     })
 
 
+async def prove_guest_unlisted_roundtrip(shared, fixture, client, identity, name, role_frame):
+    assert identity["map"] == OBSERVATORY
+    before = await local_inventory(fixture, name)
+    command = client.bridge.command
+
+    async def missing_on_guest(action, *arguments, **options):
+        if action == "native-map-package" and arguments == (UNLISTED_MAP, "register"):
+            return await command(action, ABSENT_MAP, "register", **options)
+        return await command(action, *arguments, **options)
+
+    with patch.object(client.bridge, "command", side_effect=missing_on_guest):
+        runtime.write_json(shared / "a-unlisted-travel-ready.json", identity)
+        await message(shared / "b-unlisted-travel-refused.json", lambda row: quick_slot_match(identity, row), timeout=14)
+        assert client.stock_interaction_scope() == (identity["session"], identity["visit"], OBSERVATORY, identity["pawn"])
+    runtime.write_json(shared / "a-unlisted-travel-retry.json", identity)
+
+    for index, destination in enumerate((UNLISTED_MAP, OBSERVATORY), 1):
+        source = identity
+        notice = await message(shared / f"b-unlisted-travel-{index}.json", lambda row: (
+            row["session"], row["source"], row["source_visit"], row["map"]) ==
+            (source["session"], source["map"], source["visit"], destination), timeout=38)
+        assert notice["visit"] != source["visit"], notice
+
+        def arrived():
+            frame = client.last_game
+            pawn = frame.get("pawns", {}).get("local", {}).get("name")
+            if ((frame.get("save_scope"), frame.get("sequence", 0) > source["sequence"]) != (source["scope"], True)
+                    or not named_actor(destination, pawn, "Player_FP_C")
+                    or client.stock_interaction_scope() != (source["session"], notice["visit"], destination, pawn)):
+                return None
+            return frame
+
+        frame = await wait_for(arrived, f"the reconnected guest in {destination}", timeout=20)
+        assert await local_inventory(fixture, name) == before
+        identity = {**source, "map": destination, "visit": notice["visit"], "pawn": frame["pawns"]["local"]["name"],
+                    "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
+        runtime.write_json(shared / f"a-unlisted-travel-{index}.json", {**identity, "verified": True})
+    return identity
+
+
+async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character, checkpoint, bound):
+    ready = await message(shared / "a-unlisted-travel-ready.json", lambda row: (
+        row["session"], row["character"], row["visit"], row["map"]) ==
+        (host.control.generation, character, host.zone_epoch, OBSERVATORY), timeout=20)
+    revision = checkpoint(engine)["revision"]
+    files = fingerprint(engine.profile, engine.session_directory)
+    source = host.native_request_visit()
+
+    async def open_door(verb, destination):
+        pawn = bound()
+        assert pawn and host.travel_refusal(destination, host.roles()) is None
+        started = time.time()
+        reply = await fixture.action(213, f"{verb}|{pawn}")
+        assert reply.startswith(b"stock-discovered-door-interacted\t"), reply
+        name = reply.split(b"\t", 1)[1].decode("ascii")
+        departure = await wait_for(lambda: next((row for row in worker_events(host.control, since=started)
+            if row.get("event") == "native_authored_zone_request" and row.get("actor") == name), None),
+            f"the result of using the discovered door to {destination}", timeout=35)
+        assert departure["discovered"] and departure["kind"] == "door" and departure["exit_crossing"] > 0, departure
+        assert departure["destination"] == destination and departure["travel_time_step"] == 7, departure
+        return departure
+
+    missed = await open_door("shop", UNLISTED_MAP)
+    assert missed["result"] == {"ok": False, "error": "guest_destination_package_unavailable",
+                                "characters": [character]}, missed
+    assert host.native_request_visit() == source and checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == files
+    runtime.write_json(shared / "b-unlisted-travel-refused.json", {**ready, "departure": missed, "no_save": True})
+    await message(shared / "a-unlisted-travel-retry.json", lambda row: quick_slot_match(ready, row), timeout=12)
+
+    for index, (verb, destination) in enumerate((("shop", UNLISTED_MAP), ("return", OBSERVATORY)), 1):
+        source_visit, source_map, scope, _ = host.native_request_visit()
+        revision = checkpoint(engine)["revision"]
+        departure = await open_door(verb, destination)
+        assert departure["source"] == source_map and departure["result"]["ok"], departure
+        visit, area, current_scope, _ = host.native_request_visit()
+        assert (area, current_scope) == (destination, scope) and visit != source_visit
+        current = checkpoint(engine)
+        assert current["revision"] > revision and current["world"]["map"] == destination, current["revision"]
+        arrival = host.last_game["native_authored_arrival"]
+        if destination == UNLISTED_MAP:
+            assert arrival["placement"].startswith("stock-spawn:"), arrival
+        else:
+            assert arrival["placement"] == "arrow", arrival
+        notice = {"session": host.control.generation, "source": source_map, "source_visit": source_visit,
+                  "map": destination, "visit": visit, "departure": departure, "arrival": arrival,
+                  "revision": current["revision"]}
+        runtime.write_json(shared / f"b-unlisted-travel-{index}.json", notice)
+        sighting = await message(shared / f"a-unlisted-travel-{index}.json", lambda row: quick_slot_match(notice, row), timeout=24)
+        assert sighting["verified"] and sighting["scope"] == ready["scope"] and sighting["pid"] == ready["pid"]
+        await wait_for(bound, "the same character's detached save in the destination", timeout=12)
+    return bound()
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -6243,6 +6337,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_dock_combat_proof_fixture import guest as prove_dock_combat
 
         identity = await prove_dock_combat(shared, fixture, client, identity, role_frame)
+    if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
+        identity = await prove_guest_unlisted_roundtrip(shared, fixture, client, identity, name, role_frame)
     return identity
 
 
@@ -7166,4 +7262,6 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         from ._native_stock_dock_combat_proof_fixture import host as prove_dock_combat
 
         pawn = await prove_dock_combat(shared, fixture, engine, host, identity, guest, pawn, checkpoint, bound)
+    if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
+        pawn = await prove_host_unlisted_roundtrip(shared, fixture, engine, host, character, checkpoint, bound)
     return pawn
