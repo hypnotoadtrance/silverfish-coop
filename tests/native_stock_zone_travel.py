@@ -380,6 +380,10 @@ async def _restore_lockpick_fixture(fixture, pawn=""):
     assert result in (b"stock-lockpick-restored", b"stock_lockpick_fixture_not_staged"), result
 
 
+def _lockpick_actor_path(identity):
+    return identity.rsplit(" ", 1)[-1].rsplit("|", 1)[-1]
+
+
 async def prove_guest_stock_lockpick(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     matches = lambda row: quick_slot_match(identity, row)
@@ -406,14 +410,15 @@ async def prove_guest_stock_lockpick(shared, fixture, client, identity):
                                and row.get(native_loot.LOCKPICK_RESULT, {}).get("guid") == stage["guid"]), None),
                                "the Heavy Lockpick stock result", timeout=14)
         proof = event[native_loot.LOCKPICK_RESULT]
-        assert (proof["map"], proof["crate"], proof["locked"], proof["remaining"]) == (
-            OBSERVATORY, stage["actor"], False, 1), proof
+        assert (proof["map"], proof["locked"], proof["remaining"]) == (OBSERVATORY, False, 1), proof
+        assert native_loot.resident_lockpick_actor(proof["crate"], OBSERVATORY, "crate"), proof
+        assert _lockpick_actor_path(proof["crate"]) == _lockpick_actor_path(stage["actor"]), proof
         assert await _lockpick_state(fixture, locked=0, looted=0, in_stock=1, held=1) == stage["slot"]
         accepted = await message(shared / "b-stock-lockpick-settled.json", matches, timeout=12)
         assert accepted["guid"] == proof["guid"], accepted
 
         opened = await _lockpick_fixture_action(fixture, 151)
-        crate_path = proof["crate"].partition(" ")[2]
+        crate_path = _lockpick_actor_path(proof["crate"])
         assert crate_path and opened.startswith(b"stock-placed-fired\t" + crate_path.encode("ascii") + b"\t"), opened
         roll = await wait_for(lambda: client.gameplay.get(native_loot.STATE_KEY, {}).get(proof["crate"]),
                               "the newly opened locker's shared stock roll", timeout=12)
@@ -475,8 +480,9 @@ async def prove_host_stock_lockpick(shared, fixture, engine, host, identity, cha
             "equipment", "/Game/Classes/Equipment/Eqp_LockPick_Hev.Eqp_LockPick_Hev_C", "1"), row
         runtime.write_json(shared / "b-stock-lockpick-settled.json", {**identity, "actor": actor, "guid": guid})
         local = await message(shared / "a-stock-lockpick-proof.json", matches, timeout=17)
-        roll = host.party[native_loot.STATE_KEY][actor]
-        assert (local["actor"], local["guid"], local["roll"]) == (actor, guid, roll["id"]), local
+        assert _lockpick_actor_path(local["actor"]) == _lockpick_actor_path(actor), local
+        roll = host.party[native_loot.STATE_KEY][local["actor"]]
+        assert (local["guid"], local["roll"]) == (guid, roll["id"]), local
         assert_checkpoint_unchanged(engine, checkpoint, revision, before)
         runtime.write_json(shared / "b-stock-lockpick-proof.json", {
             **local, "checkpoint_unchanged": True, "competing_unlock_settled_once": True,
