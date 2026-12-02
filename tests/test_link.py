@@ -204,7 +204,16 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.host.set_drop_pose_handler(lambda guest, payload: drops.put_nowait(payload))
             self.assertTrue(self.client.send_drop_pose(b"drop" * 12))
             self.assertEqual(await asyncio.wait_for(drops.get(), 2), b"drop" * 12)
+
+            guest_id = self.request["guest_id"]
+            for action in ("snapshot", "open-door"):
+                self.assertEqual(await self.client.request({"action": action, "guest_id": guest_id}),
+                                 {"authenticated_guest": guest_id, "claimed_guest": guest_id})
             counts = packet_mix()
+            reliable = [counts[f"sent_{kind}_stream_frame_bytes"] for kind in ("snapshot", "interaction", "session")]
+            self.assertTrue(all(reliable))
+            self.assertEqual(counts["sent_stream_frame_bytes"], sum(reliable))
+            self.assertEqual(counts["received_stream_frame_bytes"], sum(reliable))
             for direction in ("sent", "received"):
                 self.assertGreaterEqual(counts[f"{direction}_datagram_packets"], 2)
                 self.assertGreater(counts[f"{direction}_datagram_bytes"], 96)
@@ -231,6 +240,18 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 "sent_control_only_packets": 1, "sent_control_only_bytes": 44,
                 "sent_mixed_packets": 1, "sent_mixed_bytes": 56,
             })
+            stream = SimpleNamespace(sender=SimpleNamespace(is_finished=False))
+            trace.track_send(4, True, {4: stream})
+            for offset, size in ((0, 11), (8, 10)):
+                trace.log_event(category="transport", event="packet_sent",
+                                data={"frames": [{"frame_type": "stream", "stream_id": 4,
+                                                  "length": size, "offset": offset}],
+                                      "raw": {"length": size + 12}})
+            self.assertEqual(packet_mix()["sent_snapshot_stream_frame_bytes"], 21)
+            self.assertEqual(packet_mix()["sent_snapshot_stream_retransmit_bytes"], 3)
+            stream.sender.is_finished = True
+            trace.track_send(8, False, {4: stream})
+            self.assertEqual(set(trace.sent_streams), {8})
             self.assertEqual(trace.to_dict()["events"], [])
 
     async def test_link_exchanges_unreal_sized_and_fragmented_packets(self):

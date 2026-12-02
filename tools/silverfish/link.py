@@ -352,6 +352,44 @@ class _PacketMixTrace(QuicLoggerTrace):
         super().__init__(is_client=is_client, odcid=b"")
         self.capture = capture
         self.received = None
+        self.sent_streams: dict[int, tuple[str, int]] = {}
+
+    def track_send(self, stream_id, snapshot, streams):
+        if not self.capture.active:
+            return
+        for tracked in tuple(self.sent_streams):
+            stream = streams.get(tracked)
+            if stream is None or stream.sender.is_finished:
+                del self.sent_streams[tracked]
+        if stream_id in (_ADMISSION_STREAM, _END_SESSION_STREAM):
+            kind = "session"
+        else:
+            kind = "snapshot" if snapshot else "interaction"
+        self.sent_streams.setdefault(stream_id, (kind, 0))
+
+    def _count_stream(self, direction, frame):
+        length = frame.get("length")
+        if type(length) is not int or length <= 0:
+            return
+        counts = self.capture.counts
+        key = f"{direction}_stream_frame_bytes"
+        counts[key] = counts.get(key, 0) + length
+        if direction != "sent":
+            return
+        stream_id, offset = frame.get("stream_id"), frame.get("offset")
+        state = self.sent_streams.get(stream_id)
+        if state is None or type(offset) is not int or offset < 0:
+            return
+        kind, stop = state
+        # Each stream body is queued once. aioquic sends newly queued bytes in
+        # offset order, so bytes below the previous end are retransmissions.
+        repeated = max(0, min(length, stop - offset))
+        self.sent_streams[stream_id] = kind, max(stop, offset + length)
+        key = f"sent_{kind}_stream_frame_bytes"
+        counts[key] = counts.get(key, 0) + length
+        if repeated:
+            key = f"sent_{kind}_stream_retransmit_bytes"
+            counts[key] = counts.get(key, 0) + repeated
 
     def _count(self, direction, frames, length):
         if not self.capture.active or type(length) is not int or length <= 0:
@@ -366,6 +404,10 @@ class _PacketMixTrace(QuicLoggerTrace):
         counts = self.capture.counts
         for key, amount in ((f"{direction}_{kind}_packets", 1), (f"{direction}_{kind}_bytes", length)):
             counts[key] = counts.get(key, 0) + amount
+        if "stream" in kinds:
+            for frame in frames:
+                if frame.get("frame_type") == "stream":
+                    self._count_stream(direction, frame)
 
     def count_datagram_frame(self, direction: str, frame: bytes) -> None:
         if len(frame) <= _FRAGMENT_HEADER.size:
@@ -1112,10 +1154,14 @@ class _LinkProtocol(QuicConnectionProtocol):
 
     def send_admission(self, payload: bytes) -> None:
         self._quic.send_stream_data(_ADMISSION_STREAM, payload, end_stream=True)
+        if self._packet_mix_trace is not None:
+            self._packet_mix_trace.track_send(_ADMISSION_STREAM, False, self._quic._streams)
         self.transmit()
 
     def _send_action_stream(self, stream_id: int, payload: bytes, *, snapshot: bool = False) -> None:
         self._quic.send_stream_data(stream_id, payload, end_stream=True)
+        if self._packet_mix_trace is not None:
+            self._packet_mix_trace.track_send(stream_id, snapshot, self._quic._streams)
         if self.game_access:
             size = len(payload)
             if snapshot or size > _FRAGMENT_SIZE:
