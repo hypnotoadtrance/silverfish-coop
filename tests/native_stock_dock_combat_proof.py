@@ -531,7 +531,8 @@ async def guest_worker_pickup(shared, fixture, client, identity):
     record(shared, "a-stock-dock-loot-ready", identity, drop_id=drop["drop_id"], replica=item, visible=True)
     try:
         pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
-            b"door_fixture_guest_input_not_ready", b"door_fixture_stock_input_not_ready",
+            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
+            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
         ))
     except AssertionError as error:
         record(shared, "a-stock-dock-loot-press", identity, drop_id=drop["drop_id"], actor=item["actor"], error=str(error))

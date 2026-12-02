@@ -765,23 +765,22 @@ namespace
             if (verb == "read") return "dock_fixture_drop_visible";
             auto* box = object_field(loot, STR("Box"));
             const auto point = zone_fixture_vector(box, host_prop_location);
-            if (host || !point || box->GetOuterPrivate() != loot) return "dock_fixture_drop_focus_unavailable";
+            if (host || !point || box->GetOuterPrivate() != loot ||
+                !silverfish::native_guest_drop_projection::owns_actor(loot)) return "dock_fixture_drop_focus_schema";
             const auto initial = pawn->K2_GetActorLocation();
             const auto facing = pawn->K2_GetActorRotation();
             std::size_t lane{};
-            for (unsigned attempt = 0; attempt != 4; ++attempt)
+            std::string result = "no_floor_lane";
+            for (unsigned attempt = 0; attempt != 8; ++attempt)
             {
                 if (!stock_merchant_approach(seat, pawn, loot, *point, attempt != 0, lane)) break;
-                const auto result = silverfish::stock_door_fixture::press(pawn, box, *point, dock_combat_flag);
-                if (result == "stock_interact_pressed") return std::string{result};
-                if (result != "door_fixture_stock_focus_missed_exact_knob" && result != "door_fixture_guest_not_at_knob")
-                {
-                    pawn->K2_TeleportTo(initial, facing);
-                    return std::string{result};
-                }
+                result = stock_pickup_press(seat, loot, box, dock_combat_flag);
+                if (result == "stock_interact_pressed") return result;
+                if (!result.starts_with("stock_placed_waiting_interact\tdoor_fixture_stock_focus_missed_exact_knob") &&
+                    !result.starts_with("stock_placed_waiting_interact\tdoor_fixture_guest_not_at_knob")) break;
             }
             pawn->K2_TeleportTo(initial, facing);
-            return "dock_fixture_drop_focus_unavailable";
+            return std::format("dock_fixture_drop_focus_unavailable\t{}", result);
         }
         if (!exact_worker) return "dock_fixture_waiting_worker";
         const auto location = worker->K2_GetActorLocation();
