@@ -343,7 +343,8 @@ namespace silverfish::stock_power_fixture
     bool streamed_lever(std::string_view name)
     {
         return name.starts_with("Switch_Lever_Toggle_01_BP_C /Game/Classes/Maps/Maps_SafeZones/CoopForgeSwitches.") &&
-            name.ends_with(":PersistentLevel.Switch_Lever_Toggle_01_BP_C_3");
+            (name.ends_with(":PersistentLevel.Switch_Lever_Toggle_01_BP_C_3") ||
+             name.ends_with(":PersistentLevel.Switch_Lever_Toggle_01_BP_C_4"));
     }
 
     bool perdition_power(std::string_view name)
@@ -448,8 +449,10 @@ namespace silverfish::stock_power_fixture
                 STR("/Game/Assets/Materials/Mat_Misc/M_Invisible.M_Invisible") ? "\tglass\t0" : "\tglass\t1");
         }
         auto* light = object_field(actor, STR("PointLight"));
+        if (!live(light)) light = object_field(actor, STR("SpotLight"));
         auto* visible = field<U::FBoolProperty>(light, STR("bVisible"));
-        if (field<U::FBoolProperty>(actor, STR("Lit")) && visible && light->GetOuterPrivate() == actor)
+        if (visible && light->GetOuterPrivate() == actor &&
+            (field<U::FBoolProperty>(actor, STR("Lit")) || field<U::FBoolProperty>(actor, STR("Broken"))))
             result += visible->GetPropertyValueInContainer(light) ? "\tlight\t1" : "\tlight\t0";
         return result;
     }

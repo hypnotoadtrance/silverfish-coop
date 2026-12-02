@@ -3183,6 +3183,88 @@ async def await_circuit_lights(fixture, actor, powered=None, *, lamps=1):
         raise AssertionError(f"Expected {actor} and its {lamps} lights at {powered}. Last read {latest!r}") from error
 
 
+async def read_forge_state(fixture, actor, expected):
+    latest = None
+    try:
+        async with asyncio.timeout(10):
+            while (latest := await fixture.action(28, actor)) != expected:
+                await asyncio.sleep(.08)
+    except TimeoutError as error:
+        raise AssertionError(f"{actor} expected {expected!r}, last read {latest!r}") from error
+
+
+async def share_forge_light(fixture):
+    raw = await fixture.action(212, "forge-switch-share-light")
+    status, second, bulb = raw.decode("ascii").split("\t")
+    assert status == "stock-forge-switch-shared" and all(map(native_stock_switch.actor_package, (second, bulb))), raw
+    return second, bulb
+
+
+async def prove_guest_shared_forge_light(shared, fixture, client, identity, actor):
+    match = lambda row: quick_slot_match(identity, row)
+    second, bulb = await share_forge_light(fixture)
+    ready = await message(shared / "b-forge-shared-ready.json", match, timeout=14)
+    assert ready["second"] == second and ready["bulb"] == bulb
+    off, on, broken = b"power\t0\tintact\tlight\t0", b"power\t1\tintact\tlight\t1", b"power\t0\tbroken\tlight\t0"
+    await read_forge_state(fixture, bulb, off)
+    released = asyncio.Event()
+    send = client.gameplay_action
+
+    async def reject_one_preview(action, operation, target, *args, **kwargs):
+        if action == native_stock_switch.REPORT and target == actor + "@1":
+            await released.wait()
+            raise RuntimeError("The fixture skipped this switch report")
+        return await send(action, operation, target, *args, **kwargs)
+
+    with patch.object(client, "gameplay_action", new=reject_one_preview):
+        try:
+            assert await fixture.action(27, actor) == b"stock_interact_pressed"
+            await read_forge_state(fixture, bulb, on)
+        finally:
+            released.set()
+        await read_forge_state(fixture, bulb, off)
+    await read_forge_state(fixture, actor, b"circuit\t0\t1\t0")
+    assert await fixture.action(27, actor) == b"stock_interact_pressed"
+    runtime.write_json(shared / "a-forge-shared-first-on.json", identity)
+    await message(shared / "b-forge-shared-off.json", match, timeout=15)
+    await read_forge_state(fixture, actor, b"circuit\t1\t1\t0")
+    switch = native_stock_switch
+    original = client.gameplay[switch.KEY]["switches"][actor]
+    assert original["powered"]
+    context = "@".join(identity[field] for field in ("session", "visit", "scope", "pawn"))
+    result = await client.bridge.command(switch.RESIDENT_PROJECT, OBSERVATORY, context, "-",
+        f"{actor}|1|-|{original[switch.OBSERVED]}", timeout=2, update_status=False)
+    assert result[switch.KEY][actor]["powered"] and await fixture.action(28, bulb) == off
+    runtime.write_json(shared / "a-forge-shared-reapplied.json", identity)
+    await read_forge_state(fixture, bulb, on)
+    runtime.write_json(shared / "a-forge-shared-break-ready.json", identity)
+    await read_forge_state(fixture, bulb, broken)
+    for source in (b"circuit\t0\t1\t0", b"circuit\t1\t1\t0"):
+        assert await fixture.action(27, actor) == b"stock_interact_pressed"
+        await read_forge_state(fixture, actor, source)
+        assert await fixture.action(28, bulb) == broken
+
+
+async def prove_host_shared_forge_light(shared, fixture, identity, actor):
+    match = lambda row: quick_slot_match(identity, row)
+    second, bulb = await share_forge_light(fixture)
+    await read_forge_state(fixture, actor, b"circuit\t0\t1\t0")
+    await read_forge_state(fixture, second, b"circuit\t0\t1\t0")
+    runtime.write_json(shared / "b-forge-shared-ready.json", {**identity, "second": second, "bulb": bulb})
+    await message(shared / "a-forge-shared-first-on.json", match, timeout=24)
+    await read_forge_state(fixture, actor, b"circuit\t1\t1\t1")
+    for expected in (b"circuit\t1\t1\t1", b"circuit\t0\t1\t0"):
+        assert await fixture.action(27, second) == b"stock_interact_pressed"
+        await read_forge_state(fixture, second, expected)
+    assert await fixture.action(28, actor) == b"circuit\t1\t1\t0"
+    runtime.write_json(shared / "b-forge-shared-off.json", identity)
+    await message(shared / "a-forge-shared-reapplied.json", match, timeout=14)
+    assert await fixture.action(27, second) == b"stock_interact_pressed"
+    await message(shared / "a-forge-shared-break-ready.json", match, timeout=14)
+    assert await fixture.action(212, "forge-switch-break-light") == b"stock-forge-switch-light-broken"
+    return bulb
+
+
 async def prove_guest_forge_switch(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     initial = fingerprint(client.bridge.process.profile)
@@ -3208,9 +3290,11 @@ async def prove_guest_forge_switch(shared, fixture, client, identity):
         runtime.write_json(shared / "a-stock-forge-switch-pressed.json", {**identity, "actor": actor})
         await message(shared / "b-stock-forge-switch-restored.json", match, timeout=18)
         assert await await_circuit_lights(fixture, actor, original) is original
+        await prove_guest_shared_forge_light(shared, fixture, client, identity, actor)
         assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / "a-stock-forge-switch-proof.json",
-                           {**identity, "actor": actor, "guest_preview": True, "host_restore": True})
+                           {**identity, "actor": actor, "guest_preview": True, "host_restore": True,
+                            "shared_endpoint": True, "preview_reverted": True, "broken_light": True})
     finally:
         assert await fixture.action(212, "forge-switch-unload") == b"stock-forge-switch-unloading"
 
@@ -3230,7 +3314,9 @@ async def prove_host_forge_switch(shared, fixture, identity, checkpoint, engine)
         assert await fixture.action(27, actor) == b"stock_interact_pressed"
         assert await await_circuit_lights(fixture, actor, original) is original
         runtime.write_json(shared / "b-stock-forge-switch-restored.json", identity)
+        bulb = await prove_host_shared_forge_light(shared, fixture, identity, actor)
         projected = await message(shared / "a-stock-forge-switch-proof.json", match, timeout=14)
+        await read_forge_state(fixture, bulb, b"power\t0\tbroken\tlight\t0")
         assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
         runtime.write_json(shared / "b-stock-forge-switch-proof.json",
                            {**projected, "verified": True, "checkpoint_unchanged": True, "linked_lights": 1})
@@ -5147,7 +5233,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_forge_switch(shared, fixture, client, identity),
-                               name="scripted-light-switch", area=OBSERVATORY, timeout=72)
+                               name="scripted-light-switch", area=OBSERVATORY, timeout=96)
             await run_optional(shared, identity, "a", prove_guest_perdition_power(shared, fixture, client, identity),
                                name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
@@ -5895,7 +5981,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b", prove_host_forge_switch(shared, fixture, guest, checkpoint, engine),
-                               name="scripted-light-switch", area=OBSERVATORY, timeout=72)
+                               name="scripted-light-switch", area=OBSERVATORY, timeout=96)
             await run_optional(shared, guest, "b", prove_host_perdition_power(shared, fixture, guest, checkpoint, engine),
                                name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":

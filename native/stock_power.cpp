@@ -33,7 +33,7 @@ namespace
     using Clock = std::chrono::steady_clock;
 
     enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch,
-                      interlock, generator, branch, scripted_door };
+                      interlock, generator, branch, scripted_door, point_light, spot_light };
     struct Profile
     {
         const U::TCHAR *type, *power;
@@ -41,6 +41,7 @@ namespace
         bool breakable_lamp() const { return kind == Kind::lantern || kind == Kind::gas_lamp; }
         bool flame() const { return breakable_lamp() || kind == Kind::candle; }
         bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch || kind == Kind::interlock; }
+        bool linked_light() const { return kind == Kind::point_light || kind == Kind::spot_light; }
     };
 
     constexpr std::array profiles{
@@ -61,6 +62,8 @@ namespace
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_01.Prop_TV_01_C"), STR("Power"), Kind::television},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_02.Prop_TV_02_C"), STR("Power"), Kind::television},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_TV_03.Prop_TV_03_C"), STR("Power"), Kind::television},
+        Profile{STR("/Game/Classes/DynamicLights/DynamicLight_Master_BP.DynamicLight_Master_BP_C"), STR("Powered"), Kind::point_light},
+        Profile{STR("/Game/Classes/DynamicLights/Dynamic_SpotLight_Master_BP.Dynamic_SpotLight_Master_BP_C"), STR("Powered"), Kind::spot_light},
     };
     constexpr auto primitive = STR("/Script/Engine.PrimitiveComponent");
     constexpr auto scene = STR("/Script/Engine.SceneComponent");
@@ -150,6 +153,15 @@ namespace
         device.power = field<U::FBoolProperty>(actor, kind->power);
         if (!device.power) return {};
         constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
+        if (kind->linked_light())
+        {
+            const bool spot = kind->kind == Kind::spot_light;
+            device.light = component(actor, spot ? STR("SpotLight") : STR("PointLight"),
+                spot ? STR("/Script/Engine.SpotLightComponent") : STR("/Script/Engine.PointLightComponent"));
+            device.broken = field<U::FBoolProperty>(actor, STR("Broken"));
+            if (!device.light || !device.broken) return {};
+            return device;
+        }
         if (kind->kind == Kind::scripted_door)
         {
             device.mesh = component(actor, STR("Door_A"), mesh);
@@ -426,45 +438,63 @@ namespace
             (press_circuit(device, guest_pawn) && state(device).powered == desired);
     }
 
-    bool project_lights(const Power::Seat& seat, U::AActor* actor, const U::TCHAR* wiring, bool desired)
+    const U::TCHAR* light_wiring(const Profile& profile)
     {
-        auto* linked = field<U::FArrayProperty>(actor, wiring);
+        if (profile.kind == Kind::branch) return STR("Actors_ToPower");
+        if (profile.kind == Kind::scripted_door) return STR("Power_WhenActivated");
+        if (profile.circuit() || profile.kind == Kind::generator) return STR("ActorsToPower");
+        return nullptr;
+    }
+
+    void visit_wired_lights(const Power::Seat& seat, const Device& source, const auto& visit)
+    {
+        const auto* wiring = light_wiring(*source.profile);
+        auto* linked = wiring ? field<U::FArrayProperty>(source.actor, wiring) : nullptr;
         auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
-        if (!entry) return false;
-        U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(actor));
-        if (targets.Num() > 256) return false;
-        constexpr auto point_path = STR("/Game/Classes/DynamicLights/DynamicLight_Master_BP.DynamicLight_Master_BP_C");
-        constexpr auto spot_path = STR("/Game/Classes/DynamicLights/Dynamic_SpotLight_Master_BP.Dynamic_SpotLight_Master_BP_C");
-        auto* point_class = find<U::UClass>(point_path);
-        auto* spot_class = find<U::UClass>(spot_path);
+        if (!entry) return;
+        U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(source.actor));
+        if (targets.Num() > 256) return;
         for (int index = 0; index < targets.Num(); ++index)
         {
             auto* target = entry->GetObjectPropertyValue(targets.GetRawPtr(index));
-            if (!live(target) || !target->HasAnyFlags(U::RF_WasLoaded) || flag(target, STR("bActorIsBeingDestroyed")))
-                continue;
-            const bool spot = spot_class && target->IsA(spot_class);
-            auto* base = spot ? spot_class : point_class;
-            if (!base || !target->IsA(base) ||
-                !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(target), seat.world)) continue;
-            auto* powered = field<U::FBoolProperty>(target, STR("Powered"));
-            auto* bulb = component(target, spot ? STR("SpotLight") : STR("PointLight"),
-                spot ? STR("/Script/Engine.SpotLightComponent") : STR("/Script/Engine.PointLightComponent"));
-            // Do not dispatch custom power scripts on the replica. These stock
-            // light setters drive visibility and their own light presentation.
-            auto* toggle = target->GetClassPrivate()->GetFunctionByNameInChain(STR("TogglePower"));
-            if (!powered || !bulb || !live(toggle) || toggle->GetOuterPrivate() != base ||
-                toggle->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || toggle->GetReturnProperty() ||
-                toggle->GetNumParms() != 0 || toggle->GetParmsSize() != 0) continue;
-            if (powered->GetPropertyValueInContainer(target) == desired && flag(bulb, STR("bVisible")) == desired)
-                continue;
-            powered->SetPropertyValueInContainer(target, desired);
-            target->ProcessEvent(toggle, nullptr);
-            if (!live(bulb) || flag(bulb, STR("bVisible")) != desired) return false;
+            const auto* kind = profile(target);
+            if (kind && kind->linked_light())
+                if (const auto bulb = qualify(seat, target, kind)) visit(*bulb);
         }
-        return live(actor);
     }
 
-    bool project_circuit(const Power::Seat& seat, const Device& device, bool desired)
+    bool project_linked_light(const Device& device, Power::State expected)
+    {
+        if (expected.lamp != Lamp::intact && expected.lamp != Lamp::broken) return false;
+        auto* flickering = field<U::FBoolProperty>(device.actor, STR("Flickering"));
+        if (state(device) == expected && flag(device.light, STR("bVisible")) == expected.powered &&
+            !(flickering && flickering->GetPropertyValueInContainer(device.actor))) return true;
+        // Use the stock visual/sound setter. The host owns the light's damage and persistence.
+        auto* toggle = method(device, STR("TogglePower"), 0, 0);
+        if (!toggle) return false;
+        if (flickering) flickering->SetPropertyValueInContainer(device.actor, false);
+        device.broken->SetPropertyValueInContainer(device.actor, expected.lamp == Lamp::broken);
+        device.power->SetPropertyValueInContainer(device.actor, expected.powered);
+        device.actor->ProcessEvent(toggle, nullptr);
+        return live(device.actor) && live(device.light) && state(device) == expected &&
+            flag(device.light, STR("bVisible")) == expected.powered;
+    }
+
+    std::vector<Power::LightPreview> preview_wired_lights(const Power::Seat& seat, const Device& source, bool desired)
+    {
+        std::vector<Power::LightPreview> updates;
+        visit_wired_lights(seat, source, [&](const Device& bulb) {
+            const auto current = state(bulb);
+            const Power::State expected{desired, Lamp::intact};
+            if (current.lamp != Lamp::intact || current == expected || flag(bulb.actor, STR("Flickering"))) return;
+            auto name = RC::to_utf8_string(bulb.actor->GetFullName());
+            if (actor_path(name).empty() || !project_linked_light(bulb, expected)) return;
+            updates.push_back({std::move(name), expected, streamed_actor(seat, bulb)});
+        });
+        return updates;
+    }
+
+    bool project_circuit(const Device& device, bool desired)
     {
         const bool interlocked = device.profile->kind == Kind::interlock;
         const bool starts_motion = interlocked && desired && !state(device).powered;
@@ -474,10 +504,7 @@ namespace
         device.power->SetPropertyValueInContainer(device.actor, desired);
         device.actor->ProcessEvent(visuals, nullptr);
         if (move && live(device.actor)) device.actor->ProcessEvent(move, nullptr);
-        // Interlocked levers can leave a door open even when the lever is off.
-        // That door has its own observation, independent of the control.
-        return live(device.actor) && state(device).powered == desired &&
-            (interlocked || project_lights(seat, device.actor, STR("ActorsToPower"), desired));
+        return live(device.actor) && state(device).powered == desired;
     }
 
     bool project_generator(const Device& device, bool desired)
@@ -609,12 +636,12 @@ namespace
         if ((expected.lamp == Lamp::none) != (current.lamp == Lamp::none) ||
             (expected.lamp >= Lamp::broken && expected.powered)) return "stock_switch_state_unavailable";
         if (device.profile->circuit())
-            return project_circuit(seat, device, expected.powered) ? std::string_view{} : "stock_switch_toggle_unverified";
+            return project_circuit(device, expected.powered) ? std::string_view{} : "stock_switch_toggle_unverified";
+        if (device.profile->linked_light())
+            return project_linked_light(device, expected) ? std::string_view{} : "stock_linked_light_unverified";
         switch (device.profile->kind)
         {
         case Kind::branch:
-            if (!project_lights(seat, device.actor, STR("Actors_ToPower"), expected.powered))
-                return "stock_switch_branch_unverified";
             device.power->SetPropertyValueInContainer(device.actor, expected.powered);
             return {};
         case Kind::generator:
@@ -678,11 +705,29 @@ namespace
         return {};
     }
 
+    void enroll(const Device& device)
+    {
+        auto* actor = device.actor;
+        if (std::ranges::any_of(host.entries, [actor](const auto& entry) { return entry.actor.Get() == actor; }))
+            return;
+        auto name = RC::to_utf8_string(actor->GetFullName());
+        if (actor_path(name).empty()) return;
+        const auto previous = std::ranges::find(host.entries, name, &Enrollment::name);
+        if (previous != host.entries.end())
+            *previous = Enrollment{actor, actor->GetLevel(), device.profile, std::move(name), {}};
+        else if (host.entries.size() < max_actors)
+            host.entries.push_back({actor, actor->GetLevel(), device.profile, std::move(name), {}});
+    }
+
     void discover(const Power::Seat& seat, const Clock::time_point now)
     {
         if (now < host.discover_at) return;
         const auto& kind = profiles[host.next_profile];
         host.next_profile = (host.next_profile + 1) % profiles.size();
+        // Discover light endpoints from the authored controls. Unwired lights
+        // and their ambient flicker do not need a power stream.
+        while (profiles[host.next_profile].linked_light())
+            host.next_profile = (host.next_profile + 1) % profiles.size();
         host.discover_at = now + (host.next_profile ? std::chrono::milliseconds{100} : std::chrono::seconds{2});
         auto* base = find<U::UClass>(kind.type);
         if (!base) return;
@@ -690,19 +735,13 @@ namespace
         U::UGameplayStatics::GetAllActorsOfClass(seat.world, base, found);
         for (auto* actor : found)
         {
-            if (host.entries.size() >= max_actors) break;
-            if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
-                std::ranges::any_of(host.entries, [actor](const auto& entry) { return entry.actor.Get() == actor; }))
-                continue;
             const auto* exact = profile(actor);
-            if (exact != &kind || !qualify(seat, actor, exact)) continue;
-            auto name = RC::to_utf8_string(actor->GetFullName());
-            if (actor_path(name).empty()) continue;
-            const auto previous = std::ranges::find(host.entries, name, &Enrollment::name);
-            if (previous != host.entries.end())
-                *previous = Enrollment{actor, actor->GetLevel(), exact, std::move(name), {}};
-            else
-                host.entries.push_back({actor, actor->GetLevel(), exact, std::move(name), {}});
+            if (exact != &kind) continue;
+            if (const auto device = qualify(seat, actor, exact))
+            {
+                enroll(*device);
+                visit_wired_lights(seat, *device, enroll);
+            }
         }
     }
 }
@@ -787,7 +826,10 @@ namespace silverfish::native_stock_power
         }
         if (current.lamp == Lamp::broken ||
             !project(seat, *device, {*press.desired_power, current.lamp}, true).empty()) return {};
-        return LocalOutcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
+        LocalOutcome outcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
+        if (device->profile->circuit() && device->profile->kind != Kind::interlock)
+            outcome.lights = preview_wired_lights(seat, *device, *press.desired_power);
+        return outcome;
     }
 
     std::vector<Observation> observe_host(const Seat& seat)
@@ -835,7 +877,11 @@ namespace silverfish::native_stock_power
             if (visible_level(level, seat.world))
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
-                    current = state(*device);
+                {
+                    const auto settled = state(*device);
+                    if (!entry.profile->linked_light() || settled.lamp == Lamp::broken ||
+                        !flag(actor, STR("Flickering"))) current = settled;
+                }
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                     current = State{false, Lamp::removed};
             }

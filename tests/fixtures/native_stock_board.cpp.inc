@@ -925,6 +925,39 @@ namespace
 
     std::optional<DockDoorStream> power_proof_stream;
 
+    std::string forge_light_fixture(U::UObject* level, U::AActor* first, std::string_view operation, Role role)
+    {
+        constexpr auto lever_class = STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C");
+        constexpr auto lamp_class = STR("/Game/Classes/DynamicLights/HangingLight_02_BP.HangingLight_02_BP_C");
+        auto* second = find<U::AActor>((level->GetPathName() + STR(".Switch_Lever_Toggle_01_BP_C_4")).c_str());
+        auto* bulb = find<U::AActor>((level->GetPathName() + STR(".HangingLight_02_BP_C_2")).c_str());
+        if (!exact(second, lever_class) || !exact(bulb, lamp_class) ||
+            second->GetLevel() != level || bulb->GetLevel() != level) return "stock-forge-switch-endpoints-missing";
+
+        auto* wires = field<U::FArrayProperty>(first, STR("ActorsToPower"));
+        auto* target = wires ? U::CastField<U::FObjectProperty>(wires->GetInner()) : nullptr;
+        if (!target) return "stock-forge-switch-wiring-schema";
+        U::FScriptArrayHelper linked(wires, wires->ContainerPtrToValuePtr<void>(first));
+        if (linked.Num() != 1 || target->GetObjectPropertyValue(linked.GetRawPtr(0)) != bulb)
+            return "stock-forge-switch-original-link-missing";
+        if (operation == "share-light")
+        {
+            U::FScriptArrayHelper other(wires, wires->ContainerPtrToValuePtr<void>(second));
+            if (other.Num() != 1) return "stock-forge-switch-other-link-missing";
+            target->SetObjectPropertyValue(other.GetRawPtr(0), bulb);
+            return "stock-forge-switch-shared\t" + RC::to_utf8_string(second->GetFullName()) +
+                "\t" + RC::to_utf8_string(bulb->GetFullName());
+        }
+        if (operation != "break-light" || role != Role::host) return "stock-forge-switch-unknown-action";
+        auto* method = bulb->GetFunctionByNameInChain(U::FName{STR("BreakLight")});
+        auto* stock = find<U::UFunction>(STR("/Game/Classes/DynamicLights/DynamicLight_Master_BP.DynamicLight_Master_BP_C:BreakLight"));
+        auto* broken = field<U::FBoolProperty>(bulb, STR("Broken"));
+        if (!live(method) || method != stock || method->GetNumParms() || method->GetParmsSize() ||
+            !broken || broken->GetPropertyValueInContainer(bulb)) return "stock-forge-switch-break-unavailable";
+        bulb->ProcessEvent(method, nullptr);
+        return broken->GetPropertyValueInContainer(bulb) ? "stock-forge-switch-light-broken" : "stock-forge-switch-break-unverified";
+    }
+
     std::string power_stream_fixture(const Seat& seat, std::string_view operation, bool perdition, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -986,14 +1019,14 @@ namespace
             door->ProcessEvent(close, &args);
             return result(open->GetPropertyValueInContainer(door) ? "door-still-open" : "local-door-reset");
         }
-        if (operation != "ready") return result("unknown-action");
         if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
         const auto level = current->level->GetPathName();
-        if (perdition) return result("ready\t") + RC::to_utf8_string(level);
+        if (perdition) return operation == "ready" ? result("ready\t") + RC::to_utf8_string(level) : result("unknown-action");
         auto* lever = find<U::AActor>((level + STR(".Switch_Lever_Toggle_01_BP_C_3")).c_str());
         if (!exact(lever, STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C")) ||
             lever->GetLevel() != current->level || !lever->HasAnyFlags(U::RF_WasLoaded)) return result("lever-missing");
-        return result("ready\t") + RC::to_utf8_string(lever->GetFullName());
+        return operation == "ready" ? result("ready\t") + RC::to_utf8_string(lever->GetFullName()) :
+            forge_light_fixture(current->level, lever, operation, role);
     }
 
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)

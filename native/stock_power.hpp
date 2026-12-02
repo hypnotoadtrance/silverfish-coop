@@ -18,12 +18,20 @@ namespace silverfish::native_stock_power
         bool operator==(const State&) const = default;
     };
 
+    struct LightPreview
+    {
+        std::string actor;
+        State state;
+        RC::Unreal::UObject* streamed_occurrence{};
+    };
+
     struct LocalOutcome
     {
         std::string actor;
         State state;
         bool locally_applied{true};
         RC::Unreal::UObject* streamed_occurrence{};
+        std::vector<LightPreview> lights;
     };
 
     struct Observation

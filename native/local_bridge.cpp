@@ -2705,6 +2705,12 @@ namespace
         return &row;
     }
 
+    void release_power_preview(std::uint64_t sequence)
+    {
+        for (auto& row : resident_power)
+            if (row.pending == sequence) row.pending = 0;
+    }
+
     std::string_view lamp_condition(power::LampCondition lamp)
     {
         switch (lamp)
@@ -3272,6 +3278,13 @@ namespace
                     if (outcome->locally_applied) cache->state = outcome->state;
                     cache->pending = press->sequence;
                     cache->expires = now + std::chrono::seconds{4};
+                    for (const auto& light : outcome->lights)
+                        if (auto* linked = track_resident_power(light.actor, light.streamed_occurrence))
+                        {
+                            linked->state = light.state;
+                            linked->pending = press->sequence;
+                            linked->expires = now + std::chrono::seconds{4};
+                        }
                 }
             }
             if (!door_input::consume_resident_interaction(press->sequence)) return;
@@ -7661,7 +7674,7 @@ namespace
                     {
                         const auto cache = std::ranges::find(resident_power, fields[2], &ResidentPower::actor);
                         if (cache != resident_power.end() && cache->pending == static_cast<std::uint64_t>(*acknowledgement))
-                            cache->pending = 0;
+                            release_power_preview(cache->pending);
                         error = {};
                     }
                     else if (match && (*match)[0] == visit->session && (*match)[1] == visit->visit &&
@@ -7680,8 +7693,9 @@ namespace
                             const auto target = power::projection_target(seat, (*row)[0]);
                             auto* cache = target ? track_resident_power((*row)[0], *target) : nullptr;
                             if (!cache) continue;
-                            if (cache->pending && (cache->expires <= now ||
-                                cache->pending == static_cast<std::uint64_t>(*acknowledgement) ||
+                            if (cache->pending && cache->pending == static_cast<std::uint64_t>(*acknowledgement))
+                                release_power_preview(cache->pending);
+                            else if (cache->pending && (cache->expires <= now ||
                                 expected->lamp == power::LampCondition::broken || expected->lamp == power::LampCondition::removed))
                                 cache->pending = 0;
                             if (cache->pending || cache->version > static_cast<std::uint64_t>(*version)) continue;
