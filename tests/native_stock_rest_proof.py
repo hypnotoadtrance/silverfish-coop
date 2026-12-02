@@ -172,8 +172,12 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     guest = await message(path(GUEST_CLOCK), matches, timeout=12)
     assert guest["guest_files_unchanged"] is True and len(completed()) == 1 and checkpoint(engine)["revision"] == saved["revision"]
     raw = (await fixture.action(87 + action_offset)).decode("utf-8").splitlines()
-    assert len(raw) == 2 and raw[1].split("\t") == ["stock-rest-route", identity["map"], bed], raw
+    assert len(raw) == (4 if streamed else 2) and raw[1].split("\t") == [
+        "stock-rest-route", identity["map"], bed,
+    ], raw
     if streamed:
+        assert raw[2].split("\t") == ["stock-rest-entrance", "SavePoint_BP_C_1-Observitory_P-"], raw
+        assert raw[3].split("\t") == ["stock-rest-anchor", "arrow", actor], raw
         _, route = await native_resident_transport.saved_rest(host, engine.bridge)
         assert (route["destination"], route["bed"]) == (identity["map"], bed), route
     tag, ticks = raw[0].split("\t")
@@ -186,5 +190,6 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
         "host_after": rest["after"], "host_current": current, "guest_clock": guest["clock"],
         "guest_denial": denied["stock_screen_denied"], "guest_files_unchanged": True,
         "additional_bed_denied": denied["additional_bed_denied"], "checkpoint_ready": ready[0],
-        "stock_respawn_package": identity["map"],
+        "stock_respawn_package": identity["map"], "actor": actor,
+        "native_recovery_and_warp_anchor_checked": streamed,
     })

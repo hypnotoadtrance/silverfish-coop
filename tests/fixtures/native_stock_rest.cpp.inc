@@ -1,5 +1,7 @@
 // Included only in the isolated stock zone verification translation unit, after the stock board fixture.
 #include "guest_world_view.hpp"
+#include "host_resume.hpp"
+#include "host_travel.hpp"
 #include "stock_rest.hpp"
 
 namespace
@@ -173,6 +175,25 @@ namespace
                 const auto saved_marker = marker->GetPropertyValueInContainer(save);
                 row += std::format("\nstock-rest-route\t{}\t{}", RC::to_utf8_string(*saved_level),
                     RC::to_utf8_string(*saved_marker));
+                if (streamed)
+                {
+                    auto* entrance = field<U::FStrProperty>(save, STR("Entrance"));
+                    if (!entrance) return "stock_rest_fixture_saved_entrance_unavailable";
+                    const auto stock_entrance = entrance->GetPropertyValueInContainer(save);
+                    row += "\nstock-rest-entrance\t" + RC::to_utf8_string(*stock_entrance);
+                    const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
+                    if (!host || !host->roster) return "stock_rest_fixture_saved_scope_unavailable";
+                    std::string_view diagnostic;
+                    const auto route = stock_rest::inspect_saved_rest(*host, diagnostic);
+                    const auto recover = stock_rest::inspect_recovery(*host, &diagnostic);
+                    if (!route || !recover || recover->actor != RC::to_utf8_string(bed->GetFullName()) ||
+                        recover->bed != route->bed)
+                        return "stock_rest_fixture_saved_anchor_unavailable " + std::string(diagnostic);
+                    const auto warp = stock_rest::warp_saved_rest(*host->roster, save, *route, true, diagnostic);
+                    if (!warp || warp->actor != recover->actor || warp->placement != recover->placement)
+                        return "stock_rest_fixture_saved_warp_unavailable " + std::string(diagnostic);
+                    row += std::format("\nstock-rest-anchor\t{}\t{}", recover->placement, recover->actor);
+                }
             }
             return row;
         }

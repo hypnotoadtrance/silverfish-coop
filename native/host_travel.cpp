@@ -659,7 +659,8 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
     const auto marker_current = [&] {
         if (matrix || returning) return current_stock_host(roster.world, roster.controller, roster.driver).has_value();
         auto* actor = U::Cast<U::AActor>(anchor.actor.Get());
-        return live(actor) && live(anchor.anchor.Get()) && actor->GetWorld() == roster.world;
+        return live(actor) && live(anchor.anchor.Get()) &&
+            silverfish::native_zone::visible_actor_level(actor, roster.world);
     };
     if (!marker_current())
     {
