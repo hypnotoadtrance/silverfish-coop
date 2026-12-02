@@ -176,6 +176,12 @@
         int narrative_channel{-1};
         DialogueEffectCapture effects;
         std::optional<QuestTriggerCapture> trigger;
+        struct AggressionCapture
+        {
+            U::FWeakObjectPtr trigger;
+            int channel{};
+        };
+        std::optional<AggressionCapture> aggression;
     } photo_guest;
 
     struct PhotoReceipt

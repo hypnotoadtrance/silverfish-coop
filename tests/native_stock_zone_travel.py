@@ -3081,6 +3081,80 @@ async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoi
     assert checkpoint(engine)["revision"] == baseline
 
 
+async def load_scripted_aggression(fixture):
+    assert await fixture.action(212, "aggro-load") == b"stock-scripted-aggression-loading"
+    async with asyncio.timeout(35):
+        while (ready := await fixture.action(212, "aggro-ready")) == b"stock-scripted-aggression-waiting":
+            await asyncio.sleep(.2)
+    status, _, actor = ready.decode("ascii").partition("\t")
+    assert status == "stock-scripted-aggression-ready" and actor.endswith(":PersistentLevel.NPC_AgroTrigger_BP_C_1"), ready
+    return actor
+
+
+async def scripted_aggression_state(fixture):
+    raw = await fixture.action(212, "aggro-read")
+    status, level, target = raw.decode("ascii").split("\t")
+    assert status == "stock-scripted-aggression", raw
+    return int(level), target
+
+
+async def prove_guest_scripted_aggression(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    actor = await load_scripted_aggression(fixture)
+    try:
+        prepared = await message(shared / "b-stock-scripted-aggression-ready.json", match, timeout=35)
+        assert prepared["actor"] == actor and prepared["target"] == "-", prepared
+        assert (await scripted_aggression_state(fixture))[1] == "-"
+        body = f"!aggro|{actor}"
+        released = asyncio.Event()
+        send = client.gameplay_action
+        start = time.time()
+
+        async def after_local_result(action, operation, target, *args, **kwargs):
+            if action == native_stock_quest_journal.DIALOGUE and target.endswith("@" + body):
+                await released.wait()
+            return await send(action, operation, target, *args, **kwargs)
+
+        with patch.object(client, "gameplay_action", new=after_local_result):
+            try:
+                assert await fixture.action(212, "aggro-ping") == b"stock-scripted-aggression-pinged"
+                detected = await scripted_aggression_state(fixture)
+                assert detected[1] == identity["pawn"], detected
+            finally:
+                released.set()
+        receipt = await wait_for(lambda: next((row for row in worker_events(client.control, since=start)
+            if row.get("event") == "native_stock_dialogue_relayed"), None), "the scripted NPC trigger report", timeout=12)
+        assert receipt["status"] == "applied", receipt
+        scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
+        for operation in (receipt["operation_id"], uuid.uuid4().hex):
+            replay = await client.gameplay_action(report.action, operation, report.target)
+            assert replay[report.result_key]["status"] == "already-applied", replay
+        runtime.write_json(shared / "a-stock-scripted-aggression-proof.json",
+                           {**identity, "actor": actor, "local": detected, "replayed": True, "verified": True})
+        await message(shared / "b-stock-scripted-aggression-proof.json", match, timeout=15)
+    finally:
+        assert await fixture.action(212, "aggro-unload") == b"stock-scripted-aggression-unloading"
+
+
+async def prove_host_scripted_aggression(shared, fixture, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    revision = checkpoint(engine)["revision"]
+    actor = await load_scripted_aggression(fixture)
+    try:
+        before = await scripted_aggression_state(fixture)
+        runtime.write_json(shared / "b-stock-scripted-aggression-ready.json",
+                           {**identity, "actor": actor, "target": before[1]})
+        guest = await message(shared / "a-stock-scripted-aggression-proof.json", match, timeout=20)
+        after = await scripted_aggression_state(fixture)
+        assert before[1] == "-" and after[1] == identity["pawn"] and after[0] >= before[0], (before, after)
+        assert guest["actor"] == actor and guest["replayed"] and checkpoint(engine)["revision"] == revision
+        runtime.write_json(shared / "b-stock-scripted-aggression-proof.json",
+                           {**guest, "host_target": after[1], "host_level": after[0], "checkpoint_unchanged": True})
+    finally:
+        assert await fixture.action(212, "aggro-unload") == b"stock-scripted-aggression-unloading"
+
+
 async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):
     journal = native_stock_quest_journal
     match = lambda row: quick_slot_match(identity, row)
@@ -4792,6 +4866,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_wall_tape_trigger(shared, fixture, client, identity),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+            await run_optional(shared, identity, "a", prove_guest_scripted_aggression(shared, fixture, client, identity),
+                               name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
@@ -5533,6 +5609,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+            await run_optional(shared, identity, "b", prove_host_scripted_aggression(shared, fixture, identity, checkpoint, engine),
+                               name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b",
                                prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)

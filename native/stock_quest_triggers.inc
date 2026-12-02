@@ -25,6 +25,17 @@
             ? actor : nullptr;
     }
 
+    U::AActor* placed_script_actor(U::UWorld* world, std::string_view path)
+    {
+        if (!live(world) || path.empty() || path.size() > 384) return nullptr;
+        const auto prefix = RC::to_utf8_string(world->GetPathName()) + ":PersistentLevel.";
+        auto* actor = path.starts_with(prefix) ? find<U::AActor>(RC::to_wstring(path).c_str()) :
+            silverfish::native_zone::find_streamed_level_actor(world, path);
+        return live(actor) && actor->HasAnyFlags(U::RF_WasLoaded) &&
+            silverfish::native_zone::visible_actor_level(actor, world) &&
+            RC::to_utf8_string(actor->GetPathName()) == path ? actor : nullptr;
+    }
+
     struct TriggerRewards
     {
         bool present{};
@@ -382,11 +393,8 @@
             !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
-        const auto prefix = RC::to_utf8_string(world->GetPathName()) + ":PersistentLevel.";
-        auto* object = path.starts_with(prefix) ? find<U::AActor>(RC::to_wstring(path).c_str())
-            : silverfish::native_zone::find_streamed_level_actor(world, path);
-        auto* actor = quest_trigger_actor(object, world);
-        if (!actor || RC::to_utf8_string(actor->GetPathName()) != path) return "stock_dialogue_trigger_unavailable";
+        auto* actor = quest_trigger_actor(placed_script_actor(world, path), world);
+        if (!actor) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
         if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id)

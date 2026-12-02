@@ -45,6 +45,7 @@
         if (active.mutation_channel >= 0) return;
         const auto kind = script_mutation(function);
         if (kind == ScriptMutation::none || (host && kind == ScriptMutation::reputation)) return;
+        if (!host && kind == ScriptMutation::reputation && photo_guest.aggression) return;
         const auto& trigger = host ? photo_host.trigger : photo_guest.trigger;
         if (trigger && trigger->rewards) return;
         auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());

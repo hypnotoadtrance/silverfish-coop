@@ -92,6 +92,7 @@ namespace
 
 #include "stock_quest_dialogue_effects.inc"
 #include "stock_quest_triggers.inc"
+#include "stock_scripted_aggression.inc"
 
     void publish_dialogue_activations(U::UWorld* world, U::UObject* save)
     {
@@ -183,10 +184,10 @@ void journal::arm_dialogue_turnins(U::UWorld* world, U::UObject* card, std::vect
 }
 
 std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uint64_t visit,
-    std::string_view operation, std::string_view activation)
+    std::string_view operation, std::string_view activation, U::AActor* guest)
 {
     if (!U::IsInGameThreadRaw() || operation.size() != 32) return "stock_dialogue_scope_unavailable";
-    if (activation.starts_with('!')) return settle_dialogue_effects(host, visit, operation, activation);
+    if (activation.starts_with('!')) return settle_dialogue_effects(host, visit, operation, activation, guest);
     const auto first = activation.find('|');
     const auto second = first == activation.npos ? activation.npos : activation.find('|', first + 1);
     if (second == activation.npos) return "stock_dialogue_activation_invalid";

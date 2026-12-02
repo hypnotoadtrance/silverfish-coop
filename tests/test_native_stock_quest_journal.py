@@ -270,6 +270,17 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(journal.parse_dialogue_input(report(path, quest, first, last)))
 
+    def test_scripted_aggression_reports_only_the_stock_trigger_identity(self):
+        actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.NPC_AgroTrigger_BP_C_1"
+
+        def report(target):
+            return "\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", f"!aggro|{target}")).encode()
+
+        result = journal.parse_dialogue_input(report(actor))
+        self.assertEqual(result.target, f"{SESSION}@{VISIT}@12@!aggro|{actor}")
+        for target in (actor + "|Player", actor.rsplit(":", 1)[0], f"{actor}@1"):
+            self.assertIsNone(journal.parse_dialogue_input(report(target)))
+
     def test_tracked_quest_round_trips_with_its_counter_including_zero_and_absence(self):
         quest, flag = "Sab_Fuel_01", "Kill_ForestTank"
         for step, value in ((0, "0"), (6, "6"), (1, "-")):

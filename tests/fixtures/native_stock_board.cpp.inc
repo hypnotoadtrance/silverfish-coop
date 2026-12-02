@@ -855,13 +855,83 @@ namespace
         return "stock-quest-trigger-inserted";
     }
 
+    std::optional<DockDoorStream> aggression_stream;
+
+    std::string stock_aggression_fixture(const Seat& seat, std::string_view operation)
+    {
+        auto* world = seat.world.Get();
+        if (operation == "aggro-load")
+        {
+            if (aggression_stream) return "scripted_aggression_fixture_already_loaded";
+            auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_OverWorld/City_01_P"),
+                STR("CoopScriptedAggression"));
+            if (!stream) return "scripted_aggression_fixture_load_failed";
+            aggression_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
+            return "stock-scripted-aggression-loading";
+        }
+        if (!aggression_stream || !aggression_stream->current(seat)) return "scripted_aggression_fixture_wrong_scope";
+        auto* stream = aggression_stream->stream.Get();
+        if (operation == "aggro-unload")
+        {
+            board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            board_calls::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
+            if (!visible.set_bool(STR("bInShouldBeVisible"), 0, false) ||
+                !loaded.set_bool(STR("bInShouldBeLoaded"), 0, false)) return "scripted_aggression_fixture_unload_failed";
+            visible.invoke(stream);
+            loaded.invoke(stream);
+            aggression_stream.reset();
+            return "stock-scripted-aggression-unloading";
+        }
+        const auto read = read_dock_door_stream(stream);
+        if (!read || !read->loaded || !read->visible || !live(read->level)) return "stock-scripted-aggression-waiting";
+        const auto level = read->level->GetPathName();
+        auto* receiver = find<U::AActor>((level + STR(".GlobalPing_ScriptingReciver_BP_C_1")).c_str());
+        auto* trigger = find<U::AActor>((level + STR(".NPC_AgroTrigger_BP_C_1")).c_str());
+        auto* npc = find<U::AActor>((level + STR(".NPC_BaronLongmont_C_1")).c_str());
+        constexpr auto receiver_type = STR("/Game/Classes/ScriptingActors/GlobalPing_ScriptingReciver_BP.GlobalPing_ScriptingReciver_BP_C");
+        if (!exact(receiver, receiver_type) ||
+            !exact(trigger, STR("/Game/Classes/ScriptingActors/NPC_AgroTrigger_BP.NPC_AgroTrigger_BP_C")) ||
+            !live(npc) || npc->GetLevel() != read->level || !npc->HasAnyFlags(U::RF_WasLoaded))
+            return "scripted_aggression_fixture_actors_missing";
+        if (operation == "aggro-ready")
+            return "stock-scripted-aggression-ready\t" + RC::to_utf8_string(trigger->GetPathName());
+        if (operation == "aggro-read")
+        {
+            auto* target = object_field(npc, STR("CombatTarget"));
+            auto* level = field<U::FIntProperty>(npc, STR("Aggro_Level"));
+            if (!level) return "scripted_aggression_fixture_npc_schema";
+            return std::format("stock-scripted-aggression\t{}\t{}", level->GetPropertyValueInContainer(npc),
+                live(target) ? RC::to_utf8_string(target->GetFullName()) : "-");
+        }
+        if (operation != "aggro-ping") return "scripted_aggression_fixture_unknown_action";
+        auto* ping = receiver->GetFunctionByNameInChain(U::FName{STR("Send_GlobalPing_ToActor")});
+        auto* key = field<U::FStrProperty>(ping, STR("Ping_ID"));
+        auto* sending_actor = field<U::FObjectProperty>(ping, STR("SendingActor"));
+        auto* pawn = seat.pawn.Get();
+        if (!key || !sending_actor || !live(pawn) || !pawn->IsA(sending_actor->GetPropertyClass().Get()) ||
+            key->GetSize() != sizeof(U::FString) || key->GetOffset_Internal() != 0 ||
+            !key->HasAnyPropertyFlags(U::CPF_Parm) || sending_actor->GetSize() != sizeof(void*) ||
+            sending_actor->GetOffset_Internal() != 16 || !sending_actor->HasAnyPropertyFlags(U::CPF_Parm) ||
+            ping->GetOuterPrivate() != receiver->GetClassPrivate() || ping->GetNumParms() != 2 ||
+            ping->GetParmsSize() != 24 || ping->GetReturnProperty()) return "scripted_aggression_fixture_ping_schema";
+        alignas(8) std::array<std::byte, 24> args{};
+        key->InitializeValue_InContainer(args.data());
+        key->SetPropertyValueInContainer(args.data(), U::FString{STR("Baron_Agro")});
+        sending_actor->SetObjectPropertyValue(sending_actor->ContainerPtrToValuePtr<void>(args.data()), pawn);
+        receiver->ProcessEvent(ping, args.data());
+        key->DestroyValue_InContainer(args.data());
+        return "stock-scripted-aggression-pinged";
+    }
+
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         if (!stock_board_fixture_enabled() || session::world_package(world) != stock_board_map ||
             !bool_field(pawn, STR("Dead"), false)) return "board_fixture_wrong_stock_world";
-        if (request.action == 212) return stock_trigger_fixture(seat, request.pawn, role);
+        if (request.action == 212)
+            return request.pawn.starts_with("aggro-") ? stock_aggression_fixture(seat, request.pawn) :
+                stock_trigger_fixture(seat, request.pawn, role);
         if ((request.action >= 66 && request.action <= 69) || request.action == 73)
             return stock_simmi_fixture_run(seat, request, role);
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);

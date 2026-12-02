@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace RC::Unreal { class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
+namespace RC::Unreal { class AActor; class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_quest_journal
@@ -114,7 +114,7 @@ namespace silverfish::native_stock_quest_journal
     void arm_dialogue_turnins(RC::Unreal::UWorld* world, RC::Unreal::UObject* card, std::vector<std::string> targets,
         std::vector<DialogueQuest> activations);
     std::string_view settle_dialogue(const session_observation::Snapshot& host, std::uint64_t visit,
-        std::string_view operation, std::string_view activation);
+        std::string_view operation, std::string_view activation, RC::Unreal::AActor* guest);
     std::string_view settle_photo(const session_observation::Snapshot& host, std::uint64_t visit, std::string_view operation,
         std::string_view actor, std::string_view component, std::string_view quest);
 }

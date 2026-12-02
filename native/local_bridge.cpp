@@ -8385,8 +8385,10 @@ namespace
                 native_scope_id(fields[3]) && visit && *visit &&
                 saves::find_live(*host->roster, connection->pawns.front().save, host->scope, fields[6], fields[7]))
             {
-                try { result = journal::settle_dialogue(*connection, *visit, fields[3], fields[4]); }
-                catch (const std::exception&) { result = "stock_dialogue_journal_unavailable"; }
+                const auto member = std::ranges::find(host->roster->guests, fields[7], &observation::RosterMember::pawn_name);
+                if (member != host->roster->guests.end())
+                    try { result = journal::settle_dialogue(*connection, *visit, fields[3], fields[4], member->pawn); }
+                    catch (const std::exception&) { result = "stock_dialogue_journal_unavailable"; }
             }
             std::string reply;
             append_loot_columns(reply, {"native-resident-stock-dialogue-reply", "1", fields[0],

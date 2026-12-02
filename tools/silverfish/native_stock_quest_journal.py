@@ -188,6 +188,8 @@ def _note_frame(notes):
 def _dialogue_outcome(body):
     if isinstance(body, str) and body.startswith("!note|"):
         return _note(body[6:], minimum=2)
+    if isinstance(body, str) and body.startswith("!aggro|"):
+        return len(body[7:]) <= 384 and actor_package(body[7:]) is not None
     if isinstance(body, str) and body.startswith("!step|"):
         fields = body[6:].split("|")
         if len(fields) != 4:
