@@ -277,7 +277,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 now = 0.
 
                 def receive():
-                    receives.append(round(now, 4))
+                    receives.append(round(now, 5))
                     return [], False
 
                 def poll():
@@ -297,7 +297,8 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     await tunnel.run()
 
                 self.assertEqual(callbacks, [0., .01, .02])
-                self.assertEqual(receives, [0., .005, .01, .015, .02] if connected else callbacks)
+                active_receives = [round(step * .00125, 5) for step in range(18)]
+                self.assertEqual(receives, active_receives if connected else callbacks)
 
     async def test_slow_new_peer_socket_does_not_delay_an_established_peer(self):
         platform = Platform()

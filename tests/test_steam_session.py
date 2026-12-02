@@ -371,8 +371,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(stop)
         return api, session, bridge
 
-    async def ready(self, predicate):
-        async with asyncio.timeout(3):
+    async def ready(self, predicate, *, timeout=3):
+        async with asyncio.timeout(timeout):
             while not (value := predicate()):
                 await asyncio.sleep(.02)
         return value
@@ -500,7 +500,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(mailbox.iterdir()), [])
 
     async def test_guest_transport_loss_reopens_catalogue_and_admits_a_fresh_runtime(self):
-        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 3.5))
+        idle_timeout = 3.5
+        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", idle_timeout))
         _, host, _ = await self.start(HOST, native_title=True)
         _, guest, mailbox = await self.start(GUEST, native_title=True)
         identity = link.make_server_identity()
@@ -556,7 +557,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(opened.characters, ((character, "Returning Scout"),))
                 self.assertTrue(server.connected(guest_id))
                 self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
-                await self.ready(lambda: not server.connected(guest_id))
+                await self.ready(lambda: not server.connected(guest_id), timeout=idle_timeout + 1)
                 self.assertEqual(store.status()["revision"], revision)
                 self.assertFalse(authority.stopping)
                 reserved, = store.status()["leases"]
