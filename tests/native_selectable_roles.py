@@ -537,10 +537,12 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         if options.get(COLD_RESTART) is True:
             stage = "cold_guest_session"
             b = await message(shared / "b-host-ready.json")
-            generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
+            before = None
             if (shared / "b-cold-armed.json").is_file():
                 before = await message(shared / "b-cold-reserved.json", timeout=42)
                 assert pid != before["guest_pid"]
+            generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
+            if before is not None:
                 assert tuple(catalogue.characters) == ((before["character"], NAME),), catalogue.characters
                 character = before["character"]
             else:
