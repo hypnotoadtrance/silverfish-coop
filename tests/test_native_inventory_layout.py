@@ -399,7 +399,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         host.queue_guest_save.assert_called_once()
         host.checkpoint_native.assert_not_awaited()
 
-    async def test_guest_sends_edits_in_order_and_flushes_before_leave(self):
+    async def test_guest_retries_a_stale_snapshot_in_order_and_flushes_before_leave(self):
         relay = layout.GuestPersonalActions()
         edits = [layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
                  layout.LayoutInput(SCOPE, 12, MOVE_BACK)]
@@ -409,8 +409,9 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         async def deliver(action, operation, target):
             edit = next(candidate for candidate in edits if candidate.operation(NAMESPACE) == operation)
             self.assertEqual((action, target), (edit.action, edit.target))
-            if edit is edits[0]:
+            if edit is edits[0] and not first_replied.is_set():
                 await first_replied.wait()
+                raise ValueError("game_snapshot_unavailable")
             return meal_receipt(edit) if edit.affects_health else receipt(edit)
 
         client = SimpleNamespace(
@@ -428,9 +429,15 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(relay.last_vitals_use, edits[1].sequence)
         client.gameplay_action.assert_awaited_once_with(layout.ACTION, edits[0].operation(NAMESPACE), edits[0].target)
         first_replied.set()
+        self.assertTrue(await relay.task)
+        self.assertTrue(await relay.poll(client, True))
+        self.assertEqual(list(relay.pending), edits)
+        self.assertGreater(relay.next_retry, time.monotonic())
+        relay.next_retry = 0.0
         await relay.flush(client)
-        self.assertEqual([call.args[1] for call in client.gameplay_action.await_args_list],
-                         [edit.operation(NAMESPACE) for edit in edits])
+        sent = client.gameplay_action.await_args_list
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual([call.args[1] for call in sent[1:]], [edit.operation(NAMESPACE) for edit in edits])
         self.assertFalse(relay.pending)
         self.assertFalse(relay.can_project_health({"sequence": 24}))
         self.assertTrue(relay.can_project_health({"sequence": 25}))

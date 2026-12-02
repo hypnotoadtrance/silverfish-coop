@@ -35,7 +35,8 @@ _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
 ACCEPTED = {"applied", "already-applied"}
 _RETRYABLE = {
-    "game_connection_unavailable", "native_actions_busy", "guest_not_active",
+    # The host rejects an outdated queue snapshot before any stock mutation.
+    "game_snapshot_unavailable", "game_connection_unavailable", "native_actions_busy", "guest_not_active",
     "native_inventory_layout_host_unavailable", "native_inventory_layout_owner_unavailable",
     "native_inventory_layout_owner", "native_inventory_layout_reply_unavailable",
     "native_guest_save_scope_changed",

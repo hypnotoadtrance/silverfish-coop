@@ -1445,10 +1445,16 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     retained = stock_reload_rows(await engine.bridge.capture_guest_inventory(*visit))
     assert int(RELOAD_ROUNDS.search(retained[weapon_guid][2])[1]) == rounds
     assert int(RELOAD_ROUNDS.search(retained[reserve_guid][2])[1]) == 9
-    runtime.write_json(shared / "b-stock-local-reload-before-relay.json",
-                       {**identity, "host_loaded": rounds, "host_reserve": 9})
-    evidence = await message(shared / "a-stock-reload-applied.json", match, timeout=14)
+    prefix = f"{identity['session']}@{identity['visit']}@"
+    with stale_first_queue_snapshot(host, character, native_resident_combat.RELOAD,
+                                    lambda target: target.startswith(prefix)
+                                    and target.split("@", 3)[-1].startswith(f"{weapon_guid}|")) as attempts:
+        runtime.write_json(shared / "b-stock-local-reload-before-relay.json",
+                           {**identity, "host_loaded": rounds, "host_reserve": 9})
+        evidence = await message(shared / "a-stock-reload-applied.json", match, timeout=14)
+    retry_operation = retry_after_stale_snapshot(attempts)
     assert evidence["guest_reloaded_before_send"] is True
+    assert evidence["result"]["proof"]["operation_id"] == retry_operation
     body = await engine.bridge.capture_guest_inventory(
         host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     rows = [row.split(b"\t", 5) for row in body.splitlines() if row.startswith(b"item\t")]
@@ -1467,7 +1473,8 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
                            "the host's stock observer reload pose", timeout=5)
     assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == initial
     runtime.write_json(shared / "b-stock-reload-proof.json",
-                       {**evidence, "verified": True, "checkpoint_unchanged": True, "observer_cycle": cycle})
+                       {**evidence, "verified": True, "checkpoint_unchanged": True, "observer_cycle": cycle,
+                        "retried_snapshot_refusal": retry_operation})
 
 
 RELOAD_ROUNDS = re.compile(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b")
@@ -2287,19 +2294,15 @@ async def prove_guest_quick_slot(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-quick-slot-applied.json", {**identity, "local": local, "host_receipt": canonical})
 
 
-async def prove_host_quick_slot(shared, fixture, engine, host, identity, character, pawn, checkpoint):
-    before = fingerprint(engine.profile, engine.session_directory)
-    revision = checkpoint(engine)["revision"]
-    guid = uuid.uuid4().hex.upper()
-    arguments = quick_slot_arguments(host, character, pawn, guid)
-    quick_slot_row(await fixture.action(15, arguments), guid, selected=False)
+@contextmanager
+def stale_first_queue_snapshot(host, character, action, matches_target):
     attempts = []
     put = host.native_requests.put_nowait
 
     def queue(entry):
         request = entry.request
-        if (request["action"] == native_guest_weapon.SELECT_EQUIPMENT
-                and request["target"] == f"{identity['visit']}@{guid}" and entry.identity[1] == character):
+        if (request["action"] == action and entry.identity[1] == character
+                and matches_target(request["target"])):
             if not attempts:
                 # Exercise the real queue refusal before it reaches the game thread.
                 entry = replace(entry, visit=(*entry.visit[:-1], "previous host pawn"))
@@ -2308,22 +2311,40 @@ async def prove_host_quick_slot(shared, fixture, engine, host, identity, charact
         put(entry)
 
     with patch.object(host.native_requests, "put_nowait", queue):
+        yield attempts
+
+
+def retry_after_stale_snapshot(attempts):
+    assert len(attempts) >= 2, "The original stock operation was not retried"
+    first, *retries = attempts
+    assert first.response.result() == {"ok": False, "error": "game_snapshot_unavailable"}
+    assert any(retry.request == first.request and retry.response.done() and not retry.response.cancelled()
+               and retry.response.result().get("ok") for retry in retries), retries
+    return first.request["operation_id"]
+
+
+async def prove_host_quick_slot(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    guid = uuid.uuid4().hex.upper()
+    arguments = quick_slot_arguments(host, character, pawn, guid)
+    quick_slot_row(await fixture.action(15, arguments), guid, selected=False)
+    target = f"{identity['visit']}@{guid}"
+    with stale_first_queue_snapshot(host, character, native_guest_weapon.SELECT_EQUIPMENT,
+                                    lambda received: received == target) as attempts:
         runtime.write_json(shared / "b-stock-quick-slot-stage.json", {**identity, "guid": guid, "host_pawn": pawn})
         if os.environ.get(STOCK_INVENTORY_FLAG) == "1":
             await prove_host_inventory(shared, engine, host, identity, character, pawn, guid)
         result = await message(shared / "a-stock-quick-slot-applied.json", lambda row: quick_slot_match(identity, row),
                                timeout=23)
-    first, *retries = attempts
-    assert first.response.result() == {"ok": False, "error": "game_snapshot_unavailable"}
-    assert any(retry.response.done() and not retry.response.cancelled() and retry.response.result().get("ok")
-               for retry in retries), retries
+    retry_operation = retry_after_stale_snapshot(attempts)
     canonical = quick_slot_row(await fixture.action(17, arguments), guid)
     canonical["payload_sha256"] = await quick_slot_canonical(engine, host, character, pawn, guid, OBSERVATORY)
     assert canonical["guid"] == result["local"]["guid"]
     assert fingerprint(engine.profile, engine.session_directory) == before and checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / QUICK_SLOT_RECEIPT, {**identity, "verified": True, "pid": engine.pid,
         "guest": result["local"], "host": canonical, "no_save_writes": True,
-        "retried_snapshot_refusal": first.request["operation_id"]})
+        "retried_snapshot_refusal": retry_operation})
 
 
 def rounds_after_jammer(shared):
