@@ -267,6 +267,21 @@ namespace silverfish::stock_door_fixture
             if constexpr (!dispatch) result = "stock_focus_matched";
             else
             {
+                if constexpr (!host)
+                {
+                    if (flag == "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF" &&
+                        knob->GetOuterPrivate()->GetClassPrivate()->GetPathName() ==
+                            STR("/Game/Assets/StaticMeshes/Doors/DoorLatch_BP.DoorLatch_BP_C"))
+                    {
+                        const auto power_seat = resident_power_seat(pawn);
+                        if (!silverfish::native_stock_power::capture_press(power_seat, knob).has_value())
+                        {
+                            restore.set(camera, saved);
+                            pawn->ProcessEvent(trace, nullptr);
+                            return "stock_power_fixture_latch_press_not_captured";
+                        }
+                    }
+                }
                 const auto before = resident_sequence;
                 factory.dispatch(pawn, action, binding.started, true
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING

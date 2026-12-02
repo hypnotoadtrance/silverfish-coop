@@ -1033,11 +1033,19 @@ namespace silverfish::native_stock_power
         const auto* kind = profile(actor);
         if (!kind || !native_stock_door::qualified_seat(seat)) return {};
         const auto device = qualify(seat, actor, kind);
-        if (!device || !device->hit || (hit != device->hit && hit != device->mesh) ||
-            !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
+        if (!device || !device->hit || (hit != device->hit && hit != device->mesh)) return {};
         const auto current = state(*device);
+        if (kind->kind == Kind::door_latch)
+        {
+            // The latch's stock focus is its knob. Its placed root can be
+            // farther away and does not constrain the stock interaction.
+            if (hit != device->hit || !flag(seat.pawn, STR("CanInteract")) ||
+                object(seat.pawn, STR("InteractionTarget_Component")) != hit ||
+                !latch_can_toggle(*device)) return {};
+            return !current.powered;
+        }
+        if (!native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
         if (kind->kind == Kind::generator && current.powered) return {};
-        if (kind->kind == Kind::door_latch && !latch_can_toggle(*device)) return {};
         if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
         if (kind->flame() && kind->kind != Kind::gas_lamp)
             return current.powered ? std::optional{false} : std::nullopt;
