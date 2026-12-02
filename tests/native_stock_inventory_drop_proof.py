@@ -20,6 +20,15 @@ class DropCase:
     class_path: str
     quantity: int
     rounds: int
+    remainder: int = 0
+
+    @property
+    def seed_quantity(self):
+        return self.rounds + self.remainder
+
+    @property
+    def stackable(self):
+        return self.kind.startswith("ammo")
 
     @property
     def claimant(self):
@@ -29,6 +38,8 @@ class DropCase:
 CASES = (
     DropCase("rifle", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
     DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9),
+    DropCase("ammo-split-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
+    DropCase("ammo-split-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
     DropCase("rifle-quick", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
     DropCase("head", "b", "/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C", 1, 0),
     DropCase("body", "a", "/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C", 1, 0),
@@ -148,16 +159,18 @@ async def _retired(fixture, actor):
         raise AssertionError(f"The claimed stock drop remained visible: {actor}") from error
 
 
-def _drop_delta(before, after, guid, rounds):
-    assert before.get(guid) == rounds, (before, guid, rounds)
-    assert after == {key: value for key, value in before.items() if key != guid}, (before, after, guid)
+def _drop_delta(before, after, guid, case):
+    assert before.get(guid) == case.seed_quantity, (before, guid, case.seed_quantity)
+    expected = ({**before, guid: case.remainder} if case.remainder
+                else {key: value for key, value in before.items() if key != guid})
+    assert after == expected, (before, after, guid)
 
 
 def _pickup_delta(before, after, receipt, case):
     guid = receipt["inventory_guid"]
     assert valid_guid(guid), receipt
     if receipt["merged"]:
-        assert case.kind == "ammo" and guid in before
+        assert case.stackable and guid in before
         expected = {**before, guid: before[guid] + case.rounds}
     else:
         assert guid == receipt["guid"] and guid not in before, receipt
@@ -185,9 +198,9 @@ async def _origin(shared, identity, fixture, worker, case, seed, before):
     await _menu(fixture, "open")
     try:
         guid, actor, *position = await _action(fixture, 117, f"{case.kind}|{seed}", "stock-drop-pressed")
-        assert guid == seed
+        assert valid_guid(guid) and (guid != seed if case.remainder else guid == seed), (guid, seed)
         birth = _position(position)
-        _drop_delta(before, await _inventory(fixture, case), seed, case.rounds)
+        _drop_delta(before, await _inventory(fixture, case), seed, case)
     finally:
         await _menu(fixture, "close")
     settled = await _settled_world(fixture, actor, birth)
@@ -217,7 +230,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
     except TimeoutError as error:
         raise AssertionError(f"Drop {drop_id} projected at {local_position}, expected {published['settled']}") from error
     approaches = []
-    check_approaches = case.kind != "ammo"
+    check_approaches = not case.stackable
     try:
         for candidate in range(4 if check_approaches else 1):
             approach = f"nearby-{candidate}" if check_approaches else "local"
@@ -238,7 +251,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
             break
         else:
             raise AssertionError(f"Drop {drop_id} ({actor}) absent from Nearby at floor-checked approaches {approaches!r}")
-        assert valid_guid(guid) and (case.kind != "ammo" or int(shown) == case.quantity), (guid, shown)
+        assert valid_guid(guid) and (not case.stackable or int(shown) == case.quantity), (guid, shown)
         assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
                nearby_rounds=int(shown), world_position=local_position, approaches=approaches)
@@ -298,7 +311,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
     await _action(fixture, 119, "local|campfire", "stock-drop-positioned")
     guest_position = _position(await _action(fixture, 119, f"{pawn}|campfire", "stock-drop-positioned"))
     seeded = await _inventory(fixture, case, origin, seed=seed)
-    assert seeded.get(seed) == case.rounds, seeded
+    assert seeded.get(seed) == case.seed_quantity, seeded
     receiver = await _inventory(fixture, case, recipient)
     _write(shared, identity, case, "stage", guid=seed, owner_before=seeded, claimant_before=receiver,
            guest_position=guest_position)
@@ -308,18 +321,19 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         if case.owner == "b":
             origin_job = tasks.create_task(_origin(shared, identity, fixture, host, case, seed, seeded))
         born = await _read(shared, identity, case, "born")
-        assert born["guid"] == seed, born
-        published = await _receipt(host, PUBLISHED, case, owner, seed)
+        dropped = born["guid"]
+        assert valid_guid(dropped) and (dropped != seed if case.remainder else dropped == seed), born
+        published = await _receipt(host, PUBLISHED, case, owner, dropped)
         assert published["actor"] == born["actor"] and math.dist(published["location"], born["birth"]) <= 8, (
             published, born,
         )
-        _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case.rounds)
+        _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
 
         if case.claimant == "b":
             claim_job = tasks.create_task(_claim(shared, identity, fixture, host, case, receiver))
         pressed = await _read(shared, identity, case, "pressed")
-        claim = await _receipt(host, CLAIMED, case, owner, seed)
+        claim = await _receipt(host, CLAIMED, case, owner, dropped)
         assert (claim["drop_id"], claim["claimed_by"]) == (published["drop_id"], claimant), claim
         assert pressed["drop_id"] == claim["drop_id"], pressed
         _write(shared, identity, case, "claim", **{key: value for key, value in claim.items() if key not in identity})
@@ -333,8 +347,8 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         assert reclaimed["verified"] and reclaimed["backpack"] == final, reclaimed
         assert (await _read(shared, identity, case, "guest-proof"))["verified"]
         no_save(engine, checkpoint, revision, before)
-        assert await _receipt(host, PUBLISHED, case, owner, seed) == published
-        assert await _receipt(host, CLAIMED, case, owner, seed) == claim
+        assert await _receipt(host, PUBLISHED, case, owner, dropped) == published
+        assert await _receipt(host, CLAIMED, case, owner, dropped) == claim
         _write(shared, identity, case, "host-proof", verified=True, birth=born, published=published,
                nearby=pressed, claim=claim, backpack=final, checkpoint_unchanged=True)
 

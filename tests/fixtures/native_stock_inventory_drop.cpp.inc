@@ -21,12 +21,15 @@ namespace
         const U::TCHAR *klass, *asset;
         int rounds;
         int slot{-1}; // Stock equipment array, followed by head and body.
+        int split_units{};
     };
 
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
         if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
+        if (name == "ammo-split-guest" || name == "ammo-split-host")
+            return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units, -1, 3};
         if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 0};
         if (name == "utility") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C"),
             STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight"), 0, 5};
@@ -202,6 +205,41 @@ namespace
         return "stock_drop_waiting_inventory_view";
     }
 
+    std::optional<MerchantGuid> stock_drop_split_to_floor(const MerchantMenu& menu, U::UObject* card,
+        const MerchantItems& items, const MerchantGuid& original, int amount)
+    {
+        auto* confirm = stock_merchant_method(menu.manager, STR("FinalSplitStack"), 1, 4);
+        auto* units = field<U::FIntProperty>(confirm, STR("AmountToTake"));
+        auto* insert = stock_merchant_method(menu.manager, STR("InsertItem"), 2, 12);
+        if (!insert) insert = stock_merchant_method(menu.manager, STR("InsertItem"), 2, 16);
+        auto* widget = field<U::FObjectProperty>(insert, STR("InventoryWidget"));
+        auto* index = field<U::FIntProperty>(insert, STR("Index"));
+        auto* held = field<U::FStructProperty>(menu.manager, STR("HeldItem"));
+        if (!units || units->GetOffset_Internal() || !widget || widget->GetOffset_Internal() ||
+            !widget->GetPropertyClass().Get() || !menu.panel->IsA(widget->GetPropertyClass().Get()) ||
+            !index || index->GetOffset_Internal() != 8 || !held || held->GetStruct().Get() != items.row ||
+            !stock_drop_context(menu, card, STR("ActionSplitStack"))) return {};
+
+        auto* popup = object_field(menu.manager, STR("SplitStackPopup"));
+        auto* choose = stock_merchant_method(popup, STR("SetCount"), 1, 4);
+        auto* input = field<U::FIntProperty>(choose, STR("Count"));
+        auto* selected = field<U::FIntProperty>(popup, STR("Count"));
+        if (!exact(popup, STR("/Game/Classes/GUI/New/Components/SplitStackPopup.SplitStackPopup_C")) ||
+            object_field(popup, STR("ItemCard")) != card || !bool_field(menu.manager, STR("IsSplittingStack"), true) ||
+            !selected || !input || input->GetOffset_Internal()) return {};
+        std::int32_t quantity = amount;
+        popup->ProcessEvent(choose, &quantity);
+        if (selected->GetPropertyValueInContainer(popup) != quantity) return {};
+        menu.manager->ProcessEvent(confirm, &quantity);
+        const auto* row = held->ContainerPtrToValuePtr<void>(menu.manager);
+        const auto portion = items.identity(row);
+        if (!bool_field(menu.manager, STR("HoldingItem"), true) || portion == MerchantGuid{} || portion == original ||
+            items.rounds->GetPropertyValueInContainer(row) != quantity) return {};
+        struct { U::UObject* panel; std::int32_t position; } target{menu.panel, -1};
+        menu.manager->ProcessEvent(insert, &target);
+        return bool_field(menu.manager, STR("HoldingItem"), false) ? std::optional{portion} : std::nullopt;
+    }
+
     std::string stock_drop_press(const MerchantMenu& menu, U::UObject* save, const MerchantItems& items,
         const StockDropKind& kind, const MerchantGuid& guid)
     {
@@ -228,9 +266,16 @@ namespace
             return "stock_drop_waiting_backpack_card";
         std::vector<U::FWeakObjectPtr> before;
         for (int index = 0; index < original.size(); ++index) before.emplace_back(original.at(index));
-        if (!stock_drop_context(menu, card, STR("ActionDrop"))) return "stock_drop_fixture_context_drop_unverified";
+        auto dropped = guid;
+        if (kind.split_units)
+        {
+            const auto portion = stock_drop_split_to_floor(menu, card, items, guid, kind.split_units);
+            if (!portion) return "stock_drop_fixture_split_drag_unverified";
+            dropped = *portion;
+        }
+        else if (!stock_drop_context(menu, card, STR("ActionDrop"))) return "stock_drop_fixture_context_drop_unverified";
         const auto inventory = stock_drop_inventory(save, kind, items);
-        if (!inventory || inventory->find(stock_merchant_identity(guid)) != inventory->npos)
+        if (!inventory || inventory->find(stock_merchant_identity(dropped)) != inventory->npos)
             return "stock_drop_fixture_debit_unverified";
         ObjectArray after(menu.screen, STR("FloorActors"));
         if (after.size() < 1 || after.size() > stock_merchant_row_limit) return "stock_drop_fixture_floor_unavailable";
@@ -245,10 +290,10 @@ namespace
         }
         if (!born) return "stock_drop_fixture_stock_birth_unavailable";
         auto* ammo = field<U::FIntProperty>(born, STR("Ammo"));
-        if (!ammo || ammo->GetPropertyValueInContainer(born) != kind.rounds)
+        if (!ammo || ammo->GetPropertyValueInContainer(born) != (kind.split_units ? kind.split_units : kind.rounds))
             return "stock_drop_fixture_birth_ammo_mismatch";
         const auto position = static_cast<U::AActor*>(born)->K2_GetActorLocation();
-        return std::format("stock-drop-pressed\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", stock_merchant_identity(guid),
+        return std::format("stock-drop-pressed\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", stock_merchant_identity(dropped),
             RC::to_utf8_string(born->GetFullName()), position.X(), position.Y(), position.Z());
     }
 

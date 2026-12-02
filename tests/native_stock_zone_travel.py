@@ -4380,6 +4380,8 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
         tag, columns = "stock-npc-barter-reputation-restored", 2
     if action == 79 and "|seed-player|" in key:
         tag, columns = "stock-npc-barter-guest-seeded", 2
+    if action == 82 and key.endswith("|baseline"):
+        tag, columns = "stock-npc-barter-baseline", 1
     if action == 83 and key.endswith("|close"):
         tag, columns, timeout = "stock-npc-barter-closed", 2, 8
     if action == 83 and key.endswith("|busy"):
@@ -4589,6 +4591,9 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
             finally:
                 closed = await await_npc_fixture(fixture, 83, f"{key}|close")
                 assert closed[1] == "closed", closed
+            # The host's own stock menu can compact empty slots from prior drops.
+            # Read the exact backpack after that menu closes and before the guest trades.
+            await await_npc_fixture(fixture, 82, f"{key}|baseline")
             assert revision == checkpoint(engine)["revision"]
             runtime.write_json(shared / "b-stock-npc-barter-released.json", staging)
             confirmed = await message(shared / "a-stock-npc-barter-confirmed.json", match, timeout=20)

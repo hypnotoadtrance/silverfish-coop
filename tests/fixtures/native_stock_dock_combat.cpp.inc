@@ -1098,17 +1098,44 @@ namespace
                      !live(object_field(worker, STR("Controller"))))
                   : (!watch.current() || watch.guest.Get() != peer || watch.worker.Get() != worker))
             return "dock_fixture_worker_or_watch_busy";
+        CrateFixtureFloor floor;
+        if (!floor.qualified()) return "dock_fixture_floor_schema_unavailable";
+        const auto capsule_height = [](U::AActor* actor) -> std::optional<float> {
+            auto* capsule = object_field(actor, STR("CapsuleComponent"));
+            melee_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+            auto* result = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+            if (!result) return {};
+            height.invoke(capsule);
+            const auto half = result->GetPropertyValueInContainer(height.data.data());
+            return std::isfinite(half) && half >= 20.f && half <= 150.f ? std::optional{half} : std::nullopt;
+        };
+        const auto half_height = capsule_height(peer);
+        if (!half_height) return "dock_fixture_capsule_unavailable";
+        const auto half = *half_height;
         const auto host_point = pawn->K2_GetActorLocation();
         if (std::hypot(host_point.X() - location.X(), host_point.Y() - location.Y()) < 1500.)
-            return "dock_fixture_host_too_close";
-        auto* capsule = object_field(peer, STR("CapsuleComponent"));
-        melee_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
-        auto* half_size = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
-        CrateFixtureFloor floor;
-        if (!half_size || !floor.qualified()) return "dock_fixture_floor_schema_unavailable";
-        height.invoke(capsule);
-        const auto half = half_size->GetPropertyValueInContainer(height.data.data());
-        if (!std::isfinite(half) || half < 20.f || half > 150.f) return "dock_fixture_capsule_unavailable";
+        {
+            if (!stage) return "dock_fixture_host_too_close";
+            const auto host_height = capsule_height(pawn);
+            if (!host_height) return "dock_fixture_host_capsule_unavailable";
+            const auto rotation = pawn->K2_GetActorRotation();
+            bool positioned = false;
+            for (unsigned index = 0; index < 12; ++index)
+            {
+                const auto angle = static_cast<double>(index) * std::numbers::pi / 6.;
+                const auto x = location.X() + 1900. * std::cos(angle), y = location.Y() + 1900. * std::sin(angle);
+                const auto z = floor.ground(pawn, peer, worker, x, y, location.Z() + 350., location.Z() - 400.);
+                if (!z || !pawn->K2_TeleportTo({x, y, *z + *host_height + 3.}, rotation)) continue;
+                const auto actual = pawn->K2_GetActorLocation();
+                if (std::hypot(actual.X() - location.X(), actual.Y() - location.Y()) >= 1500.)
+                {
+                    positioned = true;
+                    break;
+                }
+                if (!pawn->K2_TeleportTo(host_point, rotation)) return "dock_fixture_host_pose_restore_failed";
+            }
+            if (!positioned) return "dock_fixture_host_too_close";
+        }
         const auto old = peer->K2_GetActorLocation();
         const auto rotation = peer->K2_GetActorRotation();
         for (unsigned index = 0; index < 12; ++index)

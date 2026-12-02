@@ -567,9 +567,18 @@ namespace
             if (!guest || !pack) return "stock_npc_barter_host_pack_unavailable";
             if (request.action == 82)
             {
-                if (witness.detached.Get() != detached || witness.source == MerchantGuid{} || *pack != witness.host_pack ||
-                    !witness.reputation_staged || flags.read(stock_barter_loner_rep()) != stock_barter_approved_reputation)
-                    return "stock_npc_barter_host_state_changed";
+                if (witness.detached.Get() != detached) return "stock_npc_barter_host_save_changed";
+                if (argument == "baseline")
+                {
+                    if (ObjectArray(controller, STR("MenuStack")).size() != 0 || witness.source == MerchantGuid{} ||
+                        !witness.reputation_staged) return "stock_npc_barter_host_baseline_unqualified";
+                    witness.host_pack = *pack;
+                    return "stock-npc-barter-baseline";
+                }
+                if (witness.source == MerchantGuid{}) return "stock_npc_barter_host_source_missing";
+                if (*pack != witness.host_pack) return "stock_npc_barter_host_backpack_changed";
+                if (!witness.reputation_staged || flags.read(stock_barter_loner_rep()) != stock_barter_approved_reputation)
+                    return "stock_npc_barter_host_reputation_changed";
                 const auto stock = stock_barter_row(items, trader, STR("Inventory"), witness.source);
                 const auto kept = stock_barter_row(items, detached, STR("PlayerBackpack"), witness.guest_source);
                 const auto sold = stock_barter_row(items, trader, STR("Inventory"), {}, witness.source);
