@@ -2974,6 +2974,10 @@ def dialogue_reputation(status):
     values = dict(entry.split(":", 1) for entry in status[0].split(",") if entry != "-")
     return int(values.get(DIALOGUE_REPUTATION, 0))
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
+MISSION_DOCUMENTS = {
+    "mission-document": ("QPO_Data_01", "/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"),
+    "mission-document-mounted": ("SFCoop_MountedMissionDocument", MOUNTED_JOURNAL_TABLE),
+}
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
 WALL_TAPE_QUEST = "QPO_WallTape"
 WALL_TAPE_FLAG = "WallTapeFixture_Flag"
@@ -4136,9 +4140,41 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
                   lambda row: quick_slot_match(identity, row) and row.get("verified") is True, timeout=12)
 
 
+async def prove_guest_mission_documents(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    reports = {}
+    send = client.gameplay_action
+
+    async def observe_report(action, operation, target, *args, **kwargs):
+        result = await send(action, operation, target, *args, **kwargs)
+        if action == native_stock_quest_journal.DIALOGUE:
+            body = target.split("@", 3)[-1]
+            reports.setdefault(body.split("|", 1)[0], []).append((operation, target, result))
+        return result
+
+    with patch.object(client, "gameplay_action", new=observe_report):
+        for action, (quest, _) in MISSION_DOCUMENTS.items():
+            for before in (0, 1):
+                reply = await fixture.action(68, action)
+                assert reply.decode("ascii").split("\t") == ["stock-mission-document", quest, str(before), "1"], reply
+        proof = await message(shared / "b-stock-mission-documents.json", match, timeout=15)
+        for quest, _ in MISSION_DOCUMENTS.values():
+            await verify_guest_quest_row(client, quest, proof["rows"][quest])
+            await wait_for(lambda: reports.get(quest), f"the report for {quest}", timeout=9)
+    for quest, table in MISSION_DOCUMENTS.values():
+        (operation, target, reply), = reports.pop(quest)
+        assert target.endswith(f"@{quest}|{table}|1"), target
+        assert reply[native_stock_quest_journal.DIALOGUE_RESULT]["status"] == "applied", reply
+        replay = await send(native_stock_quest_journal.DIALOGUE, operation, target)
+        assert replay[native_stock_quest_journal.DIALOGUE_RESULT]["status"] == "already-applied", replay
+    assert not reports, reports
+    runtime.write_json(shared / "a-stock-mission-documents.json", {**identity, "verified": True, "replayed": True})
+
+
 async def prove_guest_simmi(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     await message(shared / "b-stock-simmi-ready.json", match, timeout=12)
+    await prove_guest_mission_documents(shared, fixture, client, identity)
     async def interact():
         async with asyncio.timeout(8):
             while (opened := await fixture.action(67)) in BOARD_INTERACT_RETRY:
@@ -4348,6 +4384,25 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     tag, x, y, z, before_xp, after_xp = approach.split("\t")
     assert tag == "stock-simmi-approach" and int(after_xp) == max(int(before_xp), 3), approach
     runtime.write_json(shared / "b-stock-simmi-ready.json", {**identity, "approach": [x, y, z]})
+    def mission_rows():
+        frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
+        if not frame:
+            return None
+        rows = {}
+        for quest, table in MISSION_DOCUMENTS.values():
+            progress = frame["rows"].get(quest)
+            source = frame.get("templates", {}).get(quest)
+            if not progress or progress[0] != 1 or (source and source != table):
+                return None
+            rows[quest] = "|".join((quest, *map(str, progress), *([source] if source else [])))
+        return rows
+
+    documents = await wait_for(mission_rows, "stock and mounted document assignments in the host journal", timeout=18)
+    source = MISSION_DOCUMENTS["mission-document-mounted"][1]
+    assert documents[MISSION_DOCUMENTS["mission-document-mounted"][0]].endswith("|" + source), documents
+    runtime.write_json(shared / "b-stock-mission-documents.json", {**identity, "rows": documents})
+    await message(shared / "a-stock-mission-documents.json", match, timeout=18)
+    assert baseline == checkpoint(engine)["revision"]
     quests = {MOUNTED_JOURNAL_QUEST: [1, 2], MOUNTED_JOURNAL_FOLLOWUP: [1, 2]}
 
     def table_quests():

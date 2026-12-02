@@ -404,6 +404,9 @@ namespace
             const U::FName dialogue_key{dialogue_start_name, U::FNAME_Add};
             table->AddRow(dialogue_key, companion_row, schema);
             if (!table->FindRowUnchecked(dialogue_key)) return "stock_mounted_journal_dialogue_start_unavailable";
+            const U::FName document_key{STR("SFCoop_MountedMissionDocument"), U::FNAME_Add};
+            table->AddRow(document_key, companion_row, schema);
+            if (!table->FindRowUnchecked(document_key)) return "stock_mounted_journal_document_unavailable";
             cash->SetPropertyValueInContainer(companion_row, 137);
             xp->SetPropertyValueInContainer(companion_row, 2);
             U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));

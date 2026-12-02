@@ -480,6 +480,60 @@ namespace
         return {};
     }
 
+    std::string stock_mission_document(const Seat& seat, bool mounted)
+    {
+        constexpr auto path = STR("/Game/Classes/Items/Key_Items/MissionDoc_Data_01.MissionDoc_Data_01_C");
+        constexpr auto use = STR("/Game/Classes/Items/Key_Items/MissionDoc_Master.MissionDoc_Master_C:Use_Item_Primary");
+        const std::string_view id = mounted ? "SFCoop_MountedMissionDocument" : "QPO_Data_01";
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* type = load_simmi_script_class(path);
+        auto* save = object_field(pawn, STR("Save"));
+        if (!type || !live(pawn) || !live(save)) return "mission_document_fixture_unavailable";
+        const int before = silverfish::native_stock_quest_journal::active_step(save, id).value_or(0);
+        auto* document = stock_weather_spawn(world, pawn, type, pawn->K2_GetActorLocation(), 1, [](U::AActor*) { return true; });
+        if (!document) return "mission_document_fixture_spawn_unavailable";
+        const auto destroy = [](U::AActor* actor) { if (live(actor)) actor->K2_DestroyActor(); };
+        const std::unique_ptr<U::AActor, decltype(destroy)> cleanup(document, destroy);
+        auto* property = field<U::FStructProperty>(document, STR("QuestID"));
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* table_field = field<U::FObjectProperty>(handle, STR("DataTable"));
+        auto* row = field<U::FNameProperty>(handle, STR("RowName"));
+        const U::FName key{RC::to_wstring(id).c_str(), U::FNAME_Find};
+        auto* read = find<U::UFunction>(use);
+        auto* held = field<U::FBoolProperty>(read, STR("Held"));
+        auto* variance = field<U::FDoubleProperty>(read, STR("VarianceScaler"));
+        if (!property || !handle || property->GetStruct().Get() != handle || !table_field || !row || key.IsNone() ||
+            !read || read->GetNumParms() != 2 || read->GetParmsSize() != 16 || read->GetReturnProperty() ||
+            read->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            !held || held->GetOffset_Internal() != 0 || !held->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !variance || variance->GetOffset_Internal() != 8 || !variance->HasAnyPropertyFlags(U::CPF_Parm))
+            return "mission_document_fixture_schema_unavailable";
+        auto* value = property->ContainerPtrToValuePtr<void>(document);
+        auto* table = mounted ? find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"))
+            : table_field->GetObjectPropertyValue(table_field->ContainerPtrToValuePtr<void>(value));
+        if (!exact(table, STR("/Script/Engine.DataTable")) ||
+            !silverfish::native_stock_quest_journal::loaded_template(find<U::UScriptStruct>(stock_board_quest_schema), id,
+                RC::to_utf8_string(table->GetPathName())) || (!mounted && row->GetPropertyValueInContainer(value) != key))
+            return "mission_document_fixture_template_unavailable";
+        if (mounted)
+        {
+            table_field->SetObjectPropertyValue(table_field->ContainerPtrToValuePtr<void>(value), table);
+            row->SetPropertyValueInContainer(value, key);
+        }
+        alignas(8) std::array<std::byte, 16> args{};
+        variance->SetPropertyValueInContainer(args.data(), 1.0);
+        held->SetPropertyValueInContainer(args.data(), true);
+        document->ProcessEvent(read, args.data());
+        if (live(document))
+        {
+            held->SetPropertyValueInContainer(args.data(), false);
+            document->ProcessEvent(read, args.data());
+        }
+        const int after = silverfish::native_stock_quest_journal::active_step(save, id).value_or(0);
+        return std::format("stock-mission-document\t{}\t{}\t{}", id, before, after);
+    }
+
     std::string stock_simmi_quest_response(const Seat& seat, U::UObject* response, U::UObject* menu, bool redeem)
     {
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
@@ -695,6 +749,8 @@ namespace
 
     std::string stock_simmi_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
+        if (request.action == 68 && (request.pawn == "mission-document" || request.pawn == "mission-document-mounted"))
+            return stock_mission_document(seat, request.pawn == "mission-document-mounted");
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* simmi = find<U::AActor>(stock_simmi_path);
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_simmi_board);
