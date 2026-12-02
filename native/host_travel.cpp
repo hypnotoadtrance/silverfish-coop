@@ -349,7 +349,7 @@ namespace
     };
 
     std::optional<EntranceAnchor> visible_entrance(U::UWorld* world, std::string_view tag, std::string_view& diagnostic,
-        std::string_view door_name = {})
+        std::string_view door_name = {}, bool discover_door = false)
     {
         const auto unavailable = [&](std::string_view reason) -> std::optional<EntranceAnchor> {
             diagnostic = reason;
@@ -372,7 +372,7 @@ namespace
         U::AActor* marker{};
         U::AActor* door{};
         U::UObject* component{};
-        if (door_name.empty())
+        if (door_name.empty() && !discover_door)
         {
             bool duplicate{};
             U::FUObjectHashTables::Get().ForEachObjectOfClass(marker_type, [&](U::UObjectBase* base) {
@@ -394,20 +394,44 @@ namespace
             auto* component_type = loaded<U::UClass>(child_type_cache, STR("/Script/Engine.ChildActorComponent"));
             auto* door_type = loaded<U::UClass>(door_type_cache,
                 STR("/Game/Classes/Actors/Dungeon_TransitionDoor_BP.Dungeon_TransitionDoor_BP_C"));
-            const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(door_name);
-            door = U::Cast<U::AActor>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path.c_str(), false, true));
-            if (!component_type || !door_type || !live(door) || door->GetClassPrivate() != door_type ||
-                !door->HasAnyFlags(U::RF_WasLoaded) || !silverfish::native_zone::visible_actor_level(door, world) ||
-                door->GetOuterPrivate() != object_property(world, STR("PersistentLevel")))
-                return unavailable("arrival-door-unavailable");
-            component = object_property(door, STR("LevelExit_Spawn_BP"));
-            if (!live(component) || component->GetClassPrivate() != component_type || component->GetOuterPrivate() != door ||
-                object_result(component, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != door)
-                return unavailable("arrival-door-unavailable");
-            marker = U::Cast<U::AActor>(object_property(component, STR("ChildActor")));
-            if (!live(marker) || marker->GetClassPrivate() != marker_type || marker->GetLevel() != door->GetLevel() ||
-                !matches_tag(marker))
-                return unavailable("arrival-door-unavailable");
+            if (!component_type || !door_type) return unavailable("arrival-door-unavailable");
+            const auto find_marker = [&](U::AActor* candidate) {
+                if (!live(candidate) || !candidate->HasAnyFlags(U::RF_WasLoaded) ||
+                    !silverfish::native_zone::visible_actor_level(candidate, world)) return;
+                auto* owned = object_property(candidate, STR("LevelExit_Spawn_BP"));
+                auto* child = U::Cast<U::AActor>(object_property(owned, STR("ChildActor")));
+                if (!live(owned) || owned->GetClassPrivate() != component_type || owned->GetOuterPrivate() != candidate ||
+                    object_result(owned, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != candidate ||
+                    !live(child) || child->GetClassPrivate() != marker_type || child->GetLevel() != candidate->GetLevel() ||
+                    !matches_tag(child)) return;
+                door = candidate;
+                component = owned;
+                marker = child;
+            };
+            if (discover_door)
+            {
+                std::vector<U::FWeakObjectPtr> candidates;
+                U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(door_type, [&](U::UObjectBase* base) {
+                    if (live(static_cast<U::UObject*>(base))) candidates.emplace_back(static_cast<U::UObject*>(base));
+                });
+                bool duplicate{};
+                for (const auto& reference : candidates)
+                {
+                    auto* previous = marker;
+                    find_marker(static_cast<U::AActor*>(reference.Get()));
+                    duplicate |= previous && marker != previous;
+                }
+                if (duplicate) return unavailable("duplicate-entrance-tag");
+            }
+            else
+            {
+                const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(door_name);
+                auto* candidate = U::Cast<U::AActor>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path.c_str(), false, true));
+                if (live(candidate) && candidate->GetClassPrivate() == door_type &&
+                    candidate->GetOuterPrivate() == object_property(world, STR("PersistentLevel")))
+                    find_marker(candidate);
+            }
+            if (!marker) return unavailable("arrival-door-unavailable");
         }
         const U::FWeakObjectPtr marker_ref{marker}, door_ref{door};
         const auto parent = object_result(marker,
@@ -428,12 +452,12 @@ namespace
             STR("/Script/Engine.SceneComponent:K2_GetComponentRotation")), rotator);
         if (!position || !rotation || arrow_ref.Get() != arrow || marker_ref.Get() != marker || door_ref.Get() != door)
             return unavailable("arrival-arrow-unavailable");
-        const bool persistent = marker->GetOuterPrivate() == object_property(world, STR("PersistentLevel"));
+        const bool persistent = (door ? door : marker)->GetOuterPrivate() == object_property(world, STR("PersistentLevel"));
         const auto full_name = RC::to_utf8_string((door ? door : marker)->GetFullName());
         if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos)
             return unavailable("arrival-marker-name-unavailable");
         return EntranceAnchor{marker_ref, arrow_ref, vector, rotator, *position, *rotation, full_name,
-            door || persistent ? "arrow" : "streamed-arrow"};
+            persistent ? "arrow" : "streamed-arrow"};
     }
 
     bool connected_guest(U::UWorld* world, U::UObject* controller, const travel::GuestConnection& expected)
@@ -554,7 +578,8 @@ bool travel::request(const Prepared& prepared)
 }
 
 static std::optional<travel::Arrival> place_qualified_arrival(const session::HostRoster& roster,
-    std::string_view tag, std::string_view door, bool allow_stock_spawn, std::string_view& diagnostic)
+    std::string_view tag, std::string_view door, bool allow_stock_spawn, std::string_view& diagnostic,
+    bool discover_door = false)
 {
     using travel::Arrival;
     diagnostic = "The destination listen seat could not place the travelling host";
@@ -569,7 +594,7 @@ static std::optional<travel::Arrival> place_qualified_arrival(const session::Hos
         return Arrival{local.name, "stock-spawn:" + std::string{reason}, {local.x, local.y, local.z}};
     };
 
-    const auto anchor = visible_entrance(roster.world, tag, diagnostic, door);
+    const auto anchor = visible_entrance(roster.world, tag, diagnostic, door, discover_door);
     if (!anchor)
     {
         if (diagnostic == "arrival-marker-name-unavailable") return {};
@@ -599,6 +624,12 @@ std::optional<travel::Arrival> travel::place_door_arrival(const session::HostRos
         return {};
     }
     return place_qualified_arrival(roster, tag, door, false, diagnostic);
+}
+
+std::optional<travel::Arrival> travel::place_discovered_door_arrival(const session::HostRoster& roster,
+    std::string_view tag, bool allow_stock_spawn, std::string_view& diagnostic)
+{
+    return place_qualified_arrival(roster, tag, {}, allow_stock_spawn, diagnostic, true);
 }
 
 std::optional<travel::Arrival> travel::warp_entrance_party(const session::HostRoster& roster, std::string_view tag,

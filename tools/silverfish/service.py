@@ -1541,8 +1541,8 @@ class Host:
         if resident_travel and not (wipe_travel or scripted or resident_dream or resident_matrix) and (authored_plan is None
                                                    or exit_crossing is None or not recheck_party):
             return {"ok": False, "error": "exit_crossing_unavailable"}
-        if resident_travel and authored_plan and authored_plan.kind == "door" and (
-                authored_plan.discovered or authored_plan not in AUTHORED_ROUTES):
+        if (resident_travel and authored_plan and authored_plan.kind == "door"
+                and not authored_plan.discovered and authored_plan not in AUTHORED_ROUTES):
             return {"ok": False, "error": "authored_door_destination_unverified"}
         if self.resident_bags.pending:
             return {"ok": False, "error": native_resident_bags.PENDING}
@@ -2022,7 +2022,7 @@ class Host:
             return {"ok": False, "error": "exit_crossing_unavailable"}
         roles = self.roles()
         if resident_travel:
-            if route.kind == "door" and (route.discovered or route not in AUTHORED_ROUTES):
+            if route.kind == "door" and not route.discovered and route not in AUTHORED_ROUTES:
                 return {"ok": False, "error": "authored_door_destination_unverified"}
             if (getattr(self, "native_checkpoint_unsafe", False) or exit_crossing is None
                     or (route.discovered and not self.expanded_zones)

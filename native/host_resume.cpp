@@ -114,7 +114,7 @@ namespace
         silverfish::native_transport::MatrixPose pose;
         bool placement_uncertain{};
     };
-    enum class TravelArrival { overlap, exact_entrance, player_start, door };
+    enum class TravelArrival { overlap, exact_entrance, player_start, door, discovered_door };
     struct TravellingGuest
     {
         std::string character, generation;
@@ -746,17 +746,20 @@ save::TitleResult resume::change_ordinary_zone(U::UWorld* world, std::string_vie
 {
     if (!ordinary_travel_scope(world, id, route.source)) return refused("travel_source_changed");
     const bool door = route.kind == "door";
-    if (route.kind == "discovered-door" || (door && route.arrival_actor.empty()))
+    const bool discovered_door = route.kind == "discovered-door";
+    if (door && route.arrival_actor.empty())
         return refused("authored_door_destination_unverified");
-    if ((!door && route.kind != "overlap" && route.kind != "discovered-overlap") ||
+    if ((!door && !discovered_door && route.kind != "overlap" && route.kind != "discovered-overlap") ||
         route.entrance.empty() || route.source == route.destination ||
         !silverfish::native_zone::cooked_campaign_world(route.destination)) return refused("exit_crossing_unavailable");
     const auto seat = observe_ordinary_host(world, route.source);
     if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members))
         return refused("travel_source_changed");
     const auto& arrival_tag = route.arrival_entrance.empty() ? route.entrance : route.arrival_entrance;
+    const auto arrival = door ? TravelArrival::door :
+        discovered_door ? TravelArrival::discovered_door : TravelArrival::overlap;
     return start_ordinary_travel(seat->roster, route.destination, arrival_tag, route.travel_time_step.value_or(0), members, {},
-        door ? TravelArrival::door : TravelArrival::overlap, {}, {}, {}, route.arrival_actor);
+        arrival, {}, {}, {}, route.arrival_actor);
 }
 
 save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string_view id,
@@ -1112,6 +1115,9 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                 else if (change.arrival == TravelArrival::door)
                     change.placement = travel::place_door_arrival(observed->roster, change.entrance, change.arrival_door,
                         ordinary->diagnostic);
+                else if (change.arrival == TravelArrival::discovered_door)
+                    change.placement = travel::place_discovered_door_arrival(observed->roster, change.entrance,
+                        now >= change.placement_deadline, ordinary->diagnostic);
                 else
                     change.placement = travel::place_overlap_arrival(observed->roster, change.entrance,
                         change.arrival == TravelArrival::overlap && now >= change.placement_deadline, ordinary->diagnostic);

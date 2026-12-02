@@ -28,6 +28,7 @@
 #include <numbers>
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/GameplayStatics.hpp>
+#include <Unreal/Property/FSoftObjectProperty.hpp>
 #include <Unreal/UAssetRegistry.hpp>
 #include <Unreal/UAssetRegistryHelpers.hpp>
 
@@ -57,6 +58,7 @@ namespace
     constexpr unsigned dock_wall_host_retreat = 206, dock_wall_guest_attempt = 207;
     constexpr unsigned dock_wall_guest_retreat = 208, dock_wall_host_attempt = 209, dock_wall_host_cross = 210;
     constexpr unsigned stock_jammer_action = 211;
+    constexpr unsigned stock_discovered_door_action = 213;
 
     struct ZoneFixtureRequest
     {
@@ -1443,6 +1445,63 @@ namespace
         return refused("stock_deferred_spawn_finish_unavailable");
     }
 
+    std::string stock_discovered_door_fixture(const Seat& seat, const ZoneFixtureRequest& request)
+    {
+        constexpr auto cistern = "/Game/Classes/Maps/Maps_Dungeons/Cistern_P";
+        constexpr auto source = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P.Cistern_P:"
+            "PersistentLevel.Dungeon_TransitionDoor_BP_C_1");
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        if (session::world_package(world) != cistern || !stock_actor(pawn, world, 3))
+            return "stock_discovered_door_fixture_wrong_world";
+        const auto roster = session::observe_host_roster(world, cistern, seat.controller.Get(), pawn, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1 || !roster.roster->guests.front().pawn ||
+            roster.roster->guests.front().pawn_name != request.pawn)
+            return "stock_discovered_door_fixture_roster_missing";
+        auto* stock = find<U::UObject>(source);
+        auto* source_child = object_field(stock, STR("As Level Exit BP"));
+        auto* interact = stock ? stock->GetFunctionByNameInChain(U::FName(STR("SendInteractionToActor"), U::FNAME_Find)) : nullptr;
+        auto* input = field<U::FObjectProperty>(interact, STR("Player"));
+        auto* hit = field<U::FObjectProperty>(interact, STR("HitComponent"));
+        if (!stock || !source_child || !interact || !input || !hit ||
+            input->GetOffset_Internal() != 0 || hit->GetOffset_Internal() != sizeof(void*) ||
+            interact->GetNumParms() != 2 || interact->GetParmsSize() != 2 * sizeof(void*) ||
+            interact->GetOuterPrivate() != stock->GetClassPrivate())
+            return "stock_discovered_door_fixture_input_unavailable";
+
+        const auto position = pawn->K2_GetActorLocation();
+        auto* door = stock_weather_spawn(world, pawn, stock->GetClassPrivate(),
+            U::FVector{position.X() + 165., position.Y(), position.Z()}, 1, [](U::AActor*) { return true; });
+        if (!door) return "stock_discovered_door_fixture_spawn_failed";
+        const auto fail = [&](const char* reason) {
+            if (stock_actor(door, world, 3)) door->K2_DestroyActor();
+            return reason;
+        };
+        auto* child = object_field(door, STR("As Level Exit BP"));
+        auto* box = object_field(door, STR("Box"));
+        auto* locked = field<U::FBoolProperty>(door, STR("Locked"));
+        auto* time = field<U::FDoubleProperty>(child, STR("Travel_TimeStep"));
+        const auto copy_target = [](U::UObject* from, U::UObject* to, const U::TCHAR* level_name) {
+            auto* level = field<U::FSoftObjectProperty>(from, level_name);
+            auto* tag = field<U::FStrProperty>(from, STR("Entrance Tag"));
+            if (!live(from) || !live(to) || from->GetClassPrivate() != to->GetClassPrivate() || !level || !tag) return false;
+            level->CopyCompleteValue(level->ContainerPtrToValuePtr<void>(to), level->ContainerPtrToValuePtr<void>(from));
+            tag->SetPropertyValueInContainer(to, tag->GetPropertyValueInContainer(from));
+            return true;
+        };
+        if (!stock_actor(door, world, 3) || !live(box) || box->GetOuterPrivate() != door || !locked || !time ||
+            !copy_target(stock, door, STR("Next Level")) || !copy_target(source_child, child, STR("NextLevel")))
+            return fail("stock_discovered_door_fixture_setup_failed");
+        locked->SetPropertyValueInContainer(door, false);
+        time->SetPropertyValueInContainer(child, 7.);
+        const auto name = RC::to_utf8_string(door->GetName());
+        alignas(void*) std::array<std::byte, 2 * sizeof(void*)> args{};
+        input->SetObjectPropertyValue(input->ContainerPtrToValuePtr<void>(args.data()), pawn);
+        hit->SetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(args.data()), box);
+        door->ProcessEvent(interact, args.data());
+        return "stock-discovered-door-interacted\t" + name;
+    }
+
     std::optional<FixtureVector> stock_weather_fixture_impact(U::AActor* local, U::AActor* peer)
     {
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
@@ -2365,6 +2424,8 @@ namespace
                     result = stock_placed_pickup_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 114 && request->action <= 119 && stock_inventory_drop_fixture_enabled())
                     result = stock_inventory_drop_fixture_run(native_scene->seat, *request, lease->role);
+                else if (request->action == stock_discovered_door_action && lease->role == Role::host)
+                    result = stock_discovered_door_fixture(native_scene->seat, *request);
                 else if (((request->action >= 134 && request->action <= 136) || request->action == 184) &&
                          stock_scripted_travel_fixture_enabled() &&
                          lease->role == Role::host)
@@ -2471,6 +2532,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled();
     action_enabled |= action == remote_avatar_read_action && stock_avatar_fixture_enabled();
     action_enabled |= action == stock_jammer_action && stock_jammer_fixture_enabled();
+    action_enabled |= action == stock_discovered_door_action;
     action_enabled |= (action == 29 || action == 34 || action == 35) && stock_primary_fixture_enabled();
     action_enabled |= (action == 30 || action == 31) && stock_personal_use_fixture_enabled();
     action_enabled |= (action == 32 || action == 33) && stock_personal_use_fixture_enabled();

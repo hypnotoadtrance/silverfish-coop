@@ -96,7 +96,7 @@ ROUTES = tuple(next(route for route in AUTHORED_ROUTES if
                     (route.source, route.destination, route.entrance, route.kind) == (*leg, "Obsv_Etr", "overlap"))
                for leg in ((OBSERVATORY, CROSSROADS), (CROSSROADS, OBSERVATORY)))
 SCRIPTED_LEGS = (
-    ("green", OBSERVATORY), ("purple", CISTERN), ("red", LAB_E206), ("red", LAB_E206),
+    ("green", OBSERVATORY), ("purple", CISTERN), ("discovered-door", CROSSROADS), ("red", LAB_E206), ("red", LAB_E206),
     ("red", CISTERN), ("purple", LAKE), ("blue", OBSERVATORY), ("stardust", EXCHANGE), ("dream-return", OBSERVATORY),
 )
 COMPLETE = "b-stock-travel-complete.json"
@@ -5209,11 +5209,14 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
         old_driver, old_guest = before["native_roster"]["driver"], bound()
         old_revision = checkpoint(engine)["revision"]
         assert old_guest and before["save_scope"] == identity["scope"], before
+        door_name = None
         if kind == "dream-return":
             guid = active_guid
             await wait_for(lambda: host.last_game.get("native_dream_isolation", {}).get("state") == "ready",
                            "Exchange's native countdown guard")
             await stock(136, "", b"stock-scripted-dream-power-pressed")
+        elif kind == "discovered-door":
+            guid = None
         else:
             guid = uuid.uuid4().hex.upper()
             argument = f"{kind}|{guid}"
@@ -5226,7 +5229,17 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             return await wait_for(lambda: next((row for row in worker_events(host.control)
                 if row.get("event") == name and row.get("guid") == guid), None), f"the stock {kind} result", timeout=42)
 
-        if module := native_resident_transport.DRAW_CUBES.get(kind):
+        if kind == "discovered-door":
+            raw = await fixture.action(213, old_guest)
+            assert raw.startswith(b"stock-discovered-door-interacted\t"), raw
+            door_name = raw.split(b"\t", 1)[1].decode()
+            event = await wait_for(lambda: next((row for row in worker_events(host.control, since=started)
+                if row.get("event") == "native_authored_zone_request" and row.get("actor") == door_name), None),
+                "the stock discovered door's travel result", timeout=42)
+            assert event["discovered"] and event["kind"] == "door" and event["exit_crossing"] > 0, event
+            assert (event["source"], event["destination"], event["entrance"], event["travel_time_step"]) == (
+                CISTERN, CROSSROADS, "CR_Cstrn", 7), event
+        elif module := native_resident_transport.DRAW_CUBES.get(kind):
             def choose(options):
                 assert destination in options, (kind, destination, options)
                 return destination
@@ -5240,9 +5253,10 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             event = await completion()
         result = event if kind == "dream-return" else event["result"]
         assert result["ok"] and result["map"] == destination, event
+        readiness_kind = "exit" if kind == "discovered-door" else kind
         ready, = (row for row in worker_events(host.control, since=started)
                   if (row.get("event"), row.get("epoch"), row.get("kind"))
-                  == ("native_departure_reports_checked", prior_visit, kind))
+                  == ("native_departure_reports_checked", prior_visit, readiness_kind))
         assert ready["awaiting"] == 0 and ready["time_unix"] <= event["time_unix"], (ready, event)
         assert (host.zone_epoch == prior_visit) == (source == destination)
         assert (host.last_game["native_roster"]["driver"] == old_driver) == (source == destination)
@@ -5263,6 +5277,9 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
         elif kind == "dream-return":
             assert native_dream.visit(saved_party) is None
             native_resident_transport.Travel("blue", guid, source, destination, "Bed").verify_arrival(host.last_game)
+        elif kind == "discovered-door":
+            actor = f"Dungeon_TransitionDoor_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Dungeon_TransitionDoor_BP_C_1"
+            assert (arrival["actor"], arrival["placement"]) == (actor, "arrow"), arrival
         else:
             module = native_blue if kind == "blue" else native_resident_transport.DRAW_CUBES[kind]
             assert module.ledger(saved_party)["spent"][guid] == "arrived", current
@@ -5275,6 +5292,8 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                 "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
                 "arrival": arrival, "from_driver": old_driver, "to_driver": host.last_game["native_roster"]["driver"],
                 "revision": current["revision"], "departure_ready": ready}
+        if door_name:
+            step["door_departure"] = event
         runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
         guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
                               (row.get("pid"), row.get("session"), row.get("character"), row.get("kind"),

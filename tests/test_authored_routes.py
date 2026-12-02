@@ -1,4 +1,5 @@
 from pathlib import Path
+from functools import partial
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -19,14 +20,17 @@ from tools.silverfish.travel import (
 
 class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
     def host(self, *, allowed=frozenset({CROSSROADS, CISTERN})):
-        return SimpleNamespace(
+        host = SimpleNamespace(
             resident_native_host=True, expanded_zones=True, stopping=False, transitioning=False,
             item_travel_pending=Mock(return_value=False), native_checkpoint_unsafe=False,
             last_game={"state": "hosting", "map": CROSSROADS, "native_zone_party_guard": True},
             roles=Mock(return_value={"host": "host"}), allowed_maps=allowed,
             zone_epoch="a" * 32, travel_refusal=Mock(return_value=None),
             switch_zone=AsyncMock(return_value={"ok": True}), map_preflight=None,
+            settle_checkpoint_reports=AsyncMock(return_value=True),
         )
+        host.qualify_discovered_destination = partial(Host.qualify_discovered_destination, host)
+        return host
 
     async def test_exact_stock_door_uses_crossing_ticket_and_current_regroup(self):
         host, bridge = self.host(), SimpleNamespace(command=AsyncMock())
@@ -40,13 +44,30 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.transitioning)
         self.assertIsNone(host._resident_travel_source)
 
-    async def test_unregistered_door_refuses_before_checkpoint_or_map_preflight(self):
+    async def test_door_without_discovery_or_catalog_identity_refuses_before_checkpoint(self):
         host, bridge = self.host(), SimpleNamespace(command=AsyncMock())
-        route = AuthoredRoute(CROSSROADS, CISTERN, "new_door", "door", "CustomDoor_1", "-", 0, discovered=True)
+        route = AuthoredRoute(CROSSROADS, CISTERN, "new_door", "door", "CustomDoor_1", "-", 0)
         result = await Host.travel_authored(host, bridge, None, route, exit_crossing=14)
         self.assertEqual(result, {"ok": False, "error": "authored_door_destination_unverified"})
         bridge.command.assert_not_awaited()
         host.switch_zone.assert_not_awaited()
+
+    async def test_discovered_door_only_departs_on_a_stock_ticket_and_verified_map(self):
+        host = self.host()
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        route = AuthoredRoute(CROSSROADS, destination, "ServiceHatch", "door", "CustomDoor_1", "-", 7, discovered=True)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}))
+        self.assertEqual(await Host.travel_authored(host, bridge, None, route),
+                         {"ok": False, "error": "exit_crossing_unavailable"})
+        bridge.command.assert_not_awaited()
+        self.assertEqual(await Host.travel_authored(host, bridge, None, route, exit_crossing=24),
+                         {"ok": False, "error": "destination_package_unavailable"})
+        host.switch_zone.assert_not_awaited()
+        bridge.command.return_value = {"ack": {"message": "map-package:world"}}
+        self.assertEqual(await Host.travel_authored(host, bridge, None, route, exit_crossing=24), {"ok": True})
+        host.travel_refusal.assert_called_once_with(destination, {"host": "host"}, exit_crossing=None)
+        host.switch_zone.assert_awaited_once_with(bridge, None, destination, "ServiceHatch", {"host": "host"},
+                                                authored_plan=route, recheck_party=True, exit_crossing=24)
 
     async def test_discovered_overlap_requires_cooked_map_before_switch(self):
         host = self.host()
