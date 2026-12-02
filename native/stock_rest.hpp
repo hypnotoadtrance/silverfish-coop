@@ -152,7 +152,8 @@ namespace silverfish::native_stock_rest
     std::optional<SavedRestRoute> inspect_saved_rest(const native_host_resume::OrdinaryObservation&,
         std::string_view& diagnostic);
     std::optional<native_host_travel::Arrival> warp_saved_rest(const session_observation::HostRoster&,
-        RC::Unreal::UObject* canonical, const SavedRestRoute&, bool inspect_only, std::string_view& diagnostic);
+        RC::Unreal::UObject* canonical, const SavedRestRoute&, bool inspect_only, std::string_view& diagnostic,
+        bool allow_fallback = false);
     inline constexpr std::array<std::uint8_t, 4> green_factions{2, 8, 4, 5};
     std::optional<std::array<std::uint8_t, green_factions.size()>> inspect_green_reputation(
         const native_host_resume::OrdinaryObservation&);
@@ -161,10 +162,11 @@ namespace silverfish::native_stock_rest
         RC::Unreal::UObject* canonical, std::string_view kind, bool inspect_only, std::string_view& diagnostic);
     // Resolve the saved arrival in the real destination world and recheck the canonical route.
     std::optional<RecoveryAnchor> resolve_recovery_arrival(const session_observation::HostRoster&,
-        RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr);
+        RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr,
+        bool allow_fallback = false);
     std::optional<native_host_travel::Arrival> place_recovery_arrival(const session_observation::HostRoster&,
         RC::Unreal::UObject* canonical, const RecoveryRoute&, std::string_view* diagnostic = nullptr,
-        RecoveryAnchor* resolved = nullptr);
+        RecoveryAnchor* resolved = nullptr, bool allow_fallback = false);
 
     // Inspect the same-map stock rest point before settling wipe choices.
     std::optional<RecoveryAnchor> inspect_recovery(const native_host_resume::OrdinaryObservation&,

@@ -5193,6 +5193,9 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             raise TimeoutError(f"Stock travel action {action} in {host.last_game.get('map')} returned {reply!r}") from error
 
     events = []
+    streamed_rest_path = shared / "b-stock-streamed-rest-proof.json"
+    streamed_bed = runtime.read_json(streamed_rest_path)["bed"] if streamed_rest_path.is_file() else ""
+    fallback = f"PlayerStart {OBSERVATORY}.Observitory_P:PersistentLevel.PlayerStart_4"
     guest_pid, guest_scope = guest["pid"], guest["scope"]
     active_guid = None
     roles = host.roles()
@@ -5276,7 +5279,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             assert (stack["state"], stack["quantity"]) == ("present", 1), stack
         elif kind == "dream-return":
             assert native_dream.visit(saved_party) is None
-            native_resident_transport.Travel("blue", guid, source, destination, "Bed").verify_arrival(host.last_game)
+            native_resident_transport.Travel("blue", guid, source, destination, "Bed", streamed_bed).verify_arrival(host.last_game)
         elif kind == "discovered-door":
             actor = f"Dungeon_TransitionDoor_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Dungeon_TransitionDoor_BP_C_1"
             assert (arrival["actor"], arrival["placement"]) == (actor, "arrow"), arrival
@@ -5284,9 +5287,13 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             module = native_blue if kind == "blue" else native_resident_transport.DRAW_CUBES[kind]
             assert module.ledger(saved_party)["spent"][guid] == "arrived", current
             entrance = "Bed" if kind == "blue" else module.ARRIVAL
-            native_resident_transport.Travel(kind, guid, source, destination, entrance).verify_arrival(host.last_game)
+            bed = streamed_bed if kind == "blue" else ""
+            native_resident_transport.Travel(kind, guid, source, destination, entrance, bed).verify_arrival(host.last_game)
             _, item = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
             assert (item["state"], item["quantity"]) == ("absent", 0), item
+        if streamed_bed and kind in ("blue", "dream-return"):
+            assert (arrival["actor"], arrival["placement"]) == (fallback, "fallback_start"), arrival
+            assert current["world"]["native_rest"] == {"destination": OBSERVATORY, "bed": streamed_bed}
         step = {"pid": engine.pid, "session": identity["session"], "character": character, "host_guest_pawn": pawn,
                 "source": source, "map": destination,
                 "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
@@ -5430,10 +5437,10 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
 
-        await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client, streamed=True),
-                           name="streamed-rest", area=OBSERVATORY, timeout=60)
         await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client),
                            name="rest", area=OBSERVATORY)
+        await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client, streamed=True),
+                           name="streamed-rest", area=OBSERVATORY, timeout=60)
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -6186,11 +6193,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest
 
+        await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
+                           name="rest", area=OBSERVATORY)
         await run_optional(shared, guest, "b",
                            prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host, streamed=True),
                            name="streamed-rest", area=OBSERVATORY, timeout=60)
-        await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
-                           name="rest", area=OBSERVATORY)
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
         from ._native_stock_door_live_fixture import run_optional
 

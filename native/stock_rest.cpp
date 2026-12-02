@@ -1598,6 +1598,29 @@ namespace
 
     bool recovery_coordinates(const Vector& point) { return std::ranges::all_of(point, coordinate); }
 
+    Unreal::AActor* persistent_recovery_start(Unreal::UWorld* world)
+    {
+        auto* type = find<Unreal::UClass>(STR("/Script/Engine.PlayerStart"));
+        if (!type) return nullptr;
+        std::vector<Unreal::AActor*> starts;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, type, starts);
+        const bool observatory = session::world_package(world) == RC::to_utf8_string(observatory_package);
+        Unreal::AActor* selected{};
+        RC::StringType name;
+        for (auto* start : starts)
+        {
+            if (!persistent_actor(start, world)) continue;
+            const auto candidate = start->GetName();
+            if (observatory && candidate == STR("PlayerStart_4")) return start;
+            if (!selected || candidate < name)
+            {
+                selected = start;
+                name = candidate;
+            }
+        }
+        return selected;
+    }
+
     double recovery_distance(const Vector& first, const Vector& second)
     {
         return std::hypot(first[0] - second[0], first[1] - second[1], first[2] - second[2]);
@@ -1615,6 +1638,11 @@ namespace
             marker = find<Unreal::UObject>(placed_path(world->GetPathName(), STR("PlayerStart_4")).c_str());
             if (!is_live(marker) || marker->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.PlayerStart")) ||
                 !persistent_actor(marker, world)) return {};
+        }
+        else if (placement == "fallback_start")
+        {
+            if (!streamed_bed_path(RC::to_wstring(id), RC::to_wstring(map))) return {};
+            marker = persistent_recovery_start(world);
         }
         else
         {
@@ -1679,6 +1707,17 @@ namespace
         if (anchor && diagnostic) *diagnostic = {};
         return anchor;
     }
+
+    std::optional<rest::RecoveryAnchor> select_rest_anchor(const session::HostRoster& roster, Unreal::UObject* canonical,
+        std::string_view id, rest::RecoveryRules rules, std::string_view* diagnostic,
+        bool allow_fallback, silverfish::native_host_travel::StockMarker* target = nullptr)
+    {
+        if (auto anchor = faction_rest_anchor(roster, canonical, id, rules, diagnostic, target)) return anchor;
+        if (!allow_fallback || !id.starts_with("/") || !recovery_listen_seat(roster, canonical)) return {};
+        auto anchor = recovery_anchor(roster.world, roster.map, "fallback_start", id, rules, target);
+        if (anchor && diagnostic) *diagnostic = {};
+        return anchor;
+    }
 }
 
 std::optional<rest::SavedRestRoute> rest::inspect_saved_rest(const host_resume::OrdinaryObservation& host,
@@ -1692,7 +1731,8 @@ std::optional<rest::SavedRestRoute> rest::inspect_saved_rest(const host_resume::
 }
 
 std::optional<silverfish::native_host_travel::Arrival> rest::warp_saved_rest(const session::HostRoster& roster,
-    Unreal::UObject* canonical, const SavedRestRoute& expected, bool inspect_only, std::string_view& diagnostic)
+    Unreal::UObject* canonical, const SavedRestRoute& expected, bool inspect_only, std::string_view& diagnostic,
+    bool allow_fallback)
 {
     diagnostic = "scripted_travel_rest_host_unavailable";
     if (expected.source.empty() || roster.map != expected.destination || !recovery_listen_seat(roster, canonical)) return {};
@@ -1703,7 +1743,7 @@ std::optional<silverfish::native_host_travel::Arrival> rest::warp_saved_rest(con
     // keeps its separate Player Start for the same unbound stock save.
     silverfish::native_host_travel::StockMarker target;
     diagnostic = "scripted_travel_rest_marker_unavailable";
-    if (!faction_rest_anchor(roster, canonical, expected.bed, {}, nullptr, &target)) return {};
+    if (!select_rest_anchor(roster, canonical, expected.bed, {}, nullptr, allow_fallback, &target)) return {};
     target.exact_host_anchor = true;
     return silverfish::native_host_travel::warp_stock_party(roster, target, inspect_only, diagnostic);
 }
@@ -1781,7 +1821,7 @@ std::optional<rest::RecoveryRoute> rest::inspect_recovery_route(const host_resum
 }
 
 std::optional<rest::RecoveryAnchor> rest::resolve_recovery_arrival(const session::HostRoster& roster,
-    Unreal::UObject* canonical, const RecoveryRoute& expected, std::string_view* diagnostic)
+    Unreal::UObject* canonical, const RecoveryRoute& expected, std::string_view* diagnostic, bool allow_fallback)
 {
     if (diagnostic) *diagnostic = "party_recovery_destination_host_unavailable";
     if (expected.source.empty() || roster.map != expected.destination || !recovery_listen_seat(roster, canonical))
@@ -1792,7 +1832,8 @@ std::optional<rest::RecoveryAnchor> rest::resolve_recovery_arrival(const session
         if (current && diagnostic) *diagnostic = "party_recovery_plan_changed";
         return {};
     }
-    if (!expected.default_start) return faction_rest_anchor(roster, canonical, expected.bed, expected.rules, diagnostic);
+    if (!expected.default_start)
+        return select_rest_anchor(roster, canonical, expected.bed, expected.rules, diagnostic, allow_fallback);
     if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
     auto anchor = recovery_anchor(roster.world, expected.destination, "player_start", expected.bed, expected.rules);
     if (anchor && diagnostic) *diagnostic = {};
@@ -1809,7 +1850,7 @@ std::optional<rest::RecoveryAnchor> rest::inspect_recovery(const host_resume::Or
         if (diagnostic) *diagnostic = "party_recovery_requires_level_travel";
         return {};
     }
-    return resolve_recovery_arrival(*host.roster, host.connection->pawns.front().save, *route, diagnostic);
+    return resolve_recovery_arrival(*host.roster, host.connection->pawns.front().save, *route, diagnostic, true);
 }
 
 namespace
@@ -1979,11 +2020,12 @@ namespace
 }
 
 std::optional<silverfish::native_host_travel::Arrival> rest::place_recovery_arrival(const session::HostRoster& roster,
-    Unreal::UObject* canonical, const RecoveryRoute& route, std::string_view* diagnostic, RecoveryAnchor* resolved)
+    Unreal::UObject* canonical, const RecoveryRoute& route, std::string_view* diagnostic, RecoveryAnchor* resolved,
+    bool allow_fallback)
 {
     if (diagnostic) *diagnostic = "party_recovery_destination_host_unavailable";
     if (route.source == route.destination || !roster.guests.empty()) return {};
-    auto anchor = resolve_recovery_arrival(roster, canonical, route, diagnostic);
+    auto anchor = resolve_recovery_arrival(roster, canonical, route, diagnostic, allow_fallback);
     if (!anchor) return {};
     if (diagnostic) *diagnostic = "party_recovery_destination_placement_unavailable";
     auto seat = prepare_recovery_seat(roster.world, roster.pawn, roster.controller, canonical, "host");
@@ -2012,7 +2054,17 @@ rest::RecoveryResult rest::recover_same_map(const host_resume::OrdinaryObservati
     std::span<const RecoveryMember> members, bool inspect_only)
 {
     std::string_view diagnostic;
-    const auto live = inspect_recovery(host, &diagnostic);
+    // Once the wipe has selected its start, late streaming cannot move the party's recovery point.
+    std::optional<RecoveryAnchor> live;
+    if (expected.placement == "fallback_start")
+    {
+        const auto route = inspect_recovery_route(host, &diagnostic);
+        if (!route || route->destination != host.map || route->bed != expected.bed || route->rules != expected.rules)
+            return {Outcome::refused, "party_recovery_plan_changed", {}};
+        diagnostic = "party_recovery_stock_rest_marker_unavailable";
+        live = recovery_anchor(host.roster->world, host.map, expected.placement, expected.bed, expected.rules);
+    }
+    else live = inspect_recovery(host, &diagnostic);
     if (!live) return {Outcome::refused, diagnostic, {}};
     if (*live != expected || members.empty() || members.size() > 5 || members.front().character != "host")
         return {Outcome::refused, "party_recovery_plan_changed", {}};

@@ -208,6 +208,8 @@ class Travel:
                 if placement == "arrow":
                     checkpoint = native_blue.bed_actor(self.destination, actor)
                     valid = checkpoint is not None and checkpoint[1] == self.bed
+                elif placement == "fallback_start":
+                    valid = native_blue.fallback_start_actor(self.bed, actor, destination=self.destination)
                 else:
                     valid = placement == "alternate" and native_blue.alternate_actor(self.destination, self.bed, actor)
             else:

@@ -739,6 +739,16 @@ async def prove_guest_wipe(shared, fixture, client, identity):
            no_guest_save=True)
 
 
+def _expected_observatory_rest(shared):
+    proof_path = shared / "b-stock-streamed-rest-proof.json"
+    if proof_path.is_file():
+        streamed = runtime.read_json(proof_path)
+        assert streamed["verified"] and streamed["bed"].startswith("/"), streamed
+        return (f"PlayerStart {OBSERVATORY}.Observitory_P:PersistentLevel.PlayerStart_4",
+                "fallback_start", streamed["bed"])
+    return native_rest.ACTOR, "arrow", native_rest.BED
+
+
 async def prove_host_wipe(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     assert identity["map"] == native_rest.OBSERVATORY and host.last_game.get(native_resident_wipe.CAPABILITY) is True
     committed = checkpoint(engine)
@@ -753,6 +763,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
                 ) and not host.transitioning
 
     assert same_world()
+    rest_actor, _, rest_bed = _expected_observatory_rest(shared)
     cases = {}
     for mode in WIPE_CASES:
         names = f"stock-wipe-{mode}"
@@ -761,7 +772,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         args = "|".join((mode, pawn, *host_items, *guest_items))
         staged = await _wipe_action(fixture, 104, args, "stock-party-wipe-staged", 7)
         actual_mode, actor, bed, *position = staged
-        assert (actual_mode, actor, bed) == (mode, native_rest.ACTOR, native_rest.BED), staged
+        assert (actual_mode, actor, bed) == (mode, rest_actor, rest_bed), staged
         staging = {"mode": mode, "rest": actor, "bed": bed, "position": list(map(float, position)),
                    "host_items": host_items, "guest_items": guest_items}
         assert all(map(math.isfinite, staging["position"]))
@@ -876,7 +887,7 @@ async def prove_guest_wipe_travel(shared, fixture, client, identity):
     assert identity["map"] == CROSSROADS
     before_files = fingerprint(client.bridge.process.profile)
     stage = await _read(shared, "b-stock-wipe-travel-staged", identity)
-    assert (stage["destination"], stage["bed"]) == (OBSERVATORY, native_rest.BED), stage
+    assert (stage["destination"], stage["bed"]) == (OBSERVATORY, _expected_observatory_rest(shared)[2]), stage
     own = stage["guest_items"]
     assert len(own) == 2 and own[0] != own[1], stage
     # Host posture can settle before the owning guest applies the same revive.
@@ -987,6 +998,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     source = host.last_game
     assert identity["map"] == source["map"] == CROSSROADS and host.zone_epoch == identity["visit"], source
     assert source.get(native_resident_wipe.CAPABILITY) is True
+    rest_actor, rest_placement, rest_bed = _expected_observatory_rest(shared)
     revision = checkpoint(engine)["revision"]
     before_files = fingerprint(engine.profile, engine.session_directory)
     await _prepare_crossroads_posture(shared, fixture, host, identity, character, pawn, "wipe-travel")
@@ -999,12 +1011,12 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     guest_items = [uuid.uuid4().hex.upper() for _ in range(2)]
     staged = await _wipe_action(fixture, 104, "|".join(("travel", pawn, *host_items, *guest_items)),
                                 "stock-party-wipe-travel-staged", 8)
-    assert staged == [CROSSROADS, OBSERVATORY, native_rest.BED, *host_items, *guest_items], staged
+    assert staged == [CROSSROADS, OBSERVATORY, rest_bed, *host_items, *guest_items], staged
     own_before = await _wipe_state(fixture, "local")
     guest_before = await _wipe_state(fixture, pawn)
     assert set(host_items) <= _wipe_guid_set(own_before) and set(guest_items) <= _wipe_guid_set(guest_before)
     assert not (set(host_items) & _wipe_guid_set(guest_before) or set(guest_items) & _wipe_guid_set(own_before))
-    _write(shared, "b-stock-wipe-travel-staged", identity, destination=OBSERVATORY, bed=native_rest.BED,
+    _write(shared, "b-stock-wipe-travel-staged", identity, destination=OBSERVATORY, bed=rest_bed,
            host_items=host_items, guest_items=guest_items)
     seeded = await _read(shared, "a-stock-wipe-travel-seeded", identity)
     assert _wipe_shared_inventory(seeded["before"]) == _wipe_shared_inventory(guest_before), (seeded, guest_before)
@@ -1024,7 +1036,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     assert draft and draft.identifier == identifier and draft.members.keys() == {"host", character}
     assert draft.rules.keep_slots is None and not draft.rules.drop_bone_pile and not draft.rules.lose_slot_per_death
     assert draft.choices.keys() == {character} and draft.choices[character][1] == () and not draft.can_commit
-    assert travel and travel.route.bed == native_rest.BED and travel.route.destination == OBSERVATORY and travel.vitals == {}
+    assert travel and travel.route.bed == rest_bed and travel.route.destination == OBSERVATORY and travel.vitals == {}
     assert travel.source_revision is None and host.party["pending_spawns"] == {} and not host.transitioning
     assert await _wipe_screen(fixture) == initial
     frozen = await _wipe_state(fixture, "local")
@@ -1057,7 +1069,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     arrival = frame[native_resident_wipe.STOCK_ARRIVAL]
     anchor = arrival["anchor"]
     assert (arrival["id"], arrival["map"], anchor[:4]) == (
-        identifier, OBSERVATORY, ["rest", native_rest.ACTOR, "arrow", native_rest.BED]), arrival
+        identifier, OBSERVATORY, ["rest", rest_actor, rest_placement, rest_bed]), arrival
     position = list(map(float, anchor[4:7]))
     assert all(map(math.isfinite, position)) and anchor[10:13] == ["0", "0", "0"], anchor
     committed = checkpoint(engine)

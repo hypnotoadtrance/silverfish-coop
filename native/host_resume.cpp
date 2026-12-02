@@ -795,7 +795,8 @@ save::TitleResult resume::change_ordinary_scripted(U::UWorld* world, std::string
             return refused("scripted_travel_rest_route_changed");
     }
     const auto warp_party = [&](bool inspect_only) {
-        if (saved_rest) return rest::warp_saved_rest(seat->roster, ordinary->save.Get(), *saved_rest, inspect_only, status);
+        if (saved_rest) return rest::warp_saved_rest(seat->roster, ordinary->save.Get(), *saved_rest,
+            inspect_only, status, true);
         if (to_draw) return rest::warp_cube_arrival(seat->roster, ordinary->save.Get(), kind, inspect_only, status);
         return travel::warp_entrance_party(seat->roster, entrance, inspect_only, status);
     };
@@ -1090,7 +1091,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                 {
                     rest::RecoveryAnchor anchor;
                     change.placement = rest::place_recovery_arrival(observed->roster, ordinary->save.Get(),
-                        recovery->route, &ordinary->diagnostic, &anchor);
+                        recovery->route, &ordinary->diagnostic, &anchor, now >= change.placement_deadline);
                     if (change.placement) recovery->anchor.emplace(std::move(anchor));
                 }
                 else if (auto& matrix = change.matrix; matrix)
@@ -1105,7 +1106,7 @@ std::optional<resume::OrdinaryObservation> resume::observe_ordinary(U::UWorld* w
                 }
                 else if (change.saved_rest)
                     change.placement = rest::warp_saved_rest(observed->roster, ordinary->save.Get(), *change.saved_rest,
-                        false, ordinary->diagnostic);
+                        false, ordinary->diagnostic, now >= change.placement_deadline);
                 else if (!change.drawn_cube.empty())
                     change.placement = rest::warp_cube_arrival(observed->roster, ordinary->save.Get(), change.drawn_cube,
                         false, ordinary->diagnostic);

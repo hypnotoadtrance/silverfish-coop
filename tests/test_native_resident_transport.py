@@ -102,6 +102,16 @@ class ResidentTransportTests(unittest.TestCase):
         duplicate = actor.replace("North.North", "South.South")
         with self.assertRaises(RuntimeError):
             route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": duplicate}})
+        start = f"PlayerStart {destination}.Shelter:PersistentLevel.PlayerStart_1"
+        fallback = {**proof, "actor": start, "placement": "fallback_start"}
+        route.verify_arrival({**game, "native_authored_arrival": fallback})
+        with self.assertRaises(RuntimeError):
+            route.verify_arrival({**game, "native_authored_arrival": {
+                **fallback, "actor": start.replace("Shelter.Shelter", "Nearby.Nearby"),
+            }})
+        persistent = transport.Travel("blue", GUID, CROSSROADS, destination, "Bed", "CampBed_2-Shelter-")
+        with self.assertRaises(RuntimeError):
+            persistent.verify_arrival({**game, "native_authored_arrival": fallback})
 
     def test_blue_default_rest_marker_is_the_authored_bed(self):
         state = native_blue.begin(party.load_party(None), GUID, CROSSROADS, OBSERVATORY, "")

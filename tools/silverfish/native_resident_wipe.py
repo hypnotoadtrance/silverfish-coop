@@ -171,7 +171,9 @@ def valid_coordinates(values, bound):
 def valid_anchor(fields):
     return (isinstance(fields, list) and len(fields) == 14 and fields[0] == "rest"
             and all(isinstance(field, str) and field and len(field) <= 420 and "|" not in field for field in fields)
-            and fields[2] in ("arrow", "alternate", "player_start") and valid_coordinates(fields[4:10], 1e8)
+            and (fields[2] in ("arrow", "alternate", "player_start") or
+                 (fields[2] == "fallback_start" and native_blue.fallback_start_actor(fields[3], fields[1])))
+            and valid_coordinates(fields[4:10], 1e8)
             and all(value in ("0", "1") for value in fields[10:13])
             and fields[13] in tuple(map(str, range(MAX_KEEP + 1))))
 

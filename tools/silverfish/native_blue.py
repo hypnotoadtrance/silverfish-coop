@@ -84,6 +84,16 @@ def alternate_actor(destination, bed, actor):
     return primary is not None and owner == primary[:2]
 
 
+def fallback_start_actor(bed, actor, *, destination=None):
+    actor_class, _, path = actor.partition(" ")
+    placed = _placed_actor_path(path)
+    if not _OBJECT_NAME.fullmatch(actor_class) or not placed or not bed.startswith("/"):
+        return False
+    package, export, _ = placed
+    return ((destination is None or package == destination) and package.rsplit("/", 1)[1] == export
+            and bool(bed_name(package, bed)))
+
+
 def saved_rest(level: object, bed: object) -> dict | None:
     if bed_name(level, bed):
         return {"destination": level, "bed": bed}

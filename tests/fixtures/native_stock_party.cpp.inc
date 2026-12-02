@@ -24,6 +24,8 @@ namespace
     constexpr std::string_view stock_party_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view stock_party_crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr std::string_view stock_party_observatory_bed = "SavePoint_BP_C_3-Observitory_P-";
+    constexpr std::string_view stock_party_streamed_bed = "/Game/Classes/Maps/Maps_SafeZones/"
+        "CoopRestSublevel.Shop_ScavBar_P:PersistentLevel.SavePoint_BP_C_1";
     constexpr auto stock_party_pawn = STR("/Game/Classes/Player/Player_FP.Player_FP_C");
     constexpr auto stock_party_save = silverfish::fixture::stock_collection_witness::stock_save_class;
 
@@ -403,7 +405,8 @@ namespace
         const auto route = wipe_test::inspect_recovery_route(observation);
         StockPartyWipeRules schema;
         if (!route || route->source != stock_party_crossroads || route->destination != stock_party_map ||
-            route->bed != stock_party_observatory_bed || route->default_start || !schema.bind(save))
+            (route->bed != stock_party_observatory_bed && route->bed != stock_party_streamed_bed) ||
+            route->default_start || !schema.bind(save))
             return "stock_party_wipe_crossroads_saved_bed_unavailable";
 
         using namespace silverfish::native_host_guest_save;
@@ -514,7 +517,8 @@ namespace
 
         const auto anchor = wipe_test::inspect_recovery(*observation);
         StockPartyWipeRules schema;
-        if (!anchor || !schema.bind(save) || anchor->placement != "arrow" || anchor->bed.empty())
+        if (!anchor || !schema.bind(save) || (anchor->placement != "arrow" && anchor->placement != "fallback_start") ||
+            anchor->bed.empty())
             return "stock_party_wipe_last_observatory_rest_unavailable";
         auto& witness = stock_party_wipe_witness;
         if (restore)

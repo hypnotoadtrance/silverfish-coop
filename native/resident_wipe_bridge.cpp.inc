@@ -193,6 +193,12 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (!wipe.placements.empty()) return {"recovered", "-", wipe_recovery_receipt(wipe)};
         const auto observation = host::observe_ordinary(target.world, std::nullopt);
         if (!observation) return wipe_error("native_wipe_rest_unavailable");
+        if (wipe.route && wipe.route->bed.starts_with("/") && wipe.rest->placement != "fallback_start" &&
+            wipe_rest::inspect_recovery_route(*observation) == wipe.route)
+        {
+            const auto refreshed = wipe_rest::inspect_recovery(*observation);
+            if (refreshed && refreshed->placement == "fallback_start") wipe.rest = *refreshed;
+        }
         std::vector<wipe_rest::RecoveryMember> members;
         std::vector<wipe_inventory::OwnerCommit> plans;
         const auto add = [&](const ResidentWipeSeat& seat) {
@@ -444,7 +450,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         namespace host = silverfish::native_host_resume;
         const auto fields = wipe_parts<20>(argument, '|');
         if (!fields || !native_scope_id((*fields)[0]) ||
-            !(*fields)[1].starts_with("/Game/") || (*fields)[1] == target.map)
+            !silverfish::world_path::package((*fields)[1]) || (*fields)[1] == target.map)
             return wipe_error("native_wipe_arrival_arguments");
         const auto arrival = read_wipe_placement(target, owner, std::span{*fields}.subspan<2>());
         if (!arrival) return wipe_error("native_wipe_arrival_arguments");
