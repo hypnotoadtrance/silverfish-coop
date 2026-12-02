@@ -21,9 +21,12 @@ namespace silverfish::stock_enemy_drops
     std::optional<OrdinaryDrop> observe_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* canonical);
     void consume_ordinary_drop(std::uint64_t sequence);
-    RC::Unreal::UObject* ordinary_drop_actor(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
-        std::string_view name);
-    bool release_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, std::string_view name);
+    inline constexpr std::string_view ordinary_drop_prefix = "stock:";
+    struct OrdinaryProjection { RC::Unreal::UObject* actor{}; bool restore{}; };
+    OrdinaryProjection project_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn,
+        std::string_view guid, std::string_view class_path);
+    bool release_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, std::string_view guid);
+    void retire_claimed_ordinary_drop(RC::Unreal::UWorld*, RC::Unreal::UObject* pawn, std::string_view guid);
     bool has_ordinary_drops();
     bool waiting_for_ordinary_adoption(RC::Unreal::UObject*);
     bool reserve_farmhouse_birth(RC::Unreal::UWorld*, RC::Unreal::UObject* source, RC::Unreal::UObject* canonical);

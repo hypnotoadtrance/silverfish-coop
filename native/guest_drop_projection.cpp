@@ -81,7 +81,7 @@ namespace
     {
         U::FWeakObjectPtr object, box, display_type, item_base;
         U::FWeakObjectPtr interaction, begin, converter, add_inventory;
-        bool begin_veto{}, stock_original{}, enemy_original{};
+        bool begin_veto{}, stock_original{}, enemy_original{}, restored_stock_drop{};
     };
 
     struct ResidentVisit
@@ -1509,7 +1509,7 @@ namespace silverfish::native_guest_drop_projection
         {
             auto& lease = entry.lease;
             auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
-            if (!entry.actor.stock_original || !resident_scope_matches(lease, seat) ||
+            if ((!entry.actor.stock_original && !entry.actor.restored_stock_drop) || !resident_scope_matches(lease, seat) ||
                 !scope_current(lease) || !managed_item(entry, actor)) continue;
             auto location = actor->K2_GetActorLocation();
             const auto rotation = actor->K2_GetActorRotation();
@@ -1522,8 +1522,8 @@ namespace silverfish::native_guest_drop_projection
                 lease.observed_pose = pose;
                 lease.observed_change = now;
             }
-            const bool awake = now - lease.observed_change < std::chrono::milliseconds(180) ||
-                rigid_awake(entry.actor.box.Get());
+            const bool awake = !entry.actor.restored_stock_drop &&
+                (now - lease.observed_change < std::chrono::milliseconds(180) || rigid_awake(entry.actor.box.Get()));
             rows.push_back({lease.id, pose, awake});
         }
         return rows;
@@ -1607,12 +1607,23 @@ namespace silverfish::native_guest_drop_projection
             if (item.local_actor.empty())
                 failure = slot->actor.stock_original ? "stock_drop_projection_original_missing"
                                                      : upsert(*slot, std::move(next));
+            else if (seat.host && item.local_actor.starts_with(stock_enemy_drops::ordinary_drop_prefix))
+            {
+                const auto guid = item.local_actor.substr(stock_enemy_drops::ordinary_drop_prefix.size());
+                const auto original = stock_enemy_drops::project_ordinary_drop(seat.world, seat.pawn, guid, item.class_path);
+                if (original.restore)
+                {
+                    if (slot->actor.stock_original) clear(*slot);
+                    next.follows_motion = false;
+                    failure = upsert(*slot, std::move(next));
+                    if (!failure) slot->actor.restored_stock_drop = true;
+                }
+                else failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(original.actor), type, true);
+            }
             else
             {
                 auto* actor = native_transport::find_resident_dropped_actor(seat.world, seat.pawn, item.local_actor);
-                const bool enemy_original = !actor && seat.host;
-                if (enemy_original) actor = stock_enemy_drops::ordinary_drop_actor(seat.world, seat.pawn, item.local_actor);
-                failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(actor), type, enemy_original);
+                failure = upsert_original(*slot, std::move(next), static_cast<U::AActor*>(actor), type, false);
             }
             if (failure) result.error = failure;
             else

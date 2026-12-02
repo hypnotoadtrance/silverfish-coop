@@ -418,7 +418,8 @@ class HostDrops:
             if pickup_flag:
                 row["pickup_flag"] = pickup_flag
             candidate.setdefault(record.STATE, {})[drop_id] = row
-            self.actors[drop_id] = (epoch, character, report["actor"])
+            reference = record.stock_drop_reference(guid) if stock_birth else report["actor"]
+            self.actors[drop_id] = (epoch, character, reference)
             result = native_guest_drop._result(row, drop_id, native_guest_drop.DROP)
             result[native_guest_drop.RESULT]["actor"] = report["actor"]
             result[native_guest_drop.RESULT]["magazine"] = report["magazine"]

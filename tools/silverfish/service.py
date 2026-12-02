@@ -5728,8 +5728,10 @@ class Host:
                 if str(error) == resident_drops.PENDING:
                     break
                 outcome = json.loads(target)
+                original = (outcome["actor"] if kind == resident_drops.REPORT else
+                            native_guest_drop_record.stock_drop_reference(outcome["guid"]))
                 try:
-                    await bridge.command(resident_drops.RELEASE, epoch, outcome["actor"], area, metadata,
+                    await bridge.command(resident_drops.RELEASE, epoch, original, area, metadata,
                                          timeout=1, update_status=False)
                 except (OSError, RuntimeError, TimeoutError):
                     break

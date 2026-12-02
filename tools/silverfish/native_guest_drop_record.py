@@ -42,6 +42,10 @@ def valid_id(value) -> bool:
     return isinstance(value, str) and REQUEST_ID.fullmatch(value) is not None
 
 
+def stock_drop_reference(guid: str) -> str:
+    return f"stock:{guid}"
+
+
 def parse_stock_action(fields, game):
     _, area, pawn, epoch, sequence, entry, guid, count, expected, *layout = fields
     if ((game.get("state"), game.get("map"), game.get("pawns", {}).get("local", {}).get("name"))

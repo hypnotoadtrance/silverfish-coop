@@ -600,8 +600,10 @@ class Projection:
                 row = (player_drops or {}).get(drop_id)
                 if row is None:
                     continue
-                if not native_guest_drop_record.actor_matches(area, actor, row.get("class_path"),
-                                                             streamed=phase == "hosting"):
+                guid = row.get("guid")
+                stock = (phase == "hosting" and row.get("owner") == "host" and valid_guid(guid)
+                         and actor == native_guest_drop_record.stock_drop_reference(guid))
+                if not stock and not native_guest_drop_record.actor_matches(area, actor, row.get("class_path")):
                     raise RuntimeError("The resident drop actor did not match the local drop")
                 owned[player_drop_identity(drop_id)] = actor
         self.items = nearby(game, rolls, zone, enemy_frame=enemy_frame, enemy_rolls=enemy_rolls,

@@ -6414,7 +6414,8 @@ namespace
             std::string{guid}, {false, "mutation_unverified_native_drop_claim"}, std::string{pickup_flag}});
         attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid, pickup_flag);
         auto result = attempt.result;
-        if (!result.accepted && !result.status.starts_with("mutation_unverified_")) resident_drop_claims.pop_back();
+        if (result.accepted) silverfish::stock_enemy_drops::retire_claimed_ordinary_drop(roster.world, roster.pawn, guid);
+        else if (!result.status.starts_with("mutation_unverified_")) resident_drop_claims.pop_back();
         return result;
     }
 

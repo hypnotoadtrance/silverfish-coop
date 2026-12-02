@@ -154,13 +154,23 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
             await projection.sync(bridge, game, {}, SESSION, EPOCH, active=True, player_drops=rows,
                                   resident="@".join((SESSION, EPOCH, SCOPE, pawn)), resident_drop_actors=originals)
             frame = bridge.command.await_args.args[-1].split("|")
-            expected_original = [STREAMED_ACTOR] if owner == "host" else []
+            expected_original = [records.stock_drop_reference(GUID)] if owner == "host" else []
             self.assertEqual(frame[13:], expected_original)
         identity = native_world_loot.player_drop_identity(OPERATION)
         observed = [native_world_loot.ROW, OBSERVATORY, EPOCH, identity, HOST, STREAMED_ACTOR, "1", AMMO]
         self.assertEqual(native_world_loot.parse(observed, "hosting", OBSERVATORY)["actor"], STREAMED_ACTOR)
         with self.assertRaises(ValueError):
             native_world_loot.parse([*observed[:4], GUEST, *observed[5:]], "connected", OBSERVATORY)
+
+    async def test_stock_drops_keep_distinct_guids_when_an_actor_path_is_reused(self):
+        for operation, guid in ((OPERATION, GUID), (SECOND_CLAIM, DESTINATION)):
+            report = drops.encode_report(EPOCH, [STREAMED_ACTOR, guid, *COLUMNS[2:]], OBSERVATORY, stock_birth=True)
+            await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, report, operation)
+        rows = self.scope.view(self.host, "host")
+        self.assertEqual({op: row["local_actor"] for op, row in rows.items()}, {
+            OPERATION: records.stock_drop_reference(GUID), SECOND_CLAIM: records.stock_drop_reference(DESTINATION),
+        })
+        self.assertTrue(all("local_actor" not in row for row in self.scope.view(self.host, CHARACTER).values()))
 
     async def test_split_adoption_passes_the_exact_source_and_replays_once(self):
         self.report = drops.encode_report(EPOCH, [*COLUMNS, DESTINATION, "6"], OBSERVATORY)
@@ -230,7 +240,7 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         row = self.host.party[records.STATE][OPERATION]
         self.assertTrue(row["enemy"])
         self.assertTrue(row["escrow"]["pending"])
-        self.assertEqual(self.scope.view(self.host, "host")[OPERATION]["local_actor"], ACTOR)
+        self.assertEqual(self.scope.view(self.host, "host")[OPERATION]["local_actor"], records.stock_drop_reference(GUID))
         self.assertNotIn("local_actor", self.scope.view(self.host, CHARACTER)[OPERATION])
         self.assertIn(OPERATION, drops.HostDrops().view(self.host, CHARACTER))
         self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [row["escrow"]])

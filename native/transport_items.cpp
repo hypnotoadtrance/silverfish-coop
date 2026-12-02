@@ -5655,9 +5655,9 @@ Unreal::UObject* silverfish::native_transport::find_resident_dropped_actor(Unrea
 bool silverfish::native_transport::release_resident_dropped_actor(Unreal::UWorld* world,
     Unreal::UObject* pawn, std::string_view full_name)
 {
-    if (auto* actor = stock_enemy_drops::ordinary_drop_actor(world, pawn, full_name))
-        return !native_guest_drop_projection::owns_actor(actor) &&
-            stock_enemy_drops::release_ordinary_drop(world, pawn, full_name);
+    if (full_name.starts_with(stock_enemy_drops::ordinary_drop_prefix))
+        return stock_enemy_drops::release_ordinary_drop(world, pawn,
+            full_name.substr(stock_enemy_drops::ordinary_drop_prefix.size()));
     if (!Unreal::IsInGameThreadRaw() || resident_drop.world.Get() != world || resident_drop.pawn.Get() != pawn ||
         !resident_drop_current()) return false;
     const auto found = std::ranges::find_if(resident_drop.actors, [&](const auto& entry) {
