@@ -87,6 +87,7 @@ class Playback:
         if self.scope != scope:
             self.scope, self.last = scope, {}
         latest = {}
+        physical = {}
         physical_mask = 0
         hurt_voice = False
         for cue in cues:
@@ -96,6 +97,7 @@ class Playback:
             if (resident_visit and kind) or cue[0] <= self.last.get(kind, 0):
                 continue
             if not kind:
+                physical[cue[0]] = cue[1]
                 physical_mask |= cue[-1]
                 hurt_voice |= cue[1] >= 40
             if kind not in latest or cue[0] > latest[kind][0]:
@@ -125,6 +127,7 @@ class Playback:
                 control.event("native_guest_flashbang_feedback_played", serial=serial, duration=amount,
                               looking_at_it=bool(x))
             if message == "guest hurt feedback played":
+                merged = [[index, physical[index]] for index in sorted(physical) if index != serial] if not kind else []
                 control.event("native_guest_hurt_played", serial=serial, damage=amount, sound_mask=mask,
-                              hit_direction=[x, y, z])
+                              hit_direction=[x, y, z], **({"coalesced": merged} if merged else {}))
         return game

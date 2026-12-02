@@ -62,7 +62,7 @@ class ResidentHurtTests(unittest.IsolatedAsyncioTestCase):
             "9", "5", "1", "2", "3", "5", "1", timeout=1, update_status=False, skip_if_busy=True)
         self.assertEqual(self.game["pawns"]["local"], {"name": PAWN, "health": 55, "regen": 71})
         self.control.event.assert_called_once_with("native_guest_hurt_played", serial=9, damage=5, sound_mask=5,
-                                                   hit_direction=[1, 2, 3])
+                                                   hit_direction=[1, 2, 3], coalesced=[[8, 44]])
 
     async def test_foreign_seat_previous_visit_and_special_cues_do_not_play(self):
         await self.sync({**self.frame, "pawn": PAWN, "save_scope": "b" * 32})

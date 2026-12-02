@@ -9,7 +9,8 @@ from unittest.mock import patch
 import uuid
 
 from tools.silverfish import (
-    native_damage_feedback, native_flare, native_guest_drop_record, native_host_save, native_resident_combat, native_world_loot, runtime,
+    native_damage_feedback, native_flare, native_guest_drop_record, native_guest_ui, native_host_save,
+    native_resident_combat, native_world_loot, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
@@ -455,9 +456,10 @@ def record_hurt(shared, side, identity, result):
     record(shared, f"{side}-stock-dock-hurt-outcome", identity, **result)
 
 
-async def guest_hurt_witness(fixture, client, identity, first, latest, retaliation, previous_hurt):
+async def guest_hurt_witness(fixture, client, identity, starting_health, latest, retaliation, previous_hurt):
     scope = (identity["session"], identity["visit"], DOCK, identity["pawn"])
-    result = {"verified": False, "retaliation": retaliation, "local_pawn": identity["pawn"]}
+    result = {"verified": False, "retaliation": retaliation, "local_pawn": identity["pawn"],
+              "starting_health": starting_health}
     if not retaliation["verified"]:
         return {**result, "error": retaliation["error"]}
     cues = {cue["serial"]: cue for cue in retaliation["cues"]}
@@ -467,18 +469,20 @@ async def guest_hurt_witness(fixture, client, identity, first, latest, retaliati
                     or client.hurt_playback.scope != (*scope, identity["scope"])):
                 return None
             for event in worker_events(client.control):
-                serial = event.get("serial")
-                if (event.get("event") == "native_guest_hurt_played"
-                        and event.get("generation") == client.control.generation
-                        and serial not in previous_hurt and (cue := cues.get(serial))
-                        and math.isclose(event.get("damage", 0.), cue["amount"], abs_tol=.02)):
-                    return event
+                if (event.get("event") != "native_guest_hurt_played"
+                        or event.get("generation") != client.control.generation):
+                    continue
+                acknowledged = [(event.get("serial"), event.get("damage", 0.)), *event.get("coalesced", ())]
+                for serial, damage in acknowledged:
+                    cue = cues.get(serial)
+                    if (serial not in previous_hurt and cue
+                            and math.isclose(damage, cue["amount"], abs_tol=.02)):
+                        return event, cue
             return None
 
         try:
-            result["feedback"] = await wait_for(played, "guest playback of an exact captured stock retaliation cue",
-                                                timeout=GUEST_HURT_WAIT)
-            result["matched_host_cue"] = cues[result["feedback"]["serial"]]
+            result["feedback"], result["matched_host_cue"] = await wait_for(
+                played, "guest playback carrying the captured stock retaliation cue", timeout=GUEST_HURT_WAIT)
         except AssertionError:
             expected = ", ".join(f"{serial} ({cue['amount']} damage)" for serial, cue in cues.items())
             result["error"] = f"No scoped guest playback of recorded host hurt cues {expected}"
@@ -486,9 +490,9 @@ async def guest_hurt_witness(fixture, client, identity, first, latest, retaliati
         result["error"] = retaliation["error"]
 
     result["player_health"] = latest["guest_health"]
-    if client.stock_interaction_scope() == scope and result["player_health"] >= first["guest_health"]:
+    if client.stock_interaction_scope() == scope and result["player_health"] >= starting_health:
         try:
-            observed = await wait_worker(fixture, lambda row: row["guest_health"] < first["guest_health"],
+            observed = await wait_worker(fixture, lambda row: row["guest_health"] < starting_health,
                                          "the guest's stock retaliation health debit", timeout=1.5)
             result["player_health"] = observed["guest_health"]
         except (AssertionError, RuntimeError, TimeoutError) as error:
@@ -531,40 +535,49 @@ async def guest_worker_pickup(shared, fixture, client, identity):
             projection_seen = True
         return row if not row.get("moving") else None
 
-    item = await wait_for(projected, "the exact worker's settled stock loot replica", timeout=8)
-    await drop_visibility(fixture, item["actor"], True)
-    record(shared, "a-stock-dock-loot-ready", identity, drop_id=drop["drop_id"], replica=item, visible=True)
     initial_sequence = client.world_loot.presses.get(item_id, 0)
+
+    def accepted_press():
+        sequence = client.world_loot.presses.get(item_id, 0)
+        return sequence if sequence > initial_sequence else None
+
+    observed_actors = set()
     for attempt in range(1, 4):
         witness_name = f"a-stock-dock-loot-press-{attempt}"
+        item = await wait_for(lambda: accepted_press() or projected(), "the exact worker's settled stock loot replica",
+                              timeout=8 if attempt == 1 else 2)
+        if isinstance(item, int):
+            break
+        actor = item["actor"]
+        observed_actors.add(actor)
+        if attempt == 1:
+            await drop_visibility(fixture, actor, True)
+            record(shared, "a-stock-dock-loot-ready", identity, drop_id=drop["drop_id"], replica=item, visible=True)
+        pressed = await fixture_reply(fixture, 196, f"press|{actor}", retry=(
+            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
+            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
+        ), timeout=2)
+        if pressed not in (b"stock_interact_pressed", b"dock_fixture_drop_absent"):
+            record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=actor, reply=pressed.decode("utf-8"))
+            raise AssertionError(pressed)
         try:
-            pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
-                b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
-                b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
-            ), timeout=2)
-            assert pressed == b"stock_interact_pressed", pressed
-        except AssertionError as error:
-            record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=item["actor"], error=str(error))
-            raise
-        try:
-            sequence = await wait_for(lambda: client.world_loot.presses[item_id]
-                                      if client.world_loot.presses.get(item_id, 0) > initial_sequence else None,
-                                      "the guest worker to accept the native loot press", timeout=1)
+            sequence = await wait_for(accepted_press, "the guest worker to accept the native loot press", timeout=1)
         except AssertionError:
             sequence = None
-        record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=item["actor"],
-               reply=pressed.decode("utf-8"), worker_sequence=sequence)
-        # A report already accepted by the worker has its own idempotent retry.
-        # Repeat stock Interact only while the same drop is still waiting for input.
+        record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=actor, reply=pressed.decode("utf-8"),
+               worker_sequence=sequence, projection_state=client.last_game.get(native_world_loot.KEY, {}).get(item_id),
+               projection_error=client.last_game.get(native_world_loot.ERROR_KEY, {}).get(item_id),
+               ledger_present=drop["drop_id"] in client.gameplay.get(native_guest_drop_record.STATE, {}))
+        # A report accepted by the worker already has an idempotent retry. A refreshed
+        # view may use a new actor for the same scoped drop if the earlier press did not reach it.
         if sequence is not None:
             break
-        current = projected()
-        assert current and current["actor"] == item["actor"], (attempt, current)
     else:
         raise AssertionError(f"The guest worker did not accept the recorded stock presses for {drop['drop_id']}")
     claim = (await witness(shared, "b-stock-dock-loot-claimed", identity, timeout=15))["claim"]
     assert claim["drop_id"] == drop["drop_id"]
-    await drop_visibility(fixture, item["actor"], False)
+    for observed in observed_actors:
+        await drop_visibility(fixture, observed, False)
     row = await fixture_reply(fixture, 133, claim["inventory_guid"], retry=(b"stock_reload_fixture_row_missing",))
     assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
                                        drop["class_path"].encode("ascii")], row[:300]
@@ -573,6 +586,7 @@ async def guest_worker_pickup(shared, fixture, client, identity):
 
 async def guest_fight(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
+    seeded = None
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         seeded = await witness(shared, "b-stock-dock-combat-baseline", identity)
         local = await combat_baseline(fixture, identity["pawn"])
@@ -590,7 +604,22 @@ async def guest_fight(shared, fixture, client, identity):
     assert picked in (b"dock_fixture_equip_dispatched", b"dock_fixture_waiting_equipped_ammo", ready_ammo), picked
     confirmed = await fixture_reply(fixture, 194, f"read-equipped|{guid}", retry=(b"dock_fixture_waiting_",))
     assert confirmed == ready_ammo, ("Stock sidearm selection/readback", confirmed)
-    record(shared, "a-stock-dock-loadout", identity, loadout=own, stock_equip=picked.decode("ascii"))
+    if seeded is not None:
+        # The earlier fall's health update can still be in flight when the private
+        # baseline is seeded. Observe the new host frame and the local save before approach.
+        def host_baseline_received():
+            frame = client.gameplay.get(native_guest_ui.HEALTH, {})
+            return (frame.get("owner"), frame.get("map"), frame.get("epoch"), frame.get("health")) == (
+                identity["character"], DOCK, identity["visit"], seeded["health"])
+
+        await wait_for(host_baseline_received, "the current Dock combat health baseline from the host", timeout=6)
+        baseline = await wait_worker(fixture, lambda row: math.isclose(row["guest_health"], seeded["health"], abs_tol=.02),
+                                     "the local Dock combat health baseline before approach", timeout=6)
+    else:
+        baseline = await read_worker(fixture)
+    starting_health = baseline["guest_health"]
+    record(shared, "a-stock-dock-loadout", identity, loadout=own, stock_equip=picked.decode("ascii"),
+           starting_health=starting_health)
 
     ready = await witness(shared, "b-stock-dock-combat-ready", identity, timeout=19)
     assert ready["guid"] == guid
@@ -667,7 +696,7 @@ async def guest_fight(shared, fixture, client, identity):
 
     retaliation = await witness(shared, "b-stock-dock-hurt", identity)
     latest = await read_worker(fixture)
-    hurt = await guest_hurt_witness(fixture, client, identity, first, latest, retaliation, previous_hurt)
+    hurt = await guest_hurt_witness(fixture, client, identity, starting_health, latest, retaliation, previous_hurt)
     record_hurt(shared, "a", identity, hurt)
 
     report = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
