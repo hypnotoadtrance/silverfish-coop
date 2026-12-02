@@ -3,12 +3,13 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
+from itertools import accumulate
 import time
 
 from . import interaction_timing
 from .control import resident_status
 from .link import measure_quic_packet_mix
-from .local_bridge import SteamFrameTiming
+from .local_bridge import FRAME_INTERVAL_UPPER_US, SteamFrameTiming
 from .native_map_preflight import valid_campaign_package
 from .runtime import SHIPPING, content_root, write_json
 
@@ -92,7 +93,7 @@ class _Traffic:
     by_peer: dict[str, dict[str, int]] = field(default_factory=dict)
     peak_send_interval: dict | None = None
     peak_receive_interval: dict | None = None
-    frame_timing: dict[str, int] = field(default_factory=dict)
+    frame_timing: dict[str, int | list[int]] = field(default_factory=dict)
     slowest_frame_interval: dict | None = None
 
     def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix, frame_timing):
@@ -129,7 +130,11 @@ class _Traffic:
             if frame_peak:
                 self.slowest_frame_interval = interval
         for key, amount in (frame_timing or {}).items():
-            if key != "longest":
+            if key == "interval_counts":
+                totals = self.frame_timing.setdefault(key, [0] * (len(FRAME_INTERVAL_UPPER_US) + 1))
+                for index, count in enumerate(amount):
+                    totals[index] += count
+            elif key != "longest":
                 self.frame_timing[key] = self.frame_timing.get(key, 0) + amount
         self.peak_heartbeat_rtt_us = max(self.peak_heartbeat_rtt_us, rtt)
         for key, amount in link_activity.items():
@@ -156,6 +161,15 @@ class _Traffic:
         if not self.frame_timing:
             del totals["frame_timing"]
             del totals["slowest_frame_interval"]
+        elif counts := self.frame_timing.get("interval_counts"):
+            frames = sum(counts)
+            if frames:
+                cumulative = tuple(accumulate(counts))
+                for percentile in (95, 99):
+                    # A percentile in the overflow bucket has no reported upper bound.
+                    rank = (frames * percentile + 99) // 100
+                    totals["frame_timing"][f"p{percentile}_upper_us"] = next(
+                        (bound for bound, count in zip(FRAME_INTERVAL_UPPER_US, cumulative) if count >= rank), None)
         return {
             **totals,
             "seconds": round(self.seconds, 3),
@@ -229,7 +243,7 @@ class _Report:
                        frame_timing)
 
     def result(self, role, version):
-        return {
+        report = {
             "schema": 1,
             "role": role,
             "version": version,
@@ -239,6 +253,9 @@ class _Report:
             "by_map_and_lobby_size": [{"map": area, "lobby_members": members, **traffic.result()}
                                      for (area, members), traffic in self.groups.items()],
         }
+        if "interval_counts" in self.total.frame_timing:
+            report["frame_interval_upper_us"] = FRAME_INTERVAL_UPPER_US
+        return report
 
 
 @asynccontextmanager

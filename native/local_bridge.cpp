@@ -10208,6 +10208,14 @@ extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV1(
     silverfish::steam_frame_timing::Sample* output, std::uint32_t size)
 {
     if (!output || size != sizeof(*output)) return 0;
+    *output = silverfish::steam_frame_timing::collector.take().timing;
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV2(
+    silverfish::steam_frame_timing::SampleWithHistogram* output, std::uint32_t size)
+{
+    if (!output || size != sizeof(*output)) return 0;
     *output = silverfish::steam_frame_timing::collector.take();
     return 1;
 }

@@ -155,6 +155,26 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                          (OBSERVATORY, 3, 200, hitch))
         self.assertEqual(slow["link_activity"]["snapshot_received_bytes"], 135)
 
+    def test_frame_histogram_merges_windows_before_computing_percentiles(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        bounds = steam_network_report.FRAME_INTERVAL_UPPER_US
+        first, second = ([0] * (len(bounds) + 1) for _ in range(2))
+        first[bounds.index(10000)] = 90
+        second[bounds.index(16667)] = 8
+        second[-1] = 2
+        report.sample(10, frame, (0, 0, 0, 0, 3), {})
+        report.sample(11, frame, (0, 0, 0, 0, 3), {}, frame_timing={"frames": 90, "interval_counts": first})
+        report.sample(12, frame, (0, 0, 0, 0, 3), {}, frame_timing={"frames": 10, "interval_counts": second})
+        measured = report.result("host", VERSION)
+        self.assertEqual(measured["frame_interval_upper_us"], bounds)
+        timing = measured["overall"]["frame_timing"]
+        self.assertEqual(timing["frames"], sum(timing["interval_counts"]))
+        self.assertEqual(timing["p95_upper_us"], 16667)
+        self.assertIsNone(timing["p99_upper_us"])
+        self.assertEqual(timing, measured["by_map_and_lobby_size"][0]["frame_timing"])
+
     def test_network_report_rebases_link_counters_without_changing_steam_totals(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY}, "zone_epoch": "visit"}

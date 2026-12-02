@@ -183,6 +183,19 @@ class _FrameTimingSample(ctypes.Structure):
     )]
 
 
+FRAME_INTERVAL_UPPER_US = (
+    2500, 4167, 5556, 6945, 8334, 10000, 11112, 13334, 16667,
+    20000, 25000, 33333, 41667, 50000, 66667, 100000, 200000, 500000,
+)
+
+
+class _FrameTimingSampleV2(ctypes.Structure):
+    _fields_ = [
+        ("timing", _FrameTimingSample),
+        ("interval_counts", ctypes.c_uint64 * (len(FRAME_INTERVAL_UPPER_US) + 1)),
+    ]
+
+
 class SteamFrameTiming:
     """Drain opt-in game-thread timing without joining its command queue."""
 
@@ -192,21 +205,28 @@ class SteamFrameTiming:
             library = _loaded_bridge_library(image)
             if library is None:
                 return None
-            capture, sample = library.SilverfishSteamFrameCaptureV1, library.SilverfishSteamFrameSampleV1
+            capture = library.SilverfishSteamFrameCaptureV1
+            sample = getattr(library, "SilverfishSteamFrameSampleV2", None)
+            buffer = _FrameTimingSampleV2() if sample is not None else _FrameTimingSample()
+            if sample is None:
+                sample = library.SilverfishSteamFrameSampleV1
         except (AttributeError, OSError):
             return None
         capture.argtypes, capture.restype = [ctypes.c_uint32], ctypes.c_int
-        return cls(capture, sample) if capture(1) else None
+        return cls(capture, sample, buffer) if capture(1) else None
 
-    def __init__(self, capture, sample):
-        sample.argtypes = [ctypes.POINTER(_FrameTimingSample), ctypes.c_uint32]
+    def __init__(self, capture, sample, buffer):
+        sample.argtypes = [ctypes.POINTER(type(buffer)), ctypes.c_uint32]
         sample.restype = ctypes.c_int
         self._capture, self._sample = capture, sample
-        self._buffer = _FrameTimingSample()
+        self._buffer = buffer
 
     def take(self):
-        b = self._buffer
-        if not self._sample(ctypes.byref(b), ctypes.sizeof(b)) or not (b.frames or b.missed_frames):
+        sample = self._buffer
+        if not self._sample(ctypes.byref(sample), ctypes.sizeof(sample)):
+            return None
+        b = getattr(sample, "timing", sample)
+        if not (b.frames or b.missed_frames):
             return None
         stats = {field: getattr(b, field) for field in ("frames", "total_us", "over_33_ms", "over_50_ms", "missed_frames")}
         if b.frames:
@@ -215,6 +235,8 @@ class SteamFrameTiming:
                 longest.update(dispatch_us=b.longest_dispatch_us, engine_bracket_us=b.longest_engine_us,
                                title_hook_us=b.longest_title_us)
             stats["longest"] = longest
+        if isinstance(sample, _FrameTimingSampleV2):
+            stats["interval_counts"] = list(sample.interval_counts)
         return stats
 
     def close(self):

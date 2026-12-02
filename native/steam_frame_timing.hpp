@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +21,21 @@ namespace silverfish::steam_frame_timing
     };
     static_assert(sizeof(Sample) == 10 * sizeof(std::uint64_t));
 
+    // Inclusive upper bounds in microseconds. Intervals above the last bound
+    // go in the overflow bucket. Keep this in sync with the report reader.
+    inline constexpr std::array<std::uint64_t, 18> interval_upper_us{
+        2500, 4167, 5556, 6945, 8334, 10000, 11112, 13334, 16667,
+        20000, 25000, 33333, 41667, 50000, 66667, 100000, 200000, 500000,
+    };
+
+    struct SampleWithHistogram
+    {
+        Sample timing;
+        std::array<std::uint64_t, interval_upper_us.size() + 1> interval_counts{};
+    };
+    static_assert(sizeof(SampleWithHistogram) ==
+                  sizeof(Sample) + (interval_upper_us.size() + 1) * sizeof(std::uint64_t));
+
     class Collector
     {
         using Time = Clock::time_point;
@@ -32,7 +49,7 @@ namespace silverfish::steam_frame_timing
         std::atomic<std::uint64_t> session_{};
         std::atomic<std::uint64_t> missed_{};
         std::mutex mutex_;
-        Sample sample_;
+        SampleWithHistogram sample_;
 
         static std::uint64_t elapsed(Time from, Time to)
         {
@@ -51,18 +68,21 @@ namespace silverfish::steam_frame_timing
             }
             if (session_.load(std::memory_order_relaxed) != session) return;
             const auto interval = elapsed(tick_.begin, next);
-            ++sample_.frames;
-            sample_.total_us += interval;
-            sample_.over_33_ms += interval >= 33334;
-            sample_.over_50_ms += interval >= 50000;
-            if (interval <= sample_.longest_us) return;
-            sample_.longest_us = interval;
+            const auto bucket = std::lower_bound(interval_upper_us.begin(), interval_upper_us.end(), interval);
+            ++sample_.interval_counts[bucket - interval_upper_us.begin()];
+            auto& timing = sample_.timing;
+            ++timing.frames;
+            timing.total_us += interval;
+            timing.over_33_ms += interval >= 33334;
+            timing.over_50_ms += interval >= 50000;
+            if (interval <= timing.longest_us) return;
+            timing.longest_us = interval;
             const bool complete = tick_.dispatched >= tick_.begin && tick_.post >= tick_.dispatched &&
                                   tick_.end >= tick_.post && tick_.end <= next;
-            sample_.longest_phases_available = complete;
-            sample_.longest_dispatch_us = complete ? elapsed(tick_.begin, tick_.dispatched) : 0;
-            sample_.longest_engine_us = complete ? elapsed(tick_.dispatched, tick_.post) : 0;
-            sample_.longest_title_us = complete ? elapsed(tick_.post, tick_.end) : 0;
+            timing.longest_phases_available = complete;
+            timing.longest_dispatch_us = complete ? elapsed(tick_.begin, tick_.dispatched) : 0;
+            timing.longest_engine_us = complete ? elapsed(tick_.dispatched, tick_.post) : 0;
+            timing.longest_title_us = complete ? elapsed(tick_.post, tick_.end) : 0;
         }
 
     public:
@@ -96,11 +116,11 @@ namespace silverfish::steam_frame_timing
 
         void end_title() { tick_.end = Clock::now(); }
 
-        Sample take()
+        SampleWithHistogram take()
         {
             const std::lock_guard lock(mutex_);
-            auto taken = std::exchange(sample_, Sample{});
-            taken.missed = missed_.exchange(0, std::memory_order_relaxed);
+            auto taken = std::exchange(sample_, SampleWithHistogram{});
+            taken.timing.missed = missed_.exchange(0, std::memory_order_relaxed);
             return taken;
         }
     };
