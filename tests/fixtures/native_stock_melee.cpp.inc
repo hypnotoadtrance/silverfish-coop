@@ -1,5 +1,6 @@
 // Included only in the private stock combat verification translation unit.
 #include "guest_melee.hpp"
+#include "resident_party_view.hpp"
 #include "weather_reflection.hpp"
 #include "../tests/fixtures/native_stock_damage_witness.hpp"
 
@@ -462,17 +463,29 @@ namespace
             if (!path.starts_with("stock-melee-approach\t")) return path;
             if (player)
             {
-                const double amount = regen->GetPropertyValueInContainer(canonical);
-                if (hp < 100. || !std::isfinite(amount) || amount < 0.) return "stock_melee_fixture_player_vitals_invalid";
                 if (!witness.original_health)
                 {
+                    const auto amount = regen->GetPropertyValueInContainer(canonical);
+                    auto* max_health = field<U::FDoubleProperty>(local, STR("MaxHealth"));
+                    if (!max_health || !std::isfinite(amount) || amount < 0. ||
+                        silverfish::native_resident_party_view::downed(world, local))
+                        return "stock_melee_fixture_player_vitals_invalid";
+                    const auto baseline = max_health->GetPropertyValueInContainer(local);
+                    if (!std::isfinite(baseline) || baseline < 100. || baseline > 5000.)
+                        return "stock_melee_fixture_player_maximum_invalid";
                     if (!silverfish::fixture::stock_damage::start(local)) return "stock_melee_fixture_damage_watch_unavailable";
                     witness.original_health = hp;
                     witness.original_regen = amount;
+                    // Give each mode its own standing host baseline in the isolated fixture.
+                    health->SetPropertyValueInContainer(canonical, baseline);
+                    regen->SetPropertyValueInContainer(canonical, baseline);
+                    if (health->GetPropertyValueInContainer(canonical) != baseline ||
+                        regen->GetPropertyValueInContainer(canonical) != baseline)
+                        return "stock_melee_fixture_player_vitals_stage_unverified";
+                    witness.health = baseline;
                 }
-                witness.health = *witness.original_health;
                 return std::format("stock-melee-player-staged\t{}\t{}\t{:.8f}\t{:.8f}{}\t{:.4f}\t{:.4f}\t{:.4f}",
-                    melee_fixture_guid_text, label, witness.health, *witness.original_regen,
+                    melee_fixture_guid_text, label, witness.health, witness.health,
                     std::string_view{path}.substr(std::string_view{"stock-melee-approach"}.size()),
                     (*center)[0], (*center)[1], (*center)[2]);
             }
