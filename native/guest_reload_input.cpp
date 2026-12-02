@@ -161,7 +161,6 @@ namespace
         Clock::time_point expires{};
         ReloadWeapon weapon;
         std::string ammo;
-        bool runs_locally{};
     };
 
     Input press;
@@ -180,12 +179,6 @@ namespace
     {
         local_result = {};
         items::clear_local_reload();
-    }
-
-    void cancel_press()
-    {
-        if (press.runs_locally) items::clear_local_reload();
-        press = {};
     }
 
     struct OrdinaryScope
@@ -428,7 +421,7 @@ namespace
         if (!std::isfinite(elapsed) || elapsed < 0 || !std::isfinite(triggered) || triggered < 0)
         {
             iteration.PreventOriginalFunctionCall();
-            cancel_press();
+            press = {};
             return;
         }
 
@@ -437,19 +430,15 @@ namespace
         if (index == 2 && changing_ammo && changing_ammo->GetPropertyValueInContainer(pawn))
         {
             // The stock Completed wrapper only clears this flag while the selector is open.
-            cancel_press();
+            press = {};
             allow_stock_wrapper();
             return;
         }
         const bool current = press.pawn.Get() == pawn && now < press.expires;
         if (index == 1 && current && press.weapon.matches(reload_weapon(pawn)))
         {
-            // Triggered opens the stock selector at its original threshold.
-            if (press.runs_locally)
-            {
-                items::clear_local_reload();
-                press.runs_locally = false;
-            }
+            // This wrapper also runs on taps. The stock graph checks the
+            // hold duration before opening the ammo selector.
             press.expires = now + press_timeout;
             allow_stock_wrapper();
             return;
@@ -457,54 +446,42 @@ namespace
 
         if (index == 0)
         {
-            cancel_press();
-            reload::observe_local_result();
-            if (ordinary_can_begin_reload(pawn))
-            {
-                press.weapon = reload_weapon(pawn);
-                if (!press.weapon.guid.empty())
-                {
-                    press.pawn = pawn;
-                    press.expires = now + press_timeout;
-                    auto* save = ordinary.save.Get();
-                    if (!press.weapon.underbarrel && local_result.unsent.empty() && ordinary_matches(pawn) &&
-                        weapons::can_queue_local_reload(pawn, save))
-                    {
-                        clear_local_result();
-                        press.runs_locally = items::begin_local_reload(pawn, save, press.weapon.guid);
-                        if (press.runs_locally)
-                        {
-                            allow_stock_wrapper();
-                            return;
-                        }
-                    }
-                }
-            }
+            press = {};
+            auto weapon = reload_weapon(pawn);
+            if (!weapon.guid.empty())
+                press = {pawn, now + press_timeout, std::move(weapon)};
+            // Stock also uses this event to right a held physics object.
+            if (ordinary_matches(pawn)) allow_stock_wrapper();
+            else iteration.PreventOriginalFunctionCall();
+            return;
+        }
+        if (index != 2)
+        {
             iteration.PreventOriginalFunctionCall();
             return;
         }
-        if (current && index == 2 && press.runs_locally && press.weapon.matches(reload_weapon(pawn)))
+
+        auto started = std::exchange(press, {});
+        if (!current || !started.weapon.matches(reload_weapon(pawn)) || !ordinary_can_begin_reload(pawn))
         {
-            press = {};
+            iteration.PreventOriginalFunctionCall();
+            return;
+        }
+
+        reload::observe_local_result();
+        auto* save = ordinary.save.Get();
+        // Sample the magazine and reserve immediately before stock Reload.
+        if (!started.weapon.underbarrel && local_result.unsent.empty() && ordinary_matches(pawn) &&
+            weapons::can_queue_local_reload(pawn, save) &&
+            items::begin_local_reload(pawn, save, started.weapon.guid))
+        {
+            pending = {};
             local_result = {pawn, now + result_timeout};
             allow_stock_wrapper();
             return;
         }
-
         iteration.PreventOriginalFunctionCall();
-        if (!iteration.OriginalFunctionCallPrevented()) return;
-        if (!current || index != 2 || sequence == max_sequence)
-        {
-            if (index == 2) cancel_press();
-            return;
-        }
-        auto started = std::exchange(press, {});
-        if (started.runs_locally)
-        {
-            items::clear_local_reload();
-            return;
-        }
-        if (!ordinary_can_begin_reload(pawn) || !started.weapon.matches(reload_weapon(pawn))) return;
+        if (!iteration.OriginalFunctionCallPrevented() || sequence == max_sequence) return;
         pending = {started.pawn, now + intent_timeout, std::move(started.weapon)};
         ++sequence;
         publish_intent(pawn);
@@ -630,17 +607,25 @@ namespace
                 return {false, "native_guest_reload_fixture_selector_did_not_open"};
             return {true, "stock_selector_opened", sequence, 2};
         }
-        const bool local = press.runs_locally;
-        dispatch_fixture(pawn, completed, factory, false);
-        if (local && !press.pawn.Get() && local_result.pawn.Get() == pawn && sequence == before && owns_reload(pawn))
-            return {true, "stock_reloading_locally", sequence, 2};
+        const bool resident = ordinary_matches(pawn);
+        if (resident)
+        {
+            const auto& triggered = schema.events[1];
+            if (!valid_event(triggered) || triggered.value->GetStruct().Get() != started.value->GetStruct().Get())
+                return {false, "native_guest_reload_fixture_wrapper_schema_unavailable"};
+            dispatch_fixture(pawn, triggered, factory, true, 0.05f);
+        }
+        const auto calls = resident ? 3 : 2;
+        dispatch_fixture(pawn, completed, factory, false, resident ? 0.06f : -1.0f);
+        if (resident && !press.pawn.Get() && local_result.pawn.Get() == pawn && sequence == before && owns_reload(pawn))
+            return {true, "stock_reloading_locally", sequence, calls};
         if (press.pawn.Get() || pending.pawn.Get() != pawn || sequence != before + 1 || !owns_reload(pawn))
         {
             press = {};
             pending = {};
             return {false, "native_guest_reload_fixture_completed_not_guarded"};
         }
-        return {true, "stock_pressed", sequence, 2};
+        return {true, "stock_pressed", sequence, calls};
     }
 
     int fixture_result(const Lua& lua, const reload::FixtureResult& result)

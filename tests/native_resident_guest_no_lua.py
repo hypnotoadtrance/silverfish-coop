@@ -75,7 +75,7 @@ async def stock_reload_event(client, worker, area, pawn):
 
     press = await client.bridge.command(RELOAD_FIXTURE, pawn, timeout=2)
     stock = press["native_guest_reload_fixture"]
-    assert (stock["map"], stock["pawn"], stock["stock_wrappers"]) == (area, pawn, 2), stock
+    assert (stock["map"], stock["pawn"], stock["stock_wrappers"]) == (area, pawn, 3), stock
     sequence = stock["sequence"]
 
     def reload_receipt():

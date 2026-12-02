@@ -1381,7 +1381,7 @@ async def prove_guest_reload(shared, fixture, client, identity):
         with patch.object(client.transport, "request", hold_reload):
             stock = await client.bridge.command("native-guest-reload-input-fixture", identity["pawn"], timeout=3)
             press = stock["native_guest_reload_fixture"]
-            assert (press["map"], press["pawn"], press["stock_wrappers"]) == (OBSERVATORY, identity["pawn"], 2), press
+            assert (press["map"], press["pawn"], press["stock_wrappers"]) == (OBSERVATORY, identity["pawn"], 3), press
             try:
                 await asyncio.wait_for(sent.wait(), timeout=6)
             except TimeoutError as error:
