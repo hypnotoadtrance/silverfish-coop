@@ -136,6 +136,14 @@
         std::chrono::steady_clock::time_point expires;
     };
 
+    struct DocumentActivation
+    {
+        U::FWeakObjectPtr item;
+        journal::DialogueQuest quest;
+        int channel;
+        bool started{};
+    };
+
     struct DialogueEffectCapture
     {
         U::FWeakObjectPtr card;
@@ -165,6 +173,7 @@
         std::deque<std::string> pending;
         std::uint64_t serial{};
         std::deque<DialogueActivation> dialogue;
+        std::optional<DocumentActivation> document;
         struct DialogueTurnIn
         {
             U::FWeakObjectPtr card;
@@ -202,6 +211,7 @@
         };
         std::deque<DialogueReceipt> dialogue_receipts;
         std::deque<DialogueActivation> dialogue;
+        std::optional<DocumentActivation> document;
         DialogueEffectCapture effects;
         std::optional<QuestTriggerCapture> trigger;
         std::deque<std::string> trigger_occurrences;

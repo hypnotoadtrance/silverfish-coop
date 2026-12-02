@@ -10,6 +10,7 @@ void journal::install_photo_hooks()
             call.OriginalFunctionCallPrevented()) return;
         try
         {
+            begin_mission_document(component, function, channel);
             begin_narrative_note(component, function, channel);
             begin_dialogue_effects(component, function, channel);
             if (defer_trigger_rewards(call, component, function)) return;
@@ -41,6 +42,7 @@ void journal::install_photo_hooks()
         const bool ran = !call.OriginalFunctionCallPrevented();
         try
         {
+            complete_mission_document(component, function, parameters, channel, ran);
             complete_narrative_note(component, function, parameters, channel, ran);
             complete_dialogue_effects(component, function, channel, ran);
             complete_scripted_dialogue(component, function, parameters, channel, ran);
@@ -51,7 +53,9 @@ void journal::install_photo_hooks()
         catch (const std::exception&)
         {
             photo_guest.capture.reset();
+            photo_guest.document.reset();
             photo_host.capture.reset();
+            photo_host.document.reset();
             photo_guest.effects = {};
             photo_guest.narrative_channel = -1;
             photo_host.effects = {};

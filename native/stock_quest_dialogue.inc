@@ -28,6 +28,98 @@ namespace
             photo_guest.serial <= sequence_limit && count <= sequence_limit - photo_guest.serial;
     }
 
+    U::UFunction* stock_quest_start(U::UObject* instance)
+    {
+        auto* start = find<U::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:AddQuest_ByName"));
+        auto* name = field<U::FNameProperty>(start, STR("Quest_ID"));
+        return exact(instance, instance_path) && live(start) && start->GetOuterPrivate() == instance->GetClassPrivate() &&
+            !start->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) && start->GetNumParms() == 1 &&
+            start->GetParmsSize() == sizeof(U::FName) && !start->GetReturnProperty() && name &&
+            name->GetOffset_Internal() == 0 && name->GetSize() == sizeof(U::FName) &&
+            name->HasAnyPropertyFlags(U::CPF_Parm) && !name->HasAnyPropertyFlags(U::CPF_OutParm) ? start : nullptr;
+    }
+
+    bool mission_document_use(U::UFunction* function)
+    {
+        static const U::FName name{STR("Use_Item_Primary")};
+        return function && function->GetFName() == name && function == find<U::UFunction>(STR(
+            "/Game/Classes/Items/Key_Items/MissionDoc_Master.MissionDoc_Master_C:Use_Item_Primary"));
+    }
+
+    void begin_mission_document(U::UObject* item, U::UFunction* function, int channel)
+    {
+        const bool host = photo_guest.session.empty();
+        auto& document = host ? photo_host.document : photo_guest.document;
+        if (document || !mission_document_use(function) || !live(item) ||
+            !item->IsA(U::Cast<U::UClass>(function->GetOuterPrivate())) ||
+            (!host && photo_guest.dialogue.size() >= photo_queue_limit)) return;
+        auto* world = U::Cast<U::UWorld>((host ? photo_host.world : photo_guest.world).Get());
+        auto* save = dialogue_save(world, host);
+        auto* instance = object(world, STR("OwningGameInstance"));
+        if (!save || !instance || object(item, STR("As Game Instance FP")) != instance ||
+            static_cast<U::AActor*>(item)->GetWorld() != world) return;
+        auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
+        auto* quest = field<U::FStructProperty>(item, STR("QuestID"));
+        auto* table_field = field<U::FObjectProperty>(handle, STR("DataTable"));
+        auto* row_field = field<U::FNameProperty>(handle, STR("RowName"));
+        if (!handle || !quest || quest->GetStruct().Get() != handle || !table_field || !row_field) return;
+        const auto* value = quest->ContainerPtrToValuePtr<void>(item);
+        auto* table = U::Cast<U::UDataTable>(table_field->GetObjectPropertyValue(
+            table_field->ContainerPtrToValuePtr<void>(value)));
+        const auto key = row_field->GetPropertyValueInContainer(value);
+        QuestMap rows;
+        if (!live(table) || key.IsNone() || !rows.bind(save) || table->GetRowStruct().Get() != rows.type ||
+            !table->FindRowUnchecked(key) || rows.entries.find_value(rows.entries.data(save), key)) return;
+        auto id = wire_id(key);
+        auto source = RC::to_utf8_string(table->GetPathName());
+        if (!valid_id(id) || !valid_table_path(source)) return;
+        document = DocumentActivation{item, {std::move(id), std::move(source)}, channel};
+    }
+
+    void complete_mission_document(U::UObject* receiver, U::UFunction* function, const void* args, int channel, bool ran)
+    {
+        const bool host = photo_guest.session.empty();
+        auto& document = host ? photo_host.document : photo_guest.document;
+        if (!document || !function) return;
+        auto& capture = *document;
+        static const U::FName start_name{STR("AddQuest_ByName")};
+        auto* world = U::Cast<U::UWorld>((host ? photo_host.world : photo_guest.world).Get());
+        if (function->GetFName() == start_name)
+        {
+            if (!ran || !args || receiver != object(world, STR("OwningGameInstance")) ||
+                function != stock_quest_start(receiver)) return;
+            const auto key = known_name(capture.quest.id);
+            auto* parameter = field<U::FNameProperty>(function, STR("Quest_ID"));
+            capture.started |= key && parameter && parameter->GetPropertyValueInContainer(args) == *key;
+            return;
+        }
+        if (capture.channel != channel || capture.item.Get() != receiver || !mission_document_use(function)) return;
+        auto completed = std::exchange(document, std::nullopt);
+        if (!ran || !completed->started || (!host && photo_guest.dialogue.size() >= photo_queue_limit)) return;
+        auto* save = dialogue_save(world, host);
+        QuestMap rows;
+        const auto key = known_name(completed->quest.id);
+        if (!save || !key || !rows.bind(save) || !rows.bind_display()) return;
+        const auto* source = journal::loaded_template(rows.type, completed->quest.id, completed->quest.table);
+        auto* active = rows.entries.data(save);
+        auto* row = rows.entries.find_value(active, *key);
+        if (!source) return;
+        if (!row)
+        {
+            auto* stock = stock_table(rows);
+            const int step = rows.step->GetPropertyValueInContainer(source);
+            if (!stock || stock->FindRowUnchecked(*key) || step <= 0 ||
+                step > rows.final->GetPropertyValueInContainer(source)) return;
+            row = insert_quest(rows, active, *key, source, step);
+        }
+        if (!host && row && rows.same_display(row, source) &&
+            std::ranges::none_of(photo_guest.dialogue, [&](const auto& queued) {
+                return queued.quest.id == completed->quest.id;
+            }))
+            photo_guest.dialogue.push_back({std::move(completed->quest),
+                std::chrono::steady_clock::now() + dialogue_lifetime});
+    }
+
     bool relay_dialogue_turnin(photo_hook::TCallbackIterationData<void>& call, U::UObject* card, U::UFunction* function)
     {
         const auto& turnin = photo_guest.turnin;
@@ -41,17 +133,8 @@ namespace
             !dialogue_save(world, false) || !turnins_fit(pending->targets.size())) return false;
 
         auto* instance = object(world, STR("OwningGameInstance"));
-        U::UFunction* start = nullptr;
-        if (!pending->activations.empty())
-        {
-            start = find<U::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:AddQuest_ByName"));
-            auto* name = field<U::FNameProperty>(start, STR("Quest_ID"));
-            if (!exact(instance, instance_path) || !live(start) || start->GetOuterPrivate() != instance->GetClassPrivate() ||
-                start->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || start->GetNumParms() != 1 ||
-                start->GetParmsSize() != sizeof(U::FName) || start->GetReturnProperty() || !name ||
-                name->GetOffset_Internal() != 0 || name->GetSize() != sizeof(U::FName) ||
-                !name->HasAnyPropertyFlags(U::CPF_Parm) || name->HasAnyPropertyFlags(U::CPF_OutParm)) return false;
-        }
+        auto* start = pending->activations.empty() ? nullptr : stock_quest_start(instance);
+        if (!pending->activations.empty() && !start) return false;
 
         const auto previous = photo_guest.pending.size();
         auto next = photo_guest.serial;
