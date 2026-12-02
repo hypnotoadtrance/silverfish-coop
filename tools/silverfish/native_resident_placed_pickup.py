@@ -25,6 +25,7 @@ FRAME = "native_resident_placed_pickups"
 HOST_INPUT = b"native-resident-placed-pickup-host\t"
 GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
 PENDING = "native_placed_pickup_reply_pending"
+BRIDGE_BUSY = "native_placed_pickup_bridge_busy"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
 _APPLIED = frozenset(("added", "present", "merged"))
@@ -43,6 +44,7 @@ _CRITTER = re.compile(r"critter:([^#]{1,180})#([1-9][0-9]{0,4})")
 _CRITTER_ITEMS = frozenset(f"/Game/Classes/Items/Item_{item}.Item_{item}_C"
                            for item in ("LiveFrog", "LiveWeta", "DeadBeetle"))
 _MAX_REPLAYS = 4 * party.RECENT_ACTIONS
+_NATIVE_RECEIPT_CAPACITY = 64  # PlacedPickupReceipt in local_bridge.cpp
 _VIEW_BATCH = 8
 _VIEW_RETRY_SECONDS = .5
 _QUEST_LIMIT = 32
@@ -266,15 +268,23 @@ class Claim:
         return [ACTION, target(self.visit[1], self.source, self.class_path, auto_equip=self.auto_equip), None]
 
 
+@dataclass
+class PendingClaim:
+    claim: Claim
+    dispatch_index: int
+    retry_at: float = 0.0
+    last_deferred: str | None = None
+
+
 class HostClaims:
     """Keep the placed source and its typed receipt together until the native outcome is known."""
 
     def __init__(self):
-        self.pending = None
+        self.pending = OrderedDict()
+        self._dispatch_index = 0
+        self._claim_visit = None
         self._replays = OrderedDict()
         self._lock = asyncio.Lock()
-        self._retry_at = 0.0
-        self._last_deferred = None
         self._publication = None
         self._stock_visit = None
         self._stock_revision = 0
@@ -282,6 +292,19 @@ class HostClaims:
         self._retirement_scope = None
         self._retirements = OrderedDict()
         self._next_stock_probe = 0.0
+
+    def _observe_claim_visit(self, visit):
+        if self._claim_visit != visit:
+            self._claim_visit = visit
+            self.pending.clear()
+            self._dispatch_index = 0
+
+    def blocked(self, owner, source):
+        if owner in self.pending or any(entry.claim.source == source for entry in self.pending.values()):
+            return True
+        # Do not let new results evict an unacknowledged command in the game.
+        return any(self._dispatch_index - entry.dispatch_index >= _NATIVE_RECEIPT_CAPACITY - 1
+                   for entry in self.pending.values())
 
     def _stock_available(self, visit, source, class_path):
         return self._stock_visit == visit and self._stock_respawns.get(source) == (class_path, True)
@@ -392,6 +415,7 @@ class HostClaims:
         async with self._lock:
             epoch, source, class_path = parse_target(value)
             visit = _host_visit(host)
+            self._observe_claim_visit(visit)
             player = host.party["players"].get(owner)
             if (not visit or epoch != visit[1] or source_map(source, class_path) != visit[2] or not _token(operation)
                     or not bridge.local_bridge or host.transitioning or host.native_checkpoint_unsafe or not player):
@@ -412,11 +436,14 @@ class HostClaims:
                 raise party.RuleError("native_placed_pickup_visit_unavailable")
             if not named_actor(visit[2], pawn, "Player_FP_C"):
                 raise party.RuleError("native_placed_pickup_owner_unavailable")
-            if self.pending and self.pending.visit != visit:
-                self.pending = None
-            if self.pending and self.pending != claim:
-                if self.pending.key == claim.key:
+            current = self.pending.get(owner)
+            if current and current.claim.key == claim.key:
+                if current.claim != claim:
                     raise party.RuleError("operation_id_conflict")
+                if time.monotonic() < current.retry_at:
+                    raise party.RuleError(PENDING)
+                return await self._dispatch(host, bridge, current, retry=True)
+            if self.blocked(owner, source):
                 raise party.RuleError(PENDING)
             previous = host.party.get(native_loose_pickup.STATE, {}).get(source)
             if previous:
@@ -424,31 +451,30 @@ class HostClaims:
                 if (previous["mode"] == 2 or previous["epoch"] == epoch and not (timed and "|" in source)
                         or timed and not self._stock_available(visit, source, class_path)):
                     raise party.RuleError("native_placed_pickup_already_claimed")
-            return await self._dispatch(host, bridge, claim)
+            self._dispatch_index += 1
+            entry = PendingClaim(claim, self._dispatch_index)
+            self.pending[owner] = entry
+            return await self._dispatch(host, bridge, entry, retry=False)
 
     async def reconcile(self, host, bridge):
         async with self._lock:
-            claim = self.pending
-            if not claim:
+            self._observe_claim_visit(_host_visit(host))
+            if host.transitioning or host.native_checkpoint_unsafe:
                 return
-            if _host_visit(host) != claim.visit:
-                self.pending = None
-                return
-            if host.transitioning or host.native_checkpoint_unsafe or time.monotonic() < self._retry_at:
+            now = time.monotonic()
+            entry = next((entry for entry in self.pending.values() if now >= entry.retry_at), None)
+            if entry is None:
                 return
             try:
-                await self._dispatch(host, bridge, claim)
+                await self._dispatch(host, bridge, entry, retry=True)
             except party.RuleError:
                 # Either the refusal settled the pending claim or the same command can be retried.
                 return
 
-    async def _dispatch(self, host, bridge, claim):
+    async def _dispatch(self, host, bridge, entry, *, retry):
+        claim = entry.claim
         _, epoch, area, scope = claim.visit
-        uncertain = self.pending is not None
-        if not uncertain:
-            self._last_deferred = None
-        self.pending = claim
-        self._retry_at = time.monotonic() + .25
+        self.pending.move_to_end(claim.owner)
         try:
             route = ("auto",) if claim.auto_equip else ()
             receipt = await bridge.command(ACTION, scope, area, claim.owner, claim.pawn,
@@ -472,20 +498,22 @@ class HostClaims:
                 raise PickupReplyError("Native authored quest placement changed identity")
         except PickupRefused as error:
             if not str(error).startswith("mutation_unverified_"):
-                self.pending = None
+                del self.pending[claim.owner]
                 raise
-            self._deferred(host, claim, error)
+            self._deferred(host, entry, error)
             raise party.RuleError(PENDING) from error
         except LocalCommandNotSubmitted as error:
-            if not uncertain:
-                self.pending = None
-                raise party.RuleError("native_placed_pickup_bridge_busy") from error
+            if not retry:
+                del self.pending[claim.owner]
+                raise party.RuleError(BRIDGE_BUSY) from error
             raise party.RuleError(PENDING) from error
         except (OSError, RuntimeError, ValueError) as error:
-            self._deferred(host, claim, error)
+            self._deferred(host, entry, error)
             raise party.RuleError(PENDING) from error
-        if _host_visit(host) != claim.visit:
-            self.pending = None
+        finally:
+            entry.retry_at = time.monotonic() + .25
+        if (visit := _host_visit(host)) != claim.visit:
+            self._observe_claim_visit(visit)
             raise party.RuleError("native_placed_pickup_visit_unavailable")
 
         owner = claim.owner
@@ -537,7 +565,7 @@ class HostClaims:
         self._replays[claim.key] = claim.owner_source, result
         if len(self._replays) > _MAX_REPLAYS:
             self._replays.popitem(last=False)
-        self.pending = None
+        del self.pending[claim.owner]
         native_pickup_audio.committed(host, claim.pawn, claim.operation, claim.class_path, credit=credit)
         with contextlib.suppress(OSError, RuntimeError):
             event = "native_resident_mushroom_claimed" if mushroom else "native_resident_placed_pickup_claimed"
@@ -567,10 +595,11 @@ class HostClaims:
             raise PickupReplyError("Unexpected native placed pickup merge")
         return row
 
-    def _deferred(self, host, claim, error):
+    def _deferred(self, host, entry, error):
         reason = str(error)[:160]
-        if reason != self._last_deferred:
-            self._last_deferred = reason
+        if reason != entry.last_deferred:
+            entry.last_deferred = reason
+            claim = entry.claim
             with contextlib.suppress(OSError, RuntimeError):
                 host.control.event("native_resident_placed_pickup_deferred", operation_id=claim.operation,
                                    source=claim.source, reason=reason)

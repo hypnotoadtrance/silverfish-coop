@@ -1,10 +1,12 @@
 import asyncio
+from collections import deque
 import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+import uuid
 
-from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party
+from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party, service
 from tools.silverfish import native_resident_placed_pickup as pickup
 from tools.silverfish import native_dead_drop
 from tools.silverfish.authored_cash import SMALL_STACK
@@ -543,29 +545,66 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.last_seen -= 2
         self.assertIsNone(self.worker.quest_frame(self.host))
 
-    async def test_lost_native_reply_reconciles_exact_operation_before_unblocking_competing_claim(self):
-        async def dispatch(*_args, **_kwargs):
-            if self.bridge.command.await_count == 1:
-                raise LocalCommandReplyUnavailable()
-            return ITEM
-
-        self.bridge.command.side_effect = dispatch
+    async def test_lost_native_reply_blocks_only_conflicting_claims_and_replays_exact_operation(self):
+        other = pickup.target(EPOCH, OTHER, CLASS)
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), dict(ITEM, guid="B" * 32), ITEM]
         with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
             await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
-        self.assertEqual(self.worker.pending.operation, OPERATION)
+        self.assertEqual(self.worker.pending[OWNER].claim.operation, OPERATION)
         self.assertEqual(self.worker.frame(self.host)["items"], {})
         with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
             await self.worker.claim(self.host, self.bridge, FRIEND, self.request, OTHER_OP)
         with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
-            await self.worker.claim(self.host, self.bridge, OWNER, pickup.target(EPOCH, OTHER, CLASS), OPERATION)
-        self.worker._retry_at = 0
+            await self.worker.claim(self.host, self.bridge, OWNER, other, OPERATION)
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await self.worker.claim(self.host, self.bridge, OWNER, other, OTHER_OP)
+        await self.worker.claim(self.host, self.bridge, FRIEND, other, OTHER_OP)
+        self.assertEqual(self.worker.frame(self.host)["items"], {OTHER: CLASS})
+        self.worker.pending[OWNER].retry_at = 0
         await self.worker.reconcile(self.host, self.bridge)
-        self.assertIsNone(self.worker.pending)
-        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS})
-        self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[1])
-        self.assertEqual(self.host.guest_inventory_view_revision, 1)
+        self.assertFalse(self.worker.pending)
+        self.assertEqual(self.worker.frame(self.host)["items"], {SOURCE: CLASS, OTHER: CLASS})
+        self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[2])
+        self.assertEqual(self.host.guest_inventory_view_revision, 2)
         self.assertFalse(self.host.native_checkpoint_unsafe)
         self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_retry_rotates_between_pending_owners(self):
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), LocalCommandReplyUnavailable(),
+                                           LocalCommandReplyUnavailable(), dict(ITEM, guid="B" * 32), ITEM]
+        for owner, source, operation in ((OWNER, SOURCE, OPERATION), (FRIEND, OTHER, OTHER_OP)):
+            with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+                await self.worker.claim(self.host, self.bridge, owner, pickup.target(EPOCH, source, CLASS), operation)
+            self.worker.pending[owner].retry_at = 0
+        await self.worker.reconcile(self.host, self.bridge)
+        self.worker.pending[OWNER].retry_at = 0
+        await self.worker.reconcile(self.host, self.bridge)
+        self.assertEqual(self.worker.frame(self.host)["items"], {OTHER: CLASS})
+        await self.worker.reconcile(self.host, self.bridge)
+        first, second, retry_first, retry_second, final = self.bridge.command.await_args_list
+        self.assertEqual(first, retry_first)
+        self.assertEqual(second, retry_second)
+        self.assertEqual(first, final)
+        self.assertFalse(self.worker.pending)
+
+    async def test_unacknowledged_receipt_reserves_its_native_cache_slot(self):
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), dict(ITEM, guid="B" * 32), ITEM]
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
+        entry = self.worker.pending[OWNER]
+        self.worker._dispatch_index = entry.dispatch_index + pickup._NATIVE_RECEIPT_CAPACITY - 2
+        await self.worker.claim(self.host, self.bridge, FRIEND, pickup.target(EPOCH, OTHER, CLASS), OTHER_OP)
+        self.assertTrue(self.worker.blocked("host", STREAM_SOURCE))
+        entry.retry_at = 0
+        await self.worker.reconcile(self.host, self.bridge)
+        self.assertFalse(self.worker.blocked("host", STREAM_SOURCE))
+
+    async def test_checkpoint_proposal_cannot_omit_a_recovering_pickup(self):
+        self.host.resident_bags = SimpleNamespace(pending=None)
+        self.host.resident_placed_pickups = SimpleNamespace(pending={OWNER: object()}, reconcile=AsyncMock())
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await service.Host.checkpoint_native(self.host, self.bridge, proposed_party=dict(self.host.party))
+        self.host.resident_placed_pickups.reconcile.assert_not_called()
 
     async def test_refusals_do_not_change_inventory_or_stick_a_checkpoint_fence(self):
         self.bridge.command.side_effect = [LocalCommandNotSubmitted(),
@@ -573,7 +612,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         for reason in ("bridge_busy", "source_unavailable"):
             with self.assertRaisesRegex(party.RuleError, reason):
                 await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
-            self.assertIsNone(self.worker.pending)
+            self.assertFalse(self.worker.pending)
             self.assertEqual(self.worker.frame(self.host)["items"], {})
         result = await self.worker.claim(self.host, self.bridge, "host", self.request, OTHER_OP)
         self.assertNotIn(native_inventory_grant.PICKUP, result)
@@ -582,6 +621,21 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.queue_guest_save.assert_not_called()
         self.host.checkpoint_native.assert_not_awaited()
 
+    async def test_host_retries_an_unsubmitted_press_without_repeating_the_input(self):
+        press = (SAVE, OBSERVATORY, pawn(0), SOURCE, CLASS, 1, False)
+        self.host.resident_placed_inputs = deque(maxlen=8)
+        self.host.resident_placed_pickups = self.worker
+        self.bridge.input_namespace = uuid.uuid4()
+        self.bridge.resident_placed_pickup_presses = Mock(side_effect=[(press,), ()])
+        self.bridge.command.side_effect = [LocalCommandNotSubmitted(), ITEM]
+        with patch.object(self.worker, "refresh_respawns", AsyncMock()):
+            await service.Host.service_resident_placed_pickups(self.host, self.bridge)
+            self.assertEqual(tuple(self.host.resident_placed_inputs), ((EPOCH, press),))
+            await service.Host.service_resident_placed_pickups(self.host, self.bridge)
+        self.assertEqual(self.bridge.command.await_args_list[0], self.bridge.command.await_args_list[1])
+        self.assertFalse(self.host.resident_placed_inputs)
+        self.assertTrue(self.host.pending_host_save)
+
     async def test_unverified_mutation_keeps_pending_until_exact_receipt_or_visit_loss(self):
         self.bridge.command.side_effect = [
             pickup.PickupRefused("mutation_unverified_placed_pickup_retirement"),
@@ -589,19 +643,35 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         ]
         with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
             await self.worker.claim(self.host, self.bridge, OWNER, self.request, OPERATION)
-        self.worker._retry_at = 0
+        self.worker.pending[OWNER].retry_at = 0
         await self.worker.reconcile(self.host, self.bridge)
-        self.assertEqual(self.worker.pending.operation, OPERATION)
+        self.assertEqual(self.worker.pending[OWNER].claim.operation, OPERATION)
         self.assertFalse(self.host.native_checkpoint_unsafe)
         self.assertEqual(self.worker.frame(self.host)["items"], {})
         self.host.zone_epoch = NEXT_EPOCH
         await self.worker.reconcile(self.host, self.bridge)
-        self.assertIsNone(self.worker.pending)
+        self.assertFalse(self.worker.pending)
         self.assertEqual(self.bridge.command.await_count, 2)
         self.host.queue_guest_save.assert_not_called()
 
 
 class GuestViewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_retries_an_unsubmitted_claim_with_its_original_operation(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        claim = {"actor": CASH_SOURCE, "class_path": SMALL_STACK.class_path, "epoch": EPOCH,
+                 "owner": OWNER, "wallet_credit": CASH["cash"]}
+        client = SimpleNamespace(
+            stock_interaction_scope=lambda: scope, stock_pickup_slots=asyncio.Semaphore(2),
+            invite={"character_id": OWNER}, control=Mock(),
+            resident_placed_pickup_view=Mock(spec=pickup.GuestView, retire=AsyncMock()),
+            gameplay_action=AsyncMock(side_effect=[party.RuleError(pickup.BRIDGE_BUSY),
+                                                  {native_loose_pickup.PROOF: claim}]),
+        )
+        value = pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)
+        await service.Client.finish_resident_placed_pickup(client, scope, OPERATION, value)
+        self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])
+        client.resident_placed_pickup_view.retire.assert_awaited_once_with(client, scope, CASH_SOURCE, SMALL_STACK.class_path)
+
     async def test_guest_presentation_keeps_auto_equip_distinct_from_nearby_pickup(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
         bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "added"}))

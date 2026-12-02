@@ -969,6 +969,9 @@ class Host:
         if self.resident_bags.pending:
             raise party.RuleError(native_resident_bags.PENDING)
         if self.resident_placed_pickups.pending:
+            # A caller's proposed state was built before the missing ledger receipt.
+            if proposed_party is not None:
+                raise party.RuleError(native_resident_placed_pickup.PENDING)
             await self.resident_placed_pickups.reconcile(self, bridge)
             if self.resident_placed_pickups.pending:
                 raise party.RuleError(native_resident_placed_pickup.PENDING)
@@ -5607,19 +5610,27 @@ class Host:
         for press in bridge.resident_placed_pickup_presses(host=True):
             if len(self.resident_placed_inputs) < self.resident_placed_inputs.maxlen:
                 self.resident_placed_inputs.append((self.zone_epoch, press))
-        for _ in range(_NATIVE_REQUESTS_PER_PASS):
-            if not self.resident_placed_inputs or self.resident_placed_pickups.pending:
-                break
-            epoch, (scope, area, pawn, source, class_path, sequence, auto_equip) = self.resident_placed_inputs.popleft()
+        for _ in range(min(len(self.resident_placed_inputs), _NATIVE_REQUESTS_PER_PASS)):
+            entry = self.resident_placed_inputs.popleft()
+            epoch, (scope, area, pawn, source, class_path, sequence, auto_equip) = entry
             game = self.last_game
             if (epoch, scope, area, pawn) != (self.zone_epoch, game.get("save_scope"), game.get("map"),
                                               game.get("pawns", {}).get("local", {}).get("name")):
+                continue
+            if "host" in self.resident_placed_pickups.pending:
+                self.resident_placed_inputs.appendleft(entry)
+                break
+            if self.resident_placed_pickups.blocked("host", source):
+                self.resident_placed_inputs.append(entry)
                 continue
             operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:{scope}:placed-pickup:{sequence}").hex
             try:
                 target = native_resident_placed_pickup.target(epoch, source, class_path, auto_equip=auto_equip)
                 await self.resident_placed_pickups.claim(self, bridge, "host", target, operation)
             except (OSError, RuntimeError, ValueError) as error:
+                if str(error) == native_resident_placed_pickup.BRIDGE_BUSY:
+                    self.resident_placed_inputs.appendleft(entry)
+                    break
                 self.control.event("native_resident_placed_pickup_refused", operation_id=operation,
                                    reason=str(error), source=source)
         await self.resident_placed_pickups.refresh_respawns(self, bridge)
@@ -5876,8 +5887,7 @@ class Host:
 
         def stock_input_ready():
             # Other collectors may have drained the native FIFO into the shared demultiplexer.
-            return (bridge.resident_host_crate_ready()
-                    or (not self.resident_placed_pickups.pending and bridge.resident_placed_pickup_ready()))
+            return bridge.resident_host_crate_ready() or bridge.resident_placed_pickup_ready()
 
         async def end_session(_operation):
             return await self.end_session(bridge, transport)
@@ -9354,7 +9364,7 @@ class Client:
                         reply = await self.gameplay_action(native_resident_placed_pickup.ACTION, operation, target)
                         break
                     except ValueError as error:
-                        if str(error) != native_resident_placed_pickup.PENDING:
+                        if str(error) not in (native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY):
                             raise
                     except link.LinkError:
                         continue
