@@ -1,4 +1,4 @@
-    // Shared by stock context Drop, Ctrl-click, and dragging a whole row to Nearby.
+    // Shared by stock context Drop, Ctrl-click, and dragging rows or split portions to Nearby.
     constexpr auto stock_drop_take = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C:TakeCard");
     constexpr auto stock_slot_drop_take = STR("/Game/Classes/GUI/New/Components/ItemSlot.ItemSlot_C:TakeCard");
     constexpr auto stock_drop_insert = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C:InsertItem");
@@ -11,6 +11,8 @@
         Unreal::FWeakObjectPtr screen, type;
         Guid guid{};
         silverfish::loot_escrow::StockRow stock;
+        Guid split_source{};
+        int split_remaining{};
     };
 
     struct StockDropAttempt
@@ -145,6 +147,70 @@
             resident_drop.source = {screen, type, guid, std::move(*stock)};
     }
 
+    void resident_drop_split_cursor(Iteration& iteration, Unreal::UObject* manager, Unreal::UFunction* function)
+    {
+        if (!entries || resident_drop.scope.empty() || !function || !live(manager) ||
+            function->GetFName() != entries->move_to_cursor || iteration.OriginalFunctionCallPrevented() ||
+            !exact_class(manager, manager_path) || function->GetOuterPrivate() != manager->GetClassPrivate() ||
+            function->GetNumParms() != 1 || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || !resident_drop_current()) return;
+
+        auto* screen = object_field(manager, STR("ParentScreen"));
+        auto* panel = object_field(screen, STR("BackpackPanel"));
+        auto* popup = object_field(manager, STR("SplitStackPopup"));
+        auto* splitting = field<Unreal::FBoolProperty>(manager, STR("IsSplittingStack"));
+        if (!resident_drop_menu(screen) || !exact_backpack_panel(panel, manager) ||
+            object_field(panel, STR("Target")) != resident_drop.instance.Get() ||
+            !splitting || !splitting->GetPropertyValueInContainer(manager) ||
+            !exact_class(popup, split_popup_path) || !same_widget_player(popup)) return;
+
+        auto* card = object_field(popup, STR("ItemCard"));
+        if (!exact_class(card, card_path) || !same_widget_player(card) ||
+            object_field(card, STR("ItemManager")) != manager || !array_has_widget(panel, STR("Cards"), card, false)) return;
+        const auto original = card_item(card);
+        const auto held = inventory_item(manager, STR("HeldItem"));
+        const GuidFields fields(held.structure);
+        auto* held_row = field<Unreal::FStructProperty>(manager, STR("HeldItem"));
+        auto* classes = field<Unreal::FClassProperty>(held.structure, item_class_name);
+        auto* units = field<Unreal::FIntProperty>(held.structure, item_ammo_name);
+        auto* never_drop = field<Unreal::FBoolProperty>(held.structure, item_never_drop_name);
+        auto* count = field<Unreal::FIntProperty>(popup, STR("Count"));
+        auto* type = Unreal::Cast<Unreal::UClass>(object_value(classes, held.value));
+        if (original.panel != panel || !original.value || !held.value || original.structure != held.structure ||
+            !fields.valid() || !held_row || !units || !never_drop || !count ||
+            object_value(classes, original.value) != type ||
+            !silverfish::drop_item_class::stacks(type).value_or(false) ||
+            never_drop->GetPropertyValueInContainer(held.value)) return;
+
+        const auto source = fields.read(original.value);
+        const auto portion = fields.read(held.value);
+        const int remaining = units->GetPropertyValueInContainer(original.value);
+        const int quantity = units->GetPropertyValueInContainer(held.value);
+        auto* save = resident_drop.save.Get();
+        if (source == Guid{} || portion == Guid{} || source == portion || remaining < 1 || quantity < 1 ||
+            quantity > max_drop_ammo || remaining > std::numeric_limits<int>::max() - quantity ||
+            count->GetPropertyValueInContainer(popup) != quantity ||
+            !exact_canonical_drop_row(save, original, source, remaining, type)) return;
+        const auto in_inventory = resident_use_row(save, held.structure, type, portion);
+        if (!in_inventory || in_inventory->value) return;
+        if (auto stock = silverfish::loot_escrow::export_stock_inventory_row(save, held_row, held.value))
+            resident_drop.source = {screen, type, portion, std::move(*stock), source, remaining};
+    }
+
+    void resident_drop_source_pre(Iteration& iteration, Unreal::UObject* object, Unreal::UFunction* function, const void* args)
+    {
+        if (resident_drop.scope.empty() || !function || !entries) return;
+        static const Unreal::FName take{STR("TakeCard")};
+        const auto name = function->GetFName();
+        if (name == entries->move_to_cursor)
+            resident_drop_split_cursor(iteration, object, function);
+        else if (name == entries->clear_held && resident_drop.source.split_source != Guid{} &&
+                 object_field(resident_drop.source.screen.Get(), STR("ItemManager")) == object && !resident_drop.attempt)
+            resident_drop.source = {};
+        else if (name == take)
+            resident_drop_take_pre(iteration, object, function, args);
+    }
+
     void resident_drop_floor_pre(Iteration& iteration, Unreal::UObject* screen, StockCall call, Unreal::FFrame& frame)
     {
         const auto& source = resident_drop.source;
@@ -260,6 +326,14 @@
         for (const auto value : row->transform) body.append(std::format("\t{:.17g}", value));
         body.push_back('\t');
         body.append(row->row.text);
+        if (source.split_source != Guid{})
+        {
+            const auto source_name = format_guid(source.split_source);
+            body.push_back('\t');
+            body.append(source_name.data(), source_name.size());
+            body.push_back('\t');
+            body.append(std::to_string(source.split_remaining));
+        }
         const auto inserted = resident_drop.actors.try_emplace(actor, StockDropActor{actor, std::move(row->actor_name)});
         if (inserted.second) resident_drop.records.push_back({++resident_drop_sequence, std::move(body)});
     }

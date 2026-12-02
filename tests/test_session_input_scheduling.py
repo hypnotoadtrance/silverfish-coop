@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 from contextlib import asynccontextmanager
 from copy import deepcopy
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -2165,6 +2166,47 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(released.is_set())
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
+
+    async def test_resident_drops_wait_only_for_the_same_original_stack(self):
+        client = self.guest(AsyncMock())
+        client.bridge = bridge = runtime.Bridge(Path("unused"), None)
+        session, epoch, selected = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        scope = (session, epoch, OBSERVATORY, pawn)
+        client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
+        client.last_game = {"native_resident_guest_status": True, "save_scope": selected}
+        client.stock_interaction_scope = Mock(return_value=scope)
+        original, portion, independent = "A" * 32, "B" * 32, "C" * 32
+        reports = (
+            {"guid": portion, "split": {"source": original, "remaining": 6}},
+            {"guid": original},
+            {"guid": independent},
+        )
+        bridge.resident_drop_inputs = Mock(side_effect=[
+            [(scope, selected, pawn, serial, json.dumps(report)) for serial, report in enumerate(reports, 1)],
+        ] + [[]] * 8)
+        entered = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def report(visit, operation, target):
+            self.assertEqual(visit, scope)
+            guid = json.loads(target)["guid"]
+            entered.put_nowait(guid)
+            if guid == portion:
+                await release.wait()
+
+        client.finish_resident_drop_report = AsyncMock(side_effect=report)
+        worker = asyncio.create_task(client.run_stock_interactions())
+        try:
+            self.assertEqual(await asyncio.wait_for(entered.get(), .5), portion)
+            self.assertEqual(await asyncio.wait_for(entered.get(), .5), independent)
+            self.assertTrue(entered.empty())
+            release.set()
+            self.assertEqual(await asyncio.wait_for(entered.get(), .5), original)
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
 
     async def test_resident_stock_wake_feeds_pickup_and_crate_through_one_fifo_drain(self):
         client = self.guest(AsyncMock())

@@ -1,4 +1,4 @@
-"""Settle whole stock inventory drops and reclaims in memory."""
+"""Settle whole and split stock inventory drops and reclaims in memory."""
 
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -45,7 +45,7 @@ class DropRefused(party.RuleError):
 
 def encode_report(epoch, columns, area, *, buried=False):
     actor, guid, item, quantity, ammo, *payload = columns
-    if len(payload) not in ((10, 11) if buried else (10,)) or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
+    if len(payload) not in ((10, 11) if buried else (10, 12)) or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
         raise ValueError("Invalid stock drop capture")
     pose = list(map(float, payload[:9]))
     report = {"epoch": epoch, "actor": actor, "guid": guid, "class_path": item, "quantity": int(quantity),
@@ -53,14 +53,22 @@ def encode_report(epoch, columns, area, *, buried=False):
               "typed": payload[9]}
     if len(payload) == 11:
         report["pickup_flag"] = payload[10]
+    elif len(payload) == 12:
+        source, remaining = payload[10:]
+        if not _INTEGER.fullmatch(remaining):
+            raise ValueError("Invalid stock split source")
+        report["split"] = {"source": source, "remaining": int(remaining)}
     _validate_report(report, area, epoch, buried=buried)
     return json.dumps(report, separators=(",", ":"), ensure_ascii=False)
 
 
 def _validate_report(report, area, epoch, *, buried=False):
     fields = {"epoch", "actor", "guid", "class_path", "quantity", "magazine", "transform", "typed"}
-    if type(report) is dict and "pickup_flag" in report and buried:
-        fields.add("pickup_flag")
+    if type(report) is dict:
+        if "pickup_flag" in report and buried:
+            fields.add("pickup_flag")
+        if "split" in report and not buried:
+            fields.add("split")
     if (type(report) is not dict or report.keys() != fields
             or report["epoch"] != epoch or not record.valid_id(epoch)
             or not isinstance(report["actor"], str) or "|" in report["actor"]
@@ -76,6 +84,13 @@ def _validate_report(report, area, epoch, *, buried=False):
     if "pickup_flag" in fields and not record.pickup_flag_matches(
             area, report["class_path"], report["pickup_flag"], report["actor"]):
         raise ValueError("Invalid stock buried pickup flag")
+    if "split" in fields:
+        split = report["split"]
+        if (type(split) is not dict or split.keys() != {"source", "remaining"}
+                or not record.valid_guid(split["source"]) or split["source"] == report["guid"]
+                or type(split["remaining"]) is not int or not 1 <= split["remaining"] <= 2**31 - 1 - report["quantity"]
+                or report["magazine"] != report["quantity"]):
+            raise ValueError("Invalid stock split source")
     return report
 
 
@@ -124,7 +139,8 @@ def parse_reply(raw, request):
         raise RuntimeError("The stock drop reply did not match the request")
     status = head[8]
     if head[7] == "error":
-        if len(rows) != 1 or not status or status.startswith("mutation_unverified_"):
+        if (len(rows) != 1 or not status or status.startswith("mutation_unverified_")
+                or status == "native_drop_split_waiting_source"):
             raise RuntimeError(status or "The stock drop result was unverified")
         raise DropRefused(status)
     result = {"map": head[4], "status": status}
@@ -350,6 +366,10 @@ class HostDrops:
                 raise DropRefused("native_drop_capacity_or_identity")
             arguments = ("adopt", character, pawn, drop_id, slot, guid,
                          str(report["quantity"]), str(report["magazine"]), item, report["typed"])
+            if split := report.get("split"):
+                if stock_birth:
+                    raise DropRefused("native_drop_invalid_report")
+                arguments += (split["source"], str(split["remaining"]))
         else:
             visit, _, drop_id = target.partition("@")
             if visit != epoch or not record.valid_id(drop_id):

@@ -54,6 +54,16 @@ class DropProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             drops.unpack_pose(data[:-1])
 
+    def test_split_drop_carries_a_distinct_source_and_positive_remainder(self):
+        columns = [*COLUMNS, DESTINATION, "6"]
+        encoded = drops.encode_report(EPOCH, columns, OBSERVATORY)
+        self.assertEqual(json.loads(encoded)["split"], {"source": DESTINATION, "remaining": 6})
+        for source, remainder in ((GUID, "6"), (DESTINATION, "0"), (DESTINATION, "2147483647")):
+            with self.subTest(source=source, remainder=remainder), self.assertRaises(ValueError):
+                drops.encode_report(EPOCH, [*COLUMNS, source, remainder], OBSERVATORY)
+        with self.assertRaises(ValueError):
+            drops.encode_report(EPOCH, columns, OBSERVATORY, buried=True)
+
     def test_current_pose_survives_a_delayed_snapshot_and_retires_with_the_drop(self):
         view = drops.DropMotionView()
         visit = SESSION, EPOCH, OBSERVATORY, GUEST
@@ -107,6 +117,14 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("local_actor", self.scope.view(self.host, CHARACTER)[OPERATION])
         self.assertTrue(self.host.pending_host_save)
         self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 1)
+
+    async def test_split_adoption_passes_the_exact_source_and_replays_once(self):
+        self.report = drops.encode_report(EPOCH, [*COLUMNS, DESTINATION, "6"], OBSERVATORY)
+        result = await self.publish(CHARACTER)
+        self.assertEqual(await self.publish(CHARACTER), result)
+        self.bridge.command.assert_awaited_once()
+        self.assertEqual(self.bridge.command.await_args.args[-2:], (DESTINATION, "6"))
+        self.assertEqual(self.host.party[records.STATE][OPERATION]["guid"], GUID)
 
     async def test_exactly_one_claim_while_command_is_in_flight(self):
         await self.publish()

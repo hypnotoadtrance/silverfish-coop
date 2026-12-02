@@ -5903,7 +5903,7 @@ void silverfish::native_transport::install_hooks()
                 capture_sealed_pre(iteration, context, function, StockCall::event);
                 intercept(iteration, context, function, parameters);
                 resident_drop_guard(iteration, context, function, parameters);
-                resident_drop_take_pre(iteration, context, function, parameters);
+                resident_drop_source_pre(iteration, context, function, parameters);
                 resident_use_pre(iteration, context, function, StockCall::event, parameters);
             }
         }, {false, false, mod_name, STR("Guard reflected transport use")});
@@ -5914,7 +5914,7 @@ void silverfish::native_transport::install_hooks()
         capture_sealed_pre(iteration, context, function, call, &frame);
         intercept(iteration, context, function, frame.Locals());
         resident_drop_guard(iteration, context, function, frame.Locals());
-        resident_drop_take_pre(iteration, context, function, frame.Locals());
+        resident_drop_source_pre(iteration, context, function, frame.Locals());
         resident_drop_floor_pre(iteration, context, call, frame);
         resident_use_pre(iteration, context, function, call, frame.Locals(), &frame);
     };

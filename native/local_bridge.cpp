@@ -5496,6 +5496,8 @@ namespace
         std::string host_open_reply;
         std::optional<double> lid_roll;
         loot::JunkSlots junk;
+        std::string split_source;
+        int split_remaining{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
@@ -6310,6 +6312,10 @@ namespace
         namespace save = silverfish::native_save_scope;
         const auto character = fields[3], drop = fields[5], slot = fields[6];
         const auto pickup_flag = fields.size() == 13 ? fields[12] : std::string_view{};
+        const auto split_source = fields.size() == 14 ? fields[12] : std::string_view{};
+        const auto split_remaining = fields.size() == 14 ? title_number<int>(fields[13]) : std::optional<int>{0};
+        if (!split_remaining || (fields.size() == 14 && (split_source.empty() || *split_remaining < 1)))
+            return "native_drop_split_source_unqualified";
         const auto quantity = title_number<int>(fields[8]);
         const auto ammo = title_number<int>(fields[9]);
         if (!quantity || !ammo || fields[11].size() > 8192 || !silverfish::content_paths::item_class(fields[10]))
@@ -6323,7 +6329,8 @@ namespace
                 existing->crate != drop || existing->character != character || existing->pawn != fields[4] ||
                 existing->rows.size() != 1 || existing->rows.front().guid != fields[7] ||
                 existing->rows.front().class_path != fields[10] || existing->rows.front().text != fields[11] ||
-                existing->pickup_flag != pickup_flag)
+                existing->pickup_flag != pickup_flag || existing->split_source != split_source ||
+                existing->split_remaining != *split_remaining)
                 return "native_drop_escrow_conflict";
             return existing->adopted ? "" : "mutation_unverified_native_drop_adoption";
         }
@@ -6344,6 +6351,8 @@ namespace
             {{std::string{fields[7]}, std::string{fields[10]}, std::string{fields[11]}}}};
         entry.drop = true;
         entry.pickup_flag = pickup_flag;
+        entry.split_source = split_source;
+        entry.split_remaining = *split_remaining;
         resident_escrows.push_back(std::move(entry));
         if (!save::reference_detached_guest_save(instance, prepared.save, true))
         {
@@ -6352,7 +6361,7 @@ namespace
         }
         auto error = escrow::import_stock_rows(prepared.save, 1, resident_escrows.back().rows);
         if (error.empty())
-            error = escrow::adopt_stock_drop(roster.world, pawn, owner, stock, prepared.save, fields[7], *quantity, *ammo);
+            error = escrow::adopt_stock_drop(roster.world, pawn, owner, stock, prepared.save, fields[7], *quantity, *ammo, split_source, *split_remaining);
         if (error.empty())
         {
             resident_escrows.back().adopted = true;
@@ -6415,7 +6424,7 @@ namespace
         namespace guests = silverfish::native_host_guest_save;
         namespace session = silverfish::session_observation;
         namespace save = silverfish::native_save_scope;
-        const bool adopt = (fields.size() == 12 || fields.size() == 13) && fields[2] == "adopt";
+        const bool adopt = (fields.size() >= 12 && fields.size() <= 14) && fields[2] == "adopt";
         const bool claim = (fields.size() == 9 || (fields.size() == 10 && !fields[9].empty())) && fields[2] == "claim";
         if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);

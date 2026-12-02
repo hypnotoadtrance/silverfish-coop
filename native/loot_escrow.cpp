@@ -2,6 +2,7 @@
 #include "content_paths.hpp"
 #include "stock_enemy_drops.hpp"
 #include "enemy_loot.hpp"
+#include "guest_item.hpp"
 #include "resident_wallet.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
@@ -1378,7 +1379,7 @@ namespace silverfish::loot_escrow
 
     std::string_view adopt_stock_drop(Unreal::UWorld* world, Unreal::UObject* pawn,
         Unreal::UObject* save, Unreal::UObject* stock, Unreal::UObject* scratch,
-        std::string_view identity, int quantity, int ammo)
+        std::string_view identity, int quantity, int ammo, std::string_view split_source, int split_remaining)
     {
         if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(scratch) || quantity <= 0)
             return "native_drop_escrow_unavailable";
@@ -1418,6 +1419,52 @@ namespace silverfish::loot_escrow
         Match match;
         if (!inspect_owner(inventory, save, guid, match) || match.count > 1)
             return "native_drop_owner_conflict";
+        if (!split_source.empty())
+        {
+            const auto original_guid = parse_guid(split_source);
+            if (original_guid == Guid{} || original_guid == guid || match.count ||
+                !stackable->GetPropertyValueInContainer(defaults) || split_remaining < 1 ||
+                split_remaining > (std::numeric_limits<int>::max)() - quantity)
+                return "native_drop_split_source_unqualified";
+            // The host's own stock action already divided the original backpack row.
+            if (save == stock) return {};
+
+            Match original;
+            if (!inspect_owner(inventory, save, original_guid, original) || original.count != 1 ||
+                original.storage != backpack || inventory.klass(original.row) != type)
+                return "native_drop_split_source_unqualified";
+            const int current = inventory.ammo->GetPropertyValueInContainer(original.row);
+            if (current == split_remaining) return {};
+            if (current > split_remaining + quantity) return "native_drop_split_waiting_source";
+            if (current != split_remaining + quantity) return "native_drop_split_quantity_changed";
+
+            auto* target = backpack->ContainerPtrToValuePtr<void>(save);
+            auto before = copy_value(backpack, target);
+            auto after = before ? copy_value(backpack, before.get()) : Value{};
+            auto portion = copy_value(inventory.row, dropped);
+            auto remainder = copy_value(inventory.row, original.row);
+            if (!after || !portion || !remainder) return "native_drop_debit_snapshot";
+            if (!silverfish::native_guest_item::split_stock_stack(pawn, inventory.row, original.row, quantity,
+                    portion.get(), remainder.get()) ||
+                inventory.identity(remainder.get()) != original_guid ||
+                inventory.ammo->GetPropertyValueInContainer(remainder.get()) != split_remaining)
+                return "native_drop_split_stock_unverified";
+            inventory.guid->CopyCompleteValue(inventory.guid->ContainerPtrToValuePtr<void>(portion.get()),
+                inventory.guid->ContainerPtrToValuePtr<void>(dropped));
+            if (!qualify(owner) || !backpack->Identical(before.get(), target) ||
+                !inventory.identical(portion.get(), dropped)) return "native_drop_split_stock_unverified";
+
+            Unreal::FScriptArrayHelper staged(backpack, after.get());
+            inventory.row->CopyCompleteValue(staged.GetRawPtr(original.index), remainder.get());
+            backpack->CopyCompleteValue(target, after.get());
+            Unreal::FScriptArrayHelper applied(backpack, target);
+            if (qualify(owner) && backpack->Identical(after.get(), target) &&
+                inventory.identical(applied.GetRawPtr(original.index), remainder.get())) return {};
+            if (qualify(owner) && backpack->Identical(after.get(), target))
+                backpack->CopyCompleteValue(target, before.get());
+            return qualify(owner) && backpack->Identical(before.get(), target)
+                ? "native_drop_debit_rolled_back" : "mutation_unverified_native_drop_split";
+        }
         if (!match.count) return {};
         if (save == stock || inventory.klass(match.row) != type)
             return "native_drop_debit_unverified";

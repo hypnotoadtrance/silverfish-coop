@@ -9469,6 +9469,7 @@ class Client:
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
+        latest_drop_source = {}
         latest_power_request = {}
 
         async def report_power(scope, operation, target, previous):
@@ -9476,6 +9477,15 @@ class Client:
                 await asyncio.shield(previous)
             async with power_slots:
                 await self.finish_stock_interaction(scope, operation, target)
+
+        async def report_drop(scope, operation, target, source, previous):
+            try:
+                if previous is not None:
+                    await asyncio.shield(previous)
+                await self.finish_resident_drop_report(scope, operation, target)
+            finally:
+                if latest_drop_source.get(source) is asyncio.current_task():
+                    latest_drop_source.pop(source)
 
         workers = [asyncio.create_task(self.run_stock_input_queue(queue)) for queue in (interact, controls)]
         try:
@@ -9538,7 +9548,11 @@ class Client:
                                     continue
                                 operation = uuid.uuid5(self.bridge.input_namespace, f"{scope[1]}:{save_scope}:stock-drop:{serial}").hex
                                 if operation not in drop_requests:
-                                    drop_requests[operation] = asyncio.create_task(self.finish_resident_drop_report(scope, operation, target))
+                                    report = json.loads(target)
+                                    source = (scope, report.get("split", {}).get("source", report["guid"]))
+                                    task = asyncio.create_task(report_drop(
+                                        scope, operation, target, source, latest_drop_source.get(source)))
+                                    drop_requests[operation] = latest_drop_source[source] = task
                         self.publish_resident_drop_motion(scope, selected, drop_requests)
                     for operation, target in placed_pickups:
                         key = scope, target

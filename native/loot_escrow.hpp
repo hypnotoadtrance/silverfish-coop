@@ -58,7 +58,7 @@ namespace silverfish::loot_escrow
     // detached copy of a guest backpack and verify the typed escrow row.
     std::string_view adopt_stock_drop(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
-        std::string_view guid, int quantity, int ammo);
+        std::string_view guid, int quantity, int ammo, std::string_view split_source = {}, int split_remaining = 0);
     ClaimResult claim_dropped_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
         std::string_view guid, std::string_view pickup_flag = {});
