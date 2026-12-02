@@ -397,6 +397,61 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
                      route.entrance, "17", str(route.travel_time_step), host_slot, character, guest_frame["slot"])
         return host, bridge, route, source, guest_frame, arguments
 
+    async def test_departure_services_a_late_report_before_accepting_guest_readiness(self):
+        host, bridge, _, _, guest_frame, _ = self.resident_crossing()
+        character = guest_frame["character_id"]
+        host.native_checkpoint_unsafe = False
+        host.native_request_ready = asyncio.Event()
+        host.native_requests = asyncio.Queue()
+        host.authenticated_guest = Mock(side_effect=lambda peer: ("guest", character) if peer == "peer" else None)
+        host.snapshot_for_guest = Mock(return_value={"ok": True})
+        transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        offered, applied = asyncio.Event(), asyncio.Event()
+        transport.send_gameplay_change = Mock(side_effect=lambda _: offered.set())
+
+        async def apply_pending(_bridge):
+            self.assertEqual(host.native_requests.get_nowait(), "guest reload")
+            applied.set()
+
+        host.service_guest_native_batch = AsyncMock(side_effect=apply_pending)
+        departure = asyncio.create_task(host.settle_departure_reports(bridge, transport, host.roles()))
+        self.addAsyncCleanup(self.cancel_departure, departure)
+        await asyncio.wait_for(offered.wait(), .5)
+        epoch, nonce, pending = host.departure_reports
+        self.assertFalse(host.transitioning or departure.done())
+        ready = {"action": "snapshot", "zone_epoch": epoch, "native_departure_ready": nonce}
+        self.assertEqual(host.guest_request("unknown", ready), {"ok": False, "error": "guest_not_active"})
+        host.guest_request("peer", dict(ready, zone_epoch="a" * 32))
+        host.guest_request("peer", dict(ready, native_departure_ready="b" * 32))
+        self.assertEqual(pending, {character})
+
+        host.native_requests.put_nowait("guest reload")
+        host.native_request_ready.set()
+        await asyncio.wait_for(applied.wait(), .5)
+        self.assertFalse(departure.done())
+        host.guest_request("peer", ready)
+        self.assertTrue(await asyncio.wait_for(departure, .5))
+        self.assertIsNone(host.departure_reports)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=epoch, awaiting=0)
+
+    async def test_departure_times_out_with_the_source_intact(self):
+        host, bridge, _, _, _, _ = self.resident_crossing()
+        host.native_checkpoint_unsafe = False
+        host.native_request_ready = asyncio.Event()
+        host.native_requests = asyncio.Queue()
+        transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        with patch("tools.silverfish.service._DEPARTURE_SETTLE_SECONDS", 0.01):
+            self.assertTrue(await host.settle_departure_reports(bridge, transport, host.roles()))
+        self.assertFalse(host.transitioning)
+        self.assertIsNone(host.departure_reports)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch, awaiting=1)
+
+    @staticmethod
+    async def cancel_departure(task):
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_resident_crossing_keeps_source_visit_until_destination_checkpoint(self):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
         host.expanded_zones = False
@@ -406,6 +461,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.enrollment = RosterEnrollment()
         transport = HostLink(("127.0.0.1", 17000), Mock(), None)
         transport.restrict_game_routes({"peer"})
+        host.settle_departure_reports = AsyncMock(return_value=True)
         host.begin_zone_guests.side_effect = lambda relay: relay.restrict_game_routes(set())
         area = route.destination
         arrival = {

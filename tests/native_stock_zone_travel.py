@@ -6263,6 +6263,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             result = event["result"]
             assert result["ok"] and result["map"] == route.destination and result["entrance"] == route.entrance, event
             visit = result["travel_epoch"]
+            ready, = (row for row in worker_events(host.control) if row.get("event") == "native_departure_reports_checked"
+                      and row.get("epoch") == source_guest["visit"])
+            assert ready["awaiting"] == 0 and ready["time_unix"] <= event["time_unix"], (ready, event)
             assert checkpoint(engine)["revision"] == result["revision"] > revision, result
         assert visit != guest["visit"] and visit == host.zone_epoch
         committed = checkpoint(engine)

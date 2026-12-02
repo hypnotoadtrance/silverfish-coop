@@ -84,6 +84,32 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.guest_ui.close.assert_awaited_once()
         client.prop_carry.close.assert_called_once()
 
+    async def test_guest_departure_snapshot_waits_until_personal_outcomes_have_replied(self):
+        session, epoch, nonce = "a" * 32, "b" * 32, "c" * 32
+        pawn = "Player_FP_C guest"
+        offered = {"ok": True, "gameplay": {"players": {}}, "zone": OBSERVATORY, "zone_epoch": epoch,
+                   "native_departure_offer": nonce}
+        settled = {key: value for key, value in offered.items() if key != "native_departure_offer"}
+        client = self.guest(AsyncMock(side_effect=(offered, settled)))
+        client.host_session, client.zone_epoch, client.expected_zone = session, epoch, OBSERVATORY
+        client.transport.connected = client.transport.game_access = True
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": pawn}}}
+        client.bridge.resident_personal_input_pending.return_value = False
+        await client.refresh_gameplay(project=False)
+        self.assertEqual(client.departure_offer, (epoch, nonce))
+        client.guest_personal_actions.pending.append("reload waiting for receipt")
+        client.acknowledge_departure_reports(True)
+        self.assertIsNone(client.snapshot_request)
+        client.guest_personal_actions.pending.clear()
+
+        client.acknowledge_departure_reports(True)
+        self.assertIsNotNone(client.snapshot_request)
+        await client.refresh_gameplay(project=False)
+        snapshot = client.transport.request.await_args.args[0]
+        self.assertEqual((snapshot["zone_epoch"], snapshot["native_departure_ready"]), (epoch, nonce))
+        self.assertIsNone(client.departure_offer)
+        self.assertIsNone(client.departure_ready)
+
     async def test_cooked_meals_retry_in_order_without_holding_inventory_or_snapshot_work(self):
         action = service.native_guest_consumable.COOKED_MEAL
         session, epoch, pawn = "a" * 32, "b" * 32, "Player_FP_C guest"

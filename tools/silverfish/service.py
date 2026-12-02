@@ -93,6 +93,9 @@ _MENU_NATIVE_SAVE_BYTES = 128 * 1024**2
 MENU_HOST_OPTIONS = {"native_events": True, "native_guest": True, "native_zones": True,
                      "native_zone_walls": True, "expanded_zones": True}
 POSITION_MAX_AGE = 3.0
+_DEPARTURE_SETTLE_SECONDS = 1.75
+_DEPARTURE_OFFER = "native_departure_offer"
+_DEPARTURE_READY = "native_departure_ready"
 STOCK_ZONE_FADE_SECONDS = 1.0
 NATIVE_RUNTIME_RETIRING = "native_runtime_retiring"
 # The stock driver can retain a silent connection for 110 seconds.
@@ -368,6 +371,7 @@ class NativeRequestQueue:
 
 class Host:
     map_preflight: native_map_preflight.Preflight | None = None
+    departure_reports: tuple[str, str, set[str]] | None = None
 
     def __init__(self, store: CampaignStore, control: Control, game_build: str, identity,
                  bind: str, port: int, fixtures: bool, death_rules: dict | None, *,
@@ -1954,6 +1958,40 @@ class Host:
                                reason=placement.split(":", 1)[1])
         return snapshot
 
+    async def settle_departure_reports(self, bridge: Bridge, transport, roles: dict[str, str]) -> bool:
+        pending = set(roles.values()) - {"host"}
+        if not pending or not isinstance(transport, link.HostLink):
+            return True
+        source = self.native_request_visit()
+        epoch = source[0]
+        if not party.REQUEST_ID.fullmatch(epoch):
+            return False
+        nonce = uuid.uuid4().hex
+        self.departure_reports = epoch, nonce, pending
+        deadline = time.monotonic() + _DEPARTURE_SETTLE_SECONDS
+        try:
+            transport.send_gameplay_change(epoch)
+            while not self.stopping and not self.native_checkpoint_unsafe and self.native_request_visit() == source:
+                queued = not self.native_requests.empty()
+                remaining = deadline - time.monotonic()
+                if not queued and (not pending or remaining <= 0):
+                    return True
+                if remaining <= 0:
+                    return False
+                if queued:
+                    await self.service_guest_native_batch(bridge)
+                else:
+                    self.native_request_ready.clear()
+                    try:
+                        await asyncio.wait_for(self.native_request_ready.wait(), timeout=remaining)
+                    except TimeoutError:
+                        pass
+            return False
+        finally:
+            self.departure_reports = None
+            with contextlib.suppress(OSError):
+                self.control.event("native_departure_reports_checked", epoch=epoch, awaiting=len(pending))
+
     async def travel_authored(self, bridge: Bridge, transport, route: AuthoredRoute,
                               *, exit_crossing: int | None = None) -> dict:
         resident_travel = self.resident_native_host
@@ -1991,6 +2029,11 @@ class Host:
         regroup_crossing = exit_crossing if route.kind == "overlap" else None
         if refusal := self.travel_refusal(route.destination, roles, exit_crossing=regroup_crossing):
             return refusal
+        if resident_travel:
+            if not await self.settle_departure_reports(bridge, transport, roles):
+                return {"ok": False, "error": "native_departure_reports_pending"}
+            if self.roles() != roles:
+                return {"ok": False, "error": "travel_source_changed"}
         self.transitioning = True
         if resident_travel:
             self._resident_travel_source = self.zone_epoch, route.source
@@ -2875,6 +2918,10 @@ class Host:
         reply["gameplay"] = gameplay
         if self.map_preflight and (challenge := self.map_preflight.offer(character)):
             reply[native_map_preflight.CHALLENGE] = challenge
+        if self.departure_reports:
+            epoch, nonce, pending = self.departure_reports
+            if epoch == self.zone_epoch and character in pending:
+                reply[_DEPARTURE_OFFER] = nonce
         return reply
 
     def scoped_guest_sprints(self, reports, members, leases):
@@ -2988,8 +3035,14 @@ class Host:
             native_flashlight.GUEST_SOURCE, native_player_avatar.GUEST_LIGHTER, native_player_avatar.GUEST_VISOR,
             gameplay_snapshot.BASE, gameplay_snapshot.ROW_UPDATES, gameplay_snapshot.WORLD_UPDATES,
             gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.DROP_UPDATES, gameplay_snapshot.FIELD_UPDATES,
-            native_map_preflight.VOTE,
+            native_map_preflight.VOTE, _DEPARTURE_READY,
         }:
+            if _DEPARTURE_READY in request and (departure := getattr(self, "departure_reports", None)):
+                epoch, nonce, pending = departure
+                if (epoch == self.zone_epoch == request.get("zone_epoch")
+                        and request.get(_DEPARTURE_READY) == nonce and character in pending):
+                    pending.remove(character)
+                    self.native_request_ready.set()
             if self.map_preflight:
                 self.map_preflight.receive(character, request.get("zone_epoch"), request.get(native_map_preflight.VOTE))
             look_ack = None
@@ -6963,6 +7016,9 @@ async def _character_catalog(invite: dict, name: str | None, operation_id: str |
 
 
 class Client:
+    departure_offer: tuple[str, str] | None = None
+    departure_ready: tuple[str, str] | None = None
+
     map_package_vote: tuple[str, str, bool] | None = None
 
     def __init__(self, control: Control, transport, invite: dict, bridge: Bridge, auto_delay: float = 1, *,
@@ -8395,6 +8451,17 @@ class Client:
         if not self.source_fade or self.source_fade[:2] != (visit, destination):
             await self.start_guest_zone_loading(visit, destination)
 
+    def acknowledge_departure_reports(self, active: bool) -> None:
+        visit = self.stock_interaction_scope() if active and not self.suspended else None
+        offer = self.departure_offer
+        if (not offer or not visit or offer[0] != visit[1] or not self.transport.game_access
+                or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
+                or self.cooked_meals.pending or self.stock_inventory_job is not None):
+            self.departure_ready = None
+            return
+        self.departure_ready = offer
+        self._schedule_gameplay_snapshot(edges_only=True)
+
     async def _request_gameplay_snapshot(self, request: dict) -> tuple[dict, float]:
         try:
             reply = await self.transport.request(request, timeout=2)
@@ -8433,6 +8500,7 @@ class Client:
         flashlight_changed = flashlight_ready and native_flashlight.guest_edge(flashlight_update) != native_flashlight.guest_edge(
             self.last_flashlight_sent)
         voting = self.map_package_vote
+        departure = self.departure_ready if active and self.departure_ready == self.departure_offer else None
         events = native_voice.client_events(self.last_game) if active else []
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         voice_edge = (self.zone_epoch, max(event for event, _ in events)) if resident and events else None
@@ -8444,7 +8512,7 @@ class Client:
             if (self.zone_epoch, avatar) == self.last_avatar_sent:
                 avatar = None
         if not (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
-                or voice_changed or avatar) and (
+                or voice_changed or avatar or departure) and (
                 edges_only or now < self.next_snapshot):
             if not self.gameplay_change_ready():
                 return
@@ -8459,6 +8527,8 @@ class Client:
         request = {"action": "snapshot"}
         if voting and voting[0] == self.zone_epoch:
             request.update({"zone_epoch": voting[0], native_map_preflight.VOTE: [voting[1], voting[2]]})
+        if departure and departure[0] == self.zone_epoch:
+            request.update({"zone_epoch": departure[0], _DEPARTURE_READY: departure[1]})
         if self.gameplay_snapshots.base is not None:
             request[gameplay_snapshot.BASE] = self.gameplay_snapshots.base
             if self.gameplay_snapshots.compact_deltas:
@@ -8541,6 +8611,12 @@ class Client:
                         self.empty_zone_retry.note_transition(self.host_session, epoch, reply["zone"])
                         self.control.event("zone_rejoin_requested", zone_epoch=epoch)
                     self.zone_epoch = epoch
+                    nonce = reply.get(_DEPARTURE_OFFER)
+                    self.departure_offer = (epoch, nonce) if (
+                        not self.server_transitioning and isinstance(nonce, str) and party.REQUEST_ID.fullmatch(nonce)
+                    ) else None
+                    if self.departure_ready != self.departure_offer:
+                        self.departure_ready = None
                     self.expected_zone = reply["zone"]
                     self.zone_fade_from = reply.get("zone_fade_from")
                     challenge = native_map_preflight.challenge(reply.get(native_map_preflight.CHALLENGE))
@@ -10295,6 +10371,8 @@ class Client:
                 draft = self.gameplay.get("wipe") if active and time.monotonic() - self.gameplay_seen < 2 else None
                 self.last_game = await self.wipe_view.sync(self.last_game, draft, frozen_items, retain)
             await self.poll_stock_inventory(active)
+            if self.departure_offer:
+                self.acknowledge_departure_reports(active and inventory_ready)
             barter_view = self.last_game.get(native_npc_barter.VIEW, {})
             if self.stock_inventory_job is None:
                 if (barter_view.get("state") in ("opening", "ready", "confirming")
