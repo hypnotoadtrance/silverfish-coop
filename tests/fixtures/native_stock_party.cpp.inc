@@ -8,6 +8,7 @@
 #include "stock_footsteps.hpp"
 #include "weather_reflection.hpp"
 #include "../tests/fixtures/native_stock_collection_witness.hpp"
+#include "../tests/fixtures/native_stock_damage_witness.hpp"
 
 #include <charconv>
 #include <set>
@@ -755,7 +756,8 @@ namespace
         const auto pos = pawn->K2_GetActorLocation();
         const auto& witness = wipe_damage_witness;
         const bool observed = witness.pawn.Get() == pawn && witness.save.Get() == save && !witness.events.empty();
-        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        const auto* damage = silverfish::fixture::stock_damage::find_seat(pawn);
+        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             RC::to_utf8_string(pawn->GetFullName()), hp->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save),
             maxhp->GetPropertyValueInContainer(pawn), pos.X(), pos.Y(), pos.Z(), bool_field(pawn, STR("Dead"), false) ? 0 : 1,
             bool_field(pawn, STR("bIsCrouched"), true) ? 1 : 0, bool_field(pawn, STR("IsWeaponBlocked"), true) ? 1 : 0,
@@ -763,7 +765,8 @@ namespace
             live(object_field(pawn, STR("HeldObject"))) ? 1 : 0, live(object_field(handle, STR("GrabbedComponent"))) ? 1 : 0,
             live(equipped) ? RC::to_utf8_string(equipped->GetClassPrivate()->GetPathName()) : "-", selected,
             inventory.empty() ? "-" : inventory, party_fixture::downed(pawn->GetWorld(), pawn) ? 1 : 0,
-            observed ? std::string_view{witness.events} : "-");
+            observed ? std::string_view{witness.events} : "-",
+            observed && damage ? silverfish::fixture::stock_damage::describe(*damage) : "-");
     }
 
     struct StockBoneWitness
@@ -1075,6 +1078,7 @@ namespace
                 !bool_field(local, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0)
                 return "stock_party_wipe_host_fatal_unverified";
             watch_wipe_damage(local, canonical);
+            if (!silverfish::fixture::stock_damage::start(local, nullptr)) return "stock_party_wipe_damage_watch_unavailable";
             if (!stock_party_damage(local, local, before + 1.) || object_field(local, STR("Save")) != canonical ||
                 !bool_field(local, STR("Dead"), false)) return "stock_party_wipe_host_fatal_unverified";
             return "stock-party-wipe-host-fatal\t" + name;

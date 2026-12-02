@@ -6032,10 +6032,23 @@ async def prove_guest_melee_friendly_fire(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-melee-friendly-fire-proof.json", {**identity, "verified": True, "modes": results})
 
 
+def stock_damage_rows(value):
+    hits = []
+    if value == "-":
+        return hits
+    for row in value.split(";"):
+        method, source, before, after = row.split("|")
+        before, after = float(before), float(after)
+        assert method and source and math.isfinite(before) and math.isfinite(after) and before > after, row
+        hits.append({"method": method, "source": source, "before": before, "after": after})
+    return hits
+
+
 async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     match = lambda row: quick_slot_match(identity, row)
     scope = host.last_game["save_scope"]
     owner = f"{scope}|{character}|{pawn}|player"
+    guest_source = pawn.split(" ", 1)[1]
     revision = checkpoint(engine)["revision"]
     initial = fingerprint(engine.profile, engine.session_directory)
     results = {}
@@ -6073,10 +6086,10 @@ async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity
                 runtime.write_json(shared / f"b-{stem}-ready.json", ready)
 
                 async def vitals():
-                    item, player, hp, regen, held = await _stock_melee_fixture(
-                        fixture, 91, owner, "stock-melee-player-readback", 6)
+                    item, player, hp, regen, held, trace = await _stock_melee_fixture(
+                        fixture, 91, owner, "stock-melee-player-readback", 7)
                     assert (item, player) == (guid, ready["target"]) and held in {"0", "1"}
-                    return [float(hp), float(regen)], held == "1"
+                    return [float(hp), float(regen)], held == "1", stock_damage_rows(trace)
 
                 await message(shared / f"a-{stem}-held.json", match)
                 async with asyncio.timeout(8):
@@ -6097,14 +6110,22 @@ async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity
                 report = await message(shared / f"a-{stem}-contact.json", match, timeout=12)
                 event, target = report["event"], ready["target"]
                 assert report["target"] == target
-                after, _ = await vitals()
                 contact = None
                 if enabled:
                     contact = await wait_for(lambda: receipt(event), "the exact enrolled guest's player hit", timeout=5)
                     assert contact["contact"].startswith(f"{guid}|{target};") and contact["effect"] == "hit", contact
-                    assert 0 < ready["vitals"][0] - after[0] < 80 and after[0] > 1, (ready, after)
+                after, _, damage = await vitals()
+                runtime.write_json(shared / f"b-{stem}-damage.json",
+                                   {**identity, "vitals": after, "damage": damage, "contact": contact})
+                guest_hits = [hit for hit in damage if hit["source"] == guest_source]
+                if enabled:
+                    assert len(guest_hits) == 1, (guest_source, damage, after, contact)
+                    hit = guest_hits[0]
+                    assert 0 < hit["before"] - hit["after"] < 80 and after[0] > 1, (hit, damage, after)
                 else:
-                    assert receipt(event) is None and after == ready["vitals"], (ready, after, event)
+                    assert receipt(event) is None and not guest_hits, (ready, after, event, damage)
+                assert ready["vitals"][0] - after[0] <= sum(hit["before"] - hit["after"] for hit in damage) + .01, (
+                    ready, after, damage)
                 cue = await wait_for(lambda: next((row for row in worker_events(host.control)
                                       if row.get("event") == "native_avatar_melee_played" and row.get("player_id") == player
                                       and row.get("time_unix", 0) >= since), None),
@@ -6113,10 +6134,12 @@ async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity
                 runtime.write_json(shared / f"b-{stem}-settled.json", settled)
                 checked = await message(shared / f"a-{stem}-checked.json", match, timeout=10)
                 assert checked["operation"] == event["operation_id"]
-                replayed, _ = await vitals()
-                assert replayed[0] >= after[0] - .01 and math.isclose(replayed[1], after[1], abs_tol=.01), (after, replayed)
+                replayed, _, replay_damage = await vitals()
+                assert [hit for hit in replay_damage if hit["source"] == guest_source] == guest_hits, replay_damage
+                assert after[0] - replayed[0] <= sum(
+                    hit["before"] - hit["after"] for hit in replay_damage[len(damage):]) + .01, (after, replayed, replay_damage)
                 results[stem] = {"before": ready["vitals"], "after": after, "target": target,
-                                 "contact": contact, "avatar_clip": cue["clip"]}
+                                 "contact": contact, "avatar_clip": cue["clip"], "damage": damage}
             finally:
                 try:
                     await _stock_melee_cleanup(fixture, owner, guid, None)

@@ -1,6 +1,7 @@
 // Included only in the private stock combat verification translation unit.
 #include "guest_melee.hpp"
 #include "weather_reflection.hpp"
+#include "../tests/fixtures/native_stock_damage_witness.hpp"
 
 namespace
 {
@@ -465,6 +466,7 @@ namespace
                 if (hp < 100. || !std::isfinite(amount) || amount < 0.) return "stock_melee_fixture_player_vitals_invalid";
                 if (!witness.original_health)
                 {
+                    if (!silverfish::fixture::stock_damage::start(local)) return "stock_melee_fixture_damage_watch_unavailable";
                     witness.original_health = hp;
                     witness.original_regen = amount;
                 }
@@ -492,8 +494,11 @@ namespace
             {
                 const double amount = regen->GetPropertyValueInContainer(canonical);
                 if (!std::isfinite(amount) || amount < 0.) return "stock_melee_fixture_player_vitals_invalid";
-                return std::format("stock-melee-player-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{}",
-                    melee_fixture_guid_text, label, hp, amount, held_matches() ? 1 : 0);
+                const auto* damage = silverfish::fixture::stock_damage::find_seat(local);
+                if (!damage) return "stock_melee_fixture_damage_watch_unavailable";
+                return std::format("stock-melee-player-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{}\t{}",
+                    melee_fixture_guid_text, label, hp, amount, held_matches() ? 1 : 0,
+                    silverfish::fixture::stock_damage::describe(*damage));
             }
             stock_melee_fixture_sample();
             return std::format("stock-melee-host-readback\t{}\t{}\t{:.8f}\t{:.8f}\t{:.8f}\t{:.8f}\t{}",

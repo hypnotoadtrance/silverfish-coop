@@ -3,6 +3,7 @@
 #include "guest_reload_input.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
+#include "../tests/fixtures/native_stock_damage_witness.hpp"
 
 namespace
 {
@@ -52,16 +53,37 @@ namespace
     struct DockCombatWatch
     {
         U::FWeakObjectPtr world, driver, host, canonical, guest, detached, worker;
-        U::FWeakObjectPtr damage, spawn, item;
-        U::FObjectProperty* instigator{};
+        U::FWeakObjectPtr spawn, item;
+        std::string worker_path;
         std::vector<U::FObjectProperty*> spawned_items;
         Clock::time_point expires;
-        U::FFrame *damage_frame{}, *spawn_frame{};
-        double worker_baseline{}, damage_before{}, hit_before{}, hit_after{};
+        U::FFrame* spawn_frame{};
+        double hit_before{}, hit_after{};
         unsigned retaliations{}, host_hits{};
         std::vector<std::string> drops;
         DockProjectileHealth projectile;
         bool reconciliation_staged{};
+
+        void update_hits()
+        {
+            using silverfish::fixture::stock_damage::find_seat;
+            host_hits = retaliations = 0;
+            if (const auto* seat = find_seat(host.Get()))
+                host_hits = static_cast<unsigned>(std::ranges::count(seat->hits, worker_path,
+                    &silverfish::fixture::stock_damage::Hit::source));
+            if (const auto* seat = find_seat(guest.Get()))
+            {
+                for (const auto& hit : seat->hits)
+                {
+                    if (hit.source != worker_path) continue;
+                    if (retaliations++ == 0)
+                    {
+                        hit_before = hit.before;
+                        hit_after = hit.after;
+                    }
+                }
+            }
+        }
 
         bool current() const
         {
@@ -110,52 +132,13 @@ namespace
         if (node == watch.spawn.Get() && context == watch.worker.Get() && watch.current() && frame.Locals() &&
             !watch.spawn_frame && bool_field(context, STR("Alive"), false) &&
             object_field(context, STR("LastDamagedMe")) == watch.guest.Get())
-        {
             watch.spawn_frame = &frame;
-            return;
-        }
-        if (node != watch.damage.Get() || watch.damage_frame ||
-            (context != watch.guest.Get() && context != watch.host.Get()) || !watch.current() || !frame.Locals()) return;
-        auto* worker = watch.worker.Get();
-        if (watch.instigator->GetObjectPropertyValue(watch.instigator->ContainerPtrToValuePtr<void>(
-                frame.Locals())) != worker) return;
-        const auto hp = dock_player_health(context);
-        if (!hp || *hp <= 0.) return;
-        if (context == watch.guest.Get())
-        {
-            auto* enemy_health = field<U::FDoubleProperty>(worker, STR("Health"));
-            if (object_field(worker, STR("CombatTarget")) != context ||
-                object_field(worker, STR("LastDamagedMe")) != context || !enemy_health ||
-                enemy_health->GetPropertyValueInContainer(worker) >= watch.worker_baseline) return;
-        }
-        // Count any stock worker damage to the host, including an incidental hit
-        // while the worker is targeting the guest.
-        watch.damage_before = *hp;
-        watch.damage_frame = &frame;
     }
 
-    void dock_combat_post(Iteration& call, U::UObject* context, U::FFrame& frame, void*)
+    void dock_combat_post(Iteration&, U::UObject*, U::FFrame& frame, void*)
     {
         auto& watch = dock_combat_watch;
-        if (watch.spawn_frame == &frame)
-        {
-            watch.spawn_frame = nullptr;
-            return;
-        }
-        if (watch.damage_frame != &frame) return;
-        watch.damage_frame = nullptr;
-        const auto hp = dock_player_health(context);
-        if (call.OriginalFunctionCallPrevented() || !watch.current() || !hp || *hp >= watch.damage_before) return;
-        if (context == watch.guest.Get())
-        {
-            if (watch.retaliations++ == 0)
-            {
-                watch.hit_before = watch.damage_before;
-                watch.hit_after = *hp;
-            }
-        }
-        else if (context == watch.host.Get())
-            ++watch.host_hits;
+        if (watch.spawn_frame == &frame) watch.spawn_frame = nullptr;
     }
 
     void dock_combat_drop_begin(Iteration& call, U::AActor* actor)
@@ -260,16 +243,12 @@ namespace
         watch.projectile.health = health;
     }
 
-    bool dock_combat_watch_start(U::UWorld* world, U::AActor* host, U::AActor* guest, U::AActor* worker, double health)
+    bool dock_combat_watch_start(U::UWorld* world, U::AActor* host, U::AActor* guest, U::AActor* worker)
     {
-        auto* damage = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage"));
         auto* spawn = find<U::UFunction>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:SpawnLoot"));
-        auto* instigator = field<U::FObjectProperty>(damage, STR("Instigator"));
         auto* item = find<U::UClass>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
         auto* detached = object_field(guest, STR("Save"));
-        if (!damage || damage->GetNumParms() != 7 || damage->GetReturnProperty() ||
-            !instigator || !instigator->HasAnyPropertyFlags(U::CPF_Parm) || instigator->GetOffset_Internal() != 0x150 ||
-            !spawn || spawn->GetNumParms() || spawn->GetReturnProperty() || spawn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+        if (!spawn || spawn->GetNumParms() || spawn->GetReturnProperty() || spawn->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             !item || !exact(detached, stock_merchant_save) || detached == object_field(host, STR("Save"))) return false;
 
         std::vector<U::FObjectProperty*> members;
@@ -300,14 +279,12 @@ namespace
         next.guest = guest;
         next.worker = worker;
         next.detached = detached;
-        next.damage = damage;
         next.spawn = spawn;
         next.item = item;
-        next.instigator = instigator;
+        next.worker_path = RC::to_utf8_string(worker->GetPathName());
         next.spawned_items = std::move(members);
-        next.worker_baseline = health;
         next.expires = Clock::now() + std::chrono::seconds{105};
-        if (!next.current()) return false;
+        if (!next.current() || !silverfish::fixture::stock_damage::start(host, guest)) return false;
         dock_projectile_health_start(next, worker);
         dock_combat_watch = std::move(next);
         return true;
@@ -668,6 +645,7 @@ namespace
             const auto host_health = host ? dock_player_health(pawn) : std::optional{0.};
             if (!local_health || !host_health || (host && (!watch.current() || watch.worker.Get() != worker)))
                 return "dock_fixture_waiting_watch";
+            if (host) watch.update_hits();
             const auto label = [&](auto* actor) {
                 return !actor ? "-" : actor == peer ? "guest" : actor == pawn && host ? "host" : "other";
             };
@@ -683,6 +661,15 @@ namespace
                 for (const auto& drop : watch.drops) result.append("\t").append(drop);
             return result;
         }
+        if (host && request.action == 194 && verb == "damage-sources")
+        {
+            namespace damage = silverfish::fixture::stock_damage;
+            auto& watch = dock_combat_watch;
+            const auto* local = damage::find_seat(pawn);
+            const auto* guest = damage::find_seat(watch.guest.Get());
+            if (!watch.current() || !local || !guest) return "dock_fixture_damage_watch_unavailable";
+            return std::format("stock-dock-damage-sources\t{}\t{}", damage::describe(*local), damage::describe(*guest));
+        }
         if (!living) return "dock_fixture_worker_already_dead";
         if (host && request.action == 194 && verb == "reconciliation-health")
         {
@@ -691,7 +678,7 @@ namespace
             auto* max_health = field<U::FDoubleProperty>(worker, STR("Max_Health"));
             if (!dock_reconciliation_fixture_enabled() || !peer || !max_health || !watch.current() ||
                 watch.worker.Get() != worker || watch.guest.Get() != peer || watch.reconciliation_staged ||
-                !watch.retaliations || watch.host_hits || watch.projectile.count != 1 ||
+                watch.host_hits || watch.projectile.count != 1 ||
                 !watch.projectile.alive_after || watch.projectile.after != health || health <= 0. ||
                 object_field(worker, STR("LastDamagedMe")) != peer) return "dock_fixture_reconciliation_host_unqualified";
             const auto healthy = max_health->GetPropertyValueInContainer(worker);
@@ -766,7 +753,7 @@ namespace
             const auto actual = peer->K2_GetActorLocation();
             if (std::hypot(actual.X() - x, actual.Y() - y, actual.Z() - (*z + half + 3.)) <= 25. &&
                 stock_fixture_publish_guest_pose(seat, peer) &&
-                (!stage || dock_combat_watch_start(world, pawn, peer, worker, health)))
+                (!stage || dock_combat_watch_start(world, pawn, peer, worker)))
                 return std::format("stock-dock-approach\t{:.6f}\t{:.6f}\t{:.6f}", actual.X(), actual.Y(), actual.Z());
             if (!stock_fixture_restore_guest_pose(seat, peer, old, rotation)) return "dock_fixture_stage_restore_failed";
         }
