@@ -2745,7 +2745,11 @@ namespace silverfish::shared_loot
                 {
                     const auto* stock = family->second;
                     const auto* presentation = authored_loot::presentation_for(stock);
-                    return stock->pry_entry || (presentation && presentation->random_lid) ? nullptr : stock;
+                    // The stock dumpster uses ClearLoot for observers, including the lid.
+                    // Other randomized lids still require their qualified projection.
+                    return stock->pry_entry ||
+                        (presentation && presentation->random_lid && stock != &authored_loot::dumpster)
+                        ? nullptr : stock;
                 }
                 // A data-only child can change defaults and meshes while retaining the stock graph.
                 const Unreal::TFieldRange<Unreal::UFunction> functions(current, Unreal::EFieldIterationFlags::None);

@@ -83,6 +83,37 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(transfer.supported(crate, OBSERVATORY, resident=True))
         self.assertFalse(transfer.supported(crate, CROSSROADS))
 
+    async def test_discovered_dumpster_roll_uses_the_stock_family_and_exact_streamed_level(self):
+        family = "Loot_Dumpster_BP_C"
+        subclass = "/Game/CoopFixtures/CoopDumpster.CoopDumpster_C"
+        placed = f"{family} {subclass} {OBSERVATORY}|{STREAM_LEVEL}.CoopDumpster_C_4"
+        spawned = f"{family} {subclass} runtime:{OBSERVATORY}:4|{STREAM_LEVEL}"
+        self.assertNotIn(placed, native_loot.CRATES)
+        item = {**self.item, "actor": f"Item_Bandage_C {STREAM_LEVEL}.Item_Bandage_C_11"}
+        outcome = {**self.outcome, "items": [item], "trait_calls": 6}
+        for crate in (placed, spawned):
+            body = transfer.report_body(self.epoch, crate, outcome)
+            self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["items"], [item])
+            self.assertEqual(native_loot.loot_capacity(crate), 6)
+            self.assertFalse(transfer.supported(crate, CROSSROADS, resident=True))
+            self.assertFalse(transfer.supported(crate, OBSERVATORY))
+            with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+                extra = transfer.report_body(self.epoch, crate, {**outcome, "lid_roll": 100})
+                transfer.decode_report(extra, OBSERVATORY, resident=True)
+
+        async def adopt(action, pawn, crate, slot, character, *rows, **options):
+            self.assertEqual((action, pawn, crate, character), (transfer.ADOPT, "guest pawn", placed, "guest"))
+            self.assertEqual(rows, (item["guid"], item["class_path"], "(Ammo=1)"))
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = adopt
+        operation = "7" * 32
+        body = transfer.report_body(self.epoch, placed, outcome)
+        result = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(result["native_loot_roll"]["items"], [item])
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), result)
+        self.bridge.command.assert_awaited_once()
+
     async def test_resident_trunk_reports_preserve_the_first_exact_lid_and_escrow(self):
         crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
                   and name.endswith(":PersistentLevel.StaticMeshActor_1937"))

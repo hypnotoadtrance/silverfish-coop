@@ -524,9 +524,10 @@ GUARANTEED_CRATES |= {full_name(area, actor, family) for family, area, actor, _,
                       if guaranteed}
 LEGACY_CRATE = full_name(*PLACEMENTS[0][:2])
 LOCKABLE_CONTAINER_CLASSES = KEYLESS_LOCK_CLASSES | KEYED_LOCK_CLASSES
+_DUMPSTER_FAMILY = "Loot_Dumpster_BP_C"
 DISCOVERED_CAPACITIES = {"LootCrate_Small_BP_C": 2, **{
     family: capacity for family, capacity in CLASS_CAPACITIES.items()
-    if family not in LOCKABLE_CONTAINER_CLASSES and family not in RANDOM_LID_CLASSES
+    if family not in LOCKABLE_CONTAINER_CLASSES and (family not in RANDOM_LID_CLASSES or family == _DUMPSTER_FAMILY)
 }}
 _RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/]+):([1-9][0-9]{0,4})")
 _RUNTIME_LEVEL = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel")
@@ -600,7 +601,8 @@ def random_lid(container: str) -> tuple[str, int, int] | None:
 
 
 def resident_dumpster(crate: str, area: str | None) -> bool:
-    return area is not None and CRATES.get(crate) == area and crate.startswith("Loot_Dumpster_BP_C ")
+    return (area is not None and crate.partition(" ")[0] == _DUMPSTER_FAMILY and crate_area(crate) == area
+            and (resident_placed_crate(crate) or runtime_crate(crate)))
 
 
 def valid_lid_angle(lid: tuple[str, int, int], angle: object) -> bool:
