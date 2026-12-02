@@ -4382,6 +4382,8 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
         tag, columns, timeout = "stock-npc-barter-closed", 2, 8
     if action == 83 and key.endswith("|busy"):
         tag, columns, timeout = "stock-npc-barter-busy", 2, 8
+    if action == 83 and key.endswith("|closed-settled"):
+        tag, columns = "stock-npc-barter-closed-settled", 4
     row = None
     catalog_states = []
     try:
