@@ -565,15 +565,16 @@ namespace
             if (!roster.roster || roster.roster->guests.size() != 1) return "dock_fixture_waiting_bottle_guest";
             auto* guest = roster.roster->guests.front().pawn;
             if (!live(guest)) return "dock_fixture_waiting_bottle_guest";
-            const auto origin = pawn->K2_GetActorLocation(), other = guest->K2_GetActorLocation();
+            const auto listener = guest->K2_GetActorLocation(), host_position = pawn->K2_GetActorLocation();
             CrateFixtureFloor floor;
             if (!floor.qualified()) return "dock_bottle_fixture_no_floor_trace";
             for (unsigned step = 0; step < 8; ++step)
             {
                 const auto angle = step * std::numbers::pi / 4;
-                const auto x = origin.X() + 650 * std::cos(angle), y = origin.Y() + 650 * std::sin(angle);
-                if (std::hypot(x - other.X(), y - other.Y()) < 400) continue;
-                const auto ground = floor.ground(pawn, guest, nullptr, x, y, origin.Z() + 80, origin.Z() - 350);
+                // The entry route can leave the two seats over 80 metres apart.
+                const auto x = listener.X() + 650 * std::cos(angle), y = listener.Y() + 650 * std::sin(angle);
+                if (std::hypot(x - host_position.X(), y - host_position.Y()) < 400) continue;
+                const auto ground = floor.ground(pawn, guest, nullptr, x, y, listener.Z() + 80, listener.Z() - 350);
                 if (!ground) continue;
                 auto* bottle = stock_weather_spawn(world, pawn, type, U::FVector{x, y, *ground + 120}, 3,
                                                  [](U::AActor*) { return true; });
@@ -616,6 +617,9 @@ namespace
             auto* sound = object_field(bottle, STR("Break_SFX"));
             if (!live(sound)) return "dock_bottle_fixture_no_stock_sound";
             const auto point = bottle->K2_GetActorLocation();
+            const auto listener = pawn->K2_GetActorLocation();
+            if (std::hypot(point.X() - listener.X(), point.Y() - listener.Y()) > 2500)
+                return "dock_bottle_fixture_outside_listening_range";
             constexpr auto spawn_sound = STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation");
             constexpr auto spawn_particle = STR("/Script/Niagara.NiagaraFunctionLibrary:SpawnSystemAtLocation");
             static const auto hook = Hooks::RegisterProcessEventPostCallback(
