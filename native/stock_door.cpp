@@ -1,4 +1,5 @@
 #include "stock_door.hpp"
+#include "loaded_object.hpp"
 #include "shared_loot.hpp"
 #include "interaction_input.hpp"
 #include "weather_reflection.hpp"
@@ -46,10 +47,7 @@ namespace
     constexpr std::string_view streamed_prefix = "stream:";
     constexpr std::string_view level_separator = ":PersistentLevel.";
 
-    template<typename T> T* find(const U::TCHAR* path)
-    {
-        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template<typename T> T* field(U::UObject* owner, const U::TCHAR* name)
     {
@@ -700,8 +698,8 @@ namespace silverfish::native_stock_door
         if (!live(seat.world) || !live(placed) || reflected::flag(placed, STR("bActorIsBeingDestroyed")) != false)
             return false;
         auto* level = placed->GetLevel();
-        return live(level) && level == placed->GetOuterPrivate() && level != object(seat.world, STR("PersistentLevel")) &&
-            object(level, STR("OwningWorld")) == seat.world && reflected::flag(level, STR("bIsVisible")) == true;
+        return level && level == placed->GetOuterPrivate() && level != object(seat.world, STR("PersistentLevel")) &&
+            native_zone::visible_actor_level(placed, seat.world);
     }
 
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic,
@@ -808,8 +806,8 @@ namespace silverfish::native_stock_door
             reflected::flag(door->actor, STR("bReplicates")) == false &&
             position_matches(expected.location, expected.open ? door->opened : door->closed))
         {
-            auto slot = pending == guest_motions.end() ? std::ranges::find_if(guest_motions, [&](const Motion& motion) {
-                return !motion.goal || !motion.actor.Get() || !motion.hinge.Get();
+            auto slot = pending == guest_motions.end() ? std::ranges::find_if(guest_motions, [now](const Motion& motion) {
+                return !motion.goal || now >= motion.expires || !motion.actor.Get() || !motion.hinge.Get();
             }) : pending;
             auto* duration = field<U::FFloatProperty>(door->actor, STR("Over Time"));
             const float seconds = duration ? duration->GetPropertyValueInContainer(door->actor) : 0.f;
@@ -855,10 +853,12 @@ namespace silverfish::native_stock_door
         local_host = {};
         for (auto& motion : guest_motions)
         {
-            auto* actor = motion.actor.Get();
+            auto* world = U::Cast<U::UWorld>(motion.world.Get());
+            auto* actor = U::Cast<U::AActor>(motion.actor.Get());
             auto* hinge = motion.hinge.Get();
             if (motion.goal && live(actor) && live(hinge) && object(actor, STR("Arrow")) == hinge &&
-                reflected::flag(actor, STR("bActorIsBeingDestroyed")) == false)
+                reflected::flag(actor, STR("bActorIsBeingDestroyed")) == false &&
+                native_zone::visible_actor_level(actor, world))
                 move_guest_hinge(hinge, *motion.goal, 0.f, true);
         }
         guest_motions = {};
