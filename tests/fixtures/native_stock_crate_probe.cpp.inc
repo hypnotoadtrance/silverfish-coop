@@ -1126,8 +1126,9 @@ namespace
             return "streamed-drop-seed-scope-unavailable";
         auto* guest = roster.roster->guests.front().pawn;
         if (!stock_actor(guest, world, 3)) return "streamed-drop-seed-guest-unavailable";
-        auto* type = load_fixture_item_class(STR("/Game/Classes/Items/Bandage_BP.Bandage_BP_C"),
-                                            STR("/Game/Classes/Items/Bandage_BP.Bandage_BP"));
+        auto* type = load_fixture_item_class(STR("/Game/Classes/Items/Item_Bandage.Item_Bandage_C"),
+                                            STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
+        if (!type) return "streamed-drop-bandage-class-unavailable";
         std::string_view error;
         const auto point = guest->K2_GetActorLocation();
         auto* item = stock_weather_spawn(world, pawn, type, U::FVector{point.X() + 120., point.Y(), point.Z() + 35.},
