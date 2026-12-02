@@ -1410,25 +1410,13 @@ namespace
         return ResidentSource{item, source_box(item), std::move(source), std::move(class_path)};
     }
 
-    U::UObject* lookup_resident_persistent_actor(U::UWorld* world, std::string_view path)
-    {
-        auto* level = object(world, STR("PersistentLevel"));
-        if (!live(level) || level->GetOuterPrivate() != world || level->GetName() != STR("PersistentLevel")) return nullptr;
-        const auto leaf = RC::to_generic_string(path.substr(path.rfind('.') + 1));
-        const U::FName name{leaf.c_str(), U::FNAME_Find};
-        if (name.IsNone()) return nullptr;
-        // Use the level index. The general object finder may scan the global array on a miss.
-        return U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, name);
-    }
-
     std::optional<ResidentSource> lookup_resident(U::UWorld* world, std::string_view source, std::string_view class_path)
     {
         if (!ready() || !U::UnrealInitializer::ShouldUseHashTables() || !live(world) ||
             !silverfish::content_paths::item_class(class_path)) return {};
         const auto path = loose_actor_path(source, RC::to_utf8_string(world->GetPathName()));
         if (path.empty()) return {};
-        auto* actor = source.contains('|') ? silverfish::native_zone::find_streamed_level_actor(world, path)
-                                          : lookup_resident_persistent_actor(world, path);
+        auto* actor = silverfish::native_zone::find_level_actor(world, path);
         auto binding = resident_binding(world, actor);
         if (!binding || binding->source != source || binding->class_path != class_path) return {};
         return binding;
@@ -4356,12 +4344,7 @@ namespace silverfish::native_authored_pickup
     {
         const auto* profile = ready() && valid_drop_epoch(visit) ? dead_drop_in_world(world) : nullptr;
         if (!profile || !exact(pawn, pawn_path)) return {};
-        auto* level = object(world, STR("PersistentLevel"));
-        if (!live(level) || !U::UnrealInitializer::ShouldUseHashTables()) return {};
-        const RC::StringViewType actor_path{profile->actor};
-        const U::FName actor_name{actor_path.substr(actor_path.find_last_of(STR('.')) + 1).data(), U::FNAME_Find};
-        auto* actor = actor_name.IsNone() ? nullptr : U::Cast<U::AActor>(
-            U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, level, actor_name));
+        auto* actor = silverfish::native_zone::find_level_actor(world, RC::to_utf8_string(profile->actor));
         Scope state{world, pawn, actor, source_box(actor), object(pawn, STR("Controller")),
             object(world, STR("NetDriver")), profile, host};
         if (!local_scope(state)) return {};
@@ -4476,8 +4459,9 @@ namespace silverfish::native_authored_pickup
         if (pose && (host || !valid_drop_pose(*pose))) return "native_quest_placement_transform_unqualified";
         if (!U::UnrealInitializer::ShouldUseHashTables() || !U::FUObjectHashTables::IsAvailable())
             return "native_quest_placement_actor_pending";
-        auto* item = source.contains('|') ? silverfish::native_zone::find_streamed_level_actor(world, path, pose != nullptr)
-                                         : lookup_resident_persistent_actor(world, path);
+        auto* item = source.contains('|') && !pose
+            ? silverfish::native_zone::find_streamed_level_actor(world, path, false)
+            : silverfish::native_zone::find_level_actor(world, path);
         if (!live(item)) return "native_quest_placement_actor_pending";
         if (RC::to_utf8_string(item->GetPathName()) != path ||
             RC::to_utf8_string(item->GetClassPrivate()->GetPathName()) != class_path)

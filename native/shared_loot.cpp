@@ -1958,9 +1958,9 @@ namespace
         constexpr auto controller_path = STR("/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P.Lab_E206_P:PersistentLevel.DynaimicSpawnControler_BP_C_1");
         constexpr auto controller_type = STR("/Game/Classes/Actors/DynaimicSpawnControler_BP.DynaimicSpawnControler_BP_C");
         constexpr auto region_table_path = STR("/Game/Classes/Libraries/DataTables/Region_SpawnPool_DT.Region_SpawnPool_DT");
-        auto* controller = find<Unreal::AActor>(controller_path);
-        auto* controller_class = find<Unreal::UClass>(controller_type);
         auto* world = static_cast<Unreal::AActor*>(cabinet)->GetWorld();
+        auto* controller = silverfish::native_zone::find_level_actor(world, RC::to_utf8_string(controller_path));
+        auto* controller_class = find<Unreal::UClass>(controller_type);
         if (!live(controller) || !controller_class || controller->GetClassPrivate() != controller_class ||
             !live(world) || controller->GetWorld() != world || controller->GetLevel() != object_field(world, STR("PersistentLevel")))
             return "cabinet_lab_loot_controller";

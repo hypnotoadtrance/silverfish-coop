@@ -657,10 +657,10 @@ namespace silverfish::native_stock_host_guest_prop
                     request.runtime ? grip->runtime == request.runtime : grip->placement == request.actor)))
                 return {"native_prop_carry_guest_hands_busy"};
 
-        const auto wide_path = RC::to_generic_string(path);
         auto* actor = request.corpse ? silverfish::campaign_npc::resolve_resident_corpse(scope.world, request.corpse)
             : request.runtime ? corpses::resolve_runtime_reference(scope.world, scope.scope, request.runtime)
-            : find<U::AActor>(wide_path.c_str());
+            : streamed ? silverfish::native_zone::find_streamed_level_actor(scope.world, path)
+            : silverfish::native_zone::find_level_actor(scope.world, path);
         auto* body = request.corpse ? corpses::corpse_mesh(actor, scope.world)
             : request.runtime ? corpses::runtime_body(scope.world, actor, true) : rigid_body(actor, scope.world);
         const bool flare = request.runtime && body &&
@@ -680,9 +680,7 @@ namespace silverfish::native_stock_host_guest_prop
             object_field(scope.local_pawn, STR("HeldObject")) == actor ||
             object_field(object_field(scope.local_pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == body))
             return {refused};
-        if (!body || !actor || (!request.corpse && !request.runtime && actor->GetPathName() != wide_path) ||
-            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != request.item_class ||
-            (streamed && actor->GetLevel() == object_field(scope.world, STR("PersistentLevel"))) ||
+        if (!body || !actor || RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != request.item_class ||
             !exact(camera, camera_type) || camera->GetOuterPrivate() != scope.pawn ||
             !exact(handle, handle_type) || handle->GetOuterPrivate() != scope.pawn ||
             object_field(scope.pawn, STR("HeldObject")) || object_field(handle, STR("GrabbedComponent")) ||

@@ -69,6 +69,8 @@ class LootCheckpointEscrowTests(unittest.IsolatedAsyncioTestCase):
             resident_placed_pickups=SimpleNamespace(pending=False), capture_guest_records=AsyncMock(return_value={}),
             commit_checkpoint=AsyncMock(side_effect=commit),
         )
+        host.zone_epoch = "a" * 32
+        host.capture_native_checkpoint = Host.capture_native_checkpoint.__get__(host)
         host.last_game = {"state": "hosting", "map": CROSSROADS, "pawns": {"local": {"name": PAWN}}}
 
         async def command(action, *arguments, **_):
