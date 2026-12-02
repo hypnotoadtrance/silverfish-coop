@@ -92,7 +92,7 @@
         if (!cue.media || (cue.media->kind == "glassthread") != cue.glass.has_value() ||
             !(cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10) ||
             !std::ranges::all_of(cue.point, [](double axis) { return std::abs(axis) <= 1e7; })) return false;
-        if (cue.media->kind == "charge") return cue.scale == 1 && cue.volume == 1;
+        if (cue.media->kind == "charge" || cue.media->prop_break) return cue.scale == 1 && cue.volume == 1;
         if (cue.media->kind == "wandering") return cue.scale == 1 && cue.volume == .6;
         if (cue.media->kind.starts_with("observer")) return cue.scale == 2;
         if (!cue.glass) return true;

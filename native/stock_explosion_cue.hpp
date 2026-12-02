@@ -24,6 +24,7 @@ namespace silverfish::stock_explosion_cue
         const RC::CharType* falloff{attenuation};
         const RC::CharType* sound_class{meta_sound};
         double range{500100};
+        bool prop_break{}, spawns_wood_debris{};
     };
 
     struct GlassShape
@@ -65,9 +66,33 @@ namespace silverfish::stock_explosion_cue
         Media{"fixedfire", frag, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Firey.MS_Blast_Firey")},
     };
 
+    inline constexpr auto prop_attenuation =
+        STR("/Game/Assets/Sounds/SoundClasses/Default_Attenuation.Default_Attenuation");
+    inline constexpr auto wood_break_sound =
+        STR("/Game/Assets/Sounds/CUEs/PhysImpact_Cues/Destruction_Wood_Cue.Destruction_Wood_Cue");
+
+    inline constexpr std::array prop_breaks{
+        Media{"bottle", STR("/Game/Assets/PFX/NI_BrokenBottle_WtLiquid.NI_BrokenBottle_WtLiquid"),
+            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Liquid_Cue.Impact_Glass_Liquid_Cue"), prop_attenuation, sound_cue, 8000, true},
+        Media{"ceramic", STR("/Game/Assets/PFX/NI_China_Break.NI_China_Break"),
+            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Cue.Impact_Glass_Cue"), prop_attenuation, sound_cue, 8000, true},
+        Media{"platestand", STR("/Game/Assets/PFX/NI_China_Break.NI_China_Break"),
+            STR("/Game/Assets/Sounds/CUEs/PhysImpact_Cues/Impact_SmallGlass_Cue.Impact_SmallGlass_Cue"), prop_attenuation, sound_cue, 8000, true},
+        Media{"glass", STR("/Game/Assets/PFX/NI_BHit_Glass.NI_BHit_Glass"),
+            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Cue.Impact_Glass_Cue"), prop_attenuation, sound_cue, 8000, true},
+        Media{"paper", STR("/Game/Assets/PFX/NI_PaperScatter_Omni.NI_PaperScatter_Omni"),
+            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/BHit_Paper_Cue.BHit_Paper_Cue"), prop_attenuation, sound_cue, 8000, true},
+        Media{"cardboard", STR("/Game/Assets/PFX/NI_CardboardBox_Break.NI_CardboardBox_Break"),
+            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Break_CardboardBox.Break_CardboardBox"), prop_attenuation, sound_cue, 8000, true},
+        Media{"wood", nullptr, wood_break_sound, prop_attenuation, sound_cue, 8000, true, true},
+        Media{"woodchips", STR("/Game/Assets/PFX/NI_BHit_Wood.NI_BHit_Wood"), wood_break_sound, prop_attenuation, sound_cue, 8000, true, true},
+    };
+
     constexpr const Media* find(std::string_view kind)
     {
         for (const auto& profile : profiles)
+            if (profile.kind == kind) return &profile;
+        for (const auto& profile : prop_breaks)
             if (profile.kind == kind) return &profile;
         return nullptr;
     }

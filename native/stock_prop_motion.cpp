@@ -782,8 +782,11 @@ namespace silverfish::native_stock_prop_motion
         auto* mesh = skeletal_npc_mesh(actor, world);
         auto* role = member<U::FByteProperty>(actor, STR("Role"));
         if (!mesh || !role || role->GetPropertyValueInContainer(actor) != 1 || !bounded(anchor.position)) return false;
-        if ((flag(actor, STR("Alive")) != false || !any_simulating(mesh)) && !activate_corpse(actor, mesh))
-            return false;
+        if (flag(actor, STR("Alive")) != false || !any_simulating(mesh))
+        {
+            if (!activate_corpse(actor, mesh)) return false;
+        }
+        else disable_corpse_capsule(actor);
         if (object_field(viewer, STR("HeldObject")) == actor &&
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == mesh) return true;
         const auto name = corpse_bone_name(mesh, anchor.bone);

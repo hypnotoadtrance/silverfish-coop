@@ -833,9 +833,11 @@ class GuestWipe:
         self.ack_pending = True
         try:
             await self._send(client, key, CHOOSE, sequence, guids)
-        except ValueError:
-            await self.command(client, key, "ack", f"{sequence}|0")
-            self.ack_pending = False
+        except ValueError as error:
+            if str(error) in {"native_wipe_invalid_selection", "native_wipe_selection_refused"}:
+                await self.command(client, key, "ack", f"{sequence}|0")
+                self.ack_pending = False
+            # The frozen selection and operation survive temporary scope refusals.
             raise
         await self.command(client, key, "ack", f"{sequence}|1")
         self.ack_pending = False

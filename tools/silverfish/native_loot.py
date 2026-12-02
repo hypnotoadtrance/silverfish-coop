@@ -895,6 +895,10 @@ def resident_lockpick_actor(actor, area, kind):
             and (kind != "crate" or lockable_container(actor, area)))
 
 
+def resident_unlock_actor(actor, area):
+    return resident_lockpick_actor(actor, area, "crate") or lockpick_door(actor, area)
+
+
 def parse_resident_lockpick(fields):
     _, session, epoch, scope, area, actor_pawn, sequence, actor, guid, unlocked, quantity, spent, kind = fields
     if not resident_lockpick_actor(actor, area, kind):
@@ -926,7 +930,7 @@ class CrateUnlockView:
         if now < self.next_projection:
             return
         pending = list(dict.fromkeys(actor for actor in actors if isinstance(actor, str)
-                                     and actor not in self.applied and resident_lockpick_actor(actor, area, "crate")))
+                                     and actor not in self.applied and resident_unlock_actor(actor, area)))
         if not pending:
             return
         index = self.next_actor % len(pending)

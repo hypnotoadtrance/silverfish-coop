@@ -40,11 +40,13 @@ FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
 MAX_FIXED_ROSTER_BYTES = 28 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
 GLASS_THREAD = "glassthread"
+NATIVE_PROP_BREAKS = ("bottle", "ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips")
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
 STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", "electrode", "vortex",
-                                 "charge", "blast", "wandering", GLASS_THREAD, *FIXED_CUES, *OBSERVER_CUES))
-OTHER_PROP_BREAKS = ("ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips", "woodsplinters")
-PROP_BREAK_CUES = ("bottle", *OTHER_PROP_BREAKS)
+                                 "charge", "blast", "wandering", GLASS_THREAD, *FIXED_CUES, *OBSERVER_CUES,
+                                 *NATIVE_PROP_BREAKS))
+PROP_BREAK_CUES = (*NATIVE_PROP_BREAKS, "woodsplinters")
+OTHER_PROP_BREAKS = PROP_BREAK_CUES[1:]
 FIXED_BREAK_CUES = (*PROP_BREAK_CUES, GLASS_THREAD)
 KINDS = {"charge": 4000, "blast": 500100, "vortex": 500100, "electrode": 8100, "canister": 500100, "wandering": 500100,
          **dict.fromkeys(FIXED_BREAK_CUES, 8000),
@@ -307,7 +309,7 @@ class ResidentStockExplosionPlayback:
                     or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
                     or type(volume) not in (int, float) or not 0 <= volume <= 10):
                 continue
-            if (kind == "charge" and (scale, volume) != (1, 1)
+            if (kind in ("charge", *NATIVE_PROP_BREAKS) and (scale, volume) != (1, 1)
                     or kind == "wandering" and (scale, volume) != (1, .6)
                     or kind in OBSERVER_CUES and scale != 2):
                 continue

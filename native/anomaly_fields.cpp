@@ -1829,36 +1829,10 @@ namespace
         }
     }
 
-    struct PropBreakMedia
-    {
-        std::string_view kind;
-        std::wstring_view particle, sound;
-        bool spawns_wood_debris{};
-    };
-
     constexpr std::array<std::wstring_view, 3> wood_debris_classes{
         STR("/Game/Assets/StaticMeshes/Destructable/ChairGib_Wood_01_BP.ChairGib_Wood_01_BP_C"),
         STR("/Game/Assets/StaticMeshes/Destructable/CrateGib_Wood_01_BP.CrateGib_Wood_01_BP_C"),
         STR("/Game/Assets/StaticMeshes/Destructable/PalleteGib_Wood_01_BP1.PalleteGib_Wood_01_BP1_C"),
-    };
-    constexpr auto wood_break_sound =
-        STR("/Game/Assets/Sounds/CUEs/PhysImpact_Cues/Destruction_Wood_Cue.Destruction_Wood_Cue");
-
-    constexpr std::array prop_break_media{
-        PropBreakMedia{"bottle", STR("/Game/Assets/PFX/NI_BrokenBottle_WtLiquid.NI_BrokenBottle_WtLiquid"),
-            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Liquid_Cue.Impact_Glass_Liquid_Cue")},
-        PropBreakMedia{"ceramic", STR("/Game/Assets/PFX/NI_China_Break.NI_China_Break"),
-            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Cue.Impact_Glass_Cue")},
-        PropBreakMedia{"platestand", STR("/Game/Assets/PFX/NI_China_Break.NI_China_Break"),
-            STR("/Game/Assets/Sounds/CUEs/PhysImpact_Cues/Impact_SmallGlass_Cue.Impact_SmallGlass_Cue")},
-        PropBreakMedia{"glass", STR("/Game/Assets/PFX/NI_BHit_Glass.NI_BHit_Glass"),
-            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Impact_Glass_Cue.Impact_Glass_Cue")},
-        PropBreakMedia{"paper", STR("/Game/Assets/PFX/NI_PaperScatter_Omni.NI_PaperScatter_Omni"),
-            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/BHit_Paper_Cue.BHit_Paper_Cue")},
-        PropBreakMedia{"cardboard", STR("/Game/Assets/PFX/NI_CardboardBox_Break.NI_CardboardBox_Break"),
-            STR("/Game/Assets/Sounds/CUEs/BulletHit_Cues/Break_CardboardBox.Break_CardboardBox")},
-        PropBreakMedia{"wood", {}, wood_break_sound, true},
-        PropBreakMedia{"woodchips", STR("/Game/Assets/PFX/NI_BHit_Wood.NI_BHit_Wood"), wood_break_sound, true},
     };
 
     struct PropBreak
@@ -1866,7 +1840,7 @@ namespace
         const Iteration* call{};
         U::FWeakObjectPtr actor, world, acid_instigator;
         std::array<double, 3> point{};
-        std::string_view kind;
+        const blast_media::Media* media{};
     };
 
     struct SpatialCue
@@ -1911,11 +1885,11 @@ namespace
             return;
         const auto particle_path = particle ? particle->GetPathName() : std::wstring{};
         const auto sound_path = sound->GetPathName();
-        const auto media = std::ranges::find_if(prop_break_media, [&](const PropBreakMedia& effect) {
-            return effect.spawns_wood_debris == (debris != nullptr) && effect.particle == particle_path &&
+        const auto media = std::ranges::find_if(blast_media::prop_breaks, [&](const blast_media::Media& effect) {
+            return effect.spawns_wood_debris == (debris != nullptr) && (effect.particle ? effect.particle : STR("")) == particle_path &&
                    effect.sound == sound_path;
         });
-        if (media == prop_break_media.end()) return;
+        if (media == blast_media::prop_breaks.end()) return;
 
         auto* server = object(driver, STR("ServerConnection"));
         const auto local_role = role->GetPropertyValueInContainer(actor);
@@ -1956,7 +1930,7 @@ namespace
                 static_cast<U::AActor*>(source)->GetWorld() == world)
                 acid_instigator = source;
         }
-        *slot = {&call, actor, world, acid_instigator, point, media->kind};
+        *slot = {&call, actor, world, acid_instigator, point, &*media};
     }
 
     void capture_acid_instigator(Iteration& call, U::AActor* pool)
@@ -2004,12 +1978,14 @@ namespace
         if (slot == prop_breaks.end()) return;
         const auto observed = *slot;
         *slot = {};
-        auto* actor = observed.actor.Get();
-        auto* world = observed.world.Get();
+        auto* actor = observed.actor.Get(true);
+        auto* world = U::Cast<U::UWorld>(observed.world.Get());
         auto* broken = property<U::FBoolProperty>(actor, STR("Broken"));
         if (!world || !broken || !broken->GetPropertyValueInContainer(actor) ||
             call.OriginalFunctionCallPrevented()) return;
-        queue_spatial_cue(world, observed.point, observed.kind);
+        if (silverfish::native_host_resume::ordinary_active())
+            queue_stock_explosion(world, {observed.point, 1, 1, observed.media});
+        else queue_spatial_cue(world, observed.point, observed.media->kind);
     }
 
     void observe_teleport_fx(Iteration& call, U::UObject* actor, U::FFrame& frame)

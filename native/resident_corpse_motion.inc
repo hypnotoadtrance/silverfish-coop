@@ -59,6 +59,20 @@
                (property && U::CastField<U::FByteProperty>(property->GetUnderlyingProperty()));
     }
 
+    void disable_corpse_capsule(U::UObject* actor)
+    {
+        auto* capsule = object_field(actor, STR("CapsuleComponent"));
+        if (!live(capsule) || capsule->GetOuterPrivate() != actor ||
+            !exact(capsule, STR("/Script/Engine.CapsuleComponent"))) return;
+        engine::Call read{capsule, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        if (!enum_byte(read, STR("ReturnValue"), 0) || !read.target->GetReturnProperty()) return;
+        const U::FWeakObjectPtr body{capsule};
+        read.invoke(capsule);
+        if (read.data[0] == std::byte{} || body.Get() != capsule) return;
+        engine::Call write{capsule, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        if (enum_byte(write, STR("NewType"), 0) && !write.target->GetReturnProperty()) write.invoke(capsule);
+    }
+
     bool activate_corpse(U::UObject* actor, U::UObject* mesh)
     {
         auto* movement = object_field(actor, STR("CharacterMovement"));

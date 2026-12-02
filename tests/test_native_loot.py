@@ -183,6 +183,23 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse("host", "hosting")[native_loot.CRATE_UNLOCKS], [crate])
         self.assertNotIn(native_loot.CRATE_UNLOCKS, parse("client", "connected"))
 
+    async def test_resident_streamed_door_unlock_projects_once_in_the_admitted_visit(self):
+        door = ("stream:BasicDoor_Master_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_Office."
+                "CrossRoads_Office:PersistentLevel.BasicDoor_Master_C_7")
+        visit = ("a" * 32, "e" * 32, CROSSROADS, "Player_FP_C guest")
+        save = "b" * 32
+        frame = {"visit": visit[1], "actors": [door]}
+        args = (native_loot.LOCKPICK_PROJECT, visit[2], "@".join((*visit[:2], save, visit[3])), door)
+        bridge = SimpleNamespace(command=AsyncMock(return_value={native_loot.CRATE_UNLOCKS: [door]}))
+        client = SimpleNamespace(stock_interaction_scope=lambda: visit, last_game={"save_scope": save}, bridge=bridge)
+        view = native_loot.CrateUnlockView()
+        await view.project(client, {**frame, "visit": "f" * 32}, visit)
+        bridge.command.assert_not_awaited()
+        await view.project(client, frame, visit)
+        view.next_projection = 0
+        await view.project(client, frame, visit)
+        bridge.command.assert_awaited_once_with(*args, timeout=2, update_status=False)
+
     async def test_resident_crate_unlock_projects_once_to_the_current_guest(self):
         crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))
         visit = ("a" * 32, "e" * 32, OBSERVATORY, f"Player_FP_C {OBSERVATORY}.Player_FP_C_0")

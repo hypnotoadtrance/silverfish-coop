@@ -3369,7 +3369,7 @@ class Bridge:
                     _store_crate_state(data, *fields[1:])
                 elif (fields[0] == "native-resident-crate-unlocked" and len(fields) == 3
                       and data.get("state") == "hosting" and fields[1] == data.get("map")
-                      and native_loot.resident_lockpick_actor(fields[2], fields[1], "crate")):
+                      and native_loot.resident_unlock_actor(fields[2], fields[1])):
                     unlocked = data.setdefault(native_loot.CRATE_UNLOCKS, [])
                     if len(unlocked) < 128 and fields[2] not in unlocked:
                         unlocked.append(fields[2])
@@ -4950,7 +4950,7 @@ class Bridge:
         if fields[1] == native_loot.LOCKPICK_PROJECT:
             applied = [row[0] for row in rows[1:] if len(row) == 1 and row[0] in fields[4:]]
             if message != "unlocked" or len(set(applied)) != len(rows) - 1:
-                raise RuntimeError("The stock locker projection contained an invalid actor")
+                raise RuntimeError("The stock lockpick projection contained an invalid actor")
             reply[native_loot.CRATE_UNLOCKS] = applied
             return reply
         if fields[1] == native_loot.LOCKPICK_RESIDENT:

@@ -1160,11 +1160,17 @@ namespace
         if (!stack.valid || sequence >= max_sequence || !exact(widget, barter::screen_class)) return;
         if (widget == retired_menu.Get()) return;
         auto* trader = object_field(widget, STR("Trader"));
-        auto* npc = barter::linked_npc(trader, snapshot.world);
+        auto* npc = barter::linked_npc(trader, snapshot.world, false);
         auto* pawn = snapshot.pawns.front().actor;
+        if (npc && flag(npc, STR("Alive")) == false && owned_menu(widget, pawn))
+        {
+            const U::FWeakObjectPtr corpse_menu{widget};
+            if (close_top(snapshot.controller)) retired_menu = corpse_menu;
+            return;
+        }
         const auto stock_saving = flag(trader, STR("Save"));
         // Replicated NPCs use stock non-saving barter. Preserve that policy through repaint and close.
-        if (!npc || !stock_saving ||
+        if (!npc || flag(npc, STR("Alive")) != true || !stock_saving ||
             !silverfish::campaign_npc::is_actor_in_visible_world(static_cast<U::AActor*>(npc), snapshot.world) ||
             !owned_menu(widget, pawn)) return;
         Room room{snapshot.world, snapshot.controller, pawn, snapshot.server_connection, admitted->save,

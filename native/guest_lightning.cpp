@@ -826,10 +826,10 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
 {
     if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
     const U::FWeakObjectPtr seat{pawn};
-    const U::FWeakObjectPtr visual{asset(media.particle, system_class)};
+    const U::FWeakObjectPtr visual{media.particle ? asset(media.particle, system_class) : nullptr};
     const U::FWeakObjectPtr sound_asset{asset(media.sound, media.sound_class)};
     auto* falloff = media.falloff ? asset(media.falloff, STR("/Script/Engine.SoundAttenuation")) : nullptr;
-    if (seat.Get() != pawn) return {};
+    if (seat.Get() != pawn || (media.prop_break && (!sound_asset.Get() || !falloff))) return {};
     auto* world = pawn->GetWorld();
     if (media.kind == "charge" || media.kind == "blast")
     {

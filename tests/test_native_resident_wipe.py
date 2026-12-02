@@ -197,6 +197,23 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(order.mock_calls, expected)
                 bridge.wait_for_interaction.assert_awaited_once_with(.25, wake_event=host.native_request_ready, wake_if=None)
 
+    async def test_guest_retries_the_same_continue_after_a_temporary_host_refusal(self):
+        client = SimpleNamespace(bridge=SimpleNamespace(input_namespace=BRIDGE))
+        client.bridge.command = AsyncMock(side_effect=[("7", (GUEST_ITEM,)), ("7", (GUEST_ITEM,)), True])
+        client.gameplay_action = AsyncMock(side_effect=[ValueError("native_wipe_scope_unavailable"),
+                                                        {"wipe_id": IDENTIFIER, "action": wipe.CHOOSE}])
+        worker = wipe.GuestWipe()
+        key = ("a" * 32, EPOCH, AREA, NEAR_PAWN, SAVE, IDENTIFIER)
+        with self.assertRaisesRegex(ValueError, "native_wipe_scope_unavailable"):
+            await worker._poll(client, key)
+        self.assertTrue(worker.ack_pending)
+        self.assertEqual(client.bridge.command.await_count, 1)
+        await worker._poll(client, key)
+        self.assertFalse(worker.ack_pending)
+        first, second = client.gameplay_action.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(client.bridge.command.await_args.args[-2:], ("ack", "7|1"))
+
     async def test_guest_continue_keeps_party_downed_until_both_prepare(self):
         host = PartyHost()
         host.recipients = {NEAR: host.recipients[NEAR]}

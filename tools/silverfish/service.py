@@ -3139,7 +3139,9 @@ class Host:
                 return {"ok": True, **self.resident_wipe.action(
                     self, character, action, request["operation_id"], request["target"])}
             except party.RuleError as error:
-                return {"ok": False, "error": str(error)}
+                reason = str(error)
+                self.control.event("native_resident_wipe_refused", action=action, character_id=character, reason=reason)
+                return {"ok": False, "error": reason}
         # Admit shared actions against the visit where the guest sent them.
         # Keep the operation payload unchanged for existing receipts and handlers.
         if request.get("zone_epoch") != self.zone_epoch:

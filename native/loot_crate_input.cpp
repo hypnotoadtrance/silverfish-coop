@@ -347,18 +347,18 @@ namespace
         return name.size() <= 384 && name.find_first_of("\t\r\n@") == name.npos ? name : std::string{};
     }
 
-    void remember_crate_unlock(U::UObject* crate, U::UWorld* world)
+    void remember_lockpick_unlock(U::UObject* actor, U::UWorld* world, bool hinged)
     {
         if (unlock_world.Get() != world)
         {
             unlock_world = world;
             crate_unlocks.clear();
         }
-        if (std::ranges::any_of(crate_unlocks, [crate](const auto& row) { return row.crate.Get() == crate; })) return;
-        auto identity = lockpick_actor(crate, world, false);
+        if (std::ranges::any_of(crate_unlocks, [actor](const auto& row) { return row.crate.Get() == actor; })) return;
+        auto identity = lockpick_actor(actor, world, hinged);
         if (identity.empty()) return;
         if (crate_unlocks.size() == 128) crate_unlocks.pop_front();
-        crate_unlocks.emplace_back(crate, std::move(identity));
+        crate_unlocks.emplace_back(actor, std::move(identity));
     }
 
     U::UObject* find_lockpick_actor(U::UWorld* world, std::string_view identity, bool hinged, bool authoritative = true)
@@ -423,6 +423,7 @@ namespace
         {
             pending_lockpick = {pawn, crate, tool};
             pending_lockpick.host = true;
+            pending_lockpick.hinged = hinged;
             return;
         }
         auto* ammo = field<U::FIntProperty>(tool, STR("Ammo"));
@@ -447,7 +448,7 @@ namespace
         if (completed.host)
         {
             if (silverfish::native_interaction_input::is_resident_pawn(pawn, true) && boolean(crate, STR("Locked"), false))
-                remember_crate_unlock(crate, static_cast<U::AActor*>(pawn)->GetWorld());
+                remember_lockpick_unlock(crate, static_cast<U::AActor*>(pawn)->GetWorld(), completed.hinged);
             return;
         }
         if (sequence == max_sequence) return;
@@ -1151,7 +1152,7 @@ namespace silverfish::native_loot_crate_input
             actor->ProcessEvent(action, &argument);
         }
         if (target.Get() != actor || (unlocked && !boolean(actor, STR("Locked"), false))) return saved.result;
-        if (unlocked && !hinged) remember_crate_unlock(actor, world);
+        if (unlocked) remember_lockpick_unlock(actor, world, hinged);
         saved.result = boolean(actor, STR("Locked"), true) ? "locked:" : "unlocked:";
         saved.result.append(stale ? "pick-stack-stale" : std::to_string(accounting.remaining));
         return saved.result;
@@ -1176,10 +1177,12 @@ namespace silverfish::native_loot_crate_input
         if (!ready() || !native_interaction_input::is_resident_pawn(pawn, false) ||
             static_cast<U::AActor*>(pawn)->GetWorld() != world || identity.size() > 384) return false;
         auto* actor = find_lockpick_actor(world, identity, false, false);
+        const bool hinged = actor == nullptr;
+        if (hinged) actor = find_lockpick_actor(world, identity, true, false);
         if (!actor) return false;
         if (boolean(actor, STR("Locked"), false)) return true;
         auto* property = field<U::FBoolProperty>(actor, STR("Locked"));
-        if (!property || !stock_pick_lock(actor, false)) return false;
+        if (!property || !stock_pick_lock(actor, hinged)) return false;
         property->SetPropertyValueInContainer(actor, false);
         return boolean(actor, STR("Locked"), false);
     }

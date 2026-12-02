@@ -684,8 +684,14 @@ async def prove_guest_wipe(shared, fixture, client, identity):
         selection = own[0] if mode == "extract" else "-"
         if mode == "extract":
             assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
+        host_first = mode == "preserve"
+        if host_first:
+            first = await _read(shared, f"b-{names}-waiting", identity, timeout=18)
+            assert await _wipe_screen(fixture) == initial
         sent = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
         assert sent == [selection], sent
+        if host_first:
+            _write(shared, f"a-{names}-waiting", identity, wipe=first["wipe"])
 
         def acknowledged():
             frame = client.gameplay.get(native_resident_wipe.FRAME, {})
@@ -695,10 +701,13 @@ async def prove_guest_wipe(shared, fixture, client, identity):
                 return frame
             return None
 
-        accepted = await wait_for(acknowledged, f"guest's {mode} stock Continue acknowledged", timeout=14)
-        waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
-        assert waiting["widget"] == initial["widget"], (waiting, initial)
-        _write(shared, f"a-{names}-waiting", identity, wipe=accepted["id"], waiting=waiting)
+        if not host_first:
+            accepted = await wait_for(acknowledged, f"guest's {mode} stock Continue acknowledged", timeout=14)
+            waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
+            assert waiting["widget"] == initial["widget"], (waiting, initial)
+            _write(shared, f"a-{names}-waiting", identity, wipe=accepted["id"], waiting=waiting)
+        else:
+            accepted = {"id": first["wipe"]}
         done = await _read(shared, f"b-{names}-recovered", identity, timeout=20)
         assert done["wipe"] == accepted["id"], (done, accepted)
         current = await _wipe_state(fixture, "local")
@@ -790,18 +799,31 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [host_before["name"]]
         initial = await _wipe_screen(fixture)
 
+        host_first = mode == "preserve"
+        if host_first:
+            assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
+            draft = await wait_for(
+                lambda: (draft if (draft := host.resident_wipe.draft) and "host" in draft.choices else None),
+                "host's first stock Continue acknowledged", timeout=14)
+            assert draft.choices.keys() == {"host"} and not draft.can_commit
+            waiting = await _wipe_screen(fixture, selected="-", enabled=False)
+            assert waiting["widget"] == initial["widget"] and same_world()
+            _write(shared, f"b-{names}-waiting", identity, wipe=draft.identifier)
         first = await _read(shared, f"a-{names}-waiting", identity, timeout=18)
         draft = host.resident_wipe.draft
         expected_limit = 1 if mode == "extract" else None
         expected_choice = tuple(guest_items[:1]) if mode == "extract" else ()
-        assert draft and draft.identifier == first["wipe"] and draft.members.keys() == {"host", character}
-        assert draft.rules.keep_slots == expected_limit and draft.rules.drop_bone_pile == (mode == "extract")
-        assert draft.rules.lose_slot_per_death == (mode == "extract")
-        assert draft.choices.keys() == {character} and draft.choices[character][1] == expected_choice
-        assert not draft.can_commit and host.resident_wipe.recovery is None and not host.party["pending_spawns"] and same_world()
-        assert await _wipe_screen(fixture) == initial
-        waiting = await _wipe_state(fixture, "local")
-        assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
+        if not host_first:
+            assert draft and draft.identifier == first["wipe"] and draft.members.keys() == {"host", character}
+        assert host_first or draft is not None
+        if not host_first:
+            assert draft.rules.keep_slots == expected_limit and draft.rules.drop_bone_pile == (mode == "extract")
+            assert draft.rules.lose_slot_per_death == (mode == "extract")
+            assert draft.choices.keys() == {character} and draft.choices[character][1] == expected_choice
+            assert not draft.can_commit and host.resident_wipe.recovery is None and not host.party["pending_spawns"] and same_world()
+            assert await _wipe_screen(fixture) == initial
+            waiting = await _wipe_state(fixture, "local")
+            assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
         _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
 
         selection = host_items[0] if mode == "extract" else "-"
@@ -817,7 +839,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             _write(shared, f"b-{names}-collected", identity, wipe=first["wipe"], sentinel_released=True)
             assert await _wipe_screen(fixture) == initial
             assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
-        assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
+            assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
 
         def recovered():
             if host.party["wipe"] is not None or host.resident_wipe.draft is not None or not same_world():

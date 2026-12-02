@@ -36,7 +36,10 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         malformed = [9, "fueldrum", [1e8, 0, 0], 1, 1]
         grenade = [10, "flashbang", [80, 10, 10], 1, 1]
         fixed = [11, "powerbox", [30, 10, 10], 1, 1]
-        frame = {"map": area, "epoch": epoch, "cues": [vortex, malformed, blast, grenade, fixed, electrode]}
+        bottle = [13, "bottle", [20, 30, 40], 1, 1]
+        invalid_bottle = [14, "bottle", [20, 30, 40], 1, .5]
+        frame = {"map": area, "epoch": epoch,
+                 "cues": [vortex, malformed, blast, grenade, fixed, electrode, invalid_bottle, bottle, bottle]}
         playback = ResidentStockExplosionPlayback()
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
             await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
@@ -55,6 +58,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
                 "10|flashbang|80.000|10.000|10.000|1.00000|1.00000",
                 "11|powerbox|30.000|10.000|10.000|1.00000|1.00000",
                 "12|electrode|0.000|10.000|20.000|1.00000|1.00000",
+                "13|bottle|20.000|30.000|40.000|1.00000|1.00000",
             )
         ])
 
@@ -208,7 +212,8 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
                     roles=lambda: {"guest": "surveyor"}, party={}, native_recipients=dict,
                     transitioning=False, last_seen=49, zone_epoch=epoch,
                     last_game={"map": area, "state": "hosting", KEY: cues},
-                    loading_zone=None, zone_fade_from=None, _resident_travel_source=None)
+                    loading_zone=None, zone_fade_from=None, _resident_travel_source=None,
+                    departure_reports=None)
         with patch("tools.silverfish.service.time.monotonic", return_value=50):
             view = Host.snapshot_for_guest(host, "peer", "guest")["gameplay"]
             self.assertEqual(view[KEY], {"map": area, "epoch": epoch, "cues": cues})
