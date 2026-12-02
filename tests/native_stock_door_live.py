@@ -8,14 +8,16 @@ import time
 import traceback
 import uuid
 
-from tools.silverfish import native_loot, native_stock_door, runtime
+from tools.silverfish import native_guest_drop, native_loot, native_resident_inventory_drop, native_stock_door, native_world_loot, runtime
+from tools.silverfish.content_paths import item_class_name, named_actor
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
-from ._native_resident_host_detached_save_fixture import message, wait_for
+from ._native_resident_host_detached_save_fixture import message, wait_for, worker_events
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 STREAM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"
+STREAM_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STREAMED_DROP_PROOF"
 ACTOR = (
     "Door_Metal_01_Window_BP_C "
     f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1"
@@ -530,6 +532,64 @@ async def require_streamed_cabinet_ground(shared, identity):
         await crates.require_cabinet_ground(shared, identity)
 
 
+async def streamed_drop_fixture_action(controller, action):
+    async with asyncio.timeout(6):
+        while (reply := await controller.action(197, action)) == b"zone_fixture_pause_lease_unavailable":
+            await asyncio.sleep(.08)
+    return reply
+
+
+async def stage_streamed_drop(shared, controller, worker, identity, door):
+    reply = await streamed_drop_fixture_action(controller, "stream-drop-seed")
+    tag, _, item_actor = reply.decode("ascii").partition("\t")
+    assert tag == "streamed-drop-staged", reply
+    assert item_actor.rsplit(".", 1)[0].split(" ", 1)[1] == door.rsplit(".", 1)[0].split(" ", 1)[1], reply
+
+    def dropped_item():
+        return next((event for event in worker_events(worker.control)
+                     if event.get("event") == "native_resident_inventory_drop_published"
+                     and event.get("actor") == item_actor), None)
+
+    result = await wait_for(dropped_item, "adoption of the streamed stock item", timeout=12)
+    item_id = native_world_loot.player_drop_identity(result["drop_id"])
+    await wait_for(lambda: worker.last_game.get(native_world_loot.KEY, {}).get(item_id, {}).get("actor") == item_actor,
+                   "the original streamed stock item on the host", timeout=12)
+    drop = {"id": item_id, "drop_id": result["drop_id"], "actor": item_actor, "guid": result["guid"],
+            "class_path": result["class_path"]}
+    runtime.write_json(shared / "b-streamed-drop-staged.json", {**identity, **drop})
+    await message(shared / "a-streamed-drop-observed.json",
+                  lambda row: same_visit(row, identity) and row.get("id") == item_id, timeout=12)
+    return drop
+
+
+async def claim_recovered_streamed_drop(shared, controller, engine, worker, identity, drop):
+    collected = await streamed_drop_fixture_action(controller, "stream-drop-collect")
+    assert collected == b"streamed-drop-collection-requested", collected
+    item_class = item_class_name(drop["class_path"])
+    assert item_class, drop
+
+    def restored():
+        row = worker.last_game.get(native_world_loot.KEY, {}).get(drop["id"], {})
+        if named_actor(CROSSROADS, row.get("actor"), item_class) and row.get("class_path") == drop["class_path"]:
+            return row["actor"]
+        return None
+
+    replacement = await wait_for(restored, "the same streamed reward restored in the persistent level", timeout=20)
+    target = f"{identity['visit']}@{drop['drop_id']}"
+    operation = uuid.uuid4().hex
+    result = await worker.resident_drops.perform(worker, engine.bridge, "host",
+                                                  native_resident_inventory_drop.CLAIM, target, operation)
+    assert result[native_guest_drop.RESULT]["inventory_guid"] == drop["guid"], result
+    assert await worker.resident_drops.perform(worker, engine.bridge, "host", native_resident_inventory_drop.CLAIM,
+                                               target, operation) == result
+    await wait_for(lambda: drop["id"] not in worker.last_game.get(native_world_loot.KEY, {}),
+                   "the restored drop retired on the host", timeout=10)
+    runtime.write_json(shared / "b-streamed-drop-claimed.json", {**identity, **drop, "restored": replacement})
+    await message(shared / "a-streamed-drop-retired.json",
+                  lambda row: same_visit(row, identity) and row.get("id") == drop["id"], timeout=12)
+    return {**drop, "restored": replacement, "replayed_claim": True}
+
+
 class StreamedPlacedCrateFixture:
     def __init__(self, controller):
         self.controller = controller
@@ -606,6 +666,12 @@ async def guest_streamed(shared, controller, client, identity):
         runtime.write_json(shared / "a-stock-door-stream-reshown.json", {**identity, "hinge": restored})
         await message(shared / "b-stock-door-stream-restore.json", matches, timeout=12)
         await streamed_runtime_crate(shared, controller, fixture, client, identity, actor)
+        drop = None
+        if os.environ.get(STREAM_DROP_FLAG) == "1":
+            drop = await message(shared / "b-streamed-drop-staged.json", matches, timeout=26)
+            await wait_for(lambda: drop["id"] in client.last_game.get(native_world_loot.KEY, {}),
+                           "the guest's projection of the streamed stock reward", timeout=10)
+            runtime.write_json(shared / "a-streamed-drop-observed.json", {**identity, "id": drop["id"]})
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         unloaded = True
@@ -617,6 +683,12 @@ async def guest_streamed(shared, controller, client, identity):
         else:
             raise AssertionError("The unloaded stream accepted an obsolete door interaction")
         assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
+        if drop:
+            claimed = await message(shared / "b-streamed-drop-claimed.json", matches, timeout=38)
+            assert (claimed["id"], claimed["guid"]) == (drop["id"], drop["guid"]), claimed
+            await wait_for(lambda: drop["id"] not in client.last_game.get(native_world_loot.KEY, {}),
+                           "the guest retiring the recovered reward after the host claims it", timeout=10)
+            runtime.write_json(shared / "a-streamed-drop-retired.json", {**identity, "id": drop["id"]})
         runtime.write_json(shared / "a-stock-door-stream-lifecycle.json",
                            {**identity, "actor": actor, "catch_up": restored, "stale_refused": True, "verified": True})
     finally:
@@ -652,6 +724,9 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         runtime.write_json(shared / "b-stock-door-stream-restore.json", identity)
         await streamed_runtime_crate(shared, controller, fixture, worker, identity, actor,
                                      host=(engine, character, pawn, checkpoint))
+        drop = None
+        if os.environ.get(STREAM_DROP_FLAG) == "1":
+            drop = await stage_streamed_drop(shared, controller, worker, identity, actor)
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         cleaned = True
@@ -662,11 +737,14 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
             await wait_for(lambda: crate not in worker.last_game.get("native_loot_crates", {}),
                            "retirement of the unloaded host crate")
             assert (roll := worker.party[native_loot.STATE_KEY].get(crate)) and not roll.get("runtime_visit"), roll
+        if drop:
+            drop = await claim_recovered_streamed_drop(shared, controller, engine, worker, identity, drop)
         final = await message(shared / "a-stock-door-stream-lifecycle.json", matches, timeout=15)
         assert final["verified"] and final["stale_refused"] and final["actor"] == actor, final
         assert checkpoint(engine)["revision"] == revision
         runtime.write_json(shared / "b-stock-door-stream-lifecycle.json",
-                           {**identity, "actor": actor, "checkpoint_unchanged": True, "verified": True})
+                           {**identity, "actor": actor, "checkpoint_unchanged": True, "verified": True,
+                            **({"streamed_drop": drop} if drop else {})})
     finally:
         if not cleaned:
             with contextlib.suppress(AssertionError, RuntimeError, TimeoutError):

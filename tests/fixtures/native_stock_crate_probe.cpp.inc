@@ -8,6 +8,13 @@
 
 #include <numbers>
 
+#ifdef SILVERFISH_PRIVATE_STREAMED_DROP_PROOF
+namespace silverfish::stock_enemy_drops
+{
+    bool seed_streamed_drop_proof(RC::Unreal::UWorld*, RC::Unreal::UObject*, RC::Unreal::UObject*);
+}
+#endif
+
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
@@ -1100,6 +1107,46 @@ namespace
 #endif
     }
 
+#if defined(SILVERFISH_PRIVATE_STREAMED_DROP_PROOF) && defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+    std::string stock_streamed_drop_proof(const Seat& seat, U::UWorld* world, U::AActor* pawn, std::string_view verb)
+    {
+        if (!enabled(L"SILVERFISH_COOP_NATIVE_STREAMED_DROP_PROOF")) return "streamed-drop-proof-disabled";
+        if (verb == "stream-drop-collect")
+        {
+            auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+            silverfish::weather_reflection::Call request{
+                library, STR("/Script/Engine.KismetSystemLibrary:CollectGarbage"), 0, 0, true};
+            if (!request.target || request.target->GetReturnProperty()) return "streamed-drop-collection-unavailable";
+            request.invoke(library);
+            return "streamed-drop-collection-requested";
+        }
+        auto* anchor = U::Cast<U::AActor>(stock_streamed_door_actor(seat));
+        const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
+        if (!stock_fixture_stream_actor(anchor, world, 3) || !roster.roster || roster.roster->guests.size() != 1)
+            return "streamed-drop-seed-scope-unavailable";
+        auto* guest = roster.roster->guests.front().pawn;
+        if (!stock_actor(guest, world, 3)) return "streamed-drop-seed-guest-unavailable";
+        auto* type = load_fixture_item_class(STR("/Game/Classes/Items/Bandage_BP.Bandage_BP_C"),
+                                            STR("/Game/Classes/Items/Bandage_BP.Bandage_BP"));
+        std::string_view error;
+        const auto point = guest->K2_GetActorLocation();
+        auto* item = stock_weather_spawn(world, pawn, type, U::FVector{point.X() + 120., point.Y(), point.Z() + 35.},
+            1, [](U::AActor* actor) {
+                auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
+                if (!mode || !bool_field(actor, STR("bReplicates"), false)) return false;
+                mode->SetPropertyValueInContainer(actor, 0);
+                return true;
+            }, anchor, &error);
+        if (!item) return "streamed-drop-seed-unavailable:" + std::string{error};
+        if (!silverfish::stock_enemy_drops::seed_streamed_drop_proof(world, anchor, item))
+        {
+            item->K2_DestroyActor();
+            return "streamed-drop-capture-unavailable";
+        }
+        return "streamed-drop-staged\t" + RC::to_utf8_string(item->GetFullName());
+    }
+#endif
+
     std::string stock_runtime_crate_probe(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1114,6 +1161,10 @@ namespace
         const auto divider = input.find('|');
         const auto verb = input.substr(0, divider);
         auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
+#if defined(SILVERFISH_PRIVATE_STREAMED_DROP_PROOF) && defined(SILVERFISH_PRIVATE_STOCK_DOOR)
+        if (host && map == stock_crossroads_crate_map && (verb == "stream-drop-seed" || verb == "stream-drop-collect"))
+            return stock_streamed_drop_proof(seat, world, pawn, verb);
+#endif
         if (staged.world.Get() != world) staged = {};
         if (cabinet_opening_stance.world.Get() != world) cabinet_opening_stance = {};
         if (!host && map == stock_crossroads_crate_map && verb == "cabinet-ground" && argument == "local")
