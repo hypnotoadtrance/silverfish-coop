@@ -1,15 +1,18 @@
 """Verify stock backpack and equipment drops and Nearby reclaim on the same native pair."""
 
 import asyncio
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+import json
 import math
 import uuid
 
-from tools.silverfish import native_world_loot, runtime
+from tools.silverfish import link, native_guest_drop, native_resident_inventory_drop, native_world_loot, runtime
 from tools.silverfish.native_gold import valid_guid
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+from ._native_selectable_recovery_fixture import _replace, drop_guest_datagrams
 from ._native_stock_door_live_fixture import run_optional
 
 
@@ -21,6 +24,7 @@ class DropCase:
     quantity: int
     rounds: int
     remainder: int = 0
+    interrupt_receipt: bool = False
 
     @property
     def seed_quantity(self):
@@ -37,7 +41,7 @@ class DropCase:
 
 CASES = (
     DropCase("rifle", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
-    DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9),
+    DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, interrupt_receipt=True),
     DropCase("ammo-split-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
     DropCase("ammo-split-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
     DropCase("rifle-quick", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
@@ -57,11 +61,11 @@ def _write(shared, identity, case, stage, **fields):
     runtime.write_json(shared / f"stock-inventory-drop-{case.kind}-{stage}.json", {**identity, **fields})
 
 
-async def _read(shared, identity, case, stage, timeout=14):
+async def _read(shared, identity, case, stage):
     return await message(shared / f"stock-inventory-drop-{case.kind}-{stage}.json",
                          lambda row: all(row.get(key) == identity[key] for key in
                                          ("session", "visit", "map", "character", "scope", "pawn")),
-                         timeout=timeout)
+                         timeout=46 if case.interrupt_receipt else 14)
 
 
 async def _action(fixture, number, argument, tag, *, timeout=7, reapproach=False):
@@ -133,7 +137,8 @@ async def _projected(worker, identity, case, drop_id):
             return row
         return None
 
-    return await wait_for(projection, f"the {case.kind} drop projected through the resident world loot frame", timeout=8)
+    return await wait_for(projection, f"the {case.kind} drop projected through the resident world loot frame",
+                          timeout=40 if case.interrupt_receipt else 8)
 
 
 async def _settled_world(fixture, actor, birth):
@@ -276,6 +281,47 @@ async def _claim(shared, identity, fixture, worker, case, before):
     _write(shared, identity, case, "reclaimed", verified=True, backpack=after, claim=claim)
 
 
+@contextmanager
+def _interrupt_guest_receipt(guest, identity, guid):
+    transport = guest.transport
+    original_request = transport.request
+    peer = guest.invite["host"], guest.invite["port"]
+    interrupted = None
+    proof = {}
+
+    async def request(payload, *, timeout):
+        nonlocal interrupted
+        reply = await original_request(payload, timeout=timeout)
+        if (payload.get("action") != native_resident_inventory_drop.REPORT
+                or json.loads(payload["target"])["guid"] != guid or reply.get("ok") is not True):
+            return reply
+        scope = identity["session"], identity["visit"], identity["map"], identity["pawn"]
+        if interrupted is not None:
+            original_payload, original_reply, original_link = interrupted
+            assert payload == original_payload and reply == original_reply
+            assert transport._protocol is not original_link and original_link.terminated
+            assert guest.stock_interaction_scope() == scope and guest.last_game["save_scope"] == identity["scope"]
+            proof["replayed"] = True
+            return reply
+        assert guest.stock_interaction_scope() == scope
+        receipt = reply[native_guest_drop.RESULT]
+        assert receipt["state"] == "dropped" and receipt["guid"] == guid
+        operation = payload["operation_id"]
+        assert receipt["drop_id"] == operation
+        original_link = transport._protocol
+        interrupted = payload, reply, original_link
+        with drop_guest_datagrams(transport, peer) as dropped:
+            await wait_for(lambda: original_link.terminated and not transport.connected,
+                           "the guest link to expire before the stock worker receives its drop receipt", timeout=24)
+            assert dropped["send"] > 0 and original_link.session_end is None
+            proof.update(operation_id=operation, drop_id=receipt["drop_id"], dropped=dict(dropped))
+        raise link.LinkError("test interruption before guest drop receipt delivery")
+
+    with ExitStack() as restore:
+        _replace(restore, transport, "request", request)
+        yield proof
+
+
 async def _guest_case(shared, fixture, guest, identity, case):
     before = fingerprint(guest.bridge.process.profile)
     stage = await _read(shared, identity, case, "stage")
@@ -291,7 +337,13 @@ async def _guest_case(shared, fixture, guest, identity, case):
     if case.owner == "a":
         seeded = await _inventory(fixture, case, seed=stage["guid"])
         assert seeded == stage["owner_before"], (seeded, stage)
-        await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
+        if case.interrupt_receipt:
+            with _interrupt_guest_receipt(guest, identity, stage["guid"]) as recovery:
+                await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
+                await wait_for(lambda: recovery.get("replayed"), "the original drop receipt after reconnect", timeout=8)
+            _write(shared, identity, case, "recovery", verified=True, **recovery)
+        else:
+            await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
     else:
         backpack = await _inventory(fixture, case)
         assert backpack == stage["claimant_before"], (backpack, stage)
@@ -346,6 +398,11 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         _pickup_delta(receiver, final, claim, case)
         assert reclaimed["verified"] and reclaimed["backpack"] == final, reclaimed
         assert (await _read(shared, identity, case, "guest-proof"))["verified"]
+        if case.interrupt_receipt:
+            recovery = await _read(shared, identity, case, "recovery")
+            assert (recovery["verified"], recovery["operation_id"], recovery["drop_id"]) == (
+                True, published["operation_id"], published["drop_id"],
+            ), recovery
         no_save(engine, checkpoint, revision, before)
         assert await _receipt(host, PUBLISHED, case, owner, dropped) == published
         assert await _receipt(host, CLAIMED, case, owner, dropped) == claim
