@@ -1,6 +1,7 @@
 // Included only in the private stock zone verification translation unit.
 #include "stock_board_contract.hpp"
 #include "stock_board_view.hpp"
+#include "stock_door.hpp"
 #include "stock_wallet.hpp"
 #include "weather_reflection.hpp"
 #include <Unreal/FText.hpp>
@@ -995,6 +996,49 @@ namespace
 
     std::optional<DockDoorStream> power_proof_stream;
 
+    struct GarageAudioWitness
+    {
+        U::FWeakObjectPtr door, component, cue;
+        U::UFunction *activate{}, *fade{}, *play{}, *stop{};
+        std::array<int, 4> calls{};
+    };
+    GarageAudioWitness garage_witness;
+
+    bool watch_garage_audio(U::AActor* door)
+    {
+        auto* audio = object_field(door, STR("RollingWheels_Loop_01_Cue"));
+        auto* cue = find<U::UObject>(STR("/Game/Assets/Sounds/CUEs/Mechanical_Cues/Lift_S_End_Cue.Lift_S_End_Cue"));
+        auto* activate = find<U::UFunction>(STR("/Script/Engine.ActorComponent:Activate"));
+        auto* fade = find<U::UFunction>(STR("/Script/Engine.AudioComponent:FadeOut"));
+        auto* play = find<U::UFunction>(STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"));
+        auto* stop = find<U::UFunction>(STR("/Script/Engine.AudioComponent:Stop"));
+        if (!exact(audio, STR("/Script/Engine.AudioComponent")) || audio->GetOuterPrivate() != door ||
+            !live(cue) || !activate || !fade || !play || !stop) return false;
+        static const auto hook = Hooks::RegisterProcessEventPreCallback(
+            [](auto&, U::UObject* receiver, U::UFunction* function, void* args) {
+                auto& witness = garage_witness;
+                if (!U::IsInGameThreadRaw()) return;
+                if (function == witness.play && args)
+                {
+                    const auto value = [&](const U::TCHAR* name) {
+                        auto* property = field<U::FObjectProperty>(function, name);
+                        return property && property->HasAnyPropertyFlags(U::CPF_Parm)
+                            ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(args)) : nullptr;
+                    };
+                    if (witness.door.Get() == value(STR("WorldContextObject")) &&
+                        witness.cue.Get() == value(STR("Sound"))) ++witness.calls[2];
+                }
+                else if ((function == witness.activate || function == witness.fade || function == witness.stop) &&
+                    witness.component.Get() == receiver)
+                {
+                    ++witness.calls[function == witness.activate ? 0 : function == witness.fade ? 1 : 3];
+                }
+            }, {false, true, STR("SilverfishCoopNative"), STR("Observe stock garage audio calls")});
+        if (hook == Hooks::ERROR_ID) return false;
+        garage_witness = {door, audio, cue, activate, fade, play, stop};
+        return true;
+    }
+
     std::string forge_light_fixture(U::UObject* level, U::AActor* first, std::string_view operation, Role role)
     {
         constexpr auto lever_class = STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C");
@@ -1055,6 +1099,7 @@ namespace
         }
         if (operation == "unload")
         {
+            if (perdition) garage_witness = {};
             board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
             board_calls::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
             if (!visible.set_bool(STR("bInShouldBeVisible"), 0, false) ||
@@ -1075,22 +1120,27 @@ namespace
             if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
                 door->GetLevel() != current->level) return result("door-missing");
             auto* open = field<U::FBoolProperty>(door, STR("Open"));
-            auto* close = door->GetFunctionByNameInChain(U::FName{STR("Open_Close")});
-            auto* desired = field<U::FBoolProperty>(close, STR("Open"));
+            auto* panel = object_field(door, STR("Door_A"));
             auto* links = field<U::FArrayProperty>(door, STR("Power_WhenActivated"));
-            if (!open || !live(close) || close->GetOuterPrivate() != door->GetClassPrivate() ||
-                close->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) || close->GetNumParms() != 1 ||
-                close->GetParmsSize() != 1 || close->GetReturnProperty() || !desired ||
-                desired->GetOffset_Internal() || !desired->HasAnyPropertyFlags(U::CPF_Parm) ||
-                !links || U::FScriptArrayHelper(links, links->ContainerPtrToValuePtr<void>(door)).Num())
+            if (!open || !exact(panel, STR("/Script/Engine.StaticMeshComponent")) ||
+                !links || U::FScriptArrayHelper(links, links->ContainerPtrToValuePtr<void>(door)).Num() ||
+                !silverfish::native_stock_door::animate_owned_component(door, panel, STR("Trans_Close"), .25f))
                 return result("door-reset-unavailable");
-            std::uint8_t args{};
-            desired->SetPropertyValueInContainer(&args, false);
-            door->ProcessEvent(close, &args);
-            return result(open->GetPropertyValueInContainer(door) ? "door-still-open" : "local-door-reset");
+            open->SetPropertyValueInContainer(door, false);
+            return result("local-door-reset");
         }
         if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
         const auto level = current->level->GetPathName();
+        if (perdition && (operation == "sound-arm" || operation == "sound-read"))
+        {
+            auto* door = find<U::AActor>((level + STR(".GarageDoor_01_BP_C_2")).c_str());
+            if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
+                door->GetLevel() != current->level) return result("sound-door-missing");
+            if (operation == "sound-arm") return result(watch_garage_audio(door) ? "sound-armed" : "sound-unavailable");
+            if (garage_witness.door.Get() != door) return result("sound-witness-unarmed");
+            const auto& counts = garage_witness.calls;
+            return result("sound\t") + std::format("{}\t{}\t{}\t{}", counts[0], counts[1], counts[2], counts[3]);
+        }
         if (perdition) return operation == "ready" ? result("ready\t") + RC::to_utf8_string(level) : result("unknown-action");
         auto* lever = find<U::AActor>((level + STR(".Switch_Lever_Toggle_01_BP_C_3")).c_str());
         if (!exact(lever, STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C")) ||

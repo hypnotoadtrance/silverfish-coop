@@ -2740,9 +2740,10 @@ namespace
     {
         if (seat.server)
         {
+            power::maintain_guest(seat);
             std::erase_if(resident_power, [&](const auto& row) {
                 return row.streamed_occurrence && !door::streamed_actor_visible(seat, row.streamed_occurrence->Get()) &&
-                    power::retire_alarm(seat, row.actor);
+                    power::retire_presentation(seat, row.actor);
             });
         }
         else
@@ -7698,7 +7699,7 @@ namespace
                                 {
                                     if (cache->version == 0 || cache->version > static_cast<std::uint64_t>(*version) ||
                                         (cache->pending && cache->expires > now) ||
-                                        !power::retire_alarm(seat, cache->actor)) continue;
+                                        !power::retire_presentation(seat, cache->actor)) continue;
                                     resident_power.erase(cache);
                                 }
                                 rows.append("native-stock-switch-absent\t").append(area).push_back('\t');
@@ -7717,7 +7718,8 @@ namespace
                                 expected->lamp == power::LampCondition::broken || expected->lamp == power::LampCondition::removed))
                                 cache->pending = 0;
                             if (cache->pending || cache->version > static_cast<std::uint64_t>(*version)) continue;
-                            if (!power::apply(seat, cache->actor, *expected).empty()) continue;
+                            // A first observation or a reloaded occurrence restores the door silently.
+                            if (!power::apply(seat, cache->actor, *expected, cache->state.has_value()).empty()) continue;
                             cache->state = expected;
                             cache->version = *version;
                             append_power_state(rows, area, cache->actor, *expected, cache->version);

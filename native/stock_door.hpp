@@ -48,8 +48,10 @@ namespace silverfish::native_stock_door
 
     bool qualified_seat(const Seat& seat);
     bool observe_component_motion();
-    bool animate_owned_component(RC::Unreal::UObject* actor, RC::Unreal::UObject* component,
+    std::optional<Outcome> animate_owned_component(RC::Unreal::UObject* actor, RC::Unreal::UObject* component,
         const wchar_t* destination, float seconds);
+    std::optional<bool> owned_component_arrived(RC::Unreal::UObject* actor, RC::Unreal::UObject* component,
+        const Outcome& goal);
     bool qualified_guest(const Seat& seat, RC::Unreal::UObject* pawn, RC::Unreal::UObject* detached_save);
 
     // The input owner supplies the exact component captured by the stock press.

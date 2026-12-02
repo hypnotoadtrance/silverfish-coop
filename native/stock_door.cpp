@@ -560,12 +560,29 @@ namespace silverfish::native_stock_door
         return U::IsInGameThreadRaw() && observe_stock_motion();
     }
 
-    bool animate_owned_component(U::UObject* actor, U::UObject* component, const wchar_t* destination, float seconds)
+    std::optional<Outcome> animate_owned_component(U::UObject* actor, U::UObject* component,
+                                                   const wchar_t* destination, float seconds)
     {
         if (!U::IsInGameThreadRaw() || !live(actor) || !live(component) || component->GetOuterPrivate() != actor ||
-            !std::isfinite(seconds) || seconds <= 0 || seconds > 15) return false;
-        const auto* goal = door_transform(actor, destination);
-        return goal && bounded(position(*goal), 10000) && animate_preview(component, *goal, seconds, true);
+            !std::isfinite(seconds) || seconds <= 0 || seconds > 15) return {};
+        const auto* authored = door_transform(actor, destination);
+        if (!authored || !bounded(position(*authored), 10000)) return {};
+        const auto goal = component_goal(*authored, true);
+        return goal && move_guest_hinge(component, *goal, seconds) ? goal : std::nullopt;
+    }
+
+    std::optional<bool> owned_component_arrived(U::UObject* actor, U::UObject* component, const Outcome& goal)
+    {
+        if (!U::IsInGameThreadRaw() || !live(actor) || !live(component) || component->GetOuterPrivate() != actor)
+            return {};
+        auto* location = field<U::FStructProperty>(component, STR("RelativeLocation"));
+        auto* rotation = field<U::FStructProperty>(component, STR("RelativeRotation"));
+        if (!structure(location, vector_path, sizeof(Vector)) || !structure(rotation, rotator_path, sizeof(Vector)))
+            return {};
+        auto actual = goal;
+        actual.location = vector(location, component);
+        actual.rotation = vector(rotation, component);
+        return pose_matches(actual, goal);
     }
 
     bool qualified_seat(const Seat& seat)

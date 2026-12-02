@@ -3448,6 +3448,13 @@ async def perdition_visibility(fixture, visible):
     assert raw.split(b"\t")[0] == f"stock-perdition-power-{observation}".encode(), raw
 
 
+async def perdition_garage_audio(fixture):
+    raw = await fixture.action(212, "perdition-power-sound-read")
+    columns = raw.decode("ascii").split("\t")
+    assert len(columns) == 5 and columns[0] == "stock-perdition-power-sound", raw
+    return tuple(map(int, columns[1:]))
+
+
 async def verify_guest_perdition_visibility(shared, fixture, client, identity, actor, closed, opened):
     switch = native_stock_switch
     match = lambda row: quick_slot_match(identity, row)
@@ -3476,8 +3483,10 @@ async def verify_guest_perdition_visibility(shared, fixture, client, identity, a
             while (pose := await perdition_door(fixture, actor)) != (False, closed):
                 await asyncio.sleep(.1)
         assert actor not in client.last_game.get(switch.KEY, {})
+        assert await fixture.action(212, "perdition-power-sound-arm") == b"stock-perdition-power-sound-armed"
     restored = await await_perdition_door(fixture, actor, closed)
     assert math.dist(restored, opened) < .5 and world_frame()["switches"][actor] == previous
+    assert await perdition_garage_audio(fixture) == (0, 0, 0, 0)
     runtime.write_json(shared / "a-perdition-guest-restored.json", identity)
 
     retired = await message(shared / "b-perdition-host-hidden.json", match, timeout=14)
@@ -3491,6 +3500,7 @@ async def verify_guest_perdition_visibility(shared, fixture, client, identity, a
     await wait_for(lambda: (row := world_frame().get("switches", {}).get(actor)) and
         row[switch.OBSERVED] > retired["sequence"] and row["powered"], "the host's visible door again", timeout=12)
     assert await perdition_door(fixture, actor) == (True, opened)
+    assert await perdition_garage_audio(fixture) == (0, 0, 0, 0)
 
 
 async def verify_host_perdition_visibility(shared, fixture, identity, actors, opened):
@@ -3545,11 +3555,18 @@ async def prove_guest_perdition_power(shared, fixture, client, identity):
             finally:
                 released.set()
         await await_circuit_lights(fixture, actors["branch"], True, lamps=6)
+        await wait_for(lambda: actors["guest_door"] in client.last_game.get(native_stock_switch.KEY, {}),
+                       "the closed guest door observation", timeout=8)
+        assert await fixture.action(212, "perdition-power-sound-arm") == b"stock-perdition-power-sound-armed"
+        assert await perdition_garage_audio(fixture) == (0, 0, 0, 0)
         assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
         first = await await_perdition_door(fixture, actors["guest_door"], initial_doors["guest_door"][1], animated=True)
+        audio = await perdition_garage_audio(fixture)
+        assert audio == (1, 1, 1, 0), audio
         assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
         await await_stock_power(fixture, actors["guest_lever"], False)
         assert await perdition_door(fixture, actors["guest_door"]) == (True, first)
+        assert await perdition_garage_audio(fixture) == audio
         runtime.write_json(shared / "a-perdition-power-first-door.json", {**identity, "position": first})
 
         second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1], animated=True)
@@ -3559,6 +3576,7 @@ async def prove_guest_perdition_power(shared, fixture, client, identity):
         runtime.write_json(shared / "a-perdition-power-proof.json", {
             **identity, "first": first, "second": second, "generator_preview": True, "unpowered_refused": True,
             "guest_restored": True, "host_retired": True, "stale_receipt_ignored": True,
+            "garage_audio_calls": audio, "garage_restore_silent": True,
         })
     finally:
         assert await fixture.action(212, "perdition-power-unload") == b"stock-perdition-power-unloading"

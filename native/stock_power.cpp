@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <utility>
 
 #include <Helpers/String.hpp>
@@ -19,6 +20,7 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
@@ -29,6 +31,8 @@ namespace
     using silverfish::weather_reflection::find;
     namespace terminal = silverfish::native_datasilo_lift;
     namespace valve = silverfish::native_subway_valve;
+    namespace door = silverfish::native_stock_door;
+    namespace reflected = silverfish::weather_reflection;
     using Lamp = Power::LampCondition;
     using Clock = std::chrono::steady_clock;
 
@@ -564,18 +568,6 @@ namespace
         return live(device.actor) && state(device).powered == desired;
     }
 
-    bool project_scripted_door(const Device& device, bool desired)
-    {
-        if (state(device).powered == desired) return true;
-        auto* duration = field<U::FFloatProperty>(device.actor, STR("Over Time"));
-        const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(device.actor));
-        // Move the stock panel and its collision without firing the door's downstream signals.
-        if (!silverfish::native_stock_door::animate_owned_component(device.actor, device.mesh,
-            desired ? STR("Trans_Open_Top") : STR("Trans_Close"), seconds)) return false;
-        device.power->SetPropertyValueInContainer(device.actor, desired);
-        return true;
-    }
-
     struct Enrollment
     {
         U::FWeakObjectPtr actor, level;
@@ -608,11 +600,19 @@ namespace
         std::string actor;
         U::FWeakObjectPtr alarm, level;
     };
+    struct GarageAudio
+    {
+        std::string actor;
+        U::FWeakObjectPtr door_actor, panel, audio, level;
+        door::Outcome destination;
+        double deadline{};
+    };
     struct GuestView
     {
         U::FWeakObjectPtr world, pawn, save;
         std::vector<GuestMirror> entries;
         std::vector<GuestAlarm> alarms;
+        std::vector<GarageAudio> garages;
     };
     thread_local GuestView guest;
 
@@ -635,10 +635,88 @@ namespace
         return !flag(device.alarm, STR("Looping")) && !flag(device.light, STR("bVisible"));
     }
 
+    constexpr auto gameplay_statics = STR("/Script/Engine.Default__GameplayStatics");
+    constexpr auto garage_audio = STR("RollingWheels_Loop_01_Cue");
+    constexpr auto audio_type = STR("/Script/Engine.AudioComponent");
+    constexpr auto garage_stop_cue = STR("/Game/Assets/Sounds/CUEs/Mechanical_Cues/Lift_S_End_Cue.Lift_S_End_Cue");
+    using SoundLocation = std::array<double, 3>;
+
+    std::optional<double> game_seconds(U::UWorld* world)
+    {
+        auto* statics = find(gameplay_statics);
+        reflected::Call clock{statics, STR("/Script/Engine.GameplayStatics:GetTimeSeconds"), 2, 16, true};
+        auto* output = clock.param<U::FDoubleProperty>(STR("ReturnValue"), 8, sizeof(double), true);
+        if (!output || !clock.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object"))) return {};
+        clock.copy_at(0, static_cast<U::UObject*>(world));
+        clock.invoke(statics);
+        const auto seconds = output->GetPropertyValueInContainer(clock.data.data());
+        return std::isfinite(seconds) ? std::optional{seconds} : std::nullopt;
+    }
+
+    void play_garage_stop(U::AActor* actor, U::UObject* audio)
+    {
+        constexpr auto location_path = STR("/Script/CoreUObject.Vector");
+        constexpr auto sound_path = STR("/Script/Engine.SoundBase");
+        auto* sound = find(garage_stop_cue);
+        auto* type = find<U::UClass>(sound_path);
+        auto* statics = find(gameplay_statics);
+        reflected::Call point{audio, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1, sizeof(SoundLocation)};
+        reflected::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+        auto* result = point.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(SoundLocation), true);
+        if (!result || result->GetStruct().Get() != find<U::UScriptStruct>(location_path) ||
+            !live(sound) || !type || !sound->IsA(type) ||
+            !play.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !play.object(STR("Sound"), 8, sound_path) ||
+            !play.structure(STR("Location"), 0x10, sizeof(SoundLocation), location_path) ||
+            !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float))) return;
+        point.invoke(audio);
+        SoundLocation origin{};
+        std::memcpy(origin.data(), point.data.data(), sizeof(origin));
+        if (!std::ranges::all_of(origin, [](double axis) { return std::isfinite(axis); })) return;
+        play.copy_at(0, static_cast<U::UObject*>(actor));
+        play.copy_at(8, sound);
+        play.copy_at(0x10, origin);
+        play.copy_at(0x40, 1.f);
+        play.copy_at(0x44, 1.f);
+        play.invoke(statics);
+    }
+
+    void finish_garage_audio(const GarageAudio& motion, U::UWorld* world, bool arrived)
+    {
+        auto* actor = static_cast<U::AActor*>(motion.door_actor.Get());
+        auto* audio = motion.audio.Get();
+        if (!live(world) || !live(actor) || actor->GetWorld() != world ||
+            flag(actor, STR("bActorIsBeingDestroyed")) || component(actor, garage_audio, audio_type) != audio || !audio)
+            return;
+        if (arrived)
+        {
+            constexpr auto fade_path = STR("/Script/Engine.AudioComponent:FadeOut");
+            const auto* fn = find<U::UFunction>(fade_path);
+            const auto size = fn ? fn->GetParmsSize() : 0;
+            if (size == 9 || size == 12)
+            {
+                reflected::Call fade{audio, fade_path, 3, static_cast<std::size_t>(size)};
+                auto* curve = fade.param<U::FEnumProperty>(STR("FadeCurve"), 8, 1);
+                if (curve && curve->GetEnum().Get() == find<U::UEnum>(STR("/Script/Engine.EAudioFaderCurve")) &&
+                    fade.param<U::FFloatProperty>(STR("FadeOutDuration"), 0, sizeof(float)) &&
+                    fade.param<U::FFloatProperty>(STR("FadeVolumeLevel"), 4, sizeof(float)))
+                {
+                    fade.copy_at(0, .3f);
+                    fade.invoke(audio);
+                    play_garage_stop(actor, audio);
+                    return;
+                }
+            }
+        }
+        reflected::invoke_empty(audio, STR("/Script/Engine.AudioComponent:Stop"));
+    }
+
     void release_guest()
     {
         auto* world = static_cast<U::UWorld*>(guest.world.Get());
         for (const auto& entry : guest.alarms) stop_alarm(entry, world);
+        for (const auto& motion : guest.garages) finish_garage_audio(motion, world, false);
         for (const auto& entry : guest.entries)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
@@ -680,6 +758,51 @@ namespace
             guest.pawn = seat.pawn;
             guest.save = seat.save;
         }
+    }
+
+    bool project_scripted_door(const Power::Seat& seat, const Device& device, bool desired, bool play_motion)
+    {
+        if (state(device).powered == desired) return true;
+        auto* duration = field<U::FFloatProperty>(device.actor, STR("Over Time"));
+        const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(device.actor));
+        // Reuse the stock endpoint and easing. The host already ran the door's downstream signals.
+        const auto goal = door::animate_owned_component(device.actor, device.mesh,
+            desired ? STR("Trans_Open_Top") : STR("Trans_Close"), seconds);
+        if (!goal) return false;
+        device.power->SetPropertyValueInContainer(device.actor, desired);
+        if (!play_motion) return true;
+
+        adopt_guest(seat);
+        auto* audio = component(device.actor, garage_audio, audio_type);
+        const auto started = game_seconds(seat.world);
+        const auto arrived = door::owned_component_arrived(device.actor, device.mesh, *goal);
+        auto previous = std::ranges::find_if(guest.garages,
+            [&](const auto& motion) { return motion.door_actor.Get() == device.actor; });
+        if (!audio || !started || arrived != false)
+        {
+            if (previous != guest.garages.end())
+            {
+                finish_garage_audio(*previous, seat.world, false);
+                guest.garages.erase(previous);
+            }
+            return true;
+        }
+        const auto deadline = *started + seconds + 1.;
+        if (previous != guest.garages.end())
+        {
+            previous->destination = *goal;
+            previous->deadline = deadline;
+            return true;
+        }
+        if (guest.garages.size() >= max_actors) return true;
+        reflected::Call start{audio, STR("/Script/Engine.ActorComponent:Activate"), 1, 1};
+        if (start.set_bool(STR("bReset"), 0, false))
+        {
+            start.invoke(audio);
+            guest.garages.push_back({RC::to_utf8_string(device.actor->GetFullName()), device.actor,
+                device.mesh, audio, device.actor->GetLevel(), *goal, deadline});
+        }
+        return true;
     }
 
     GuestMirror* guest_mirror(const Power::Seat& seat, const Device& device)
@@ -758,8 +881,6 @@ namespace
             return {};
         case Kind::generator:
             return project_generator(device, expected.powered) ? std::string_view{} : "stock_switch_generator_unverified";
-        case Kind::scripted_door:
-            return project_scripted_door(device, expected.powered) ? std::string_view{} : "stock_switch_door_motion_unverified";
         default:
             break;
         }
@@ -1091,7 +1212,7 @@ namespace silverfish::native_stock_power
         return {state(*device), {}};
     }
 
-    std::string_view apply(const Seat& seat, std::string_view actor, State expected)
+    std::string_view apply(const Seat& seat, std::string_view actor, State expected, bool play_motion)
     {
         if (!seat.server || !native_stock_door::qualified_seat(seat)) return "stock_switch_scope_unavailable";
         if (actor == terminal::lab_terminal_actor)
@@ -1101,12 +1222,35 @@ namespace silverfish::native_stock_power
             return expected.lamp == Lamp::none && valve::project(seat, expected.powered)
                 ? std::string_view{} : "stock_switch_subway_valve_projection_unavailable";
         const auto device = locate(seat, actor);
+        if (device && device->profile->kind == Kind::scripted_door)
+            return expected.lamp == Lamp::none && project_scripted_door(seat, *device, expected.powered, play_motion)
+                ? std::string_view{} : "stock_switch_door_motion_unverified";
         return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";
     }
 
-    bool retire_alarm(const Seat& seat, std::string_view actor)
+    void maintain_guest(const Seat& seat)
+    {
+        if (guest.garages.empty() || !seat.server || !matches(seat, guest)) return;
+        const auto now = game_seconds(seat.world);
+        std::erase_if(guest.garages, [&](const auto& motion) {
+            const auto visible = visible_level(motion.level.Get(), seat.world);
+            const auto arrived = visible ? door::owned_component_arrived(motion.door_actor.Get(), motion.panel.Get(),
+                motion.destination) : std::nullopt;
+            if (arrived == false && now && *now < motion.deadline) return false;
+            finish_garage_audio(motion, seat.world, arrived == true);
+            return true;
+        });
+    }
+
+    bool retire_presentation(const Seat& seat, std::string_view actor)
     {
         if (!U::IsInGameThreadRaw() || !seat.server || !matches(seat, guest)) return true;
+        const auto motion = std::ranges::find(guest.garages, actor, &GarageAudio::actor);
+        if (motion != guest.garages.end())
+        {
+            finish_garage_audio(*motion, seat.world, false);
+            guest.garages.erase(motion);
+        }
         const auto entry = std::ranges::find(guest.alarms, actor, &GuestAlarm::actor);
         if (entry == guest.alarms.end()) return true;
         if (!stop_alarm(*entry, seat.world)) return false;

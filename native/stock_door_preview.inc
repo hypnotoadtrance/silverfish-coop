@@ -196,7 +196,7 @@
         return true;
     }
 
-    bool animate_preview(U::UObject* pivot, const U::FTransform_As500Plus& goal, float seconds, bool opens)
+    std::optional<Door::Outcome> component_goal(const U::FTransform_As500Plus& goal, bool opens)
     {
         constexpr auto math_path = STR("/Script/Engine.KismetMathLibrary:Quat_Rotator");
         auto* math = reflected::find(STR("/Script/Engine.Default__KismetMathLibrary"));
@@ -204,11 +204,17 @@
         reflected::Call rotator{math, math_path, 2, convert ? static_cast<std::size_t>(convert->GetParmsSize()) : 0, true};
         auto* rotation = rotator.param<U::FStructProperty>(STR("ReturnValue"), sizeof(goal.Rotation), sizeof(Vector), true);
         if (!rotation || rotation->GetStruct().Get() != find<U::UScriptStruct>(rotator_path) ||
-            !rotator.structure(STR("Q"), 0, sizeof(goal.Rotation), STR("/Script/CoreUObject.Quat"))) return false;
+            !rotator.structure(STR("Q"), 0, sizeof(goal.Rotation), STR("/Script/CoreUObject.Quat"))) return {};
         rotator.copy_at(0, goal.Rotation);
         rotator.invoke(math);
         const auto angles = vector(rotation, rotator.data.data());
-        return bounded(angles, 360) && move_guest_hinge(pivot, {false, false, opens, angles, position(goal)}, seconds);
+        return bounded(angles, 360) ? std::optional{Door::Outcome{false, false, opens, angles, position(goal)}} : std::nullopt;
+    }
+
+    bool animate_preview(U::UObject* pivot, const U::FTransform_As500Plus& goal, float seconds, bool opens)
+    {
+        const auto target = component_goal(goal, opens);
+        return target && move_guest_hinge(pivot, *target, seconds);
     }
 
     bool play_preview_sound(const Hinge& door, bool opens)
