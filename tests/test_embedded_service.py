@@ -331,9 +331,15 @@ class EmbeddedServiceTests(unittest.IsolatedAsyncioTestCase):
         snapshot = dict(fresh, sequence=19)
         host = SimpleNamespace(last_game=live, last_seen=0, zone_epoch="visit", pending_guest_saves={}, control=Mock())
         host.guest_capture_targets = lambda: {"character": "old guest pawn"} if host.last_game is live else {}
+
+        async def observe_new_frame(condition, *, timeout):
+            self.assertFalse(condition(live))
+            self.assertTrue(condition(fresh))
+            return fresh
+
         bridge = SimpleNamespace(
             command=AsyncMock(side_effect=[RuntimeError("host_save_capture_guest_plan"), snapshot]),
-            wait_for=AsyncMock(return_value=fresh),
+            wait_for=AsyncMock(side_effect=observe_new_frame),
         )
         with patch.object(service.native_host_save, "new_slot", return_value="guest generation"):
             result = await service.Host.capture_native_checkpoint(
@@ -345,8 +351,7 @@ class EmbeddedServiceTests(unittest.IsolatedAsyncioTestCase):
             call("native-host-save-capture", "host generation", "-", "old guest pawn", "guest generation", timeout=7),
             call("native-host-save-capture", "host generation", timeout=7),
         ])
-        self.assertFalse(bridge.wait_for.await_args.args[0](live))
-        self.assertTrue(bridge.wait_for.await_args.args[0](fresh))
+        bridge.wait_for.assert_awaited_once()
         host.control.event.assert_not_called()
 
     raw_port, quic_port = 28016, 28017
