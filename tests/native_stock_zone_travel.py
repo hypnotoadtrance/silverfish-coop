@@ -4884,7 +4884,7 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     })
 
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
-    observed = await host_prop_at(fixture, held["pose"], settled_unheld["location"])
+    observed = await host_prop_at(fixture, held["pose"], settled_unheld["location"], distance=16)
     stationary = []
     for _ in range(12):
         await asyncio.sleep(.05)
@@ -4954,12 +4954,16 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
 
         await stock_host_prop_fixture(fixture, 93)
         try:
+            prior = None
             async with asyncio.timeout(8):
                 while True:
                     held = await stock_host_prop_fixture(fixture, 94)
-                    if (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
-                            and math.dist(held["location"], settled_unheld["location"]) > 15):
+                    ready = (held["held"] and held["local_grip"] and held["replicated"] and held["movement"]
+                             and math.dist(held["location"], settled_unheld["location"]) > 15
+                             and math.hypot(*held["velocity"]) < 12)
+                    if ready and prior and stock_prop_pose_matches(prior, held, distance=4, angle=4):
                         break
+                    prior = held if ready else None
                     await asyncio.sleep(.1)
             runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
             observer = await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
