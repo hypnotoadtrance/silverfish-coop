@@ -479,6 +479,69 @@ async def prove_guest_crossroads_fall(shared, fixture, client, identity):
            downed=downed, standing=standing, guest_files_unchanged=True)
 
 
+async def _landing_state(fixture, pawn):
+    row = await _action(fixture, 176, f"landing|{pawn}")
+    assert len(row) == 5 and row[0] == "stock-party-landing-state", row
+    mode, health, recovery, events = row[1:]
+    return {"grounded": int(mode) in (1, 2), "health": float(health), "recovery": float(recovery), "events": events}
+
+
+async def _wait_landing(fixture, pawn, accepts, label, timeout):
+    last = None
+    try:
+        async with asyncio.timeout(timeout):
+            while not accepts(last := await _landing_state(fixture, pawn)):
+                await asyncio.sleep(.075)
+    except TimeoutError as error:
+        raise AssertionError(f"{label}. Last vitals: {last!r}") from error
+    return last
+
+
+async def prove_guest_landing(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    baseline = await _landing_state(fixture, "local")
+    assert baseline["health"] >= 100, baseline
+    _write(shared, "a-stock-landing-ready", identity, before=baseline)
+    result = (await _read(shared, "b-stock-landing-applied", identity, timeout=20))["after"]
+
+    def synchronized(row):
+        return (row["grounded"] and 0 < row["health"] < baseline["health"]
+                and math.isclose(row["health"], result["health"], abs_tol=3)
+                and math.isclose(row["recovery"], result["recovery"], abs_tol=1))
+
+    after = await _wait_landing(fixture, "local", synchronized, "Stock landing did not converge", 7)
+    assert fingerprint(client.bridge.process.profile) == before
+    assert client.host_session == identity["session"] and client.zone_epoch == identity["visit"]
+    _write(shared, "a-stock-landing-proof", identity, verified=True, before=baseline, after=after)
+
+
+async def prove_host_landing(shared, fixture, engine, host, identity, pawn, checkpoint):
+    revision = checkpoint(engine)["revision"]
+    before = fingerprint(engine.profile, engine.session_directory)
+    observer = await _landing_state(fixture, "local")
+    await _read(shared, "a-stock-landing-ready", identity)
+    async with asyncio.timeout(8):
+        while (release := await _action(fixture, 175, f"landing|{pawn}")) == ["stock_party_landing_waiting_grounded"]:
+            await asyncio.sleep(.1)
+    assert len(release) == 4 and release[0] == "stock-party-landing-released", release
+    health, recovery, ground = map(float, release[1:])
+
+    def landed(row):
+        return row["grounded"] and 0 < row["health"] < health and "Calc_FallDamage:" in row["events"]
+
+    after = await _wait_landing(fixture, pawn, landed, "Stock landing did not apply on the host", 9)
+    _write(shared, "b-stock-landing-applied", identity, before={"health": health, "recovery": recovery},
+           floor=ground, after=after)
+    guest = await _read(shared, "a-stock-landing-proof", identity)
+    assert guest["verified"] is True
+    observer_after = await _landing_state(fixture, "local")
+    assert observer_after["health"] >= observer["health"] - .01, (observer, observer_after)
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert host.zone_epoch == identity["visit"]
+    _write(shared, "b-stock-landing-proof", identity, verified=True, before={"health": health, "recovery": recovery},
+           after=after, observer_before=observer, observer_after=observer_after, campaign_unchanged=True)
+
+
 async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, host_scope):
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)

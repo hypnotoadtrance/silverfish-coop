@@ -5461,6 +5461,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     before = expected = await local_inventory(fixture, name)
     identity = {**identity, "map": OBSERVATORY, "inventory": before}
     runtime.write_json(shared / "a-travel-0.json", identity)
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_party_proof_fixture import prove_guest_landing
+
+        await run_optional(shared, identity, "a", prove_guest_landing(shared, fixture, client, identity),
+                           name="landing", area=OBSERVATORY, timeout=36)
     if os.environ.get(STOCK_AVATAR_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -6252,6 +6258,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_party_proof_fixture import prove_host_landing
+
+        await run_optional(shared, guest, "b", prove_host_landing(shared, fixture, engine, host, guest, pawn, checkpoint),
+                           name="landing", area=OBSERVATORY, timeout=36)
     if os.environ.get(STOCK_AVATAR_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 

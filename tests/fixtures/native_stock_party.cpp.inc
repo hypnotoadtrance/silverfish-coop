@@ -928,6 +928,53 @@ namespace
             moved.X(), moved.Y(), moved.Z());
     }
 
+    std::string stock_party_landing(const Seat& seat, U::AActor* host, U::AActor* guest, U::UObject* save, bool release)
+    {
+        auto* movement = object_field(guest, STR("CharacterMovement"));
+        auto* mode = field<U::FByteProperty>(movement, STR("MovementMode"));
+        auto* health = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+        auto* recovery = field<U::FDoubleProperty>(save, STR("PlayerRegen"));
+        if (!exact(movement, STR("/Script/Engine.CharacterMovementComponent")) ||
+            movement->GetOuterPrivate() != guest || !mode || !health || !recovery)
+            return "stock_party_landing_schema";
+        const auto movement_mode = mode->GetPropertyValueInContainer(movement);
+        const auto current = health->GetPropertyValueInContainer(save);
+        const auto buffer = recovery->GetPropertyValueInContainer(save);
+        if (!std::isfinite(current) || !std::isfinite(buffer)) return "stock_party_landing_vitals";
+        if (!release)
+            return std::format("stock-party-landing-state\t{}\t{:.6f}\t{:.6f}\t{}",
+                movement_mode, current, buffer, wipe_damage_witness.pawn.Get() == guest ? wipe_damage_witness.events : "");
+
+        if ((movement_mode != 1 && movement_mode != 2) || live(object_field(guest, STR("HeldObject"))))
+            return "stock_party_landing_waiting_grounded";
+        if (current < 100.) return "stock_party_landing_health_too_low";
+        const auto start = guest->K2_GetActorLocation();
+        const auto facing = guest->K2_GetActorRotation();
+        const auto observer = host->K2_GetActorLocation();
+        CrateFixtureFloor trace;
+        if (!trace.qualified()) return "stock_party_landing_trace";
+        // Land on the actual open Observatory ground. No KillVolume or forced damage is involved.
+        constexpr double height = 1800.;
+        for (const auto& offset : {std::array{0., 0.}, std::array{225., 0.}, std::array{-225., 0.},
+                                   std::array{0., 225.}, std::array{0., -225.}})
+        {
+            const auto x = start.X() + offset[0], y = start.Y() + offset[1];
+            if (std::hypot(x - observer.X(), y - observer.Y()) < 125.) continue;
+            const auto floor = trace.ground(guest, host, nullptr, x, y, start.Z() + height + 200., start.Z() - 220.);
+            if (!floor || *floor > start.Z() || start.Z() - *floor > 180.) continue;
+            const U::FVector above{x, y, start.Z() + height};
+            if (!guest->K2_TeleportTo(above, facing)) continue;
+            if (stock_party_distance(guest, host) > height - 220. && stock_fixture_publish_guest_pose(seat, guest))
+            {
+                watch_wipe_damage(guest, save);
+                return std::format("stock-party-landing-released\t{:.6f}\t{:.6f}\t{:.1f}", current, buffer, *floor);
+            }
+            if (!stock_fixture_restore_guest_pose(seat, guest, start, facing))
+                return "stock_party_landing_restore_failed";
+        }
+        return "stock_party_landing_no_open_floor";
+    }
+
     std::string stock_party_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -942,10 +989,13 @@ namespace
         if (travel_source && (!host || area != stock_party_map)) return "stock_party_travel_fatal_wrong_source";
         constexpr std::string_view regroup_prefix = "regroup|";
         const bool regroup = request.action == 177 && requested_pawn.starts_with(regroup_prefix);
+        constexpr std::string_view landing_prefix = "landing|";
+        const bool landing = (request.action == 175 || request.action == 176) && requested_pawn.starts_with(landing_prefix);
+        if (landing && area != stock_party_map) return "stock_party_landing_wrong_map";
         auto owner = requested_pawn.substr(travel_source ? travel_source_prefix.size() :
-            regroup ? regroup_prefix.size() : 0);
+            regroup ? regroup_prefix.size() : landing ? landing_prefix.size() : 0);
         if (travel_source && owner == "local") return "stock_party_travel_fatal_requires_guest";
-        const bool fall = request.action >= 175 && request.action <= 177;
+        const bool fall = !landing && request.action >= 175 && request.action <= 177;
         if (fall && area != stock_party_crossroads) return "stock_party_fall_wrong_map";
         const bool posture = request.action == 102 || (fall && request.action == 176);
         const bool revive = request.action == 103 || (fall && request.action == 177);
@@ -990,7 +1040,7 @@ namespace
             if (host) return "stock_party_primary_guest_only";
             return stock_party_primary_proof(world, local, canonical, request.pawn);
         }
-        if (request.action >= 104 && !fall)
+        if (request.action >= 104 && !fall && !landing)
         {
             if (!enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF")) return "stock_party_wipe_fixture_disabled";
             if (request.action == 188 && host)
@@ -1040,6 +1090,15 @@ namespace
             if (!pawn) return "stock_party_fixture_guest_peer_unavailable";
         }
         else if (owner != "local") return "stock_party_fixture_local_only";
+
+        if (landing)
+        {
+            const bool release = request.action == 175;
+            if (release && (!host || pawn == local || party_fixture::downed(world, pawn) ||
+                !bool_field(pawn, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0))
+                return "stock_party_landing_wrong_release";
+            return stock_party_landing(seat, local, pawn, save, release);
+        }
 
         if (marker)
             return party_fixture::visible_casualty_marker(world, local, pawn) ?
