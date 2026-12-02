@@ -171,7 +171,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         batch_size = steamworks._MAX_DATAGRAMS
         full_budget = batch_size * relay._MAX_DRAIN_BATCHES
         burst = [(peers[index % 4], _HEADER.pack(_MAGIC, LOBBY, index % 4 + 1) + index.to_bytes(2, "big"))
-                 for index in range(full_budget + 1)]
+                 for index in range(2 * full_budget + 1)]
         burst.append((GUEST, _HEADER.pack(_MAGIC, LOBBY + 2, 1) + b"wrong lobby"))
         arrived, delays, callbacks = [], [], []
         now = 0.0
@@ -209,17 +209,18 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
               patch.object(relay.asyncio, "sleep", side_effect=sleep)):
             await tunnel.run()
 
-        self.assertEqual([index for index, _ in arrived], list(range(full_budget + 1)))
+        self.assertEqual([index for index, _ in arrived], list(range(2 * full_budget + 1)))
         self.assertEqual(arrived[full_budget - 1][1], 0)
-        self.assertEqual(arrived[-1][1], relay._POLL_INTERVAL)
-        self.assertEqual(delays, [0] * (relay._MAX_DRAIN_BATCHES - 1) + [
-            relay._POLL_INTERVAL, relay._ACTIVE_RECEIVE_POLL_INTERVAL,
-        ])
-        self.assertEqual(callbacks, list(range(0, full_budget + 1, batch_size)))
-        self.assertEqual(tunnel.received_messages, full_budget + 1)
+        self.assertEqual(arrived[2 * full_budget - 1][1], relay._ACTIVE_RECEIVE_POLL_INTERVAL)
+        self.assertEqual(arrived[-1][1], 2 * relay._ACTIVE_RECEIVE_POLL_INTERVAL)
+        drain_delays = [0] * (relay._MAX_DRAIN_BATCHES - 1) + [relay._ACTIVE_RECEIVE_POLL_INTERVAL]
+        self.assertEqual(delays, 2 * drain_delays + [relay._ACTIVE_RECEIVE_POLL_INTERVAL])
+        self.assertEqual(callbacks, list(range(0, full_budget, batch_size))
+                         + list(range(full_budget + batch_size, 2 * full_budget, batch_size)))
+        self.assertEqual(tunnel.received_messages, 2 * full_budget + 1)
         self.assertEqual(tunnel.pressure_counters(), {
             "send_rejected_messages": 0, "send_rejected_bytes": 0,
-            "full_receive_batches": relay._MAX_DRAIN_BATCHES, "receive_drain_budget_hits": 1,
+            "full_receive_batches": 2 * relay._MAX_DRAIN_BATCHES, "receive_drain_budget_hits": 2,
             "receive_unforwarded_messages": 0, "receive_unforwarded_bytes": 0,
         })
         self.assertEqual(tunnel.pending_invites.get_nowait(), LOBBY + 1)

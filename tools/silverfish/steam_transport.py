@@ -695,11 +695,13 @@ class SteamTransport:
                     self._pressure["receive_drain_budget_hits"] += 1
                 drained_batches = 0
                 delay = _POLL_INTERVAL
-                if (not full and self.lobby is not None and len(self._members) > 1
+                if (self.lobby is not None and len(self._members) > 1
                         and (self._host is not None or self._guest is not None)):
-                    # Poll the message queue faster during play while keeping
-                    # ordinary Steam callback dispatch on its own cadence.
-                    delay = min(_ACTIVE_RECEIVE_POLL_INTERVAL, max(0., callbacks_at - time.monotonic()))
+                    # Give other tasks a timed turn after exhausting the drain
+                    # budget, then continue draining at the active poll rate.
+                    delay = _ACTIVE_RECEIVE_POLL_INTERVAL
+                    if not full:
+                        delay = min(delay, max(0., callbacks_at - time.monotonic()))
                 await asyncio.sleep(delay)
         finally:
             self._running = False
