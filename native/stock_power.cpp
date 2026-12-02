@@ -32,20 +32,25 @@ namespace
     using Lamp = Power::LampCondition;
     using Clock = std::chrono::steady_clock;
 
-    enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch };
+    enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch,
+                      interlock, generator, branch, scripted_door };
     struct Profile
     {
         const U::TCHAR *type, *power;
         Kind kind;
         bool breakable_lamp() const { return kind == Kind::lantern || kind == Kind::gas_lamp; }
         bool flame() const { return breakable_lamp() || kind == Kind::candle; }
-        bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch; }
+        bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch || kind == Kind::interlock; }
     };
 
     constexpr std::array profiles{
         Profile{STR("/Game/Classes/ScriptingActors/CircutBox_BP.CircutBox_BP_C"), STR("Powered"), Kind::circuit},
         Profile{STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C"), STR("Powered"), Kind::circuit},
         Profile{STR("/Game/Classes/ScriptingActors/LightSwitch_BP.LightSwitch_BP_C"), STR("Powered"), Kind::light_switch},
+        Profile{STR("/Game/Classes/ScriptingActors/Switch_MultiCircut_BP.Switch_MultiCircut_BP_C"), STR("Powered"), Kind::interlock},
+        Profile{STR("/Game/Classes/ScriptingActors/Switch_EatherGenerator_BP.Switch_EatherGenerator_BP_C"), STR("Active"), Kind::generator},
+        Profile{STR("/Game/Classes/ScriptingActors/BasicBranch_BP.BasicBranch_BP_C"), STR("Powered"), Kind::branch},
+        Profile{STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C"), STR("Open"), Kind::scripted_door},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"), STR("Lit"), Kind::gas_lamp},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_02.Prop_GassLight_02_C"), STR("Lit"), Kind::gas_lamp},
@@ -144,6 +149,18 @@ namespace
         Device device{placed, kind};
         device.power = field<U::FBoolProperty>(actor, kind->power);
         if (!device.power) return {};
+        constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
+        if (kind->kind == Kind::scripted_door)
+        {
+            device.mesh = component(actor, STR("Door_A"), mesh);
+            if (!device.mesh || !field<U::FFloatProperty>(actor, STR("Over Time"))) return {};
+            return device;
+        }
+        if (kind->kind == Kind::branch)
+        {
+            if (!field<U::FArrayProperty>(actor, STR("Actors_ToPower"))) return {};
+            return device;
+        }
         if (!kind->flame())
         {
             device.hit = component(actor, STR("Box"), STR("/Script/Engine.BoxComponent"));
@@ -151,11 +168,15 @@ namespace
                 return {};
             if (kind->circuit())
             {
-                const bool box = kind->kind == Kind::circuit;
-                constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
+                const bool box = kind->kind != Kind::light_switch;
                 device.mesh = component(actor, box ? STR("SM_Switch_Lever_Stick_02") : STR("Switch_Mesh"), mesh);
                 if (!device.mesh || !component(actor, box ? STR("LightPanel") : STR("SwitchPanel"), mesh) ||
                     !field<U::FArrayProperty>(actor, STR("ActorsToPower"))) return {};
+            }
+            if (kind->kind == Kind::generator)
+            {
+                device.mesh = component(actor, STR("SM_Button_Lit"), mesh);
+                if (!device.mesh || !component(actor, STR("Motor_01_Cue"), STR("/Script/Engine.AudioComponent"))) return {};
             }
             return device;
         }
@@ -367,11 +388,18 @@ namespace
         return live(device.actor) && state(device).powered == desired;
     }
 
-    bool settle_circuit(const Device& device, U::UObject* guest_pawn, bool desired)
+    std::optional<bool> interlock_has_power(const Device& device)
     {
-        if (state(device).powered == desired) return true;
-        // The stock interaction changes Powered before calling Toggle_Power
-        // to animate the lever and notify the authored links.
+        auto* check = method(device, STR("CheckPower"), 1, 1);
+        auto* result = parameter<U::FBoolProperty>(check, STR("Powered"), 0);
+        if (!result || !result->HasAnyPropertyFlags(U::CPF_OutParm)) return {};
+        std::uint8_t args{};
+        device.actor->ProcessEvent(check, &args);
+        return result->GetPropertyValueInContainer(&args);
+    }
+
+    bool press_circuit(const Device& device, U::UObject* guest_pawn)
+    {
         auto* function = method(device, STR("SendInteractionToActor"), 2, 2 * sizeof(void*));
         auto* player = parameter<U::FObjectProperty>(function, STR("Player"), 0);
         auto* hit = parameter<U::FObjectProperty>(function, STR("HitComponent"), sizeof(void*));
@@ -384,25 +412,26 @@ namespace
         player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(args.data()), guest_pawn);
         hit->SetObjectPropertyValue(hit->ContainerPtrToValuePtr<void>(args.data()), device.hit);
         device.actor->ProcessEvent(function, args.data());
-        return live(device.actor) && state(device).powered == desired;
+        return live(device.actor);
     }
 
-    bool project_circuit(const Power::Seat& seat, const Device& device, bool desired)
+    bool settle_circuit(const Device& device, U::UObject* guest_pawn, bool desired)
     {
-        // Unreal can deliver Powered before the co-op state row. Check the
-        // linked bulbs even when the switch's replicated bit already matches.
-        auto* visuals = method(device, STR("UserConstructionScript"), 0, 0);
-        auto* linked = field<U::FArrayProperty>(device.actor, STR("ActorsToPower"));
+        return state(device).powered == desired ||
+            (press_circuit(device, guest_pawn) && state(device).powered == desired);
+    }
+
+    bool project_lights(const Power::Seat& seat, U::AActor* actor, const U::TCHAR* wiring, bool desired)
+    {
+        auto* linked = field<U::FArrayProperty>(actor, wiring);
         auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
-        if (!visuals || !entry) return false;
-        U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(device.actor));
+        if (!entry) return false;
+        U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(actor));
         if (targets.Num() > 256) return false;
         constexpr auto point_path = STR("/Game/Classes/DynamicLights/DynamicLight_Master_BP.DynamicLight_Master_BP_C");
         constexpr auto spot_path = STR("/Game/Classes/DynamicLights/Dynamic_SpotLight_Master_BP.Dynamic_SpotLight_Master_BP_C");
         auto* point_class = find<U::UClass>(point_path);
         auto* spot_class = find<U::UClass>(spot_path);
-        device.power->SetPropertyValueInContainer(device.actor, desired);
-        device.actor->ProcessEvent(visuals, nullptr);
         for (int index = 0; index < targets.Num(); ++index)
         {
             auto* target = entry->GetObjectPropertyValue(targets.GetRawPtr(index));
@@ -427,7 +456,51 @@ namespace
             target->ProcessEvent(toggle, nullptr);
             if (!live(bulb) || flag(bulb, STR("bVisible")) != desired) return false;
         }
+        return live(actor);
+    }
+
+    bool project_circuit(const Power::Seat& seat, const Device& device, bool desired)
+    {
+        const bool interlocked = device.profile->kind == Kind::interlock;
+        const bool starts_motion = interlocked && desired && !state(device).powered;
+        auto* visuals = method(device, STR("UserConstructionScript"), 0, 0);
+        auto* move = starts_motion ? method(device, STR("PositionSwitch"), 0, 0) : nullptr;
+        if (!visuals || (starts_motion && !move)) return false;
+        device.power->SetPropertyValueInContainer(device.actor, desired);
+        device.actor->ProcessEvent(visuals, nullptr);
+        if (move && live(device.actor)) device.actor->ProcessEvent(move, nullptr);
+        // Interlocked levers can leave a door open even when the lever is off.
+        // That door has its own observation, independent of the control.
+        return live(device.actor) && state(device).powered == desired &&
+            (interlocked || project_lights(seat, device.actor, STR("ActorsToPower"), desired));
+    }
+
+    bool project_generator(const Device& device, bool desired)
+    {
+        if (state(device).powered == desired) return true;
+        auto* visuals = method(device, STR("ApplyActivation"), 1, 1);
+        auto* active = parameter<U::FBoolProperty>(visuals, STR("Active"), 0);
+        if (!active) return false;
+        auto* motor = component(device.actor, STR("Motor_01_Cue"), STR("/Script/Engine.AudioComponent"));
+        if (!desired && !silverfish::weather_reflection::invoke_empty(motor, STR("/Script/Engine.ActorComponent:Deactivate")))
+            return false;
+        std::uint8_t args{};
+        active->SetPropertyValueInContainer(&args, desired);
+        device.power->SetPropertyValueInContainer(device.actor, desired);
+        device.actor->ProcessEvent(visuals, &args);
         return live(device.actor) && state(device).powered == desired;
+    }
+
+    bool project_scripted_door(const Device& device, bool desired)
+    {
+        if (state(device).powered == desired) return true;
+        auto* duration = field<U::FFloatProperty>(device.actor, STR("Over Time"));
+        const auto seconds = duration->GetPropertyValue(duration->ContainerPtrToValuePtr<float>(device.actor));
+        // Move the stock panel and its collision without firing the door's downstream signals.
+        if (!silverfish::native_stock_door::animate_owned_component(device.actor, device.mesh,
+            desired ? STR("Trans_Open_Top") : STR("Trans_Close"), seconds)) return false;
+        device.power->SetPropertyValueInContainer(device.actor, desired);
+        return true;
     }
 
     struct Enrollment
@@ -532,6 +605,20 @@ namespace
             (expected.lamp >= Lamp::broken && expected.powered)) return "stock_switch_state_unavailable";
         if (device.profile->circuit())
             return project_circuit(seat, device, expected.powered) ? std::string_view{} : "stock_switch_toggle_unverified";
+        switch (device.profile->kind)
+        {
+        case Kind::branch:
+            if (!project_lights(seat, device.actor, STR("Actors_ToPower"), expected.powered))
+                return "stock_switch_branch_unverified";
+            device.power->SetPropertyValueInContainer(device.actor, expected.powered);
+            return {};
+        case Kind::generator:
+            return project_generator(device, expected.powered) ? std::string_view{} : "stock_switch_generator_unverified";
+        case Kind::scripted_door:
+            return project_scripted_door(device, expected.powered) ? std::string_view{} : "stock_switch_door_motion_unverified";
+        default:
+            break;
+        }
         auto* mirror = device.profile->flame() ? guest_mirror(seat, device) : nullptr;
         if (device.profile->flame() && !mirror) return "stock_switch_scope_unavailable";
         if (expected.lamp < Lamp::broken && (current.lamp == Lamp::broken || (mirror && mirror->retired)))
@@ -625,9 +712,10 @@ namespace silverfish::native_stock_power
         const auto* kind = profile(actor);
         if (!kind || !native_stock_door::qualified_seat(seat)) return {};
         const auto device = qualify(seat, actor, kind);
-        if (!device || (hit != device->hit && hit != device->mesh) ||
+        if (!device || !device->hit || (hit != device->hit && hit != device->mesh) ||
             !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
         const auto current = state(*device);
+        if (kind->kind == Kind::generator && current.powered) return {};
         if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
         if (kind->flame() && kind->kind != Kind::gas_lamp)
             return current.powered ? std::optional{false} : std::nullopt;
@@ -676,10 +764,22 @@ namespace silverfish::native_stock_power
         }
         auto* actor = press.component->GetOuterPrivate();
         const auto device = qualify(seat, actor, profile(actor));
-        if (!device || (press.component != device->mesh && press.component != device->hit)) return {};
+        if (!device || !device->hit || (press.component != device->mesh && press.component != device->hit)) return {};
         auto name = RC::to_utf8_string(actor->GetFullName());
         if (actor_path(name).empty()) return {};
         const auto current = state(*device);
+        if (*press.desired_power && device->profile->kind == Kind::interlock)
+        {
+            const auto has_power = interlock_has_power(*device);
+            if (has_power != true)
+            {
+                // Run the stock local refusal when the exact control read an unpowered branch.
+                // The host can still accept the press if its branch changed before this snapshot.
+                if (has_power == false && !current.powered && actor->GetClassPrivate() == find<U::UClass>(device->profile->type))
+                    press_circuit(*device, seat.pawn);
+                return LocalOutcome{std::move(name), {true}, false};
+            }
+        }
         if (current.lamp == Lamp::broken ||
             !project(seat, *device, {*press.desired_power, current.lamp}, true).empty()) return {};
         return LocalOutcome{std::move(name), state(*device)};
@@ -782,8 +882,13 @@ namespace silverfish::native_stock_power
                 ? Result{State{true}, {}} : Result{{}, "stock_switch_subway_valve_objective_unavailable"};
         const auto device = locate(seat, actor);
         if (!device) return {{}, "stock_switch_unavailable"};
+        if (!device->hit) return {{}, "stock_switch_not_interactive"};
         if (state(*device).lamp == Lamp::broken) return {{}, "stock_switch_lamp_broken"};
-        const bool applied = device->profile->circuit() ? settle_circuit(*device, guest_pawn, desired)
+        const auto kind = device->profile->kind;
+        if (kind == Kind::generator && !desired) return {{}, "stock_switch_generator_cannot_toggle_off"};
+        if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
+            return {{}, "stock_switch_requires_power"};
+        const bool applied = (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied) return {{}, "stock_switch_toggle_unverified"};
         if (matches(seat, host))

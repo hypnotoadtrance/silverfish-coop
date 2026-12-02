@@ -346,6 +346,13 @@ namespace silverfish::stock_power_fixture
             name.ends_with(":PersistentLevel.Switch_Lever_Toggle_01_BP_C_3");
     }
 
+    bool perdition_power(std::string_view name)
+    {
+        const auto separator = name.find(' ');
+        constexpr std::string_view level = "/Game/Classes/Maps/Maps_Dungeons/CoopPerditionPower.Perdition_01_P:PersistentLevel.";
+        return separator != name.npos && name.substr(separator + 1).starts_with(level);
+    }
+
     bool qualified(const power::Seat& seat, std::string_view name = {})
     {
         return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
@@ -388,10 +395,11 @@ namespace silverfish::stock_power_fixture
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
-        if (name == warehouse_circuit || streamed_lever(name))
+        auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        const bool branch = perdition_power(name) && name.starts_with("BasicBranch_BP_C ");
+        if (name == warehouse_circuit || streamed_lever(name) || branch)
         {
-            auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
-            auto* linked = field<U::FArrayProperty>(actor, STR("ActorsToPower"));
+            auto* linked = field<U::FArrayProperty>(actor, branch ? STR("Actors_ToPower") : STR("ActorsToPower"));
             auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
             if (!entry) return "stock_power_fixture_circuit_links_unavailable";
             U::FScriptArrayHelper targets(linked, linked->ContainerPtrToValuePtr<void>(actor));
@@ -410,10 +418,20 @@ namespace silverfish::stock_power_fixture
             }
             return std::format("circuit\t{}\t{}\t{}", state->powered ? 1 : 0, bulbs, visible);
         }
+        if (perdition_power(name) && name.starts_with("GarageDoor_01_BP_C "))
+        {
+            auto* panel = object_field(actor, STR("Door_A"));
+            auto* location = live(panel) ? field<U::FStructProperty>(panel, STR("RelativeLocation")) : nullptr;
+            std::array<double, 3> xyz{};
+            if (!location || panel->GetOuterPrivate() != actor || location->GetSize() != sizeof(xyz) ||
+                location->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")))
+                return "stock_power_fixture_door_position_unavailable";
+            std::memcpy(xyz.data(), location->ContainerPtrToValuePtr<void>(panel), sizeof(xyz));
+            return std::format("garage\t{}\t{:.3f}\t{:.3f}\t{:.3f}", state->powered ? 1 : 0, xyz[0], xyz[1], xyz[2]);
+        }
         constexpr std::array lamps{"none", "intact", "broken", "removed"};
         auto result = std::string{state->powered ? "power\t1\t" : "power\t0\t"} +
             lamps.at(static_cast<std::size_t>(state->lamp));
-        auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (state->lamp == power::LampCondition::broken && live(actor) &&
             std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) != gas_lamp_classes.end())
         {
@@ -532,7 +550,7 @@ namespace silverfish::stock_power_fixture
             outcome = invoke(pawn, box, target, power_proof);
             if (!missed(outcome))
             {
-                if (streamed_lever(name)) pawn->K2_TeleportTo(original, facing);
+                if (streamed_lever(name) || perdition_power(name)) pawn->K2_TeleportTo(original, facing);
                 return std::string(outcome);
             }
         }

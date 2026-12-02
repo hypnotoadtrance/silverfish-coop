@@ -3167,18 +3167,20 @@ async def load_forge_switch(fixture):
     return actor
 
 
-async def read_forge_switch(fixture, actor, powered=None):
+async def await_circuit_lights(fixture, actor, powered=None, *, lamps=1):
     latest = None
     try:
         async with asyncio.timeout(9):
             while True:
                 latest = await fixture.action(28, actor)
                 for state in (False, True):
-                    if (powered is None or state == powered) and latest == f"circuit\t{int(state)}\t1\t{int(state)}".encode():
+                    visible = lamps if state else 0
+                    expected = f"circuit\t{int(state)}\t{lamps}\t{visible}".encode()
+                    if (powered is None or state == powered) and latest == expected:
                         return state
                 await asyncio.sleep(.08)
     except TimeoutError as error:
-        raise AssertionError(f"Expected forge lever and its one light at {powered}. Last read {latest!r}") from error
+        raise AssertionError(f"Expected {actor} and its {lamps} lights at {powered}. Last read {latest!r}") from error
 
 
 async def prove_guest_forge_switch(shared, fixture, client, identity):
@@ -3188,7 +3190,7 @@ async def prove_guest_forge_switch(shared, fixture, client, identity):
     try:
         baseline = await message(shared / "b-stock-forge-switch-ready.json", match, timeout=25)
         assert actor == baseline["actor"]
-        original = await read_forge_switch(fixture, actor, baseline["powered"])
+        original = await await_circuit_lights(fixture, actor, baseline["powered"])
         released = asyncio.Event()
         send = client.gameplay_action
 
@@ -3200,12 +3202,12 @@ async def prove_guest_forge_switch(shared, fixture, client, identity):
         with patch.object(client, "gameplay_action", new=after_local_preview):
             try:
                 assert await fixture.action(27, actor) == b"stock_interact_pressed"
-                assert await read_forge_switch(fixture, actor, not original) is not original
+                assert await await_circuit_lights(fixture, actor, not original) is not original
             finally:
                 released.set()
         runtime.write_json(shared / "a-stock-forge-switch-pressed.json", {**identity, "actor": actor})
         await message(shared / "b-stock-forge-switch-restored.json", match, timeout=18)
-        assert await read_forge_switch(fixture, actor, original) is original
+        assert await await_circuit_lights(fixture, actor, original) is original
         assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / "a-stock-forge-switch-proof.json",
                            {**identity, "actor": actor, "guest_preview": True, "host_restore": True})
@@ -3219,14 +3221,14 @@ async def prove_host_forge_switch(shared, fixture, identity, checkpoint, engine)
     initial = fingerprint(engine.profile, engine.session_directory)
     actor = await load_forge_switch(fixture)
     try:
-        original = await read_forge_switch(fixture, actor)
+        original = await await_circuit_lights(fixture, actor)
         runtime.write_json(shared / "b-stock-forge-switch-ready.json",
                            {**identity, "actor": actor, "powered": original})
         pressed = await message(shared / "a-stock-forge-switch-pressed.json", match, timeout=20)
         assert pressed["actor"] == actor
-        assert await read_forge_switch(fixture, actor, not original) is not original
+        assert await await_circuit_lights(fixture, actor, not original) is not original
         assert await fixture.action(27, actor) == b"stock_interact_pressed"
-        assert await read_forge_switch(fixture, actor, original) is original
+        assert await await_circuit_lights(fixture, actor, original) is original
         runtime.write_json(shared / "b-stock-forge-switch-restored.json", identity)
         projected = await message(shared / "a-stock-forge-switch-proof.json", match, timeout=14)
         assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
@@ -3234,6 +3236,123 @@ async def prove_host_forge_switch(shared, fixture, identity, checkpoint, engine)
                            {**projected, "verified": True, "checkpoint_unchanged": True, "linked_lights": 1})
     finally:
         assert await fixture.action(212, "forge-switch-unload") == b"stock-forge-switch-unloading"
+
+
+async def load_perdition_power(fixture):
+    assert await fixture.action(212, "perdition-power-load") == b"stock-perdition-power-loading"
+    async with asyncio.timeout(30):
+        while (ready := await fixture.action(212, "perdition-power-ready")) == b"stock-perdition-power-waiting":
+            await asyncio.sleep(.2)
+    status, _, level = ready.decode("ascii").partition("\t")
+    assert status == "stock-perdition-power-ready" and level.endswith(".Perdition_01_P:PersistentLevel"), ready
+    names = {
+        "generator": ("Switch_EatherGenerator_BP_C", 1), "branch": ("BasicBranch_BP_C", 1),
+        "guest_lever": ("Switch_MultiCircut_BP_C", 0), "host_lever": ("Switch_MultiCircut_BP_C", 1),
+        "guest_door": ("GarageDoor_01_BP_C", 2), "host_door": ("GarageDoor_01_BP_C", 1),
+    }
+    return {key: f"{cls} {level}.{cls}_{index}" for key, (cls, index) in names.items()}
+
+
+async def perdition_door(fixture, actor):
+    raw = await fixture.action(28, actor)
+    status, opened, *position = raw.decode("ascii").split("\t")
+    assert status == "garage" and opened in ("0", "1") and len(position) == 3, raw
+    return opened == "1", tuple(map(float, position))
+
+
+async def await_perdition_door(fixture, actor, closed, *, animated=False):
+    samples = []
+    async with asyncio.timeout(9):
+        while True:
+            opened, position = await perdition_door(fixture, actor)
+            if opened:
+                samples.append(position)
+            if len(samples) >= 3 and samples[-3:] == [position] * 3 and math.dist(position, closed) > 40:
+                if animated:
+                    assert any(math.dist(point, position) > 1 and math.dist(point, closed) > 1 for point in samples), samples
+                return position
+            await asyncio.sleep(.08)
+
+
+async def prove_guest_perdition_power(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    actors = await load_perdition_power(fixture)
+    try:
+        initial_doors = {name: await perdition_door(fixture, actors[name]) for name in ("guest_door", "host_door")}
+        assert not any(opened for opened, _ in initial_doors.values()), initial_doors
+        synced = await message(shared / "b-perdition-power-ready.json", match, timeout=30)
+        assert synced["actors"] == actors
+        await await_circuit_lights(fixture, actors["branch"], False, lamps=6)
+        since = time.time()
+        assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
+        refuse = await wait_for(lambda: next((row for row in worker_events(client.control, since=since)
+            if row.get("event") == "interaction_rejected" and "stock_switch_requires_power" in row.get("reason", "")), None),
+            "the unpowered interlock refusal", timeout=10)
+        assert (await perdition_door(fixture, actors["guest_door"])) == initial_doors["guest_door"]
+        await await_stock_power(fixture, actors["guest_lever"], False)
+        assert refuse.get("operation_id")
+
+        released = asyncio.Event()
+        send = client.gameplay_action
+
+        async def after_local_start(action, operation, target, *args, **kwargs):
+            if action == native_stock_switch.REPORT and target == actors["generator"] + "@1":
+                await released.wait()
+            return await send(action, operation, target, *args, **kwargs)
+
+        with patch.object(client, "gameplay_action", new=after_local_start):
+            try:
+                assert await fixture.action(27, actors["generator"]) == b"stock_interact_pressed"
+                await await_stock_power(fixture, actors["generator"], True)
+                assert await fixture.action(28, actors["branch"]) == b"circuit\t0\t6\t0"
+            finally:
+                released.set()
+        await await_circuit_lights(fixture, actors["branch"], True, lamps=6)
+        assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
+        first = await await_perdition_door(fixture, actors["guest_door"], initial_doors["guest_door"][1], animated=True)
+        assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
+        await await_stock_power(fixture, actors["guest_lever"], False)
+        assert await perdition_door(fixture, actors["guest_door"]) == (True, first)
+        runtime.write_json(shared / "a-perdition-power-first-door.json", {**identity, "position": first})
+
+        second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1], animated=True)
+        assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / "a-perdition-power-proof.json", {
+            **identity, "first": first, "second": second, "generator_preview": True, "unpowered_refused": True,
+        })
+    finally:
+        assert await fixture.action(212, "perdition-power-unload") == b"stock-perdition-power-unloading"
+
+
+async def prove_host_perdition_power(shared, fixture, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    actors = await load_perdition_power(fixture)
+    try:
+        initial_doors = {name: await perdition_door(fixture, actors[name]) for name in ("guest_door", "host_door")}
+        assert not any(opened for opened, _ in initial_doors.values()), initial_doors
+        await await_stock_power(fixture, actors["generator"], False)
+        await await_circuit_lights(fixture, actors["branch"], False, lamps=6)
+        runtime.write_json(shared / "b-perdition-power-ready.json", {**identity, "actors": actors})
+        await await_stock_power(fixture, actors["generator"], True)
+        await await_circuit_lights(fixture, actors["branch"], True, lamps=6)
+        first = await await_perdition_door(fixture, actors["guest_door"], initial_doors["guest_door"][1])
+        remote = await message(shared / "a-perdition-power-first-door.json", match, timeout=15)
+        assert math.dist(remote["position"], first) < .5, (remote, first)
+        await await_stock_power(fixture, actors["guest_lever"], False)
+        assert await perdition_door(fixture, actors["guest_door"]) == (True, first)
+        assert await fixture.action(27, actors["host_lever"]) == b"stock_interact_pressed"
+        second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1])
+        guest = await message(shared / "a-perdition-power-proof.json", match, timeout=17)
+        assert math.dist(guest["second"], second) < .5, (guest, second)
+        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
+        runtime.write_json(shared / "b-perdition-power-proof.json", {
+            **guest, "verified": True, "checkpoint_unchanged": True, "linked_lights": 6,
+        })
+    finally:
+        assert await fixture.action(212, "perdition-power-unload") == b"stock-perdition-power-unloading"
 
 
 async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):
@@ -4953,6 +5072,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_forge_switch(shared, fixture, client, identity),
                                name="scripted-light-switch", area=OBSERVATORY, timeout=72)
+            await run_optional(shared, identity, "a", prove_guest_perdition_power(shared, fixture, client, identity),
+                               name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
@@ -5699,6 +5820,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b", prove_host_forge_switch(shared, fixture, guest, checkpoint, engine),
                                name="scripted-light-switch", area=OBSERVATORY, timeout=72)
+            await run_optional(shared, guest, "b", prove_host_perdition_power(shared, fixture, guest, checkpoint, engine),
+                               name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup

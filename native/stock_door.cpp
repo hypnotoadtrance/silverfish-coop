@@ -560,6 +560,14 @@ namespace silverfish::native_stock_door
         return U::IsInGameThreadRaw() && observe_stock_motion();
     }
 
+    bool animate_owned_component(U::UObject* actor, U::UObject* component, const wchar_t* destination, float seconds)
+    {
+        if (!U::IsInGameThreadRaw() || !live(actor) || !live(component) || component->GetOuterPrivate() != actor ||
+            !std::isfinite(seconds) || seconds <= 0 || seconds > 15) return false;
+        const auto* goal = door_transform(actor, destination);
+        return goal && bounded(position(*goal), 10000) && animate_preview(component, *goal, seconds, true);
+    }
+
     bool qualified_seat(const Seat& seat)
     {
         return own_seat(seat);

@@ -923,41 +923,46 @@ namespace
         return "stock-scripted-aggression-pinged";
     }
 
-    std::optional<DockDoorStream> forge_switch_stream;
+    std::optional<DockDoorStream> power_proof_stream;
 
-    std::string forge_switch_fixture(const Seat& seat, std::string_view operation)
+    std::string power_stream_fixture(const Seat& seat, std::string_view operation, bool perdition)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
-        if (operation == "forge-switch-load")
+        const std::string_view prefix = perdition ? "perdition-power-" : "forge-switch-";
+        operation.remove_prefix(prefix.size());
+        const auto result = [&](std::string_view status) { return std::format("stock-{}{}", prefix, status); };
+        if (operation == "load")
         {
-            if (forge_switch_stream) return "forge_switch_fixture_already_loaded";
-            auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_SafeZones/ArtifactForge_P"),
-                STR("CoopForgeSwitches"));
-            if (!stream) return "forge_switch_fixture_load_failed";
-            forge_switch_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
-            return "stock-forge-switch-loading";
+            if (power_proof_stream) return result("already-loaded");
+            auto* stream = load_proof_level(world, perdition ? STR("/Game/Classes/Maps/Maps_Dungeons/Perdition_01_P")
+                : STR("/Game/Classes/Maps/Maps_SafeZones/ArtifactForge_P"),
+                perdition ? STR("CoopPerditionPower") : STR("CoopForgeSwitches"));
+            if (!stream) return result("load-failed");
+            power_proof_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
+            return result("loading");
         }
-        if (!forge_switch_stream || !forge_switch_stream->current(seat)) return "forge_switch_fixture_wrong_scope";
-        auto* stream = forge_switch_stream->stream.Get();
-        if (operation == "forge-switch-unload")
+        if (!power_proof_stream || !power_proof_stream->current(seat)) return result("wrong-scope");
+        auto* stream = power_proof_stream->stream.Get();
+        if (operation == "unload")
         {
             board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
             board_calls::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
             if (!visible.set_bool(STR("bInShouldBeVisible"), 0, false) ||
-                !loaded.set_bool(STR("bInShouldBeLoaded"), 0, false)) return "forge_switch_fixture_unload_failed";
+                !loaded.set_bool(STR("bInShouldBeLoaded"), 0, false)) return result("unload-failed");
             visible.invoke(stream);
             loaded.invoke(stream);
-            forge_switch_stream.reset();
-            return "stock-forge-switch-unloading";
+            power_proof_stream.reset();
+            return result("unloading");
         }
+        if (operation != "ready") return result("unknown-action");
         const auto current = read_dock_door_stream(stream);
-        if (!current || !current->loaded || !current->visible || !live(current->level)) return "stock-forge-switch-waiting";
+        if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
         const auto level = current->level->GetPathName();
+        if (perdition) return result("ready\t") + RC::to_utf8_string(level);
         auto* lever = find<U::AActor>((level + STR(".Switch_Lever_Toggle_01_BP_C_3")).c_str());
         if (!exact(lever, STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C")) ||
-            lever->GetLevel() != current->level || !lever->HasAnyFlags(U::RF_WasLoaded))
-            return "forge_switch_fixture_lever_missing";
-        return "stock-forge-switch-ready\t" + RC::to_utf8_string(lever->GetFullName());
+            lever->GetLevel() != current->level || !lever->HasAnyFlags(U::RF_WasLoaded)) return result("lever-missing");
+        return result("ready\t") + RC::to_utf8_string(lever->GetFullName());
     }
 
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
@@ -968,7 +973,8 @@ namespace
             !bool_field(pawn, STR("Dead"), false)) return "board_fixture_wrong_stock_world";
         if (request.action == 212)
         {
-            if (request.pawn.starts_with("forge-switch-")) return forge_switch_fixture(seat, request.pawn);
+            if (request.pawn.starts_with("forge-switch-")) return power_stream_fixture(seat, request.pawn, false);
+            if (request.pawn.starts_with("perdition-power-")) return power_stream_fixture(seat, request.pawn, true);
             return request.pawn.starts_with("aggro-") ? stock_aggression_fixture(seat, request.pawn) :
                 stock_trigger_fixture(seat, request.pawn, role);
         }
