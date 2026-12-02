@@ -118,12 +118,18 @@ namespace
             (context != watch.guest.Get() && context != watch.host.Get()) || !watch.current() || !frame.Locals()) return;
         auto* worker = watch.worker.Get();
         if (watch.instigator->GetObjectPropertyValue(watch.instigator->ContainerPtrToValuePtr<void>(
-                frame.Locals())) != worker || object_field(worker, STR("CombatTarget")) != context ||
-            object_field(worker, STR("LastDamagedMe")) != watch.guest.Get()) return;
+                frame.Locals())) != worker) return;
         const auto hp = dock_player_health(context);
-        auto* enemy_health = field<U::FDoubleProperty>(worker, STR("Health"));
-        if (!hp || *hp <= 0. || !enemy_health || enemy_health->GetPropertyValueInContainer(worker) >= watch.worker_baseline)
-            return;
+        if (!hp || *hp <= 0.) return;
+        if (context == watch.guest.Get())
+        {
+            auto* enemy_health = field<U::FDoubleProperty>(worker, STR("Health"));
+            if (object_field(worker, STR("CombatTarget")) != context ||
+                object_field(worker, STR("LastDamagedMe")) != context || !enemy_health ||
+                enemy_health->GetPropertyValueInContainer(worker) >= watch.worker_baseline) return;
+        }
+        // Count any stock worker damage to the host, including an incidental hit
+        // while the worker is targeting the guest.
         watch.damage_before = *hp;
         watch.damage_frame = &frame;
     }

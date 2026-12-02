@@ -721,7 +721,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
             else:
                 current = await read_worker(fixture)
             assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
-            assert current["host_health"] == initial["host_health"], current
+            # The host can enter the encounter with recoverable damage.
+            assert current["host_health"] >= initial["host_health"], (initial, current)
             assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
             row = dict(shot=shot, contact=proof, worker=current)
             stock_health = await read_projectile_health(fixture, index)
