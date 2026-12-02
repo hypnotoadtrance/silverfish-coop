@@ -877,6 +877,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
         await self.client.disconnect()
         self.assertEqual(await asyncio.wait_for(self.disconnected.get(), 3), guest)
+        self.assertFalse(await self.host.release_guest(guest, runtime_id="f" * 32))
+        self.assertEqual(self.host.guest_endpoint(guest), endpoint)
         self.assertTrue(await self.host.release_guest(guest))
         self.assertIsNone(self.host.guest_endpoint(guest))
         self.assertFalse(await self.host.release_guest(guest))

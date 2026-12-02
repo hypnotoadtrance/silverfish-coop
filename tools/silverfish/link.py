@@ -1676,15 +1676,16 @@ class HostLink:
     def _native_route_permitted(self, guest_id: str) -> bool:
         return self._game_route_holds == 0 and (self._native_admission is None or guest_id in self._native_admission)
 
-    async def release_guest(self, guest_id: str) -> bool:
-        """Retire a disconnected guest's cached UDP endpoint after its grace period."""
+    async def release_guest(self, guest_id: str, *, runtime_id: str | None = None) -> bool:
+        """Retire a disconnected guest's cached UDP endpoint, optionally for an exact runtime."""
         async with self._lock:
             protocol = self._protocols.get(guest_id)
             if protocol and protocol.game_access:
                 return False
-            route = self._guest_routes.pop(guest_id, None)
-            if route is None:
+            route = self._guest_routes.get(guest_id)
+            if route is None or runtime_id is not None and route.runtime_id != runtime_id:
                 return False
+            del self._guest_routes[guest_id]
             route.transport.close()
             return True
 

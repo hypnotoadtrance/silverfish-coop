@@ -551,7 +551,11 @@ class Host:
             if self.relay is None or self.relay.guest_endpoint(guest_id) is None:
                 return {}
             previous_runtime = self.relay.guest_runtime_id(guest_id)
-        if runtime_id == previous_runtime:
+        replacement = self.guest_runtime_replacements.get(guest_id)
+        if replacement and replacement["zone_epoch"] != self.zone_epoch:
+            self.guest_runtime_replacements.pop(guest_id)
+            replacement = None
+        if runtime_id == previous_runtime and not (replacement and replacement.get("route_releasing")):
             return {}
         if not runtime_id:
             return {"accepted": False, "reason": "guest_or_character_unavailable"}
@@ -570,7 +574,7 @@ class Host:
                 and now - self.last_seen <= POSITION_MAX_AGE
                 and self.enrollment.departure_current(guest_id, character_id, self.last_game)):
             return {"rotate_game_route": True}
-        if guest_id not in self.guest_runtime_replacements:
+        if replacement is None:
             binding = self.enrollment.assignments.get(guest_id) if self.enrollment else None
             proof = {"guest_id": guest_id, "character_id": character_id, "zone_epoch": self.zone_epoch}
             if binding is not None:

@@ -566,11 +566,24 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(replacement.runtime_id, gameplay.runtime_id)
                 selected = settings.resolve(generation, opened.import_id, character).session(character)
                 returning = service.Client(Mock(), replacement, selected, Mock(), allowed_maps=frozenset({OBSERVATORY}))
+                member = authority.members.get(guest_id)
+                authority.last_game[runtime.NATIVE_RESIDENT_HOST_STATUS] = True
+                await authority._release_replaced_game_route(server, member)
+                self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
                 join = asyncio.create_task(returning.connect(queue=True))
                 try:
                     await self.ready(lambda: guest_id in authority.guest_runtime_replacements)
                     self.assertFalse(join.done())
+                    await authority._release_replaced_game_route(server, member)
                     self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
+                    authority.pending_guest_saves[character] = (original.pawn, {})
+                    await authority._release_replaced_game_route(server, member)
+                    self.assertIsNone(server.guest_endpoint(guest_id))
+                    self.assertFalse(join.done())
+                    same_runtime = dict(selected, runtime_id=gameplay.runtime_id)
+                    self.assertEqual(authority.admit(same_runtime), {
+                        "accepted": False, "reason": service.NATIVE_RUNTIME_RETIRING,
+                    })
 
                     authority.observe_host_frame(native_census(3, map_name=OBSERVATORY))
                     self.assertEqual(authority.members.observe(authority.last_game).state, "idle")

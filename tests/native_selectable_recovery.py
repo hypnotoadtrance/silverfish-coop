@@ -360,9 +360,16 @@ async def cold_host(shared, engine, worker, pause_exit, evidence, character, bou
     assert actual == expected, _inventory_difference(body, after)
     assert returned["stock_slot"]["guid"] == guid
     assert_checkpoint_unchanged(engine, checkpoint, revision, files)
+    retired = _event(worker, stamp, "guest_runtime_retired", guest_id=member.guest_id)
+    pending = _event(worker, stamp, "guest_runtime_replacement_pending", guest_id=member.guest_id)
+    released = _event(worker, stamp, "guest_runtime_old_route_released", guest_id=member.guest_id)
+    assert pending and released and retired
+    assert pending["old_connection_id"] == released["old_connection_id"] == retired["old_connection_id"]
+    assert pending["time_unix"] <= released["time_unix"] <= retired["time_unix"]
     runtime.write_json(shared / "b-cold-restored.json", {
         **ready, "verified": True, "inventory": actual, "save_unchanged": True, "new_guest_pid": returned["pid"],
         "new_runtime": returned["runtime"], "new_guest_pawn": new_pawn, "host_stayed_in_world": True,
+        "retirement_seconds": round(retired["time_unix"] - pending["time_unix"], 3),
     })
     departure = await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
     assert checkpoint(engine)["revision"] == departure["revision"] > revision

@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterator
 
 from . import link, party
-from .party_members import PartyMemberError, PartyMembers
+from .party_members import PartyMember, PartyMemberError, PartyMembers
 from .runtime import NATIVE_RESIDENT_HOST_STATUS
 from .service import Host, POSITION_MAX_AGE, PROTOCOL, _pawn, guest_arrival_positions
 from .travel import SLATE
@@ -429,6 +429,7 @@ class MultiHost(Host):
             observation = participants.get(member.role)
             if observation and member.ready and member.disconnected_at is not None:
                 await self.retain_disconnected_guest(bridge, member.guest_id, member.character_id, observation.binding.pawn)
+                await self._release_replaced_game_route(transport, member)
             if observation and not member.ready and member.disconnected_at is None:
                 try:
                     await self._attach_member(bridge, member, observation)
@@ -439,6 +440,30 @@ class MultiHost(Host):
                     # census so a second admission cannot reuse an occupied pawn.
                     await transport.abort_guest_route(member.guest_id)
         self._reserve_next_return()
+
+    async def _release_replaced_game_route(self, transport: link.HostLink, member: PartyMember) -> None:
+        if (not self.resident_native_host or self.stopping or self.native_checkpoint_unsafe
+                or self._return_blocked() or self.party["wipe"] is not None
+                or not member.runtime_id or member.disconnected_at is None or member.binding is None):
+            return
+        pending = self.guest_runtime_replacements.get(member.guest_id)
+        retained = self.pending_guest_saves.get(member.character_id)
+        if (not pending or pending.get("route_releasing") or not retained
+                or (pending["character_id"], pending["zone_epoch"], pending.get("old_connection_id"), retained[0])
+                != (member.character_id, self.zone_epoch, member.binding.connection_id, member.binding.pawn)):
+            return
+        # The old process may still resume a brief outage until a replacement
+        # authenticates and we start closing its endpoint. Once closure starts,
+        # either process must wait for Unreal to confirm the native seat is free.
+        pending["route_releasing"] = True
+        released = False
+        try:
+            released = await transport.release_guest(member.guest_id, runtime_id=member.runtime_id)
+        finally:
+            if not released:
+                pending.pop("route_releasing")
+        if released:
+            self.control.event("guest_runtime_old_route_released", **pending)
 
     async def _retire_expired_guests(self, transport) -> None:
         for member in self.members.expire(self.last_game):
