@@ -506,7 +506,8 @@ namespace
             {
                 const auto* profile = silverfish::shared_loot::authored_profile(target);
                 if (!profile) continue;
-                lua.set_integer(static_cast<std::int64_t>(profile - profiles.data() + 1));
+                if (profile->discovery_index) continue;
+                lua.set_integer(static_cast<std::int64_t>(silverfish::shared_loot::profile_index(*profile) + 1));
             }
             lua.set_integer(static_cast<std::int64_t>(result.sequence));
             lua.set_string(result.guid);
@@ -537,13 +538,6 @@ namespace
         scope.pried = pried;
         if (std::ranges::find(pending_receipts, index) == pending_receipts.end())
             pending_receipts.push_back(index);
-    }
-
-    bool authored_vehicle(const silverfish::authored_loot::Profile& profile)
-    {
-        const auto* family = profile.stock_class;
-        return !profile.runtime_id && !profile.discovery_index &&
-            (family == &silverfish::authored_loot::car_01 || family == &silverfish::authored_loot::car_02);
     }
 
     constexpr auto crowbar_class = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Crowbar.MeleeWep_Crowbar_C");
@@ -633,7 +627,8 @@ namespace
         }
         if (method->GetFName() != pry_name) return;
         const auto* profile = silverfish::shared_loot::authored_profile(actor);
-        if (!profile || !authored_vehicle(*profile) || !stock_function(actor->GetClassPrivate(), method, 0, 0) ||
+        if (!profile || !silverfish::shared_loot::is_resident_vehicle(*profile) ||
+            !stock_function(find<U::UClass>(profile->stock_class->actor_class), method, 0, 0) ||
             actor->GetFunctionByNameInChain(pry_name) != method || !boolean(actor, STR("Locked"), true) ||
             !boolean(actor, STR("Looted"), false)) return;
         auto* world = silverfish::shared_loot::authored_crate_world(actor);
@@ -716,7 +711,7 @@ namespace
         if (!ready_profile(crate, world)) return;
         namespace input = silverfish::native_interaction_input;
         const bool resident_host = local.host && input::is_resident_pawn(local.pawn, true);
-        const bool vehicle = authored_vehicle(*profile);
+        const bool vehicle = loot::is_resident_vehicle(*profile);
 
         if (script)
         {
@@ -1209,7 +1204,7 @@ namespace silverfish::native_loot_crate_input
         if (!ready()) return false;
         const auto* profile = silverfish::shared_loot::authored_profile(crate);
         if (!profile) return false;
-        auto& scope = scopes[static_cast<std::size_t>(profile - profiles.data())];
+        auto& scope = scope_for(silverfish::shared_loot::profile_index(*profile));
         const auto now = Clock::now();
         auto* opener = scope.tool_deadline != Clock::time_point{} ? scope.pry_guest.Get() : scope.pawn.Get();
         if (scope.crate.Get() != crate || opener != pawn || !scope.host || !scope.pried || !scope.observed ||

@@ -66,7 +66,6 @@ namespace silverfish::shared_loot
     static const authored_loot::Profile* resident_runtime_profile(RC::Unreal::UObject*);
     namespace
     {
-        bool authored_resident_vehicle(const authored_loot::Profile&);
         RC::Unreal::UWorld* crate_level_world(RC::Unreal::AActor*);
     }
     static RC::Unreal::UWorld* stock_prop_container_world(RC::Unreal::UObject* spawner,
@@ -503,7 +502,7 @@ namespace
         // An authored replica can run the ordinary stock roll on its own seat.
         // Replicated actors and authored external triggers retain the host route.
         if (guest && ((context.profile->stock_class->pry_entry &&
-                        (!resident || (!authored_resident_vehicle(*context.profile) &&
+                        (!resident || (!is_resident_vehicle(*context.profile) &&
                             !read_bool(context.crate, STR("Locked"), false)))) ||
             silverfish::electronic_locker::is_electronic(*context.profile)))
             return "stock_guest_crate_requires_host";
@@ -2055,18 +2054,17 @@ namespace
 
 namespace silverfish::shared_loot
 {
+    bool is_resident_vehicle(const authored_loot::Profile& profile)
+    {
+        return !profile.runtime_id &&
+            (profile.stock_class == &authored_loot::car_01 || profile.stock_class == &authored_loot::car_02);
+    }
+
     namespace
     {
-        bool authored_resident_vehicle(const authored_loot::Profile& profile)
-        {
-            const auto* type = profile.stock_class;
-            return !profile.runtime_id && !profile.discovery_index &&
-                (type == &authored_loot::car_01 || type == &authored_loot::car_02);
-        }
-
         bool vehicle_roll_valid(const authored_loot::Profile& profile, double roll)
         {
-            return authored_resident_vehicle(profile) && std::isfinite(roll) &&
+            return is_resident_vehicle(profile) && std::isfinite(roll) &&
                 roll >= 85. && roll <= (profile.stock_class == &authored_loot::car_01 ? 93. : 91.);
         }
 
@@ -2083,6 +2081,14 @@ namespace silverfish::shared_loot
             if (!rotation || rotation->GetSize() != sizeof(Unreal::FRotator) ||
                 rotation->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Rotator"))) return {};
             return *rotation->ContainerPtrToValuePtr<Unreal::FRotator>(lid);
+        }
+
+        std::optional<double> observed_vehicle_lid(Unreal::UObject* actor, const authored_loot::Profile& profile)
+        {
+            const auto rotation = vehicle_lid_rotation(vehicle_lid(actor));
+            if (!rotation || !vehicle_roll_valid(profile, rotation->GetRoll()) ||
+                std::abs(rotation->GetPitch()) >= .05 || std::abs(rotation->GetYaw()) >= .05) return {};
+            return rotation->GetRoll();
         }
 
         struct HostVehicleLid
@@ -2156,7 +2162,7 @@ namespace silverfish::shared_loot
             const auto* type = profile->stock_class;
             const bool ordinary_lock = type == &authored_loot::small_locker || type == &authored_loot::secure_locker ||
                 type == &authored_loot::armor_locker;
-            if ((type->pry_entry && !ordinary_lock && !(include_vehicle && authored_resident_vehicle(*profile))) ||
+            if ((type->pry_entry && !ordinary_lock && !(include_vehicle && is_resident_vehicle(*profile))) ||
                 electronic_locker::is_electronic(*profile)) return nullptr;
             return checked_crate_world(actor, profile, world) ? profile : nullptr;
         }
@@ -2170,7 +2176,7 @@ namespace silverfish::shared_loot
             if (!profile || object_field(actor, STR("Box")) != box ||
                 (profile->discovery_index && !profile->runtime_id && !check_crate_settings(actor, profile)) ||
                 (profile->stock_class->pry_entry && !has_stock_clear(profile->stock_class) &&
-                    !(include_vehicle && authored_resident_vehicle(*profile)) &&
+                    !(include_vehicle && is_resident_vehicle(*profile)) &&
                     !read_bool(actor, STR("Locked"), false))) return nullptr;
             return profile;
         }
@@ -2208,12 +2214,9 @@ namespace silverfish::shared_loot
     {
         if (!Unreal::IsInGameThreadRaw() || !actor || guest_vehicle_moving(actor)) return {};
         const auto* profile = resident_crate_profile(actor, world, true);
-        if (!profile || !authored_resident_vehicle(*profile) || !crate_on_seat(actor, world, true, profile) ||
+        if (!profile || !is_resident_vehicle(*profile) || !crate_on_seat(actor, world, true, profile) ||
             !read_bool(actor, STR("Looted"), true) || !read_bool(actor, STR("Locked"), false)) return {};
-        const auto rotation = vehicle_lid_rotation(vehicle_lid(actor));
-        if (!rotation || !vehicle_roll_valid(*profile, rotation->GetRoll()) ||
-            std::abs(rotation->GetPitch()) >= .05 || std::abs(rotation->GetYaw()) >= .05) return {};
-        return rotation->GetRoll();
+        return observed_vehicle_lid(actor, *profile);
     }
 
     Unreal::UObject* find_resident_crate(Unreal::UWorld* world, std::string_view name, bool include_vehicle)
@@ -2315,7 +2318,7 @@ namespace silverfish::shared_loot
         ResidentRoll report{actor, resident_container_name(actor, *profile)};
         if (report.name.empty() || report.name.size() > 896) return {};
         remember_resident_placement(world, static_cast<Unreal::AActor*>(actor), *profile, report.name);
-        report.vehicle = authored_resident_vehicle(*profile);
+        report.vehicle = is_resident_vehicle(*profile);
         const auto trait_started = phases ? timing_us() : 0;
         if (phases)
         {
@@ -2350,7 +2353,7 @@ namespace silverfish::shared_loot
         {
             if (target) report.lid_roll = target->roll;
             if constexpr (guest) remember_guest_vehicle_motion(actor, report.lid_roll);
-            else if (!report.lid_roll)
+            else if (!report.lid_roll && !profile->discovery_index)
                 host_vehicle_lid = {world, actor, report.name, Clock::now() + std::chrono::seconds{6}};
         }
         return report;
@@ -2481,13 +2484,11 @@ namespace silverfish::shared_loot
             return;
         }
         const auto* profile = resident_crate_profile(actor, world, true);
-        if (!profile || !authored_resident_vehicle(*profile) || !authority(actor, world) ||
+        if (!profile || !is_resident_vehicle(*profile) || !authority(actor, world) ||
             !read_bool(actor, STR("Looted"), true) || !read_bool(actor, STR("Locked"), false)) return;
-        const auto rotation = vehicle_lid_rotation(vehicle_lid(actor));
-        if (rotation && vehicle_roll_valid(*profile, rotation->GetRoll()) &&
-            std::abs(rotation->GetPitch()) < .05 && std::abs(rotation->GetYaw()) < .05)
+        if (const auto roll = observed_vehicle_lid(actor, *profile))
             frame.append("native-loot-crate-state\t").append(host_vehicle_lid.name).append(
-                std::format("\texhausted\t0\t0\t{:.6f}\n", rotation->GetRoll()));
+                std::format("\texhausted\t0\t0\t{:.6f}\n", *roll));
     }
 
     bool retire_resident_roll(Unreal::UWorld* world, const ResidentRoll& roll)
@@ -2751,9 +2752,11 @@ namespace silverfish::shared_loot
                 {
                     const auto* stock = family->second;
                     const auto* presentation = authored_loot::presentation_for(stock);
-                    const bool supported_lock = placed && stock == &authored_loot::small_locker;
+                    const bool vehicle = stock == &authored_loot::car_01 || stock == &authored_loot::car_02;
+                    const bool supported_lock = placed && (stock == &authored_loot::small_locker || vehicle);
                     // ClearLoot handles the observer's lid animation for supported containers.
-                    const bool needs_lid_projection = presentation && presentation->random_lid && !has_stock_clear(stock);
+                    const bool needs_lid_projection = presentation && presentation->random_lid && !has_stock_clear(stock)
+                        && !(placed && vehicle);
                     return (stock->pry_entry && !supported_lock) || needs_lid_projection ? nullptr : stock;
                 }
                 // A data-only child can change defaults and meshes while retaining the stock graph.
@@ -2788,7 +2791,7 @@ namespace silverfish::shared_loot
             // Registered stock trunks use the same SpawnLoot/SpawnObject pair
             // after ordinary Interact and after the stock pry continuation.
             const auto* vehicle = resident_crate_profile(crate, world, true);
-            if (!vehicle || !authored_resident_vehicle(*vehicle) ||
+            if (!vehicle || !is_resident_vehicle(*vehicle) ||
                 graph.Node() != find<Unreal::UFunction>(vehicle->stock_class->script) ||
                 !std::ranges::any_of(vehicle->stock_class->spawner_names, [crate, spawner](const auto* name) {
                     return object_field(crate, name) == spawner;
@@ -2840,11 +2843,11 @@ namespace silverfish::shared_loot
         auto* guarantee = field<Unreal::FBoolProperty>(crate, STR("GuaranteeSpawn"));
         if (!guarantee) return nullptr;
         bool extra_open_ping{};
-        if (family == &authored_loot::small_locker)
+        if (family->pry_entry)
         {
             auto* key = field<Unreal::FClassProperty>(crate, STR("KeyItem"));
             auto* ping = field<Unreal::FBoolProperty>(crate, STR("Ping_IfOpened"));
-            // A placed locker with an assigned key must qualify for its key-specific path.
+            // A container with an assigned key must qualify for its key-specific path.
             if (!key || !ping || key->GetObjectPropertyValue(key->ContainerPtrToValuePtr<void>(crate))) return nullptr;
             extra_open_ping = ping->GetPropertyValueInContainer(crate);
         }

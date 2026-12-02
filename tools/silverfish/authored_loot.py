@@ -526,9 +526,11 @@ LEGACY_CRATE = full_name(*PLACEMENTS[0][:2])
 LOCKABLE_CONTAINER_CLASSES = KEYLESS_LOCK_CLASSES | KEYED_LOCK_CLASSES
 _DUMPSTER_FAMILY = "Loot_Dumpster_BP_C"
 _SMALL_LOCKER_FAMILY = "LootLocker_Small_BP_C"
+_VEHICLE_FAMILIES = frozenset({"Loot_Car_01_BP_C", "Loot_Car_02_BP_C"})
+_DISCOVERED_LOCK_FAMILIES = _VEHICLE_FAMILIES | {_SMALL_LOCKER_FAMILY}
 DISCOVERED_CAPACITIES = {"LootCrate_Small_BP_C": 2, **{
     family: capacity for family, capacity in CLASS_CAPACITIES.items()
-    if family == _SMALL_LOCKER_FAMILY
+    if family in _DISCOVERED_LOCK_FAMILIES
     or family not in LOCKABLE_CONTAINER_CLASSES and (family not in RANDOM_LID_CLASSES or family == _DUMPSTER_FAMILY)
 }}
 _RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/]+):([1-9][0-9]{0,4})")
@@ -566,7 +568,7 @@ def crate_area(crate: object) -> str | None:
             return None
         runtime_source, streamed, level = actor_source.partition("|")
         if runtime := _RUNTIME_SOURCE.fullmatch(runtime_source):
-            if family == _SMALL_LOCKER_FAMILY:
+            if family in _DISCOVERED_LOCK_FAMILIES:
                 return None
             area, number = runtime.groups()
             if int(number) > 65535 or not valid_campaign_package(area):
@@ -577,7 +579,7 @@ def crate_area(crate: object) -> str | None:
                     return None
             return area
         source = actor_source
-    elif family == _SMALL_LOCKER_FAMILY:
+    elif family in _DISCOVERED_LOCK_FAMILIES:
         return None
     return actor_source_map(source)
 
@@ -624,7 +626,11 @@ def lockable_container(container: str, area: str | None) -> bool:
         return False
     family = container.partition(" ")[0]
     return ((family in LOCKABLE_CONTAINER_CLASSES and CRATES.get(container) == area)
-            or (family == _SMALL_LOCKER_FAMILY and discovered_crate(container) and crate_area(container) == area))
+            or (family in _DISCOVERED_LOCK_FAMILIES and discovered_crate(container) and crate_area(container) == area))
+
+
+def resident_vehicle(crate: str, area: str | None) -> bool:
+    return isinstance(crate, str) and crate.partition(" ")[0] in _VEHICLE_FAMILIES and lockable_container(crate, area)
 
 
 def key_unlock_only(container: str, area: str | None) -> bool:

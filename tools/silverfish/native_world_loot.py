@@ -209,7 +209,8 @@ class ResidentCrateProjection:
                 generation = roll.get("id"), roll.get("lid_roll")
                 if not isinstance(generation[0], str) or not party.REQUEST_ID.fullmatch(generation[0]):
                     return False
-                if self.vehicle_rolls.get(crate) == generation:
+                if (self.vehicle_rolls.get(crate) == generation
+                        and (crate in native_loot.CRATES or states.get(crate, {}).get("state") != "ready")):
                     return False
                 if crate in self.retry and self.retry[crate][2] != generation:
                     del self.retry[crate]

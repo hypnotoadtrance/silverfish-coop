@@ -6,8 +6,9 @@ import uuid
 
 from . import native_host_save, native_inventory_grant, native_pickup_audio, native_stock_door, party
 from .authored_cash import CASH_RANGES
-from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, resident_dumpster, resident_placed_crate, runtime_crate,
-                            valid_lid_angle, valid_loot_trait_calls)
+from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container,
+                            loot_capacity, random_lid, resident_dumpster, resident_placed_crate, resident_vehicle,
+                            runtime_crate, valid_lid_angle, valid_loot_trait_calls)
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
 
@@ -1135,10 +1136,6 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
             or guid != source_guid or type(source_count) is not int or amount != source_count):
         raise RuntimeError("The exact stock loot stack merge did not verify")
     return dict(inventory_guid=inventory_guid, stack_merge=dict(amount=amount, before=before, after=after))
-
-
-def resident_vehicle(crate, area):
-    return bool(area) and CRATES.get(crate) == area and crate.partition(" ")[0] in {"Loot_Car_01_BP_C", "Loot_Car_02_BP_C"}
 
 
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,

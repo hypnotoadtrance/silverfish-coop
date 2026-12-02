@@ -3,7 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 import uuid
 
 from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
@@ -483,6 +483,40 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         await projection.sync(bridge, game, winner, "scope")
         self.assertIs(await projection.sync(bridge, game, winner, "scope"), game)
         self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], ["86.0", "89.0"])
+
+    async def test_discovered_trunk_uses_the_same_roll_and_lid_after_its_level_returns(self):
+        family = "Loot_Car_02_BP_C"
+        asset = "/Game/CoopFixtures/DeliveryCar.DeliveryCar_C"
+        path = f"{OBSERVATORY}|{STREAM_LEVEL}.DeliveryCar_C_4"
+        crate = f"{family} {asset} {path}"
+        self.assertTrue(native_loot.resident_vehicle(crate, OBSERVATORY))
+        self.assertTrue(native_loot.lockable_container(crate, OBSERVATORY))
+        self.assertFalse(native_loot.resident_vehicle(crate, CROSSROADS))
+        self.assertFalse(native_loot.resident_vehicle(f"{family} {asset} runtime:{OBSERVATORY}:4", OBSERVATORY))
+        outcome = {**self.outcome, "items": [], "typed": [], "lid_roll": 88.0}
+        body = transfer.report_body(self.epoch, crate, outcome)
+        result = transfer.decode_report(body, OBSERVATORY, resident=True)
+        self.assertEqual(result["lid_roll"], 88.0)
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            invalid = transfer.report_body(self.epoch, crate, {**outcome, "lid_roll": 92.0})
+            transfer.decode_report(invalid, OBSERVATORY, resident=True)
+
+        game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "guest pawn"}}}
+        ready = {**game, "native_loot_crates": {crate: {"map": OBSERVATORY, "crate": crate, "state": "ready"}}}
+        opened = {**game, native_loot.VEHICLE_LOCKS: {crate: False},
+                  "native_loot_crates": {crate: {"map": OBSERVATORY, "crate": crate, "state": "exhausted",
+                                                "lid_roll": 88.0}}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=opened))
+        projection = native_world_loot.ResidentCrateProjection()
+        rolls = {crate: transfer.observed_roll(crate, OBSERVATORY, "friend", "a" * 32, result)}
+        self.assertIs(await projection.sync(bridge, ready, rolls, "scope"), opened)
+        self.assertIs(await projection.sync(bridge, opened, rolls, "scope"), opened)
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope"), game)
+        self.assertIs(await projection.sync(bridge, ready, rolls, "scope"), opened)
+        self.assertEqual(bridge.command.await_args_list, [call(
+            "native-resident-crate-project", OBSERVATORY, "scope", crate, "88.0",
+            timeout=1, update_status=False, skip_if_busy=True,
+        )] * 2)
 
     async def test_resident_press_reads_cached_outcome_only_for_the_exact_current_visit(self):
         session, character = "d" * 32, uuid.UUID(int=1)
