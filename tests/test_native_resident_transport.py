@@ -244,9 +244,16 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.side_effect = (native_green.candidates({2: 0, 8: 0, 4: 0, 5: 0}),
                                            {"ack": {"message": "stock green cube party warp ready"}})
         intent = native_gold.GoldRequest(12, OBSERVATORY, pawn, GUID, "action_use", (0, 0, 0))
+        relay = object()
+        self.host.settle_departure_reports = AsyncMock(side_effect=(False, True))
         with patch.object(native_green, "draw", return_value=OBSERVATORY) as draw:
-            result = await Host.activate_random_cube(self.host, self.bridge, None, intent, "green")
+            blocked = await Host.activate_random_cube(self.host, self.bridge, relay, intent, "green")
+            self.assertEqual(blocked, {"ok": False, "error": "native_departure_reports_pending"})
+            draw.assert_not_called()
+            self.host.checkpoint_native.assert_not_awaited()
+            result = await Host.activate_random_cube(self.host, self.bridge, relay, intent, "green")
         self.assertTrue(result["ok"])
+        self.host.settle_departure_reports.assert_awaited_with(self.bridge, relay, self.roles, kind="green")
         draw.assert_called_once()
         self.assertEqual([entry.args[0] for entry in self.bridge.command.await_args_list],
                          [transport.GREEN_OPTIONS, transport.TRAVEL])

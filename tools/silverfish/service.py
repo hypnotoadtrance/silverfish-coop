@@ -1958,7 +1958,8 @@ class Host:
                                reason=placement.split(":", 1)[1])
         return snapshot
 
-    async def settle_departure_reports(self, bridge: Bridge, transport, roles: dict[str, str]) -> bool:
+    async def settle_departure_reports(self, bridge: Bridge, transport, roles: dict[str, str], *,
+                                        kind: str = "exit") -> bool:
         pending = set(roles.values()) - {"host"}
         if not pending or not isinstance(transport, link.HostLink):
             return True
@@ -1975,7 +1976,7 @@ class Host:
                 queued = not self.native_requests.empty()
                 remaining = deadline - time.monotonic()
                 if not queued and (not pending or remaining <= 0):
-                    return True
+                    return self.roles() == roles
                 if remaining <= 0:
                     return False
                 if queued:
@@ -1990,7 +1991,7 @@ class Host:
         finally:
             self.departure_reports = None
             with contextlib.suppress(OSError):
-                self.control.event("native_departure_reports_checked", epoch=epoch, awaiting=len(pending))
+                self.control.event("native_departure_reports_checked", epoch=epoch, kind=kind, awaiting=len(pending))
 
     async def travel_authored(self, bridge: Bridge, transport, route: AuthoredRoute,
                               *, exit_crossing: int | None = None) -> dict:
@@ -2029,11 +2030,8 @@ class Host:
         regroup_crossing = exit_crossing if route.kind == "overlap" else None
         if refusal := self.travel_refusal(route.destination, roles, exit_crossing=regroup_crossing):
             return refusal
-        if resident_travel:
-            if not await self.settle_departure_reports(bridge, transport, roles):
-                return {"ok": False, "error": "native_departure_reports_pending"}
-            if self.roles() != roles:
-                return {"ok": False, "error": "travel_source_changed"}
+        if resident_travel and not await self.settle_departure_reports(bridge, transport, roles):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if resident_travel:
             self._resident_travel_source = self.zone_epoch, route.source
@@ -2082,6 +2080,9 @@ class Host:
             return {"ok": False, "error": "actor_downed"}
         if refusal := self.travel_refusal(GOLD_NEXUS, self.roles()):
             return refusal
+        if (transport is not None and self.resident_native_host
+                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind="gold")):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, request.source
@@ -2168,6 +2169,9 @@ class Host:
             return {"ok": False, "error": "item_travel_pending"}
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
+        if (transport is not None and self.resident_native_host
+                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind="blue")):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, request.source
@@ -2349,6 +2353,9 @@ class Host:
             return {"ok": False, "error": "item_travel_pending"}
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
+        if (transport is not None and self.resident_native_host
+                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind=cube)):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, request.source
@@ -2522,6 +2529,9 @@ class Host:
             return {"ok": False, "error": "item_travel_pending"}
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
+        if (transport is not None and self.resident_native_host
+                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind=kind)):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, source
@@ -2696,6 +2706,9 @@ class Host:
                 self.dream_blockers = refusal
             return refusal
         self.dream_blockers = None
+        if (transport is not None and self.resident_native_host and not wiped and trip["phase"] != "returning"
+                and not await self.settle_departure_reports(bridge, transport, roles, kind="dream-return")):
+            return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
             self._resident_travel_source = self.zone_epoch, self.last_game.get("map")

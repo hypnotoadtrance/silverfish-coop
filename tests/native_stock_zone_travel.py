@@ -5204,6 +5204,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                        "the exact party to regroup after the Observatory combat checks", timeout=12)
     for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
         before = host.last_game
+        started = time.time()
         source, prior_visit = before["map"], host.zone_epoch
         old_driver, old_guest = before["native_roster"]["driver"], bound()
         old_revision = checkpoint(engine)["revision"]
@@ -5239,6 +5240,10 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             event = await completion()
         result = event if kind == "dream-return" else event["result"]
         assert result["ok"] and result["map"] == destination, event
+        ready, = (row for row in worker_events(host.control, since=started)
+                  if (row.get("event"), row.get("epoch"), row.get("kind"))
+                  == ("native_departure_reports_checked", prior_visit, kind))
+        assert ready["awaiting"] == 0 and ready["time_unix"] <= event["time_unix"], (ready, event)
         assert (host.zone_epoch == prior_visit) == (source == destination)
         assert (host.last_game["native_roster"]["driver"] == old_driver) == (source == destination)
         pawn = await wait_for(bound, f"the exact reattached guest after {kind}", timeout=18)
@@ -5269,7 +5274,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                 "source": source, "map": destination,
                 "visit": host.zone_epoch, "kind": kind, "guid": guid, "location": arrival["location"],
                 "arrival": arrival, "from_driver": old_driver, "to_driver": host.last_game["native_roster"]["driver"],
-                "revision": current["revision"]}
+                "revision": current["revision"], "departure_ready": ready}
         runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
         guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
                               (row.get("pid"), row.get("session"), row.get("character"), row.get("kind"),
@@ -6264,7 +6269,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             assert result["ok"] and result["map"] == route.destination and result["entrance"] == route.entrance, event
             visit = result["travel_epoch"]
             ready, = (row for row in worker_events(host.control) if row.get("event") == "native_departure_reports_checked"
-                      and row.get("epoch") == source_guest["visit"])
+                      and row.get("epoch") == source_guest["visit"] and row.get("kind") == "exit")
             assert ready["awaiting"] == 0 and ready["time_unix"] <= event["time_unix"], (ready, event)
             assert checkpoint(engine)["revision"] == result["revision"] > revision, result
         assert visit != guest["visit"] and visit == host.zone_epoch

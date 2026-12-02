@@ -432,7 +432,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.guest_request("peer", ready)
         self.assertTrue(await asyncio.wait_for(departure, .5))
         self.assertIsNone(host.departure_reports)
-        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=epoch, awaiting=0)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=epoch, kind="exit", awaiting=0)
 
     async def test_departure_times_out_with_the_source_intact(self):
         host, bridge, _, _, _, _ = self.resident_crossing()
@@ -444,7 +444,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await host.settle_departure_reports(bridge, transport, host.roles()))
         self.assertFalse(host.transitioning)
         self.assertIsNone(host.departure_reports)
-        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch, awaiting=1)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch, kind="exit", awaiting=1)
 
     @staticmethod
     async def cancel_departure(task):

@@ -108,6 +108,14 @@ async def activate(host, bridge, transport, request: native_matrix.MatrixRequest
         return {"ok": False, "error": "actor_downed"}
     if host.item_travel_pending():
         return {"ok": False, "error": "item_travel_pending"}
+    anchor = None
+    if request.action != "record":
+        anchor = native_matrix.anchor(host.party, request.guid)
+        if not anchor:
+            return {"ok": False, "error": "matrix_anchor_required"}
+        if (transport is not None and host.resident_native_host
+                and not await host.settle_departure_reports(bridge, transport, host.roles(), kind="matrix")):
+            return {"ok": False, "error": "native_departure_reports_pending"}
 
     host.transitioning = True
     try:
@@ -128,9 +136,6 @@ async def activate(host, bridge, transport, request: native_matrix.MatrixRequest
                 host.party = candidate
             return {"ok": True, "anchor": native_matrix.anchor(host.party, request.guid)}
 
-        anchor = native_matrix.anchor(host.party, request.guid)
-        if not anchor:
-            return {"ok": False, "error": "matrix_anchor_required"}
         destination = anchor["map"]
         if refusal := host.travel_refusal(destination, host.roles(), staying=destination == request.source):
             return refusal
