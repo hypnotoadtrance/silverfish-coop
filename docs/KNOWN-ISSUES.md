@@ -93,7 +93,7 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
 
-On `rc-bc0bf55`, both isolated Direct IP seats verified the unlisted stock Shop map through the game's asset registry. A missing package on either seat prevented approval and left the source checkpoint unchanged. Ordinary gameplay snapshots continued while the guest lookup retried. Traveling through a linked door into a custom map over Steam still needs a playtest. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
+On `rc-3aee389`, both isolated Direct IP seats traveled through discovered doors from the Observatory to an unlisted stock Shop and back. The guest kept their character and inventory. An earlier attempt in the same run simulated a missing guest package and left the source checkpoint unchanged. Retest a linked door to a custom map over Steam. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 On `rc-1d3a3bd`, a guest read a stock mission document and a staged variant pointing to a mounted quest table. Both assignments appeared in both journals, and repeating the reads and reports kept one entry for each quest. Retest a found document over Steam, including reading it again after advancing the quest.
 
