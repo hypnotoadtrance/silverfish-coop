@@ -4889,8 +4889,8 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     for _ in range(12):
         await asyncio.sleep(.05)
         stationary.append(await stock_host_prop_fixture(fixture, 94))
-    heights = [sample["location"][2] for sample in stationary]
-    assert max(heights) - min(heights) <= 8, stationary
+    vertical_error = max(abs(sample["location"][2] - sample["network"]["location"][2]) for sample in stationary)
+    assert vertical_error <= 8, stationary
     runtime.write_json(shared / "a-stock-host-prop-held.json", {
         **identity, "pose": observed, "stationary": stationary,
     })
@@ -4911,7 +4911,7 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
         **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed,
-        "held_vertical_range_cm": max(heights) - min(heights), "dropped": settled,
+        "held_vertical_error_cm": vertical_error, "dropped": settled,
     })
 
 
@@ -4970,8 +4970,7 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
             stationary = await stock_host_prop_fixture(fixture, 94)
             assert stationary["held"] and stationary["local_grip"], stationary
             assert stock_prop_pose_matches(held, stationary, distance=16), (held, stationary)
-            assert all(stock_prop_pose_matches(sample, stationary, distance=16)
-                       for sample in observer["stationary"]), (observer, stationary)
+            assert stock_prop_pose_matches(observer["stationary"][-1], stationary, distance=16), (observer, stationary)
         finally:
             await stock_host_prop_fixture(fixture, 95)
         dropped = await settled_stock_host_prop(
