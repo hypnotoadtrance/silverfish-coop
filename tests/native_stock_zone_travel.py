@@ -22,12 +22,12 @@ from tools.silverfish import (
     native_stock_quest_journal, native_stock_switch, native_storm_ambience,
     native_weather_view, native_world_loot, resident_avatar, runtime, steam_cloud,
 )
-from tools.silverfish.authored_routes import AUTHORED_ROUTES
+from tools.silverfish.authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_MAPS
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
 from tools.silverfish.local_bridge import FRAME_INTERVAL_UPPER_US, LocalCommandNotSubmitted, _loaded_bridge_library
-from tools.silverfish.travel import CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
+from tools.silverfish.travel import AUTHORED_MAPS, CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
     STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
@@ -68,6 +68,7 @@ STOCK_SPAWNED_NPC_SHOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PRO
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 STOCK_INVENTORY_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF"
 STOCK_SCRIPTED_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"
+STOCK_MAP_PACKAGE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MAP_PACKAGE_PROOF"
 STOCK_PLACED_PICKUP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF"
 STOCK_MUSHROOM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MUSHROOM_PROOF"
 STOCK_LOCKPICK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LOCKPICK_PROOF"
@@ -5797,11 +5798,87 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
     return pawn, guest
 
 
+UNLISTED_MAP = "/Game/Classes/Maps/Maps_SafeZones/Shop_Default"
+ABSENT_MAP = "/Game/CoopFixture/AbsentMap"
+MAP_PREFLIGHT_COUNTER = "snapshot_responses_decoded"
+
+
+async def prove_guest_map_package(shared, client, identity):
+    assert client.dynamic_maps and UNLISTED_MAP not in client.allowed_maps
+    assert UNLISTED_MAP not in AUTHORED_MAPS | EXPANDED_MAPS
+    command = client.bridge.command
+    nonces = []
+    observed = {}
+
+    async def resolve(action, *arguments, **options):
+        if action != "native-map-package" or arguments != (UNLISTED_MAP, "register"):
+            return await command(action, *arguments, **options)
+        assert options.get("skip_if_busy") is True
+        nonce = client.map_package_check[1]
+        if not nonces:
+            nonces.append(nonce)
+        if nonce == nonces[0]:
+            reply = await command(action, ABSENT_MAP, "register", **options)
+            observed["absent"] = reply["ack"]["message"]
+            assert observed["absent"] == "map-package:missing"
+            return reply
+
+        if len(nonces) == 1:
+            nonces.append(nonce)
+            observed["before"] = client.transport.statistics()[MAP_PREFLIGHT_COUNTER]
+            # Let the guest retry after its command lane is briefly unavailable.
+            raise RuntimeError("Private test command lane busy")
+        observed["updates_while_pending"] = (
+            client.transport.statistics()[MAP_PREFLIGHT_COUNTER] - observed["before"])
+        if observed["updates_while_pending"] < 2:
+            raise RuntimeError("Private test command lane busy")
+        reply = await command(action, *arguments, **options)
+        observed["mounted"] = reply["ack"]["message"]
+        assert observed["mounted"] == "map-package:world"
+        return reply
+
+    with patch.object(client.bridge, "command", side_effect=resolve):
+        runtime.write_json(shared / "a-stock-map-package-ready.json", identity)
+        await message(shared / "b-stock-map-package-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    assert len(nonces) == 2 and UNLISTED_MAP in client.allowed_maps, (observed, nonces)
+    runtime.write_json(shared / "a-stock-map-package-proof.json", {**identity, **observed, "verified": True})
+
+
+async def prove_host_map_package(shared, engine, host, identity, character, checkpoint):
+    await message(shared / "a-stock-map-package-ready.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    bridge = engine.bridge
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    source = host.native_request_visit()
+    roles = host.roles()
+    assert UNLISTED_MAP not in host.allowed_maps
+    missing_here = await host.qualify_discovered_destination(bridge, ABSENT_MAP, roles)
+    assert missing_here == {"ok": False, "error": "destination_package_unavailable"}, missing_here
+    missing_for_guest = await host.qualify_discovered_destination(bridge, UNLISTED_MAP, roles)
+    assert missing_for_guest == {"ok": False, "error": "guest_destination_package_unavailable",
+                                 "characters": [character]}, missing_for_guest
+    assert UNLISTED_MAP not in host.allowed_maps
+    mounted = await host.qualify_discovered_destination(bridge, UNLISTED_MAP, roles)
+    assert mounted is None and UNLISTED_MAP in host.allowed_maps, mounted
+    assert host.map_preflight is None and host.native_request_visit() == source
+    assert checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == initial
+    runtime.write_json(shared / "b-stock-map-package-proof.json", {
+        **identity, "verified": True, "package": UNLISTED_MAP, "save_revision": revision,
+        "missing_here": missing_here, "missing_for_guest": missing_for_guest,
+    })
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
     identity = {**identity, "map": OBSERVATORY, "inventory": before}
     runtime.write_json(shared / "a-travel-0.json", identity)
+    if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_guest_map_package(shared, client, identity),
+                           name="map-package", area=OBSERVATORY, timeout=20)
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_guest_landing
@@ -6604,6 +6681,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_host_map_package(shared, engine, host, guest, character, checkpoint),
+                           name="map-package", area=OBSERVATORY, timeout=20)
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_party_proof_fixture import prove_host_landing
