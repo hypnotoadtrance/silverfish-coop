@@ -84,14 +84,37 @@ namespace
         return Value{property->AllocateAndInitializeValue(), {property}};
     }
 
-    struct Unroot
+    class StockFrame
     {
-        void operator()(U::UObject* object) const
+    public:
+        StockFrame() = default;
+        explicit StockFrame(U::UObject* object) : reference(object) {}
+        StockFrame(StockFrame&& other) noexcept : reference(std::exchange(other.reference, U::FWeakObjectPtr{})) {}
+        StockFrame& operator=(StockFrame&& other) noexcept
         {
-            if (live(object) && object->IsRootSet()) object->ClearRootSet();
+            if (this != &other)
+            {
+                reset();
+                reference = std::exchange(other.reference, U::FWeakObjectPtr{});
+            }
+            return *this;
         }
+        ~StockFrame() { reset(); }
+
+        U::UObject* get() const { return reference.Get(); }
+        explicit operator bool() const { return get() != nullptr; }
+
+        void reset()
+        {
+            // A world or game instance teardown can invalidate even a rooted stock snapshot.
+            if (U::IsInGameThreadRaw())
+                if (auto* object = reference.Get(); live(object) && object->IsRootSet()) object->ClearRootSet();
+            reference.Reset();
+        }
+
+    private:
+        U::FWeakObjectPtr reference;
     };
-    using StockFrame = std::unique_ptr<U::UObject, Unroot>;
 
     struct RenderBackup
     {
@@ -1156,6 +1179,7 @@ namespace
                 if (std::isfinite(mass) && mass >= 0)
                 {
                     transaction.settled = true;
+                    transaction.player_baseline.reset();
                     return {};
                 }
             }
