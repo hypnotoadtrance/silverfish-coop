@@ -98,6 +98,7 @@ namespace
         U::FWeakObjectPtr actor;
         std::optional<RestingPose> latest;
         Clock::time_point next_check{};
+        Clock::time_point impact_until{};
         unsigned retries{};
         bool clear_motion{};
     };
@@ -116,11 +117,6 @@ namespace
     } guest_host_grip;
     U::FWeakObjectPtr pending_host_grip;
     unsigned latest_guest_grip{};
-    struct GuestPropImpact
-    {
-        U::FWeakObjectPtr actor;
-        Clock::time_point expires{};
-    } guest_prop_impact;
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
     {
@@ -612,12 +608,16 @@ namespace silverfish::native_stock_prop_motion
         auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
         if (!live(world) || !live(viewer) || !root || prop_root(actor, world, false) != root ||
             !unheld_replica(viewer, actor, root) || !simulating(root)) return false;
+        // Give this body's local impact time before applying an older sleeping
+        // snapshot. Other bodies still receive their normal corrections.
+        const auto found = guest_placed.by_actor.find(actor);
+        const auto entry = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
+        if (entry && entry->actor.Get() == actor)
+            entry->impact_until = Clock::now() + std::chrono::milliseconds{250};
+        if (engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake")) == true) return true;
         constexpr auto bone = sizeof(U::FName);
         engine::Call wake{root, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
         if (!wake.param<U::FNameProperty>(STR("BoneName"), 0, bone) || wake.target->GetReturnProperty()) return false;
-        // Let the local stock body show the impulse before applying an older
-        // sleeping snapshot. Stock movement still carries the host's result.
-        guest_prop_impact = {actor, Clock::now() + std::chrono::milliseconds{250}};
         wake.copy_at(0, U::FName{});
         const U::FWeakObjectPtr body{root};
         wake.invoke(root);
@@ -755,9 +755,9 @@ namespace silverfish::native_stock_prop_motion
         {
             auto& entry = *work.bodies[i];
             auto* actor = entry.actor.Get();
-            if (guest_prop_impact.actor.Get() == actor && Clock::now() < guest_prop_impact.expires)
+            if (Clock::now() < entry.impact_until)
             {
-                entry.next_check = guest_prop_impact.expires;
+                entry.next_check = entry.impact_until;
                 continue;
             }
             const auto result = settle_placed_replica(world, viewer, actor, entry.clear_motion);
@@ -784,7 +784,6 @@ namespace silverfish::native_stock_prop_motion
         release_guest_host_grip();
         pending_host_grip.Reset();
         latest_guest_grip = 0;
-        guest_prop_impact = {};
         guest_rest_work = {};
         guest_placed = {};
     }

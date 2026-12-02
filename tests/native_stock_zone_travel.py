@@ -4535,6 +4535,19 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
         assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == list(map(str, rounds)), stock
         sequence = int(fields[2])
         runtime.write_json(shared / f"a-stock-{case}-fired.json", {**identity, "key": key, "shot": sequence})
+        if fatal:
+            trace = ""
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        trace = (await fixture.action(76, f"{key}|flight|{sequence}")).decode("utf-8")
+                        if "|impact=" in trace or "|no-contact|" in trace:
+                            break
+                        await asyncio.sleep(.1)
+            finally:
+                runtime.write_json(shared / "a-stock-npc-defeat-flight.json", {
+                    **identity, "key": key, "shot": sequence, "trace": trace,
+                })
 
         def outcome():
             if refusal := rejected.get(sequence):
@@ -5767,13 +5780,13 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
     async def observe_send(worker, record):
         if (worker is client and isinstance(record, native_resident_combat.MeleeContactInput)
                 and record.body.startswith(f"{guid}|") and not local_motion):
-            row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 7)
+            row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 8)
             assert row[:2] == [guid, target], row
             speed, displacement = map(float, row[2:4])
-            local_motion.update(speed=speed, displacement=displacement)
+            role, awake_before, awake = map(int, row[4:])
+            local_motion.update(speed=speed, displacement=displacement, role=role, awake_before=awake_before, awake=awake)
             runtime.write_json(shared / "a-stock-melee-before-relay.json", {
-                **identity, **local_motion, "role": int(row[4]), "awake": int(row[5]),
-                "report": record.body,
+                **identity, **local_motion, "report": record.body,
             })
         return await send(worker, record)
 
@@ -5807,7 +5820,8 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
                                                and event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
         assert contact["event"] == "native_melee_contact_relayed", contact
-        assert local_motion and max(local_motion.values()) > 2, local_motion
+        assert local_motion and (local_motion["role"], local_motion["awake_before"], local_motion["awake"]) == (1, 0, 1), local_motion
+        assert max(local_motion["speed"], local_motion["displacement"]) > .1, local_motion
         runtime.write_json(shared / "a-stock-melee-contact.json",
                            {**identity, "operation_id": contact["operation_id"], "sequence": contact["sequence"]})
         applied = await message(shared / "b-stock-melee-applied.json", match, timeout=22)

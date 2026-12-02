@@ -1587,6 +1587,7 @@ namespace
         std::deque<PendingImpact> impacts;
         std::deque<ShotRecord> records;
         std::optional<FixtureImpactWitness> fixture_impact;
+        std::pair<std::uint64_t, std::string> fixture_flight;
         U::FWeakObjectPtr fixture_defeat_target;
         Clock::time_point fixture_defeat_expires{};
     };
@@ -2087,6 +2088,12 @@ namespace
         auto* actor = live(component) ? U::Cast<U::AActor>(component->GetOuterPrivate()) : nullptr;
         const auto location = component_field ? read_stock_vector(field<U::FStructProperty>(type, STR("ImpactPoint")),
             hit->ContainerPtrToValuePtr<void>(arguments), STR("/Script/Engine.Vector_NetQuantize")).value_or(ShotVector{}) : ShotVector{};
+        auto& [flight_sequence, flight] = resident_shots.fixture_flight;
+        if (flight_sequence == sequence)
+            flight.append(std::format("|impact={}|component={}|point={:.2f},{:.2f},{:.2f}|reportable={}",
+                live(actor) ? RC::to_utf8_string(actor->GetPathName()) : "-",
+                live(component) ? RC::to_utf8_string(component->GetName()) : "-",
+                location[0], location[1], location[2], reportable));
         RC::Output::send<RC::LogLevel::Warning>(
             STR("[SilverfishCoopNative] Stock projectile fixture shot={} impact_actor={} component={} point=({},{},{}) reportable={}\n"),
             sequence, live(actor) ? actor->GetPathName() : STR("-"),
@@ -2322,6 +2329,10 @@ namespace
             const auto start = velocity ? static_cast<U::AActor*>(projectile)->K2_GetActorLocation() : U::FVector{};
             const auto& point = witness->intended_contact;
             const auto direction = velocity.value_or(ShotVector{});
+            if (resident_shots.fixture_flight.first == serial)
+                resident_shots.fixture_flight.second.append(
+                    std::format("|start={:.2f},{:.2f},{:.2f}|velocity={:.2f},{:.2f},{:.2f}",
+                        start.X(), start.Y(), start.Z(), direction[0], direction[1], direction[2]));
             RC::Output::send<RC::LogLevel::Warning>(
                 STR("[SilverfishCoopNative] Stock projectile fixture shot={} start=({},{},{}) target=({},{},{}) velocity=({},{},{})\n"),
                 serial, start.X(), start.Y(), start.Z(), point[0], point[1], point[2], direction[0], direction[1], direction[2]);
@@ -2665,9 +2676,14 @@ namespace silverfish::native_guest_primary_input
         if (auto& witness = current.fixture_impact; witness && (witness->saw_impact || now >= witness->expires))
         {
             if (!witness->saw_impact)
+            {
+                if (current.fixture_flight.first == witness->sequence)
+                    current.fixture_flight.second.append(std::format("|no-contact|projectile-live={}",
+                        live(witness->projectile.Get())));
                 RC::Output::send<RC::LogLevel::Warning>(
                     STR("[SilverfishCoopNative] Stock projectile fixture shot={} no CalcDmg callback projectile_live={}\n"),
                     witness->sequence, live(witness->projectile.Get()));
+            }
             witness.reset();
         }
         if (current.active && current.active->expires <= now) current.active.reset();
@@ -2702,6 +2718,13 @@ namespace silverfish::native_guest_primary_input
         resident_shots.fixture_defeat_target = target;
         resident_shots.fixture_defeat_expires = Clock::now() + flight_window;
         return true;
+    }
+
+    std::string read_projectile_fixture_flight(std::uint64_t sequence)
+    {
+        if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") || !current_resident_shooter() ||
+            !sequence || resident_shots.fixture_flight.first != sequence) return {};
+        return resident_shots.fixture_flight.second;
     }
 
     ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,
@@ -3008,6 +3031,8 @@ namespace silverfish::native_guest_primary_input
                 return {false, "native_resident_shot_fixture_stock_muzzle_readback", before};
             resident_shots.fixture_impact = FixtureImpactWitness{
                 {}, contact, previous_sequence + 1, Clock::now() + flight_window};
+            resident_shots.fixture_flight = {previous_sequence + 1,
+                std::format("target={:.2f},{:.2f},{:.2f}", contact[0], contact[1], contact[2])};
         }
         const auto release = [&] {
             if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())

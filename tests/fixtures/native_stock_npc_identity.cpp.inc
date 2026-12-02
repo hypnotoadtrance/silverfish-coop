@@ -215,6 +215,15 @@ namespace
             const auto key = payload.substr(0, separator), verb = payload.substr(separator + 1);
             const auto number = stock_identity_number(key);
             const auto contact = std::format("npc:{}", number);
+            if (request.action == 76 && role == Role::client && witness.key == key && verb.starts_with("flight|"))
+            {
+                const auto id = verb.substr(7);
+                std::uint64_t sequence{};
+                const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), sequence);
+                if (error != std::errc{} || end != id.data() + id.size())
+                    return "stock_npc_identity_shot_flight_identifier";
+                return silverfish::native_guest_primary_input::read_projectile_fixture_flight(sequence);
+            }
             if (verb.starts_with("buckshot-") && stock_buckshot_fixture_enabled())
             {
                 const bool host = role == Role::host;

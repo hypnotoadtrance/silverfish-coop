@@ -39,6 +39,7 @@ namespace
         std::optional<double> original_health, original_regen;
         Clock::time_point next_cleanup_selection{};
         int selected{-1};
+        int awake_before_tap{-1};
         std::size_t next_approach{};
         bool changed_aim{}, tapped{};
 
@@ -505,11 +506,12 @@ namespace
             if (!witness.tapped || !velocity) return "stock_melee_fixture_guest_motion_unavailable";
             auto* role = field<U::FByteProperty>(toolbox, STR("Role"));
             const auto awake = melee_calls::read_bool(mesh, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
-            return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}\t{}\t{}", melee_fixture_guid_text, label,
+            return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}\t{}\t{}\t{}", melee_fixture_guid_text, label,
                 std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]),
                 std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
                            (*center)[2] - witness.prop_origin[2]),
-                role ? static_cast<int>(role->GetPropertyValueInContainer(toolbox)) : -1, awake ? static_cast<int>(*awake) : -1);
+                role ? static_cast<int>(role->GetPropertyValueInContainer(toolbox)) : -1,
+                witness.awake_before_tap, awake ? static_cast<int>(*awake) : -1);
         }
         if (witness.tapped || witness.changed_aim || !held_matches())
             return "stock_melee_fixture_guest_tap_unavailable";
@@ -556,6 +558,11 @@ namespace
             if (witness.changed_aim) return "stock_melee_fixture_aim_restore_unverified";
             const auto actual = live(actor) ? RC::to_utf8_string(actor->GetPathName()) : "-";
             return std::format("stock-melee-guest-attempt\t{}\t{}\tblocked\t{}", melee_fixture_guid_text, label, actual);
+        }
+        if (!player)
+        {
+            const auto awake = melee_calls::read_bool(mesh, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
+            witness.awake_before_tap = awake ? static_cast<int>(*awake) : -1;
         }
         const bool started = melee_fixture::present_local_input(pawn, weapon, true, melee_fixture_guid_text);
         if (!started)
