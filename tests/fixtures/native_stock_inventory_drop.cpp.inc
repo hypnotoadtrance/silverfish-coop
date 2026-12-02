@@ -27,7 +27,7 @@ namespace
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
         if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
-        if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 1};
+        if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 0};
         if (name == "utility") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C"),
             STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight"), 0, 5};
         if (name == "head") return StockDropKind{false, STR("/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C"),
