@@ -4370,20 +4370,22 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
         76: ("stock-npc-identity-observed", 4, 15),
         77: ("stock-npc-identity-retired", 2, 10),
         78: ("stock-npc-identity-retired", 2, 10),
-        79: ("stock-npc-barter-staged", 8, 10),
+        79: ("stock-npc-barter-staged", 9, 10),
         80: ("stock-npc-barter-opened", 6, 10),
         81: ("stock-npc-barter-confirmed", 4, 12),
-        82: ("stock-npc-barter-host", 6, 10),
-        83: ("stock-npc-barter-guest", 6, 12),
+        82: ("stock-npc-barter-host", 8, 10),
+        83: ("stock-npc-barter-guest", 7, 12),
     }[action]
     if reputation_restore:
         tag, columns = "stock-npc-barter-reputation-restored", 2
+    if action == 79 and "|seed-player|" in key:
+        tag, columns = "stock-npc-barter-guest-seeded", 2
     if action == 83 and key.endswith("|close"):
         tag, columns, timeout = "stock-npc-barter-closed", 2, 8
     if action == 83 and key.endswith("|busy"):
         tag, columns, timeout = "stock-npc-barter-busy", 2, 8
     if action == 83 and key.endswith("|closed-settled"):
-        tag, columns = "stock-npc-barter-closed-settled", 4
+        tag, columns = "stock-npc-barter-closed-settled", 5
     row = None
     catalog_states = []
     try:
@@ -4411,10 +4413,16 @@ async def await_npc_fixture(fixture, action, key, *waiting, reputation_restore=F
 
 
 def npc_barter_receipt(row, source, expected_wallet):
-    _, guid, stock, acquired, quantity, wallet = row
+    _, guid, stock, acquired, quantity, wallet, kept, *sold = row
     assert guid == source and re.fullmatch(r"[A-F0-9]{32}", acquired) and acquired != source, row
-    assert [int(stock), int(quantity), int(wallet)] == [5, 3, expected_wallet], row
-    return {"source": guid, "stock": int(stock), "acquired": acquired, "quantity": int(quantity), "wallet": int(wallet)}
+    assert [int(stock), int(quantity), int(wallet), int(kept)] == [5, 3, expected_wallet, 7], row
+    receipt = {"source": guid, "stock": int(stock), "acquired": acquired, "quantity": int(quantity),
+               "wallet": int(wallet), "guest_kept": int(kept)}
+    if sold:
+        sold_guid, = sold
+        assert re.fullmatch(r"[A-F0-9]{32}", sold_guid) and sold_guid not in (guid, acquired), row
+        receipt["sold"] = sold_guid
+    return receipt
 
 
 def npc_barter_reputation(value):
@@ -4471,6 +4479,10 @@ async def prove_guest_npc_barter(shared, fixture, identity, key, client=None):
             staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
             source, before = staged["source"], staged["wallet"]
             arguments = f"{key}|{source}"
+            player_stack = staged["guest_source"]
+            seeded = await await_npc_fixture(fixture, 79, f"{key}|seed-player|{player_stack}",
+                                             "stock_npc_barter_waiting_stock_link")
+            assert seeded == ["stock-npc-barter-guest-seeded", player_stack], seeded
             opening_retries = ("stock_npc_barter_waiting_stock_link", "stock_npc_barter_waiting_approach",
                                "stock_npc_barter_waiting_reputation")
             refused = await await_npc_fixture(fixture, 80, arguments, *opening_retries)
@@ -4506,13 +4518,15 @@ async def prove_guest_npc_barter(shared, fixture, identity, key, client=None):
                 release.set()
                 await asyncio.wait_for(replayed.wait(), 6)
                 raw = await await_npc_fixture(fixture, 83, f"{key}|closed-settled", "stock_npc_barter_waiting_guest_commit")
-                label, acquired, quantity, wallet = raw
+                label, acquired, quantity, wallet, kept = raw
                 assert label == "stock-npc-barter-closed-settled"
-                observed = {**host["settlement"], "acquired": acquired, "quantity": int(quantity), "wallet": int(wallet)}
+                observed = {**host["settlement"], "acquired": acquired, "quantity": int(quantity),
+                            "wallet": int(wallet), "guest_kept": int(kept)}
             else:
                 raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
                                               "stock_npc_barter_waiting_guest_commit")
-                observed = npc_barter_receipt(raw, source, before - price)
+                observed = {**host["settlement"], **npc_barter_receipt(raw, source, before - price)}
+            assert host["settlement"]["sold"] != player_stack
             assert observed == host["settlement"], (observed, host)
             runtime.write_json(shared / "a-stock-npc-barter-settled.json", {
                 **identity, "key": key, "settlement": observed,
@@ -4558,12 +4572,14 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
     try:
         async with asyncio.timeout(45):
             staged = await await_npc_fixture(fixture, 79, key, "stock_npc_barter_waiting_stock_link")
-            _, source, cash, x, y, z, old_rep, staged_rep = staged
+            _, source, cash, x, y, z, old_rep, staged_rep, player_stack = staged
             assert re.fullmatch(r"[A-F0-9]{32}", source) and int(cash) >= 6000, staged
+            assert re.fullmatch(r"[A-F0-9]{32}", player_stack) and player_stack != source, staged
             assert npc_barter_reputation(staged_rep) == 1100, staged
             staging = {
                 **identity, "key": key, "source": source, "wallet": int(cash), "approach": [float(x), float(y), float(z)],
                 "reputation_staged": npc_barter_reputation(staged_rep), "reputation_before": npc_barter_reputation(old_rep),
+                "guest_source": player_stack,
             }
             stock_menu = await await_npc_fixture(fixture, 80, f"{key}|{source}")
             runtime.write_json(shared / "b-stock-npc-barter-staged.json", staging)

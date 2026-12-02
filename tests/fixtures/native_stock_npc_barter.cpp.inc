@@ -16,6 +16,7 @@ namespace
     constexpr auto stock_npc_barter_asset = STR("/Game/Classes/Items/Item_Jewely.Item_Jewely");
     constexpr auto stock_npc_barter_popup = STR("/Game/Classes/GUI/New/Components/SplitStackPopup.SplitStackPopup_C");
     constexpr int barter_source_units = 8, barter_wanted_units = 3, barter_remainder = 5;
+    constexpr int barter_guest_gives = 1, barter_guest_remainder = barter_source_units - barter_guest_gives;
     // The stock 350-per-unit jewelry split can cost over 5,000 at a Loner trader's cash rate.
     constexpr int stock_barter_wallet_budget = 6000;
     constexpr std::uint8_t stock_barter_loner_faction = 7;
@@ -30,7 +31,7 @@ namespace
     struct StockBarterWitness
     {
         U::FWeakObjectPtr world, detached, controller, screen, reputation_save;
-        MerchantGuid source{};
+        MerchantGuid source{}, guest_source{};
         U::FString host_pack;
         int cash_before{}, price{};
         std::optional<int> reputation_before;
@@ -51,7 +52,7 @@ namespace
     };
 
     std::optional<StockBarterRow> stock_barter_row(const MerchantItems& items, U::UObject* owner, const U::TCHAR* name,
-                                                 std::optional<MerchantGuid> id = {})
+                                                 std::optional<MerchantGuid> id = {}, MerchantGuid excluded = {})
     {
         auto* property = items.array(owner, name);
         auto* type = find<U::UClass>(stock_npc_barter_item);
@@ -63,7 +64,7 @@ namespace
         {
             auto* row = entries.GetRawPtr(i);
             const auto found = items.identity(row);
-            if (id && *id != found) continue;
+            if ((id && *id != found) || found == excluded) continue;
             if (items.type(row) != type)
             {
                 if (id) return {};
@@ -99,9 +100,10 @@ namespace
         ~StockBarterParams() { item->DestroyValue_InContainer(data.data()); }
     };
 
-    std::optional<MerchantGuid> stock_barter_seed(U::UObject* trader, U::UClass* type, const MerchantItems& items)
+    std::optional<MerchantGuid> stock_barter_seed(U::UObject* trader, U::UClass* type, const MerchantItems& items,
+        U::UObject* owner, const U::TCHAR* name, std::optional<MerchantGuid> existing_id = {})
     {
-        auto* inventory = items.array(trader, STR("Inventory"));
+        auto* inventory = items.array(owner, name);
         auto* call = stock_merchant_method(trader, STR("GenerateItem"), 3, 0x60);
         auto* klass = field<U::FClassProperty>(call, STR("Class"));
         auto* count = field<U::FIntProperty>(call, STR("ItemStackSize"));
@@ -111,13 +113,15 @@ namespace
             !count || count->GetOffset_Internal() != 8 || !count->HasAnyPropertyFlags(U::CPF_Parm) ||
             !entry || entry->GetStruct().Get() != items.row || entry->GetOffset_Internal() != 0x10 ||
             entry->GetSize() != 0x50 || !entry->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm)) return {};
-        U::FScriptArrayHelper rows(inventory, inventory->ContainerPtrToValuePtr<void>(trader));
+        U::FScriptArrayHelper rows(inventory, inventory->ContainerPtrToValuePtr<void>(owner));
         if (rows.Num() < 0 || rows.Num() >= 120) return {};
         StockBarterParams args(entry);
         klass->SetObjectPropertyValue(args.data.data(), type);
         count->SetPropertyValueInContainer(args.data.data(), barter_source_units);
         trader->ProcessEvent(call, args.data.data());
         auto* item = entry->ContainerPtrToValuePtr<void>(args.data.data());
+        if (existing_id)
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(item), existing_id->data(), sizeof(*existing_id));
         const auto guid = items.identity(item);
         if (guid == MerchantGuid{} || items.type(item) != type ||
             items.rounds->GetPropertyValueInContainer(item) != barter_source_units) return {};
@@ -309,7 +313,7 @@ namespace
 
     struct StockNpcBarterMenu
     {
-        U::UObject *screen{}, *manager{}, *inventory{}, *offer{};
+        U::UObject *screen{}, *manager{}, *inventory{}, *offer{}, *backpack{}, *player_offer{};
 
         std::string_view bind(const Seat& seat, U::UObject* trader)
         {
@@ -322,6 +326,8 @@ namespace
             manager = object_field(screen, STR("ItemManager"));
             inventory = object_field(screen, STR("TraderInventoryPanel"));
             offer = object_field(screen, STR("TraderOfferPanel"));
+            backpack = object_field(screen, STR("BackpackPanel"));
+            player_offer = object_field(screen, STR("PlayerOfferPanel"));
             if (!exact(manager, stock_merchant_manager) || object_field(manager, STR("ParentScreen")) != screen)
                 return "stock_npc_barter_item_manager_unqualified";
             if (!exact(inventory, stock_merchant_backpack) || object_field(inventory, STR("ItemManager")) != manager ||
@@ -330,14 +336,21 @@ namespace
             if (!exact(offer, stock_merchant_backpack) || object_field(offer, STR("ItemManager")) != manager ||
                 object_field(offer, STR("Target")) != screen)
                 return "stock_npc_barter_offer_panel_unqualified";
+            if (!exact(backpack, stock_merchant_backpack) || object_field(backpack, STR("ItemManager")) != manager ||
+                !exact(player_offer, stock_merchant_backpack) || object_field(player_offer, STR("ItemManager")) != manager ||
+                object_field(player_offer, STR("Target")) != screen)
+                return "stock_npc_barter_player_panels_unqualified";
             return {};
         }
     };
 
     std::string_view stock_barter_select(const StockNpcBarterMenu& menu, const MerchantItems& items,
-                                        const MerchantGuid& source, U::UObject* trader)
+        const MerchantGuid& source, U::UObject* owner, bool selling)
     {
-        ObjectArray cards(menu.inventory, STR("Cards"));
+        auto* inventory_panel = selling ? menu.backpack : menu.inventory;
+        auto* offer_panel = selling ? menu.player_offer : menu.offer;
+        const int wanted_units = selling ? barter_guest_gives : barter_wanted_units;
+        ObjectArray cards(inventory_panel, STR("Cards"));
         if (cards.size() < 1 || cards.size() > 128) return "stock_npc_barter_cards_unavailable";
         U::UObject* card{};
         for (int index = 0; index < cards.size(); ++index)
@@ -345,7 +358,7 @@ namespace
             auto* candidate = cards.at(index);
             auto* item = field<U::FStructProperty>(candidate, STR("Item"));
             if (!exact(candidate, stock_merchant_card) || !item || item->GetStruct().Get() != items.row ||
-                object_field(candidate, STR("InventoryWidget")) != menu.inventory ||
+                object_field(candidate, STR("InventoryWidget")) != inventory_panel ||
                 object_field(candidate, STR("ItemManager")) != menu.manager)
                 return "stock_npc_barter_card_unqualified";
             const auto* row = item->ContainerPtrToValuePtr<void>(candidate);
@@ -367,7 +380,7 @@ namespace
         auto* held = field<U::FStructProperty>(menu.manager, STR("HeldItem"));
         if (!card || !input || input->GetOffset_Internal() || input->GetPropertyClass().Get() != card->GetClassPrivate() ||
             !split || !amount || amount->GetOffset_Internal() || !target || target->GetOffset_Internal() ||
-            !target->GetPropertyClass().Get() || !menu.offer->IsA(target->GetPropertyClass().Get()) ||
+            !target->GetPropertyClass().Get() || !offer_panel->IsA(target->GetPropertyClass().Get()) ||
             !index || index->GetOffset_Internal() != 8 || !held || held->GetStruct().Get() != items.row ||
             !bool_field(menu.manager, STR("HoldingItem"), false) ||
             !bool_field(menu.manager, STR("IsSplittingStack"), false)) return "stock_npc_barter_split_schema_unavailable";
@@ -383,19 +396,20 @@ namespace
         if (!exact(popup, stock_npc_barter_popup) || object_field(popup, STR("ItemCard")) != card ||
             !bool_field(menu.manager, STR("IsSplittingStack"), true) || !count || count->GetOffset_Internal() ||
             !selected) return "stock_npc_barter_split_popup_unavailable";
-        std::int32_t units = barter_wanted_units;
+        std::int32_t units = wanted_units;
         popup->ProcessEvent(set_count, &units);
         if (selected->GetPropertyValueInContainer(popup) != units) return "stock_npc_barter_split_count_unverified";
         menu.manager->ProcessEvent(finish, &units);
         const auto* item = held->ContainerPtrToValuePtr<void>(menu.manager);
         if (!bool_field(menu.manager, STR("HoldingItem"), true) || items.identity(item) == source ||
             items.rounds->GetPropertyValueInContainer(item) != units) return "stock_npc_barter_held_portion_unverified";
-        struct { U::UObject* panel; std::int32_t position; } arguments{menu.offer, -1};
+        struct { U::UObject* panel; std::int32_t position; } arguments{offer_panel, -1};
         menu.manager->ProcessEvent(insert, &arguments);
-        const auto remaining = stock_barter_row(items, trader, STR("Inventory"), source);
-        const auto offered = stock_barter_row(items, menu.screen, STR("TraderOffer"));
-        return bool_field(menu.manager, STR("HoldingItem"), false) && remaining && remaining->units == barter_remainder &&
-            offered && offered->units == barter_wanted_units && offered->id != source ? std::string_view{} :
+        const auto remaining = stock_barter_row(items, owner, selling ? STR("PlayerBackpack") : STR("Inventory"), source);
+        const auto offered = stock_barter_row(items, menu.screen, selling ? STR("PlayerOffer") : STR("TraderOffer"));
+        return bool_field(menu.manager, STR("HoldingItem"), false) && remaining &&
+            remaining->units == barter_source_units - wanted_units && offered && offered->units == wanted_units &&
+            offered->id != source ? std::string_view{} :
             "stock_npc_barter_staged_portion_unverified";
     }
 
@@ -501,18 +515,22 @@ namespace
         {
             MerchantItems items;
             if (!items.valid()) return "stock_npc_barter_save_unqualified";
-            const auto acquired = stock_barter_row(items, save, STR("PlayerBackpack"));
+            const auto acquired = stock_barter_row(items, save, STR("PlayerBackpack"), {}, witness.guest_source);
+            const auto kept = stock_barter_row(items, save, STR("PlayerBackpack"), witness.guest_source);
             const auto wallet = silverfish::resident_wallet::Wallet::read_balances(save);
             if (ObjectArray(controller, STR("MenuStack")).size() != 0)
                 return "stock_npc_barter_close_unowned_stack";
-            if (!witness.price || !acquired || acquired->units != barter_wanted_units ||
-                acquired->id == witness.source || !wallet || wallet->cash != witness.cash_before - witness.price)
+            if (!witness.price || !acquired || acquired->units != barter_wanted_units || !kept ||
+                kept->units != barter_guest_remainder || acquired->id == witness.source ||
+                !wallet || wallet->cash != witness.cash_before - witness.price)
                 return "stock_npc_barter_waiting_guest_commit";
-            return std::format("stock-npc-barter-closed-settled\t{}\t{}\t{}", stock_merchant_identity(acquired->id),
-                acquired->units, wallet->cash);
+            return std::format("stock-npc-barter-closed-settled\t{}\t{}\t{}\t{}", stock_merchant_identity(acquired->id),
+                acquired->units, wallet->cash, kept->units);
         }
 
-        const auto expected = argument.empty() ? std::optional<MerchantGuid>{} : stock_merchant_identity(argument);
+        constexpr std::string_view seed_player = "seed-player|";
+        const auto expected = stock_merchant_identity(argument.starts_with(seed_player) ?
+            argument.substr(seed_player.size()) : argument);
         auto* npc = npc_identity::resolve_resident_npc(world, key);
         auto* trader = object_field(npc, STR("BarterRef"));
         MerchantItems items;
@@ -523,6 +541,20 @@ namespace
             faction->GetPropertyValueInContainer(npc) != stock_barter_loner_faction)
             return "stock_npc_barter_unexpected_loner_faction";
 
+        if (role == Role::client && request.action == 79)
+        {
+            const auto bag = stock_barter_row(items, save, STR("PlayerBackpack"));
+            auto* type = load_fixture_item_class(stock_npc_barter_item, stock_npc_barter_asset);
+            if (!argument.starts_with(seed_player) || !expected || witness.guest_source != MerchantGuid{} || !bag || bag->units || !type ||
+                !silverfish::native_guest_item::inventory_bootstrap_ready(save) ||
+                ObjectArray(controller, STR("MenuStack")).size() != 0)
+                return "stock_npc_barter_guest_seed_context_unqualified";
+            const auto seeded = stock_barter_seed(trader, type, items, save, STR("PlayerBackpack"), expected);
+            if (seeded != expected) return "stock_npc_barter_guest_seed_unverified";
+            witness.guest_source = *seeded;
+            return "stock-npc-barter-guest-seeded\t" + stock_merchant_identity(*seeded);
+        }
+
         if (role == Role::host && (request.action == 79 || request.action == 82))
         {
             auto* remote = stock_merchant_remote(seat, {});
@@ -530,7 +562,7 @@ namespace
             silverfish::stock_wallet::Wallet wallet;
             if (!remote || !exact(detached, stock_merchant_save) || !wallet.bind(instance))
                 return "stock_npc_barter_host_state_unavailable";
-            const auto guest = stock_barter_row(items, detached, STR("PlayerBackpack"));
+            const auto guest = stock_barter_row(items, detached, STR("PlayerBackpack"), {}, witness.guest_source);
             const auto pack = stock_barter_pack(items, save);
             if (!guest || !pack) return "stock_npc_barter_host_pack_unavailable";
             if (request.action == 82)
@@ -539,11 +571,16 @@ namespace
                     !witness.reputation_staged || flags.read(stock_barter_loner_rep()) != stock_barter_approved_reputation)
                     return "stock_npc_barter_host_state_changed";
                 const auto stock = stock_barter_row(items, trader, STR("Inventory"), witness.source);
+                const auto kept = stock_barter_row(items, detached, STR("PlayerBackpack"), witness.guest_source);
+                const auto sold = stock_barter_row(items, trader, STR("Inventory"), {}, witness.source);
                 if (!stock || stock->units != barter_remainder || guest->units != barter_wanted_units ||
-                    guest->id == witness.source || wallet.amount(instance) >= witness.cash_before)
+                    !kept || kept->units != barter_guest_remainder || !sold || sold->units != barter_guest_gives ||
+                    sold->id == witness.guest_source || guest->id == witness.source ||
+                    wallet.amount(instance) >= witness.cash_before)
                     return "stock_npc_barter_waiting_host_commit";
-                return std::format("stock-npc-barter-host\t{}\t{}\t{}\t{}\t{}", stock_merchant_identity(witness.source),
-                    stock->units, stock_merchant_identity(guest->id), guest->units, wallet.amount(instance));
+                return std::format("stock-npc-barter-host\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    stock_merchant_identity(witness.source), stock->units, stock_merchant_identity(guest->id),
+                    guest->units, wallet.amount(instance), kept->units, stock_merchant_identity(sold->id));
             }
             auto* box = object_field(trader, STR("Box"));
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
@@ -554,8 +591,10 @@ namespace
             std::size_t next{};
             if (!stock_merchant_approach(seat, remote, static_cast<U::AActor*>(trader), *point, false, next))
                 return "stock_npc_barter_approach_unavailable";
-            const auto guid = stock_barter_seed(trader, item, items);
-            if (!guid) return "stock_npc_barter_seed_item_unverified";
+            const auto guid = stock_barter_seed(trader, item, items, trader, STR("Inventory"));
+            const auto guest_guid = stock_barter_seed(trader, item, items, detached, STR("PlayerBackpack"));
+            if (!guid || !guest_guid || guid == guest_guid) return "stock_npc_barter_seed_item_unverified";
+            witness.guest_source = *guest_guid;
             const int before = wallet.amount(instance);
             if (before < stock_barter_wallet_budget) wallet.change(instance, stock_barter_wallet_budget - before, false);
             const int cash = wallet.amount(instance);
@@ -575,16 +614,16 @@ namespace
             witness.host_pack = *pack;
             witness.cash_before = cash;
             const auto where = remote->K2_GetActorLocation();
-            return std::format("stock-npc-barter-staged\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\t{}", stock_merchant_identity(*guid),
+            return std::format("stock-npc-barter-staged\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\t{}\t{}", stock_merchant_identity(*guid),
                 cash, where.X(), where.Y(), where.Z(), stock_barter_rep_text(witness.reputation_before),
-                stock_barter_approved_reputation);
+                stock_barter_approved_reputation, stock_merchant_identity(*guest_guid));
         }
 
         if (!expected) return "stock_npc_barter_wrong_action";
         if (request.action == 80)
         {
             const bool hosting = role == Role::host;
-            const auto bag = stock_barter_row(items, save, STR("PlayerBackpack"));
+            const auto bag = stock_barter_row(items, save, STR("PlayerBackpack"), witness.guest_source);
             auto* box = object_field(trader, STR("Box"));
             auto* open = stock_merchant_method(trader, STR("SendInteractionToActor"), 2, 16);
             auto* player = field<U::FObjectProperty>(open, STR("Player"));
@@ -600,7 +639,7 @@ namespace
             const auto distance = std::hypot(where.X() - (*point)[0], where.Y() - (*point)[1], where.Z() - (*point)[2]);
             if (!std::isfinite(distance) || distance >= range->GetPropertyValueInContainer(pawn))
                 return "stock_npc_barter_waiting_approach";
-            if ((!hosting && (!bag || bag->units || witness.source != MerchantGuid{})) ||
+            if ((!hosting && (!bag || bag->units != barter_source_units || witness.source != MerchantGuid{})) ||
                 ObjectArray(controller, STR("MenuStack")).size() != 0 ||
                 !exact(box, STR("/Script/Engine.BoxComponent")) || !player || player->GetOffset_Internal() ||
                 !player->GetPropertyClass().Get() || !pawn->IsA(player->GetPropertyClass().Get()) ||
@@ -641,18 +680,21 @@ namespace
 
         if (request.action == 83)
         {
-            const auto guest = stock_barter_row(items, save, STR("PlayerBackpack"));
+            const auto guest = stock_barter_row(items, save, STR("PlayerBackpack"), {}, witness.guest_source);
+            const auto kept = stock_barter_row(items, save, STR("PlayerBackpack"), witness.guest_source);
             const auto offer = stock_barter_row(items, menu.screen, STR("TraderOffer"));
             if (!witness.price || !guest || guest->units != barter_wanted_units || guest->id == *expected ||
-                stock->units != barter_remainder || !offer || offer->units ||
+                !kept || kept->units != barter_guest_remainder || stock->units != barter_remainder || !offer || offer->units ||
                 wallet->cash != witness.cash_before - witness.price) return "stock_npc_barter_waiting_guest_commit";
-            return std::format("stock-npc-barter-guest\t{}\t{}\t{}\t{}\t{}", stock_merchant_identity(*expected),
-                stock->units, stock_merchant_identity(guest->id), guest->units, wallet->cash);
+            return std::format("stock-npc-barter-guest\t{}\t{}\t{}\t{}\t{}\t{}", stock_merchant_identity(*expected),
+                stock->units, stock_merchant_identity(guest->id), guest->units, wallet->cash, kept->units);
         }
 
         if (request.action != 81 || witness.price || stock->units != barter_source_units)
             return "stock_npc_barter_selection_unavailable";
-        if (const auto failure = stock_barter_select(menu, items, *expected, trader); !failure.empty())
+        if (const auto failure = stock_barter_select(menu, items, *expected, trader, false); !failure.empty())
+            return std::string{failure};
+        if (const auto failure = stock_barter_select(menu, items, witness.guest_source, save, true); !failure.empty())
             return std::string{failure};
         auto* offer = items.array(menu.screen, STR("TraderOffer"));
         auto* cash = field<U::FIntProperty>(menu.screen, STR("PlayerCashOffer"));
