@@ -206,6 +206,12 @@ def _still_current(client, menu, state):
     return _local_menu(client, row) == menu and row.state == state
 
 
+def _same_visit(client, menu):
+    return (client.stock_interaction_scope() == menu.screen.visit_key
+            and client.last_game.get("save_scope") == menu.save
+            and _character(client.invite.get("character_id")) == menu.character)
+
+
 async def _project(client, action, menu, *arguments, body=None):
     options = {} if body is None else {"catalog_body": body}
     return await client.bridge.command(action, *menu.bridge_fields, *arguments,
@@ -218,6 +224,7 @@ class GuestBarter:
     def __init__(self):
         self.menu = None
         self.task = None
+        self.exchange = None
         self.stock_id = None
         self.open_attempted = False
         self.confirmation = None
@@ -233,14 +240,28 @@ class GuestBarter:
                 await self.task
         self.__init__()
 
+    def mutation_pending(self, scope):
+        return self.exchange is not None and self.exchange.screen.visit_key == scope and not self.task.done()
+
+    async def flush_mutation(self, scope):
+        if self.mutation_pending(scope):
+            await asyncio.shield(self.task)
+
     async def sync(self, client, active, events=()):
         row = client.last_game.get(SESSION)
         menu = _local_menu(client, row) if active else None
         closed = menu is not None and any(event == ScreenState(menu.screen, "close") for event in events)
         if menu is not None and self.retired == menu:
             return
+        if self.exchange is not None and _same_visit(client, self.exchange):
+            if not self.task.done():
+                return
+            await self.task
+            self.exchange, self.task = None, None
         if menu != self.menu or closed:
+            wallet_after = self.wallet_after if self.menu is not None and _same_visit(client, self.menu) else 0.0
             await self.close()
+            self.wallet_after = wallet_after
             self.menu = None if closed else menu
             if closed:
                 self.retired = menu
@@ -263,6 +284,7 @@ class GuestBarter:
         elif (row.state == "confirming" and self.confirmation is not None
                 and self.confirmation.stock_id == self.stock_id and self.confirmation.sequence > self.handled):
             self.handled = self.confirmation.sequence
+            self.exchange = menu
             self.task = asyncio.create_task(self._run(client, self._exchange, menu, self.confirmation))
 
     def _repaint(self):
@@ -337,7 +359,7 @@ class GuestBarter:
                            confirmation.receive, confirmation.cash))
         body = None
         refusal = None
-        while _still_current(client, menu, "confirming"):
+        while _same_visit(client, menu):
             if body is None and refusal is None:
                 try:
                     report = await _proof(client, host.EXCHANGE, menu, operation, target)
@@ -353,7 +375,8 @@ class GuestBarter:
                     body = _exchange_body(report, confirmation, operation)
                     self.wallet_after = time.monotonic()
 
-            if not _still_current(client, menu, "confirming"):
+            showing = _still_current(client, menu, "confirming")
+            if not _same_visit(client, menu) or (refusal is not None and not showing):
                 return
             fields = (str(confirmation.sequence),)
             try:
@@ -364,6 +387,8 @@ class GuestBarter:
                     action = BUSY if refusal == stock.HOST_TRADING else REFUSE
                     reply = await _project(client, action, menu, *fields)
             except (OSError, RuntimeError, ValueError):
+                if refusal is None and _still_current(client, menu, "opening"):
+                    return
                 await asyncio.sleep(.25)
                 continue
             if reply["status"] == "accepted":
@@ -372,4 +397,7 @@ class GuestBarter:
                 return
             if reply["reason"] == "barter_view_refusal_close_pending" and refusal is not None:
                 return
+            if refusal is None and reply["reason"] == "barter_view_exchange_scope_unavailable":
+                await asyncio.sleep(.25)
+                continue
             raise host.BarterReplyError(reply["reason"])

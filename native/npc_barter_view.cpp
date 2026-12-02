@@ -148,7 +148,19 @@ namespace
         std::string row;
     };
 
+    struct ClosedExchange
+    {
+        Room room;
+        std::string identity;
+        std::uint64_t opened;
+        Guid stock_id;
+        Draft draft;
+        StockFrame player_baseline;
+        bool settled{};
+    };
+
     std::optional<Screen> screen;
+    std::optional<ClosedExchange> closed_exchange;
     U::FWeakObjectPtr retired_menu;
     std::deque<Event> events;
     std::uint64_t sequence{};
@@ -914,7 +926,8 @@ namespace
     }
 
     bool stage_transfer(const ItemLayout& layout, U::FStructProperty* row_property, U::UObject* save,
-        U::FScriptArrayHelper& rows, const catalog_api::NpcBarterTransfer& transfer, bool from_player)
+        U::FScriptArrayHelper& rows, const catalog_api::NpcBarterTransfer& transfer, bool from_player,
+        const std::map<Guid, ItemLayout::Amount>* restored)
     {
         const auto& guid = from_player ? transfer.source_guid : transfer.transferred_guid;
         const bool partial = transfer.units < transfer.source_units;
@@ -926,7 +939,19 @@ namespace
             index = slot;
         }
         if (equipped(layout, save, guid)) return false;
-        if (from_player && !partial) return index == -1 && transfer.guest_row.empty();
+        if (from_player && restored)
+        {
+            const auto original = restored->find(guid);
+            if (index < 0 || original == restored->end() ||
+                !layout.identical(row_property, rows.GetRawPtr(index), original->second.row)) return false;
+        }
+        if (from_player && !partial)
+        {
+            if (!transfer.guest_row.empty()) return false;
+            if (!restored) return index == -1;
+            rows.RemoveValues(index, 1);
+            return true;
+        }
         if (from_player ? index < 0 : index != -1 || rows.Num() >= static_cast<int>(max_backpack)) return false;
         const int ammunition = from_player ? transfer.source_units - transfer.units :
             partial ? transfer.units : transfer.source_ammo;
@@ -936,6 +961,36 @@ namespace
         auto* target = rows.GetRawPtr(from_player ? index : rows.AddValue());
         row_property->CopyCompleteValue(target, typed.get());
         return layout.identical(row_property, target, typed.get());
+    }
+
+    bool valid_settlement(const Draft& draft, const catalog_api::NpcBarterResult& outcome)
+    {
+        return outcome.exchanged && outcome.wallet_after >= 0 &&
+            static_cast<std::int64_t>(outcome.wallet_after) + draft.cash == outcome.wallet_before &&
+            outcome.transfers.size() == draft.give.size() + draft.receive.size();
+    }
+
+    bool stage_exchange(const Draft& draft, const catalog_api::NpcBarterResult& outcome, const ItemLayout& layout,
+        U::FArrayProperty* backpack, U::UObject* save, void* proposal,
+        const std::map<Guid, ItemLayout::Amount>* restored = nullptr)
+    {
+        U::FScriptArrayHelper staged(backpack, proposal);
+        auto* row_property = layout.row(backpack);
+        std::set<Guid> seen, delivered;
+        for (const auto& transfer : outcome.transfers)
+        {
+            const bool from_player = transfer.direction == catalog_api::NpcBarterDirection::from_guest;
+            const auto& chosen = from_player ? draft.give : draft.receive;
+            const auto item = std::ranges::find(chosen, transfer.source_guid, &Selected::guid);
+            if (item == chosen.end() || transfer.item_class != item->item_class || transfer.units != item->taken ||
+                transfer.source_units != item->before || transfer.source_ammo != item->ammo ||
+                transfer.transferred_guid == Guid{} || !seen.insert(transfer.source_guid).second ||
+                !delivered.insert(transfer.transferred_guid).second ||
+                (transfer.transferred_guid == transfer.source_guid) != (item->taken == item->before) ||
+                !stage_transfer(layout, row_property, save, staged, transfer, from_player, restored))
+                return false;
+        }
+        return true;
     }
 
     bool dismiss_confirmation(const Screen& current)
@@ -958,9 +1013,7 @@ namespace
     std::string_view settle(Screen& current, const catalog_api::NpcBarterResult& outcome)
     {
         const auto& draft = *current.pending;
-        if (!outcome.exchanged || outcome.wallet_after < 0 ||
-            static_cast<std::int64_t>(outcome.wallet_after) + draft.cash != outcome.wallet_before ||
-            outcome.transfers.size() != draft.give.size() + draft.receive.size()) return "barter_view_exchange_receipt_invalid";
+        if (!valid_settlement(draft, outcome)) return "barter_view_exchange_receipt_invalid";
         auto* world = static_cast<U::UWorld*>(current.room.world.Get());
         auto* widget = current.widget.Get();
         auto* save = current.room.save.Get();
@@ -1009,22 +1062,8 @@ namespace
         backpack->CopyCompleteValue(proposal.get(), bag);
         give->CopyCompleteValue(give_before.get(), player_offer);
         receive->CopyCompleteValue(receive_before.get(), trader_offer);
-        U::FScriptArrayHelper staged(backpack, proposal.get());
-        auto* row_property = layout.row(backpack);
-        std::set<Guid> seen, delivered;
-        for (const auto& transfer : outcome.transfers)
-        {
-            const bool from_player = transfer.direction == catalog_api::NpcBarterDirection::from_guest;
-            const auto& chosen = from_player ? draft.give : draft.receive;
-            const auto item = std::ranges::find(chosen, transfer.source_guid, &Selected::guid);
-            if (item == chosen.end() || transfer.item_class != item->item_class || transfer.units != item->taken ||
-                transfer.source_units != item->before || transfer.source_ammo != item->ammo ||
-                transfer.transferred_guid == Guid{} || !seen.insert(transfer.source_guid).second ||
-                !delivered.insert(transfer.transferred_guid).second ||
-                (transfer.transferred_guid == transfer.source_guid) != (item->taken == item->before) ||
-                !stage_transfer(layout, row_property, save, staged, transfer, from_player))
-                return "barter_view_exchange_item_unverified";
-        }
+        if (!stage_exchange(draft, outcome, layout, backpack, save, proposal.get()))
+            return "barter_view_exchange_item_unverified";
         if (!live_scope() || !backpack->Identical(bag, bag_before.get()) || !give->Identical(player_offer, give_before.get()) ||
             !receive->Identical(trader_offer, receive_before.get()) || cash->GetPropertyValueInContainer(widget) != draft.cash)
             return "barter_view_exchange_draft_changed";
@@ -1074,7 +1113,64 @@ namespace
         return "mutation_unverified_barter_view_exchange";
     }
 
-    bool release()
+    std::string_view settle_closed(U::UWorld* world, ClosedExchange& transaction, const catalog_api::NpcBarterResult& outcome)
+    {
+        const auto& room = transaction.room;
+        auto* pawn = room.pawn.Get();
+        auto* save = room.save.Get();
+        auto* instance = room.instance.Get();
+        if (!live(pawn) || !live(save) || !live(instance)) return "barter_view_exchange_scope_unavailable";
+        const auto live_scope = [&] {
+            return room.world.Get() == world && room.pawn.Get() == pawn && room.save.Get() == save &&
+                room.instance.Get() == instance && object_field(pawn, STR("Save")) == save &&
+                guest::ordinary_visit_matches(world, room.session, room.visit, room.map, room.scope);
+        };
+        if (!live_scope()) return "barter_view_exchange_scope_unavailable";
+        if (transaction.settled) return {};
+        if (!valid_settlement(transaction.draft, outcome)) return "barter_view_exchange_receipt_invalid";
+
+        ItemLayout layout;
+        auto* backpack = member<U::FArrayProperty>(save, STR("PlayerBackpack"));
+        auto* carry = widget_method(instance, STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Calc_CarryWeight"));
+        auto* weight = member<U::FDoubleProperty>(pawn, STR("Inventory_CarryWeight"));
+        if (!layout.bind() || !layout.row(backpack) || !carry || !weight) return "barter_view_exchange_stock_unavailable";
+        const auto original = layout.amounts(transaction.player_baseline.get(), STR("PlayerBackpack"), max_backpack, true);
+        if (!original) return "barter_view_exchange_draft_changed";
+        auto* bag = backpack->ContainerPtrToValuePtr<void>(save);
+        const auto before = allocate(backpack);
+        const auto proposal = allocate(backpack);
+        if (!before || !proposal) return "barter_view_exchange_storage_unavailable";
+        backpack->CopyCompleteValue(before.get(), bag);
+        backpack->CopyCompleteValue(proposal.get(), bag);
+        // Stock CloseMenu returned the offered rows. Debit only those exact rows.
+        if (!stage_exchange(transaction.draft, outcome, layout, backpack, save, proposal.get(), &*original))
+            return "barter_view_exchange_item_unverified";
+        if (!live_scope() || !backpack->Identical(bag, before.get())) return "barter_view_exchange_draft_changed";
+        backpack->CopyCompleteValue(bag, proposal.get());
+        try
+        {
+            instance->ProcessEvent(carry, nullptr);
+            if (live_scope() && backpack->Identical(bag, proposal.get()))
+            {
+                const auto mass = weight->GetPropertyValueInContainer(pawn);
+                if (std::isfinite(mass) && mass >= 0)
+                {
+                    transaction.settled = true;
+                    return {};
+                }
+            }
+        }
+        catch (const std::exception&) {}
+        if (live_scope() && backpack->Identical(bag, proposal.get()))
+        {
+            backpack->CopyCompleteValue(bag, before.get());
+            instance->ProcessEvent(carry, nullptr);
+            if (live_scope() && backpack->Identical(bag, before.get())) return "barter_view_exchange_rolled_back";
+        }
+        return "mutation_unverified_barter_view_exchange";
+    }
+
+    bool release(bool retain_exchange = true)
     {
         if (!screen) return true;
         auto previous = std::move(*screen);
@@ -1107,6 +1203,10 @@ namespace
         bool restored{};
         try { restored = restore_catalog(previous); }
         catch (const std::exception&) {}
+        if (retain_exchange && previous.pending && previous.player_baseline &&
+            Clock::now() < previous.pending->expires)
+            closed_exchange.emplace(ClosedExchange{previous.room, previous.identity, previous.sequence,
+                previous.stock_id, std::move(*previous.pending), std::move(previous.player_baseline)});
         if (previous.hidden && same_widget(previous)) set_visibility(widget, previous.opacity, previous.enabled);
         if (previous.announced)
         {
@@ -1128,6 +1228,9 @@ namespace
 
     void observe_menu(const silverfish::session_observation::Snapshot& snapshot)
     {
+        if (closed_exchange && (closed_exchange->room.world.Get() != snapshot.world ||
+                                Clock::now() >= closed_exchange->draft.expires))
+            closed_exchange.reset();
         const auto admitted = snapshot.pawns.empty() || !live(snapshot.server_connection)
             ? std::nullopt : guest::ordinary_visit(snapshot);
         if (!admitted || !live(admitted->save) || !safe_field(admitted->map) ||
@@ -1137,6 +1240,8 @@ namespace
             release();
             return;
         }
+        if (closed_exchange && !lease_matches(closed_exchange->room, snapshot, *admitted))
+            closed_exchange.reset();
 
         auto stack = menus(snapshot.controller, screen ? screen->widget.Get() : nullptr);
         if (screen)
@@ -1226,9 +1331,15 @@ namespace silverfish::native_npc_barter_view
         std::string_view stock_id, const borough_barter::NpcBarterResult& result)
     {
         constexpr auto wrong_scope = "barter_view_exchange_scope_unavailable";
-        if (!confirmation || !matches(world, session, visit, scope, opened, owner)) return wrong_scope;
+        if (!confirmation || !U::IsInGameThreadRaw()) return wrong_scope;
         try
         {
+            if (closed_exchange && closed_exchange->room.session == session && closed_exchange->room.visit == visit &&
+                closed_exchange->room.scope == scope && closed_exchange->opened == opened &&
+                closed_exchange->identity == owner && closed_exchange->draft.sequence == confirmation &&
+                Clock::now() < closed_exchange->draft.expires && guid_text(closed_exchange->stock_id) == stock_id)
+                return settle_closed(world, *closed_exchange, result);
+            if (!matches(world, session, visit, scope, opened, owner)) return wrong_scope;
             if (guid_text(screen->stock_id) != stock_id || !linked_menu(*screen, world)) return wrong_scope;
             if (screen->settled == confirmation) return {};
             if (!screen->pending || screen->pending->sequence != confirmation ||
@@ -1249,7 +1360,7 @@ namespace silverfish::native_npc_barter_view
         const auto area = screen->room.map;
         try
         {
-            const bool closed = release();
+            const bool closed = release(false);
             if (busy && guest::ordinary_visit_matches(world, session, visit, area, scope) &&
                 !stock_alert::show(pawn.Get(), STR("This trader is busy with another player.")))
                 return "barter_view_busy_alert_unavailable";
@@ -1303,6 +1414,7 @@ namespace silverfish::native_npc_barter_view
     void clear_ordinary(U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw() || (world && screen && screen->room.world.Get() != world)) return;
-        release();
+        release(false);
+        if (!world || (closed_exchange && closed_exchange->room.world.Get() == world)) closed_exchange.reset();
     }
 }

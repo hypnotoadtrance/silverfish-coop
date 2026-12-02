@@ -4435,10 +4435,35 @@ async def restore_npc_barter_reputation(fixture, key):
     return tag, npc_barter_reputation(value)
 
 
-async def prove_guest_npc_barter(shared, fixture, identity, key):
+async def prove_guest_npc_barter(shared, fixture, identity, key, client=None):
+    from . import native_resident_barter, native_resident_barter_guest
+
     match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
     opening = None
     failure = None
+    received, release, replayed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    gameplay_action = client.gameplay_action if client is not None else None
+    bridge_command = client.bridge.command if client is not None else None
+    first_settlement = None
+
+    async def hold_exchange(action, *arguments, **options):
+        result = await gameplay_action(action, *arguments, **options)
+        if action == native_resident_barter.EXCHANGE and not received.is_set():
+            received.set()
+            await release.wait()
+        return result
+
+    async def drop_first_settlement_ack(action, *arguments, **options):
+        nonlocal first_settlement
+        result = await bridge_command(action, *arguments, **options)
+        if action == native_resident_barter_guest.SETTLE and result["status"] == "accepted":
+            if first_settlement is None:
+                first_settlement = arguments
+                raise TimeoutError("stock barter fixture lost the local settlement acknowledgement")
+            assert arguments == first_settlement
+            replayed.set()
+        return result
+
     try:
         async with asyncio.timeout(45):
             staged = await message(shared / "b-stock-npc-barter-staged.json", match, timeout=10)
@@ -4461,6 +4486,9 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
                 "reputation_save": owned_save, "stock_disposition": int(relation), "stock_screen": screen,
             }
             runtime.write_json(shared / "a-stock-npc-barter-opened.json", opening)
+            if client is not None:
+                client.gameplay_action = hold_exchange
+                client.bridge.command = drop_first_settlement_ack
             confirmed = await await_npc_fixture(fixture, 81, arguments, "stock_npc_barter_waiting_catalog")
             price = int(confirmed[3])
             assert confirmed[1] == source and int(confirmed[2]) == before and 0 < price <= before, confirmed
@@ -4468,9 +4496,21 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
                 **identity, "key": key, "source": source, "price": price,
             })
             host = await message(shared / "b-stock-npc-barter-settled.json", match, timeout=12)
-            raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
-                                          "stock_npc_barter_waiting_guest_commit")
-            observed = npc_barter_receipt(raw, source, before - price)
+            if client is not None:
+                await asyncio.wait_for(received.wait(), 5)
+                assert (await await_npc_fixture(fixture, 83, f"{key}|close"))[1] == "closed"
+                await wait_for(lambda: not client.last_game.get(native_resident_barter_guest.SESSION),
+                               "the stock barter window to close while its exchange reply waits", timeout=4)
+                release.set()
+                await asyncio.wait_for(replayed.wait(), 6)
+                raw = await await_npc_fixture(fixture, 83, f"{key}|closed-settled", "stock_npc_barter_waiting_guest_commit")
+                label, acquired, quantity, wallet = raw
+                assert label == "stock-npc-barter-closed-settled"
+                observed = {**host["settlement"], "acquired": acquired, "quantity": int(quantity), "wallet": int(wallet)}
+            else:
+                raw = await await_npc_fixture(fixture, 83, arguments, "stock_npc_barter_waiting_catalog",
+                                              "stock_npc_barter_waiting_guest_commit")
+                observed = npc_barter_receipt(raw, source, before - price)
             assert observed == host["settlement"], (observed, host)
             runtime.write_json(shared / "a-stock-npc-barter-settled.json", {
                 **identity, "key": key, "settlement": observed,
@@ -4479,6 +4519,10 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
         failure = error
         raise
     finally:
+        release.set()
+        if client is not None:
+            client.gameplay_action = gameplay_action
+            client.bridge.command = bridge_command
         try:
             closed = await await_npc_fixture(fixture, 83, f"{key}|close")
             assert closed[1] in {"closed", "already-closed", "no-screen"}, closed
@@ -4500,7 +4544,8 @@ async def prove_guest_npc_barter(shared, fixture, identity, key):
     assert npc_barter_reputation(raw[1]) == original, raw
     runtime.write_json(shared / "a-stock-npc-barter-proof.json", {
         **opening, "verified": True, "price": price, "settlement": observed, "busy_alert": alert,
-        "reputation_restored": original,
+        "reputation_restored": original, "closed_before_exchange_reply": client is not None,
+        "closed_settlement_replayed": replayed.is_set(),
     })
 
 
@@ -4744,7 +4789,7 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *
     })
 
 
-async def prove_guest_npc_identity(shared, fixture, identity, client=None):
+async def prove_guest_npc_identity(shared, fixture, identity, client=None, *, barter_client=None):
     match = lambda row: quick_slot_match(identity, row)
     ready = await message(shared / "b-stock-npc-identity-ready.json", match, timeout=18)
     key = ready["key"]
@@ -4755,7 +4800,7 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
     if os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, identity, "a", prove_guest_npc_barter(shared, fixture, identity, key),
+        await run_optional(shared, identity, "a", prove_guest_npc_barter(shared, fixture, identity, key, barter_client),
                            name="npc-barter", area=OBSERVATORY)
     if client is not None:
         from ._native_stock_door_live_fixture import run_optional
@@ -5627,7 +5672,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity),
+        await run_optional(shared, identity, "a", prove_guest_npc_identity(shared, fixture, identity, barter_client=client),
                            name="npc-identity", area=OBSERVATORY)
     if os.environ.get(STOCK_STASH_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional

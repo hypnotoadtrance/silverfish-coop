@@ -195,6 +195,51 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.bridge.command.await_args.args,
                          (guest.REFUSE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4"))
 
+    async def test_closed_trade_settles_before_departure_without_repainting(self):
+        await self.open_view()
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_reply(*args):
+            entered.set()
+            await release.wait()
+            return await self.respond(*args)
+
+        self.client.gameplay_action.side_effect = hold_reply
+        await self.confirmation()
+        await asyncio.wait_for(entered.wait(), 1)
+        del self.client.last_game[guest.SESSION]
+        await self.view.sync(self.client, True)
+        scope = self.client.stock_interaction_scope()
+        self.assertTrue(self.view.mutation_pending(scope))
+        departure = asyncio.create_task(self.view.flush_mutation(scope))
+        await asyncio.sleep(0)
+        self.assertFalse(departure.done())
+        release.set()
+        await asyncio.wait_for(departure, 1)
+        self.assertEqual(self.client.bridge.command.await_args.args,
+                         (guest.SETTLE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4", STOCK))
+        await self.view.sync(self.client, True)
+        self.assertIsNone(self.view.task)
+        self.client.gameplay_action.assert_awaited_once()
+        self.client.bridge.command.assert_awaited_once()
+
+    async def test_stale_trade_cannot_settle_in_a_new_visit(self):
+        await self.open_view()
+        entered = asyncio.Event()
+
+        async def hold_reply(*_args):
+            entered.set()
+            await asyncio.Future()
+
+        self.client.gameplay_action.side_effect = hold_reply
+        await self.confirmation()
+        await asyncio.wait_for(entered.wait(), 1)
+        task = self.view.task
+        self.client.stock_interaction_scope = lambda: (SESSION, "9" * 32, OBSERVATORY, PAWN)
+        await self.view.sync(self.client, True)
+        self.assertTrue(task.cancelled())
+        self.client.bridge.command.assert_not_awaited()
+
     async def test_local_settlement_reply_loss_repaints_from_current_native_status(self):
         await self.open_view()
 

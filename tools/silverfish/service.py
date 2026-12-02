@@ -7537,6 +7537,8 @@ class Client:
             await self.stock_inventory_job[2]
         if self.shop_view:
             await self.shop_view.flush_mutation(self, scope)
+        if self.resident_barter_view:
+            await self.resident_barter_view.flush_mutation(scope)
         if self.wire_board and scope and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
             await self.wire_board.poll_guest(self, active=True)
             await self.wire_board.flush_mutation(scope)
@@ -8500,6 +8502,7 @@ class Client:
                 or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
                 or self.cooked_meals.pending or self.stock_inventory_job is not None
                 or self.shop_view and self.shop_view.mutation_pending(self, visit)
+                or self.resident_barter_view and self.resident_barter_view.mutation_pending(visit)
                 or self.wire_board and self.wire_board.mutation_pending(visit)):
             self.departure_ready = None
             return

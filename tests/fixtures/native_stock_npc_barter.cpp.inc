@@ -497,6 +497,20 @@ namespace
             return restored == argument.substr(9) ? "stock-npc-barter-reputation-restored\t" + restored :
                 "stock_npc_barter_waiting_reputation_restore";
         }
+        if (role == Role::client && request.action == 83 && argument == "closed-settled")
+        {
+            MerchantItems items;
+            if (!items.valid()) return "stock_npc_barter_save_unqualified";
+            const auto acquired = stock_barter_row(items, save, STR("PlayerBackpack"));
+            const auto wallet = silverfish::resident_wallet::Wallet::read_balances(save);
+            if (ObjectArray(controller, STR("MenuStack")).size() != 0)
+                return "stock_npc_barter_close_unowned_stack";
+            if (!witness.price || !acquired || acquired->units != barter_wanted_units ||
+                acquired->id == witness.source || !wallet || wallet->cash != witness.cash_before - witness.price)
+                return "stock_npc_barter_waiting_guest_commit";
+            return std::format("stock-npc-barter-closed-settled\t{}\t{}\t{}", stock_merchant_identity(acquired->id),
+                acquired->units, wallet->cash);
+        }
 
         const auto expected = argument.empty() ? std::optional<MerchantGuid>{} : stock_merchant_identity(argument);
         auto* npc = npc_identity::resolve_resident_npc(world, key);
