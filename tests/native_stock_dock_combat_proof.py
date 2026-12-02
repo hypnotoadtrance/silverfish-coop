@@ -5,6 +5,7 @@ import math
 import os
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 import uuid
 
 from tools.silverfish import (
@@ -13,6 +14,7 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
+from tools.silverfish.guest_weapon_profiles import FIREARMS
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -27,6 +29,8 @@ WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 WAREHOUSE_CIRCUIT = f"CircutBox_BP_C {DOCK}.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1"
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
+RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
+RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50")
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
@@ -1044,6 +1048,123 @@ async def bottle_impact(shared, fixture, identity, kind, *, host=False):
            pools=final[3], rendered=rendered)
 
 
+def reload_family(family):
+    return next(weapon for weapon in FIREARMS if weapon.kind == family)
+
+
+def reload_family_seed(raw, family):
+    tag, weapon_path, ammunition, magazine, reserve, reserve_guid = raw.decode("ascii").split("\t")
+    model = reload_family(family)
+    assert tag == "stock-dock-reload-family-seeded" and weapon_path == model.path, raw
+    assert ammunition == model.magazine.ammo.item_path, raw
+    return {"weapon": weapon_path, "ammunition": ammunition, "magazine": int(magazine), "reserve": int(reserve),
+            "reserve_guid": reserve_guid}
+
+
+async def guest_reload_family(shared, fixture, client, identity, family):
+    from ._native_stock_zone_travel_fixture import RELOAD_ROUNDS, guest_reload_row
+
+    baseline = fingerprint(client.bridge.process.profile)
+    prefix = f"stock-dock-reload-{family}"
+    staged = await witness(shared, f"b-{prefix}-seed", identity)
+    guid = staged["guid"]
+
+    async def action(verb, *, retry=()):
+        return await fixture_reply(fixture, 194, f"reload-family-{verb}|{family}|{guid}", retry=retry)
+
+    expected = reload_family_seed(await action("seed"), family)
+    assert expected == staged["source"], (expected, staged)
+    assert await action("hold") == b"stock-dock-reload-family-selected"
+    try:
+        assert await action("read", retry=(b"dock_reload_family_waiting_",)) == (
+            f"stock-dock-reload-family-held\t{expected['magazine']}".encode("ascii"))
+        intercepted, send = asyncio.Event(), asyncio.Event()
+        request = client.transport.request
+        held = {}
+        since = time.time()
+
+        async def hold(report, *args, **kwargs):
+            if (report.get("action") == native_resident_combat.RELOAD and not held
+                    and report["target"].split("@", 3)[-1].startswith(f"{guid}|")):
+                held.update(report)
+                intercepted.set()
+                await send.wait()
+            return await request(report, *args, **kwargs)
+
+        try:
+            with patch.object(client.transport, "request", hold):
+                pressed = await action("press", retry=(b"dock_reload_family_waiting_stock_readiness",))
+                assert pressed.startswith(b"stock-dock-reload-family-input\t1\t"), pressed
+                try:
+                    async with asyncio.timeout(9):
+                        await intercepted.wait()
+                except TimeoutError as error:
+                    fallback = next((event.get("native_guest_weapon") for event in worker_events(client.control, since=since)
+                                     if event.get("event") == "native_guest_reload_input"
+                                     and event.get("native_guest_weapon", {}).get("guid") == guid), None)
+                    raise AssertionError(f"{pressed!r} produced no local reload report. Host-backed reload: {fallback!r}") from error
+                session, visit, sequence, body = held["target"].split("@", 3)
+                assert (session, visit) == (identity["session"], identity["visit"])
+                weapon, ammo, before, after, reserve_before, reserve_after, stacks = native_resident_combat.parse_body(
+                    native_resident_combat.RELOAD, body, int(sequence))
+                capacity = reload_family(family).magazine.capacity
+                assert (weapon, ammo, before, after) == (guid, expected["ammunition"], expected["magazine"], capacity), body
+                remaining = expected["reserve"] - (after - before)
+                assert reserve_before - reserve_after == after - before
+                assert stacks == f"{expected['reserve_guid']},{expected['reserve']},{remaining}", body
+                loaded = await guest_reload_row(fixture, guid)
+                spare = await guest_reload_row(fixture, expected["reserve_guid"])
+                assert (int(RELOAD_ROUNDS.search(loaded[1])[1]), int(RELOAD_ROUNDS.search(spare[1])[1])) == (after, remaining)
+                record(shared, f"a-{prefix}-local", identity, magazine=after, reserve=remaining, report=body)
+                await witness(shared, f"b-{prefix}-before-relay", identity)
+        finally:
+            send.set()
+        reply = await client.gameplay_action(native_resident_combat.RELOAD, held["operation_id"], held["target"])
+        result = reply[native_resident_combat.ReloadInput.result_key]
+        assert result["reload"] == body and result["sequence"] == int(sequence), result
+        record(shared, f"a-{prefix}-applied", identity, receipt=result)
+        await witness(shared, f"b-{prefix}-applied", identity)
+    finally:
+        assert await action("restore") == b"stock-dock-reload-family-selected"
+        assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
+    assert fingerprint(client.bridge.process.profile) == baseline
+
+
+async def host_reload_family(shared, fixture, engine, worker, identity, pawn, checkpoint, family):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    prefix = f"stock-dock-reload-{family}"
+    guid = uuid.uuid4().hex.upper()
+
+    async def action(verb, *, retry=()):
+        return await fixture_reply(fixture, 194, f"reload-family-{verb}|{family}|{guid}|{pawn}", retry=retry)
+
+    expected = reload_family_seed(await action("seed"), family)
+    record(shared, f"b-{prefix}-seed", identity, guid=guid, source=expected)
+
+    async def rounds():
+        raw = await action("state")
+        tag, magazine, reserve = raw.split(b"\t")
+        assert tag == b"stock-dock-reload-family-state", raw
+        return int(magazine), int(reserve)
+
+    try:
+        predicted = await witness(shared, f"a-{prefix}-local", identity, timeout=17)
+        assert await rounds() == (expected["magazine"], expected["reserve"])
+        record(shared, f"b-{prefix}-before-relay", identity)
+        receipt = await witness(shared, f"a-{prefix}-applied", identity)
+        assert receipt["receipt"]["reload"] == predicted["report"]
+        assert await rounds() == (predicted["magazine"], predicted["reserve"])
+        record(shared, f"b-{prefix}-applied", identity, before=expected, after=predicted)
+    except (AssertionError, ValueError, OSError) as error:
+        record(shared, f"b-{prefix}-failure", identity, error=repr(error))
+        raise
+    finally:
+        assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
+    assert worker.zone_epoch == identity["visit"]
+
+
 async def guest(shared, fixture, client, identity, role_frame):
     current = await guest_leg(shared, fixture, client, identity, ROUTES[0], role_frame, "entry")
     if current is None:
@@ -1065,6 +1186,10 @@ async def guest(shared, fixture, client, identity, role_frame):
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+        for family in RELOAD_FAMILIES:
+            await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
+                               name=f"dock-reload-{family}", area=DOCK, timeout=40)
     return await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
 
 
@@ -1091,6 +1216,11 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     fight = host_shotgun if shotgun else host_fight
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+        for family in RELOAD_FAMILIES:
+            await run_optional(shared, current, "b", host_reload_family(shared, fixture, engine, worker,
+                                                                       current, current_pawn, checkpoint, family),
+                               name=f"dock-reload-{family}", area=DOCK, timeout=40)
     _, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                       ROUTES[1], checkpoint, bound, "return")
     return returned_pawn

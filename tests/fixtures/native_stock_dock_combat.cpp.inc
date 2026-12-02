@@ -1,6 +1,7 @@
 // Appended to the isolated stock Pause translation unit when the Dock check is requested.
 #include "campaign_npc.hpp"
 #include "guest_reload_input.hpp"
+#include "guest_weapon_registry.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "../tests/fixtures/native_stock_damage_witness.hpp"
@@ -407,6 +408,137 @@ namespace
             seeded ? "seeded" : "reused");
     }
 
+    std::string dock_reload_family(U::AActor* pawn, std::string_view verb, std::string_view kind, std::string_view guid)
+    {
+        namespace profiles = silverfish::guest_weapon_profiles;
+        if (kind != "anti-materiel-rifle" && kind != "break-action-50" && kind != "mp28")
+            return "dock_reload_family_unknown_weapon";
+        const auto family = std::ranges::find(profiles::firearms, kind, &profiles::Profile::kind);
+        const auto identity = stock_merchant_identity(guid);
+        if (family == profiles::firearms.end() || !family->ammo || !identity || !live(pawn))
+            return "dock_reload_family_scope";
+        auto reserve_identity = *identity;
+        reserve_identity.back() ^= 1;
+        auto* save = object_field(pawn, STR("Save"));
+        const MerchantItems items;
+        auto* equipment = items.array(save, STR("PlayerEquipment"));
+        auto* backpack = items.array(save, STR("PlayerBackpack"));
+        auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
+        if (!items.valid() || !row || !backpack || backpack->GetInner() == nullptr)
+            return "dock_reload_family_save_schema";
+        auto* pack_row = U::CastField<U::FStructProperty>(backpack->GetInner());
+        if (!pack_row || pack_row->GetStruct().Get() != row->GetStruct().Get())
+            return "dock_reload_family_save_schema";
+        U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        U::FScriptArrayHelper bag(backpack, backpack->ContainerPtrToValuePtr<void>(save));
+        if (slots.Num() < 8 || slots.Num() > 64 || bag.Num() < 0 || bag.Num() >= stock_merchant_row_limit)
+            return "dock_reload_family_save_layout";
+        auto* slot = slots.GetRawPtr(0);
+        const auto matches = [&] {
+            auto* type = items.type(slot);
+            return type && type->GetPathName() == family->path && items.identity(slot) == *identity;
+        };
+        if (verb == "reload-family-seed")
+        {
+            if (items.type(slot) || items.identity(slot) != MerchantGuid{}) return "dock_reload_family_primary_occupied";
+            for (auto* scan : {&slots, &bag})
+                for (int i = 0; i < scan->Num(); ++i)
+                    if (const auto existing = items.identity(scan->GetRawPtr(i)); existing == *identity || existing == reserve_identity)
+                        return "dock_reload_family_guid_in_use";
+            const auto from_stock = [&](const U::TCHAR* path, void* target) {
+                const std::wstring_view class_path{path};
+                const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
+                auto* cls = load_fixture_item_class(path, asset.c_str());
+                auto* defaults = live(cls) ? cls->GetClassDefaultObject().Get() : nullptr;
+                return defaults && defaults->GetClassPrivate() == cls && defaults->HasAnyFlags(U::RF_ClassDefaultObject) &&
+                    silverfish::loot_escrow::convert_stock_item(pawn, defaults, target) && items.type(target) == cls;
+            };
+            const auto clear = [row](void* data) { row->DestroyAndFreeValue(data); };
+            std::unique_ptr<void, decltype(clear)> weapon{row->AllocateAndInitializeValue(), clear};
+            std::unique_ptr<void, decltype(clear)> reserve{row->AllocateAndInitializeValue(), clear};
+            if (!weapon || !reserve || !from_stock(family->path, weapon.get()) ||
+                !from_stock(family->ammo->item, reserve.get()) || object_field(pawn, STR("Save")) != save ||
+                items.type(slot) || items.identity(slot) != MerchantGuid{})
+                return "dock_reload_family_stock_conversion";
+            const int initial = std::max(0, family->capacity - 2);
+            const int spare = items.rounds->GetPropertyValueInContainer(reserve.get());
+            if (spare < family->capacity - initial) return "dock_reload_family_stock_reserve";
+            auto* ammo_type = U::Cast<U::UClass>(items.type(reserve.get()));
+            auto* ammo_defaults = ammo_type ? ammo_type->GetClassDefaultObject().Get() : nullptr;
+            auto* unit_value = field<U::FIntProperty>(ammo_defaults, STR("Value"));
+            auto* unit_weight = field<U::FDoubleProperty>(ammo_defaults, STR("Weight"));
+            auto* weight = field<U::FDoubleProperty>(row->GetStruct().Get(), STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+            if (!unit_value || !unit_weight || !weight) return "dock_reload_family_reserve_schema";
+            const auto price = unit_value->GetPropertyValueInContainer(ammo_defaults);
+            const auto mass = unit_weight->GetPropertyValueInContainer(ammo_defaults);
+            if (price < 0 || price > INT32_MAX / spare || !std::isfinite(mass * spare) || mass < 0.)
+                return "dock_reload_family_reserve_totals";
+            items.value->SetPropertyValueInContainer(reserve.get(), spare * price);
+            weight->SetPropertyValueInContainer(reserve.get(), spare * mass);
+            items.rounds->SetPropertyValueInContainer(weapon.get(), initial);
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(weapon.get()), identity->data(), sizeof(*identity));
+            std::memcpy(items.guid->ContainerPtrToValuePtr<void>(reserve.get()), reserve_identity.data(), sizeof(reserve_identity));
+            row->CopyCompleteValue(slot, weapon.get());
+            bag.InsertValues(0);
+            row->CopyCompleteValue(bag.GetRawPtr(0), reserve.get());
+            return std::format("stock-dock-reload-family-seeded\t{}\t{}\t{}\t{}\t{}",
+                RC::to_utf8_string(family->path), RC::to_utf8_string(family->ammo->item), initial, spare,
+                stock_merchant_identity(reserve_identity));
+        }
+        if (!matches()) return "dock_reload_family_row_unavailable";
+        if (verb == "reload-family-state")
+        {
+            for (int i = 0; i < bag.Num(); ++i)
+            {
+                auto* entry = bag.GetRawPtr(i);
+                if (items.identity(entry) != reserve_identity) continue;
+                auto* type = items.type(entry);
+                if (!type || type->GetPathName() != family->ammo->item) return "dock_reload_family_reserve_changed";
+                return std::format("stock-dock-reload-family-state\t{}\t{}",
+                    items.rounds->GetPropertyValueInContainer(slot), items.rounds->GetPropertyValueInContainer(entry));
+            }
+            return "dock_reload_family_reserve_absent";
+        }
+        auto* held = object_field(pawn, STR("EquipedItem"));
+        const bool primary_held = live(held) && held->GetClassPrivate()->GetPathName() == family->path &&
+            melee_items::local_equipped_identity(pawn, held) == guid;
+        if (verb == "reload-family-clear")
+        {
+            if (primary_held) return "dock_reload_family_waiting_previous_slot";
+            const auto clear = [row](void* data) { row->DestroyAndFreeValue(data); };
+            std::unique_ptr<void, decltype(clear)> empty{row->AllocateAndInitializeValue(), clear};
+            if (!empty) return "dock_reload_family_cleanup_storage";
+            for (int i = 0; i < bag.Num(); ++i)
+                if (items.identity(bag.GetRawPtr(i)) == reserve_identity)
+                {
+                    auto* type = items.type(bag.GetRawPtr(i));
+                    if (!type || type->GetPathName() != family->ammo->item) return "dock_reload_family_reserve_changed";
+                    bag.RemoveValues(i, 1);
+                    break;
+                }
+            row->CopyCompleteValue(slot, empty.get());
+            return "stock-dock-reload-family-cleared";
+        }
+        if (verb == "reload-family-hold" || verb == "reload-family-restore")
+            return stock_melee_select(pawn, verb == "reload-family-hold" ? 0 : 1)
+                ? "stock-dock-reload-family-selected" : "dock_reload_family_select_failed";
+        if (!primary_held) return "dock_reload_family_waiting_primary";
+        if (verb == "reload-family-read")
+        {
+            auto* ammo = field<U::FIntProperty>(held, STR("Ammo"));
+            const auto rounds = items.rounds->GetPropertyValueInContainer(slot);
+            return ammo && ammo->GetPropertyValueInContainer(held) == rounds
+                ? std::format("stock-dock-reload-family-held\t{}", rounds) : "dock_reload_family_waiting_ammo";
+        }
+        if (verb != "reload-family-press") return "dock_reload_family_bad_request";
+        for (const auto* block : {STR("IsWeaponBlocked"), STR("UsingItem"), STR("Reloading"), STR("HeadUnderWater"),
+                                  STR("IsChangingAmmo"), STR("Wep_HeldAside")})
+            if (!bool_field(pawn, block, false))
+                return std::format("dock_reload_family_waiting_stock_readiness\t{}", RC::to_utf8_string(block));
+        const auto input = silverfish::native_guest_reload_input::probe_ordinary(pawn->GetWorld(), RC::to_utf8_string(pawn->GetFullName()));
+        return std::format("stock-dock-reload-family-input\t{}\t{}", input.accepted ? 1 : 0, input.message);
+    }
+
     std::string dock_flare_fixture(const Seat& seat, U::AActor* pawn, std::string_view verb, std::string_view argument, bool host)
     {
         if (verb == "flare-world")
@@ -724,6 +856,18 @@ namespace
         const auto divider = request_text.find('|');
         const auto verb = request_text.substr(0, divider);
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        if (request.action == 194 && verb.starts_with("reload-family-") && stock_reload_fixture_enabled())
+        {
+            const auto separator = argument.find('|');
+            if (separator == argument.npos ||
+                (host && verb != "reload-family-seed" && verb != "reload-family-clear" && verb != "reload-family-state"))
+                return "dock_reload_family_bad_request";
+            const auto rest = argument.substr(separator + 1);
+            const auto owner = rest.find('|');
+            if (host != (owner != rest.npos)) return "dock_reload_family_bad_owner";
+            return dock_reload_family(host ? dock_combat_peer(seat, rest.substr(owner + 1)) : pawn,
+                verb, argument.substr(0, separator), rest.substr(0, owner));
+        }
         if (request.action == 194 && verb.starts_with("flare-"))
             return dock_flare_fixture(seat, pawn, verb, argument, host);
         if (request.action == 194 && (verb == "plank-break" || verb == "plank-read"))
