@@ -6319,7 +6319,7 @@ class Host:
                     return identity is not None and identity[1] in changed_characters
 
                 transport.send_gameplay_change(epoch, allowed=owns_receipt)
-            if _TIMED_INTERACTIONS:
+            if interaction_timing.active.get() is not None:
                 self.control.event("host_gameplay_change_notice", zone_epoch=epoch)
         self.gameplay_change_scope, self.gameplay_change_state = scope, state
         self.gameplay_change_receipts = receipts
@@ -8552,7 +8552,7 @@ class Client:
                 edges_only or now < self.next_snapshot):
             if not self.gameplay_change_ready():
                 return
-            if _TIMED_INTERACTIONS:
+            if interaction_timing.active.get() is not None:
                 self.control.event("guest_gameplay_change_refresh", zone_epoch=self.zone_epoch,
                                    ahead_ms=round(max(0., self.next_snapshot - now) * 1000, 1))
         if active and isinstance(self.transport, link.ClientLink) and self.transport.gameplay_changed(self.zone_epoch):

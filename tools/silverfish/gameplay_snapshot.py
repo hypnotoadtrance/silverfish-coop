@@ -258,6 +258,13 @@ class HostSnapshots:
         if previous:
             old = previous.gameplay
             changed, removed = _difference(old, current)
+            if not changed and not removed:
+                # Refresh the envelope without creating a second baseline for the same gameplay.
+                reply[BASE] = reply[REVISION] = previous.revision
+                reply[DELTA] = {"changed": changed, "removed": removed}
+                del reply["gameplay"]
+                self._peers.move_to_end(key)
+                return reply
             rows = {}
             if row_updates:
                 for section in sorted(changed.keys() & old.keys() & _TABLES.keys()):
@@ -275,9 +282,11 @@ class HostSnapshots:
             if row_updates and world_updates and (field_updates is True or scene_updates):
                 fields = _extract_fields(old, changed, rows, scene_updates=scene_updates)
             if rows or fields or len(changed) + len(removed) < len(current):
-                cached = _apply(old, _copy_frame(changed), removed)
-                _apply_rows(cached, _copy_frame(rows))
-                _apply_fields(cached, _copy_frame(fields))
+                cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
+                if rows:
+                    _apply_rows(cached, _copy_frame(rows))
+                if fields:
+                    _apply_fields(cached, _copy_frame(fields))
                 reply[BASE] = previous.revision
                 reply[DELTA] = {"changed": changed, "removed": removed}
                 if rows:
@@ -371,6 +380,8 @@ class ClientSnapshots:
                     or field in neighbors.get("changed", {}) or field in neighbors.get("removed", [])
                     or not isinstance(update, dict) or not _valid_patch(table, update.get("changed"), update.get("removed"))):
                 return None
+        if not changed and not removed and not sections and not fields:
+            return base
         gameplay = _apply(base, changed, removed)
         _apply_rows(gameplay, sections)
         _apply_fields(gameplay, fields)

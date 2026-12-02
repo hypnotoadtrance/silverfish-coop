@@ -54,6 +54,7 @@ LINK_COUNTERS = (
     "snapshot_responses_decoded",
     "snapshot_responses_oversized",
     "snapshot_delta_responses",
+    "snapshot_unchanged_responses",
     "snapshot_world_delta_responses",
     "snapshot_field_delta_responses",
     "relay_queue_departed_frames",

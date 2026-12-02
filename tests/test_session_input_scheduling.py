@@ -852,6 +852,21 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.gameplay_snapshots.compact_deltas)
         recovered_size = len(service.link._encode_response(replies[-1], snapshot=True))
 
+        # A refresh with the same world keeps the acknowledged baseline but
+        # still replaces any local optimistic edits with the host's state.
+        acknowledged = client.gameplay_snapshots.base
+        client.gameplay["actors"]["door"] = True
+        await refresh()
+        self.assertEqual(replies[-1][gameplay_snapshot.BASE], acknowledged)
+        self.assertEqual(replies[-1][gameplay_snapshot.REVISION], acknowledged)
+        self.assertEqual(replies[-1][gameplay_snapshot.DELTA], {"changed": {}, "removed": []})
+        self.assertEqual(client.gameplay, gameplay)
+        self.assertFalse(client.gameplay["actors"]["door"])
+        stats = service.link._TransportStatistics()
+        wire = service.link._encode_response(replies[-1], snapshot=True, stats=stats)
+        self.assertEqual(service.link._decode_response(wire)["result"], replies[-1])
+        self.assertEqual((stats.snapshot_delta_responses, stats.snapshot_unchanged_responses), (1, 1))
+
         client.gameplay_snapshots.base = "f" * 32
         await refresh()
         self.assertIn("gameplay", replies[-1])

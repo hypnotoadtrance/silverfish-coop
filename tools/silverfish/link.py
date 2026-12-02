@@ -38,9 +38,11 @@ except ModuleNotFoundError:
     _native_game_datagram = None
 
 from .native_guest_consumable import RESULT as GUEST_CONSUMABLE_ACTIONS
+from .gameplay_snapshot import BASE as GAMEPLAY_BASE
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
 from .udp_socket import ignore_peer_resets
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
+from .gameplay_snapshot import REVISION as GAMEPLAY_REVISION
 from .gameplay_snapshot import ROW_CHANGES as GAMEPLAY_ROW_CHANGES
 from .gameplay_snapshot import WORLD_SECTION as GAMEPLAY_WORLD
 from .udp_ownership import verify_loopback_socket
@@ -647,6 +649,7 @@ class _TransportStatistics:
     snapshot_responses_oversized: int = 0
     snapshot_responses_compressed: int = 0
     snapshot_delta_responses: int = 0
+    snapshot_unchanged_responses: int = 0
     snapshot_row_delta_responses: int = 0
     snapshot_world_delta_responses: int = 0
     snapshot_field_delta_responses: int = 0
@@ -728,6 +731,9 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
         elapsed = perf_counter_ns() - started
         stats.snapshot_responses_encoded += 1
         stats.snapshot_delta_responses += GAMEPLAY_DELTA in result
+        stats.snapshot_unchanged_responses += (
+            isinstance(delta, dict) and GAMEPLAY_BASE in result and result[GAMEPLAY_BASE] == result.get(GAMEPLAY_REVISION)
+        )
         if rows:
             stats.snapshot_row_delta_responses += 1
             stats.snapshot_world_delta_responses += GAMEPLAY_WORLD in rows
