@@ -13,7 +13,7 @@ import uuid
 from tools.silverfish import (
     gameplay_snapshot, guest_request_scope, guest_weapon_profiles, interaction_timing, native_flashlight, native_guest_weapon,
     native_loot, native_pickup_audio,
-    native_player_avatar, native_stock_door, native_world_loot,
+    native_player_avatar, native_stock_door, native_stock_quest_journal, native_world_loot,
     runtime, service,
 )
 from tools.silverfish.authored_loot import full_name
@@ -943,7 +943,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.COMPACT_DELTA_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.JOURNAL_ROW_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1224,7 +1224,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.COMPACT_DELTA_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.JOURNAL_ROW_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1325,6 +1325,64 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                                           snapshot.ROW_CHANGES: {"host_world": {"changed": {}, "removed": ["native_world_view"]}},
                                           snapshot.FIELD_CHANGES: {"native_world_view": {"changed": {"game_seconds": 9}, "removed": []}}}})
         self.assertIsNone(client.base)
+
+    def test_sparse_journal_patch_preserves_other_world_fields_and_older_peers(self):
+        snapshot = gameplay_snapshot
+        journal_key = native_stock_quest_journal.KEY
+        field = "native_stock_quest_journal_rows"
+        journal = {
+            "rows": {f"Quest_{index}": [1, 3] for index in range(80)},
+            "flags": {"Opened_Shed": 1}, "notes": ["#Survey;Survey;First entry"],
+        }
+        scene = {f"field{index}": index for index in range(20)}
+        gameplay = {"players": {}, "host_world": {journal_key: journal, "native_scene": scene, "native_seed": {"value": 42}}}
+        host = snapshot.HostSnapshots()
+
+        def exchange(peer, base, level):
+            reply = host.encode(peer, peer, base, {"ok": True, "zone_epoch": "a" * 32, "zone": OBSERVATORY,
+                                                   "viewer_role": "guest", "gameplay": deepcopy(gameplay)},
+                                field_updates=level)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], len(wire)
+
+        new, old = snapshot.ClientSnapshots(), snapshot.ClientSnapshots()
+        first, _ = exchange("new", "", False)
+        legacy, _ = exchange("old", "", False)
+        del legacy[snapshot.JOURNAL_ROW_UPDATES]
+        self.assertEqual(new.read(first), gameplay)
+        self.assertEqual(old.read(legacy), gameplay)
+        self.assertTrue(new.journal_row_updates)
+        self.assertFalse(old.journal_row_updates)
+        journal["rows"]["Quest_50"][0] = 2
+        del journal["rows"]["Quest_21"], journal["flags"], gameplay["host_world"]["native_seed"]
+        journal["notes"].append("#Follow-up;Follow-up;Second entry")
+        scene["field12"] = 47
+        reply, size = exchange("new", new.base, snapshot.JOURNAL_ROW_LEVEL)
+        previous, old_size = exchange("old", old.base, snapshot.COMPACT_DELTA_LEVEL)
+        delta = reply[snapshot.DELTA]
+        self.assertNotIn(field, previous[snapshot.DELTA].get(snapshot.FIELD_CHANGES, {}))
+        self.assertEqual(delta[snapshot.FIELD_CHANGES][field], {
+            "changed": {"Quest_50": [2, 3]}, "removed": ["Quest_21"],
+            "journal": {"changed": {"notes": journal["notes"]}, "removed": ["flags"]},
+        })
+        self.assertEqual(delta[snapshot.FIELD_CHANGES]["native_scene"], {"changed": {"field12": 47}, "removed": []})
+        self.assertEqual(new.read(reply), gameplay)
+        self.assertEqual(old.read(previous), gameplay)
+        self.assertLess(size, old_size)
+
+        journal["flags"] = {"Opened_North_Gate": 1}
+        metadata_only, _ = exchange("new", new.base, snapshot.JOURNAL_ROW_LEVEL)
+        self.assertEqual(metadata_only[snapshot.DELTA][snapshot.FIELD_CHANGES][field], {
+            "changed": {}, "removed": [], "journal": {"changed": {"flags": journal["flags"]}, "removed": []},
+        })
+        self.assertEqual(new.read(metadata_only), gameplay)
+
+        invalid = snapshot.ClientSnapshots()
+        invalid.read(first)
+        contaminated = deepcopy(reply)
+        contaminated[snapshot.DELTA][snapshot.FIELD_CHANGES][field]["journal"]["changed"]["rows"] = {}
+        with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+            invalid.read(contaminated)
 
     def test_snapshot_rejects_actor_row_changes_that_overlap_a_section_replacement(self):
         section = native_loot.STATE_KEY

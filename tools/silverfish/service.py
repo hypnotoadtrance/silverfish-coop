@@ -8591,7 +8591,8 @@ class Client:
         if self.gameplay_snapshots.base is not None:
             request[gameplay_snapshot.BASE] = self.gameplay_snapshots.base
             if self.gameplay_snapshots.compact_deltas:
-                request[gameplay_snapshot.FIELD_UPDATES] = gameplay_snapshot.COMPACT_DELTA_LEVEL
+                request[gameplay_snapshot.FIELD_UPDATES] = (gameplay_snapshot.JOURNAL_ROW_LEVEL
+                    if self.gameplay_snapshots.journal_row_updates else gameplay_snapshot.COMPACT_DELTA_LEVEL)
             else:
                 if self.gameplay_snapshots.row_updates:
                     request[gameplay_snapshot.ROW_UPDATES] = True

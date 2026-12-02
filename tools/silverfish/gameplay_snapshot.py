@@ -34,6 +34,8 @@ SCENE_FIELD_UPDATES = "gameplay_scene_field_updates"
 SCENE_FIELD_LEVEL = 2
 COMPACT_DELTAS = "gameplay_compact_deltas"
 COMPACT_DELTA_LEVEL = 3
+JOURNAL_ROW_UPDATES = "gameplay_journal_row_updates"
+JOURNAL_ROW_LEVEL = 4
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
 WORLD_SECTION = "host_world"
@@ -54,10 +56,13 @@ _TABLES = {
 }
 _SEQUENCED_TABLES = {"native_stock_doors", "native_stock_switches"}
 _SCENE_FIELD = "native_scene"
+_JOURNAL_FIELD = "native_stock_quest_journal"
+_JOURNAL_ROWS = "native_stock_quest_journal_rows"
 _FIELD_PATHS = {
     "native_guest_health": ("native_guest_health", None),
     "native_world_view": (WORLD_SECTION, "native_world_view"),
     _SCENE_FIELD: (WORLD_SECTION, _SCENE_FIELD),
+    _JOURNAL_ROWS: (WORLD_SECTION, _JOURNAL_FIELD),
 }
 
 
@@ -188,10 +193,10 @@ def _apply_rows(gameplay: dict, sections: dict) -> None:
                 gameplay[section]["sequence"] = patch["sequence"]
 
 
-def _extract_fields(old, changed, rows, *, scene_updates):
+def _extract_fields(old, changed, rows, *, scene_updates, journal_updates):
     patches = {}
     for key, (section, field) in _FIELD_PATHS.items():
-        if key == _SCENE_FIELD and not scene_updates:
+        if (key == _SCENE_FIELD and not scene_updates) or (key == _JOURNAL_ROWS and not journal_updates):
             continue
         if section not in old or (section not in changed and section not in rows):
             continue
@@ -199,10 +204,23 @@ def _extract_fields(old, changed, rows, *, scene_updates):
         source_key = field if section in rows else section
         before = _table(old[section], field)
         after = source.get(source_key) if section in rows else _table(source.get(source_key), field)
+        journal = None
+        if key == _JOURNAL_ROWS:
+            journal = before, after
+            before, after = _table(before, "rows"), _table(after, "rows")
         if not isinstance(before, dict) or not isinstance(after, dict) or len(after) < 6:
             continue
         updates, removed = _difference(before, after)
-        if not 0 < len(updates) + len(removed) <= len(after) // 2:
+        if len(updates) + len(removed) > len(after) // 2:
+            continue
+        patch = {"changed": updates, "removed": removed}
+        if journal:
+            previous_metadata, current_metadata = ({name: value for name, value in view.items() if name != "rows"}
+                                                   for view in journal)
+            changed_metadata, removed_metadata = _difference(previous_metadata, current_metadata)
+            if changed_metadata or removed_metadata:
+                patch["journal"] = {"changed": changed_metadata, "removed": removed_metadata}
+        if not updates and not removed and "journal" not in patch:
             continue
         if field is not None and section not in rows:
             # Keep the rest of the world section if it changed in the same reply.
@@ -211,7 +229,7 @@ def _extract_fields(old, changed, rows, *, scene_updates):
             if siblings or retired:
                 rows[section] = {"changed": siblings, "removed": retired}
         del source[source_key]
-        patches[key] = {"changed": updates, "removed": removed}
+        patches[key] = patch
         if section in rows and not rows[section]["changed"] and not rows[section]["removed"]:
             del rows[section]
     return patches
@@ -219,6 +237,16 @@ def _extract_fields(old, changed, rows, *, scene_updates):
 
 def _apply_fields(gameplay: dict, fields: dict) -> None:
     for key, patch in fields.items():
+        if key == _JOURNAL_ROWS:
+            world = gameplay[WORLD_SECTION]
+            journal = world[_JOURNAL_FIELD]
+            quests = journal["rows"]
+            if patch["changed"] or patch["removed"]:
+                quests = _apply(quests, patch["changed"], patch["removed"])
+            if metadata := patch.get("journal"):
+                journal = _apply(journal, metadata["changed"], metadata["removed"])
+            gameplay[WORLD_SECTION] = {**world, _JOURNAL_FIELD: {**journal, "rows": quests}}
+            continue
         section, field = _FIELD_PATHS[key]
         previous = gameplay[section]
         updated = _apply(_table(previous, field), patch["changed"], patch["removed"])
@@ -242,7 +270,8 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        compact = valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
+        journal_updates = valid_base and type(field_updates) is int and field_updates == JOURNAL_ROW_LEVEL
+        compact = journal_updates or valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
         if not compact:
             reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
         if not valid_base:
@@ -282,7 +311,7 @@ class HostSnapshots:
             scene_updates = compact or type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
             fields = {}
             if row_updates and world_updates and (field_updates is True or scene_updates):
-                fields = _extract_fields(old, changed, rows, scene_updates=scene_updates)
+                fields = _extract_fields(old, changed, rows, scene_updates=scene_updates, journal_updates=journal_updates)
             if rows or fields or len(changed) + len(removed) < len(current):
                 cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
                 if rows:
@@ -303,6 +332,7 @@ class HostSnapshots:
                 reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
             reply[SCENE_FIELD_UPDATES] = True
             reply[COMPACT_DELTAS] = True
+            reply[JOURNAL_ROW_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -334,6 +364,7 @@ class ClientSnapshots:
         self.field_updates = False
         self.scene_field_updates = False
         self.compact_deltas = False
+        self.journal_row_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -351,6 +382,7 @@ class ClientSnapshots:
             not delta and self.scene_field_updates and self.placement_updates and self.drop_updates
             and reply.get(COMPACT_DELTAS) is True
         )
+        self.journal_row_updates = self.compact_deltas and reply.get(JOURNAL_ROW_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -378,16 +410,24 @@ class ClientSnapshots:
                                        or not _sequence(rows["sequence"])):
                 return None
         if fields and (not self.field_updates or not fields.keys() <= _FIELD_PATHS.keys()
-                       or _SCENE_FIELD in fields and not self.scene_field_updates):
+                       or _SCENE_FIELD in fields and not self.scene_field_updates
+                       or _JOURNAL_ROWS in fields and not self.journal_row_updates):
             return None
         for key, update in fields.items():
             section, field = _FIELD_PATHS[key]
             table = _table(base.get(section), field)
+            records = _table(table, "rows") if key == _JOURNAL_ROWS else table
             neighbors = sections.get(section, {})
-            if (section in changed or section in removed or table is None
+            if (section in changed or section in removed or records is None or not isinstance(update, dict)
                     or field in neighbors.get("changed", {}) or field in neighbors.get("removed", [])
-                    or not isinstance(update, dict) or not _valid_patch(table, update.get("changed"), update.get("removed"))):
+                    or not _valid_patch(records, update.get("changed"), update.get("removed"))):
                 return None
+            if key == _JOURNAL_ROWS and "journal" in update:
+                metadata = update["journal"]
+                if (not isinstance(metadata, dict)
+                        or not _valid_patch(table, metadata.get("changed"), metadata.get("removed"))
+                        or "rows" in metadata["changed"] or "rows" in metadata["removed"]):
+                    return None
         if not changed and not removed and not sections and not fields:
             return base
         gameplay = _apply(base, changed, removed)
