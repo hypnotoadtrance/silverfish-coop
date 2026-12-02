@@ -1110,7 +1110,7 @@ namespace
 #if defined(SILVERFISH_PRIVATE_STREAMED_DROP_PROOF) && defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     std::string stock_streamed_drop_proof(const Seat& seat, U::UWorld* world, U::AActor* pawn, std::string_view verb)
     {
-        if (!enabled(L"SILVERFISH_COOP_NATIVE_STREAMED_DROP_PROOF")) return "streamed-drop-proof-disabled";
+        if (!enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF")) return "streamed-drop-proof-disabled";
         if (verb == "stream-drop-collect")
         {
             auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));

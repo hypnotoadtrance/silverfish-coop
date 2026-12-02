@@ -17,7 +17,7 @@ from ._native_resident_host_detached_save_fixture import message, wait_for, work
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 STREAM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"
-STREAM_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STREAMED_DROP_PROOF"
+RUNTIME_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF"
 ACTOR = (
     "Door_Metal_01_Window_BP_C "
     f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Door_Metal_01_Window_BP_C_1"
@@ -499,7 +499,7 @@ async def prepare_streamed_door(shared, fixture, identity, side):
 
 
 async def streamed_runtime_crate(shared, controller, stream, worker, identity, actor, *, host=None):
-    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF") != "1":
+    if os.environ.get(RUNTIME_CRATE_FLAG) != "1":
         return
     from . import _native_stock_crate_live_fixture as crates
 
@@ -526,7 +526,7 @@ async def streamed_runtime_crate(shared, controller, stream, worker, identity, a
 
 
 async def require_streamed_cabinet_ground(shared, identity):
-    if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_RUNTIME_CRATE_PROOF") == "1":
+    if os.environ.get(RUNTIME_CRATE_FLAG) == "1":
         from . import _native_stock_crate_live_fixture as crates
 
         await crates.require_cabinet_ground(shared, identity)
@@ -667,7 +667,7 @@ async def guest_streamed(shared, controller, client, identity):
         await message(shared / "b-stock-door-stream-restore.json", matches, timeout=12)
         await streamed_runtime_crate(shared, controller, fixture, client, identity, actor)
         drop = None
-        if os.environ.get(STREAM_DROP_FLAG) == "1":
+        if os.environ.get(RUNTIME_CRATE_FLAG) == "1":
             drop = await message(shared / "b-streamed-drop-staged.json", matches, timeout=26)
             await wait_for(lambda: drop["id"] in client.last_game.get(native_world_loot.KEY, {}),
                            "the guest's projection of the streamed stock reward", timeout=10)
@@ -725,7 +725,7 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         await streamed_runtime_crate(shared, controller, fixture, worker, identity, actor,
                                      host=(engine, character, pawn, checkpoint))
         drop = None
-        if os.environ.get(STREAM_DROP_FLAG) == "1":
+        if os.environ.get(RUNTIME_CRATE_FLAG) == "1":
             drop = await stage_streamed_drop(shared, controller, worker, identity, actor)
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
