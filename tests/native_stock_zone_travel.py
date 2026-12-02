@@ -433,22 +433,42 @@ async def prove_host_stock_lockpick(shared, fixture, engine, host, identity, cha
     revision = checkpoint(engine)["revision"]
     matches = lambda row: quick_slot_match(identity, row)
     attempted = False
-    try:
-        for lane in range(4):
-            attempted = True
-            raw = await _lockpick_fixture_action(fixture, 146, pawn)
-            tag, slot, guid, actor = raw.decode("utf-8").split("\t")
-            assert tag == "stock-lockpick-staged", raw
-            runtime.write_json(shared / f"b-stock-lockpick-stage-{lane}.json", {
-                **identity, "actor": actor, "guid": guid, "slot": int(slot),
-            })
-            attempt = await message(shared / f"a-stock-lockpick-start-{lane}.json", matches, timeout=19)
-            if attempt["started"]:
-                break
-        else:
-            raise AssertionError("The guest did not start a stock lockpick attempt")
+    command = engine.bridge.command
+    competing_unlock = False
 
-        assert await _lockpick_state(fixture, pawn, locked=0, looted=0, in_stock=1) == int(slot)
+    async def settle_after_competing_unlock(action, *fields, **options):
+        nonlocal competing_unlock
+        if action != native_loot.LOCKPICK_RESIDENT or fields[4:6] != (OBSERVATORY, guid) or competing_unlock:
+            return await command(action, *fields, **options)
+        # Change the host lock before forwarding the real report, leaving the guest's pick count intact.
+        crate, guest_pawn, guest, _, area, pick, _, quantity, spent, kind = fields
+        assert (quantity, spent) == ("2", "1"), fields
+        first = await command(action, crate, guest_pawn, guest, uuid.uuid4().hex, area, pick,
+                              "1", quantity, "0", kind, **options)
+        assert first["ack"]["message"] == "unlocked:2", first
+        competing_unlock = True
+        receipt = await command(action, *fields, **options)
+        replay = await command(action, *fields, **options)
+        assert receipt["ack"]["message"] == replay["ack"]["message"] == "unlocked:1", (receipt, replay)
+        return receipt
+
+    try:
+        with patch.object(engine.bridge, "command", settle_after_competing_unlock):
+            for lane in range(4):
+                attempted = True
+                raw = await _lockpick_fixture_action(fixture, 146, pawn)
+                tag, slot, guid, actor = raw.decode("utf-8").split("\t")
+                assert tag == "stock-lockpick-staged", raw
+                runtime.write_json(shared / f"b-stock-lockpick-stage-{lane}.json", {
+                    **identity, "actor": actor, "guid": guid, "slot": int(slot),
+                })
+                attempt = await message(shared / f"a-stock-lockpick-start-{lane}.json", matches, timeout=19)
+                if attempt["started"]:
+                    break
+            else:
+                raise AssertionError("The guest did not start a stock lockpick attempt")
+            assert await _lockpick_state(fixture, pawn, locked=0, looted=0, in_stock=1) == int(slot)
+        assert competing_unlock
         inventory = (host.control.generation, identity["visit"], OBSERVATORY, character, pawn)
         origin, item_class, row = stock_reload_rows(await engine.bridge.capture_guest_inventory(*inventory))[guid]
         assert (origin, item_class, RELOAD_ROUNDS.search(row)[1]) == (
@@ -458,7 +478,9 @@ async def prove_host_stock_lockpick(shared, fixture, engine, host, identity, cha
         roll = host.party[native_loot.STATE_KEY][actor]
         assert (local["actor"], local["guid"], local["roll"]) == (actor, guid, roll["id"]), local
         assert_checkpoint_unchanged(engine, checkpoint, revision, before)
-        runtime.write_json(shared / "b-stock-lockpick-proof.json", {**local, "checkpoint_unchanged": True})
+        runtime.write_json(shared / "b-stock-lockpick-proof.json", {
+            **local, "checkpoint_unchanged": True, "competing_unlock_settled_once": True,
+        })
     finally:
         if attempted:
             await _restore_lockpick_fixture(fixture, pawn)

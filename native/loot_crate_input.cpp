@@ -330,13 +330,12 @@ namespace
         return exact(tool, path) && entry && entry->GetPropertyValueInContainer(args) == 38;
     }
 
-    bool lockable_crate(U::UObject* actor, U::UWorld* world)
+    bool lockpick_crate_target(U::UObject* actor, U::UWorld* world)
     {
         const auto* profile = silverfish::shared_loot::authored_profile(actor);
         return world && profile && profile->stock_class->pry_entry &&
             (profile->discovery_index ? !profile->runtime_id &&
-                silverfish::shared_loot::authored_crate_world(actor) == world : actor_in_world(actor, world)) &&
-            boolean(actor, STR("Looted"), false);
+                silverfish::shared_loot::authored_crate_world(actor) == world : actor_in_world(actor, world));
     }
 
     std::string lockpick_actor(U::UObject* actor, U::UWorld* world, bool hinged)
@@ -385,8 +384,10 @@ namespace
             !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world) ||
             !actor->HasAnyFlags(U::RF_WasLoaded) || (authoritative && !has_role(actor, 3)) ||
             !boolean(actor, STR("bActorIsBeingDestroyed"), false) ||
-            (!discovered && RC::to_utf8_string(actor->GetFullName()) != identity) ||
-            (hinged ? !boolean(actor, STR("LockBroken"), false) : !lockable_crate(actor, world))) return nullptr;
+            (!discovered && RC::to_utf8_string(actor->GetFullName()) != identity)) return nullptr;
+        if (hinged) return boolean(actor, STR("LockBroken"), false) ? actor : nullptr;
+        if (!lockpick_crate_target(actor, world)) return nullptr;
+        if (!boolean(actor, STR("Locked"), false) && !boolean(actor, STR("Looted"), false)) return nullptr;
         return actor;
     }
 
@@ -428,7 +429,8 @@ namespace
         const auto* profile = silverfish::shared_loot::authored_profile(crate);
         const bool hinged = !profile && silverfish::native_datasilo_door::guest_hinged_lock(crate) &&
             silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(crate), world);
-        if (hinged ? !boolean(crate, STR("LockBroken"), false) : !lockable_crate(crate, world)) return;
+        if (hinged ? !boolean(crate, STR("LockBroken"), false) :
+            !lockpick_crate_target(crate, world) || !boolean(crate, STR("Looted"), false)) return;
         if (host)
         {
             pending_lockpick = {pawn, crate, tool};
@@ -1136,9 +1138,11 @@ namespace silverfish::native_loot_crate_input
 
         auto* actor = find_lockpick_actor(world, identity, hinged);
         if (!actor || !field<U::FBoolProperty>(actor, STR("Locked"))) return "stock_lockpick_refused_container";
-        auto* action = unlocked && boolean(actor, STR("Locked"), true) ? stock_pick_lock(actor, hinged) : nullptr;
-        if (unlocked && !action && !boolean(actor, STR("Locked"), false)) return "stock_lockpick_refused_lock";
+        const bool needs_unlock = unlocked && boolean(actor, STR("Locked"), true);
+        auto* action = needs_unlock ? stock_pick_lock(actor, hinged) : nullptr;
+        if (needs_unlock && !action) return "stock_lockpick_refused_lock";
 
+        // Another player may already have unlocked the target. Settle the acting player's completed use once.
         if (resident_settlements.size() == 128) resident_settlements.pop_front();
         auto& saved = resident_settlements.emplace_back(world, save, std::string{operation}, std::move(request),
             "mutation_unverified_stock_lockpick_result");
