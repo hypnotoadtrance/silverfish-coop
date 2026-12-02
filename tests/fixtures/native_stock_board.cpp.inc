@@ -923,6 +923,43 @@ namespace
         return "stock-scripted-aggression-pinged";
     }
 
+    std::optional<DockDoorStream> forge_switch_stream;
+
+    std::string forge_switch_fixture(const Seat& seat, std::string_view operation)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (operation == "forge-switch-load")
+        {
+            if (forge_switch_stream) return "forge_switch_fixture_already_loaded";
+            auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_SafeZones/ArtifactForge_P"),
+                STR("CoopForgeSwitches"));
+            if (!stream) return "forge_switch_fixture_load_failed";
+            forge_switch_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
+            return "stock-forge-switch-loading";
+        }
+        if (!forge_switch_stream || !forge_switch_stream->current(seat)) return "forge_switch_fixture_wrong_scope";
+        auto* stream = forge_switch_stream->stream.Get();
+        if (operation == "forge-switch-unload")
+        {
+            board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            board_calls::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
+            if (!visible.set_bool(STR("bInShouldBeVisible"), 0, false) ||
+                !loaded.set_bool(STR("bInShouldBeLoaded"), 0, false)) return "forge_switch_fixture_unload_failed";
+            visible.invoke(stream);
+            loaded.invoke(stream);
+            forge_switch_stream.reset();
+            return "stock-forge-switch-unloading";
+        }
+        const auto current = read_dock_door_stream(stream);
+        if (!current || !current->loaded || !current->visible || !live(current->level)) return "stock-forge-switch-waiting";
+        const auto level = current->level->GetPathName();
+        auto* lever = find<U::AActor>((level + STR(".Switch_Lever_Toggle_01_BP_C_3")).c_str());
+        if (!exact(lever, STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C")) ||
+            lever->GetLevel() != current->level || !lever->HasAnyFlags(U::RF_WasLoaded))
+            return "forge_switch_fixture_lever_missing";
+        return "stock-forge-switch-ready\t" + RC::to_utf8_string(lever->GetFullName());
+    }
+
     std::string stock_board_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -930,8 +967,11 @@ namespace
         if (!stock_board_fixture_enabled() || session::world_package(world) != stock_board_map ||
             !bool_field(pawn, STR("Dead"), false)) return "board_fixture_wrong_stock_world";
         if (request.action == 212)
+        {
+            if (request.pawn.starts_with("forge-switch-")) return forge_switch_fixture(seat, request.pawn);
             return request.pawn.starts_with("aggro-") ? stock_aggression_fixture(seat, request.pawn) :
                 stock_trigger_fixture(seat, request.pawn, role);
+        }
         if ((request.action >= 66 && request.action <= 69) || request.action == 73)
             return stock_simmi_fixture_run(seat, request, role);
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);

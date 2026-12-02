@@ -3157,6 +3157,85 @@ async def prove_host_scripted_aggression(shared, fixture, identity, guest_pawn, 
         assert await fixture.action(212, "aggro-unload") == b"stock-scripted-aggression-unloading"
 
 
+async def load_forge_switch(fixture):
+    assert await fixture.action(212, "forge-switch-load") == b"stock-forge-switch-loading"
+    async with asyncio.timeout(30):
+        while (ready := await fixture.action(212, "forge-switch-ready")) == b"stock-forge-switch-waiting":
+            await asyncio.sleep(.2)
+    status, _, actor = ready.decode("ascii").partition("\t")
+    assert status == "stock-forge-switch-ready" and native_stock_switch.actor_package(actor), ready
+    return actor
+
+
+async def read_forge_switch(fixture, actor, powered=None):
+    latest = None
+    try:
+        async with asyncio.timeout(9):
+            while True:
+                latest = await fixture.action(28, actor)
+                for state in (False, True):
+                    if (powered is None or state == powered) and latest == f"circuit\t{int(state)}\t1\t{int(state)}".encode():
+                        return state
+                await asyncio.sleep(.08)
+    except TimeoutError as error:
+        raise AssertionError(f"Expected forge lever and its one light at {powered}. Last read {latest!r}") from error
+
+
+async def prove_guest_forge_switch(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    actor = await load_forge_switch(fixture)
+    try:
+        baseline = await message(shared / "b-stock-forge-switch-ready.json", match, timeout=25)
+        assert actor == baseline["actor"]
+        original = await read_forge_switch(fixture, actor, baseline["powered"])
+        released = asyncio.Event()
+        send = client.gameplay_action
+
+        async def after_local_preview(action, operation, target, *args, **kwargs):
+            if action == native_stock_switch.REPORT and target.rpartition("@")[0] == actor:
+                await released.wait()
+            return await send(action, operation, target, *args, **kwargs)
+
+        with patch.object(client, "gameplay_action", new=after_local_preview):
+            try:
+                assert await fixture.action(27, actor) == b"stock_interact_pressed"
+                assert await read_forge_switch(fixture, actor, not original) is not original
+            finally:
+                released.set()
+        runtime.write_json(shared / "a-stock-forge-switch-pressed.json", {**identity, "actor": actor})
+        await message(shared / "b-stock-forge-switch-restored.json", match, timeout=18)
+        assert await read_forge_switch(fixture, actor, original) is original
+        assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / "a-stock-forge-switch-proof.json",
+                           {**identity, "actor": actor, "guest_preview": True, "host_restore": True})
+    finally:
+        assert await fixture.action(212, "forge-switch-unload") == b"stock-forge-switch-unloading"
+
+
+async def prove_host_forge_switch(shared, fixture, identity, checkpoint, engine):
+    match = lambda row: quick_slot_match(identity, row)
+    revision = checkpoint(engine)["revision"]
+    initial = fingerprint(engine.profile, engine.session_directory)
+    actor = await load_forge_switch(fixture)
+    try:
+        original = await read_forge_switch(fixture, actor)
+        runtime.write_json(shared / "b-stock-forge-switch-ready.json",
+                           {**identity, "actor": actor, "powered": original})
+        pressed = await message(shared / "a-stock-forge-switch-pressed.json", match, timeout=20)
+        assert pressed["actor"] == actor
+        assert await read_forge_switch(fixture, actor, not original) is not original
+        assert await fixture.action(27, actor) == b"stock_interact_pressed"
+        assert await read_forge_switch(fixture, actor, original) is original
+        runtime.write_json(shared / "b-stock-forge-switch-restored.json", identity)
+        projected = await message(shared / "a-stock-forge-switch-proof.json", match, timeout=14)
+        assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial
+        runtime.write_json(shared / "b-stock-forge-switch-proof.json",
+                           {**projected, "verified": True, "checkpoint_unchanged": True, "linked_lights": 1})
+    finally:
+        assert await fixture.action(212, "forge-switch-unload") == b"stock-forge-switch-unloading"
+
+
 async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, prior_menu):
     journal = native_stock_quest_journal
     match = lambda row: quick_slot_match(identity, row)
@@ -4872,6 +4951,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
+            await run_optional(shared, identity, "a", prove_guest_forge_switch(shared, fixture, client, identity),
+                               name="scripted-light-switch", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
@@ -5616,6 +5697,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),
                                name="campaign-counter", area=OBSERVATORY, timeout=72)
+            await run_optional(shared, guest, "b", prove_host_forge_switch(shared, fixture, guest, checkpoint, engine),
+                               name="scripted-light-switch", area=OBSERVATORY, timeout=72)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup

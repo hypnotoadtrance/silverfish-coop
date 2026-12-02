@@ -340,6 +340,12 @@ namespace silverfish::stock_power_fixture
     constexpr std::string_view warehouse_circuit =
         "CircutBox_BP_C /Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1";
 
+    bool streamed_lever(std::string_view name)
+    {
+        return name.starts_with("Switch_Lever_Toggle_01_BP_C /Game/Classes/Maps/Maps_SafeZones/CoopForgeSwitches.") &&
+            name.ends_with(":PersistentLevel.Switch_Lever_Toggle_01_BP_C_3");
+    }
+
     bool qualified(const power::Seat& seat, std::string_view name = {})
     {
         return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
@@ -382,7 +388,7 @@ namespace silverfish::stock_power_fixture
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
-        if (name == warehouse_circuit)
+        if (name == warehouse_circuit || streamed_lever(name))
         {
             auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
             auto* linked = field<U::FArrayProperty>(actor, STR("ActorsToPower"));
@@ -524,7 +530,11 @@ namespace silverfish::stock_power_fixture
             const U::FVector candidate{target[0] + offset[0], target[1] + offset[1], target[2] + 35.};
             if (!pawn->K2_TeleportTo(candidate, facing)) continue;
             outcome = invoke(pawn, box, target, power_proof);
-            if (!missed(outcome)) return std::string(outcome);
+            if (!missed(outcome))
+            {
+                if (streamed_lever(name)) pawn->K2_TeleportTo(original, facing);
+                return std::string(outcome);
+            }
         }
         pawn->K2_TeleportTo(original, facing);
         return std::string(outcome);

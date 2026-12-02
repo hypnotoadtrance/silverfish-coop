@@ -44,6 +44,7 @@ namespace
 
     constexpr std::array profiles{
         Profile{STR("/Game/Classes/ScriptingActors/CircutBox_BP.CircutBox_BP_C"), STR("Powered"), Kind::circuit},
+        Profile{STR("/Game/Classes/ScriptingActors/Switch_Lever_Toggle_01_BP.Switch_Lever_Toggle_01_BP_C"), STR("Powered"), Kind::circuit},
         Profile{STR("/Game/Classes/ScriptingActors/LightSwitch_BP.LightSwitch_BP_C"), STR("Powered"), Kind::light_switch},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"), STR("Lit"), Kind::gas_lamp},
