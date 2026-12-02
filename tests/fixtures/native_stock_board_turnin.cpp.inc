@@ -138,7 +138,7 @@ namespace
         return std::format("stock-board-turnin-callback\t{}", calls);
     }
 
-    std::string stock_board_seed_turnin(U::UObject* canonical, U::AActor* board, const TurninQuest& quest)
+    std::string stock_board_seed_turnin(U::UObject* canonical, U::AActor* board, const TurninQuest& quest, int previous)
     {
         auto* delegate = turnin_delegate(board);
         if (!delegate || delegate->ContainerPtrToValuePtr<U::FMulticastScriptDelegate>(board)->IsBound() ||
@@ -165,7 +165,7 @@ namespace
             return property && U::FScriptArrayHelper(property, property->ContainerPtrToValuePtr<void>(entry)).Num() == 0;
         };
         if (!step || !final || !tracking || !kind || !redemption || !cash || !xp || !ping ||
-            step->GetPropertyValueInContainer(entry) != 1 || final->GetPropertyValueInContainer(entry) != 2 ||
+            step->GetPropertyValueInContainer(entry) != previous || final->GetPropertyValueInContainer(entry) != 2 ||
             !tracking->GetPropertyValueInContainer(entry).IsNone() || kind->GetPropertyValueInContainer(entry) != 2 ||
             redemption->GetPropertyValueInContainer(entry) != 0 || cash->GetPropertyValueInContainer(entry) != quest.cash ||
             xp->GetPropertyValueInContainer(entry) != 1 ||
@@ -180,7 +180,7 @@ namespace
         // Stand in for completing the real objective without changing maps or minting rewards.
         step->SetPropertyValueInContainer(entry, 2);
         if (step->GetPropertyValueInContainer(entry) != 2) return "stock_board_turnin_objective_unverified";
-        return std::format("stock-board-objective-ready\t{}\t1\t2\t{}\t1", quest.id, quest.cash);
+        return std::format("stock-board-objective-ready\t{}\t{}\t2\t{}\t1", quest.id, previous, quest.cash);
     }
 
     std::optional<int> stock_board_turnin_flag(U::UObject* save, const U::TCHAR* name)
@@ -612,13 +612,17 @@ namespace
                 return "stock_board_turnin_guest_wallet_edit_unverified";
             return std::format("stock-board-guest-wallet-edit\t{}\t{}", *cash, *after);
         }
-        const auto quest = std::ranges::find(turnin_quests, request.pawn, &TurninQuest::id);
+        const std::string_view selection = request.pawn;
+        constexpr std::string_view reopen_prefix = "reopen|";
+        const bool reopening = request.action == 70 && role == Role::host && selection.starts_with(reopen_prefix);
+        const auto id = reopening ? selection.substr(reopen_prefix.size()) : selection;
+        const auto quest = std::ranges::find(turnin_quests, id, &TurninQuest::id);
         if (quest == turnin_quests.end()) return "stock_board_turnin_fixture_quest_unavailable";
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
         if (!board) return "stock_board_turnin_fixture_board_unavailable";
         if (request.action == 70 && role == Role::host)
         {
-            auto ready = stock_board_seed_turnin(canonical, board, *quest);
+            auto ready = stock_board_seed_turnin(canonical, board, *quest, reopening ? -10 : 1);
             if (ready.starts_with("stock-board-objective-ready\t") &&
                 !watch_turnin(board, U::FName{quest->name, U::FNAME_Find}))
                 return "stock_board_turnin_witness_unavailable";

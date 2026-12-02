@@ -3930,6 +3930,9 @@ async def prove_guest_board(shared, fixture, client, identity):
     target = native_board_contract.menu_target(identity["visit"], menu["board"], quest)
     replay = await client.gameplay_action("native-quest-turnin", ack["operation_id"], target)
     assert (replay.get("quest_id"), replay.get("step")) == (quest, native_board_contract.COMPLETE), replay
+    # A fresh request goes back to the game and confirms that the row remains completed.
+    duplicate = await client.gameplay_action("native-quest-turnin", uuid.uuid4().hex, target)
+    assert duplicate["effect"] == "native_quest_already_settled" and duplicate["wallet"] == done["wallet"][1], duplicate
     assert await live_xp() == expected_xp
     evidence["completion"] = {"selection": turned_in, "journal_row": journal,
                               "guest_xp": done["guest_xp"], "live_guest_xp": [initial_xp, expected_xp],
@@ -3960,6 +3963,25 @@ async def prove_guest_board(shared, fixture, client, identity):
             await asyncio.sleep(.1)
     runtime.write_json(shared / "a-stock-board-proof.json", {**evidence, "guest_wallet_reported": True})
     await prove_guest_mounted_journal(shared, fixture, client, identity, quest, menu["open"])
+    reopened = await message(shared / "b-stock-board-reopened.json",
+                             lambda row: quick_slot_match(identity, row), timeout=15)
+    await verify_guest_quest_row(client, quest, reopened["journal_row"])
+    reopened_menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
+    assert reopened_menu["board"] == menu["board"]
+    prior_xp = await live_xp()
+    pressed = (await fixture.action(71, quest)).decode("utf-8")
+    assert pressed.startswith(f"stock-board-turnin-pressed\t{quest}\t"), pressed
+    repaid = await message(shared / "b-stock-board-reopened-settled.json",
+                          lambda row: quick_slot_match(identity, row), timeout=15)
+    row = await verify_guest_quest_row(client, quest, repaid["journal_row"])
+    expected_xp = tuple(value + done["xp"] for value in prior_xp)
+    async with asyncio.timeout(8):
+        while await live_xp() != expected_xp:
+            await asyncio.sleep(.1)
+    runtime.write_json(shared / "a-stock-board-reopened-proof.json", {
+        **identity, "verified": True, "quest": quest, "journal_row": row, "selection": pressed,
+        "guest_xp": [prior_xp, expected_xp],
+    })
 
 
 async def prove_host_board(shared, fixture, host, identity, character, pawn, checkpoint, engine):
@@ -4046,6 +4068,37 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
     await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"],
                                     stock_balances)
+
+    before = await stock_balances()
+    start = time.time()
+    reopened = (await fixture.action(70, f"reopen|{quest}")).decode("utf-8")
+    assert reopened == f"stock-board-objective-ready\t{quest}\t-10\t2\t{cash}\t{xp}", reopened
+    ready, final = await wait_for(lambda: captured(2), "the stock journal after reopening the completed quest", timeout=8)
+    runtime.write_json(shared / "b-stock-board-reopened.json", {
+        **identity, "quest": quest, "journal_row": f"{quest}|{ready}|{final}",
+    })
+
+    def reopened_settlement():
+        return next((row for row in worker_events(host.control, since=start)
+                     if (row.get("event"), row.get("quest_id"), row.get("step"), row.get("actor"))
+                     == ("native_board_contract_applied", quest, native_board_contract.COMPLETE, character)), None)
+
+    paid_again = await wait_for(reopened_settlement, "the new stock payout for the reopened quest", timeout=15)
+    after = (before[0] + xp, before[1] + xp, before[2] + cash)
+    assert (paid_again["cash"], paid_again["xp"], paid_again["wallet"]) == (cash, xp, after[2]), paid_again
+    complete, final = await wait_for(lambda: captured(native_board_contract.COMPLETE),
+                                     "the completed journal row for the reopened quest", timeout=8)
+    async with asyncio.timeout(8):
+        while await stock_balances() != after:
+            await asyncio.sleep(.1)
+    assert await fixture.action(72, "callback") == b"stock-board-turnin-callback\t1"
+    assert baseline == checkpoint(engine)["revision"]
+    runtime.write_json(shared / "b-stock-board-reopened-settled.json", {
+        **identity, "verified": True, "quest": quest, "journal_row": f"{quest}|{complete}|{final}",
+        "balances_before": before, "balances_after": after, "checkpoint_unchanged": True,
+    })
+    await message(shared / "a-stock-board-reopened-proof.json",
+                  lambda row: quick_slot_match(identity, row) and row.get("verified") is True, timeout=12)
 
 
 async def prove_guest_simmi(shared, fixture, client, identity):
