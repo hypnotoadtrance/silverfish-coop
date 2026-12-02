@@ -4918,9 +4918,15 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
     observed = await host_prop_at(fixture, held["pose"], settled_unheld["location"], distance=16)
     stationary = []
-    for _ in range(12):
-        await asyncio.sleep(.05)
-        stationary.append(await stock_host_prop_fixture(fixture, 94))
+    async with asyncio.timeout(6):
+        while len(stationary) < 12:
+            await asyncio.sleep(.05)
+            sample = await stock_host_prop_fixture(fixture, 94)
+            # Require a steady received pose before measuring gravity drift.
+            # A stock handle can still shift after the first stable readback.
+            if stationary and math.dist(sample["network"]["location"], stationary[0]["network"]["location"]) > 4:
+                stationary.clear()
+            stationary.append(sample)
     vertical_error = max(abs(sample["location"][2] - sample["network"]["location"][2]) for sample in stationary)
     assert vertical_error <= 8, stationary
     runtime.write_json(shared / "a-stock-host-prop-held.json", {
