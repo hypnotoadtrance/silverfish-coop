@@ -294,10 +294,7 @@ namespace
         if (reason) *reason = "stock_switch_actor_identity_unavailable";
         const auto path = actor_path(name);
         if (path.empty()) return {};
-        const auto world = RC::to_utf8_string(seat.world->GetPathName());
-        const bool persistent = path.starts_with(world) && path.substr(world.size()).starts_with(":PersistentLevel.");
-        auto* actor = persistent ? find<U::UObject>(RC::to_wstring(path).c_str()) :
-            silverfish::native_zone::find_streamed_level_actor(seat.world, path);
+        auto* actor = silverfish::native_zone::find_level_actor(seat.world, path);
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
         return qualify(seat, actor, profile(actor), nullptr, reason);
     }

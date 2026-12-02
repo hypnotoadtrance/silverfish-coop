@@ -27,13 +27,8 @@
 
     U::AActor* placed_script_actor(U::UWorld* world, std::string_view path)
     {
-        if (!live(world) || path.empty() || path.size() > 384) return nullptr;
-        const auto prefix = RC::to_utf8_string(world->GetPathName()) + ":PersistentLevel.";
-        auto* actor = path.starts_with(prefix) ? find<U::AActor>(RC::to_wstring(path).c_str()) :
-            silverfish::native_zone::find_streamed_level_actor(world, path);
-        return live(actor) && actor->HasAnyFlags(U::RF_WasLoaded) &&
-            silverfish::native_zone::visible_actor_level(actor, world) &&
-            RC::to_utf8_string(actor->GetPathName()) == path ? actor : nullptr;
+        auto* actor = silverfish::native_zone::find_level_actor(world, path);
+        return actor && actor->HasAnyFlags(U::RF_WasLoaded) ? actor : nullptr;
     }
 
     struct TriggerRewards

@@ -2655,7 +2655,7 @@ namespace silverfish::native_zone
         return active_exit_level(actor, world, false);
     }
 
-    Unreal::AActor* find_streamed_level_actor(Unreal::UWorld* world, std::string_view path, bool visible)
+    static Unreal::AActor* lookup_level_actor(Unreal::UWorld* world, std::string_view path, bool visible, bool streamed_only)
     {
         constexpr std::string_view level_separator{":PersistentLevel."};
         if (!Unreal::IsInGameThreadRaw() || !live_object(world) || path.size() > 384 ||
@@ -2669,14 +2669,23 @@ namespace silverfish::native_zone
         const auto world_export = owner.substr(dot + 1);
         const auto leaf = path.substr(level + level_separator.size());
         const auto world_path = RC::to_utf8_string(world->GetPathName());
-        if (!silverfish::world_path::package(package) || package == std::string_view{world_path}.substr(0, world_path.find('.')) ||
-            !exit_token(RC::to_wstring(world_export)) || !exit_token(RC::to_wstring(leaf))) return nullptr;
-        const auto package_name = RC::to_wstring(package);
-        const Unreal::FName loaded_name{package_name.c_str(), Unreal::FNAME_Find};
-        if (loaded_name.IsNone()) return nullptr;
-        auto* owned_level = loaded_streaming_level(world, loaded_name);
-        if (!owned_level || owned_level == read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world) ||
-            (visible && !level_visible(owned_level))) return nullptr;
+        if (!silverfish::world_path::package(package) || !exit_token(RC::to_wstring(world_export)) ||
+            !exit_token(RC::to_wstring(leaf))) return nullptr;
+        auto* persistent = read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world);
+        auto* owned_level = persistent;
+        if (owner == world_path)
+        {
+            if (streamed_only || !live_object(persistent)) return nullptr;
+        }
+        else
+        {
+            if (package == std::string_view{world_path}.substr(0, world_path.find('.'))) return nullptr;
+            const auto package_name = RC::to_wstring(package);
+            const Unreal::FName loaded_name{package_name.c_str(), Unreal::FNAME_Find};
+            if (loaded_name.IsNone()) return nullptr;
+            owned_level = loaded_streaming_level(world, loaded_name);
+            if (!owned_level || owned_level == persistent || (visible && !level_visible(owned_level))) return nullptr;
+        }
 
         const auto actor_name = RC::to_wstring(leaf);
         const Unreal::FName name{actor_name.c_str(), Unreal::FNAME_Find};
@@ -2685,6 +2694,16 @@ namespace silverfish::native_zone
         auto* actor = live_object(found) ? Unreal::Cast<Unreal::AActor>(found) : nullptr;
         return actor && actor->GetOuterPrivate() == owned_level && actor->GetLevel() == owned_level &&
             RC::to_utf8_string(actor->GetPathName()) == path ? actor : nullptr;
+    }
+
+    Unreal::AActor* find_level_actor(Unreal::UWorld* world, std::string_view path)
+    {
+        return lookup_level_actor(world, path, true, false);
+    }
+
+    Unreal::AActor* find_streamed_level_actor(Unreal::UWorld* world, std::string_view path, bool visible)
+    {
+        return lookup_level_actor(world, path, visible, true);
     }
 
     void install_hooks()

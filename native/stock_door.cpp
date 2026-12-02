@@ -290,7 +290,7 @@ namespace
             auto prefix = RC::to_utf8_string(seat.world->GetPathName());
             prefix.append(level_separator);
             if (!source.starts_with(prefix) || !name_token(source.substr(prefix.size()))) return {};
-            found = find<U::UObject>(RC::to_wstring(source).c_str());
+            found = silverfish::native_zone::find_level_actor(seat.world, source);
         }
         if (!found || RC::to_utf8_string(found->GetFullName()) != actor) return {};
         return qualify(seat, found, diagnostic, streamed);
