@@ -4885,7 +4885,15 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
 
     held = await message(shared / "b-stock-host-prop-held.json", match, timeout=14)
     observed = await host_prop_at(fixture, held["pose"], settled_unheld["location"])
-    runtime.write_json(shared / "a-stock-host-prop-held.json", {**identity, "pose": observed})
+    stationary = []
+    for _ in range(12):
+        await asyncio.sleep(.05)
+        stationary.append(await stock_host_prop_fixture(fixture, 94))
+    heights = [sample["location"][2] for sample in stationary]
+    assert max(heights) - min(heights) <= 8, stationary
+    runtime.write_json(shared / "a-stock-host-prop-held.json", {
+        **identity, "pose": observed, "stationary": stationary,
+    })
 
     await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
     try:
@@ -4902,7 +4910,8 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
             failure.add_note(f"Could not capture the guest's final prop movement: {capture_error!r}")
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
-        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed, "dropped": settled,
+        **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed,
+        "held_vertical_range_cm": max(heights) - min(heights), "dropped": settled,
     })
 
 
@@ -4953,7 +4962,12 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
                         break
                     await asyncio.sleep(.1)
             runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
-            await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
+            observer = await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
+            stationary = await stock_host_prop_fixture(fixture, 94)
+            assert stationary["held"] and stationary["local_grip"], stationary
+            assert stock_prop_pose_matches(held, stationary, distance=16), (held, stationary)
+            assert all(stock_prop_pose_matches(sample, stationary, distance=16)
+                       for sample in observer["stationary"]), (observer, stationary)
         finally:
             await stock_host_prop_fixture(fixture, 95)
         dropped = await settled_stock_host_prop(

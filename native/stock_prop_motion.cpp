@@ -53,13 +53,14 @@ namespace
     constexpr auto maximum_frequency = 15.0f;
     constexpr auto marker_type = STR("/Script/Engine.TargetPoint");
     constexpr double runtime_reference_height = 393216.;
+    constexpr double host_grip_reference_height = 524288.;
     constexpr unsigned reference_limit = 65535;
     constexpr std::size_t runtime_capacity = 256;
     using Clock = std::chrono::steady_clock;
 
     struct Grip
     {
-        U::FWeakObjectPtr world, driver, controller, pawn, save, actor, root, handle;
+        U::FWeakObjectPtr world, driver, controller, pawn, save, actor, root, handle, marker;
         std::string scope;
         bool published{};
 
@@ -108,6 +109,13 @@ namespace
         // The round-robin queue owns entries. The index only routes notifications.
         std::unordered_map<U::UObject*, std::weak_ptr<GuestPlacedProp>> by_actor;
     } guest_placed;
+    struct GuestHostGrip
+    {
+        U::FWeakObjectPtr marker, actor, root;
+        bool gravity_suppressed{};
+    } guest_host_grip;
+    U::FWeakObjectPtr pending_host_grip;
+    unsigned latest_guest_grip{};
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
     {
@@ -347,7 +355,7 @@ namespace
     }
 
     unsigned marker_reference(U::UObject* marker, const U::UClass* type, U::UWorld* world,
-                              U::UObject* owner, bool host)
+                              U::UObject* owner, bool host, double height = runtime_reference_height)
     {
         if (!live(marker) || !type || marker->GetClassPrivate() != type || marker->HasAnyFlags(U::RF_WasLoaded) ||
             !live(owner) || marker->GetWorld() != world || object_field(marker, STR("Owner")) != owner ||
@@ -355,7 +363,7 @@ namespace
             flag(marker, STR("bActorIsBeingDestroyed")) != false) return 0;
         auto* role = member<U::FByteProperty>(marker, STR("Role"));
         if (!role || role->GetPropertyValueInContainer(marker) != (host ? 3 : 1)) return 0;
-        const double offset = static_cast<U::AActor*>(marker)->K2_GetActorLocation().Z() - runtime_reference_height;
+        const double offset = static_cast<U::AActor*>(marker)->K2_GetActorLocation().Z() - height;
         const auto rounded = std::round(offset);
         return std::isfinite(offset) && rounded >= 1. && rounded <= reference_limit && std::abs(offset - rounded) < .25
             ? static_cast<unsigned>(rounded) : 0;
@@ -403,8 +411,75 @@ namespace
         return false;
     }
 
+    unsigned grip_reference(U::UObject* marker, U::UWorld* world, bool host)
+    {
+        if (!exact(marker, marker_type)) return 0;
+        return marker_reference(marker, find<U::UClass>(marker_type), world,
+            object_field(marker, STR("Owner")), host, host_grip_reference_height);
+    }
+
+    void publish_host_grip(Grip& grip, U::UWorld* world)
+    {
+        if (!grip.published || reference_serial >= reference_limit) return;
+        const auto reference = ++reference_serial;
+        auto* marker = silverfish::native_stock_actor_reference::spawn(world,
+            static_cast<U::AActor*>(grip.actor.Get()), host_grip_reference_height + reference);
+        if (marker && silverfish::native_stock_actor_reference::publish(marker) &&
+            grip_reference(marker, world, true) == reference) grip.marker = marker;
+        else retire_marker(marker, world);
+    }
+
+    bool set_gravity(U::UObject* root, bool enabled)
+    {
+        engine::Call change{root, STR("/Script/Engine.PrimitiveComponent:SetEnableGravity"), 1, 1};
+        if (!change.set_bool(STR("bGravityEnabled"), 0, enabled)) return false;
+        change.invoke(root);
+        return true;
+    }
+
+    void release_guest_host_grip()
+    {
+        const auto previous = std::exchange(guest_host_grip, {});
+        auto* body = previous.root.Get();
+        auto* actor = previous.actor.Get();
+        if (previous.gravity_suppressed && live(actor) && live(body) &&
+            object_field(actor, STR("RootComponent")) == body) set_gravity(body, true);
+    }
+
+    void apply_guest_host_grip(U::UWorld* world, U::UObject* viewer)
+    {
+        auto* active = guest_host_grip.marker.Get();
+        auto* candidate = pending_host_grip.Get();
+        if (guest_host_grip.root.Get() && !grip_reference(active, world, false)) release_guest_host_grip();
+        if (!candidate) return;
+        const auto reference = grip_reference(candidate, world, false);
+        if (!reference || reference < latest_guest_grip) return;
+        auto* actor = object_field(candidate, STR("Owner"));
+        auto* root = prop_root(actor, world, false);
+        if (!root) root = silverfish::native_stock_prop_motion::authored_item_body(world, actor, false);
+        const bool local_grip = object_field(viewer, STR("HeldObject")) == actor ||
+            (root && object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == root);
+        if (local_grip || (active == candidate && guest_host_grip.root.Get() != root)) release_guest_host_grip();
+        if (!root || local_grip || !simulating(root)) return;
+        if (guest_host_grip.marker.Get() == candidate) return;
+        const auto gravity = engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsGravityEnabled"));
+        if (!gravity) return;
+        release_guest_host_grip();
+        if (*gravity && !set_gravity(root, false)) return;
+        guest_host_grip = {candidate, actor, root, *gravity};
+        latest_guest_grip = reference;
+        // Discard the fall accumulated before the stock owner reference arrived.
+        // The actor channel continues to carry current movement while held.
+        if (guest_host_grip.gravity_suppressed)
+        {
+            silverfish::physics_body::VelocityWriter velocity{root};
+            if (velocity.qualified()) velocity.apply({}, {});
+        }
+    }
+
     void publish_release(const Grip& grip, U::UWorld* world)
     {
+        retire_marker(grip.marker.Get(), world);
         if (!grip.published) return;
         auto* actor = grip.actor.Get();
         auto* root = grip.root.Get();
@@ -442,7 +517,8 @@ namespace
     }
     bool unheld_replica(U::UObject* viewer, U::UObject* actor, U::UObject* root)
     {
-        return root && flag(actor, STR("BeingHeld")) == false && !object_field(actor, STR("Holding Actor")) &&
+        return root && guest_host_grip.actor.Get() != actor &&
+            flag(actor, STR("BeingHeld")) == false && !object_field(actor, STR("Holding Actor")) &&
             object_field(viewer, STR("HeldObject")) != actor &&
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
     }
@@ -533,13 +609,19 @@ namespace silverfish::native_stock_prop_motion
         if (index.world.Get() != snapshot.world || index.driver.Get() != snapshot.driver || index.scope != visit ||
             guest_placed.server.Get() != snapshot.server_connection)
         {
-            guest_placed = {};
-            guest_rest_work = {};
+            clear_ordinary_guest();
             index.world = snapshot.world;
             index.driver = snapshot.driver;
             index.scope = visit;
             guest_placed.server = snapshot.server_connection;
+            if (auto* type = find<U::UClass>(marker_type))
+            {
+                std::vector<U::AActor*> markers;
+                U::UGameplayStatics::GetAllActorsOfClass(snapshot.world, type, markers);
+                for (auto* marker : markers) note_guest_host_grip_marker(marker);
+            }
         }
+        apply_guest_host_grip(snapshot.world, snapshot.pawns.front().actor);
         const auto now = Clock::now();
         if (now >= index.next_levels)
         {
@@ -594,6 +676,16 @@ namespace silverfish::native_stock_prop_motion
                 flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt, now);
             guest_placed.bodies.push_back(std::move(entry));
         }
+    }
+
+    void note_guest_host_grip_marker(U::UObject* marker)
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
+        if (!live(world)) return;
+        const auto reference = grip_reference(marker, world, false);
+        if (reference && reference > latest_guest_grip &&
+            reference > grip_reference(pending_host_grip.Get(), world, false)) pending_host_grip = marker;
     }
 
     void note_guest_prop_movement(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
@@ -660,6 +752,9 @@ namespace silverfish::native_stock_prop_motion
     void clear_ordinary_guest()
     {
         if (!U::IsInGameThreadRaw()) return;
+        release_guest_host_grip();
+        pending_host_grip.Reset();
+        latest_guest_grip = 0;
         guest_rest_work = {};
         guest_placed = {};
     }
@@ -867,15 +962,19 @@ namespace silverfish::native_stock_prop_motion
         const bool prune_due = !references.entries.empty() &&
             (now >= references.next_prune || references.world.Get() != snapshot.world || references.scope != scope);
         if (!actor && !held && loot_births.empty() && !prune_due && !authored_work) return;
-        const bool same_seat = held && held->matches(snapshot, local, scope);
+        bool same_seat = held && held->matches(snapshot, local, scope);
         if (same_seat && actor && held->actor.Get() == actor && loot_births.empty() && !prune_due && !authored_work) return;
         if (!admitted_host(snapshot, local, scope))
         {
+            if (held) retire_marker(held->marker.Get(), snapshot.world);
             held.reset();
             return;
         }
         if (!reference_scope(snapshot.world) || references.scope != scope)
         {
+            if (held) retire_marker(held->marker.Get(), static_cast<U::UWorld*>(held->world.Get()));
+            held.reset();
+            same_seat = false;
             clear_references();
             references.world = snapshot.world;
             references.driver = snapshot.driver;
@@ -907,6 +1006,7 @@ namespace silverfish::native_stock_prop_motion
         if (authored_work) publish_authored_props(snapshot.world, actor);
         if (same_seat && actor && held->actor.Get() == actor) return;
         if (same_seat) publish_release(*held, snapshot.world);
+        else if (held) retire_marker(held->marker.Get(), static_cast<U::UWorld*>(held->world.Get()));
         held.reset();
         if (!actor || flag(local.actor, STR("Dead")) != false || flag(snapshot.controller, STR("Loading")) != false) return;
 
@@ -920,12 +1020,14 @@ namespace silverfish::native_stock_prop_motion
             (!uses_only_handle && (flag(actor, STR("BeingHeld")) != true || object_field(actor, STR("Holding Actor")) != local.actor)) ||
             !simulating(root)) return;
         held.emplace(Grip{snapshot.world, snapshot.driver, snapshot.controller, local.actor, local.save,
-            actor, root, handle, std::string{scope}, publish_rigid_motion(actor)});
+            actor, root, handle, {}, std::string{scope}, publish_rigid_motion(actor)});
+        publish_host_grip(*held, snapshot.world);
     }
 
     void clear_ordinary_host()
     {
         if (!U::IsInGameThreadRaw()) return;
+        if (held) retire_marker(held->marker.Get(), static_cast<U::UWorld*>(held->world.Get()));
         held.reset();
         authored = {};
         loot_births.clear();

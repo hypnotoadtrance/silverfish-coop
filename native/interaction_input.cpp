@@ -2335,6 +2335,10 @@ namespace
     void event_post(Iteration& iteration, Unreal::UObject* pawn, Unreal::UFunction* function, void* parameters)
     {
         if (!available()) return;
+        static const Unreal::FName owner_notify{STR("OnRep_Owner"), Unreal::FNAME_Find};
+        if (function && function->GetFName() == owner_notify && !iteration.OriginalFunctionCallPrevented() &&
+            function == find<Unreal::UFunction>(STR("/Script/Engine.Actor:OnRep_Owner")))
+            silverfish::native_stock_prop_motion::note_guest_host_grip_marker(pawn);
         static const Unreal::FName movement_notify{STR("OnRep_ReplicatedMovement")};
         if (function && function->GetFName() == movement_notify)
         {
