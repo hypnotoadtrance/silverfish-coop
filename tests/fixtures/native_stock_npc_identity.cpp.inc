@@ -2,6 +2,7 @@
 #include "campaign_npc.hpp"
 #include "npc_barter.hpp"
 #include "stock_prop_motion.hpp"
+#include <Unreal/Property/FEnumProperty.hpp>
 
 namespace
 {
