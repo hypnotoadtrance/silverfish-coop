@@ -4895,7 +4895,7 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None, *, ba
 
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=not buckshot),
-                           name="npc-ballistic", area=identity["map"], requires="shot-contact")
+                           name="npc-ballistic", area=identity["map"], requires="shot-contact" if identity["map"] == OBSERVATORY else None)
         if not buckshot:
             await run_optional(shared, identity, "a", prove_npc_corpse(shared, fixture, identity, key, host=False),
                                name="npc-corpse", area=identity["map"], requires="npc-ballistic")
@@ -4933,7 +4933,7 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
 
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot, weapon=weapon),
-                           name="npc-ballistic", area=identity["map"], requires="shot-contact")
+                           name="npc-ballistic", area=identity["map"], requires="shot-contact" if identity["map"] == OBSERVATORY else None)
         if not buckshot:
             await run_optional(shared, identity, "b", prove_npc_corpse(shared, fixture, identity, key, host=True),
                                name="npc-corpse", area=identity["map"], requires="npc-ballistic")
