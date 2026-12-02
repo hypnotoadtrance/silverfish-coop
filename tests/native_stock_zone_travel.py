@@ -2978,6 +2978,7 @@ MISSION_DOCUMENTS = {
     "mission-document": ("QPO_Data_01", "/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"),
     "mission-document-mounted": ("SFCoop_MountedMissionDocument", MOUNTED_JOURNAL_TABLE),
 }
+JOURNAL_DELTA_ROWS = tuple(f"SFCoop_JournalDelta_{index}" for index in range(8))
 RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
 WALL_TAPE_QUEST = "QPO_WallTape"
 WALL_TAPE_FLAG = "WallTapeFixture_Flag"
@@ -4171,10 +4172,51 @@ async def prove_guest_mission_documents(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-mission-documents.json", {**identity, "verified": True, "replayed": True})
 
 
+async def prove_guest_journal_delta(shared, client, identity):
+    matches = lambda row: quick_slot_match(identity, row)
+    await message(shared / "b-stock-journal-delta-seeded.json", matches, timeout=14)
+    entries = {f"{quest}|1|2|{MOUNTED_JOURNAL_TABLE}" for quest in JOURNAL_DELTA_ROWS}
+    await wait_for(lambda: entries <= set((client.stock_quest_journal.applied or "").split(",")),
+                   "the full journal baseline in the guest stock save", timeout=14)
+    assert client.gameplay_snapshots.journal_row_updates
+    counter = "snapshot_journal_deltas_decoded"
+    before = client.transport.statistics()[counter]
+    runtime.write_json(shared / "a-stock-journal-delta-ready.json", identity)
+    first = JOURNAL_DELTA_ROWS[0]
+    journal_row = await verify_guest_quest_row(client, first, f"{first}|2|2|{MOUNTED_JOURNAL_TABLE}")
+    assert entries - {f"{first}|1|2|{MOUNTED_JOURNAL_TABLE}"} <= set(client.stock_quest_journal.applied.split(","))
+    count = client.transport.statistics()[counter] - before
+    assert count > 0, count
+    runtime.write_json(shared / "a-stock-journal-delta-proof.json",
+                       {**identity, "decoded": count, "row": journal_row, "verified": True})
+    await message(shared / "b-stock-journal-delta-proof.json", matches, timeout=12)
+
+
+async def prove_host_journal_delta(shared, fixture, host, identity):
+    matches = lambda row: quick_slot_match(identity, row)
+    try:
+        assert await fixture.action(72, "mounted-journal-delta-seed") == b"stock-journal-delta-seeded"
+        runtime.write_json(shared / "b-stock-journal-delta-seeded.json", identity)
+        await message(shared / "a-stock-journal-delta-ready.json", matches, timeout=18)
+        before = host.relay.statistics()
+        assert await fixture.action(72, "mounted-journal-delta-step") == b"stock-journal-delta-advanced"
+        guest = await message(shared / "a-stock-journal-delta-proof.json", matches, timeout=18)
+        after = host.relay.statistics()
+        encoded = after["snapshot_journal_deltas_encoded"] - before["snapshot_journal_deltas_encoded"]
+        encoded_bytes = after["snapshot_journal_delta_encoded_bytes"] - before["snapshot_journal_delta_encoded_bytes"]
+        assert guest.get("verified") and encoded > 0 and encoded_bytes > 0, (guest, encoded, encoded_bytes)
+    finally:
+        assert await fixture.action(72, "mounted-journal-delta-clear") == b"stock-journal-delta-cleared"
+    runtime.write_json(shared / "b-stock-journal-delta-proof.json", {
+        **identity, "verified": True, "encoded": encoded, "encoded_bytes": encoded_bytes, "row": guest["row"],
+    })
+
+
 async def prove_guest_simmi(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     await message(shared / "b-stock-simmi-ready.json", match, timeout=12)
     await prove_guest_mission_documents(shared, fixture, client, identity)
+    await prove_guest_journal_delta(shared, client, identity)
     async def interact():
         async with asyncio.timeout(8):
             while (opened := await fixture.action(67)) in BOARD_INTERACT_RETRY:
@@ -4402,6 +4444,7 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     assert documents[MISSION_DOCUMENTS["mission-document-mounted"][0]].endswith("|" + source), documents
     runtime.write_json(shared / "b-stock-mission-documents.json", {**identity, "rows": documents})
     await message(shared / "a-stock-mission-documents.json", match, timeout=18)
+    await prove_host_journal_delta(shared, fixture, host, identity)
     assert baseline == checkpoint(engine)["revision"]
     quests = {MOUNTED_JOURNAL_QUEST: [1, 2], MOUNTED_JOURNAL_FOLLOWUP: [1, 2]}
 

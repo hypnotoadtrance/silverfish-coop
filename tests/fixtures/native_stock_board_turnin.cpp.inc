@@ -224,11 +224,17 @@ namespace
     constexpr auto mounted_companion_name = STR("SFCoop_MountedQuestCompanion");
     constexpr auto dialogue_start_name = STR("SFCoop_MountedQuestDialogueStart");
     constexpr auto stock_dialogue_start_name = STR("Photo_BrnzQuarry");
+    constexpr int journal_delta_rows = 8;
     constexpr auto runtime_quest_name = STR("SFCoop_RuntimeQuestFixture");
     constexpr auto runtime_quest_title = STR("Caf\u00e9; mark | target 50%");
     constexpr auto runtime_quest_details = STR("First visit, confirm.\nThen report.");
     U::FWeakObjectPtr mounted_board, mounted_configure;
     U::FName configured_offer;
+
+    U::FName journal_delta_key(int index)
+    {
+        return U::FName{RC::to_wstring(std::format("SFCoop_JournalDelta_{}", index)).c_str(), U::FNAME_Add};
+    }
 
     struct RuntimeQuestText
     {
@@ -374,6 +380,33 @@ namespace
             return "stock_mounted_journal_schema_unavailable";
 
         auto* table = find<U::UDataTable>(mounted_table_path);
+        if (role == Role::host && action.starts_with("mounted-journal-delta-"))
+        {
+            if (action == "mounted-journal-delta-step")
+            {
+                auto* entry = active.row(journal_delta_key(0));
+                if (!entry || step->GetPropertyValueInContainer(entry) != 1 ||
+                    final->GetPropertyValueInContainer(entry) < 2) return "stock_journal_delta_step_unavailable";
+                step->SetPropertyValueInContainer(entry, 2);
+                return "stock-journal-delta-advanced";
+            }
+            const bool seed = action == "mounted-journal-delta-seed";
+            if (!seed && action != "mounted-journal-delta-clear") return "stock_journal_delta_action_unavailable";
+            for (int index = 0; index < journal_delta_rows; ++index)
+            {
+                const auto key = journal_delta_key(index);
+                auto* existing = active.row(key);
+                if (seed)
+                {
+                    const auto* definition = table ? table->FindRowUnchecked(key) : nullptr;
+                    auto* entry = !existing && definition ? active.add(key, row) : nullptr;
+                    if (!entry) return "stock_journal_delta_seed_unavailable";
+                    row->CopyCompleteValue(entry, definition);
+                }
+                else if (existing && !active.remove(key, row)) return "stock_journal_delta_clear_unavailable";
+            }
+            return seed ? "stock-journal-delta-seeded" : "stock-journal-delta-cleared";
+        }
         if ((role == Role::host && action == "mounted-seed") || (role == Role::client && action == "mounted-mount"))
         {
             auto* stock = find<U::UDataTable>(stock_path);
@@ -407,6 +440,8 @@ namespace
             const U::FName document_key{STR("SFCoop_MountedMissionDocument"), U::FNAME_Add};
             table->AddRow(document_key, companion_row, schema);
             if (!table->FindRowUnchecked(document_key)) return "stock_mounted_journal_document_unavailable";
+            for (int index = 0; index < journal_delta_rows; ++index)
+                table->AddRow(journal_delta_key(index), next, schema);
             cash->SetPropertyValueInContainer(companion_row, 137);
             xp->SetPropertyValueInContainer(companion_row, 2);
             U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));
