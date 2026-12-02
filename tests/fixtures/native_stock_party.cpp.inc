@@ -319,6 +319,51 @@ namespace
     };
     StockPartyWipeWitness stock_party_wipe_witness;
 
+    struct WipeDamageWitness
+    {
+        U::FWeakObjectPtr pawn, save;
+        std::array<U::FWeakObjectPtr, 5> functions;
+        std::string events;
+    };
+    WipeDamageWitness wipe_damage_witness;
+
+    void observe_wipe_damage(U::UObject* pawn, U::UFunction* function)
+    {
+        auto& witness = wipe_damage_witness;
+        if (!U::IsInGameThreadRaw() || !function || pawn != witness.pawn.Get() || witness.events.size() >= 768 ||
+            std::ranges::none_of(witness.functions, [=](auto& match) { return match.Get() == function; })) return;
+        auto* save = witness.save.Get();
+        if (!save || object_field(pawn, STR("Save")) != save) return;
+        auto* hp = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+        auto* fall = field<U::FDoubleProperty>(pawn, STR("FallTime"));
+        if (!hp || !fall) return;
+        const auto pos = static_cast<U::AActor*>(pawn)->K2_GetActorLocation();
+        witness.events.append(std::format("{}:{:.3f}:{:.3f}:{:.1f};", RC::to_utf8_string(function->GetName()),
+            hp->GetPropertyValueInContainer(save), fall->GetPropertyValueInContainer(pawn), pos.Z()));
+    }
+
+    void watch_wipe_damage(U::UObject* pawn, U::UObject* save)
+    {
+        namespace hook = U::Hook;
+        using Iteration = hook::TCallbackIterationData<void>;
+        static const auto event = hook::RegisterProcessEventPreCallback(
+            [](const Iteration& call, U::UObject* target, U::UFunction* function, void*) {
+                if (!call.OriginalFunctionCallPrevented()) observe_wipe_damage(target, function);
+            }, {false, false, STR("SilverfishPrivatePartyWipe"), STR("Observe stock damage during recovery")});
+        static const auto script = hook::RegisterProcessLocalScriptFunctionPreCallback(
+            [](const Iteration& call, U::UObject* target, U::FFrame& frame, void*) {
+                if (!call.OriginalFunctionCallPrevented()) observe_wipe_damage(target, frame.Node());
+            }, {false, false, STR("SilverfishPrivatePartyWipe"), STR("Observe stock damage called from Blueprint")});
+        if (event == hook::ERROR_ID || script == hook::ERROR_ID) return;
+        wipe_damage_witness = {pawn, save, {
+            find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:OnLanded")),
+            find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Calc_FallDamage")),
+            find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")),
+            find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Deal_DirectDamage")),
+            find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:RadDamage")),
+        }, {}};
+    }
+
     struct StockPartyWipeCollection
     {
         U::FWeakObjectPtr world, save, sentinel;
@@ -708,14 +753,17 @@ namespace
         }
         auto* equipped = object_field(pawn, STR("EquipedItem"));
         const auto pos = pawn->K2_GetActorLocation();
-        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        const auto& witness = wipe_damage_witness;
+        const bool observed = witness.pawn.Get() == pawn && witness.save.Get() == save && !witness.events.empty();
+        return std::format("stock-party-wipe-state\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             RC::to_utf8_string(pawn->GetFullName()), hp->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save),
             maxhp->GetPropertyValueInContainer(pawn), pos.X(), pos.Y(), pos.Z(), bool_field(pawn, STR("Dead"), false) ? 0 : 1,
             bool_field(pawn, STR("bIsCrouched"), true) ? 1 : 0, bool_field(pawn, STR("IsWeaponBlocked"), true) ? 1 : 0,
             jump->GetPropertyValueInContainer(pawn), bool_field(pawn, STR("Aiming"), true) ? 1 : 0,
             live(object_field(pawn, STR("HeldObject"))) ? 1 : 0, live(object_field(handle, STR("GrabbedComponent"))) ? 1 : 0,
             live(equipped) ? RC::to_utf8_string(equipped->GetClassPrivate()->GetPathName()) : "-", selected,
-            inventory.empty() ? "-" : inventory, party_fixture::downed(pawn->GetWorld(), pawn) ? 1 : 0);
+            inventory.empty() ? "-" : inventory, party_fixture::downed(pawn->GetWorld(), pawn) ? 1 : 0,
+            observed ? std::string_view{witness.events} : "-");
     }
 
     struct StockBoneWitness
@@ -1024,8 +1072,10 @@ namespace
         if (request.action == 105)
         {
             if (!host || pawn != local || before <= 0 || before > 5000 || party_fixture::downed(world, local) ||
-                !bool_field(local, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0 ||
-                !stock_party_damage(local, local, before + 1.) || object_field(local, STR("Save")) != canonical ||
+                !bool_field(local, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0)
+                return "stock_party_wipe_host_fatal_unverified";
+            watch_wipe_damage(local, canonical);
+            if (!stock_party_damage(local, local, before + 1.) || object_field(local, STR("Save")) != canonical ||
                 !bool_field(local, STR("Dead"), false)) return "stock_party_wipe_host_fatal_unverified";
             return "stock-party-wipe-host-fatal\t" + name;
         }

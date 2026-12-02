@@ -41,7 +41,7 @@ namespace
         int selected{-1};
         int awake_before_tap{-1};
         std::size_t next_approach{};
-        bool changed_aim{}, tapped{};
+        bool changed_aim{}, tapped{}, awake_since_tap{};
 
         bool matches(U::UWorld* w, U::UObject* p, U::UObject* s) const
         {
@@ -194,14 +194,24 @@ namespace
     void stock_melee_fixture_sample()
     {
         auto& witness = melee_witness;
-        if (!witness.player_target.empty() || !witness.original_health || witness.health <= 0.) return;
+        if (!witness.player_target.empty()) return;
         auto* prop = static_cast<U::AActor*>(witness.prop.Get());
-        if (!stock_actor(prop, static_cast<U::UWorld*>(witness.world.Get()), 3) ||
-            !bool_field(prop, STR("BeingHeld"), false)) return;
-        auto* health = field<U::FDoubleProperty>(prop, STR("Health"));
-        if (!health || !(health->GetPropertyValueInContainer(prop) < witness.health)) return;
+        auto* world = static_cast<U::UWorld*>(witness.world.Get());
+        if (witness.tapped)
+        {
+            if (!stock_actor(prop, world, 1)) return;
+        }
+        else
+        {
+            if (!witness.original_health || witness.health <= 0. || !stock_actor(prop, world, 3) ||
+                !bool_field(prop, STR("BeingHeld"), false)) return;
+            auto* health = field<U::FDoubleProperty>(prop, STR("Health"));
+            if (!health || !(health->GetPropertyValueInContainer(prop) < witness.health)) return;
+        }
         auto* mesh = object_field(prop, STR("PropMesh"));
         if (!live(mesh) || mesh->GetOuterPrivate() != prop) return;
+        if (witness.tapped && !witness.awake_since_tap)
+            witness.awake_since_tap = melee_calls::read_bool(mesh, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake")) == true;
         if (const auto velocity = stock_melee_velocity(mesh))
             witness.peak_speed = std::max(witness.peak_speed, std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]));
         if (const auto center = zone_fixture_vector(mesh, melee_fixture_location))
@@ -502,16 +512,13 @@ namespace
         }
         if (request.action == 91)
         {
-            const auto velocity = player ? std::nullopt : stock_melee_velocity(mesh);
-            if (!witness.tapped || !velocity) return "stock_melee_fixture_guest_motion_unavailable";
+            if (!witness.tapped || player) return "stock_melee_fixture_guest_motion_unavailable";
+            stock_melee_fixture_sample();
             auto* role = field<U::FByteProperty>(toolbox, STR("Role"));
-            const auto awake = melee_calls::read_bool(mesh, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
             return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}\t{}\t{}\t{}", melee_fixture_guid_text, label,
-                std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]),
-                std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
-                           (*center)[2] - witness.prop_origin[2]),
+                witness.peak_speed, witness.peak_displacement,
                 role ? static_cast<int>(role->GetPropertyValueInContainer(toolbox)) : -1,
-                witness.awake_before_tap, awake ? static_cast<int>(*awake) : -1);
+                witness.awake_before_tap, witness.awake_since_tap ? 1 : 0);
         }
         if (witness.tapped || witness.changed_aim || !held_matches())
             return "stock_melee_fixture_guest_tap_unavailable";

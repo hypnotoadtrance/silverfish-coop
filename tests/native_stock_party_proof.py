@@ -574,8 +574,8 @@ async def _wipe_screen(fixture, *, selected="-", enabled=True):
 
 
 async def _wipe_state(fixture, pawn):
-    fields = await _wipe_action(fixture, 108, pawn, "stock-party-wipe-state", 19)
-    name, hp, regen, maximum, x, y, z, dead, crouched, blocked, jump, aim, held, grip, equipped, selected, items, gate = fields
+    fields = await _wipe_action(fixture, 108, pawn, "stock-party-wipe-state", 20)
+    name, hp, regen, maximum, x, y, z, dead, crouched, blocked, jump, aim, held, grip, equipped, selected, items, gate, damage = fields
     numbers = list(map(float, (hp, regen, maximum, x, y, z)))
     assert all(map(math.isfinite, numbers)) and numbers[2] > 0, fields
     bits = (dead, crouched, blocked, aim, held, grip, gate)
@@ -584,7 +584,8 @@ async def _wipe_state(fixture, pawn):
             "position": numbers[3:], "dead": dead == "1", "crouched": crouched == "1", "blocked": blocked == "1",
             "jump": int(jump), "aiming": aim == "1", "held_prop": held == "1", "grip": grip == "1",
             "equipped": equipped, "selected": selected, "downed_gate": gate == "1",
-            "inventory": items.split(",") if items != "-" else []}
+            "inventory": items.split(",") if items != "-" else [],
+            "recovery_damage": damage.rstrip(";").split(";") if damage != "-" else []}
 
 
 def _wipe_guid_set(state):
