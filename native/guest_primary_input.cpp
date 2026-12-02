@@ -1587,6 +1587,8 @@ namespace
         std::deque<PendingImpact> impacts;
         std::deque<ShotRecord> records;
         std::optional<FixtureImpactWitness> fixture_impact;
+        U::FWeakObjectPtr fixture_defeat_target;
+        Clock::time_point fixture_defeat_expires{};
     };
 
     thread_local ResidentShotScope resident_shots;
@@ -2056,6 +2058,12 @@ namespace
             auto* health = field<U::FDoubleProperty>(target, STR("Health"));
             if (character && target->IsA(character) && role && role->GetPropertyValueInContainer(target) == 1 && health)
             {
+                if (resident_shots.fixture_defeat_target.Get() == target &&
+                    Clock::now() < resident_shots.fixture_defeat_expires)
+                {
+                    resident_shots.fixture_defeat_target.Reset();
+                    health->SetPropertyValueInContainer(target, 1.);
+                }
                 const auto before = health->GetPropertyValueInContainer(target);
                 if (std::isfinite(before) && before > 0. && before <= maximum_contact_health)
                     npc = LocalNpcContact{target, before};
@@ -2681,6 +2689,19 @@ namespace silverfish::native_guest_primary_input
     void retire_resident_shots()
     {
         if (U::IsInGameThreadRaw() && !resident_shots.session.empty()) resident_shots = {};
+    }
+
+    bool arm_spawned_defeat_fixture(U::AActor* target)
+    {
+        if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
+            !env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") ||
+            !current_resident_shooter() || !silverfish::campaign_npc::is_spawned_stock_npc(target) ||
+            !silverfish::campaign_npc::is_actor_in_visible_world(
+                target, static_cast<U::UWorld*>(resident_shots.seat.world.Get())) ||
+            !native_guest_item::shared_contact_identity(target).starts_with("npc:")) return false;
+        resident_shots.fixture_defeat_target = target;
+        resident_shots.fixture_defeat_expires = Clock::now() + flight_window;
+        return true;
     }
 
     ResidentShotFixture press_ordinary_fixture(U::UObject* pawn, U::UObject* save, std::string_view guid,

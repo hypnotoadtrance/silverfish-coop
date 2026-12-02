@@ -5768,10 +5768,14 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
     async def observe_send(worker, record):
         if (worker is client and isinstance(record, native_resident_combat.MeleeContactInput)
                 and record.body.startswith(f"{guid}|") and not local_motion):
-            row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 5)
+            row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 7)
             assert row[:2] == [guid, target], row
-            speed, displacement = map(float, row[2:])
+            speed, displacement = map(float, row[2:4])
             local_motion.update(speed=speed, displacement=displacement)
+            runtime.write_json(shared / "a-stock-melee-before-relay.json", {
+                **identity, **local_motion, "role": int(row[4]), "awake": int(row[5]),
+                "report": record.body,
+            })
         return await send(worker, record)
 
     observer = patch.object(relay, "_send", observe_send)

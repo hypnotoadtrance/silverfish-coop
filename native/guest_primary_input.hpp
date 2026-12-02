@@ -46,6 +46,7 @@ namespace silverfish::native_guest_primary_input
         int projectile_births{};
     };
 
+    bool arm_spawned_defeat_fixture(RC::Unreal::AActor* target);
     ResidentShotFixture press_ordinary_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
         std::string_view guid, RC::Unreal::AActor* target = nullptr, bool aim_through_release = false);
 

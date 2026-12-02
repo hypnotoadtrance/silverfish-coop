@@ -250,10 +250,8 @@ namespace
                 !bool_field(actor, STR("Alive"), true)) return "stock_npc_identity_shot_target_unavailable";
             if (request.action == 76 && role == Role::client && verb == "stage-local-defeat")
             {
-                auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
-                if (!health || health->GetPropertyValueInContainer(actor) <= 1.)
+                if (!silverfish::native_guest_primary_input::arm_spawned_defeat_fixture(actor))
                     return "stock_npc_identity_guest_health_unavailable";
-                health->SetPropertyValueInContainer(actor, 1.);
                 return "stock-npc-identity-local-health-staged";
             }
             if (request.action == 76 && role == Role::client && verb.starts_with("fire|"))

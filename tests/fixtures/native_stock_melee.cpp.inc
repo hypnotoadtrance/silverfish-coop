@@ -503,10 +503,13 @@ namespace
         {
             const auto velocity = player ? std::nullopt : stock_melee_velocity(mesh);
             if (!witness.tapped || !velocity) return "stock_melee_fixture_guest_motion_unavailable";
-            return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}", melee_fixture_guid_text, label,
+            auto* role = field<U::FByteProperty>(toolbox, STR("Role"));
+            const auto awake = melee_calls::read_bool(mesh, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake"));
+            return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}\t{}\t{}", melee_fixture_guid_text, label,
                 std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]),
                 std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
-                           (*center)[2] - witness.prop_origin[2]));
+                           (*center)[2] - witness.prop_origin[2]),
+                role ? static_cast<int>(role->GetPropertyValueInContainer(toolbox)) : -1, awake ? static_cast<int>(*awake) : -1);
         }
         if (witness.tapped || witness.changed_aim || !held_matches())
             return "stock_melee_fixture_guest_tap_unavailable";
