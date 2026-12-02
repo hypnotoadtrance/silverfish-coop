@@ -884,7 +884,17 @@ namespace
                     alive->GetPropertyValueInContainer(worker) &&
                     enemy_health->GetPropertyValueInContainer(worker) == dock_guest_reconciliation_health)
                     enemy_health->SetPropertyValueInContainer(worker, health);
-                return std::string{shot.message};
+                std::string reply{shot.message};
+                if (shot.message == "native_resident_shot_fixture_input_busy")
+                {
+                    // Record the stock input state without clearing it to force a shot.
+                    if (!bool_field(controller, STR("Loading"), false)) reply.append("\tLoading");
+                    for (const auto* name : {STR("Dead"), STR("IsWeaponBlocked"), STR("UsingItem"), STR("Reloading"),
+                                             STR("IsChangingAmmo"), STR("Speaking"), STR("HeadUnderWater"),
+                                             STR("Wep_HeldAside"), STR("OnLadder")})
+                        if (!bool_field(pawn, name, false)) reply.append("\t").append(RC::to_utf8_string(name));
+                }
+                return reply;
             }
             auto reply = std::format("stock-dock-shot\t{}\t{}\t{}", shot.sequence, shot.before, shot.after);
             if (reconciliation) reply.append(std::format("\t{:.6f}\t{:.6f}", health, dock_guest_reconciliation_health));
