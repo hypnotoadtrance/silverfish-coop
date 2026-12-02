@@ -115,10 +115,16 @@ namespace
         return nullptr;
     }
 
+    bool owning_level(U::UObject* level, U::UWorld* world)
+    {
+        return world && live(level) && (level == object(world, STR("PersistentLevel")) ||
+            object(level, STR("OwningWorld")) == world);
+    }
+
     bool visible_level(U::UObject* level, U::UWorld* world)
     {
-        return live(level) && (level == object(world, STR("PersistentLevel")) ||
-            (object(level, STR("OwningWorld")) == world && flag(level, STR("bIsVisible"))));
+        return owning_level(level, world) &&
+            (level == object(world, STR("PersistentLevel")) || flag(level, STR("bIsVisible")));
     }
 
     U::UObject* component(U::UObject* actor, const U::TCHAR* member, const U::TCHAR* type)
@@ -626,8 +632,7 @@ namespace
     {
         auto* level = entry.level.Get();
         Device device;
-        if (!live(world) || !live(level) ||
-            (level != object(world, STR("PersistentLevel")) && object(level, STR("OwningWorld")) != world) ||
+        if (!live(world) || !owning_level(level, world) ||
             !resolve_alarm(device, entry.alarm.Get(), level)) return true;
         auto* stop = method(device.alarm, STR("EndAlarm"), 0, 0);
         if (!stop) return false;
@@ -686,8 +691,9 @@ namespace
     {
         auto* actor = static_cast<U::AActor*>(motion.door_actor.Get());
         auto* audio = motion.audio.Get();
-        if (!live(world) || !live(actor) || actor->GetWorld() != world ||
-            flag(actor, STR("bActorIsBeingDestroyed")) || component(actor, garage_audio, audio_type) != audio || !audio)
+        if (!live(world) || !live(actor) || !owning_level(motion.level.Get(), world) ||
+            actor->GetLevel() != motion.level.Get() || flag(actor, STR("bActorIsBeingDestroyed")) ||
+            !audio || component(actor, garage_audio, audio_type) != audio)
             return;
         if (arrived)
         {

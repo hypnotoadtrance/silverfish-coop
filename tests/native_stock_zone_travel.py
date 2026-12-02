@@ -3569,6 +3569,10 @@ async def prove_guest_perdition_power(shared, fixture, client, identity):
 
         second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1], animated=True)
         audio = await perdition_garage_audio(fixture)
+        end = time.monotonic() + 3
+        while audio == (1, 0, 0, 0) and time.monotonic() < end:
+            await asyncio.sleep(.05)
+            audio = await perdition_garage_audio(fixture)
         assert audio == (1, 1, 1, 0), audio
         await verify_guest_perdition_visibility(shared, fixture, client, identity, actors["guest_door"],
                                                 initial_doors["guest_door"][1], first)
