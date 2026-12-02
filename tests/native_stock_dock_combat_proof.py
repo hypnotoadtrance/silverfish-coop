@@ -12,6 +12,7 @@ from tools.silverfish import (
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
+from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -1019,18 +1020,27 @@ async def bottle_impact(shared, fixture, identity, kind, *, host=False):
         assert await state() == (True, 0, 0, 0)
         record(shared, f"a-{prefix}-intact", identity)
 
+    rendered = "-nullrhi" not in {arg.casefold() for arg in _current_startup(()).argv[1:]}
     expected = (False, int(not host), int(not host), int(kind == "acid"))
+    allow_missing_particles = not host and not rendered
+
+    def settled(observed):
+        return observed == expected or (
+            allow_missing_particles and observed == (expected[0], expected[1], 0, expected[3]))
+
     last = None
     try:
         async with asyncio.timeout(7):
-            while (last := await state()) != expected:
+            while not settled(last := await state()):
                 assert last[1] <= 1 and last[2] <= 1 and last[3] <= 1, last
                 await asyncio.sleep(.075)
     except TimeoutError as error:
         raise AssertionError(f"{kind} impact on seat {side}: {last!r}, expected {expected!r}") from error
     await asyncio.sleep(.3)
-    assert await state() == expected
-    record(shared, f"{side}-{prefix}-proof", identity, verified=True, audio=last[1], particles=last[2], pools=last[3])
+    final = await state()
+    assert settled(final), final
+    record(shared, f"{side}-{prefix}-proof", identity, verified=True, audio=final[1], particles=final[2],
+           pools=final[3], rendered=rendered)
 
 
 async def guest(shared, fixture, client, identity, role_frame):
