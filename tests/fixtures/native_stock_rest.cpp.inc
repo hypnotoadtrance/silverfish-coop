@@ -136,15 +136,20 @@ namespace
         }
 #endif
         auto* box = object_field(bed, STR("Box"));
+        const bool correct_bed_class = exact(bed, stock_rest_fixture_bed_class);
+        const bool was_loaded = correct_bed_class && bed->HasAnyFlags(U::RF_WasLoaded);
+        const bool same_world = silverfish::weather_reflection::live_actor(bed, world);
+        const bool owned_box = exact(box, stock_box_type) && box->GetOuterPrivate() == bed;
         if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map ||
-            !exact(bed, stock_rest_fixture_bed_class) || !bed->HasAnyFlags(U::RF_WasLoaded) ||
-            (!streamed && bed->GetPathName() != stock_rest_fixture_bed_path) ||
-            !silverfish::weather_reflection::live_actor(bed, world) ||
+            !correct_bed_class || !was_loaded || (!streamed && bed->GetPathName() != stock_rest_fixture_bed_path) ||
+            !same_world ||
             (role == Role::host && !streamed && !stock_actor(bed, world, 3)) ||
-            !exact(box, stock_box_type) || box->GetOuterPrivate() != bed ||
+            !owned_box ||
             !exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
             object_field(pawn, STR("Save")) != save || !bool_field(pawn, STR("Dead"), false))
-            return "stock_rest_fixture_scope_unavailable";
+            return std::format("stock_rest_fixture_scope_unavailable class={} loaded={} world={} box={} save={} pawn_alive={}",
+                correct_bed_class, was_loaded, same_world, owned_box, object_field(pawn, STR("Save")) == save,
+                bool_field(pawn, STR("Dead"), false));
         const auto ticks = stock_rest_fixture_clock(save);
         if (!ticks) return "stock_rest_fixture_clock_unavailable";
         if (action == 87)
