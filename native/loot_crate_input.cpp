@@ -333,7 +333,9 @@ namespace
     bool lockable_crate(U::UObject* actor, U::UWorld* world)
     {
         const auto* profile = silverfish::shared_loot::authored_profile(actor);
-        return profile && profile->stock_class->pry_entry && actor_in_world(actor, world) &&
+        return world && profile && profile->stock_class->pry_entry &&
+            (profile->discovery_index ? !profile->runtime_id &&
+                silverfish::shared_loot::authored_crate_world(actor) == world : actor_in_world(actor, world)) &&
             boolean(actor, STR("Looted"), false);
     }
 
@@ -341,6 +343,13 @@ namespace
     {
         if (!live(actor) || !boolean(actor, STR("bActorIsBeingDestroyed"), false) ||
             !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return {};
+        const auto* profile = hinged ? nullptr : silverfish::shared_loot::authored_profile(actor);
+        if (profile && profile->discovery_index)
+        {
+            auto name = silverfish::shared_loot::resident_crate_identity(world, actor);
+            return name.size() <= silverfish::native_loot_crate_input::max_crate_identity &&
+                name.find_first_of("\t\r\n@") == name.npos ? name : std::string{};
+        }
         auto name = RC::to_utf8_string(actor->GetFullName());
         if (hinged && static_cast<U::AActor*>(actor)->GetLevel() != object(world, STR("PersistentLevel")))
             name.insert(0, "stream:");
@@ -367,15 +376,16 @@ namespace
         if (identity.starts_with(streamed)) identity.remove_prefix(streamed.size());
         const auto split = identity.find(' ');
         if (split == identity.npos) return nullptr;
-        const auto path = RC::to_wstring(identity.substr(split + 1));
-        auto* actor = find<U::UObject>(path.c_str());
+        const bool discovered = !hinged && identity.find(' ', split + 1) != identity.npos;
+        auto* actor = discovered ? silverfish::shared_loot::find_resident_crate(world, identity)
+            : find<U::UObject>(RC::to_wstring(identity.substr(split + 1)).c_str());
         auto* base = find<U::UClass>(hinged ? STR("/Game/Assets/StaticMeshes/Doors/BasicDoor_Master.BasicDoor_Master_C") :
             STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C"));
         if (!base || !live(actor) || !actor->IsA(base) ||
             !silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world) ||
             !actor->HasAnyFlags(U::RF_WasLoaded) || (authoritative && !has_role(actor, 3)) ||
             !boolean(actor, STR("bActorIsBeingDestroyed"), false) ||
-            RC::to_utf8_string(actor->GetFullName()) != identity ||
+            (!discovered && RC::to_utf8_string(actor->GetFullName()) != identity) ||
             (hinged ? !boolean(actor, STR("LockBroken"), false) : !lockable_crate(actor, world))) return nullptr;
         return actor;
     }
@@ -1175,10 +1185,10 @@ namespace silverfish::native_loot_crate_input
     bool project_resident_crate_unlock(U::UWorld* world, U::UObject* pawn, std::string_view identity)
     {
         if (!ready() || !native_interaction_input::is_resident_pawn(pawn, false) ||
-            static_cast<U::AActor*>(pawn)->GetWorld() != world || identity.size() > 384) return false;
+            static_cast<U::AActor*>(pawn)->GetWorld() != world || identity.size() > max_crate_identity) return false;
         auto* actor = find_lockpick_actor(world, identity, false, false);
         const bool hinged = actor == nullptr;
-        if (hinged) actor = find_lockpick_actor(world, identity, true, false);
+        if (hinged && identity.size() <= 384) actor = find_lockpick_actor(world, identity, true, false);
         if (!actor) return false;
         if (boolean(actor, STR("Locked"), false)) return true;
         auto* property = field<U::FBoolProperty>(actor, STR("Locked"));

@@ -71,6 +71,7 @@ namespace silverfish::shared_loot
     const authored_loot::Profile* authored_profile(RC::Unreal::UObject* crate);
     bool is_known_resident_crate_press(RC::Unreal::UWorld* world, RC::Unreal::UObject* box, bool host = false);
     std::string resident_crate_press_name(RC::Unreal::UWorld* world, RC::Unreal::UObject* box, bool host = false);
+    std::string resident_crate_identity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     std::size_t resident_crate_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate,
         std::optional<double> vehicle_roll = {});
     std::optional<double> settled_resident_guest_vehicle_lid(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);

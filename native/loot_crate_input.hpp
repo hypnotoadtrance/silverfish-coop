@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -14,6 +15,8 @@ namespace RC::Unreal { struct FFrame; class UFunction; class UObject; class UWor
 
 namespace silverfish::native_loot_crate_input
 {
+    inline constexpr std::size_t max_crate_identity = 896;
+
     struct ResidentLockpick
     {
         std::uint64_t sequence{};

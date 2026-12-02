@@ -50,13 +50,17 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
 
     def test_only_resident_lane_accepts_lockable_crate_rolls(self):
-        crate = next(name for name, area in native_loot.CRATES.items() if area == OBSERVATORY
+        stock = next(name for name, area in native_loot.CRATES.items() if area == OBSERVATORY
                      and name.endswith(":PersistentLevel.LootLocker_Small_BP_C_0"))
-        body = transfer.report_body(self.epoch, crate, {**self.outcome, "trait_calls": 1})
-        self.assertTrue(transfer.supported(crate, OBSERVATORY, resident=True))
-        self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["crate"], crate)
-        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
-            transfer.decode_report(body, OBSERVATORY)
+        family, actor = stock.split(" ", 1)
+        asset = "/Game/Classes/Actors/Lootables/LootLocker_Small_BP.LootLocker_Small_BP_C"
+        discovered = f"{family} {asset} {actor.removesuffix('_0')}_9"
+        for crate in (stock, discovered):
+            body = transfer.report_body(self.epoch, crate, {**self.outcome, "trait_calls": 1})
+            self.assertTrue(transfer.supported(crate, OBSERVATORY, resident=True))
+            self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["crate"], crate)
+            with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+                transfer.decode_report(body, OBSERVATORY)
 
     def test_streamed_runtime_roll_qualifies_its_exact_stock_output_level(self):
         crate = f"{runtime_crate(3)}|{STREAM_LEVEL}"

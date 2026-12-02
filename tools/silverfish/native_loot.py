@@ -891,8 +891,7 @@ def parse_lockpick(fields):
 
 
 def resident_lockpick_actor(actor, area, kind):
-    return (kind in ("crate", "door") and native_stock_door.matches_area(actor, area)
-            and (kind != "crate" or lockable_container(actor, area)))
+    return lockable_container(actor, area) if kind == "crate" else kind == "door" and lockpick_door(actor, area)
 
 
 def resident_unlock_actor(actor, area):

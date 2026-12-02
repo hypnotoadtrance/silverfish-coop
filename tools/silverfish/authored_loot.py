@@ -525,9 +525,11 @@ GUARANTEED_CRATES |= {full_name(area, actor, family) for family, area, actor, _,
 LEGACY_CRATE = full_name(*PLACEMENTS[0][:2])
 LOCKABLE_CONTAINER_CLASSES = KEYLESS_LOCK_CLASSES | KEYED_LOCK_CLASSES
 _DUMPSTER_FAMILY = "Loot_Dumpster_BP_C"
+_SMALL_LOCKER_FAMILY = "LootLocker_Small_BP_C"
 DISCOVERED_CAPACITIES = {"LootCrate_Small_BP_C": 2, **{
     family: capacity for family, capacity in CLASS_CAPACITIES.items()
-    if family not in LOCKABLE_CONTAINER_CLASSES and (family not in RANDOM_LID_CLASSES or family == _DUMPSTER_FAMILY)
+    if family == _SMALL_LOCKER_FAMILY
+    or family not in LOCKABLE_CONTAINER_CLASSES and (family not in RANDOM_LID_CLASSES or family == _DUMPSTER_FAMILY)
 }}
 _RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/]+):([1-9][0-9]{0,4})")
 _RUNTIME_LEVEL = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel")
@@ -564,6 +566,8 @@ def crate_area(crate: object) -> str | None:
             return None
         runtime_source, streamed, level = actor_source.partition("|")
         if runtime := _RUNTIME_SOURCE.fullmatch(runtime_source):
+            if family == _SMALL_LOCKER_FAMILY:
+                return None
             area, number = runtime.groups()
             if int(number) > 65535 or not valid_campaign_package(area):
                 return None
@@ -573,6 +577,8 @@ def crate_area(crate: object) -> str | None:
                     return None
             return area
         source = actor_source
+    elif family == _SMALL_LOCKER_FAMILY:
+        return None
     return actor_source_map(source)
 
 
@@ -614,8 +620,11 @@ def vehicle_lock(container: str, area: str | None) -> bool:
 
 
 def lockable_container(container: str, area: str | None) -> bool:
-    return (area is not None and CRATES.get(container) == area
-            and container.partition(" ")[0] in LOCKABLE_CONTAINER_CLASSES)
+    if area is None or not isinstance(container, str):
+        return False
+    family = container.partition(" ")[0]
+    return ((family in LOCKABLE_CONTAINER_CLASSES and CRATES.get(container) == area)
+            or (family == _SMALL_LOCKER_FAMILY and discovered_crate(container) and crate_area(container) == area))
 
 
 def key_unlock_only(container: str, area: str | None) -> bool:

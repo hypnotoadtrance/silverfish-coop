@@ -2188,6 +2188,12 @@ namespace silverfish::shared_loot
         return profile ? resident_container_name(box->GetOuterPrivate(), *profile) : std::string{};
     }
 
+    std::string resident_crate_identity(Unreal::UWorld* world, Unreal::UObject* crate)
+    {
+        const auto* profile = world ? resident_crate_profile(crate, world, true) : nullptr;
+        return profile ? resident_container_name(crate, *profile) : std::string{};
+    }
+
     std::size_t resident_crate_capacity(Unreal::UWorld* world, Unreal::UObject* crate, std::optional<double> vehicle_roll)
     {
         if (!Unreal::IsInGameThreadRaw() || !world) return 0;
@@ -2732,7 +2738,7 @@ namespace silverfish::shared_loot
             return nullptr;
         }
 
-        const authored_loot::StockClass* container_family(Unreal::UClass* type)
+        const authored_loot::StockClass* container_family(Unreal::UClass* type, bool placed = false)
         {
             static const auto families = [] {
                 std::unordered_map<std::basic_string_view<Unreal::TCHAR>, const authored_loot::StockClass*> result;
@@ -2745,11 +2751,10 @@ namespace silverfish::shared_loot
                 {
                     const auto* stock = family->second;
                     const auto* presentation = authored_loot::presentation_for(stock);
-                    // The stock dumpster uses ClearLoot for observers, including the lid.
-                    // Other randomized lids still require their qualified projection.
-                    return stock->pry_entry ||
-                        (presentation && presentation->random_lid && stock != &authored_loot::dumpster)
-                        ? nullptr : stock;
+                    const bool supported_lock = placed && stock == &authored_loot::small_locker;
+                    // ClearLoot handles the observer's lid animation for supported containers.
+                    const bool needs_lid_projection = presentation && presentation->random_lid && !has_stock_clear(stock);
+                    return (stock->pry_entry && !supported_lock) || needs_lid_projection ? nullptr : stock;
                 }
                 // A data-only child can change defaults and meshes while retaining the stock graph.
                 const Unreal::TFieldRange<Unreal::UFunction> functions(current, Unreal::EFieldIterationFlags::None);
@@ -2823,7 +2828,7 @@ namespace silverfish::shared_loot
         if (!Unreal::IsInGameThreadRaw()) return nullptr;
         if (!crate->HasAnyFlags(Unreal::RF_WasLoaded)) return runtime_profile(crate);
         auto* type = crate->GetClassPrivate();
-        const auto* family = container_family(type);
+        const auto* family = container_family(type, true);
         if (!family) return nullptr;
         auto* actor = Unreal::Cast<Unreal::AActor>(crate);
         auto* world = actor ? crate_level_world(actor) : nullptr;
@@ -2834,6 +2839,15 @@ namespace silverfish::shared_loot
         auto key = world_path + STR("|") + path;
         auto* guarantee = field<Unreal::FBoolProperty>(crate, STR("GuaranteeSpawn"));
         if (!guarantee) return nullptr;
+        bool extra_open_ping{};
+        if (family == &authored_loot::small_locker)
+        {
+            auto* key = field<Unreal::FClassProperty>(crate, STR("KeyItem"));
+            auto* ping = field<Unreal::FBoolProperty>(crate, STR("Ping_IfOpened"));
+            // A placed locker with an assigned key must qualify for its key-specific path.
+            if (!key || !ping || key->GetObjectPropertyValue(key->ContainerPtrToValuePtr<void>(crate))) return nullptr;
+            extra_open_ping = ping->GetPropertyValueInContainer(crate);
+        }
         if (const auto cached = discovery_index.find(key); cached != discovery_index.end())
         {
             auto& known = discovered[cached->second];
@@ -2852,6 +2866,7 @@ namespace silverfish::shared_loot
         placed.profile = {placed.world.c_str(), placed.path.c_str(), salt->GetPropertyValueInContainer(crate)};
         placed.profile.stock_class = family;
         placed.profile.guarantee_spawn = guarantee->GetPropertyValueInContainer(crate);
+        placed.profile.extra_open_ping = extra_open_ping;
         placed.profile.discovery_index = index + 1;
         discovery_index.emplace(std::move(key), index);
         return &placed.profile;

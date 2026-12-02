@@ -5391,9 +5391,10 @@ namespace
         const auto sequence = resident_status_sequence(status);
         const auto before = title_number<int>(fields[9]);
         const auto flag = [](std::string_view value) { return value == "0" || value == "1"; };
+        const auto identity_limit = fields[11] == "crate" ? silverfish::native_loot_crate_input::max_crate_identity : 384;
         std::string local, rows, message = "stock_lockpick_refused_scope";
         if (sequence > 0 && world && area == fields[6] && before && *before > 0 && flag(fields[8]) &&
-            flag(fields[10]) && (fields[11] == "door" || fields[11] == "crate") && fields[2].size() <= 384 &&
+            flag(fields[10]) && (fields[11] == "door" || fields[11] == "crate") && fields[2].size() <= identity_limit &&
             fields[5].size() == 32 && std::ranges::all_of(fields[5], [](char value) {
                 return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
             }))

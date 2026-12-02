@@ -140,7 +140,16 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
                                          "native_guest_lockpick_stack_reconciled", reported_remaining=0, remaining=1)
 
     async def test_resident_report_retries_the_same_operation_without_checkpoint(self):
-        crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))
+        family = "LootLocker_Small_BP_C"
+        asset = "/Game/CoopFixtures/LoftLocker.LoftLocker_C"
+        level = "/Game/CoopFixtures/Loft.Loft:PersistentLevel"
+        crate = f"{family} {asset} {OBSERVATORY}|{level}.LoftLocker_C_4"
+        self.assertNotIn(crate, CRATES)
+        self.assertTrue(native_loot.resident_lockpick_actor(crate, OBSERVATORY, "crate"))
+        self.assertFalse(native_loot.resident_lockpick_actor(crate, OBSERVATORY, "door"))
+        self.assertFalse(native_loot.resident_lockpick_actor(crate, CROSSROADS, "crate"))
+        self.assertFalse(lockable_container(f"{family} {asset} runtime:{OBSERVATORY}:4", OBSERVATORY))
+        self.assertIsNone(native_loot.crate_area(f"{family} {OBSERVATORY}.Observitory_P:PersistentLevel.LoftLocker_C_4"))
         character, pawn, guid, epoch = "guest", "Player_FP_C exact guest", "A" * 32, "e" * 32
         game = {"state": "hosting", "map": OBSERVATORY, "extra": "keep the full snapshot"}
         host = SimpleNamespace(
@@ -162,6 +171,7 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_args_list, [call(*args, timeout=2, update_status=False)] * 2)
         self.assertIs(host.last_game, game)
         self.assertFalse(result[native_loot.LOCKPICK_RESULT]["locked"])
+        self.assertEqual(result[native_loot.LOCKPICK_RESULT]["crate"], crate)
         self.assertFalse(host.party["players"][character]["native_inventory"])
         retain.assert_not_awaited()
         host.native_pickup.forget_committed_row.assert_called_once_with(character, guid)
