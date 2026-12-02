@@ -3138,7 +3138,7 @@ async def prove_guest_scripted_aggression(shared, fixture, client, identity):
         assert await fixture.action(212, "aggro-unload") == b"stock-scripted-aggression-unloading"
 
 
-async def prove_host_scripted_aggression(shared, fixture, identity, checkpoint, engine):
+async def prove_host_scripted_aggression(shared, fixture, identity, guest_pawn, checkpoint, engine):
     match = lambda row: quick_slot_match(identity, row)
     revision = checkpoint(engine)["revision"]
     actor = await load_scripted_aggression(fixture)
@@ -3148,10 +3148,11 @@ async def prove_host_scripted_aggression(shared, fixture, identity, checkpoint, 
                            {**identity, "actor": actor, "target": before[1]})
         guest = await message(shared / "a-stock-scripted-aggression-proof.json", match, timeout=20)
         after = await scripted_aggression_state(fixture)
-        assert before[1] == "-" and after[1] == identity["pawn"] and after[0] >= before[0], (before, after)
+        assert before[1] == "-" and after[1] == guest_pawn and after[0] >= before[0], (before, after)
         assert guest["actor"] == actor and guest["replayed"] and checkpoint(engine)["revision"] == revision
         runtime.write_json(shared / "b-stock-scripted-aggression-proof.json",
-                           {**guest, "host_target": after[1], "host_level": after[0], "checkpoint_unchanged": True})
+                           {**guest, "host_target": after[1], "host_guest_pawn": guest_pawn,
+                            "host_level": after[0], "checkpoint_unchanged": True})
     finally:
         assert await fixture.action(212, "aggro-unload") == b"stock-scripted-aggression-unloading"
 
@@ -5610,7 +5611,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
-            await run_optional(shared, guest, "b", prove_host_scripted_aggression(shared, fixture, guest, checkpoint, engine),
+            await run_optional(shared, guest, "b", prove_host_scripted_aggression(shared, fixture, guest, pawn, checkpoint, engine),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b",
                                prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),

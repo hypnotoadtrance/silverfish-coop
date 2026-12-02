@@ -92,6 +92,8 @@ The Wall's stock tape uploader advanced the guest's journal immediately and sync
 
 On `rc-bd19f1d`, an isolated Direct IP guest received the Forest bounty's underlying flag and journal step. The stock flag updater advanced the host's counter from zero, and the guest preserved a completed stage when that counter was later cleared. Retest Fan the Flames in Forest and Brown Out in Dry Dock over Steam.
 
+On `rc-ce91a63`, the City's stock Baron aggression trigger targeted the initiating guest on both isolated Direct IP seats. Recheck the full encounter over Steam, including who the Baron pursues and whether damage and death agree between players.
+
 ## Report a bug
 
 Include the candidate tag, map or landmark, item or NPC, connection type, and what each player saw. [Open an issue](https://github.com/hypnotoadtrance/silverfish-coop/issues/new)
