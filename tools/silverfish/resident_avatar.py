@@ -172,7 +172,7 @@ class View:
             return
         scope = session, epoch, area, save, pawn
         if self.applied is None or self.applied[0] != scope:
-            self.applied = scope, ()
+            self.applied = scope, None
         if self.applied[1] == rows:
             return
         body = ("\n".join(rows) + "\n").encode("ascii") if rows else b"-\n"

@@ -79,11 +79,11 @@ namespace
     struct Peer
     {
         U::FWeakObjectPtr pawn, movement, body, head, plumage, tail, helmet, head_pivot;
-        std::int32_t id{};
+        std::int32_t id{-1};
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
         Clock::time_point next_attempt{}, head_retry{};
-        bool seen{}, owns_body{};
+        bool seen{}, owns_body{}, hide_plumage{};
         EyeMaterial eyes;
     };
 
@@ -394,21 +394,24 @@ namespace
         const U::FName neck{STR("Head"), U::FNAME_Find};
         Call index{body, STR("/Script/Engine.SkinnedMeshComponent:GetBoneIndex"), 2};
         if (neck.IsNone() || !index.name(STR("BoneName"), neck) || index.int_result() < 0) return false;
-        const auto location = [body](U::FName socket) {
-            Call query{body, STR("/Script/Engine.SceneComponent:GetSocketLocation"), 2};
-            return query.name(STR("InSocketName"), socket) ? query.structure_result<Vector>(vector_type) : std::nullopt;
-        };
-        const auto joint = location(neck), origin = location(head_socket);
-        // A newly assigned skeletal mesh can return the component origin for the neck until its first pose.
-        if (!joint || !origin || !(std::hypot((*joint)[0] - (*origin)[0], (*joint)[1] - (*origin)[1],
-                (*joint)[2] - (*origin)[2]) <= 30.)) return false;
+        // Component-space origins let us distinguish an evaluated head bone
+        // from the identity transform returned before the first pose.
+        const auto joint = socket_transform(body, neck, 2);
+        if (!joint) return false;
+        const auto& bone = joint->Translation;
+        const auto bone_distance = std::hypot(bone.X, bone.Y, bone.Z);
+        if (!std::isfinite(bone_distance) || bone_distance < 1.) return false;
+        const auto socket = head_socket.IsNone() ? std::nullopt : socket_transform(body, head_socket, 2);
+        const bool nearby = socket && std::hypot(bone.X - socket->Translation.X, bone.Y - socket->Translation.Y,
+                                                   bone.Z - socket->Translation.Z) <= 30.;
 
         auto* head = entry.head.Get();
-        U::FWeakObjectPtr pivot{bind_component(pawn, body, scene_class, head_socket)};
+        U::FWeakObjectPtr pivot{bind_component(pawn, body, scene_class, socket ? head_socket : neck)};
         if (!pivot.Get()) return false;
-        // UE computes the mesh's authored offset when we reparent it to the neck.
+        // Retain the authored facing. Only preserve the head's world position
+        // when its authored socket and the evaluated neck actually agree.
         if (attach_component(pivot.Get(), body, neck, 2, 1, 0) &&
-            attach_component(head, pivot.Get(), U::FName{}, 1, 1, 1))
+            attach_component(head, pivot.Get(), U::FName{}, nearby ? 1 : 2, nearby ? 1 : 2, nearby ? 1 : 0))
         {
             entry.head_pivot = pivot;
             return true;
@@ -418,11 +421,17 @@ namespace
         return false;
     }
 
+    bool show_head(Peer& entry, bool visible)
+    {
+        if (auto* plume = entry.plumage.Get()) visibility(plume, visible && !entry.hide_plumage);
+        if (auto* helmet = entry.helmet.Get()) visibility(helmet, visible);
+        return visibility(entry.head.Get(), visible);
+    }
+
     bool apply_head(Peer& entry, U::AActor* pawn, U::UObject* body, U::UObject* mesh)
     {
-        // The stock player's HelmetSocket sits 155 cm from the Head bone.
-        const U::FName head_socket{STR("HeadSocket"), U::FNAME_Find};
-        if (head_socket.IsNone() || !has_socket(body, head_socket)) return false;
+        U::FName head_socket{STR("HeadSocket"), U::FNAME_Find};
+        if (!has_socket(body, head_socket)) head_socket = {};
         if (auto* old_pivot = entry.head_pivot.Get(); old_pivot &&
             reflect::object_field(entry.head.Get(), STR("AttachParent")) == old_pivot)
             attach_component(entry.head.Get(), body, head_socket);
@@ -471,20 +480,19 @@ namespace
         const int eyes = eye_slot(head);
         reset_materials(head, eyes);
         entry.eyes = tint_head(head, selected, profile, eyes);
+        entry.hide_plumage = selected.hide_plumage;
         if (auto* plume = entry.plumage.Get())
         {
             reset_materials(plume);
             tint_mesh(plume, profile);
-            visibility(plume, !selected.hide_plumage);
         }
-        if (auto* helmet = entry.helmet.Get()) visibility(helmet, true);
         if (tail)
         {
             reset_materials(tail);
             tint_mesh(tail, profile);
             visibility(tail, true);
         }
-        return visibility(head, true) && visibility(body, true);
+        return show_head(entry, entry.head_retry == Clock::time_point{}) && visibility(body, true);
     }
 
     struct LiveReader
@@ -536,7 +544,7 @@ namespace
         return number >= 0 ? std::optional{number} : std::nullopt;
     }
 
-    void update(Peer& entry, U::AActor* pawn, const appearance::Descriptor& target)
+    void update(Peer& entry, U::AActor* pawn, const appearance::Descriptor* target)
     {
         auto* movement = read(live.pawn_mesh, pawn);
         if (!reflect::live(movement) || !movement->IsA(static_cast<U::UClass*>(live.mesh.Get())) ||
@@ -546,45 +554,56 @@ namespace
             retire(entry);
             entry.movement = movement;
         }
+        static const appearance::Appearance stock_look;
+        const auto& look = target ? target->look : stock_look;
+        const auto revision = target ? target->revision : 0;
         const bool visible_stock = reflect::live(read(live.skin, movement)) &&
             live.visible->GetPropertyValueInContainer(movement) && !live.hidden->GetPropertyValueInContainer(movement) &&
-            !live.owner_only->GetPropertyValueInContainer(movement);
+            !live.owner_only->GetPropertyValueInContainer(movement) &&
+            reflect::flag(movement, STR("bOwnerNoSee")) == false && reflect::flag(pawn, STR("bHidden")) == false;
         if (visible_stock)
         {
             if (entry.owns_body) retire(entry);
             entry.body = movement;
-            entry.revision = target.revision;
+            entry.revision = revision;
             return;
         }
         if (!entry.owns_body) entry.body = U::FWeakObjectPtr{};
         if (entry.owns_body && entry.body.Get() && entry.head.Get() && entry.applied)
         {
-            if (entry.revision == target.revision || same_look(*entry.applied, target.look))
+            if (!target || entry.revision == revision || same_look(*entry.applied, look))
             {
-                entry.revision = target.revision;
+                if (target) entry.revision = revision;
                 if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
                 {
-                    entry.head_retry = {};
-                    attach_to_neck(entry, pawn, entry.body.Get(), U::FName{STR("HeadSocket"), U::FNAME_Find});
+                    auto* body = entry.body.Get();
+                    U::FName socket{STR("HeadSocket"), U::FNAME_Find};
+                    if (!has_socket(body, socket)) socket = {};
+                    if (attach_to_neck(entry, pawn, body, socket))
+                    {
+                        entry.head_retry = {};
+                        show_head(entry, true);
+                    }
+                    else entry.head_retry = frame.now + std::chrono::milliseconds{125};
                 }
                 return;
             }
         }
         if (frame.now < entry.next_attempt) return;
-        const auto selected = select_assets(target.look, entry.body.Get());
+        const auto selected = select_assets(look, entry.body.Get());
         if (!selected)
         {
             entry.next_attempt = frame.now + std::chrono::milliseconds{125};
             return;
         }
-        if (!apply(entry, pawn, movement, *selected, target.look))
+        if (!apply(entry, pawn, movement, *selected, look))
         {
             retire(entry);
             entry.next_attempt = frame.now + std::chrono::seconds{1};
             return;
         }
-        entry.applied = target.look;
-        entry.revision = target.revision;
+        entry.applied = look;
+        entry.revision = revision;
         entry.next_attempt = {};
     }
 }
@@ -613,41 +632,45 @@ void view::sync(const census::Snapshot& snapshot, std::string_view session, std:
     }
     const auto& local = snapshot.pawns.front();
     const auto local_id = id(local.actor, snapshot);
-    if (!local_id || local.guest_slot != 0 || local.controller != snapshot.controller)
+    if (!reflect::live(local.actor) || local.guest_slot != 0 || local.controller != snapshot.controller)
     {
         clear();
         return;
     }
     frame.now = Clock::now();
     for (auto& current : frame.peers) current.seen = false;
-    for (const auto& peer : peers)
+    const auto remote_pawns = std::span{snapshot.pawns}.subspan(1);
+    std::array<std::optional<std::int32_t>, census::host_roster_limit> remote_ids{};
+    for (std::size_t index = 0; index < remote_pawns.size(); ++index)
+        remote_ids[index] = id(remote_pawns[index].actor, snapshot);
+
+    for (std::size_t index = 0; index < remote_pawns.size(); ++index)
     {
-        if (peer.session != session || peer.visit != visit || peer.map != snapshot.map || !peer.revision ||
-            peer.player_id < 0 || peer.player_id == *local_id ||
-            std::ranges::count(peers, peer.player_id, &appearance::Descriptor::player_id) != 1) continue;
-        U::AActor* target{};
-        bool duplicate{};
-        for (const auto& other : std::span{snapshot.pawns}.subspan(1))
+        const auto& remote = remote_pawns[index];
+        auto* pawn = remote.actor;
+        if (!reflect::live(pawn) || pawn->GetClassPrivate() != live.player.Get() || pawn->GetWorld() != snapshot.world ||
+            live.destroying->GetPropertyValueInContainer(pawn) || pawn == local.actor || remote.controller == local.controller)
+            continue;
+        // The admitted engine pawn can need a body before its appearance row
+        // arrives. Only a unique current PlayerState can supply its look.
+        const auto player_id = remote_ids[index];
+        const bool known = player_id && player_id != local_id && std::ranges::count(remote_ids, player_id) == 1;
+        const appearance::Descriptor* target{};
+        if (known && std::ranges::count(peers, *player_id, &appearance::Descriptor::player_id) == 1)
         {
-            if (other.actor == local.actor || other.controller == local.controller || id(other.actor, snapshot) != peer.player_id)
-                continue;
-            if (target) { duplicate = true; break; }
-            target = other.actor;
+            const auto match = std::ranges::find(peers, *player_id, &appearance::Descriptor::player_id);
+            if (match->session == session && match->visit == visit && match->map == snapshot.map && match->revision)
+                target = &*match;
         }
-        if (!target || duplicate) continue;
-        auto current = std::ranges::find(frame.peers, peer.player_id, &Peer::id);
+        auto current = std::ranges::find_if(frame.peers, [pawn](const Peer& peer) { return peer.pawn.Get() == pawn; });
         if (current == frame.peers.end())
         {
-            frame.peers.push_back(Peer{.pawn = target, .id = peer.player_id});
+            frame.peers.push_back(Peer{.pawn = pawn});
             current = std::prev(frame.peers.end());
         }
-        else if (current->pawn.Get() != target)
-        {
-            retire(*current);
-            *current = Peer{.pawn = target, .id = peer.player_id};
-        }
+        current->id = known ? *player_id : -1;
         current->seen = true;
-        update(*current, target, peer);
+        update(*current, pawn, target);
     }
     std::erase_if(frame.peers, [](Peer& peer) {
         if (peer.seen) return false;

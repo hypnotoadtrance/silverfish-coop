@@ -131,6 +131,7 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
         bridge._local_status = game
         view = avatar.View()
         expected = iter([
+            (VISIT, "-", VISIT, GUEST_PAWN),
             (VISIT, row, OTHER_VISIT, GUEST_PAWN),
             (VISIT, row, VISIT, HOST_PAWN),
             (VISIT, row, VISIT, GUEST_PAWN),
@@ -151,20 +152,24 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
                     f"\t{reply_pawn}\t{reply_visit}\taccepted\tstaged\n")
 
         bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
+        await view.sync(bridge, game, SESSION, VISIT, ())
+        await view.sync(bridge, game, SESSION, VISIT, ())
+        self.assertEqual(view.applied[1], ())
+        bridge.local_bridge.command.assert_awaited_once()
         for _ in range(2):
             await view.sync(bridge, game, SESSION, VISIT, (row,))
             self.assertEqual(view.applied[1], ())
         await view.sync(bridge, game, SESSION, VISIT, (row,))
         self.assertEqual(view.applied[1], (row,))
         await view.sync(bridge, game, SESSION, VISIT, (row,))
-        self.assertEqual(bridge.local_bridge.command.await_count, 3)
+        self.assertEqual(bridge.local_bridge.command.await_count, 4)
 
         await view.sync(bridge, game, SESSION, VISIT, ())
         self.assertEqual(view.applied[1], ())
         await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,))
         self.assertEqual(view.applied, ((SESSION, OTHER_VISIT, OBSERVATORY, SAVE, GUEST_PAWN), (row,)))
         self.assertIs(bridge._local_status, game)
-        self.assertEqual(bridge.local_bridge.command.await_count, 5)
+        self.assertEqual(bridge.local_bridge.command.await_count, 6)
 
     async def test_bridge_requires_native_memory_and_a_framed_roster_body(self):
         bridge = runtime.Bridge(Path("unused"), None)
