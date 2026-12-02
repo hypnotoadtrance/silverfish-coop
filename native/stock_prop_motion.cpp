@@ -105,7 +105,13 @@ namespace
     struct GuestPlacedProps
     {
         AuthoredProps index;
-        U::FWeakObjectPtr server;
+        U::FWeakObjectPtr server, viewer;
+        struct Impact
+        {
+            U::FWeakObjectPtr actor, body;
+            RigidPoint position, force;
+        };
+        std::vector<Impact> impacts;
         std::deque<std::shared_ptr<GuestPlacedProp>> bodies;
         // The round-robin queue owns entries. The index only routes notifications.
         std::unordered_map<U::UObject*, std::weak_ptr<GuestPlacedProp>> by_actor;
@@ -120,7 +126,6 @@ namespace
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
     {
-        U::FWeakObjectPtr viewer;
         std::array<std::shared_ptr<GuestPlacedProp>, guest_placed_per_observation> bodies;
         std::size_t count{};
     };
@@ -602,26 +607,43 @@ namespace silverfish::native_stock_prop_motion
         return pose ? apply_resting_pose(actor, root, *pose, clear_motion) : RestingReplicaResult::no_sleeping_pose;
     }
 
-    bool predict_guest_prop_impact(U::UObject* viewer, U::UObject* actor, U::UObject* root)
+    void apply_prop_impulse(U::UObject* actor, U::UObject* body, const Point& position, const Point& force)
     {
-        if (!U::IsInGameThreadRaw()) return false;
+        if (!live(actor) || !live(body) || body->GetOuterPrivate() != actor ||
+            object_field(actor, STR("PropMesh")) != body) return;
+        constexpr auto bone = 2 * sizeof(Point);
+        engine::Call impulse{body, STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"),
+            3, bone + sizeof(U::FName)};
+        if (!impulse.structure(STR("Impulse"), 0, sizeof(Point), vector_type) ||
+            !impulse.structure(STR("Location"), sizeof(Point), sizeof(Point), vector_type) ||
+            !impulse.param<U::FNameProperty>(STR("BoneName"), bone, sizeof(U::FName)) ||
+            impulse.target->GetReturnProperty()) return;
+        impulse.copy_at(0, force);
+        impulse.copy_at(sizeof(Point), position);
+        impulse.copy_at(bone, U::FName{});
+        impulse.invoke(body);
+    }
+
+    void predict_guest_prop_impact(U::UObject* viewer, U::UObject* actor, U::UObject* root,
+        const Point& position, const Point& force)
+    {
+        if (!U::IsInGameThreadRaw()) return;
         auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
-        if (!live(world) || !live(viewer) || !root || prop_root(actor, world, false) != root ||
-            !unheld_replica(viewer, actor, root) || !simulating(root)) return false;
+        if (!live(world) || guest_placed.viewer.Get() != viewer || !live(viewer) || !root ||
+            prop_root(actor, world, false) != root || !unheld_replica(viewer, actor, root) ||
+            guest_placed.impacts.size() >= guest_placed_per_observation) return;
         // Give this body's local impact time before applying an older sleeping
         // snapshot. Other bodies still receive their normal corrections.
         const auto found = guest_placed.by_actor.find(actor);
         const auto entry = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
         if (entry && entry->actor.Get() == actor)
             entry->impact_until = Clock::now() + std::chrono::milliseconds{250};
-        if (engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsAnyRigidBodyAwake")) == true) return true;
-        constexpr auto bone = sizeof(U::FName);
-        engine::Call wake{root, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
-        if (!wake.param<U::FNameProperty>(STR("BoneName"), 0, bone) || wake.target->GetReturnProperty()) return false;
-        wake.copy_at(0, U::FName{});
-        const U::FWeakObjectPtr body{root};
-        wake.invoke(root);
-        return body.Get() == root;
+        guest_placed.impacts.push_back({actor, root, position, force});
+    }
+
+    bool guest_impacts_pending()
+    {
+        return !guest_placed.impacts.empty();
     }
 
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)
@@ -644,6 +666,7 @@ namespace silverfish::native_stock_prop_motion
                 for (auto* marker : markers) note_guest_host_grip_marker(marker);
             }
         }
+        guest_placed.viewer = snapshot.pawns.front().actor;
         apply_guest_host_grip(snapshot.world, snapshot.pawns.front().actor);
         const auto now = Clock::now();
         if (now >= index.next_levels)
@@ -687,7 +710,6 @@ namespace silverfish::native_stock_prop_motion
             }
             if (Clock::now() >= cutoff) break;
         }
-        guest_rest_work.viewer = snapshot.pawns.front().actor;
         const auto count = std::min(guest_placed.bodies.size(), guest_placed_per_observation);
         for (std::size_t i = 0; i < count && Clock::now() < cutoff; ++i)
         {
@@ -714,7 +736,8 @@ namespace silverfish::native_stock_prop_motion
     void note_guest_prop_movement(U::UWorld* world, U::UObject* viewer, U::UObject* actor)
     {
         if (!U::IsInGameThreadRaw() || !live(world) || !live(viewer) || !live(actor) ||
-            guest_placed.index.world.Get() != world || guest_rest_work.count == guest_rest_work.bodies.size()) return;
+            guest_placed.index.world.Get() != world || guest_placed.viewer.Get() != viewer ||
+            guest_rest_work.count == guest_rest_work.bodies.size()) return;
         const auto found = guest_placed.by_actor.find(actor);
         const auto entry = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
         // An actor address can be reused before the next level census.
@@ -727,21 +750,21 @@ namespace silverfish::native_stock_prop_motion
         // after motion. Give it a check without waiting for the periodic scan.
         // If a correction is already retrying, keep its physics cadence.
         if (!entry->retries) entry->next_check = now;
-        guest_rest_work.viewer = viewer;
         queue_guest_rest(entry, pose, now);
     }
 
     bool guest_rests_pending()
     {
-        return guest_rest_work.count != 0;
+        return guest_rest_work.count != 0 || guest_impacts_pending();
     }
 
     void settle_guest_after_physics(U::UWorld* world)
     {
         if (!U::IsInGameThreadRaw() || !guest_rests_pending()) return;
         const auto work = std::exchange(guest_rest_work, {});
+        const auto impacts = std::exchange(guest_placed.impacts, {});
         const auto& index = guest_placed.index;
-        auto* viewer = static_cast<U::AActor*>(work.viewer.Get());
+        auto* viewer = static_cast<U::AActor*>(guest_placed.viewer.Get());
         auto* driver = index.driver.Get();
         if (!live(world) || index.world.Get() != world || !live(viewer) || viewer->GetWorld() != world ||
             !driver || object_field(world, STR("NetDriver")) != driver || !guest_placed.server.Get() ||
@@ -751,6 +774,22 @@ namespace silverfish::native_stock_prop_motion
         // pose. Apply the bounded batch at the end of the frame, after those
         // physics updates and any changes in custody have been processed.
         const auto cutoff = Clock::now() + guest_placed_budget;
+        for (const auto& impact : impacts)
+        {
+            auto* actor = impact.actor.Get();
+            auto* body = impact.body.Get();
+            if (!body || prop_root(actor, world, false) != body || !unheld_replica(viewer, actor, body) ||
+                !simulating(body)) continue;
+            constexpr auto bone = sizeof(U::FName);
+            engine::Call wake{body, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
+            if (wake.param<U::FNameProperty>(STR("BoneName"), 0, bone) && !wake.target->GetReturnProperty())
+            {
+                wake.copy_at(0, U::FName{});
+                wake.invoke(body);
+            }
+            if (impact.actor.Get() == actor && impact.body.Get() == body)
+                apply_prop_impulse(actor, body, impact.position, impact.force);
+        }
         for (std::size_t i = 0; i < work.count && Clock::now() < cutoff; ++i)
         {
             auto& entry = *work.bodies[i];

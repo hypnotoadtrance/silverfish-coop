@@ -52,7 +52,10 @@ namespace silverfish::native_stock_prop_motion
     bool ordinary_host_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RC::Unreal::UObject* save);
     RestingReplicaResult settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer,
                                                RC::Unreal::UObject* actor, bool clear_motion = false);
-    bool predict_guest_prop_impact(RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor, RC::Unreal::UObject* root);
+    void apply_prop_impulse(RC::Unreal::UObject* actor, RC::Unreal::UObject* body, const Point& position, const Point& force);
+    void predict_guest_prop_impact(RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor, RC::Unreal::UObject* root,
+                                   const Point& position, const Point& force);
+    bool guest_impacts_pending();
     void observe_ordinary_guest(const session_observation::Snapshot& snapshot, std::string_view visit);
     void note_guest_host_grip_marker(RC::Unreal::UObject* marker);
     void note_guest_prop_movement(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor);

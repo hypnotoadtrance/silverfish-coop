@@ -131,8 +131,10 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spawned_hit.target, f"{SESSION}@{EPOCH}@2@{SPAWNED_CONTACT}")
         for invalid_id in ("npc:0", "npc:0001", "npc:65536", "npc:2.5", "npc:-3", "npc:forty"):
             self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, invalid_id))))
-        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|Spine1")))
-        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|12,-5")))
+        for details in ("|Spine1", "|-|12,-5", "|Spine1|12,-5"):
+            body = SPAWNED_CONTACT + details
+            self.assertEqual(combat.parse_input(wire(combat.CONTACT, 2, body)).target, f"{SESSION}@{EPOCH}@2@{body}")
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|12,5")))
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
         self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))

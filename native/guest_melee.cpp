@@ -361,7 +361,6 @@ namespace
     bool placed_destructible(U::UObject* candidate, U::UWorld* world);
     bool placed_physics_prop(U::UObject* candidate, U::UWorld* world);
     bool physics_prop_target(U::UObject* candidate);
-    void apply_prop_impulse(U::UObject* target, U::UObject* component, const Vector& position, const Vector& force);
 
     std::optional<TraceProof> local_pawn_contact(U::UObject* weapon, U::UObject* pawn, const SweepHit& hit,
         const Vector& origin, const Vector& end, const Vector& direction, float width)
@@ -1633,8 +1632,7 @@ namespace
                     {
                         auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
                         const auto force = ahead(Vector{}, contact->direction, contact->knockback);
-                        if (prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body))
-                            apply_prop_impulse(hit_actor.Get(), body, selected->impact, force);
+                        prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body, selected->impact, force);
                         reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
                     }
                 }
@@ -2397,25 +2395,6 @@ namespace
         return "reported_contact_component_trace_miss";
     }
 
-    void apply_prop_impulse(U::UObject* target, U::UObject* component, const Vector& position, const Vector& force)
-    {
-        if (!live(component) || component->GetOuterPrivate() != target || object(target, STR("PropMesh")) != component)
-            return;
-        auto* call = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"));
-        auto* impulse = parameter<U::FStructProperty>(call, STR("Impulse"));
-        auto* location = parameter<U::FStructProperty>(call, STR("Location"));
-        auto* bone = parameter<U::FNameProperty>(call, STR("BoneName"));
-        if (!call || !call->HasAnyFunctionFlags(U::FUNC_Native) || call->GetNumParms() != 3 ||
-            call->GetReturnProperty() || call->GetParmsSize() > sizeof(TraceBuffer::values) ||
-            !vector_field(impulse) || !vector_field(location) || !bone) return;
-        TraceBuffer arguments;
-        auto* data = arguments.values.data();
-        std::memcpy(impulse->ContainerPtrToValuePtr<void>(data), force.data(), sizeof(Vector));
-        std::memcpy(location->ContainerPtrToValuePtr<void>(data), position.data(), sizeof(Vector));
-        bone->SetPropertyValueInContainer(data, U::FName{});
-        component->ProcessEvent(call, data);
-    }
-
     void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact)
     {
         auto* weapon = object(pawn, STR("EquipedItem"));
@@ -2554,7 +2533,7 @@ namespace
             const SweepHit fields;
             const auto point = read_vector(fields.impact, impact, impact_vector_path);
             if (point && fields.component)
-                apply_prop_impulse(remaining, fields.component->GetPropertyValueInContainer(impact).Get(), *point, impulse);
+                prop_motion::apply_prop_impulse(remaining, fields.component->GetPropertyValueInContainer(impact).Get(), *point, impulse);
         }
         const auto after = live(remaining) ? std::max(0.0, target_health(remaining, player)) : 0.0;
         return {"reported_contact_applied", before, after, player || destructible || prop ?
@@ -2818,7 +2797,7 @@ std::optional<melee::ResidentContact> melee::observe_ordinary_contact(const sess
         retire_ordinary_contacts();
         return {};
     }
-    if (current.pending.empty()) return {};
+    if (current.pending.empty() || prop_motion::guest_impacts_pending()) return {};
     return current.pending.front();
 }
 

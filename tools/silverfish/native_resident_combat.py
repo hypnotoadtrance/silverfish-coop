@@ -180,7 +180,7 @@ def _parse_contact_geometry(body: str) -> tuple:
         bone = details[0]
         missing_bone = bone == "-" and len(details) == 2
         valid_bone = _BONE.fullmatch(bone) and bone.lower() not in ("-", "none") and not any(ch in bone for ch in ";|@")
-        if player or spawned or not (missing_bone or valid_bone):
+        if player or not (missing_bone or valid_bone):
             raise ValueError("Invalid native projectile hit bone")
     if len(details) == 2:
         health = details[1].split(",")
