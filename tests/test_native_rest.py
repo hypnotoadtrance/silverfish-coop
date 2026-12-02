@@ -1,3 +1,4 @@
+import asyncio
 from functools import partial
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
@@ -38,7 +39,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.host.checkpoint_native.assert_awaited_once()
         self.assertFalse(self.host.native_checkpoint_unsafe)
 
-    async def test_resident_host_loop_consumes_stock_rest_before_travel(self):
+    async def test_resident_host_loop_settles_guest_work_before_stock_rest_and_travel(self):
         host = self.host
         host.wire_board_enabled = False
         host.native_loot_input = False
@@ -59,7 +60,15 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.service_resident_placed_pickups = AsyncMock()
         host.service_resident_transport = AsyncMock()
         host.service_native_rest_requests = partial(Host.service_native_rest_requests, host)
-        host.service_guest_native_batch = AsyncMock()
+        host.native_requests = asyncio.Queue()
+        for operation in ("guest reload", "guest inventory layout"):
+            host.native_requests.put_nowait(operation)
+        applied = []
+
+        async def apply_guest_work(_bridge):
+            applied.append(host.native_requests.get_nowait())
+
+        host.service_guest_native_batch = AsyncMock(side_effect=apply_guest_work)
         host.service_requests = AsyncMock()
         host.pickup_audio = Mock()
         host.pickup_playback = SimpleNamespace(sync=AsyncMock())
@@ -72,11 +81,16 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.party[native_loot.STATE_KEY] = {"runtime crate": {}}
 
         async def travel(_bridge, _transport):
-            retire.assert_awaited_once_with(host, bridge)
+            self.assertEqual(applied, ["guest reload", "guest inventory layout"])
+            self.assertEqual(retire.await_count, 2)
             perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False, sequence=9)
 
         async def stop(*_args, **_kwargs):
-            host.stopping = True
+            if len(applied) == 1:
+                bridge.resident_rest_requests.assert_not_called()
+                host.service_resident_transport.assert_not_awaited()
+            else:
+                host.stopping = True
 
         host.service_authored_zone_requests = travel
         bridge = SimpleNamespace(
@@ -87,10 +101,12 @@ class NativeRestTests(IsolatedAsyncioTestCase):
             ]),
             wait_for_interaction=AsyncMock(side_effect=stop),
         )
+        transport = object()
         with (patch.object(native_loot, "retire_runtime_crates", new_callable=AsyncMock) as retire,
               patch.object(native_rest, "perform", new_callable=AsyncMock) as perform):
-            await Host.run_resident_host(host, bridge, object())
+            await Host.run_resident_host(host, bridge, transport)
         bridge.resident_rest_requests.assert_called_once_with()
+        host.service_resident_transport.assert_awaited_once_with(bridge, transport)
 
     async def test_unsubmitted_rest_clears_save_guard_and_leaves_session_running(self):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[

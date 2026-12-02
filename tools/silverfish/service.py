@@ -5862,16 +5862,19 @@ class Host:
                     await self.service_resident_broker_station(bridge)
             if not self.stopping:
                 await self.service_resident_placed_pickups(bridge)
-                if (not self.resident_placed_pickups.pending and not buried_pending and not self.resident_package_handoff.pending
-                        and not self.resident_sealed_packages.pending):
-                    await self.service_native_rest_requests(bridge)
+                await self.service_guest_native_batch(bridge)
             if not self.stopping:
-                if (not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
+                # Leave stock checkpoint inputs in their queues while admitted guest
+                # requests still need the current save and map.
+                if (self.native_requests.empty() and not self.resident_placed_pickups.pending and not buried_pending
+                        and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
+                    await self.service_native_rest_requests(bridge)
+                if (not self.stopping and self.native_requests.empty() and not self.resident_placed_pickups.pending
+                        and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
                     await self.service_resident_transport(bridge, transport)
-                    if not self.stopping:
+                    if not self.stopping and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)
-                await self.service_guest_native_batch(bridge)
                 await self.service_requests(bridge, transport)
                 if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
                         and not buried_pending and not self.resident_package_handoff.pending
