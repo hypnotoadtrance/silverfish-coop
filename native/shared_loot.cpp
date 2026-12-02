@@ -2168,6 +2168,7 @@ namespace silverfish::shared_loot
             auto* actor = box->GetOuterPrivate();
             const auto* profile = resident_crate_profile(actor, world, include_vehicle);
             if (!profile || object_field(actor, STR("Box")) != box ||
+                (profile->discovery_index && !profile->runtime_id && !check_crate_settings(actor, profile)) ||
                 (profile->stock_class->pry_entry && !has_stock_clear(profile->stock_class) &&
                     !(include_vehicle && authored_resident_vehicle(*profile)) &&
                     !read_bool(actor, STR("Locked"), false))) return nullptr;
@@ -2980,7 +2981,13 @@ namespace silverfish::shared_loot
         auto* replenish = crate->GetPropertyByNameInChain(STR("Replenish_Mode"));
         auto* handle = field<Unreal::FStructProperty>(crate, STR("Loot_Override"));
         if (!replenish || replenish->GetArrayDim() != 1 || !handle) return refuse("crate_settings_replenish_handle");
-        if (profile->replenish_override)
+        const bool placed_discovery = profile->discovery_index && !profile->runtime_id;
+        if (placed_discovery)
+        {
+            const auto mode = crate_replenish_mode(crate);
+            if (!mode || *mode < 0 || *mode > 2) return refuse("crate_settings_replenish_schema");
+        }
+        else if (profile->replenish_override)
         {
             auto* mode = Unreal::CastField<Unreal::FByteProperty>(replenish);
             auto* stock_enum = find<Unreal::UEnum>(replenish_enum);
@@ -2994,9 +3001,8 @@ namespace silverfish::shared_loot
         auto* live_handle = handle->ContainerPtrToValuePtr<void>(crate);
         if (!profile->loot_override)
         {
-            if (!handle->Identical(live_handle, handle->ContainerPtrToValuePtr<void>(defaults)))
-                return refuse("crate_settings_loot_override_default");
-            return true;
+            if (handle->Identical(live_handle, handle->ContainerPtrToValuePtr<void>(defaults))) return true;
+            if (!placed_discovery) return refuse("crate_settings_loot_override_default");
         }
 
         auto* type = find<Unreal::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
@@ -3010,11 +3016,20 @@ namespace silverfish::shared_loot
             table->GetOffset_Internal() != 0 || !row || row->GetOffset_Internal() != sizeof(void*))
             return refuse("crate_settings_loot_override_schema");
 
-        // Cooked rows may omit the table pointer and let the stock container
-        // use LootTables_DT. Any explicitly assigned table must be that asset.
+        // A discovered placement can use its authored stock-schema table.
+        // An empty table pointer tells the stock graph to use LootTables_DT.
         auto* assigned = table->GetObjectPropertyValue(table->ContainerPtrToValuePtr<void>(live_handle));
-        if ((assigned && assigned != stock_table) ||
-            row->GetPropertyValueInContainer(live_handle).ToString() != profile->loot_override)
+        const auto row_name = row->GetPropertyValueInContainer(live_handle);
+        if (placed_discovery)
+        {
+            auto* selected = assigned ? Unreal::Cast<Unreal::UDataTable>(assigned) :
+                                        static_cast<Unreal::UDataTable*>(stock_table);
+            auto* stock_rows = static_cast<Unreal::UDataTable*>(stock_table)->GetRowStruct().Get();
+            return live(selected) && live(stock_rows) && selected->GetRowStruct().Get() == stock_rows &&
+                (row_name.IsNone() || selected->FindRowUnchecked(row_name)) ? true :
+                refuse("crate_settings_loot_override_row");
+        }
+        if ((assigned && assigned != stock_table) || row_name.ToString() != profile->loot_override)
             return refuse("crate_settings_loot_override_row");
         return true;
     }
