@@ -203,8 +203,12 @@ namespace
         if (name.size() > 384 || space == name.npos || separator == name.npos || separator <= space ||
             !name.substr(0, space).ends_with("_C") || !token(name.substr(0, space)) ||
             !token(name.substr(separator + marker.size()))) return {};
-        const auto path = name.substr(space + 1);
-        return silverfish::world_path::object(name.substr(space + 1, separator - space - 1)) ? path : std::string_view{};
+        const auto owner = name.substr(space + 1, separator - space - 1);
+        const auto dot = owner.find('.');
+        // A streamed instance has its own package name and retains the source world export.
+        if (dot == owner.npos || !silverfish::world_path::package(owner.substr(0, dot)) ||
+            !token(owner.substr(dot + 1))) return {};
+        return name.substr(space + 1);
     }
 
     std::optional<Device> locate(const Power::Seat& seat, std::string_view name, std::string_view* reason = nullptr)
@@ -212,7 +216,10 @@ namespace
         if (reason) *reason = "stock_switch_actor_identity_unavailable";
         const auto path = actor_path(name);
         if (path.empty()) return {};
-        auto* actor = find<U::UObject>(RC::to_wstring(path).c_str());
+        const auto world = RC::to_utf8_string(seat.world->GetPathName());
+        const bool persistent = path.starts_with(world) && path.substr(world.size()).starts_with(":PersistentLevel.");
+        auto* actor = persistent ? find<U::UObject>(RC::to_wstring(path).c_str()) :
+            silverfish::native_zone::find_streamed_level_actor(seat.world, path);
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return {};
         return qualify(seat, actor, profile(actor), nullptr, reason);
     }
