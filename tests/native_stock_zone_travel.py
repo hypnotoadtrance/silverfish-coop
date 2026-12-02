@@ -5121,6 +5121,12 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             raise
         runtime.write_json(path, {**identity, "source": source, "kind": kind, "verified": True,
                                   "location": frame["pawns"]["local"]["location"]})
+        if destination == LAB_E206 and source != destination and os.environ.get(STOCK_CRATE_FLAG) == "1":
+            from . import _native_stock_crate_live_fixture as crates
+
+            await crates.run_optional(shared, identity, "a", crates.guest(
+                shared, fixture, client, identity, crate=crates.LAB_CABINET, name="lab-cabinet"),
+                name="lab-cabinet", area=LAB_E206)
         if destination == LAKE:
             from ._native_stock_door_live_fixture import run_optional
 
@@ -5237,6 +5243,12 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                        (identity["session"], step["visit"], destination, "hosting", identity["scope"], pawn),
                        "the exact host guest binding after the scripted arrival", timeout=6)
         events.append(step)
+        if destination == LAB_E206 and source != destination and os.environ.get(STOCK_CRATE_FLAG) == "1":
+            from . import _native_stock_crate_live_fixture as crates
+
+            await crates.run_optional(shared, guest, "b", crates.host(
+                shared, fixture, engine, host, guest, character, pawn, checkpoint, crate=crates.LAB_CABINET,
+                name="lab-cabinet"), name="lab-cabinet", area=LAB_E206)
         if destination == LAKE:
             from ._native_stock_door_live_fixture import run_optional
 

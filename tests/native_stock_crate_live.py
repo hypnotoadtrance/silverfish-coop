@@ -13,6 +13,7 @@ import traceback
 from unittest.mock import patch
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
+from tools.silverfish.authored_loot import SMALL_CABINET as LAB_CABINET
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
@@ -308,7 +309,7 @@ def check_roll(roll, character, area, crate):
     assert (roll["map"], roll["crate"], roll["opener"]) == (area, crate, character), roll
     assert party.REQUEST_ID.fullmatch(roll["id"]) and isinstance(roll["lucky_looter"], bool)
     assert native_loot.valid_loot_trait_calls(crate, roll["trait_calls"]), roll
-    minimum = 0 if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else 1
+    minimum = 0 if crate in (CROSSROADS_CRATE, LAB_CABINET) else 1
     assert minimum <= len(roll["items"]) <= native_loot.loot_capacity(crate), roll
     ids = {row["guid"] for row in roll["items"]}
     assert len(ids) == len(roll["items"]) and all(native_loot.valid_guid(key) for key in ids), roll
@@ -336,7 +337,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     stem = f"stock-{name}"
     initial = fingerprint(client.bridge.process.profile)
     assert await fixture.action(9) == b"crate\t0\t0"
-    cabinet = crate == OBSERVATORY_CABINET
+    cabinet = crate in (OBSERVATORY_CABINET, LAB_CABINET)
     if cabinet:
         assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
     lid_before = await crate_lid_pose(fixture) if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else None
@@ -423,7 +424,10 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                             raise
                         sample["input_to_local_roll_ms"] = elapsed_ms(requested, rolled["time_unix"])
                         if cabinet:
-                            assert rolled["item_count"] > 0, ("The cabinet must roll loot for the pickup check", rolled)
+                            if crate == LAB_CABINET:
+                                await wait_for_small_cabinet_doors(fixture, crate)
+                            else:
+                                assert rolled["item_count"] > 0, ("The cabinet must roll loot for the pickup check", rolled)
                         elif rolled["item_count"] == 0:
                             assert lid_before is not None, rolled
                             lid_open = await wait_for_crate_lid_motion(fixture, lid_before)
@@ -496,7 +500,7 @@ async def host_open(shared, fixture, engine, host, identity, character, pawn, ch
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     assert await fixture.action(9) == b"crate\t0\t0"
-    cabinet = crate == OBSERVATORY_CABINET
+    cabinet = crate in (OBSERVATORY_CABINET, LAB_CABINET)
     if cabinet:
         assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
         observer = await fixture.action(9, "cabinet-observer")
@@ -932,7 +936,7 @@ async def stock_small_cabinet_roll_setup(shared, fixture, identity, crate, stem,
 
 
 async def stock_small_cabinet_pose(fixture, crate):
-    action, target = (9, "cabinet-doors") if crate == OBSERVATORY_CABINET else (197, f"cabinet-doors|{crate}")
+    action, target = (9, "cabinet-doors") if crate in (OBSERVATORY_CABINET, LAB_CABINET) else (197, f"cabinet-doors|{crate}")
     raw = (await fixture.action(action, target)).decode("ascii", errors="backslashreplace")
     fields = raw.split("\t")
     assert len(fields) == 5 and fields[0] == "runtime-crate-cabinet-doors", raw
