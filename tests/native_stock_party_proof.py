@@ -684,10 +684,11 @@ async def prove_guest_wipe(shared, fixture, client, identity):
         selection = own[0] if mode == "extract" else "-"
         if mode == "extract":
             assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
-        host_first = mode == "preserve"
+        host_first = mode == "extract"
         if host_first:
             first = await _read(shared, f"b-{names}-waiting", identity, timeout=18)
-            assert await _wipe_screen(fixture) == initial
+            waiting_screen = await _wipe_screen(fixture, selected=selection, enabled=True)
+            assert waiting_screen["widget"] == initial["widget"]
         sent = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
         assert sent == [selection], sent
         if host_first:
@@ -800,18 +801,31 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         assert await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2) == [host_before["name"]]
         initial = await _wipe_screen(fixture)
 
-        host_first = mode == "preserve"
+        host_first = mode == "extract"
+        selection = host_items[0] if host_first else "-"
         if host_first:
-            assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
+            await _wipe_action(fixture, 188, "arm", "stock-party-wipe-collection-queued", 1)
+            async with asyncio.timeout(12):
+                while True:
+                    collected = await fixture.action(188, "read")
+                    if collected == b"stock-party-wipe-collected":
+                        break
+                    assert collected == b"stock_party_wipe_collection_waiting", collected
+                    await asyncio.sleep(.1)
+            assert await _wipe_screen(fixture) == initial
+            assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
+            assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
             draft = await wait_for(
                 lambda: (draft if (draft := host.resident_wipe.draft) and "host" in draft.choices else None),
                 "host's first stock Continue acknowledged", timeout=14)
             assert draft.choices.keys() == {"host"} and not draft.can_commit
-            waiting = await _wipe_screen(fixture, selected="-", enabled=False)
+            waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
             assert waiting["widget"] == initial["widget"] and same_world()
+            _write(shared, f"b-{names}-collected", identity, wipe=draft.identifier, sentinel_released=True)
             _write(shared, f"b-{names}-waiting", identity, wipe=draft.identifier)
         first = await _read(shared, f"a-{names}-waiting", identity, timeout=18)
-        draft = host.resident_wipe.draft
+        if not host_first:
+            draft = host.resident_wipe.draft
         expected_limit = 1 if mode == "extract" else None
         expected_choice = tuple(guest_items[:1]) if mode == "extract" else ()
         if not host_first:
@@ -827,19 +841,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             assert _down(waiting, host_before) and waiting["inventory"] == host_before["inventory"]
         _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
 
-        selection = host_items[0] if mode == "extract" else "-"
-        if mode == "extract":
-            await _wipe_action(fixture, 188, "arm", "stock-party-wipe-collection-queued", 1)
-            async with asyncio.timeout(12):
-                while True:
-                    collected = await fixture.action(188, "read")
-                    if collected == b"stock-party-wipe-collected":
-                        break
-                    assert collected == b"stock_party_wipe_collection_waiting", collected
-                    await asyncio.sleep(.1)
-            _write(shared, f"b-{names}-collected", identity, wipe=first["wipe"], sentinel_released=True)
-            assert await _wipe_screen(fixture) == initial
-            assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
+        if not host_first:
             assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
 
         def recovered():
