@@ -373,9 +373,12 @@ namespace
 
     bool visible_placed_actor(Unreal::UObject* actor, Unreal::UObject* world)
     {
-        if (!actor_in_world(actor, world) || !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+        if (!is_live(actor) || !is_false(actor, STR("bActorIsBeingDestroyed")) ||
+            !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
             !named_object(actor->GetName())) return false;
         auto* placed = static_cast<Unreal::AActor*>(actor);
+        // UE4SS GetWorld follows outers to the streamed package's world.
+        // Verify that the active world owns and shows this level.
         return actor->GetOuterPrivate() == placed->GetLevel() &&
             silverfish::native_zone::visible_actor_level(placed, static_cast<Unreal::UWorld*>(world));
     }
@@ -455,7 +458,7 @@ namespace
         auto* net = current.driver.Get();
         auto* local = current.player.Get();
         if (!is_live(world) || !is_live(instance) || !is_live(save) || !is_live(net) || !is_live(local) ||
-            !authority(pawn, world) || !authority(controller, world) || !authority(bed, world) ||
+            !authority(pawn, world) || !authority(controller, world) || !has_role(bed, 3) ||
             !is_false(pawn, STR("Dead")) || !is_false(controller, STR("Loading"))) return false;
 
         return visible_placed_actor(bed, world) &&
@@ -698,7 +701,7 @@ namespace
         return text;
     }
 
-    bool verify_stock_bed_id(Unreal::UObject* bed, RC::StringViewType expected)
+    bool verify_stock_bed_id(Unreal::UObject* bed, Unreal::UObject* context, RC::StringViewType expected)
     {
         auto* library = find<Unreal::UObject>(bed_id_library);
         auto* function = find<Unreal::UFunction>(bed_id_function);
@@ -712,7 +715,7 @@ namespace
             !is_input(world, sizeof(void*)) || !id) return false;
         ScopedString buffer{id, args.data()};
         actor->SetObjectPropertyValue(actor->ContainerPtrToValuePtr<void>(args.data()), bed);
-        world->SetObjectPropertyValue(world->ContainerPtrToValuePtr<void>(args.data()), bed);
+        world->SetObjectPropertyValue(world->ContainerPtrToValuePtr<void>(args.data()), context);
         library->ProcessEvent(function, args.data());
         return bounded_text(id->GetPropertyValueInContainer(args.data())) == expected;
     }
@@ -840,7 +843,7 @@ namespace
 
         const auto level = world->GetName();
         const auto identifier = bed->GetName() + STR("-") + level + STR("-");
-        if (!saved_bed_name(identifier, level) || !verify_stock_bed_id(bed, identifier) ||
+        if (!saved_bed_name(identifier, level) || !verify_stock_bed_id(bed, world, identifier) ||
             !current_ordinary_host(host))
             return refused("native_rest_stock_bed_id_changed");
         const auto marker = persistent_actor(bed, world) ? identifier : bed->GetPathName();
@@ -1619,7 +1622,7 @@ namespace
             auto* bed = recovery_bed(world, expected);
             if (!bed) return {};
             const auto stock_id = bed->GetName() + STR("-") + world->GetName() + STR("-");
-            if (!verify_stock_bed_id(bed, stock_id)) return {};
+            if (!verify_stock_bed_id(bed, world, stock_id)) return {};
             if (placement == "arrow")
             {
                 auto* arrow = object_field(bed, STR("Arrow"));
@@ -1640,7 +1643,7 @@ namespace
             }
             if (placement != "alternate") return {};
             marker = object_field(bed, STR("Safe_AltSpawn"));
-            if (!authority(marker, world)) return {};
+            if (!visible_placed_actor(marker, world) || !has_role(marker, 3)) return {};
         }
         if (!marker) return {};
         anchor.actor = RC::to_utf8_string(marker->GetFullName());
@@ -1667,7 +1670,7 @@ namespace
         }
         auto* bed = recovery_bed(world, expected_id);
         const auto settings = bed_settings(bed, world);
-        if (!settings || !authority(bed, world)) return {};
+        if (!settings || !has_role(bed, 3)) return {};
         auto* instance = object_field(world, STR("OwningGameInstance"));
         const auto points = reputation(instance, bed, *settings);
         if (!points || !recovery_listen_seat(roster, canonical)) return {};

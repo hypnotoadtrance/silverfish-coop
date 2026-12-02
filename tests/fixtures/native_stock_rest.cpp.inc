@@ -138,7 +138,10 @@ namespace
         auto* box = object_field(bed, STR("Box"));
         const bool correct_bed_class = exact(bed, stock_rest_fixture_bed_class);
         const bool was_loaded = correct_bed_class && bed->HasAnyFlags(U::RF_WasLoaded);
-        const bool same_world = silverfish::weather_reflection::live_actor(bed, world);
+        const bool same_world = streamed && correct_bed_class
+            ? bool_field(bed, STR("bActorIsBeingDestroyed"), false) &&
+                silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(bed), world)
+            : silverfish::weather_reflection::live_actor(bed, world);
         const bool owned_box = exact(box, stock_box_type) && box->GetOuterPrivate() == bed;
         if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map ||
             !correct_bed_class || !was_loaded || (!streamed && bed->GetPathName() != stock_rest_fixture_bed_path) ||
