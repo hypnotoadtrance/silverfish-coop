@@ -235,6 +235,8 @@ class _Snapshot:
 class HostSnapshots:
     def __init__(self):
         self._peers: OrderedDict[tuple[str, str], tuple[_Snapshot, ...]] = OrderedDict()
+        self._revision_prefix = uuid.uuid4().hex[:24]
+        self._revision_serial = 0
 
     def encode(self, guest: str, character: str, base: object, reply: dict, *,
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
@@ -301,7 +303,13 @@ class HostSnapshots:
                 reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
             reply[SCENE_FIELD_UPDATES] = True
             reply[COMPACT_DELTAS] = True
-        revision = reply[REVISION] = uuid.uuid4().hex
+        # Adjacent revisions share a random prefix so compressed deltas can
+        # reuse the base token's bytes without changing the wire format.
+        if self._revision_serial == 0xFFFFFFFF:
+            self._revision_prefix = uuid.uuid4().hex[:24]
+            self._revision_serial = 0
+        self._revision_serial += 1
+        revision = reply[REVISION] = f"{self._revision_prefix}{self._revision_serial:08x}"
         latest = _Snapshot(revision, scope, _copy_frame(current) if cached is None else cached)
         # Interactions can cancel an in-flight reply. Keep the acknowledged
         # base available until the guest confirms a newer one.

@@ -867,6 +867,12 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.link._decode_response(wire)["result"], replies[-1])
         self.assertEqual((stats.snapshot_delta_responses, stats.snapshot_unchanged_responses), (1, 1))
 
+        gameplay["host_world"]["clock"] = 12
+        await refresh()
+        self.assertEqual(replies[-1][gameplay_snapshot.BASE], acknowledged)
+        self.assertNotEqual(client.gameplay_snapshots.base, acknowledged)
+        self.assertEqual(client.gameplay, gameplay)
+
         client.gameplay_snapshots.base = "f" * 32
         await refresh()
         self.assertIn("gameplay", replies[-1])
