@@ -2361,11 +2361,14 @@ async def prove_host_quick_slot(shared, fixture, engine, host, identity, charact
 
 
 def rounds_after_crossroads(shared):
-    for name in ("b-stock-flayer-weapon-after.json", "b-stock-jammer-proof.json"):
-        path = shared / name
-        if path.is_file():
-            return runtime.read_json(path).get("rounds", 7)
-    return 7
+    observed = shared / "b-stock-flayer-weapon-after.json"
+    if observed.is_file():
+        return runtime.read_json(observed)["rounds"]
+    settled = shared / "crossroads-flayer" / "b-stock-npc-ballistic-proof.json"
+    if settled.is_file():
+        return runtime.read_json(settled)["rounds_after"]
+    jammer = shared / "b-stock-jammer-proof.json"
+    return runtime.read_json(jammer).get("rounds", 7) if jammer.is_file() else 7
 
 
 def quick_slot_proof(shared):
