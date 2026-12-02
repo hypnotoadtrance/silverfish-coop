@@ -1,5 +1,7 @@
 // Included only in the isolated stock zone verification translation unit.
 #include "campaign_npc.hpp"
+#include "npc_barter.hpp"
+#include "stock_prop_motion.hpp"
 
 namespace
 {
@@ -20,7 +22,7 @@ namespace
 
     struct StockIdentityWitness
     {
-        U::FWeakObjectPtr world, actor;
+        U::FWeakObjectPtr world, actor, trader;
         std::string key;
         bool spawned{};
         bool retirement_requested{};
@@ -74,6 +76,82 @@ namespace
     {
         return stock_actor(actor, world, role) && npc_identity::is_spawned_stock_npc(actor) &&
             actor->GetClassPrivate()->GetPathName() == stock_identity_npc_type;
+    }
+
+    std::optional<int> stock_identity_collision(U::UObject* component)
+    {
+        silverfish::weather_reflection::Call query{component, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        auto* byte = query.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+        auto* value = query.param<U::FEnumProperty>(STR("ReturnValue"), 0, 1, true);
+        if (!byte && (!value || !U::CastField<U::FByteProperty>(value->GetUnderlyingProperty()))) return {};
+        query.invoke(component);
+        return std::to_integer<int>(query.data[0]);
+    }
+
+    std::string stock_identity_corpse(const Seat& seat, U::UWorld* world, U::AActor* actor, bool move)
+    {
+        namespace motion = silverfish::native_stock_prop_motion;
+        namespace barter = silverfish::npc_barter;
+        auto* alive_field = field<U::FBoolProperty>(actor, STR("Alive"));
+        auto* capsule = object_field(actor, STR("CapsuleComponent"));
+        if (!alive_field || !exact(capsule, STR("/Script/Engine.CapsuleComponent")) || capsule->GetOuterPrivate() != actor)
+            return "stock_npc_corpse_state_unqualified";
+        const auto capsule_mode = stock_identity_collision(capsule);
+        if (!capsule_mode) return "stock_npc_corpse_collision_unavailable";
+        const auto alive = alive_field->GetPropertyValueInContainer(actor);
+        const auto root = actor->K2_GetActorLocation();
+        auto* trader = object_field(actor, STR("BarterRef"));
+        if (barter::linked_npc(trader, world, false) == actor) stock_identity_witness.trader = trader;
+        trader = stock_identity_witness.trader.Get();
+        const bool available = exact(trader, barter::trader_class) && trader->GetWorld() == world &&
+            bool_field(trader, STR("bActorIsBeingDestroyed"), false);
+        auto* box = available ? object_field(trader, STR("Box")) : nullptr;
+        auto box_mode = -1;
+        if (available)
+        {
+            if (!exact(box, STR("/Script/Engine.BoxComponent")) || box->GetOuterPrivate() != trader)
+                return "stock_npc_corpse_trader_box_unqualified";
+            const auto mode = stock_identity_collision(box);
+            if (!mode) return "stock_npc_corpse_trader_collision_unavailable";
+            box_mode = static_cast<U::AActor*>(trader)->GetActorEnableCollision() ? *mode : 0;
+        }
+        ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        auto* widget = stack.at(0);
+        const bool trade_menu = trader && exact(widget, barter::screen_class) && object_field(widget, STR("Trader")) == trader;
+        FixtureVector position{root.X(), root.Y(), root.Z()};
+        if (!alive)
+        {
+            auto* mesh = motion::corpse_mesh(actor, world);
+            int scan{};
+            const auto bone = mesh ? motion::corpse_anchor(mesh, -1, scan) : std::nullopt;
+            if (!bone) return "stock_npc_corpse_waiting_ragdoll";
+            position = bone->position;
+            if (move)
+            {
+                constexpr auto offset = sizeof(FixtureVector);
+                constexpr auto velocity = offset + sizeof(U::FName);
+                using Call = silverfish::weather_reflection::Call;
+                Call name{mesh, STR("/Script/Engine.SkinnedMeshComponent:GetBoneName"), 2, sizeof(int) + sizeof(U::FName)};
+                auto* value = name.param<U::FNameProperty>(STR("ReturnValue"), sizeof(int), sizeof(U::FName), true);
+                Call impact{mesh, STR("/Script/Engine.PrimitiveComponent:AddImpulse"), 3, velocity + 1};
+                if (!value || !name.param<U::FIntProperty>(STR("BoneIndex"), 0, sizeof(int)) ||
+                    !impact.structure(STR("Impulse"), 0, offset, STR("/Script/CoreUObject.Vector")) ||
+                    !impact.param<U::FNameProperty>(STR("BoneName"), offset, sizeof(U::FName)) ||
+                    !impact.set_bool(STR("bVelChange"), velocity, true)) return "stock_npc_corpse_impulse_unavailable";
+                name.copy_at(0, bone->bone);
+                name.invoke(mesh);
+                const auto bone_name = value->GetPropertyValueInContainer(name.data.data());
+                if (bone_name.IsNone()) return "stock_npc_corpse_impulse_bone_unavailable";
+                impact.copy_at(offset, bone_name);
+                impact.copy_at(0, FixtureVector{0., -550., 300.});
+                impact.invoke(mesh);
+                return "stock-npc-corpse-impulsed";
+            }
+        }
+        if (move) return "stock_npc_corpse_waiting_ragdoll";
+        return std::format("stock-npc-corpse-state\t{}\t{}\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}",
+            RC::to_utf8_string(actor->GetFullName()), alive, *capsule_mode, box_mode, trade_menu,
+            root.X(), root.Y(), root.Z(), position[0], position[1], position[2]);
     }
 
     U::UFunction* stock_identity_no_args(const U::TCHAR* function_path, const U::TCHAR* outer_path)
@@ -239,6 +317,10 @@ namespace
                 (npc_identity::resolve_resident_npc(world, key) != actor &&
                  npc_identity::resolve_resident_corpse(world, number) != actor))
                 return "stock_npc_identity_shot_target_unavailable";
+
+            if (request.action == (role == Role::host ? 77 : 76) &&
+                (verb == "corpse-state" || (role == Role::host && verb == "corpse-impulse")))
+                return stock_identity_corpse(seat, world, actor, verb == "corpse-impulse");
 
             if (request.action == 77 && role == Role::host && (verb == "health" || verb == "stage-host-survival"))
             {

@@ -4501,12 +4501,60 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
     })
 
 
+async def stock_corpse_sample(fixture, action, key):
+    async with asyncio.timeout(8):
+        while True:
+            raw = await fixture.action(action, f"{key}|corpse-state")
+            if raw not in {b"stock_npc_corpse_waiting_ragdoll", b"stock_npc_identity_shot_target_unavailable",
+                           b"zone_fixture_pause_lease_unavailable"}:
+                break
+            await asyncio.sleep(.1)
+    tag, actor, alive, capsule, trader, menu, *coordinates = raw.decode().split("\t")
+    assert tag == "stock-npc-corpse-state" and {alive, menu} <= {"true", "false"}, raw
+    pose = tuple(map(float, coordinates))
+    assert len(pose) == 6 and all(map(math.isfinite, pose)), raw
+    return dict(actor=actor, alive=alive == "true", capsule=int(capsule), trader_box=int(trader),
+                trader_menu=menu == "true", root=pose[:3], body=pose[3:])
+
+
+async def prove_npc_corpse(shared, fixture, identity, key, *, host):
+    side, action = ("b", 77) if host else ("a", 76)
+    prefix = f"{side}-stock-npc-corpse"
+    match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
+    before = await message(shared / f"{prefix}-living.json", match)
+    died = await stock_corpse_sample(fixture, action, key)
+    assert before["state"]["alive"] and not died["alive"] and before["state"]["actor"] == died["actor"], (before, died)
+    runtime.write_json(shared / f"{prefix}-dead.json", {**identity, "key": key, "state": died})
+    if host:
+        await message(shared / "a-stock-npc-corpse-dead.json", match, timeout=8)
+        assert await fixture.action(action, f"{key}|corpse-impulse") == b"stock-npc-corpse-impulsed"
+    else:
+        moved = await message(shared / "b-stock-npc-corpse-moved.json", match, timeout=12)
+    async with asyncio.timeout(8):
+        while True:
+            after = await stock_corpse_sample(fixture, action, key)
+            horizontal = math.dist(died["body"][:2], after["body"][:2])
+            if horizontal >= 100 and (host or math.dist(after["body"], moved["state"]["body"]) <= 75):
+                break
+            await asyncio.sleep(.15)
+    runtime.write_json(shared / f"{prefix}-moved.json", {**identity, "key": key, "state": after})
+    if host:
+        await message(shared / "a-stock-npc-corpse-moved.json", match, timeout=10)
+    assert after["actor"] == died["actor"] and not after["alive"] and math.dist(after["root"], before["state"]["root"]) <= 12
+    assert after["capsule"] == 0 and after["trader_box"] in (-1, 0) and not after["trader_menu"], (before, died, after)
+    runtime.write_json(shared / f"{prefix}-proof.json", {**identity, "key": key, "verified": True,
+                       "before": before["state"], "dead": died, "moved": after})
+
+
 async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
     rounds = (6, 5)
     case = "npc-ballistic"
     initial = fingerprint(client.bridge.process.profile)
     baseline = await message(shared / f"b-stock-{case}-baseline.json", match, timeout=12)
+    if fatal:
+        state = await stock_corpse_sample(fixture, 76, key)
+        runtime.write_json(shared / "a-stock-npc-corpse-living.json", {**identity, "key": key, "state": state})
     guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
     scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
     relay = client.guest_personal_actions
@@ -4605,6 +4653,8 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *
     assert math.isfinite(before) and before > 0 and not credited
     if fatal:
         assert before == 2000
+        state = await stock_corpse_sample(fixture, 77, key)
+        runtime.write_json(shared / "b-stock-npc-corpse-living.json", {**identity, "key": key, "state": state})
     runtime.write_json(shared / f"b-stock-{case}-baseline.json", {**identity, "key": key, "guid": guid})
     fired = await message(shared / f"a-stock-{case}-fired.json", match, timeout=18)
 
@@ -4655,6 +4705,9 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=not buckshot),
                            name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
+        if not buckshot:
+            await run_optional(shared, identity, "a", prove_npc_corpse(shared, fixture, identity, key, host=False),
+                               name="npc-corpse", area=OBSERVATORY, requires="npc-ballistic")
         if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_guest
 
@@ -4690,6 +4743,9 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot),
                            name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
+        if not buckshot:
+            await run_optional(shared, identity, "b", prove_npc_corpse(shared, fixture, identity, key, host=True),
+                               name="npc-corpse", area=OBSERVATORY, requires="npc-ballistic")
         if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_host
 
