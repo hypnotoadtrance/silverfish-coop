@@ -209,10 +209,15 @@ async def guest(shared, client, identity, role_frame):
                 and frame.get("sequence", 0) > current["sequence"]
                 and _event(client, cutoff, "client_link_authenticated", character_id=current["character"],
                            resumed=True)):
+            if equipment["state"] == "equipped":
+                restored = _settled_stock_equipment(client, frame)
+                if not restored or restored.get("guid") != equipment["guid"]:
+                    return None
             return frame
         return None
 
-    after = await wait_for(resumed, "automatic admission and fresh play on a replacement QUIC link", timeout=38)
+    after = await wait_for(resumed, "automatic admission and the original stock equipment on a replacement QUIC link",
+                           timeout=38)
     assert transport.runtime_id == runtime_id and fingerprint(engine.profile) == files
     bound = await message(_path(shared, "b", "outcome"), lambda row: _matches(current, row)
                           and row.get("pid") == ready["pid"] and row.get("verified") is True)
