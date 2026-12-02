@@ -34,6 +34,7 @@ RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50")
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
+PARTY_RECOVERY_FLAG = "SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"
 FLARE = "/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C"
 ROUTES = tuple(next(route for route in AUTHORED_ROUTES if (route.source, route.destination, route.entrance) == (
     source, destination, "Obs_Dock")) for source, destination in ((OBSERVATORY, DOCK), (DOCK, OBSERVATORY)))
@@ -880,9 +881,7 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
     start = host.control.generation, host.zone_epoch
     sweep = os.environ.get(EXIT_WALL_FLAG) == "1"
     try:
-        for step in (190, 191):
-            staged = await fixture_reply(fixture, step, pawn)
-            assert staged == b"stock_approach_positioned", (route, step, staged)
+        await stage_exit_approach(fixture, pawn)
     except (AssertionError, RuntimeError, TimeoutError) as error:
         if sweep:
             record(shared, f"b-stock-dock-{label}-wall-guest-ready", identity, ready=False)
@@ -939,6 +938,12 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
            old_driver=driver, new_driver=host.last_game["native_roster"]["driver"],
            checkpoint_revision=committed["revision"])
     return remote, new_pawn
+
+
+async def stage_exit_approach(fixture, pawn):
+    for step in (190, 191):
+        staged = await fixture_reply(fixture, step, pawn)
+        assert staged == b"stock_approach_positioned", (step, staged)
 
 
 async def host_exit_wall(shared, fixture, engine, host, identity, pawn, route, checkpoint, revision, label):
@@ -1170,6 +1175,8 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
 
 
 async def guest(shared, fixture, client, identity, role_frame):
+    from ._native_stock_party_proof_fixture import verify_standing_guest
+
     current = await guest_leg(shared, fixture, client, identity, ROUTES[0], role_frame, "entry")
     if current is None:
         record(shared, "a-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
@@ -1191,13 +1198,20 @@ async def guest(shared, fixture, client, identity, role_frame):
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
     if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+        if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            await verify_standing_guest(shared, fixture, current, "dock-reload")
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=40)
-    return await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
+    returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        await verify_standing_guest(shared, fixture, returned, "dock-return")
+    return returned
 
 
 async def host(shared, fixture, engine, worker, host_identity, identity, pawn, checkpoint, bound):
+    from ._native_stock_party_proof_fixture import prepare_standing_guest
+
     arrived = await host_leg(shared, fixture, engine, worker, host_identity, identity, pawn, ROUTES[0],
                              checkpoint, bound, "entry")
     if arrived is None:
@@ -1221,10 +1235,17 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
     if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+        if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            # Stage the party outside the encounter before waiting for reload animations.
+            await stage_exit_approach(fixture, current_pawn)
+            await prepare_standing_guest(shared, fixture, worker, current, current["character"],
+                                         current_pawn, "dock-reload")
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "b", host_reload_family(shared, fixture, engine, worker,
                                                                        current, current_pawn, checkpoint, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=40)
-    _, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
-                                      ROUTES[1], checkpoint, bound, "return")
+    returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
+                                             ROUTES[1], checkpoint, bound, "return")
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        await prepare_standing_guest(shared, fixture, worker, returned, returned["character"], returned_pawn, "dock-return")
     return returned_pawn

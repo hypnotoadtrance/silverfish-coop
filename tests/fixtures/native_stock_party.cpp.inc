@@ -24,6 +24,7 @@ namespace
     namespace party_fixture = silverfish::native_resident_party_view;
     constexpr std::string_view stock_party_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view stock_party_crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr std::string_view stock_party_dock = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P";
     constexpr std::string_view stock_party_observatory_bed = "SavePoint_BP_C_3-Observitory_P-";
     constexpr std::string_view stock_party_streamed_bed = "/Game/Classes/Maps/Maps_SafeZones/"
         "CoopRestSublevel.Shop_ScavBar_P:PersistentLevel.SavePoint_BP_C_1";
@@ -988,7 +989,8 @@ namespace
         const bool travel_source = request.action == 101 && requested_pawn.starts_with(travel_source_prefix);
         if (travel_source && (!host || area != stock_party_map)) return "stock_party_travel_fatal_wrong_source";
         constexpr std::string_view regroup_prefix = "regroup|";
-        const bool regroup = request.action == 177 && requested_pawn.starts_with(regroup_prefix);
+        const bool regroup = (request.action == 103 || request.action == 177) &&
+            requested_pawn.starts_with(regroup_prefix);
         constexpr std::string_view landing_prefix = "landing|";
         const bool landing = (request.action == 175 || request.action == 176) && requested_pawn.starts_with(landing_prefix);
         if (landing && area != stock_party_map) return "stock_party_landing_wrong_map";
@@ -1004,7 +1006,9 @@ namespace
         if (marker) owner.remove_prefix(marker_prefix.size());
         const bool travel = area == stock_party_crossroads && stock_party_wipe_travel_fixture_enabled() &&
             (request.action == 101 || request.action == 102 || (request.action >= 104 && request.action <= 108));
-        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel && !fall) ||
+        const bool dock_recovery = area == stock_party_dock && (posture || revive) &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
+        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel && !fall && !dock_recovery) ||
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";

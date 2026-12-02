@@ -153,9 +153,14 @@ async def guest(shared, client, identity, role_frame):
             return frame
         return None
 
+    def party_player():
+        row = client.gameplay.get("players", {}).get(client.viewer_role, {})
+        return row if row.get("character_id") == current["character"] else {}
+
     def ready_to_arm():
         frame = live()
-        if frame and (equipment := _settled_stock_equipment(client, frame)):
+        if (frame and party_player().get("downed") is False
+                and (equipment := _settled_stock_equipment(client, frame))):
             return frame, equipment
         return None
 
@@ -178,6 +183,8 @@ async def guest(shared, client, identity, role_frame):
             "state": frame.get("state"),
             "game_access": transport.game_access,
             "inventory_ready": client.guest_inventory_bootstrap.ready(client),
+            "party_downed": party_player().get("downed"),
+            "party_health": party_player().get("health"),
             "equipment_report": report,
             "last_equipment_selection": client.last_equipment_selection,
             "pose_kind": pose.split("|")[4] if pose else None,

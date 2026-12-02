@@ -424,10 +424,11 @@ def _standing_before_trial(row, pawn):
     return row["name"] == pawn and not row["dead"] and row["health"] > 1 and row["jump"] > 0 and not row["downed_gate"]
 
 
-async def _prepare_crossroads_posture(shared, fixture, host, identity, character, pawn, stage):
-    local = await _posture(fixture, "local", action=176)
+async def prepare_standing_guest(shared, fixture, host, identity, character, pawn, stage, *, actions=(102, 103)):
+    posture, revive = actions
+    local = await _posture(fixture, "local", action=posture)
     assert _standing_before_trial(local, host.last_game["pawns"]["local"]["name"]), local
-    before = await _posture(fixture, pawn, action=176)
+    before = await _posture(fixture, pawn, action=posture)
     current, healed = before, None
     # A previous world trial can leave the guest downed from ambient damage.
     # Restore that prerequisite through stock Interact, leaving the earlier trial's result intact.
@@ -435,25 +436,33 @@ async def _prepare_crossroads_posture(shared, fixture, host, identity, character
         assert before["name"] == pawn and not before["dead"], before
         await wait_for(lambda: host.party["players"][character]["downed"], "the admitted guest's downed state", timeout=5)
         assert host.party["wipe"] is None and host.zone_epoch == identity["visit"]
-        assert await _action(fixture, 177, "regroup|" + pawn) == ["stock-party-regrouped", pawn]
+        assert await _action(fixture, revive, "regroup|" + pawn) == ["stock-party-regrouped", pawn]
         for attempt in range(2):
             # The first press can miss while the moved pawn is still settling.
-            if (await _posture(fixture, pawn, action=176))["downed_gate"]:
-                await _revive_hold(fixture, 177, pawn)
+            if (await _posture(fixture, pawn, action=posture))["downed_gate"]:
+                await _revive_hold(fixture, revive, pawn)
             try:
                 current = await _await_posture(fixture, pawn, lambda row: _standing_before_trial(row, pawn),
-                                               action=176, timeout=3 if attempt == 0 else 10)
+                                               action=posture, timeout=3 if attempt == 0 else 10)
                 break
             except AssertionError:
                 if attempt == 1 or host.zone_epoch != identity["visit"] or host.party["wipe"] is not None:
                     raise
-        # The native pawn can settle before the worker's party snapshot catches up.
-        await wait_for(lambda: not host.party["players"][character]["downed"], "the stock revive receipt", timeout=6)
         healed = current["health"]
+    # The native pawn can settle before the worker's party snapshot catches up.
+    await wait_for(lambda: host.party["players"][character]["downed"] is False,
+                   "the admitted guest's standing state", timeout=6)
     assert _standing_before_trial(current, pawn), current
     assert host.zone_epoch == identity["visit"] and host.party["wipe"] is None
     _write(shared, f"b-stock-{stage}-start-posture", identity, before=before, standing=current, revive_health=healed)
     return current
+
+
+async def verify_standing_guest(shared, fixture, identity, stage):
+    host = await _read(shared, f"b-stock-{stage}-start-posture", identity, timeout=28)
+    assert host.get("character") == identity["character"], host
+    standing = await _await_posture(fixture, "local", lambda row: _standing_before_trial(row, identity["pawn"]))
+    _write(shared, f"a-stock-{stage}-start-posture", identity, standing=standing)
 
 
 async def prove_guest_crossroads_fall(shared, fixture, client, identity):
@@ -545,7 +554,8 @@ async def prove_host_landing(shared, fixture, engine, host, identity, pawn, chec
 async def prove_host_crossroads_fall(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, host_scope):
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
-    baseline = await _prepare_crossroads_posture(shared, fixture, host, identity, character, pawn, "crossroads-fall")
+    baseline = await prepare_standing_guest(shared, fixture, host, identity, character, pawn, "crossroads-fall",
+                                            actions=(176, 177))
     await _read(shared, "a-stock-crossroads-fall-initial", identity)
     initial = await wait_for(
         lambda: host.last_game if host.last_game.get(native_kill_volume.KEY, {}).get("state") == "armed" else None,
@@ -1092,7 +1102,7 @@ async def prove_host_wipe_travel(shared, fixture, engine, host, identity, charac
     rest_actor, rest_placement, rest_bed = _expected_observatory_rest(shared)
     revision = checkpoint(engine)["revision"]
     before_files = fingerprint(engine.profile, engine.session_directory)
-    await _prepare_crossroads_posture(shared, fixture, host, identity, character, pawn, "wipe-travel")
+    await prepare_standing_guest(shared, fixture, host, identity, character, pawn, "wipe-travel", actions=(176, 177))
     pending_escrows = await wait_for(lambda: wipe_travel_pending_escrows(host.party),
                                      "a real pending Crossroads crate or drop escrow before wipe", timeout=1.5)
     _write(shared, "b-stock-wipe-travel-source-escrows", identity, pending=pending_escrows)
