@@ -3117,7 +3117,8 @@ async def prove_guest_scripted_aggression(shared, fixture, client, identity):
 
         with patch.object(client, "gameplay_action", new=after_local_result):
             try:
-                assert await fixture.action(212, "aggro-ping") == b"stock-scripted-aggression-pinged"
+                ping = await fixture.action(212, "aggro-ping")
+                assert ping == b"stock-scripted-aggression-pinged", ping
                 detected = await scripted_aggression_state(fixture)
                 assert detected[1] == identity["pawn"], detected
             finally:
@@ -5609,7 +5610,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
                                name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
-            await run_optional(shared, identity, "b", prove_host_scripted_aggression(shared, fixture, identity, checkpoint, engine),
+            await run_optional(shared, guest, "b", prove_host_scripted_aggression(shared, fixture, guest, checkpoint, engine),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b",
                                prove_host_campaign_counter(shared, fixture, guest, checkpoint, engine),
