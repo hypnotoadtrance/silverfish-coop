@@ -36,6 +36,8 @@ Choose **Multiplayer** on the first screen, then **Host Game**. **New Game** ope
 
 Host container pickups take effect immediately. The live campaign writes a checkpoint at normal save boundaries such as resting, Save and Quit, or a level transition. A brief connection loss reserves the guest’s character in memory. If the host game closes unexpectedly before a save, the campaign resumes at the last saved checkpoint.
 
+The host uses the stock sleep screen at supported beds to advance time for the party and save the campaign. The host gives guests a short window to finish actions already in progress before committing rest.
+
 Inventory drops fall from the game's stock release point. Either player can pick the item up after it lands.
 
 A downed teammate is marked with an exclamation point. Get close, look at them, and hold **Interact** for five seconds to revive them. Release Interact, look away, or move out of range to cancel the hold.
