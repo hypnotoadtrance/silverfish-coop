@@ -257,7 +257,7 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.scope.view(self.host, "host"), {})
         self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
 
-    async def test_enemy_and_player_drops_have_separate_active_capacity(self):
+    async def test_enemy_and_player_drops_have_separate_active_capacity_in_each_map(self):
         def report(index):
             columns = COLUMNS.copy()
             columns[0] = f"Ammo_Pistol_BP_C {LEVEL}.Ammo_Pistol_BP_C_{index}"
@@ -271,6 +271,71 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
             await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, report(index), f"{index:032x}")
         await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, report(index), f"{index:032x}")
         self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), index)
+
+        new_epoch = "f" * 32
+        crossroads_level = f"{CROSSROADS}.CrossRoads_P:PersistentLevel"
+        columns = [f"Ammo_Pistol_BP_C {crossroads_level}.Ammo_Pistol_BP_C_1", GUID, *COLUMNS[2:]]
+        self.host.zone_epoch = new_epoch
+        self.host.last_game = {"state": "hosting", "map": CROSSROADS,
+                               "pawns": {"local": {"name": f"Player_FP_C {crossroads_level}.Player_FP_C_0"}}}
+        self.bridge.command.return_value = {"map": CROSSROADS, "status": "adopted"}
+        await self.scope.perform(self.host, self.bridge, "host", drops.REPORT,
+                                 drops.encode_report(new_epoch, columns, CROSSROADS), OPERATION)
+        self.assertEqual(set(self.scope.view(self.host, CHARACTER)), {OPERATION})
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), index + 1)
+
+    async def test_completed_player_drops_do_not_block_new_world_loot(self):
+        def publication(index):
+            columns = [f"Ammo_Pistol_BP_C {LEVEL}.Ammo_Pistol_BP_C_{index}", f"{index:032X}", *COLUMNS[2:]]
+            return drops.encode_report(EPOCH, columns, OBSERVATORY), f"{index:032x}"
+
+        async def transfer(*args, **kwargs):
+            proof = {"map": OBSERVATORY}
+            if args[1] == "adopt":
+                return dict(proof, status="adopted")
+            return dict(proof, status="claimed", **{native_inventory_grant.PICKUP: {"guid": args[6], "text": TYPED}})
+
+        self.bridge.command.side_effect = transfer
+        for index in range(1, records.MAX_DROPS):
+            body, drop_id = publication(index)
+            await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, body, drop_id)
+            claim_id = f"{records.MAX_DROPS + index:032x}"
+            claim_target = f"{EPOCH}@{drop_id}"
+            claim = await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM, claim_target, claim_id)
+
+        active_body, active_id = publication(records.MAX_DROPS)
+        await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, active_body, active_id)
+        full = self.host.party[records.STATE]
+        self.assertEqual(len(full), records.MAX_DROPS)
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 1)
+
+        stock_body, stock_id = publication(3 * records.MAX_DROPS)
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("reply lost"),
+                                           {"map": OBSERVATORY, "status": "adopted"}]
+        with self.assertRaisesRegex(party.RuleError, drops.PENDING):
+            await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, stock_body, stock_id)
+        self.assertIs(self.host.party[records.STATE], full)
+        await self.scope.reconcile(self.host, self.bridge)
+        self.assertEqual(len(self.host.party[records.STATE]), records.MAX_DROPS)
+        self.assertEqual(set(self.scope.view(self.host, CHARACTER)), {active_id, stock_id})
+        self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 2)
+        first_body, first_id = publication(1)
+        self.assertNotIn(first_id, self.host.party[records.STATE])
+        self.assertIn(drop_id, self.host.party[records.STATE])
+        bridge_calls = self.bridge.command.await_count
+        await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, first_body, first_id)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.REPORT, active_body, first_id)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, CHARACTER, drops.CLAIM,
+                                                 claim_target, claim_id), claim)
+        self.assertEqual(self.bridge.command.await_count, bridge_calls)
+
+        self.bridge.command.side_effect = transfer
+        body, new_id = publication(3 * records.MAX_DROPS + 1)
+        await self.scope.perform(self.host, self.bridge, CHARACTER, drops.REPORT, body, new_id)
+        self.assertEqual(set(self.scope.view(self.host, "host")), {active_id, stock_id, new_id})
+        saved = json.loads(json.dumps(self.host.party))
+        self.assertEqual(len(records.active_frames(saved, {CHARACTER})), 3)
 
     async def test_buried_reward_is_pending_in_memory_and_collects_once(self):
         class_path = "/Game/Classes/Items/Item_GoldNugget.Item_GoldNugget_C"

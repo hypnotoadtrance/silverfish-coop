@@ -177,7 +177,7 @@ def active_frames(data: dict, members) -> list[dict]:
         raise ValueError("Invalid stock stack drop ledger")
     slots, operations, active_guids = set(), set(), set()
     frames = []
-    player_active = 0
+    player_active = {}
     enemy_active = {}
     pickup_flags = set()
     farmhouse = False
@@ -243,8 +243,8 @@ def active_frames(data: dict, members) -> list[dict]:
             enemy_count = enemy_active[row["map"]] = enemy_active.get(row["map"], 0) + 1
             within_capacity = enemy_count <= MAX_ACTIVE_ENEMY_PER_MAP
         else:
-            player_active += 1
-            within_capacity = player_active <= MAX_ACTIVE
+            player_count = player_active[row["map"]] = player_active.get(row["map"], 0) + 1
+            within_capacity = player_count <= MAX_ACTIVE
         if (not within_capacity or type(frame) is not dict or frame.get("map") != row["map"]
                 or not isinstance(frame.get("slot"), str) or frame["slot"] in slots
                 or row["guid"] in active_guids):

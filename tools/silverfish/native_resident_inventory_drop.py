@@ -325,15 +325,21 @@ class HostDrops:
         if (epoch, area) != (host.zone_epoch, host.last_game.get("map")):
             raise party.RuleError("native_drop_scope_changed")
         action_key = [kind, sha256(target.encode("utf-8")).hexdigest(), None]
+        replay_key = epoch, character, operation
+        if replay := self.replays.get(replay_key):
+            if replay[0] != action_key:
+                raise party.RuleError("operation_id_conflict")
+            return replay[1]
         for receipt in host.party["receipts"].get(character, ()):
             if receipt["id"] == operation:
                 if receipt["request"] != action_key:
                     raise party.RuleError("operation_id_conflict")
-                return self.replays.get((epoch, character, operation), receipt["result"])
+                return receipt["result"]
 
         drops = host.party.get(record.STATE, {})
         stock_birth = kind in _STOCK_BIRTHS
         reporting = kind == REPORT or stock_birth
+        reclaimed = None
         if reporting:
             try:
                 report = (_validate_report(json.loads(target), area, epoch, buried=kind == BURIED_REPORT,
@@ -357,11 +363,18 @@ class HostDrops:
                                for row in active)
                 capacity_reached = capacity >= record.MAX_ACTIVE_ENEMY_PER_MAP
             else:
-                capacity_reached = sum(not row.get("enemy") for row in active) >= record.MAX_ACTIVE
+                capacity_reached = sum(not row.get("enemy") and row["map"] == area for row in active) >= record.MAX_ACTIVE
             ordinary_count = sum(not record.farmhouse_birth(row["map"], row["class_path"], row.get("pickup_flag"))
                                  for row in drops.values())
-            if not protected and ordinary_count >= record.MAX_DROPS:
-                capacity_reached = True
+            if not protected and not capacity_reached and ordinary_count >= record.MAX_DROPS:
+                recent = {entry["id"] for entries in host.party["receipts"].values() for entry in entries}
+                settled = [key for key, row in drops.items() if row["claim_id"] is not None]
+                # Let the current receipts answer retries independently of the bounded drop history.
+                if settled:
+                    reclaimed = next((key for key in settled if key not in recent and
+                                      drops[key]["claim_id"] not in recent), settled[0])
+                else:
+                    capacity_reached = True
             if (drop_id in drops or any(row["claim_id"] == operation for row in drops.values()) or capacity_reached
                     or (pickup_flag and any(row.get("pickup_flag") == pickup_flag for row in active))
                     or any(row["guid"] == guid for row in active)):
@@ -409,6 +422,8 @@ class HostDrops:
 
         candidate = native_loot.copy_pending_loot(host.party, record.STATE, character=character)
         if reporting:
+            if reclaimed is not None:
+                del candidate[record.STATE][reclaimed]
             transform = report["transform"]
             row = {"owner": character, "guid": guid, "class_path": item, "quantity": report["quantity"],
                    "map": area, "location": list(transform["position"]), "transform": transform,
@@ -457,7 +472,7 @@ class HostDrops:
         del receipts[:-party.RECENT_ACTIONS]
         host.party = candidate
         self.pending.pop(operation)
-        self.replays[epoch, character, operation] = reply
+        self.replays[replay_key] = action_key, reply
         while len(self.replays) > 4 * party.RECENT_ACTIONS:
             self.replays.popitem(last=False)
         if character == "host":
