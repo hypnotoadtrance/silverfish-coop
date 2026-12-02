@@ -12,7 +12,7 @@ from tools.silverfish.steam_transport import PublicLobby, SteamRoute
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
 from tools.silverfish.title_host_forms import HostForms
-from tools.silverfish.title_join_settings import NativeJoinCatalog
+from tools.silverfish.title_join_settings import NativeJoinCatalog, _DraftError
 from tools.silverfish.title_session import SessionPlan, TitleSession
 
 
@@ -36,9 +36,14 @@ class Catalog:
 
     async def connect_native(self, generation, address, port, password, fingerprint):
         assert generation == self.generation
-        assert address == "127.0.0.1" and password == ""
-        assert (port, fingerprint) in (("31959", None), ("31960", FINGERPRINT))
+        assert address == "127.0.0.1"
+        assert (port, fingerprint) in (("31959", None), ("31960", FINGERPRINT), ("31962", FINGERPRINT))
         self.requests.append((address, port, fingerprint is not None))
+        if port == "31962":
+            if password != "fixture-only-password":
+                raise _DraftError("direct_wrong_password" if password else "direct_password_required")
+        else:
+            assert password == ""
         draft = STEAM_DRAFT if fingerprint else DRAFT
         return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", None)
 
@@ -48,17 +53,19 @@ class Steam:
         self.invited = False
         self.route = None
         self.cancelled = []
+        self.public_available = True
 
     def poll_invite(self):
         return self.invited
 
     async def public_lobbies(self):
-        return (PublicLobby(11, "Fixture Public Host", "fixture-build", True),
-                PublicLobby(12, "Other Build", "other-build", False))
+        open_lobbies = (PublicLobby(11, "Fixture Public Host", "fixture-build", True),) if self.public_available else ()
+        return (*open_lobbies, PublicLobby(12, "Other Build", "other-build", False),
+                PublicLobby(14, "Protected Host", "fixture-build", True))
 
     async def open_lobby(self, lobby):
-        assert lobby == 11 and self.route is None
-        self.route = SteamRoute(lobby, 99, "127.0.0.1", 31960, FINGERPRINT)
+        assert lobby in (11, 14) and self.route is None
+        self.route = SteamRoute(lobby, 99, "127.0.0.1", 31962 if lobby == 14 else 31960, FINGERPRINT)
         return self.route
 
     async def take_invite(self):
@@ -66,6 +73,9 @@ class Steam:
         self.invited = False
         self.route = SteamRoute(13, 99, "127.0.0.1", 31960, FINGERPRINT)
         return self.route
+
+    def route_available(self, route):
+        return self.route is route and (route.lobby != 11 or self.public_available)
 
     async def cancel_title_route(self, route):
         assert self.route is route
@@ -223,15 +233,27 @@ async def verify(engine, progress):
         await click("lobby-12", "join-steam-public", keys=("lobby-11",))
         assert steam.route is None
         await click("lobby-11", "join-catalogue", keys=("character-" + CHARACTER,))
-        await click("back", "join-steam-public")
-        await click("back", "multiplayer", keys=("steam-public",))
+        await click("character-" + CHARACTER, "join-confirm")
+        steam.public_available = False
+        await click("back", "join-steam-public", keys=("lobby-12", "lobby-14"), focus="lobby-12")
         assert steam.cancelled == [11]
+        await click("lobby-14", "join-password", focus="password")
+        await command("set", "password", "wrong")
+        await click("connect", "join-password", focus="password")
+        await command("set", "password", "fixture-only-password")
+        await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
+        await click("back", "join-steam-public", focus="lobby-14")
+        await click("back", "multiplayer", keys=("steam-public",))
         steam.invited = True
         await wait_menu("join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("steam-public",), focus="join")
-        assert requests[-1]["steam"] is True and steam.cancelled == [11, 13]
-        assert catalogue.requests[-2:] == [("127.0.0.1", "31960", True)] * 2
+        assert requests[-1]["steam"] is True and steam.cancelled == [11, 14, 13]
+        assert catalogue.requests[1:] == [
+            ("127.0.0.1", "31960", True),
+            *[("127.0.0.1", "31962", True)] * 3,
+            ("127.0.0.1", "31960", True),
+        ]
 
         progress["step"] = "singleplayer"
         await click("back", "multiplayer", keys=("modes",))
@@ -247,7 +269,8 @@ async def verify(engine, progress):
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
             "mock_public_and_invite": True, "native_failure_notices": True, "stock_navigation_rules": True,
-            "deletes_confirmed": len(deleted), "passwordless_catalogue": True, "copied_saves_unchanged": True}
+            "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
+            "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True}
 
 
 async def run_fixture(engine):

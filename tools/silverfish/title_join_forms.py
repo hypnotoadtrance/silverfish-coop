@@ -120,11 +120,14 @@ class JoinForms:
     def _steam_route_closed(self):
         return self._route is not None and not self._steam.route_available(self._route)
 
-    async def _recover_closed_lobby(self):
-        await self._cancel_steam_route()
+    def _discard_draft(self):
         self._settings.disarm_native()
         self._settings.begin_native(self._offer)
         self._catalogue = self._character = self._retry_creation = None
+
+    async def _recover_closed_lobby(self):
+        self._discard_draft()
+        await self._cancel_steam_route()
         note = "This Steam lobby is no longer available."
         if self._action == "steam-public":
             return await self._search(note)
@@ -206,7 +209,7 @@ class JoinForms:
         self._index = 0
         return self._catalogue_page()
 
-    def _lobby_page(self, note=""):
+    def _lobby_page(self, note="", *, focus=""):
         def label(row):
             version = row.version or "version unknown"
             suffix = "" if row.compatible else " · incompatible"
@@ -215,9 +218,9 @@ class JoinForms:
         choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", label)
         return self._show("join-steam-public", "Public Steam Lobbies",
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
-                          focus=choices[0].key if choices else "refresh")
+                          focus=focus or (choices[0].key if choices else "refresh"))
 
-    async def _search(self, note=""):
+    async def _search(self, note="", *, previous_lobby=None):
         self._lobbies = ()
         self._lobbies_expires = 0.0
         self._index = 0
@@ -226,6 +229,10 @@ class JoinForms:
         except (OSError, RuntimeError, ValueError):
             return self._lobby_page("Could not load public lobbies.")
         self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
+        for index, row in enumerate(self._lobbies):
+            if row.lobby == previous_lobby:
+                self._index = index // _PAGE_SIZE
+                return self._lobby_page(note, focus=f"lobby-{row.lobby}")
         return self._lobby_page(note or ("" if self._lobbies else "No public lobbies found."))
 
     async def _open_lobby(self, key):
@@ -271,16 +278,18 @@ class JoinForms:
 
     async def _back(self, screen):
         if screen == "join-confirm":
+            character, _ = self._character
             self._character = None
-            return self._catalogue_page()
+            return self._catalogue_page(focus=f"character-{character}")
         if screen not in {"join-address", "join-steam-public", "join-steam-unavailable"}:
-            self._catalogue = self._character = self._fingerprint = None
-            self._retry_creation = None
+            self._discard_draft()
+            self._fingerprint = None
             if self._action == "join":
                 return self._endpoint()
             if self._action == "steam-public":
+                lobby = self._route.lobby if self._route else None
                 await self._cancel_steam_route()
-                return await self._search()
+                return await self._search(previous_lobby=lobby)
         await self.close()
         return None
 
@@ -291,10 +300,10 @@ class JoinForms:
         if not any(choice.key == key for choice in self._page.choices):
             return self._page
         screen = self._page.name
-        if key == "back":
-            return await self._back(screen)
         if self._steam_route_closed():
             return await self._recover_closed_lobby()
+        if key == "back":
+            return await self._back(screen)
         if key in {"previous", "next"}:
             self._index += -1 if key == "previous" else 1
             return self._lobby_page() if screen == "join-steam-public" else self._catalogue_page()

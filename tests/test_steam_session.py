@@ -472,6 +472,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(enrollment.authorized(guest_id))
                 self.assertFalse(server.connected(guest_id))
                 character = store.create_linked_character(guest_id, "Public Scout", "b" * 32)["character_id"]
+                other_character = store.create_linked_character(guest_id, "Second Scout", "d" * 32)["character_id"]
 
                 browse = await forms.handle("back", {})
                 self.assertEqual(browse.name, "join-steam-public")
@@ -479,8 +480,19 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(guest_api.left, [LOBBY])
                 catalogue = await forms.handle(lobby_key, {})
                 character_key = f"character-{character}"
+                if catalogue.focus == character_key:
+                    character = other_character
+                    character_key = f"character-{character}"
                 self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
                 self.assertIn(character_key, {item.key for item in catalogue.choices})
+                self.assertEqual((await forms.handle(character_key, {})).name, "join-confirm")
+                self.assertEqual((await forms.handle("back", {})).focus, character_key)
+                abandoned_draft = forms._catalogue.import_id
+                browse = await forms.handle("back", {})
+                self.assertEqual((browse.name, browse.focus), ("join-steam-public", lobby_key))
+                with self.assertRaisesRegex(ValueError, "title_join_unverified_character"):
+                    settings.resolve(generation, abandoned_draft, character)
+                self.assertEqual((await forms.handle(lobby_key, {})).name, "join-catalogue")
                 self.assertEqual((await forms.handle(character_key, {})).name, "join-confirm")
                 selection = await forms.handle("confirm", {})
                 draft, profile_name, selected = selection.join_settings
@@ -723,18 +735,21 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(guest.transport.lobby)
         settings.connect_native.assert_not_awaited()
 
-        self.platform.metadata[_PUBLIC_KEY] = marker
-        await forms.handle("refresh", {})
-        catalogue = await forms.handle(lobby_key, {})
-        self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
-        self.assertEqual((await forms.handle(f"character-{character}", {})).name, "join-confirm")
-        guest.transport.leave()
-        del self.platform.metadata[_PUBLIC_KEY]
-        unavailable = await forms.handle("confirm", {})
-        self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
-        self.assertIsNone(guest._route)
-        settings.disarm_native.assert_called_once_with()
-        settings.connect_native.assert_awaited_once()
+        for action in ("back", "confirm"):
+            with self.subTest(action=action):
+                self.platform.metadata[_PUBLIC_KEY] = marker
+                await forms.handle("refresh", {})
+                catalogue = await forms.handle(lobby_key, {})
+                self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
+                self.assertEqual((await forms.handle(f"character-{character}", {})).name, "join-confirm")
+                guest.transport.leave()
+                del self.platform.metadata[_PUBLIC_KEY]
+                unavailable = await forms.handle(action, {})
+                self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
+                self.assertEqual(unavailable.note, "This Steam lobby is no longer available.")
+                self.assertIsNone(guest._route)
+        self.assertEqual(settings.disarm_native.call_count, 2)
+        self.assertEqual(settings.connect_native.await_count, 2)
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
         host_api, host, host_bridge = await self.start(HOST)
