@@ -93,6 +93,8 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
 
+On `rc-1d3a3bd`, a guest read a stock mission document and a staged variant pointing to a mounted quest table. Both assignments appeared in both journals, and repeating the reads and reports kept one entry for each quest. Retest a found document over Steam, including reading it again after advancing the quest.
+
 On `rc-5031d04`, an isolated Direct IP guest chose a stock dialogue card with a scripted clue receiver. Both players received the clue flag, and replay preserved the journal entries and quest rewards. Retest journal text, dialogue unlocks, and faction approval over Steam. Custom quest formats, journal illustrations, and scripts that directly change world actors remain open. For a content mod report, include its name and version, the map or quest, and the first step where the players' results differ. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 The Wall's stock tape uploader advanced the guest's journal immediately and synchronized the step to the host in isolated Direct IP. On `rc-3f92c54`, a private fixture on that actor chain also verified an active reward trigger and pre-acceptance completion with shared XP in both directions. Retest the full tape route, the original Refinery and Old Pipes objectives, and XP after saving and rejoining over Steam.
