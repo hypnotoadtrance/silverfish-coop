@@ -170,7 +170,25 @@ namespace
                 depth != 0 || !same_player || after != ticks)
                 return std::format("stock_rest_fixture_guest_bed_not_denied depth={} owner_unchanged={} clock_unchanged={} veto={}",
                                    depth, same_player, after == ticks, denied ? denied->status : "unbound");
-            return std::format("stock-rest-guest-denied\t{}\t{}", *ticks, *after);
+            const U::FVector isolated{(*center)[0], (*center)[1], (*center)[2] + 5000.};
+            auto* extra = stock_weather_spawn(world, static_cast<U::AActor*>(pawn),
+                bed->GetClassPrivate(), isolated, 1, [](U::AActor*) { return true; });
+            if (!extra) return "stock_rest_fixture_extra_bed_unavailable";
+            const U::FWeakObjectPtr extra_ref{extra};
+            auto* extra_box = object_field(extra, STR("Box"));
+            const auto extra_name = RC::to_utf8_string(extra->GetFullName());
+            const U::FWeakObjectPtr extra_owner{object_field(extra, STR("Player"))};
+            const bool invoked = extra != bed && !extra->HasAnyFlags(U::RF_WasLoaded) &&
+                exact(extra_box, stock_box_type) && extra_box->GetOuterPrivate() == extra &&
+                stock_rest_fixture_interaction(pawn, extra, extra_box);
+            const auto extra_denial = stock_rest::ordinary_guest_veto(world, pawn, extra_ref.Get());
+            const bool verified = invoked && extra_ref.Get() == extra && extra_denial &&
+                extra_denial->status == "guest_interaction_denied" && extra_denial->count == denied->count + 1 &&
+                live(controller) && menus.size() == 0 && object_field(extra, STR("Player")) == extra_owner.Get() &&
+                stock_rest_fixture_clock(save) == ticks;
+            if (extra_ref.Get() == extra && live(extra)) extra->K2_DestroyActor();
+            if (!verified) return "stock_rest_fixture_extra_bed_not_denied";
+            return std::format("stock-rest-guest-denied\t{}\t{}\t{}", *ticks, *after, extra_name);
         }
 
         auto* screen = menus.size() == 1 ? menus.at(0) : nullptr;

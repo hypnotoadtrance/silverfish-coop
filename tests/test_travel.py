@@ -414,7 +414,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             applied.set()
 
         host.service_guest_native_batch = AsyncMock(side_effect=apply_pending)
-        departure = asyncio.create_task(host.settle_departure_reports(bridge, transport, host.roles()))
+        departure = asyncio.create_task(host.settle_checkpoint_reports(bridge, transport, host.roles()))
         self.addAsyncCleanup(self.cancel_departure, departure)
         await asyncio.wait_for(offered.wait(), .5)
         epoch, nonce, pending = host.departure_reports
@@ -441,7 +441,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.native_requests = asyncio.Queue()
         transport = HostLink(("127.0.0.1", 17000), Mock(), None)
         with patch("tools.silverfish.service._DEPARTURE_SETTLE_SECONDS", 0.01):
-            self.assertTrue(await host.settle_departure_reports(bridge, transport, host.roles()))
+            self.assertTrue(await host.settle_checkpoint_reports(bridge, transport, host.roles()))
         self.assertFalse(host.transitioning)
         self.assertIsNone(host.departure_reports)
         host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch, kind="exit", awaiting=1)
@@ -461,7 +461,7 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.enrollment = RosterEnrollment()
         transport = HostLink(("127.0.0.1", 17000), Mock(), None)
         transport.restrict_game_routes({"peer"})
-        host.settle_departure_reports = AsyncMock(return_value=True)
+        host.settle_checkpoint_reports = AsyncMock(return_value=True)
         host.begin_zone_guests.side_effect = lambda relay: relay.restrict_game_routes(set())
         area = route.destination
         arrival = {

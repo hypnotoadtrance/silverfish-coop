@@ -114,7 +114,7 @@ async def activate(host, bridge, transport, request: native_matrix.MatrixRequest
         if not anchor:
             return {"ok": False, "error": "matrix_anchor_required"}
         if (transport is not None and host.resident_native_host
-                and not await host.settle_departure_reports(bridge, transport, host.roles(), kind="matrix")):
+                and not await host.settle_checkpoint_reports(bridge, transport, host.roles(), kind="matrix")):
             return {"ok": False, "error": "native_departure_reports_pending"}
 
     host.transitioning = True

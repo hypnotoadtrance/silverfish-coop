@@ -39,6 +39,23 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.host.checkpoint_native.assert_awaited_once()
         self.assertFalse(self.host.native_checkpoint_unsafe)
 
+    async def test_stock_rest_waits_for_guest_reports_before_reading_or_saving(self):
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[self.proof, self.proof]))
+        relay = object()
+        roles = {"host": "host", "guest": "player"}
+        self.host.roles = Mock(return_value=roles)
+        settle = self.host.settle_checkpoint_reports = AsyncMock(side_effect=[False, True])
+        with self.assertRaisesRegex(native_rest.RestRefused, "native_rest_reports_pending"):
+            await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, transport=relay)
+        bridge.command.assert_not_awaited()
+        self.host.checkpoint_native.assert_not_awaited()
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+
+        await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, transport=relay)
+        settle.assert_awaited_with(bridge, relay, roles, kind="rest")
+        self.assertEqual(settle.await_count, 2)
+        self.host.checkpoint_native.assert_awaited_once()
+
     async def test_resident_host_loop_settles_guest_work_before_stock_rest_and_travel(self):
         host = self.host
         host.wire_board_enabled = False
@@ -83,7 +100,8 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         async def travel(_bridge, _transport):
             self.assertEqual(applied, ["guest reload", "guest inventory layout"])
             self.assertEqual(retire.await_count, 2)
-            perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False, sequence=9)
+            perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False,
+                                             sequence=9, transport=transport)
 
         async def stop(*_args, **_kwargs):
             if len(applied) == 1:

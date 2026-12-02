@@ -176,17 +176,17 @@ class ResidentMatrixTests(unittest.IsolatedAsyncioTestCase):
     async def test_record_reads_the_native_pose_and_changes_only_memory(self):
         host, bridge, request = self.setup_seat()
         bridge.command.return_value = {"anchor": {"position": [45, 25, 70], "rotation": [0, 40, 0]}}
-        host.settle_departure_reports = AsyncMock(return_value=False)
+        host.settle_checkpoint_reports = AsyncMock(return_value=False)
         relay = object()
         blocked = await matrix_service.activate(host, bridge, relay, request)
         self.assertEqual(blocked, {"ok": False, "error": "native_departure_reports_pending"})
         bridge.command.assert_not_awaited()
         host.checkpoint_native.assert_not_awaited()
-        host.settle_departure_reports.assert_awaited_once_with(bridge, relay, {"host": "host"}, kind="matrix")
+        host.settle_checkpoint_reports.assert_awaited_once_with(bridge, relay, {"host": "host"}, kind="matrix")
 
         request = native_matrix.MatrixRequest(1, CROSSROADS, request.pawn, CUBE, "record")
         result = await matrix_service.activate(host, bridge, relay, request)
-        host.settle_departure_reports.assert_awaited_once()
+        host.settle_checkpoint_reports.assert_awaited_once()
         self.assertEqual(result["anchor"]["position"], [45, 25, 70])
         bridge.command.assert_awaited_once_with(native_matrix.STOCK_COMMAND, host.native_profile.id,
             CROSSROADS, request.pawn, "record", CUBE, "-", timeout=4, update_status=False, catalog_body=None)

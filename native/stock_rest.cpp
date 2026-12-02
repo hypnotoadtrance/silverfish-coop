@@ -6,6 +6,7 @@
 #include "host_travel.hpp"
 #include "resident_party_view.hpp"
 #include "weather_reflection.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -123,6 +124,7 @@ namespace
         Unreal::FWeakObjectPtr instance;
         Unreal::UClass* pawn_type{};
         Unreal::UClass* controller_type{};
+        Unreal::UClass* bed_type{};
         Unreal::UClass* connection_type{};
         Unreal::UFunction* interaction{};
         Unreal::UFunction* sleep{};
@@ -257,19 +259,16 @@ namespace
     {
         auto* world = current.world.Get();
         auto* pawn = current.pawn.Get();
-        auto* bed = current.bed.Get();
         auto* controller = current.controller.Get();
         auto* instance = current.instance.Get();
         auto* net = current.driver.Get();
         auto* local = current.player.Get();
-        if (!current.profile || !is_live(world) || !is_live(instance) || !is_live(net) || !is_live(local) ||
-            !actor_in_world(bed, world) || !actor_in_world(pawn, world) || !actor_in_world(controller, world) ||
+        if (!is_live(world) || !is_live(instance) || !is_live(net) || !is_live(local) ||
+            !actor_in_world(pawn, world) || !actor_in_world(controller, world) ||
             !has_role(pawn, current.host ? 3 : 2) || !has_role(controller, current.host ? 3 : 2))
             return false;
 
-        auto* level = object_field(world, STR("PersistentLevel"));
-        if (!level || static_cast<Unreal::AActor*>(bed)->GetLevel() != level ||
-            object_field(world, STR("NetDriver")) != net || object_field(net, STR("World")) != world ||
+        if (object_field(world, STR("NetDriver")) != net || object_field(net, STR("World")) != world ||
             object_field(world, STR("OwningGameInstance")) != instance ||
             object_field(pawn, STR("Controller")) != controller || object_field(controller, STR("Pawn")) != pawn ||
             object_field(controller, STR("Player")) != local || !sole_local_player(instance, local) ||
@@ -281,6 +280,14 @@ namespace
                object_field(connection, STR("Driver")) == net;
     }
 
+    bool guarded_bed(Unreal::UObject* context)
+    {
+        return is_live(context) && context->IsA(guard.bed_type) &&
+            is_false(context, STR("bActorIsBeingDestroyed")) &&
+            silverfish::native_zone::visible_actor_level(static_cast<Unreal::AActor*>(context),
+                static_cast<Unreal::UWorld*>(guard.world.Get()));
+    }
+
     bool configure_guard(Unreal::UObject* pawn, bool host)
     {
         const auto epoch = generation.load(std::memory_order_acquire);
@@ -289,13 +296,7 @@ namespace
 
         auto* actor = is_live(pawn) ? Unreal::Cast<Unreal::AActor>(pawn) : nullptr;
         auto* world = actor ? actor->GetWorld() : nullptr;
-        if (!is_live(world)) return false;
-        const auto path = world->GetPathName();
-        const auto profile = std::find_if(profiles.begin(), profiles.end(),
-            [&](const Profile& candidate) { return path == candidate.world; });
-        // Only maps with a supported bed can arm rest. Resolve the map before
-        // consulting global classes, which can be unavailable during travel.
-        if (profile == profiles.end() || !Unreal::UnrealInitializer::ShouldUseHashTables()) return false;
+        if (!is_live(world) || !Unreal::UnrealInitializer::ShouldUseHashTables()) return false;
 
         Guard next;
         next.host = host;
@@ -304,6 +305,7 @@ namespace
         next.connection_type = find<Unreal::UClass>(STR("/Script/Engine.NetConnection"));
         auto* local_type = find<Unreal::UClass>(STR("/Script/Engine.LocalPlayer"));
         auto* rest_type = find<Unreal::UClass>(bed_class);
+        next.bed_type = rest_type;
         auto* instance_type = find<Unreal::UClass>(instance_class);
         auto* scene_type = find<Unreal::UClass>(STR("/Script/Engine.SceneComponent"));
         if (!next.pawn_type || !next.controller_type || !next.connection_type || !local_type ||
@@ -311,17 +313,24 @@ namespace
 
         if (pawn->GetClassPrivate() != next.pawn_type) return false;
         next.pawn = pawn;
-        auto* bed = find<Unreal::UObject>(placed_path(*profile, profile->bed).c_str());
         auto* controller = object_field(pawn, STR("Controller"));
         auto* player = object_field(controller, STR("Player"));
         auto* instance = object_field(world, STR("OwningGameInstance"));
-        if (!is_live(bed) || bed->GetClassPrivate() != rest_type ||
-            !is_live(controller) || controller->GetClassPrivate() != next.controller_type ||
+        if (!is_live(controller) || controller->GetClassPrivate() != next.controller_type ||
             !is_live(instance) || instance->GetClassPrivate() != instance_type ||
             !is_live(player) || !player->IsA(local_type)) return false;
 
-        next.profile = &*profile;
-        next.bed = bed;
+        const auto path = world->GetPathName();
+        const auto profile = std::ranges::find(profiles, RC::StringViewType{path}, &Profile::world);
+        if (profile != profiles.end())
+        {
+            auto* bed = find<Unreal::UObject>(placed_path(*profile, profile->bed).c_str());
+            if (is_live(bed) && bed->GetClassPrivate() == rest_type)
+            {
+                next.profile = &*profile;
+                next.bed = bed;
+            }
+        }
         next.world = world;
         next.controller = controller;
         next.player = player;
@@ -418,7 +427,7 @@ namespace
 
     bool configure(Unreal::UObject* pawn, Unreal::UObject* bed)
     {
-        if (!configure_guard(pawn, true) || !bed || guard.bed.Get() != bed) return false;
+        if (!configure_guard(pawn, true) || !guard.profile || guard.bed.Get() != bed || !guarded_bed(bed)) return false;
         const auto epoch = generation.load(std::memory_order_acquire);
         if (scope.generation == epoch && scope.pawn.Get() == pawn && scope.bed.Get() == bed)
         {
@@ -478,8 +487,7 @@ namespace
             if (live_scope(scope)) iteration.PreventOriginalFunctionCall();
             return;
         }
-        if ((function != guard.interaction && function != guard.sleep) ||
-            guard.bed.Get() != context || !live_guard(guard)) return;
+        if ((function != guard.interaction && function != guard.sleep) || !live_guard(guard) || !guarded_bed(context)) return;
         if (function == guard.interaction)
         {
             auto* instigator = locals
@@ -507,6 +515,11 @@ namespace
         {
             guard.status = "guest_sleep_denied";
             ++guard.guest_denials;
+            return;
+        }
+        if (!guard.profile || scope.bed.Get() != context)
+        {
+            guard.status = "unsupported_stock_rest_veto";
             return;
         }
         auto* caller = frame ? frame->PreviousFrame() : nullptr;
@@ -1115,12 +1128,12 @@ namespace silverfish::native_stock_rest
                                              guard.world.Get() != snapshot.world || guard.pawn.Get() != local.actor ||
                                              resident.save.Get() != save))
             clear_scope();
-        if (!configure_guard(local.actor, host) ||
-            (host && !configure(local.actor, guard.bed.Get())))
+        if (!configure_guard(local.actor, host))
         {
             idle();
             return;
         }
+        if (host && guard.profile) configure(local.actor, guard.bed.Get());
         if (resident.save_scope.empty()) resident.save_scope = save_scope;
         resident.save = save;
     }
@@ -1130,7 +1143,7 @@ namespace silverfish::native_stock_rest
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) ||
             !guest_join::ordinary_active() || resident.save_scope.empty() || guard.host ||
             guard.generation != generation.load(std::memory_order_acquire) || !live_guard(guard) ||
-            guard.world.Get() != world || guard.pawn.Get() != pawn || guard.bed.Get() != bed) return {};
+            guard.world.Get() != world || guard.pawn.Get() != pawn || !guarded_bed(bed)) return {};
         auto* save = resident.save.Get();
         if (!is_live(save) || object_field(pawn, STR("Save")) != save ||
             object_field(guard.instance.Get(), STR("SaveSlot_Ref")) != save) return {};

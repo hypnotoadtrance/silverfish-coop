@@ -1958,7 +1958,7 @@ class Host:
                                reason=placement.split(":", 1)[1])
         return snapshot
 
-    async def settle_departure_reports(self, bridge: Bridge, transport, roles: dict[str, str], *,
+    async def settle_checkpoint_reports(self, bridge: Bridge, transport, roles: dict[str, str], *,
                                         kind: str = "exit") -> bool:
         pending = set(roles.values()) - {"host"}
         if not pending or not isinstance(transport, link.HostLink):
@@ -2030,7 +2030,7 @@ class Host:
         regroup_crossing = exit_crossing if route.kind == "overlap" else None
         if refusal := self.travel_refusal(route.destination, roles, exit_crossing=regroup_crossing):
             return refusal
-        if resident_travel and not await self.settle_departure_reports(bridge, transport, roles):
+        if resident_travel and not await self.settle_checkpoint_reports(bridge, transport, roles):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if resident_travel:
@@ -2081,7 +2081,7 @@ class Host:
         if refusal := self.travel_refusal(GOLD_NEXUS, self.roles()):
             return refusal
         if (transport is not None and self.resident_native_host
-                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind="gold")):
+                and not await self.settle_checkpoint_reports(bridge, transport, self.roles(), kind="gold")):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
@@ -2170,7 +2170,7 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         if (transport is not None and self.resident_native_host
-                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind="blue")):
+                and not await self.settle_checkpoint_reports(bridge, transport, self.roles(), kind="blue")):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
@@ -2354,7 +2354,7 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         if (transport is not None and self.resident_native_host
-                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind=cube)):
+                and not await self.settle_checkpoint_reports(bridge, transport, self.roles(), kind=cube)):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
@@ -2530,7 +2530,7 @@ class Host:
         if self.party["players"]["host"]["downed"]:
             return {"ok": False, "error": "actor_downed"}
         if (transport is not None and self.resident_native_host
-                and not await self.settle_departure_reports(bridge, transport, self.roles(), kind=kind)):
+                and not await self.settle_checkpoint_reports(bridge, transport, self.roles(), kind=kind)):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
@@ -2707,7 +2707,7 @@ class Host:
             return refusal
         self.dream_blockers = None
         if (transport is not None and self.resident_native_host and not wiped and trip["phase"] != "returning"
-                and not await self.settle_departure_reports(bridge, transport, roles, kind="dream-return")):
+                and not await self.settle_checkpoint_reports(bridge, transport, roles, kind="dream-return")):
             return {"ok": False, "error": "native_departure_reports_pending"}
         self.transitioning = True
         if self.resident_native_host:
@@ -5379,7 +5379,7 @@ class Host:
         self._zone_roster = signature
         self.next_zone_heartbeat = now + 0.6
 
-    async def service_native_rest_requests(self, bridge: Bridge) -> None:
+    async def service_native_rest_requests(self, bridge: Bridge, transport) -> None:
         rests = (bridge.resident_rest_requests() if self.resident_native_host else
                  ((*entry, None) for entry in bridge.native_rest_requests()))
         for operation_id, source, pawn, bed, hours, insomnia, sequence in rests:
@@ -5388,7 +5388,8 @@ class Host:
             if source != self.last_game.get("map") or not site or pawn != local or bed != site[2]:
                 continue
             try:
-                await native_rest.perform(self, bridge, operation_id, hours, insomnia=insomnia, sequence=sequence)
+                await native_rest.perform(self, bridge, operation_id, hours, insomnia=insomnia,
+                                          sequence=sequence, transport=transport)
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_rest_input_denied", operation_id=operation_id, reason=str(error))
                 if self.stopping:
@@ -5396,7 +5397,7 @@ class Host:
 
     async def service_native_zones(self, bridge: Bridge, transport, now: float) -> None:
         self.refresh_native_zone_heartbeat(bridge, now)
-        await self.service_native_rest_requests(bridge)
+        await self.service_native_rest_requests(bridge, transport)
         if self.stopping:
             return
         await self.service_authored_zone_requests(bridge, transport)
@@ -5934,7 +5935,7 @@ class Host:
                 # requests still need the current save and map.
                 if (self.native_requests.empty() and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
-                    await self.service_native_rest_requests(bridge)
+                    await self.service_native_rest_requests(bridge, transport)
                 if (not self.stopping and (self.native_requests.empty() or self.native_checkpoint_unsafe)
                         and not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):

@@ -116,17 +116,14 @@ async def checked(host, bridge, action: str, *arguments: str, selection: int | N
 
 
 async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool = False,
-                  sequence: int | None = None) -> dict:
+                  sequence: int | None = None, transport=None) -> dict:
     if not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id):
         raise party.RuleError("invalid_operation_id")
     if type(hours) is not int or not 0 <= hours <= 10:
         raise party.RuleError("Choose a whole number of rest hours from zero through ten")
-    if (host.stopping or host.transitioning or host.item_travel_pending() or host.native_checkpoint_unsafe
-            or host.party["wipe"] or host.party["pending_spawns"] or host.party["players"]["host"]["downed"]):
-        raise party.RuleError("native_rest_unavailable")
     area = host.last_game.get("map")
     checkpoint = site(area)
-    if not checkpoint:
+    if not checkpoint or host.stopping or host.transitioning or host.native_checkpoint_unsafe:
         raise party.RuleError("native_rest_unavailable")
     fingerprint = ["native-rest", checkpoint[2], hours]
     if insomnia:
@@ -136,6 +133,13 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
+    if (transport is not None and host.resident_native_host
+            and not await host.settle_checkpoint_reports(bridge, transport, host.roles(), kind="rest")):
+        raise RestRefused("native_rest_reports_pending")
+    if (host.stopping or host.transitioning or host.item_travel_pending() or host.native_checkpoint_unsafe
+            or host.party["wipe"] or host.party["pending_spawns"] or host.party["players"]["host"]["downed"]
+            or host.last_game.get("map") != area):
+        raise party.RuleError("native_rest_unavailable")
     if host.resident_bags.pending:
         raise party.RuleError(native_resident_bags.PENDING)
     inspected = await checked(host, bridge, "native-rest-inspect")

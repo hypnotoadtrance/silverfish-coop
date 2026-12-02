@@ -73,10 +73,11 @@ async def prove_guest_stock_rest(shared, fixture, identity, client):
     assert staged["actor"] == native_rest.ACTOR, staged
     scope = staged["proof"]
     matches = lambda row: _same_visit(identity, row) and row.get("proof") == scope
-    denied = await _fixture(fixture, 85, "stock-rest-guest-denied", 3)
-    assert int(denied[1]) == int(denied[2]), denied
+    denied = await _fixture(fixture, 85, "stock-rest-guest-denied", 4)
+    assert int(denied[1]) == int(denied[2]) and denied[3] != native_rest.ACTOR, denied
     runtime.write_json(shared / GUEST_DENIED, {
         **identity, "proof": scope, "pre_rest_ticks": int(denied[1]), "stock_screen_denied": True,
+        "additional_bed_denied": denied[3],
     })
     committed = await message(shared / HOST_REST, matches, timeout=15)
     after = committed["after"]
@@ -107,7 +108,8 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     matches = lambda row: _same_visit(identity, row) and row.get("proof") == proof_id
 
     denied = await message(shared / GUEST_DENIED, matches, timeout=12)
-    assert denied["stock_screen_denied"] is True and checkpoint(engine)["revision"] == before_revision
+    assert denied["stock_screen_denied"] is True and denied["additional_bed_denied"] != native_rest.ACTOR
+    assert checkpoint(engine)["revision"] == before_revision
     selected = await _fixture(fixture, 86, "stock-rest-confirmed", 7)
     _, hours, before, after, decision, actor, host_pawn = selected
     assert int(hours) == HOURS and int(before) == int(after) >= int(staged[1]), selected
@@ -128,6 +130,10 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     rows = await wait_for(completed, "one normal checkpoint from the stock SleepScreen", timeout=12)
     assert len(rows) == 1, rows
     rest = rows[0]
+    ready = [row for row in worker_events(host.control)[len(prior_events):]
+             if row["event"] == "native_departure_reports_checked" and row.get("kind") == "rest"
+             and row.get("epoch") == identity["visit"]]
+    assert len(ready) == 1 and ready[0]["awaiting"] == 0 and ready[0]["time_unix"] <= rest["time_unix"], (ready, rest)
     assert (rest["map"], rest["actor"], rest["bed"], rest["hours"], rest["revision"]) == (
         identity["map"], native_rest.ACTOR, native_rest.BED, HOURS, before_revision + 1), rest
     assert math.isclose(rest["after"] - rest["before"], HOURS * 3600, rel_tol=0, abs_tol=.25), rest
@@ -155,4 +161,5 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
         "initial_revision": before_revision, "revision": saved["revision"], "host_before": rest["before"],
         "host_after": rest["after"], "host_current": current, "guest_clock": guest["clock"],
         "guest_denial": denied["stock_screen_denied"], "guest_files_unchanged": True,
+        "additional_bed_denied": denied["additional_bed_denied"], "checkpoint_ready": ready[0],
     })
