@@ -18,19 +18,19 @@ VISIT = "12" * 16
 
 
 def result(quest, verb, mode, before, expected, *, cash=0, xp=0, guid="-", board_name=BOARD,
-           raw_units=1, remaining=0, consumed=None, additional="-", rewards="-", followups=None):
-    applied = mode == "apply"
+           raw_units=1, remaining=0, consumed=None, additional="-", rewards="-", followups=None, area=SHOPKEEP):
+    applied = mode == "apply" and expected is not None
     if consumed is None:
         consumed = guid if applied else "-"
-    fields = (board.COMMAND, verb, mode, SHOPKEEP, PAWN, board_name, quest,
-              "applied" if applied else "qualified", "-" if before is None else str(before),
+    fields = (board.COMMAND, verb, mode, area, PAWN, board_name, quest,
+              "already" if expected is None else "applied" if applied else "qualified", "-" if before is None else str(before),
               str(expected) if applied else "-" if before is None else str(before),
-              str(expected), "17", str(17 + cash if applied else 17), "3", str(3 + xp if applied else 3),
+              "-" if expected is None else str(expected), "17", str(17 + cash if applied else 17), "3", str(3 + xp if applied else 3),
               str(cash), str(xp), guid, str(raw_units) if guid != "-" else "-",
               str(remaining) if guid != "-" else "-", consumed, additional, rewards)
     if followups is not None:
         fields = (*fields, followups)
-    return {"state": "hosting", "map": SHOPKEEP, board.KEY: board.parse(fields)}
+    return {"state": "hosting", "map": area, board.KEY: board.parse(fields)}
 
 
 class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
@@ -149,6 +149,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
             result(EYE, "start", "apply", None, 1),
             result(EYE, "turnin", "inspect", 1, -10, cash=801, xp=1, guid=GUID),
             result(EYE, "turnin", "apply", 1, -10, cash=801, xp=1, guid=GUID),
+            result(EYE, "turnin", "inspect", board.COMPLETE, None),
         ]))
         started = await native_quest.action(host, bridge, "guest", "native-quest-start", EYE)
         self.assertEqual(started, {"effect": "native_quest_changed", "quest_id": EYE, "step": 1, "actor": "guest"})
@@ -167,7 +168,39 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["economy"]["wallet"], 818)
         self.assertIs(host.pending_host_save, False)
         self.assertFalse(host.native_checkpoint_unsafe)
-        self.assertEqual(bridge.command.await_count, 4)
+        self.assertEqual(bridge.command.await_count, 5)
+        host.checkpoint_native.assert_not_awaited()
+        host.checkpoint.assert_not_called()
+
+    async def test_black_market_turnin_checks_the_live_dead_drop_before_returning_a_retained_receipt(self):
+        host = self.host()
+        host.resident_native_host = True
+        host.zone_epoch = VISIT
+        host.allowed_maps = {BLACK_MARKET}
+        host.last_game["map"] = BLACK_MARKET
+        market_board = native_computer_board.BOARDS[BLACK_MARKET]
+        quest = native_computer_board.DEAD_DROP.quest_id
+        host.party["native_quests"] = {quest: {
+            "quest_id": quest, "step": board.COMPLETE, "consumed_guid": "18" * 16, "wallet": 17,
+        }}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(quest, "turnin", "inspect", 1, board.COMPLETE, cash=300, xp=1, guid=GUID,
+                   board_name=market_board, area=BLACK_MARKET),
+            result(quest, "turnin", "apply", 1, board.COMPLETE, cash=300, xp=1, guid=GUID,
+                   board_name=market_board, area=BLACK_MARKET),
+            result(quest, "turnin", "inspect", board.COMPLETE, None, board_name=market_board, area=BLACK_MARKET),
+        ]))
+        target = board.menu_target(VISIT, market_board, quest)
+        with patch.object(board.native_inventory, "retain_guest_save", return_value=True) as retain:
+            paid = await native_quest.action(host, bridge, "guest", "native-quest-turnin", target)
+            repeat = await native_quest.action(host, bridge, "guest", "native-quest-turnin", target)
+            retain.assert_awaited_once_with(host, bridge, "guest", PAWN)
+        self.assertEqual((paid["effect"], paid["consumed_guid"], paid["wallet"]),
+                         ("native_quest_changed", GUID, 317))
+        self.assertEqual(repeat, {**paid, "effect": "native_quest_already_settled"})
+        self.assertEqual(host.party["players"]["host"]["quest_xp"], 1)
+        self.assertEqual(host.party["players"]["guest"]["quest_xp"], 1)
+        self.assertEqual([call.args[2] for call in bridge.command.await_args_list], ["inspect", "apply", "inspect"])
         host.checkpoint_native.assert_not_awaited()
         host.checkpoint.assert_not_called()
 
@@ -218,6 +251,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                    raw_units=2, remaining=1, additional=inspected.replace(":0:0:", ":-1:0:")),
             result(armor, "turnin", "apply", 1, -10, cash=8000, xp=1, guid=GUID,
                    raw_units=2, remaining=1, consumed=split, additional=applied.replace(":0:0:", ":-1:0:")),
+            result(armor, "turnin", "inspect", board.COMPLETE, None),
         ]))
         with patch.object(board.native_inventory, "retain_guest_save", return_value=True) as retain:
             paid = await board.perform(host, bridge, "guest", "turnin", armor)
@@ -228,7 +262,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((paid["cash"], paid["wallet"]), (8000, 8017))
         self.assertEqual((await board.perform(host, bridge, "guest", "turnin", armor))["effect"],
                          "native_quest_already_settled")
-        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(bridge.command.await_count, 3)
 
     def test_invalid_additional_objectives_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "Unqualified additional"):
@@ -241,7 +275,9 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         before = result(EYE, "turnin", "inspect", 2, -10, cash=801, followups=next_quests)
         applied = result(EYE, "turnin", "apply", 2, -10, cash=801, followups=next_quests)
         host = self.host()
-        bridge = SimpleNamespace(command=AsyncMock(side_effect=[before, applied]))
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            before, applied, result(EYE, "turnin", "inspect", board.COMPLETE, None),
+        ]))
         paid = await board.perform(host, bridge, "guest", "turnin", EYE)
         self.assertTrue(bridge.command.await_args.args[-1].endswith(f"|followups={next_quests}"))
         self.assertEqual(paid["followups"], [
@@ -250,7 +286,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         ])
         replay = await board.perform(host, bridge, "guest", "turnin", EYE)
         self.assertEqual(replay, {**paid, "effect": "native_quest_already_settled"})
-        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(bridge.command.await_count, 3)
         host.checkpoint_native.assert_not_awaited()
         wrong = result(EYE, "turnin", "apply", 2, -10, cash=801, followups="OtherQuest:1:0")[board.KEY]
         with self.assertRaisesRegex(RuntimeError, "inspected follow-ups"):
@@ -406,6 +442,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
             result(EYE, "turnin", "inspect", 1, -10, cash=801, xp=1, guid=GUID, raw_units=2, remaining=1),
             result(EYE, "turnin", "apply", 1, -10, cash=801, xp=1, guid=GUID, raw_units=2,
                    remaining=1, consumed=split_guid),
+            result(EYE, "turnin", "inspect", board.COMPLETE, None),
         ]))
         with patch.object(board.native_inventory, "retain_guest_save", new_callable=AsyncMock) as retain:
             retain.return_value = True
@@ -417,7 +454,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.reset_mock()
         replay = await board.perform(host, bridge, "guest", "turnin", EYE)
         self.assertEqual(replay["objective_units_remaining"], 1)
-        bridge.command.assert_not_awaited()
+        bridge.command.assert_awaited_once_with(board.COMMAND, "turnin", "inspect", PAWN, BOARD, EYE, timeout=5)
         host.checkpoint_native.assert_not_awaited()
 
     async def test_split_receipt_cannot_consume_the_original_remainder_guid(self):

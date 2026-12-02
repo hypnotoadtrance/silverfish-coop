@@ -382,21 +382,22 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     require_visit(host, visit)
     area, pawn, board = scope(host, actor, board)
     turning_in = verb == "turnin"
-    prior = host.party.get("native_quests", {}).get(quest, {})
-    if turning_in and command != DIALOGUE_COMMAND and prior.get("step") == COMPLETE:
-        result = {"effect": "native_quest_already_settled", **prior}
-        projection = getattr(host, "scientist_awards", {}).get((actor, quest))
-        if projection and projection[0] == (host.zone_epoch, pawn, board):
-            result[native_resident_scientist.AWARD_KEY] = projection[1]
-        return result
-
     host.transitioning = True
     try:
         before = inspected if inspected is not None else await _command(
             host, bridge, verb, "inspect", area, pawn, board, quest, command=command)
         require_visit(host, visit)
         if before["state"] == "already":
-            return _present(before)
+            present = _present(before)
+            # The live journal can reopen a contract through another stock source.
+            # A retained receipt only describes the current action if stock still reports completion.
+            prior = host.party.get("native_quests", {}).get(quest, {})
+            if turning_in and command != DIALOGUE_COMMAND and prior.get("step") == COMPLETE:
+                present = {"effect": "native_quest_already_settled", **prior}
+                projection = getattr(host, "scientist_awards", {}).get((actor, quest))
+                if projection and projection[0] == (host.zone_epoch, pawn, board):
+                    present[native_resident_scientist.AWARD_KEY] = projection[1]
+            return present
         if (before["state"] != "qualified" or before["expected_step"] is None
                 or (before["expected_step"] == COMPLETE) != turning_in
                 or (before["cash_before"], before["xp_before"], before["step_before"]) !=

@@ -35,6 +35,7 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         host.store, host.members, host.last_game = self.store, self.members, self.base
         host.native_profile, host.native_guest, host.native_zones = object(), True, True
         host.native_checkpoint_unsafe = host.stopping = False
+        host.zone_epoch = "12" * 16
         host.allowed_maps, host.control = {CROSSROADS}, Mock()
         host.party = party.new_party()
         host.pending_host_save = None
