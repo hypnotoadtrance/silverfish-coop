@@ -3274,6 +3274,66 @@ async def await_perdition_door(fixture, actor, closed, *, animated=False):
             await asyncio.sleep(.08)
 
 
+async def perdition_visibility(fixture, visible):
+    operation = "show" if visible else "hide"
+    assert await fixture.action(212, f"perdition-power-{operation}") == f"stock-perdition-power-{operation}-queued".encode()
+    observation = "ready" if visible else "hidden"
+    async with asyncio.timeout(12):
+        while (raw := await fixture.action(212, f"perdition-power-{observation}")) == b"stock-perdition-power-waiting":
+            await asyncio.sleep(.1)
+    assert raw.split(b"\t")[0] == f"stock-perdition-power-{observation}".encode(), raw
+
+
+async def verify_guest_perdition_visibility(shared, fixture, client, identity, actor, closed, opened):
+    switch = native_stock_switch
+    match = lambda row: quick_slot_match(identity, row)
+    epoch = identity["visit"]
+
+    def world_frame():
+        return client.gameplay.get(switch.KEY, {})
+
+    frame = world_frame()
+    previous = frame["switches"][actor]
+    assert previous["powered"]
+    assert actor in client.last_game.get(switch.KEY, {})
+    await perdition_visibility(fixture, False)
+    await wait_for(lambda: actor not in client.last_game.get(switch.KEY, {}), "the hidden guest device cleared", timeout=8)
+    assert await fixture.action(212, "perdition-power-reset-hidden") == b"stock-perdition-power-hidden-door-reset"
+    await perdition_visibility(fixture, True)
+    restored = await await_perdition_door(fixture, actor, closed, animated=True)
+    assert math.dist(restored, opened) < .5 and world_frame()["switches"][actor] == previous
+    runtime.write_json(shared / "a-perdition-guest-restored.json", identity)
+
+    retired = await message(shared / "b-perdition-host-hidden.json", match, timeout=14)
+    assert retired["sequence"] >= previous[switch.OBSERVED]
+    await wait_for(lambda: actor not in world_frame().get("switches", {}) and
+        world_frame().get("sequence", 0) >= retired["sequence"], "the host power retirement", timeout=10)
+    await switch.apply_interaction(client, {"map": OBSERVATORY, "epoch": epoch, "switches": {actor: previous}}, actor)
+    assert actor not in world_frame()["switches"]
+    runtime.write_json(shared / "a-perdition-replay-ignored.json", identity)
+
+    await wait_for(lambda: (row := world_frame().get("switches", {}).get(actor)) and
+        row[switch.OBSERVED] > retired["sequence"] and row["powered"], "the host's visible door again", timeout=12)
+    assert await perdition_door(fixture, actor) == (True, opened)
+
+
+async def verify_host_perdition_visibility(shared, fixture, identity, actors, opened):
+    switch = native_stock_switch
+    match = lambda row: quick_slot_match(identity, row)
+    actor = actors["guest_door"]
+    await message(shared / "a-perdition-guest-restored.json", match, timeout=24)
+    assert await perdition_door(fixture, actor) == (True, opened)
+    await perdition_visibility(fixture, False)
+    host = fixture.worker
+    await wait_for(lambda: not (set(actors.values()) & host.last_game.get(switch.KEY, {}).keys()) and
+        host.last_game.get(switch.CENSUS), "the hidden host circuit census", timeout=10)
+    version = host.last_game[switch.CENSUS]
+    runtime.write_json(shared / "b-perdition-host-hidden.json", {**identity, "sequence": version})
+    await message(shared / "a-perdition-replay-ignored.json", match, timeout=14)
+    await perdition_visibility(fixture, True)
+    assert await perdition_door(fixture, actor) == (True, opened)
+
+
 async def prove_guest_perdition_power(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     initial = fingerprint(client.bridge.process.profile)
@@ -3317,9 +3377,12 @@ async def prove_guest_perdition_power(shared, fixture, client, identity):
         runtime.write_json(shared / "a-perdition-power-first-door.json", {**identity, "position": first})
 
         second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1], animated=True)
+        await verify_guest_perdition_visibility(shared, fixture, client, identity, actors["guest_door"],
+                                                initial_doors["guest_door"][1], first)
         assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / "a-perdition-power-proof.json", {
             **identity, "first": first, "second": second, "generator_preview": True, "unpowered_refused": True,
+            "guest_restored": True, "host_retired": True, "stale_receipt_ignored": True,
         })
     finally:
         assert await fixture.action(212, "perdition-power-unload") == b"stock-perdition-power-unloading"
@@ -3345,6 +3408,7 @@ async def prove_host_perdition_power(shared, fixture, identity, checkpoint, engi
         assert await perdition_door(fixture, actors["guest_door"]) == (True, first)
         assert await fixture.action(27, actors["host_lever"]) == b"stock_interact_pressed"
         second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1])
+        await verify_host_perdition_visibility(shared, fixture, identity, actors, first)
         guest = await message(shared / "a-perdition-power-proof.json", match, timeout=17)
         assert math.dist(guest["second"], second) < .5, (guest, second)
         assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == initial

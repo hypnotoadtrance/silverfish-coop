@@ -925,7 +925,7 @@ namespace
 
     std::optional<DockDoorStream> power_proof_stream;
 
-    std::string power_stream_fixture(const Seat& seat, std::string_view operation, bool perdition)
+    std::string power_stream_fixture(const Seat& seat, std::string_view operation, bool perdition, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const std::string_view prefix = perdition ? "perdition-power-" : "forge-switch-";
@@ -943,6 +943,13 @@ namespace
         }
         if (!power_proof_stream || !power_proof_stream->current(seat)) return result("wrong-scope");
         auto* stream = power_proof_stream->stream.Get();
+        if (perdition && (operation == "hide" || operation == "show"))
+        {
+            board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            if (!visible.set_bool(STR("bInShouldBeVisible"), 0, operation == "show")) return result("visibility-failed");
+            visible.invoke(stream);
+            return result(operation == "show" ? "show-queued" : "hide-queued");
+        }
         if (operation == "unload")
         {
             board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
@@ -954,8 +961,26 @@ namespace
             power_proof_stream.reset();
             return result("unloading");
         }
-        if (operation != "ready") return result("unknown-action");
         const auto current = read_dock_door_stream(stream);
+        if (perdition && operation == "hidden")
+            return result(current && current->loaded && !current->visible ? "hidden" : "waiting");
+        if (perdition && operation == "reset-hidden" && role == Role::client)
+        {
+            if (!current || !current->loaded || current->visible || !live(current->level)) return result("not-hidden");
+            const auto path = current->level->GetPathName() + STR(".GarageDoor_01_BP_C_2");
+            auto* door = find<U::AActor>(path.c_str());
+            if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
+                door->GetLevel() != current->level) return result("door-missing");
+            auto* open = field<U::FBoolProperty>(door, STR("Open"));
+            auto* construction = door->GetFunctionByNameInChain(U::FName{STR("UserConstructionScript")});
+            if (!open || !open->GetPropertyValueInContainer(door) || !live(construction) ||
+                construction->GetOuterPrivate() != door->GetClassPrivate() || construction->GetNumParms() ||
+                construction->GetParmsSize()) return result("door-reset-unavailable");
+            open->SetPropertyValueInContainer(door, false);
+            door->ProcessEvent(construction, nullptr);
+            return result("hidden-door-reset");
+        }
+        if (operation != "ready") return result("unknown-action");
         if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
         const auto level = current->level->GetPathName();
         if (perdition) return result("ready\t") + RC::to_utf8_string(level);
@@ -973,8 +998,8 @@ namespace
             !bool_field(pawn, STR("Dead"), false)) return "board_fixture_wrong_stock_world";
         if (request.action == 212)
         {
-            if (request.pawn.starts_with("forge-switch-")) return power_stream_fixture(seat, request.pawn, false);
-            if (request.pawn.starts_with("perdition-power-")) return power_stream_fixture(seat, request.pawn, true);
+            if (request.pawn.starts_with("forge-switch-")) return power_stream_fixture(seat, request.pawn, false, role);
+            if (request.pawn.starts_with("perdition-power-")) return power_stream_fixture(seat, request.pawn, true, role);
             return request.pawn.starts_with("aggro-") ? stock_aggression_fixture(seat, request.pawn) :
                 stock_trigger_fixture(seat, request.pawn, role);
         }

@@ -23,6 +23,13 @@ namespace silverfish::native_stock_power
         std::string actor;
         State state;
         bool locally_applied{true};
+        RC::Unreal::UObject* streamed_occurrence{};
+    };
+
+    struct Observation
+    {
+        std::string actor;
+        std::optional<State> state;
     };
 
     struct Result
@@ -37,7 +44,9 @@ namespace silverfish::native_stock_power
         RC::Unreal::UFunction* function, const void* parameters);
     RC::Unreal::UObject* lantern_focus(const Seat& seat, RC::Unreal::UObject* looked_at);
     std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press);
-    std::vector<LocalOutcome> observe_host(const Seat& seat);
+    std::vector<Observation> observe_host(const Seat& seat);
+    // A resolved persistent actor has no streamed occurrence. An unavailable target has no value.
+    std::optional<RC::Unreal::UObject*> projection_target(const Seat& seat, std::string_view actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     Result dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
                     RC::Unreal::UObject* guest_save, std::string_view actor, bool desired);

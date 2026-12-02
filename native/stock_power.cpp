@@ -245,6 +245,11 @@ namespace
         return qualify(seat, actor, profile(actor), nullptr, reason);
     }
 
+    U::UObject* streamed_actor(const Power::Seat& seat, const Device& device)
+    {
+        return device.actor->GetLevel() == object(seat.world, STR("PersistentLevel")) ? nullptr : device.actor;
+    }
+
     template<class T> T* parameter(U::UFunction* function, const U::TCHAR* name, int offset, bool returns = false)
     {
         auto* property = field<T>(function, name);
@@ -777,15 +782,15 @@ namespace silverfish::native_stock_power
                 // The host can still accept the press if its branch changed before this snapshot.
                 if (has_power == false && !current.powered && actor->GetClassPrivate() == find<U::UClass>(device->profile->type))
                     press_circuit(*device, seat.pawn);
-                return LocalOutcome{std::move(name), {true}, false};
+                return LocalOutcome{std::move(name), {true}, false, streamed_actor(seat, *device)};
             }
         }
         if (current.lamp == Lamp::broken ||
             !project(seat, *device, {*press.desired_power, current.lamp}, true).empty()) return {};
-        return LocalOutcome{std::move(name), state(*device)};
+        return LocalOutcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
     }
 
-    std::vector<LocalOutcome> observe_host(const Seat& seat)
+    std::vector<Observation> observe_host(const Seat& seat)
     {
         if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return {};
         const auto now = Clock::now();
@@ -804,38 +809,60 @@ namespace silverfish::native_stock_power
         }
         host.observe_at = now + std::chrono::milliseconds{50};
         discover(seat, now);
-        std::vector<LocalOutcome> updates;
+        std::vector<Observation> updates;
         terminal::observe_lab_terminal(seat.world, seat.pawn, seat.save, false);
         if (const auto current = terminal::lab_terminal_power(seat.world); current != host.terminal_power)
         {
             host.terminal_power = current;
-            if (current) updates.push_back({std::string{terminal::lab_terminal_actor}, {*current}});
+            if (current) updates.push_back({std::string{terminal::lab_terminal_actor}, State{*current}});
+            else updates.push_back({std::string{terminal::lab_terminal_actor}, {}});
         }
         if (const auto current = valve::observe_host(seat); current != host.flood_control_closed)
         {
             host.flood_control_closed = current;
-            if (current) updates.push_back({std::string{valve::actor_name}, {*current}});
+            if (current) updates.push_back({std::string{valve::actor_name}, State{*current}});
+            else updates.push_back({std::string{valve::actor_name}, {}});
         }
         if (host.entries.empty()) return updates;
+        bool prune{};
         for (std::size_t count = 0; count < std::min(host.entries.size(), std::size_t{24}); ++count)
         {
             auto& entry = host.entries[host.next_entry];
             host.next_entry = (host.next_entry + 1) % host.entries.size();
             auto* level = entry.level.Get();
-            if (!visible_level(level, seat.world)) continue;
             auto* actor = entry.actor.Get();
             std::optional<State> current;
-            if (const auto device = qualify(seat, actor, entry.profile, level))
-                current = state(*device);
-            else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
-                current = State{false, Lamp::removed};
-            if (current && current != entry.published)
+            if (visible_level(level, seat.world))
             {
-                updates.push_back({entry.name, *current});
+                if (const auto device = qualify(seat, actor, entry.profile, level))
+                    current = state(*device);
+                else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
+                    current = State{false, Lamp::removed};
+            }
+            if (current != entry.published)
+            {
+                updates.push_back({entry.name, current});
                 entry.published = current;
             }
+            prune |= !live(level) || (!entry.profile->breakable_lamp() && !live(actor));
+        }
+        if (prune)
+        {
+            std::erase_if(host.entries, [](const auto& entry) {
+                return !entry.published && (!live(entry.level.Get()) ||
+                    (!entry.profile->breakable_lamp() && !live(entry.actor.Get())));
+            });
+            host.next_entry = host.entries.empty() ? 0 : host.next_entry % host.entries.size();
         }
         return updates;
+    }
+
+    std::optional<U::UObject*> projection_target(const Seat& seat, std::string_view actor)
+    {
+        if (actor == terminal::lab_terminal_actor || actor == valve::actor_name) return {nullptr};
+        const auto device = locate(seat, actor);
+        if (!device) return {};
+        return {streamed_actor(seat, *device)};
     }
 
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason)
@@ -893,13 +920,12 @@ namespace silverfish::native_stock_power
         if (!applied) return {{}, "stock_switch_toggle_unverified"};
         if (matches(seat, host))
         {
-            const auto* level = device->actor->GetLevel();
-            const auto enrollment = std::ranges::find_if(host.entries, [&](const auto& entry) {
-                return entry.actor.Get() == device->actor && entry.level.Get() == level && entry.name == actor;
-            });
-            // The report can reach the bridge before the host observer samples it.
-            // Resample even if a later stock interaction restored the previous value.
-            if (enrollment != host.entries.end()) enrollment->published.reset();
+            auto* level = device->actor->GetLevel();
+            auto existing = std::ranges::find(host.entries, actor, &Enrollment::name);
+            // The interaction receipt can publish a device before its next discovery pass.
+            Enrollment observed{device->actor, level, device->profile, std::string{actor}, state(*device)};
+            if (existing != host.entries.end()) *existing = std::move(observed);
+            else if (host.entries.size() < max_actors) host.entries.push_back(std::move(observed));
         }
         return {state(*device), {}};
     }
