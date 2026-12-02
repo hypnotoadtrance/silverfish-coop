@@ -957,6 +957,11 @@ namespace
             for (unsigned attempt = 0; attempt != 8; ++attempt)
             {
                 if (!stock_merchant_approach(seat, pawn, loot, *point, attempt != 0, lane)) break;
+                if (!silverfish::native_interaction_input::resident_interaction_in_reach(pawn, loot, box))
+                {
+                    result = "dock_fixture_drop_outside_resident_reach";
+                    continue;
+                }
                 result = stock_pickup_press(seat, loot, box, dock_combat_flag);
                 if (result == "stock_interact_pressed") return result;
                 if (!result.starts_with("stock_placed_waiting_interact\tdoor_fixture_stock_focus_missed_exact_knob") &&

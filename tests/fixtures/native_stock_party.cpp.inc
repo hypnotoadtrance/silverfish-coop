@@ -1201,6 +1201,9 @@ namespace
         {
             if (party_fixture::downed(world, local) || !party_fixture::downed(world, pawn))
                 return "stock_party_regroup_requires_standing_host_and_downed_guest";
+            const auto distance = stock_party_distance(local, pawn);
+            if (dock_recovery && distance >= 65. && distance <= 225.)
+                return "stock-party-regrouped\t" + name;
             const auto origin = pawn->K2_GetActorLocation();
             const auto facing = pawn->K2_GetActorRotation();
             if (!stock_party_approach(pawn, local, true)) return "stock_party_regroup_floor_unavailable";

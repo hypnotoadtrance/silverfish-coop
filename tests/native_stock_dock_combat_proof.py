@@ -534,17 +534,34 @@ async def guest_worker_pickup(shared, fixture, client, identity):
     item = await wait_for(projected, "the exact worker's settled stock loot replica", timeout=8)
     await drop_visibility(fixture, item["actor"], True)
     record(shared, "a-stock-dock-loot-ready", identity, drop_id=drop["drop_id"], replica=item, visible=True)
-    try:
-        pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
-            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
-            b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
-        ))
-    except AssertionError as error:
-        record(shared, "a-stock-dock-loot-press", identity, drop_id=drop["drop_id"], actor=item["actor"], error=str(error))
-        raise
-    record(shared, "a-stock-dock-loot-press", identity, drop_id=drop["drop_id"], actor=item["actor"],
-           reply=pressed.decode("utf-8"))
-    assert pressed == b"stock_interact_pressed", pressed
+    initial_sequence = client.world_loot.presses.get(item_id, 0)
+    for attempt in range(1, 4):
+        witness_name = f"a-stock-dock-loot-press-{attempt}"
+        try:
+            pressed = await fixture_reply(fixture, 196, f"press|{item['actor']}", retry=(
+                b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
+                b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
+            ), timeout=2)
+            assert pressed == b"stock_interact_pressed", pressed
+        except AssertionError as error:
+            record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=item["actor"], error=str(error))
+            raise
+        try:
+            sequence = await wait_for(lambda: client.world_loot.presses[item_id]
+                                      if client.world_loot.presses.get(item_id, 0) > initial_sequence else None,
+                                      "the guest worker to accept the native loot press", timeout=1)
+        except AssertionError:
+            sequence = None
+        record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=item["actor"],
+               reply=pressed.decode("utf-8"), worker_sequence=sequence)
+        # A report already accepted by the worker has its own idempotent retry.
+        # Repeat stock Interact only while the same drop is still waiting for input.
+        if sequence is not None:
+            break
+        current = projected()
+        assert current and current["actor"] == item["actor"], (attempt, current)
+    else:
+        raise AssertionError(f"The guest worker did not accept the recorded stock presses for {drop['drop_id']}")
     claim = (await witness(shared, "b-stock-dock-loot-claimed", identity, timeout=15))["claim"]
     assert claim["drop_id"] == drop["drop_id"]
     await drop_visibility(fixture, item["actor"], False)
