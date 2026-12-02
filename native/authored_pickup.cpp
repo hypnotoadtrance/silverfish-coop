@@ -1,4 +1,5 @@
 #include "authored_pickup.hpp"
+#include "loaded_object.hpp"
 #include "anomaly_fields.hpp"
 #include "stock_host_guest_prop.hpp"
 #include "stock_prop_motion.hpp"
@@ -360,10 +361,7 @@ namespace
     constexpr std::size_t parameter_capacity = 256;
     constexpr double maximum_range_squared = 250.0 * 250.0;
 
-    template <class T> T* find(const U::TCHAR* path)
-    {
-        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template <class T> T* field(U::UObject* owner, const U::TCHAR* name)
     {

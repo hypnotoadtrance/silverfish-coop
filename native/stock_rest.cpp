@@ -1,5 +1,6 @@
 #include "stock_rest.hpp"
 
+#include "loaded_object.hpp"
 #include "guest_join.hpp"
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
@@ -33,7 +34,6 @@
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
-#include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -176,14 +176,7 @@ namespace
 
     bool enabled() { return env("SILVERFISH_COOP_NATIVE_ZONE"); }
 
-    template <typename T>
-    T* find(const Unreal::TCHAR* path)
-    {
-        // A bed class can be absent during travel. Keep that miss inside the
-        // validated hash table while Unreal loads and releases map objects.
-        if (!Unreal::FUObjectHashTables::IsAvailable()) return nullptr;
-        return Unreal::Cast<T>(Unreal::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
-    }
+    using silverfish::loaded_objects::find;
 
     template <typename T>
     T* field(Unreal::UObject* owner, const Unreal::TCHAR* name)

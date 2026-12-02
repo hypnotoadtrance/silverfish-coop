@@ -28,6 +28,7 @@
 #include <Unreal/UFunctionStructs.hpp>
 #include <Unreal/World.hpp>
 
+#include "loaded_object.hpp"
 #include "black_stone.hpp"
 #include "local_bridge.hpp"
 #ifdef SILVERFISH_PRIVATE_BLUEPRINT_TIMING
@@ -105,6 +106,7 @@
 namespace
 {
     namespace Unreal = RC::Unreal;
+    using silverfish::loaded_objects::find;
     namespace Hook = Unreal::Hook;
     namespace resident_death = silverfish::native_death;
     using Lua = RC::LuaMadeSimple::Lua;
@@ -348,7 +350,7 @@ namespace
 
     [[nodiscard]] Unreal::UFunction* find_player_script(const Unreal::TCHAR* path, const Unreal::TCHAR* full_name)
     {
-        auto* function = Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, path);
+        auto* function = find<Unreal::UFunction>(path);
         if (!function || function->GetFullName() != full_name || function->GetReturnProperty() ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native) || function->HasAnyFunctionFlags(Unreal::FUNC_Net))
         {
@@ -473,8 +475,8 @@ namespace
 
     [[nodiscard]] bool bind_save(SaveOwnership& ownership, Unreal::UObject* pawn, Unreal::UWorld* world)
     {
-        ownership.save_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, save_path);
-        auto* instance_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, instance_path);
+        ownership.save_class = find<Unreal::UClass>(save_path);
+        auto* instance_class = find<Unreal::UClass>(instance_path);
         ownership.pawn_save = object_field(pawn, STR("Save"));
         ownership.world_instance = object_field(world, STR("OwningGameInstance"));
         auto* instance = read_object(ownership.world_instance, world);
@@ -510,10 +512,8 @@ namespace
 
     [[nodiscard]] bool bind_controller(ControllerBinding& ownership, Unreal::UObject* pawn, bool local)
     {
-        auto* controller_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
-            nullptr, nullptr, STR("/Script/Engine.PlayerController"));
-        auto* player_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
-            nullptr, nullptr, local ? STR("/Script/Engine.LocalPlayer") : STR("/Script/Engine.NetConnection"));
+        auto* controller_class = find<Unreal::UClass>(STR("/Script/Engine.PlayerController"));
+        auto* player_class = find<Unreal::UClass>(local ? STR("/Script/Engine.LocalPlayer") : STR("/Script/Engine.NetConnection"));
         if (!controller_class || !player_class)
         {
             return false;
@@ -934,8 +934,7 @@ namespace
 
         binding.pawn_movement = object_field(pawn, STR("CharacterMovement"));
         auto* movement = read_object(binding.pawn_movement, pawn);
-        auto* movement_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
-            nullptr, nullptr, STR("/Script/Engine.CharacterMovementComponent"));
+        auto* movement_class = find<Unreal::UClass>(STR("/Script/Engine.CharacterMovementComponent"));
         if (!live_object(movement) || !movement_class || !movement->IsA(movement_class))
         {
             return {};
@@ -955,10 +954,8 @@ namespace
         binding.guest_health = reflected_field<Unreal::FDoubleProperty>(save, STR("PlayerHealth"));
         binding.dead = reflected_field<Unreal::FBoolProperty>(pawn, STR("Dead"));
 
-        binding.time_seconds = Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(
-            nullptr, nullptr, STR("/Script/Engine.GameplayStatics:GetTimeSeconds"));
-        binding.gameplay_statics = Unreal::UObjectGlobals::StaticFindObject<Unreal::UObject*>(
-            nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
+        binding.time_seconds = find<Unreal::UFunction>(STR("/Script/Engine.GameplayStatics:GetTimeSeconds"));
+        binding.gameplay_statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* time = binding.time_seconds;
         auto* context = time ? damage_argument<Unreal::FObjectProperty>(time, STR("WorldContextObject"), false) : nullptr;
         auto* result = time ? Unreal::CastField<Unreal::FDoubleProperty>(time->GetReturnProperty()) : nullptr;
@@ -1619,11 +1616,9 @@ namespace
         auto* instance = object_value(world, STR("OwningGameInstance"));
         auto* driver = object_value(world, STR("NetDriver"));
         auto* connection = object_value(driver, STR("ServerConnection"));
-        auto* controller_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr,
-            STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
-        auto* instance_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, instance_path);
-        auto* connection_type = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr,
-            STR("/Script/Engine.NetConnection"));
+        auto* controller_type = find<Unreal::UClass>(STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C"));
+        auto* instance_type = find<Unreal::UClass>(instance_path);
+        auto* connection_type = find<Unreal::UClass>(STR("/Script/Engine.NetConnection"));
         if (!controller_type || controller->GetClassPrivate() != controller_type)
             return refuse("guest_health_guard_controller_class");
         if (!instance_type || !live_object(instance) || instance->GetClassPrivate() != instance_type)
@@ -2037,6 +2032,7 @@ namespace
             }
             if (scoped_events || client_damage)
             {
+                // This engine export is bound during loader startup, before the runtime hash self-test can finish.
                 jump_shake = Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(
                     nullptr, nullptr, STR("/Script/Engine.PlayerController:ClientStartCameraShake"));
                 if (jump_shake)

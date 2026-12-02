@@ -1,4 +1,5 @@
 #include "transport_items.hpp"
+#include "loaded_object.hpp"
 #include "stock_enemy_drops.hpp"
 #include "authored_pickup.hpp"
 #include "interaction_input.hpp"
@@ -55,6 +56,7 @@
 namespace
 {
     namespace Unreal = RC::Unreal;
+    using silverfish::loaded_objects::find;
     namespace Hook = Unreal::Hook;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hook::TCallbackIterationData<void>;
@@ -714,8 +716,7 @@ namespace
     [[nodiscard]] bool same_widget_player(Unreal::UObject* manager, Unreal::UObject* expected_controller,
                                           Unreal::UObject* expected_pawn)
     {
-        auto* function = Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(
-            nullptr, nullptr, STR("/Script/UMG.Widget:GetOwningPlayer"));
+        auto* function = find<Unreal::UFunction>(STR("/Script/UMG.Widget:GetOwningPlayer"));
         auto* result = function ? Unreal::CastField<Unreal::FObjectProperty>(function->GetReturnProperty()) : nullptr;
         if (!result || !function->HasAnyFunctionFlags(Unreal::FUNC_Native) || function->GetNumParms() != 1 ||
             function->GetParmsSize() != sizeof(Unreal::UObject*) || result->GetOffset_Internal() != 0)
@@ -822,7 +823,7 @@ namespace
             "stock_single_cube_schema_unavailable";
         if (!fields.valid() || !item_base || !match.ammo) return missing_schema;
 
-        match.transport_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, transport_artifact(kind).class_path);
+        match.transport_class = find<Unreal::UClass>(transport_artifact(kind).class_path);
         if (match.transport_class)
         {
             match.defaults = match.transport_class->GetClassDefaultObject().Get();
@@ -887,7 +888,7 @@ namespace
         auto* equipment = field<Unreal::FArrayProperty>(save, STR("PlayerEquipment"));
         auto* structure = backpack ? Unreal::CastField<Unreal::FStructProperty>(backpack->GetInner()) : nullptr;
         auto* row_type = structure ? structure->GetStruct().Get() : nullptr;
-        auto* matrix_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, teleport_cube.class_path);
+        auto* matrix_class = find<Unreal::UClass>(teleport_cube.class_path);
         if (!row_type || row_type->GetPathName() != item_path || structure->GetArrayDim() != 1 ||
             !equipment || !item_struct(equipment->GetInner(), row_type) || !matrix_class)
             return "stock_matrix_inventory_schema_unavailable";
@@ -1058,8 +1059,7 @@ namespace
         auto* backpack = object_field(screen, STR("BackpackPanel"));
         auto* storage = object_field(screen, merchant ? STR("ShopPanel") : STR("StashPanel"));
         auto* actor = object_field(screen, merchant ? STR("Shop") : STR("Stash"));
-        auto* actor_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr,
-                                                                                   merchant ? shop_actor_path : stash_actor_path);
+        auto* actor_class = find<Unreal::UClass>(merchant ? shop_actor_path : stash_actor_path);
         auto* stash_index = exact_class(storage, panel_path) ? field<Unreal::FIntProperty>(storage, STR("InventoryIndex")) : nullptr;
         const bool stock_panel = merchant ? exact_class(storage, shop_panel_path)
                                           : stash_index && stash_index->GetPropertyValueInContainer(storage) == 0;
@@ -1408,7 +1408,7 @@ namespace
         auto* type = Unreal::Cast<Unreal::UClass>(item_class);
         if (!type) return {};
         const auto inherits = [&](const auto* path) {
-            auto* base = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, path);
+            auto* base = find<Unreal::UClass>(path);
             return base && type != base && type->IsChildOf(base);
         };
         if (inherits(STR("/Game/Classes/Armor_Items/Item_HelmetMaster_BP.Item_HelmetMaster_BP_C"))) return 8;
@@ -2685,9 +2685,8 @@ namespace
     bool open_guest_blueprint(Unreal::UObject* manager, Unreal::UObject* save, Unreal::UObject* item_class, bool cursor,
         Unreal::UObject* world, Unreal::UObject* pawn, Unreal::UObject* controller, Iteration& iteration, Finish&& finish)
     {
-        using Unreal::UObjectGlobals::StaticFindObject;
         auto* type = Unreal::Cast<Unreal::UClass>(item_class);
-        auto* base = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
+        auto* base = find<Unreal::UClass>(blueprint_item_path);
         if (!type || !base || !type->IsChildOf(base) || !live(world) || !live(pawn) || !live(controller)) return false;
         auto* use = base->GetFunctionByNameInChain(entries->use_primary);
         // Opening the recipe never spawns the item actor, whose BeginPlay may be authored by a child.
@@ -2700,7 +2699,7 @@ namespace
         auto* recipe = field<Unreal::FIntProperty>(defaults, STR("Crafting Index"));
         auto* title = field<Unreal::FTextProperty>(defaults, STR("Title"));
         auto* notes = field<Unreal::FTextProperty>(defaults, STR("Notes"));
-        auto* widget = StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_widget_path);
+        auto* widget = find<Unreal::UClass>(blueprint_widget_path);
         auto* dead = field<Unreal::FBoolProperty>(pawn, STR("Dead"));
         auto* submerged = field<Unreal::FBoolProperty>(pawn, STR("HeadUnderWater"));
         if (!category || category->GetPropertyValueInContainer(defaults) != 9 || !stacks ||
@@ -2710,8 +2709,8 @@ namespace
         const int index = recipe->GetPropertyValueInContainer(defaults);
         if (!stock_blueprint_recipe(widget->GetClassDefaultObject().Get(), index)) return false;
 
-        auto* library = StaticFindObject<Unreal::UObject*>(nullptr, nullptr, STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
-        auto* create = StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
+        auto* library = find<Unreal::UObject>(STR("/Script/UMG.Default__WidgetBlueprintLibrary"));
+        auto* create = find<Unreal::UFunction>(STR("/Script/UMG.WidgetBlueprintLibrary:Create"));
         const auto menu_name = Unreal::FName{STR("AddMenu")};
         auto* add = controller ? controller->GetFunctionByNameInChain(menu_name) : nullptr;
         auto* close = cursor ? nullptr : stock_no_args(manager, Unreal::FName{STR("CloseContextMenu")});
@@ -3006,7 +3005,7 @@ namespace
             function->GetOuterPrivate() && function->GetOuterPrivate()->GetFName() == entries->stash_owner)
         {
             namespace items = silverfish::native_guest_item;
-            auto* owner = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, stash_actor_path);
+            auto* owner = find<Unreal::UClass>(stash_actor_path);
             auto* pawn = scope.pawn.Get();
             if (owner && function->GetOuterPrivate() == owner && context->IsA(owner) &&
                 silverfish::native_interaction_input::resident_loose_pickup_active(pawn))
@@ -3526,10 +3525,8 @@ namespace
 
     Unreal::UObject* make_personal_preview_save(Unreal::UClass* save_class)
     {
-        using Unreal::UObjectGlobals::StaticFindObject;
-        auto* statics = StaticFindObject<Unreal::UObject*>(nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
-        auto* create = StaticFindObject<Unreal::UFunction*>(nullptr, nullptr,
-            STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"));
+        auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        auto* create = find<Unreal::UFunction>(STR("/Script/Engine.GameplayStatics:CreateSaveGameObject"));
         auto* input = field<Unreal::FClassProperty>(create, STR("SaveGameClass"));
         auto* output = field<Unreal::FObjectProperty>(create, STR("ReturnValue"));
         struct Arguments { Unreal::UClass* type; Unreal::UObject* result{}; } args{save_class};
@@ -3826,7 +3823,7 @@ namespace
 
     bool resident_blueprint_type(Unreal::UClass* type)
     {
-        auto* base = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, blueprint_item_path);
+        auto* base = find<Unreal::UClass>(blueprint_item_path);
         return type && base && type->IsChildOf(base);
     }
 
@@ -4373,7 +4370,7 @@ namespace
         if (!saved_passives) return refuse("personal_preview_passives");
         passives->CopyCompleteValue(saved_passives.get(), passive_cache);
 
-        auto* health_item = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, health_item_path);
+        auto* health_item = find<Unreal::UClass>(health_item_path);
         auto* stock_begin = health_item ? health_item->GetFunctionByNameInChain(entries->begin_play) : nullptr;
         auto* item_begin = type->GetFunctionByNameInChain(entries->begin_play);
         if (!stock_begin || !item_begin) return refuse("personal_preview_begin_play");
@@ -5471,7 +5468,7 @@ namespace
             return probe_result(lua, false, "current_local_item_manager_required");
         }
 
-        auto* item_class = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(nullptr, nullptr, item->class_path);
+        auto* item_class = find<Unreal::UClass>(item->class_path);
         auto* held = field<Unreal::FStructProperty>(manager, STR("HeldItem"));
         auto* type = held ? held->GetStruct().Get() : nullptr;
         auto* class_property = field<Unreal::FClassProperty>(type, item_class_name);

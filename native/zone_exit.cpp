@@ -1,4 +1,5 @@
 #include "zone_exit.hpp"
+#include "loaded_object.hpp"
 #include "authored_exit_registry.hpp"
 #include "guest_join.hpp"
 #include "host_resume.hpp"
@@ -412,11 +413,7 @@ namespace
         return destroying && !destroying->GetPropertyValueInContainer(actor);
     }
 
-    template <typename Object>
-    Object* find(const RC::CharType* path)
-    {
-        return Unreal::UObjectGlobals::StaticFindObject<Object*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     const char* game_roster_failure(const Scope& current)
     {

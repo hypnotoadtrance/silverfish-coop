@@ -1,4 +1,5 @@
 #include "host_travel.hpp"
+#include "loaded_object.hpp"
 #include "listener_bind.hpp"
 #include "session_observation.hpp"
 #include "title_entry.hpp"
@@ -73,7 +74,7 @@ namespace
     T* loaded(U::FWeakObjectPtr& cache, const U::TCHAR* path)
     {
         if (auto* value = cache.Get()) return static_cast<T*>(value);
-        auto* value = U::Cast<T>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path, false, true));
+        auto* value = silverfish::loaded_objects::find<T>(path);
         cache = value;
         return value;
     }
@@ -426,7 +427,7 @@ namespace
             else
             {
                 const auto path = world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(door_name);
-                auto* candidate = U::Cast<U::AActor>(U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path.c_str(), false, true));
+                auto* candidate = silverfish::loaded_objects::find<U::AActor>(path.c_str());
                 if (live(candidate) && candidate->GetClassPrivate() == door_type &&
                     candidate->GetOuterPrivate() == object_property(world, STR("PersistentLevel")))
                     find_marker(candidate);
@@ -954,7 +955,7 @@ std::optional<travel::StockMarker> travel::resolve_player_start(const session::H
     static U::FWeakObjectPtr start_cache, vector_cache, rotator_cache, location_cache, rotation_cache;
     auto* start_type = loaded<U::UClass>(start_cache, STR("/Script/Engine.PlayerStart"));
     const auto path = roster.world->GetPathName() + STR(":PersistentLevel.") + RC::to_wstring(name);
-    auto* marker = U::FUObjectHashTables::StaticFindObjectByPath(nullptr, path.c_str(), false, true);
+    auto* marker = silverfish::loaded_objects::find<U::UObject>(path.c_str());
     if (!live(marker) || !start_type || !marker->IsA(start_type) ||
         marker->GetOuterPrivate() != object_property(roster.world, STR("PersistentLevel")) ||
         static_cast<U::AActor*>(marker)->GetWorld() != roster.world) return {};
