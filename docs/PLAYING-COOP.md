@@ -148,7 +148,7 @@ If a guest unexpectedly reaches the title while the host keeps playing, the mod 
 
 Leave both games running during a brief network interruption. The guest can retry automatically. The host reserves the character for 90 seconds. The reserved pawn still counts for party travel and other active-player checks. Reconnecting within that window restores control of the same pawn if Unreal still has the connection.
 
-If the guest game closes unexpectedly, reopen co-op and select the same character. The host first detects the lost link, then releases the old game route once the character's inventory is retained and the replacement is authenticated. The new game may still wait for Unreal to clear the old connection. The replacement joins close to the host and can resume from the available character state. Local automation reports `state: waiting_for_host` and `wait_reason: native_runtime_retiring` during that wait.
+If the guest game closes unexpectedly, reopen co-op and select the same character. You can open the character list while the host still sees the old gameplay connection. Joining waits for the host to detect the lost link, retain the character's inventory, and confirm Unreal has cleared the old connection. The returning guest joins close to the host with the available character state. Local automation reports `state: waiting_for_host` and `wait_reason: native_runtime_retiring` while Unreal clears the old seat.
 
 In the resident trial, use **Load Game** to reopen the same save and have the guest select the same character. The host resumes in its saved zone. For development CLI sessions, reuse the invitation and native flags, and keep the campaign's `save` directory together with its stock save generations.
 
