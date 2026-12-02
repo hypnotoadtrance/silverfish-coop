@@ -3004,15 +3004,17 @@ async def wall_alarm_devices(fixture):
 
 
 async def wall_alarm_state(fixture, device, active):
-    async with asyncio.timeout(6):
-        while True:
-            raw = await fixture.action(212, f"alarm-read-{device}")
-            fields = raw.decode("ascii").split("\t")
-            assert len(fields) == 4 and fields[0] == "stock-alarm-state", raw
-            _, looping, visible, audio = fields
-            if looping == str(int(active)) and (active or visible == "0"):
-                return {"active": looping == "1", "visible": visible == "1", "audio_active": audio == "1"}
-            await asyncio.sleep(.05)
+    deadline = time.monotonic() + 6
+    expected = str(int(active))
+    while time.monotonic() < deadline:
+        raw = await fixture.action(212, f"alarm-read-{device}")
+        fields = raw.decode("ascii").split("\t")
+        assert len(fields) == 4 and fields[0] == "stock-alarm-state", raw
+        _, looping, visible, audio = fields
+        if looping == visible == expected:
+            return {"active": active, "visible": active, "audio_active": audio == "1"}
+        await asyncio.sleep(.05)
+    raise AssertionError(f"{device} alarm did not settle to {active}: {fields}")
 
 
 async def prove_guest_wall_alarms(shared, fixture, client, identity):

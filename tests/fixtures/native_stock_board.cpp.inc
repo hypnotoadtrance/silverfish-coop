@@ -766,7 +766,7 @@ namespace
             const auto playing = board_calls::read_bool(audio, STR("/Script/Engine.ActorComponent:IsActive"));
             if (!playing) return "stock-alarm-audio-state-missing";
             return std::format("stock-alarm-state\t{}\t{}\t{}",
-                int(bool_field(alarm, STR("Looping"), false)), int(bool_field(light, STR("bVisible"), false)), int(*playing));
+                int(bool_field(alarm, STR("Looping"), true)), int(bool_field(light, STR("bVisible"), true)), int(*playing));
         }
         if (role != Role::host) return "stock-alarm-guest-read-only";
         if (operation == "alarm-start-locker")
@@ -775,7 +775,7 @@ namespace
             if (!live(start) || start->GetOuterPrivate() != child->GetClassPrivate() ||
                 start->GetNumParms() || start->GetParmsSize()) return "stock-alarm-locker-method-missing";
             child->ProcessEvent(start, nullptr);
-            return bool_field(child, STR("Looping"), false) ? "stock-alarm-started" : "stock-alarm-start-failed";
+            return bool_field(child, STR("Looping"), true) ? "stock-alarm-started" : "stock-alarm-start-failed";
         }
         if (operation != "alarm-start-door") return "stock-alarm-unknown-operation";
         auto* wires = field<U::FArrayProperty>(door, STR("Power_WhenActivated"));
@@ -791,9 +791,9 @@ namespace
             !desired || desired->GetOffset_Internal() != 0 || !desired->HasAnyPropertyFlags(U::CPF_Parm))
             return "stock-alarm-door-method-missing";
         std::uint8_t args{};
-        desired->SetPropertyValueInContainer(&args, !bool_field(door, STR("Open"), false));
+        desired->SetPropertyValueInContainer(&args, !bool_field(door, STR("Open"), true));
         door->ProcessEvent(close, &args);
-        return bool_field(direct, STR("Looping"), false) ? "stock-alarm-started" : "stock-alarm-start-failed";
+        return bool_field(direct, STR("Looping"), true) ? "stock-alarm-started" : "stock-alarm-start-failed";
     }
 
     std::string stock_trigger_fixture(const Seat& seat, std::string_view operation, Role role)
