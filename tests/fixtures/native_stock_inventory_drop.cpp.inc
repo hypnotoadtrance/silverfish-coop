@@ -20,16 +20,38 @@ namespace
         bool stack;
         const U::TCHAR *klass, *asset;
         int rounds;
+        int slot{-1}; // Stock equipment array, followed by head and body.
     };
 
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
         if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
+        if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 1};
+        if (name == "utility") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C"),
+            STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight"), 0, 5};
+        if (name == "head") return StockDropKind{false, STR("/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C"),
+            STR("/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask"), 0, 8};
+        if (name == "body") return StockDropKind{false, STR("/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C"),
+            STR("/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor"), 0, 9};
         return {};
     }
 
-    std::optional<std::string> stock_drop_backpack(U::UObject* save, const StockDropKind& kind, const MerchantItems& items)
+    void* stock_drop_slot_row(U::UObject* save, const MerchantItems& items, int slot)
+    {
+        if (slot < 0) return nullptr;
+        if (slot >= 8)
+        {
+            auto* row = field<U::FStructProperty>(save, slot == 8 ? STR("PlayerHelmet") : STR("PlayerArmor"));
+            return row && row->GetStruct().Get() == items.row ? row->ContainerPtrToValuePtr<void>(save) : nullptr;
+        }
+        auto* equipment = items.array(save, STR("PlayerEquipment"));
+        if (!equipment) return nullptr;
+        U::FScriptArrayHelper rows(equipment, equipment->ContainerPtrToValuePtr<void>(save));
+        return slot < rows.Num() && rows.Num() <= stock_merchant_row_limit ? rows.GetRawPtr(slot) : nullptr;
+    }
+
+    std::optional<std::string> stock_drop_inventory(U::UObject* save, const StockDropKind& kind, const MerchantItems& items)
     {
         auto* backpack = items.array(save, STR("PlayerBackpack"));
         auto* type = load_fixture_item_class(kind.klass, kind.asset);
@@ -37,14 +59,19 @@ namespace
         U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
         if (rows.Num() < 0 || rows.Num() > stock_merchant_row_limit) return {};
         std::map<std::string, int> matching;
-        for (int index = 0; index < rows.Num(); ++index)
-        {
-            const auto* row = rows.GetRawPtr(index);
-            if (items.type(row) != type) continue;
+        const auto capture = [&](const void* row) {
+            if (items.type(row) != type) return true;
             const auto guid = items.identity(row);
             const auto rounds = items.rounds->GetPropertyValueInContainer(row);
-            if (guid == MerchantGuid{} || rounds < 0 || rounds > 1000000 ||
-                !matching.try_emplace(stock_merchant_identity(guid), rounds).second) return {};
+            return guid != MerchantGuid{} && rounds >= 0 && rounds <= 1000000 &&
+                matching.try_emplace(stock_merchant_identity(guid), rounds).second;
+        };
+        for (int index = 0; index < rows.Num(); ++index)
+            if (!capture(rows.GetRawPtr(index))) return {};
+        if (kind.slot >= 0)
+        {
+            const auto* equipped = stock_drop_slot_row(save, items, kind.slot);
+            if (!equipped || !capture(equipped)) return {};
         }
         std::string result;
         for (const auto& [guid, rounds] : matching)
@@ -58,24 +85,35 @@ namespace
     bool stock_drop_seed(U::UObject* save, U::AActor* pawn, const MerchantItems& items,
         const StockDropKind& kind, const MerchantGuid& guid)
     {
-        if (!kind.stack) return stock_merchant_seed_rifle(save, pawn, items, guid) == guid;
+        if (!kind.stack && kind.slot < 0)
+            return stock_merchant_seed_rifle(save, pawn, items, guid) == guid;
         auto* backpack = items.array(save, STR("PlayerBackpack"));
         auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
         auto* type = load_fixture_item_class(kind.klass, kind.asset);
         auto* defaults = type ? type->GetClassDefaultObject().Get() : nullptr;
         if (!row || !merchant_calls::valid(defaults) || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
             defaults->GetClassPrivate() != type ||
-            !bool_field(defaults, STR("Stacks"), true)) return false;
+            !bool_field(defaults, STR("Stacks"), kind.stack)) return false;
         U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
         if (rows.Num() < 0 || rows.Num() >= stock_merchant_row_limit) return false;
         for (int index = 0; index < rows.Num(); ++index)
             if (items.identity(rows.GetRawPtr(index)) == guid) return false;
         const auto destroy = [row](void* value) { row->DestroyAndFreeValue(value); };
         const std::unique_ptr<void, decltype(destroy)> value(row->AllocateAndInitializeValue(), destroy);
-        if (!value || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()) ||
-            items.type(value.get()) != type || items.rounds->GetPropertyValueInContainer(value.get()) != kind.rounds)
+        if (!value || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()) || items.type(value.get()) != type ||
+            (kind.stack && items.rounds->GetPropertyValueInContainer(value.get()) != kind.rounds))
             return false;
+        items.rounds->SetPropertyValueInContainer(value.get(), kind.rounds);
         std::memcpy(items.guid->ContainerPtrToValuePtr<void>(value.get()), guid.data(), sizeof(guid));
+        if (kind.slot >= 0)
+        {
+            auto* slot = stock_drop_slot_row(save, items, kind.slot);
+            if (!slot || items.identity(slot) == guid) return false;
+            // Stage a saved loadout. Preserve any starter gear in the test backpack.
+            if (items.type(slot)) row->CopyCompleteValue(rows.GetRawPtr(rows.AddValue()), slot);
+            row->CopyCompleteValue(slot, value.get());
+            return row->Identical(slot, value.get());
+        }
         const int index = rows.AddValue();
         row->CopyCompleteValue(rows.GetRawPtr(index), value.get());
         if (row->Identical(rows.GetRawPtr(index), value.get())) return true;
@@ -168,14 +206,30 @@ namespace
         const StockDropKind& kind, const MerchantGuid& guid)
     {
         auto* type = load_fixture_item_class(kind.klass, kind.asset);
-        auto* card = stock_drop_card(menu, menu.backpack, items, guid, type, kind.rounds);
+        auto* card = kind.slot < 0 ? stock_drop_card(menu, menu.backpack, items, guid, type, kind.rounds) : nullptr;
+        if (kind.slot >= 0)
+        {
+            auto* slot = kind.slot < 8 ? ObjectArray(menu.manager, STR("EquipSlots")).at(kind.slot) :
+                object_field(menu.screen, kind.slot == 8 ? STR("ItemSlot_H") : STR("ItemSlot_B"));
+            const auto* saved = stock_drop_slot_row(save, items, kind.slot);
+            card = object_field(slot, STR("ItemCard"));
+            auto* card_row = field<U::FStructProperty>(card, STR("Item"));
+            if (!saved || !exact(card, stock_merchant_card) || !card_row || card_row->GetStruct().Get() != items.row ||
+                object_field(card, STR("InventoryWidget")) != slot || object_field(card, STR("ItemManager")) != menu.manager ||
+                items.identity(saved) != guid)
+                return "stock_drop_waiting_equipped_card";
+            const auto* card_value = card_row->ContainerPtrToValuePtr<void>(card);
+            if (items.identity(card_value) != guid || items.type(card_value) != type ||
+                items.rounds->GetPropertyValueInContainer(card_value) != kind.rounds)
+                return "stock_drop_waiting_equipped_card";
+        }
         ObjectArray original(menu.screen, STR("FloorActors"));
         if (!card || original.size() < 0 || original.size() > stock_merchant_row_limit)
             return "stock_drop_waiting_backpack_card";
         std::vector<U::FWeakObjectPtr> before;
         for (int index = 0; index < original.size(); ++index) before.emplace_back(original.at(index));
         if (!stock_drop_context(menu, card, STR("ActionDrop"))) return "stock_drop_fixture_context_drop_unverified";
-        const auto inventory = stock_drop_backpack(save, kind, items);
+        const auto inventory = stock_drop_inventory(save, kind, items);
         if (!inventory || inventory->find(stock_merchant_identity(guid)) != inventory->npos)
             return "stock_drop_fixture_debit_unverified";
         ObjectArray after(menu.screen, STR("FloorActors"));
@@ -327,7 +381,7 @@ namespace
                 const auto guid = delimiter == rest.npos ? std::nullopt : stock_merchant_identity(rest.substr(0, delimiter));
                 if (!guid || !stock_drop_seed(save, owner, items, *kind, *guid)) return "stock_drop_fixture_seed_unverified";
             }
-            const auto view = stock_drop_backpack(save, *kind, items);
+            const auto view = stock_drop_inventory(save, *kind, items);
             return view ? std::format("stock-drop-backpack\t{}", *view) : "stock_drop_fixture_backpack_unavailable";
         }
         if (request.action != 117) return "stock_drop_fixture_action_unavailable";

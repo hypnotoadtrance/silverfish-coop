@@ -5495,7 +5495,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_inventory_drop_proof_fixture import prove_guest_inventory_drop
 
         await run_optional(shared, identity, "a", prove_guest_inventory_drop(shared, fixture, client, identity),
-                           name="inventory-drop", area=OBSERVATORY, timeout=132)
+                           name="inventory-drop", area=OBSERVATORY, timeout=345)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
@@ -6304,7 +6304,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         await run_optional(shared, guest, "b",
                            prove_host_inventory_drop(shared, fixture, engine, host, guest, character, pawn, checkpoint,
                                                      assert_checkpoint_unchanged),
-                           name="inventory-drop", area=OBSERVATORY, timeout=132)
+                           name="inventory-drop", area=OBSERVATORY, timeout=345)
     if os.environ.get(STOCK_REST_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest

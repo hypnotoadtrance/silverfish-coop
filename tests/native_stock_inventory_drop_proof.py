@@ -1,4 +1,4 @@
-"""Verify whole backpack drops and stock Nearby reclaim on the same native pair."""
+"""Verify stock backpack and equipment drops and Nearby reclaim on the same native pair."""
 
 import asyncio
 from dataclasses import dataclass
@@ -29,6 +29,10 @@ class DropCase:
 CASES = (
     DropCase("rifle", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
     DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9),
+    DropCase("rifle-quick", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
+    DropCase("head", "b", "/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C", 1, 0),
+    DropCase("body", "a", "/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C", 1, 0),
+    DropCase("utility", "a", "/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C", 1, 0),
 )
 PUBLISHED = "native_resident_inventory_drop_published"
 CLAIMED = "native_resident_inventory_drop_claimed"
@@ -68,7 +72,7 @@ async def _action(fixture, number, argument, tag, *, timeout=7, reapproach=False
         await asyncio.sleep(.075)
 
 
-async def _backpack(fixture, case, owner="local", *, seed=None):
+async def _inventory(fixture, case, owner="local", *, seed=None):
     raw = await _action(fixture, 115 if seed is None else 114,
                         f"{case.kind}|{owner}" if seed is None else f"{case.kind}|{seed}|{owner}", "stock-drop-backpack")
     assert len(raw) == 1, raw
@@ -183,7 +187,7 @@ async def _origin(shared, identity, fixture, worker, case, seed, before):
         guid, actor, *position = await _action(fixture, 117, f"{case.kind}|{seed}", "stock-drop-pressed")
         assert guid == seed
         birth = _position(position)
-        _drop_delta(before, await _backpack(fixture, case), seed, case.rounds)
+        _drop_delta(before, await _inventory(fixture, case), seed, case.rounds)
     finally:
         await _menu(fixture, "close")
     settled = await _settled_world(fixture, actor, birth)
@@ -213,10 +217,10 @@ async def _claim(shared, identity, fixture, worker, case, before):
     except TimeoutError as error:
         raise AssertionError(f"Drop {drop_id} projected at {local_position}, expected {published['settled']}") from error
     approaches = []
-    rifle = case.kind == "rifle"
+    check_approaches = case.kind != "ammo"
     try:
-        for candidate in range(4 if rifle else 1):
-            approach = f"nearby-{candidate}" if rifle else "local"
+        for candidate in range(4 if check_approaches else 1):
+            approach = f"nearby-{candidate}" if check_approaches else "local"
             position = _position(await _action(fixture, 119, f"{approach}|{actor}", "stock-drop-positioned"))
             if any(math.dist(position, prior["position"]) <= 35 for prior in approaches):
                 continue
@@ -225,7 +229,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
             await _menu(fixture, "open")
             try:
                 guid, shown = await _action(fixture, 118, f"nearby|{actor}", "stock-drop-nearby",
-                                            reapproach=rifle)
+                                            reapproach=check_approaches)
             except NearbyFloorActorMissing as error:
                 attempt["result"] = error.args[0].decode("ascii")
                 await _menu(fixture, "close")
@@ -242,7 +246,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8
         while True:
-            after = await _backpack(fixture, case)
+            after = await _inventory(fixture, case)
             if after != before:
                 _pickup_delta(before, after, claim, case)
                 break
@@ -272,11 +276,11 @@ async def _guest_case(shared, fixture, guest, identity, case):
     except TimeoutError as error:
         raise AssertionError(f"Guest stock pose at {position} missed staging point {stage['guest_position']}") from error
     if case.owner == "a":
-        seeded = await _backpack(fixture, case, seed=stage["guid"])
+        seeded = await _inventory(fixture, case, seed=stage["guid"])
         assert seeded == stage["owner_before"], (seeded, stage)
         await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
     else:
-        backpack = await _backpack(fixture, case)
+        backpack = await _inventory(fixture, case)
         assert backpack == stage["claimant_before"], (backpack, stage)
         await _claim(shared, identity, fixture, guest, case, backpack)
     assert fingerprint(guest.bridge.process.profile) == before, "Stock inventory drop changed the guest save files"
@@ -293,9 +297,9 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
     recipient = pawn if case.claimant == "a" else "local"
     await _action(fixture, 119, "local|campfire", "stock-drop-positioned")
     guest_position = _position(await _action(fixture, 119, f"{pawn}|campfire", "stock-drop-positioned"))
-    seeded = await _backpack(fixture, case, origin, seed=seed)
+    seeded = await _inventory(fixture, case, origin, seed=seed)
     assert seeded.get(seed) == case.rounds, seeded
-    receiver = await _backpack(fixture, case, recipient)
+    receiver = await _inventory(fixture, case, recipient)
     _write(shared, identity, case, "stage", guid=seed, owner_before=seeded, claimant_before=receiver,
            guest_position=guest_position)
 
@@ -309,7 +313,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         assert published["actor"] == born["actor"] and math.dist(published["location"], born["birth"]) <= 8, (
             published, born,
         )
-        _drop_delta(seeded, await _backpack(fixture, case, origin), seed, case.rounds)
+        _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case.rounds)
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
 
         if case.claimant == "b":
@@ -324,7 +328,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         if claim_job is not None:
             await claim_job
         reclaimed = await _read(shared, identity, case, "reclaimed")
-        final = await _backpack(fixture, case, recipient)
+        final = await _inventory(fixture, case, recipient)
         _pickup_delta(receiver, final, claim, case)
         assert reclaimed["verified"] and reclaimed["backpack"] == final, reclaimed
         assert (await _read(shared, identity, case, "guest-proof"))["verified"]
