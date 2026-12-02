@@ -711,8 +711,9 @@ namespace silverfish::stock_enemy_drops
         const std::string_view class_path{drop.class_path};
         if (!content_paths::item_class(class_path)) return {};
         const auto object_class = class_path.substr(class_path.find('.') + 1);
-        const auto prefix = std::format("{} {}:PersistentLevel.{}_", object_class,
-            RC::to_utf8_string(world->GetPathName()), object_class);
+        const auto* level = static_cast<U::AActor*>(actor)->GetLevel();
+        const auto prefix = std::format("{} {}.{}_", object_class,
+            RC::to_utf8_string(level->GetPathName()), object_class);
         const std::string_view name{drop.actor_name};
         if (!name.starts_with(prefix)) return {};
         const auto instance_number = name.substr(prefix.size());
@@ -727,7 +728,8 @@ namespace silverfish::stock_enemy_drops
         const auto actor_name = drop.actor_name;
         const auto item_class = drop.class_path;
         const auto row = loot_escrow::export_stock_actor_drop(pawn, canonical, actor);
-        if (!row || actor_ref.Get() != actor || row->actor_name != actor_name || row->row.class_path != item_class ||
+        if (!row || actor_ref.Get() != actor || !item_in_world(actor, world) ||
+            row->actor_name != actor_name || row->row.class_path != item_class ||
             ordinary.world.Get() != world || ordinary.pawn.Get() != pawn || ordinary.save.Get() != canonical)
             return {};
         const auto pickup_flag = marks_pickup ? native_authored_pickup::pickup_flag(actor, world) : std::string{};
@@ -766,7 +768,7 @@ namespace silverfish::stock_enemy_drops
     {
         if (!available() || !world || !pawn || ordinary.world.Get() != world || ordinary.pawn.Get() != pawn) return nullptr;
         const auto found = std::ranges::find_if(ordinary.actors, [&](const auto& entry) { return entry.second.name == name; });
-        return found != ordinary.actors.end() && found->second.object.Get() == found->first && live(found->first)
+        return found != ordinary.actors.end() && found->second.object.Get() == found->first && item_in_world(found->first, world)
             ? found->first : nullptr;
     }
 

@@ -9,6 +9,7 @@
 #include "transport_items.hpp"
 #include "stock_enemy_drops.hpp"
 #include "weather_reflection.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -468,13 +469,20 @@ namespace
         return true;
     }
 
+    bool original_drop_level(U::AActor* actor, U::UWorld* world, bool host_stock)
+    {
+        return silverfish::native_guest_drop_maps::persistent_actor(actor, world) ||
+            (host_stock && silverfish::native_zone::visible_actor_level(actor, world));
+    }
+
     bool managed_item(const Projection& entry, U::UObject* actor)
     {
         if (!entry.actor.stock_original) return inert(actor);
         auto* owner = entry.lease.pawn.Get();
         return mutable_actor(actor) && live(owner) && (entry.actor.enemy_original || object(actor, STR("Owner")) == owner) &&
             object(actor, STR("Box")) == entry.actor.box.Get() && !actor->HasAnyFlags(U::RF_WasLoaded) &&
-            boolean(actor, STR("bReplicates"), false);
+            boolean(actor, STR("bReplicates"), false) && (!entry.actor.enemy_original ||
+                original_drop_level(static_cast<U::AActor*>(actor), static_cast<U::UWorld*>(entry.lease.world.Get()), true));
     }
 
     void intercept(Projection& entry, Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args, U::FFrame* frame)
@@ -1405,7 +1413,7 @@ namespace
             actor->GetClassPrivate() != type || actor->HasAnyFlags(U::RF_WasLoaded) ||
             (!enemy_original && object(actor, STR("Owner")) != next.pawn.Get()) ||
             !boolean(actor, STR("bReplicates"), false) ||
-            !silverfish::native_guest_drop_maps::persistent_actor(actor, static_cast<U::UWorld*>(next.world.Get())) ||
+            !original_drop_level(actor, static_cast<U::UWorld*>(next.world.Get()), enemy_original) ||
             (claimed && claimed != &entry)) return "stock_drop_projection_original_unqualified";
 
         if (entry.actor.stock_original && (entry.actor.object.Get() != actor || entry.actor.box.Get() != box ||
@@ -1484,7 +1492,7 @@ namespace silverfish::native_guest_drop_projection
     {
         if (!ready() || !mutable_actor(actor) || actor->HasAnyFlags(U::RF_WasLoaded) ||
             !boolean(actor, STR("bReplicates"), false) ||
-            !native_guest_drop_maps::persistent_actor(actor, world) ||
+            !original_drop_level(actor, world, true) ||
             !owned_component(actor, object(actor, STR("Box")), find<U::UClass>(STR("/Script/Engine.BoxComponent"))))
             return false;
         Projection stock;

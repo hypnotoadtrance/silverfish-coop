@@ -4,7 +4,7 @@ import math
 import re
 
 from .authored_loot import valid_item_transform
-from .content_paths import item_class_name, named_actor
+from .content_paths import actor_package, item_class_name, named_actor
 from .guest_weapon_profiles import MAX_TAKE_AMMO_ROUNDS, NINE_MM_BALL, STOCK_AMMO
 from .native_guest_consumable import MEALS, MISSING_CONTACT_ENTRY, RESULT as CONSUMABLE_RESULTS
 from .native_gold import valid_guid
@@ -118,11 +118,22 @@ def actor_class_path(area, name) -> str | None:
     return None
 
 
-def actor_matches(area, name, class_path=None) -> bool:
+def actor_matches(area, name, class_path=None, *, streamed=False) -> bool:
     if class_path is None:
         return actor_class_path(area, name) is not None
     actor = item_class_name(class_path)
-    return bool(actor and supported_map(area) and named_actor(area, name, actor))
+    if not actor or not supported_map(area) or not isinstance(name, str):
+        return False
+    if named_actor(area, name, actor):
+        return True
+    if not streamed:
+        return False
+    # The native host has already matched this exact level to the current world.
+    observed_class, _, path = name.partition(" ")
+    leaf = path.rsplit(".", 1)[-1]
+    prefix = f"{actor}_"
+    return (observed_class == actor and actor_package(path) not in (None, area) and leaf.startswith(prefix)
+            and re.fullmatch(r"[0-9]{1,10}", leaf[len(prefix):]) is not None)
 
 
 def pickup_flag_matches(area, class_path, key, actor=None) -> bool:
@@ -131,7 +142,7 @@ def pickup_flag_matches(area, class_path, key, actor=None) -> bool:
         return False
     world = area.rsplit("/", 1)[-1]
     if actor is not None:
-        return actor_matches(area, actor, class_path) and key == f"{actor.rsplit('.', 1)[-1]}-{world}-"
+        return actor_matches(area, actor, class_path, streamed=True) and key == f"{actor.rsplit('.', 1)[-1]}-{world}-"
     return re.fullmatch(rf"{re.escape(actor_class)}_[0-9]{{1,10}}-{re.escape(world)}-", key) is not None
 
 

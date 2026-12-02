@@ -78,7 +78,7 @@ def parse(fields, phase, area):
             or not party.REQUEST_ID.fullmatch(epoch) or not party.REQUEST_ID.fullmatch(identity)
             or not re.fullmatch(r"(?:0|[1-9][0-9]{0,15})", press) or int(press) >= 2**53):
         raise ValueError("Invalid stock world loot report")
-    if not named_actor(area, actor, class_name):
+    if not native_guest_drop_record.actor_matches(area, actor, item_class, streamed=phase == "hosting"):
         raise ValueError("Invalid projected stock loot actor")
     report = dict(map=area, epoch=epoch, id=identity, pawn=pawn, actor=actor, class_path=item_class, sequence=int(press))
     if len(fields) == 9:
@@ -600,7 +600,8 @@ class Projection:
                 row = (player_drops or {}).get(drop_id)
                 if row is None:
                     continue
-                if not native_guest_drop_record.actor_matches(area, actor, row.get("class_path")):
+                if not native_guest_drop_record.actor_matches(area, actor, row.get("class_path"),
+                                                             streamed=phase == "hosting"):
                     raise RuntimeError("The resident drop actor did not match the local drop")
                 owned[player_drop_identity(drop_id)] = actor
         self.items = nearby(game, rolls, zone, enemy_frame=enemy_frame, enemy_rolls=enemy_rolls,

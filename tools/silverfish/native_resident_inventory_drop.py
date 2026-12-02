@@ -43,7 +43,7 @@ class DropRefused(party.RuleError):
     """The stock game returned an exact, terminal refusal."""
 
 
-def encode_report(epoch, columns, area, *, buried=False):
+def encode_report(epoch, columns, area, *, buried=False, stock_birth=False):
     actor, guid, item, quantity, ammo, *payload = columns
     if len(payload) not in ((10, 11) if buried else (10, 12)) or not _INTEGER.fullmatch(quantity) or not _INTEGER.fullmatch(ammo):
         raise ValueError("Invalid stock drop capture")
@@ -58,11 +58,11 @@ def encode_report(epoch, columns, area, *, buried=False):
         if not _INTEGER.fullmatch(remaining):
             raise ValueError("Invalid stock split source")
         report["split"] = {"source": source, "remaining": int(remaining)}
-    _validate_report(report, area, epoch, buried=buried)
+    _validate_report(report, area, epoch, buried=buried, stock_birth=stock_birth)
     return json.dumps(report, separators=(",", ":"), ensure_ascii=False)
 
 
-def _validate_report(report, area, epoch, *, buried=False):
+def _validate_report(report, area, epoch, *, buried=False, stock_birth=False):
     fields = {"epoch", "actor", "guid", "class_path", "quantity", "magazine", "transform", "typed"}
     if type(report) is dict:
         if "pickup_flag" in report and buried:
@@ -73,7 +73,7 @@ def _validate_report(report, area, epoch, *, buried=False):
             or report["epoch"] != epoch or not record.valid_id(epoch)
             or not isinstance(report["actor"], str) or "|" in report["actor"]
             or not record.valid_quantity(report["class_path"], report["quantity"])
-            or not record.actor_matches(area, report["actor"], report["class_path"])
+            or not record.actor_matches(area, report["actor"], report["class_path"], streamed=stock_birth)
             or report["class_path"] in native_loot.CASH_RANGES
             or type(report["magazine"]) is not int or not -1 <= report["magazine"] < 2**31
             or not valid_item_transform(report["transform"])
@@ -113,7 +113,8 @@ def parse_input(raw, area, *, host_epoch=None):
         if owner_map != area or not record.valid_id(scope) or not record.pawn_matches(area, pawn):
             return None
         report = encode_report(visit[1] if visit else host_epoch, columns, area,
-                               buried=bool(host_epoch and raw.startswith(BURIED_INPUT)))
+                               buried=bool(host_epoch and raw.startswith(BURIED_INPUT)),
+                               stock_birth=bool(host_epoch and raw.startswith((ENEMY_INPUT, BURIED_INPUT))))
         return visit, scope, pawn, int(sequence), report
     except (UnicodeError, ValueError, IndexError, TypeError):
         return None
@@ -335,7 +336,8 @@ class HostDrops:
         reporting = kind == REPORT or stock_birth
         if reporting:
             try:
-                report = (_validate_report(json.loads(target), area, epoch, buried=kind == BURIED_REPORT)
+                report = (_validate_report(json.loads(target), area, epoch, buried=kind == BURIED_REPORT,
+                                           stock_birth=stock_birth)
                           if len(target.encode("utf-8")) <= MAX_REPORT_BYTES else None)
             except (ValueError, RecursionError, TypeError, OverflowError) as error:
                 raise DropRefused("native_drop_invalid_report") from error

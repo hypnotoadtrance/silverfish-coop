@@ -24,6 +24,7 @@ LEVEL = f"{OBSERVATORY}.Observitory_P:PersistentLevel"
 HOST = f"Player_FP_C {LEVEL}.Player_FP_C_0"
 GUEST = f"Player_FP_C {LEVEL}.Player_FP_C_1"
 ACTOR = f"Ammo_Pistol_BP_C {LEVEL}.Ammo_Pistol_BP_C_12"
+STREAMED_ACTOR = "Ammo_Pistol_BP_C /ExampleContent/Maps/ObservatoryCellar.Cellar:PersistentLevel.Ammo_Pistol_BP_C_12"
 POSE = {"position": [100, 20, 50], "rotation": [0, 30, 0], "scale": [1, 1, 1]}
 TYPED = "(StockAmmo=9)"
 COLUMNS = [ACTOR, GUID, AMMO, "9", "9", "100", "20", "50", "0", "30", "0", "1", "1", "1", TYPED]
@@ -39,6 +40,22 @@ class DropProtocolTests(unittest.TestCase):
                 self.assertIsNone(drops.parse_input(line, OBSERVATORY))
                 self.assertIsNone(drops.parse_host_input(line.replace(HOST.encode(), b"None"), OBSERVATORY, EPOCH))
                 self.assertNotIn(action, drops.ACTIONS)
+
+    def test_only_host_stock_births_accept_an_original_in_a_streamed_level(self):
+        columns = [STREAMED_ACTOR, *COLUMNS[1:]]
+        body = "\t".join([SCOPE, OBSERVATORY, HOST, "12", *columns]).encode()
+        for prefix, kind in ((drops.ENEMY_INPUT, drops.ENEMY_REPORT), (drops.BURIED_INPUT, drops.BURIED_REPORT)):
+            with self.subTest(kind=kind):
+                action, _, _, _, report = drops.parse_host_input(prefix + body, OBSERVATORY, EPOCH)
+                self.assertEqual((action, json.loads(report)["actor"]), (kind, STREAMED_ACTOR))
+        self.assertIsNone(drops.parse_host_input(drops.HOST_INPUT + body, OBSERVATORY, EPOCH))
+        guest = drops.INPUT + "\t".join([SESSION, EPOCH, SCOPE, OBSERVATORY, GUEST, "12", *columns]).encode()
+        self.assertIsNone(drops.parse_input(guest, OBSERVATORY))
+        for bad in (STREAMED_ACTOR.replace("Ammo_Pistol_BP_C_12", "Other_C_12"),
+                    STREAMED_ACTOR.replace("/Maps/", "/../"), STREAMED_ACTOR.replace("/Maps/", "|/Maps/"),
+                    ACTOR.replace(".Observitory_P:", ".WrongWorld:")):
+            self.assertIsNone(drops.parse_host_input(drops.ENEMY_INPUT + body.replace(STREAMED_ACTOR.encode(), bad.encode()),
+                                                     OBSERVATORY, EPOCH), bad)
 
     def test_exact_stock_body_and_bounded_motion(self):
         line = b"\t".join(value.encode() for value in [
@@ -117,6 +134,33 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("local_actor", self.scope.view(self.host, CHARACTER)[OPERATION])
         self.assertTrue(self.host.pending_host_save)
         self.assertEqual(len(records.active_frames(self.host.party, {CHARACTER})), 1)
+
+    async def test_streamed_buried_reward_keeps_the_native_original_on_the_host(self):
+        flag = "Ammo_Pistol_BP_C_12-Observitory_P-"
+        report = drops.encode_report(EPOCH, [STREAMED_ACTOR, *COLUMNS[1:], flag], OBSERVATORY,
+                                     buried=True, stock_birth=True)
+        await self.scope.perform(self.host, self.bridge, "host", drops.BURIED_REPORT, report, OPERATION)
+        self.assertEqual(self.host.party[records.STATE][OPERATION]["pickup_flag"], flag)
+        for owner, phase, pawn in (("host", "hosting", HOST), (CHARACTER, "connected", GUEST)):
+            game = {"state": phase, "map": OBSERVATORY, "save_scope": SCOPE,
+                    "pawns": {"local": {"name": pawn, "location": [100, 20, 50]}}}
+            projection = native_world_loot.Projection()
+            bridge = SimpleNamespace(command=AsyncMock(return_value={
+                native_world_loot.FRAME_REPLY: (phase, OBSERVATORY, pawn), native_world_loot.KEY: {},
+                native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {},
+            }))
+            rows = self.scope.view(self.host, owner)
+            originals = {key: row["local_actor"] for key, row in rows.items() if "local_actor" in row}
+            await projection.sync(bridge, game, {}, SESSION, EPOCH, active=True, player_drops=rows,
+                                  resident="@".join((SESSION, EPOCH, SCOPE, pawn)), resident_drop_actors=originals)
+            frame = bridge.command.await_args.args[-1].split("|")
+            expected_original = [STREAMED_ACTOR] if owner == "host" else []
+            self.assertEqual(frame[13:], expected_original)
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        observed = [native_world_loot.ROW, OBSERVATORY, EPOCH, identity, HOST, STREAMED_ACTOR, "1", AMMO]
+        self.assertEqual(native_world_loot.parse(observed, "hosting", OBSERVATORY)["actor"], STREAMED_ACTOR)
+        with self.assertRaises(ValueError):
+            native_world_loot.parse([*observed[:4], GUEST, *observed[5:]], "connected", OBSERVATORY)
 
     async def test_split_adoption_passes_the_exact_source_and_replays_once(self):
         self.report = drops.encode_report(EPOCH, [*COLUMNS, DESTINATION, "6"], OBSERVATORY)
