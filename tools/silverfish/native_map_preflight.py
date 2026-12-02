@@ -11,6 +11,7 @@ VOTE = "map_package_vote"
 STOCK_REPLY = "native-map-package-reply"
 _PACKAGE = re.compile(r"/(?:[A-Za-z0-9_]+/)+[A-Za-z0-9_]+")
 _TITLE = "/Game/Classes/Maps/MainMenu_P"
+_VOTE_WINDOW = 4.0
 
 
 def valid_campaign_package(package: object) -> bool:
@@ -21,20 +22,40 @@ def valid_campaign_package(package: object) -> bool:
 def parse_stock_reply(raw: str, request: tuple[str, ...]) -> dict:
     fields = raw[:-1].split("\t") if raw.endswith("\n") and len(raw) <= 300 else []
     if (len(request) != 4 or len(fields) != 5 or fields[:4] != [STOCK_REPLY, "1", request[0], request[2]]
-            or request[3] != "register" or fields[4] not in ("world", "missing")):
+            or request[3] != "register" or fields[4] not in ("world", "missing", "unavailable")):
         raise RuntimeError("The game did not verify the requested stock map package")
     return {"ack": {"id": request[0], "message": f"map-package:{fields[4]}"}}
 
 
-async def register(bridge, package: str) -> bool:
-    """Resolve the canonical World asset locally and enable its stock route on this seat."""
+async def _probe(bridge, package: str, *, skip_if_busy: bool = False) -> bool | None:
     if not valid_campaign_package(package):
         return False
     try:
-        frame = await bridge.command("native-map-package", package, "register", timeout=3)
+        options = {"skip_if_busy": True} if skip_if_busy else {}
+        frame = await bridge.command("native-map-package", package, "register", timeout=3, **options)
     except (OSError, RuntimeError, ValueError):
-        return False
-    return frame.get("ack", {}).get("message") == "map-package:world"
+        return None
+    verdict = frame.get("ack", {}).get("message")
+    if verdict in ("map-package:world", "map-package:missing"):
+        return verdict == "map-package:world"
+    return None
+
+
+async def register(bridge, package: str) -> bool:
+    """Resolve the canonical World asset locally before enabling the stock route."""
+    return await _probe(bridge, package) is True
+
+
+async def check_guest_package(bridge, package: str) -> bool | None:
+    """Leave the game command lane free for stock interactions while waiting to vote."""
+    try:
+        async with asyncio.timeout(_VOTE_WINDOW):
+            while (verdict := await _probe(bridge, package, skip_if_busy=True)) is None:
+                await asyncio.sleep(.1)
+            return verdict
+    except TimeoutError:
+        # A command that never reached the game supplies no package verdict.
+        return None
 
 
 def challenge(value: object) -> tuple[str, str] | None:
@@ -69,10 +90,17 @@ class Preflight:
         if self.missing or not self.pending:
             self.done.set()
 
-    async def wait(self) -> bool:
+    async def wait(self, source_current) -> bool:
         if self.pending and not self.done.is_set():
             try:
-                await asyncio.wait_for(self.done.wait(), timeout=4)
+                async with asyncio.timeout(_VOTE_WINDOW):
+                    while not self.done.is_set():
+                        if not source_current():
+                            return False
+                        try:
+                            await asyncio.wait_for(self.done.wait(), timeout=.1)
+                        except TimeoutError:
+                            continue
             except TimeoutError:
                 return False
         return not self.pending and not self.missing

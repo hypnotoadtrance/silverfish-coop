@@ -6174,9 +6174,9 @@ namespace
         const auto fields = parse_native_command(payload);
         if (!claim_native_command(ticket, action, fields && fields->count == 4 && fields->values[3] == "register")) return true;
         const auto package = fields->values[2];
-        const bool installed = silverfish::native_zone::cooked_campaign_world(package);
+        const auto status = silverfish::native_zone::cooked_campaign_world_status(package);
         std::string reply;
-        append_loot_columns(reply, {"native-map-package-reply", "1", fields->values[0], package, installed ? "world" : "missing"});
+        append_loot_columns(reply, {"native-map-package-reply", "1", fields->values[0], package, status});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
         return true;
     }

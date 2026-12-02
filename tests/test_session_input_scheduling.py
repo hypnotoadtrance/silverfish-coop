@@ -823,6 +823,74 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(client.last_stock_inventory_action, 5)
         client.bridge.command.assert_not_awaited()
 
+    async def test_mounted_map_lookup_runs_alongside_snapshots_and_retries_a_busy_command_lane(self):
+        preflight = service.native_map_preflight
+        epoch, session, nonce = "b" * 32, "c" * 32, "d" * 32
+        package = "/ShelterPack/Maps/ServiceRoom"
+        started, release = asyncio.Event(), asyncio.Event()
+        snapshots = []
+
+        async def request(payload, *, timeout):
+            snapshots.append(payload)
+            offer = {} if preflight.VOTE in payload else {preflight.CHALLENGE: [nonce, package]}
+            # Scripted travel can hold its transition lock before the destination has been checked.
+            return {"ok": True, "gameplay": {"clock": len(snapshots)}, "zone": OBSERVATORY, "zone_epoch": epoch,
+                    "travel_in_progress": True, **offer}
+
+        attempts = 0
+
+        async def command(action, target, verb, *, timeout, skip_if_busy):
+            nonlocal attempts
+            self.assertEqual((action, target, verb, skip_if_busy), ("native-map-package", package, "register", True))
+            attempts += 1
+            if attempts == 1:
+                raise service.LocalCommandDeferred("The local co-op command lane is busy")
+            if attempts == 2:
+                return {"ack": {"message": "map-package:unavailable"}}
+            started.set()
+            await release.wait()
+            return {"ack": {"message": "map-package:world"}}
+
+        client = self.guest(AsyncMock(side_effect=request))
+        self.addCleanup(client.update_map_package_check, None)
+        client.dynamic_maps = client.transport.connected = client.transport.game_access = True
+        client.zone_epoch, client.host_session, client.expected_zone = epoch, session, OBSERVATORY
+        client.last_game = {"state": "connected", "map": OBSERVATORY}
+        client.bridge.command = AsyncMock(side_effect=command)
+        await asyncio.wait_for(client.refresh_gameplay(project=False), .5)
+        await asyncio.wait_for(started.wait(), .6)
+        pending = client.map_package_check[-1]
+        try:
+            client.next_snapshot = 0.
+            await asyncio.wait_for(client.refresh_gameplay(project=False), .5)
+            self.assertEqual(client.gameplay["clock"], 2)
+            self.assertIs(client.map_package_check[-1], pending)
+            self.assertFalse(pending.done())
+            self.assertTrue(all(preflight.VOTE not in payload for payload in snapshots))
+        finally:
+            release.set()
+            await pending
+
+        await client.refresh_gameplay(project=False)
+        self.assertEqual(snapshots[-1][preflight.VOTE], [nonce, True])
+        self.assertEqual(snapshots[-1]["zone_epoch"], epoch)
+        self.assertIn(package, client.allowed_maps)
+        self.assertIsNone(client.map_package_check)
+        self.assertEqual(attempts, 3)
+
+    async def test_guest_map_verdict_cannot_follow_a_replaced_visit(self):
+        client = self.guest(AsyncMock())
+        self.addCleanup(client.update_map_package_check, None)
+        client.dynamic_maps = True
+        client.host_session, client.zone_epoch, client.expected_zone = "a" * 32, "b" * 32, OBSERVATORY
+        package = "/ShelterPack/Maps/ServiceRoom"
+        client.bridge.command = AsyncMock(return_value={"ack": {"message": "map-package:world"}})
+        client.update_map_package_check(("d" * 32, package))
+        await client.map_package_check[-1]
+        client.zone_epoch = "c" * 32
+        self.assertIsNone(client.map_package_vote())
+        self.assertNotIn(package, client.allowed_maps)
+
     async def test_snapshot_age_includes_time_waiting_for_the_gameplay_loop(self):
         client = self.guest(AsyncMock(return_value={
             "ok": True, "gameplay": {"players": {}}, "zone_epoch": "epoch", "zone": "CrossRoads",

@@ -27,9 +27,11 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
             roles=Mock(return_value={"host": "host"}), allowed_maps=allowed,
             zone_epoch="a" * 32, travel_refusal=Mock(return_value=None),
             switch_zone=AsyncMock(return_value={"ok": True}), map_preflight=None,
-            settle_checkpoint_reports=AsyncMock(return_value=True),
+            settle_checkpoint_reports=AsyncMock(return_value=True), relay=None,
+            observe_host_frame=Mock(), guest_lease_ids=Mock(return_value={}),
         )
         host.qualify_discovered_destination = partial(Host.qualify_discovered_destination, host)
+        host.native_request_visit = partial(Host.native_request_visit, host)
         return host
 
     async def test_exact_stock_door_uses_crossing_ticket_and_current_regroup(self):
@@ -56,7 +58,8 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
         host = self.host()
         destination = "/ShelterPack/Maps/ServiceRoom"
         route = AuthoredRoute(CROSSROADS, destination, "ServiceHatch", "door", "CustomDoor_1", "-", 7, discovered=True)
-        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}))
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}),
+                                 snapshot=Mock(return_value=None))
         self.assertEqual(await Host.travel_authored(host, bridge, None, route),
                          {"ok": False, "error": "exit_crossing_unavailable"})
         bridge.command.assert_not_awaited()
@@ -73,7 +76,8 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
         host = self.host()
         target = "/Game/Maps/StockCompatibleAddition"
         route = AuthoredRoute(CROSSROADS, target, "new_exit", "overlap", "CustomExit_1", "-", 10, discovered=True)
-        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}))
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}),
+                                 snapshot=Mock(return_value=None))
         self.assertEqual(await Host.travel_authored(host, bridge, None, route, exit_crossing=15),
                          {"ok": False, "error": "destination_package_unavailable"})
         host.switch_zone.assert_not_awaited()
@@ -87,6 +91,8 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
         request = ("a" * 32, "native-map-package", CISTERN, "register")
         raw = f"{native_map_preflight.STOCK_REPLY}\t1\t{request[0]}\t{CISTERN}\tworld\n"
         self.assertEqual(native_map_preflight.parse_stock_reply(raw, request)["ack"]["message"], "map-package:world")
+        self.assertEqual(native_map_preflight.parse_stock_reply(raw.replace("\tworld", "\tunavailable"), request)["ack"]["message"],
+                         "map-package:unavailable")
         with self.assertRaisesRegex(RuntimeError, "requested stock map package"):
             native_map_preflight.parse_stock_reply(raw.replace(CISTERN, OBSERVATORY), request)
 

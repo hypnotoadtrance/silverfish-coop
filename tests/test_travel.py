@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from tools.silverfish import native_enemy_loot, native_loot
+from tools.silverfish import native_enemy_loot, native_loot, native_map_preflight, native_world_loot
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.link import HostLink
 from tools.silverfish.native_roster import RosterEnrollment
@@ -171,6 +171,10 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
     def host(self, source, destination):
         host = Host.__new__(Host)
         host.resident_bags = SimpleNamespace(pending={})
+        host.world_loot = native_world_loot.Projection()
+        host.zone_epoch = "source-visit"
+        host.relay = None
+        host.guest = None
         host.last_game = self.frame(source, 1, 1500)
         host.last_seen = time.monotonic()
         host.party = {"wipe": None, "pending_spawns": {}}
@@ -570,11 +574,14 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             host.roles.return_value = {"host": "host", "guest": "scout", "guest2": "miner"}
             host.travel_refusal = Mock(return_value=None)
             host.switch_zone = AsyncMock(return_value={"ok": True})
-            bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:world"}}))
+            next_frame = self.frame(route.source, 2, 500, guarded=True)
+            bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:world"}}),
+                          snapshot=Mock(return_value=next_frame))
             travel = asyncio.create_task(host.travel_authored(bridge, None, route, exit_crossing=17))
             await asyncio.sleep(0)
             preflight = host.map_preflight
             self.assertIsNotNone(preflight)
+            self.assertIs(host.last_game, next_frame)
             nonce, package = preflight.offer("scout")
             self.assertEqual(package, route.destination)
             self.assertIsNone(preflight.offer("outsider"))
@@ -595,6 +602,49 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(route.destination, host.allowed_maps)
                 host.switch_zone.assert_not_awaited()
                 host.checkpoint_native.assert_not_awaited()
+
+    async def test_locked_scripted_travel_cannot_reuse_a_replaced_guest_map_vote(self):
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        for replaced in (None, "lease", "runtime"):
+            with self.subTest(replaced=replaced):
+                host = self.host(SOURCE, SOURCE)
+                host.transitioning = True
+                host.guest_lease_ids = Mock(return_value={"scout": "original"})
+                host.native_request_peers = Mock(return_value=("guest1",))
+                host.relay = Mock(spec=HostLink, guest_runtime_id=Mock(return_value="original"))
+                bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:world"}}),
+                              snapshot=Mock(return_value=None))
+                result = asyncio.create_task(host.qualify_discovered_destination(bridge, destination, host.roles()))
+                await asyncio.sleep(0)
+                preflight = host.map_preflight
+                self.assertIsNotNone(preflight)
+                host.relay.send_gameplay_change.assert_called_once_with(host.zone_epoch)
+                nonce, _ = preflight.offer("scout")
+                if replaced == "lease":
+                    host.guest_lease_ids.return_value = {"scout": "replacement"}
+                elif replaced == "runtime":
+                    host.relay.guest_runtime_id.return_value = "replacement"
+                preflight.receive("scout", host.zone_epoch, [nonce, True])
+                outcome = await result
+                if replaced is None:
+                    self.assertIsNone(outcome)
+                    self.assertIn(destination, host.allowed_maps)
+                else:
+                    self.assertEqual(outcome, {"ok": False, "error": "travel_source_changed"})
+                    self.assertNotIn(destination, host.allowed_maps)
+                self.assertIsNone(host.map_preflight)
+                self.assertTrue(host.transitioning)
+
+    async def test_timed_out_guest_map_probe_does_not_claim_the_map_is_missing(self):
+        host = self.host(SOURCE, SOURCE)
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:world"}}),
+                      snapshot=Mock(return_value=None))
+        with patch.object(native_map_preflight, "_VOTE_WINDOW", .05):
+            outcome = await host.qualify_discovered_destination(bridge, destination, host.roles())
+        self.assertEqual(outcome, {"ok": False, "error": "guest_destination_package_unconfirmed", "characters": ["scout"]})
+        self.assertNotIn(destination, host.allowed_maps)
+        self.assertIsNone(host.map_preflight)
 
     async def test_crossing_cannot_survive_an_application_roster_change(self):
         route = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")

@@ -1997,18 +1997,44 @@ class Host:
                 self.control.event("native_departure_reports_checked", epoch=epoch, kind=kind, awaiting=len(pending))
 
     async def qualify_discovered_destination(self, bridge: Bridge, destination: str, roles: dict[str, str]) -> dict | None:
+        source = self.native_request_visit()
+        leases = self.guest_lease_ids()
+        transitioning = self.transitioning
+        relay = self.relay if isinstance(self.relay, link.HostLink) else None
+
+        def runtimes():
+            return {guest: relay.guest_runtime_id(guest) for guest in self.native_request_peers()} if relay else {}
+
+        peers = runtimes()
+
+        def source_current():
+            observed = bridge.snapshot()
+            if observed and observed.get("sequence", 0) > self.last_game.get("sequence", 0):
+                self.observe_host_frame(observed)
+            return (not self.stopping and self.transitioning == transitioning and self.last_game.get("state") == "hosting"
+                    and self.native_request_visit() == source and self.roles() == roles and self.guest_lease_ids() == leases
+                    and runtimes() == peers)
+
         if not await native_map_preflight.register(bridge, destination):
             return {"ok": False, "error": "destination_package_unavailable"}
+        if not source_current():
+            return {"ok": False, "error": "travel_source_changed"}
         preflight = native_map_preflight.Preflight(destination, self.zone_epoch, set(roles.values()) - {"host"})
         self.map_preflight = preflight
         try:
-            if not await preflight.wait():
-                return {"ok": False, "error": "guest_destination_package_unavailable",
-                        "characters": sorted(preflight.missing | preflight.pending)}
+            if preflight.pending and relay:
+                relay.send_gameplay_change(preflight.epoch)
+            approved = await preflight.wait(source_current)
         finally:
             self.map_preflight = None
-        if self.stopping or self.roles() != roles or self.zone_epoch != preflight.epoch:
+        if not source_current():
             return {"ok": False, "error": "travel_source_changed"}
+        if not approved:
+            if preflight.missing:
+                return {"ok": False, "error": "guest_destination_package_unavailable",
+                        "characters": sorted(preflight.missing)}
+            return {"ok": False, "error": "guest_destination_package_unconfirmed",
+                    "characters": sorted(preflight.pending)}
         self.allowed_maps |= {destination}
         return None
 
@@ -2194,7 +2220,8 @@ class Host:
             self.last_seen = time.monotonic()
             destination = route["destination"]
             roles = self.roles()
-            if self.resident_native_host and destination not in self.allowed_maps:
+            if (self.resident_native_host and destination != request.source
+                    and destination not in AUTHORED_MAPS | EXPANDED_MAPS):
                 if refusal := await self.qualify_discovered_destination(bridge, destination, roles):
                     return refusal
             if refusal := self.travel_refusal(destination, roles, staying=destination == request.source):
@@ -2226,8 +2253,10 @@ class Host:
                     return {"ok": False, "error": str(error), "pending": True}
                 if (route["destination"], route["bed"]) != (pending["destination"], pending["bed"]):
                     return {"ok": False, "error": "scripted_travel_rest_route_changed", "pending": True}
-                if pending["destination"] not in self.allowed_maps:
-                    if refusal := await self.qualify_discovered_destination(bridge, pending["destination"], self.roles()):
+                destination = pending["destination"]
+                if (destination not in self.allowed_maps or recovery and destination != pending["source"]
+                        and destination not in AUTHORED_MAPS | EXPANDED_MAPS):
+                    if refusal := await self.qualify_discovered_destination(bridge, destination, self.roles()):
                         return {**refusal, "pending": True}
             if pending["destination"] not in self.allowed_maps:
                 raise RuntimeError("Cannot recover Blue Cube travel to an unavailable campaign map")
@@ -2719,8 +2748,10 @@ class Host:
         if not wiped and not requested and not native_dream.return_due(self.party, now):
             return
         roles = self.roles()
-        if self.resident_native_host and trip["return_map"] not in self.allowed_maps:
-            if refusal := await self.qualify_discovered_destination(bridge, trip["return_map"], roles):
+        destination = trip["return_map"]
+        if (self.resident_native_host and destination != self.last_game.get("map")
+                and destination not in AUTHORED_MAPS | EXPANDED_MAPS):
+            if refusal := await self.qualify_discovered_destination(bridge, destination, roles):
                 return refusal
         refusal = None if wiped or trip["phase"] == "returning" else self.travel_refusal(trip["return_map"], roles)
         if refusal:
@@ -7068,7 +7099,7 @@ class Client:
     departure_offer: tuple[str, str] | None = None
     departure_ready: tuple[str, str] | None = None
 
-    map_package_vote: tuple[str, str, bool] | None = None
+    map_package_check: tuple[tuple[str, str, str], str, str, asyncio.Task] | None = None
 
     def __init__(self, control: Control, transport, invite: dict, bridge: Bridge, auto_delay: float = 1, *,
                  allowed_maps: frozenset[str] = PLAYTEST_MAPS, guest_primary_input: bool = False, guest_clock: bool = False,
@@ -7224,7 +7255,7 @@ class Client:
         await self.cancel_stock_inventory()
         await self.cancel_gameplay_snapshot()
         self.gameplay_snapshots.clear()
-        self.map_package_vote = None
+        self.update_map_package_check(None)
         request = {key: self.invite[key] for key in ("guest_id", "credential", "character_id", "game_build")}
         request["protocol_version"] = PROTOCOL
         if isinstance(self.transport.runtime_id, str):
@@ -8472,6 +8503,36 @@ class Client:
                 else:
                     await self.bridge.command("native-zone-loading-clear", destination, timeout=2)
 
+    def update_map_package_check(self, challenge) -> None:
+        previous = self.map_package_check
+        if not challenge or not self.dynamic_maps or self.needs_travel:
+            if previous is not None:
+                self.map_package_check = None
+                previous[-1].cancel()
+            return
+        nonce, package = challenge
+        visit = self.host_session, self.zone_epoch, self.expected_zone
+        if previous is not None:
+            if previous[:3] == (visit, nonce, package):
+                return
+            previous[-1].cancel()
+        pending = asyncio.create_task(native_map_preflight.check_guest_package(self.bridge, package))
+        self.map_package_check = visit, nonce, package, pending
+        pending.add_done_callback(lambda _: self.bridge.wake_guest_update())
+
+    def map_package_vote(self):
+        if self.map_package_check is None or self.needs_travel:
+            return None
+        visit, nonce, package, pending = self.map_package_check
+        if visit != (self.host_session, self.zone_epoch, self.expected_zone) or not pending.done() or pending.cancelled():
+            return None
+        installed = pending.result()
+        if installed is None:
+            return None
+        if installed and package not in self.allowed_maps:
+            self.allowed_maps |= {package}
+        return visit[1], nonce, installed
+
     async def _resident_guest_fade(self, source_visit: tuple[str, str, str], destination: str) -> None:
         scope = self.invite["character_id"].replace("-", "")
         await self.bridge.command("native-resident-guest-fade", scope, *source_visit[:2], destination, timeout=2)
@@ -8559,7 +8620,7 @@ class Client:
         aim_changed = aim_update is not None and aim_update != self.last_aim_sent
         flashlight_changed = flashlight_ready and native_flashlight.guest_edge(flashlight_update) != native_flashlight.guest_edge(
             self.last_flashlight_sent)
-        voting = self.map_package_vote
+        voting = self.map_package_vote()
         departure = self.departure_ready if active and self.departure_ready == self.departure_offer else None
         events = native_voice.client_events(self.last_game) if active else []
         resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
@@ -8680,16 +8741,7 @@ class Client:
                         self.departure_ready = None
                     self.expected_zone = reply["zone"]
                     self.zone_fade_from = reply.get("zone_fade_from")
-                    challenge = native_map_preflight.challenge(reply.get(native_map_preflight.CHALLENGE))
-                    if self.dynamic_maps and challenge and not self.needs_travel and not self.server_transitioning:
-                        nonce, package = challenge
-                        if not self.map_package_vote or self.map_package_vote[:2] != (epoch, nonce):
-                            installed = await native_map_preflight.register(self.bridge, package)
-                            if installed:
-                                self.allowed_maps |= {package}
-                            self.map_package_vote = (epoch, nonce, installed)
-                    else:
-                        self.map_package_vote = None
+                    self.update_map_package_check(native_map_preflight.challenge(reply.get(native_map_preflight.CHALLENGE)))
                     await self.sync_zone_loading(reply.get("loading_zone"))
                     # Send the latest edges after handoff without waiting for
                     # another idle iteration or blocking the input loop.
@@ -10241,6 +10293,7 @@ class Client:
                     cleanup.push_async_callback(view.close)
             cleanup.push_async_callback(self.cancel_stock_inventory)
             cleanup.push_async_callback(self.cancel_gameplay_snapshot)
+            cleanup.callback(self.update_map_package_check, None)
             cleanup.push_async_callback(stop_workers)
             cleanup.callback(self._cancel_gameplay_change_wakeup)
 
@@ -10299,6 +10352,7 @@ class Client:
             if self.transport.connected:
                 await self.refresh_gameplay(project=False, wait=False)
             else:
+                self.update_map_package_check(None)
                 await self.cancel_gameplay_snapshot()
             if self.stopping:
                 break

@@ -2573,11 +2573,19 @@ namespace silverfish::native_zone
         if (Unreal::IsInGameThreadRaw() && !scope.resident_guest_visit.empty()) clear_scope();
     }
 
+    std::string_view cooked_campaign_world_status(std::string_view package)
+    {
+        if (!world_path::package(package) || package == "/Game/Classes/Maps/MainMenu_P") return "missing";
+        if (!Unreal::IsInGameThreadRaw()) return "unavailable";
+        const auto result = map_package_status(RC::to_wstring(package));
+        if (result == "world") return result;
+        if (result == "missing" || result == "non-world" || result == "invalid-package") return "missing";
+        return "unavailable";
+    }
+
     bool cooked_campaign_world(std::string_view package)
     {
-        if (!Unreal::IsInGameThreadRaw() || !world_path::package(package) ||
-            package == "/Game/Classes/Maps/MainMenu_P") return false;
-        return map_package_status(RC::to_wstring(package)) == "world";
+        return cooked_campaign_world_status(package) == "world";
     }
 
     std::optional<std::string> creator_destination(std::string_view target)
