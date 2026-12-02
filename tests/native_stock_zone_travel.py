@@ -4523,7 +4523,10 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
     match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
     before = await message(shared / f"{prefix}-living.json", match)
     died = await stock_corpse_sample(fixture, action, key)
-    assert before["state"]["alive"] and not died["alive"] and before["state"]["actor"] == died["actor"], (before, died)
+    living = before["state"]
+    assert living["alive"] and living["capsule"] > 0 and not died["alive"] and living["actor"] == died["actor"], (before, died)
+    if not host and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+        assert living["trader_box"] > 0, before
     runtime.write_json(shared / f"{prefix}-dead.json", {**identity, "key": key, "state": died})
     if host:
         await message(shared / "a-stock-npc-corpse-dead.json", match, timeout=8)
@@ -4540,10 +4543,10 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
     runtime.write_json(shared / f"{prefix}-moved.json", {**identity, "key": key, "state": after})
     if host:
         await message(shared / "a-stock-npc-corpse-moved.json", match, timeout=10)
-    assert after["actor"] == died["actor"] and not after["alive"] and math.dist(after["root"], before["state"]["root"]) <= 12
+    assert after["actor"] == died["actor"] and not after["alive"] and math.dist(after["root"], living["root"]) <= 12
     assert after["capsule"] == 0 and after["trader_box"] in (-1, 0) and not after["trader_menu"], (before, died, after)
     runtime.write_json(shared / f"{prefix}-proof.json", {**identity, "key": key, "verified": True,
-                       "before": before["state"], "dead": died, "moved": after})
+                       "before": living, "dead": died, "moved": after})
 
 
 async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, fatal=False):
