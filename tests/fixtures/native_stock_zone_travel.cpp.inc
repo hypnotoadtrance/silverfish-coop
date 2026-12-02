@@ -2511,6 +2511,13 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
         enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"))
         pawn_name.remove_prefix(streamed_approach.size());
 #endif
+#if defined(SILVERFISH_PRIVATE_STOCK_DOOR) && defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+    constexpr std::string_view placed_stream = "placed-stream|";
+    if ((action == 10 || action == 11 || action == 187) && pawn_name.starts_with(placed_stream) &&
+        enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF") &&
+        enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_DOOR_PROOF"))
+        pawn_name.remove_prefix(placed_stream.size());
+#endif
     if (((action >= 2 && action <= 5) || action == 8 || action == 10 || action == 11 || action == 187 ||
           (action >= 198 && action <= 200) || (action >= dock_wall_host_retreat && action <= dock_wall_host_cross)) &&
         !pawn_name.starts_with("Player_FP_C "))

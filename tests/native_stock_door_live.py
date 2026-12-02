@@ -558,7 +558,7 @@ async def streamed_placed_crate(shared, controller, worker, identity, door, *, h
         run = crates.guest(shared, fixture, worker, identity, crate=crate, name=name)
         side = "a"
     await crates.run_optional(shared, identity, side, run, name=name, area=CROSSROADS)
-    adopted = await message(shared, "b-stock-streamed-placed-crate-outcome.json",
+    adopted = await message(shared / "b-stock-streamed-placed-crate-outcome.json",
                             lambda row: same_visit(row, identity), timeout=14)
     return crate if adopted["verified"] else None
 
