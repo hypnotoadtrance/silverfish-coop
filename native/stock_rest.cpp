@@ -6,6 +6,7 @@
 #include "host_travel.hpp"
 #include "resident_party_view.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -50,6 +51,8 @@ namespace
 
     constexpr auto owner = STR("SilverfishCoopNative");
     constexpr auto bed_class = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C");
+    constexpr auto alternate_class =
+        STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C");
     constexpr auto interaction_path = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C:SendInteractionToActor");
     constexpr auto bed_script_path = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C:ExecuteUbergraph_SavePoint_BP");
     constexpr auto sleep_path = STR("/Game/Classes/Actors/SavePoint_BP.SavePoint_BP_C:GoToSleep");
@@ -75,23 +78,21 @@ namespace
     {
         RC::StringViewType world;
         RC::StringViewType bed;
-        std::uint8_t faction;
-        std::int32_t minimum;
-        RC::StringViewType alternate{};
     };
 
+    // Stock scripted defaults and saves that store only the short level name.
     constexpr std::array<Profile, 11> profiles{{
-        {STR("/Game/Classes/Maps/Maps_OverWorld/City_01_P.City_01_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/DeadBridge_P.DeadBridge_P"), STR("SavePoint_BP_C_1"), 4, 300, STR("LevelExit_Spawn_BP_C_4")},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/DeadEnd_01_P.DeadEnd_01_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/Lake_01_P.Lake_01_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"), STR("SavePoint_BP_C_3"), 8, -90, STR("LevelExit_Spawn_BP_C_1")},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P.RuinFeilds_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/SouthEast_Road_P.SouthEast_Road_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_OverWorld/StoneMaze_P.StoneMaze_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_SafeZones/ArtifactForge_P.ArtifactForge_P"), STR("SavePoint_BP_C_1"), 0, 300},
-        {STR("/Game/Classes/Maps/Maps_SafeZones/Borough.Borough"), STR("SavePoint_BP_C_1"), 2, 0, STR("LevelExit_Spawn_BP_C_1")},
-        {STR("/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P.Shop_ScavBar_P"), STR("SavePoint_BP_C_1"), 0, 300},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/City_01_P.City_01_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/DeadBridge_P.DeadBridge_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/DeadEnd_01_P.DeadEnd_01_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/Lake_01_P.Lake_01_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"), STR("SavePoint_BP_C_3")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P.RuinFeilds_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/SouthEast_Road_P.SouthEast_Road_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_OverWorld/StoneMaze_P.StoneMaze_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_SafeZones/ArtifactForge_P.ArtifactForge_P"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_SafeZones/Borough.Borough"), STR("SavePoint_BP_C_1")},
+        {STR("/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P.Shop_ScavBar_P"), STR("SavePoint_BP_C_1")},
     }};
 
     struct Authorization
@@ -113,9 +114,7 @@ namespace
     {
         std::uint64_t generation{};
         bool host{};
-        const Profile* profile{};
         Unreal::FWeakObjectPtr pawn;
-        Unreal::FWeakObjectPtr bed;
         Unreal::FWeakObjectPtr controller;
         Unreal::FWeakObjectPtr player;
         Unreal::FWeakObjectPtr world;
@@ -129,6 +128,8 @@ namespace
         Unreal::UFunction* interaction{};
         Unreal::UFunction* sleep{};
         Unreal::UFunction* bed_script{};
+        Unreal::UFunction* fixture_menu_mode{};
+        Unreal::UFunction* fixture_gameplay_mode{};
         Unreal::FObjectProperty* interaction_player{};
         std::uint64_t guest_denials{};
         std::string_view status{"unbound"};
@@ -148,8 +149,6 @@ namespace
         Unreal::FWeakObjectPtr save;
         Unreal::UFunction* sleep{};
         Unreal::FIntProperty* hours{};
-        Unreal::UFunction* fixture_menu_mode{};
-        Unreal::UFunction* fixture_gameplay_mode{};
         bool pending{};
         Clock::time_point request_expires{};
         std::int32_t selection{};
@@ -240,9 +239,9 @@ namespace
         return players.Num() == 1 && entry->GetObjectPropertyValue(players.GetRawPtr()) == player;
     }
 
-    RC::StringType placed_path(const Profile& profile, RC::StringViewType name)
+    RC::StringType placed_path(RC::StringViewType world, RC::StringViewType name)
     {
-        RC::StringType path{profile.world};
+        RC::StringType path{world};
         path += STR(":PersistentLevel.");
         path += name;
         return path;
@@ -320,17 +319,6 @@ namespace
             !is_live(instance) || instance->GetClassPrivate() != instance_type ||
             !is_live(player) || !player->IsA(local_type)) return false;
 
-        const auto path = world->GetPathName();
-        const auto profile = std::ranges::find(profiles, RC::StringViewType{path}, &Profile::world);
-        if (profile != profiles.end())
-        {
-            auto* bed = find<Unreal::UObject>(placed_path(*profile, profile->bed).c_str());
-            if (is_live(bed) && bed->GetClassPrivate() == rest_type)
-            {
-                next.profile = &*profile;
-                next.bed = bed;
-            }
-        }
         next.world = world;
         next.controller = controller;
         next.player = player;
@@ -356,21 +344,53 @@ namespace
         return true;
     }
 
-    bool exact_bed_profile(Unreal::UObject* bed, const Profile& profile, Unreal::UObject* world)
+    bool named_object(RC::StringViewType name)
     {
+        return !name.empty() && name.size() <= 96 && std::ranges::all_of(name, [](auto c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        });
+    }
+
+    std::optional<RC::StringViewType> saved_bed_name(RC::StringViewType bed, RC::StringViewType level)
+    {
+        const auto split = bed.find(STR('-'));
+        if (bed.size() > 160 || split == bed.npos || split + 1 >= bed.size() || !bed.ends_with(STR('-')) ||
+            bed.substr(split + 1, bed.size() - split - 2) != level || !named_object(bed.substr(0, split))) return {};
+        return bed.substr(0, split);
+    }
+
+    bool persistent_actor(Unreal::UObject* actor, Unreal::UObject* world)
+    {
+        return actor_in_world(actor, world) && actor->HasAnyFlags(Unreal::RF_WasLoaded) &&
+            static_cast<Unreal::AActor*>(actor)->GetLevel() == object_field(world, STR("PersistentLevel")) &&
+            named_object(actor->GetName());
+    }
+
+    struct BedSettings
+    {
+        std::uint8_t faction;
+        std::int32_t minimum;
+        Unreal::UObject* alternate;
+    };
+
+    std::optional<BedSettings> bed_settings(Unreal::UObject* bed, Unreal::UObject* world)
+    {
+        auto* base = find<Unreal::UClass>(bed_class);
+        if (!base || !is_live(bed) || !bed->IsA(base) || !persistent_actor(bed, world)) return {};
+        for (const auto* path : {interaction_path, sleep_path, bed_script_path})
+        {
+            auto* function = find<Unreal::UFunction>(path);
+            if (!function || bed->GetFunctionByNameInChain(function->GetFName()) != function) return {};
+        }
         auto* faction = field<Unreal::FByteProperty>(bed, STR("Faction"));
         auto* minimum = field<Unreal::FIntProperty>(bed, STR("MinSafeRep"));
         auto* arrow = object_field(bed, STR("Arrow"));
         auto* alternate = object_field(bed, STR("Safe_AltSpawn"));
-        if (!faction || faction->GetPropertyValueInContainer(bed) != profile.faction ||
-            !minimum || minimum->GetPropertyValueInContainer(bed) != profile.minimum ||
-            !is_live(arrow) || arrow->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.ArrowComponent")))
-            return false;
-        if (profile.alternate.empty()) return !alternate;
-        return is_live(alternate) && alternate == find<Unreal::UObject>(placed_path(profile, profile.alternate).c_str()) &&
-               alternate->GetClassPrivate() ==
-                   find<Unreal::UClass>(STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C")) &&
-               authority(alternate, world);
+        if (!faction || !minimum || !is_live(arrow) || arrow->GetOuterPrivate() != bed ||
+            arrow->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.ArrowComponent")) ||
+            (alternate && (!is_live(alternate) || alternate->GetClassPrivate() != find<Unreal::UClass>(alternate_class) ||
+                           !persistent_actor(alternate, world)))) return {};
+        return BedSettings{faction->GetPropertyValueInContainer(bed), minimum->GetPropertyValueInContainer(bed), alternate};
     }
 
     bool qualified_guest(Unreal::UObject* pawn)
@@ -427,23 +447,26 @@ namespace
 
     bool configure(Unreal::UObject* pawn, Unreal::UObject* bed)
     {
-        if (!configure_guard(pawn, true) || !guard.profile || guard.bed.Get() != bed || !guarded_bed(bed)) return false;
+        if (!configure_guard(pawn, true) || !guarded_bed(bed)) return false;
         const auto epoch = generation.load(std::memory_order_acquire);
+        const auto now = Clock::now();
         if (scope.generation == epoch && scope.pawn.Get() == pawn && scope.bed.Get() == bed)
         {
             if (!live_scope(scope)) return false;
-            scope.expires = Clock::now() + scope_lease;
+            scope.expires = now + scope_lease;
             return true;
         }
 
+        if ((scope.pending && now < scope.request_expires) ||
+            (resident.active && !resident.active->result && now < resident.active->expires)) return false;
         auto* world = guard.world.Get();
         auto* instance = guard.instance.Get();
         auto* save = object_field(instance, STR("SaveSlot_Ref"));
         if (!is_live(save) || save->GetClassPrivate() != find<Unreal::UClass>(save_class) ||
-            !exact_bed_profile(bed, *guard.profile, world)) return false;
+            !bed_settings(bed, world)) return false;
         Scope next;
         next.pawn = guard.pawn;
-        next.bed = guard.bed;
+        next.bed = bed;
         next.world = guard.world;
         next.controller = guard.controller;
         next.player = guard.player;
@@ -457,7 +480,7 @@ namespace
             !live_scope(next)) return false;
 
         next.generation = epoch;
-        next.expires = Clock::now() + scope_lease;
+        next.expires = now + scope_lease;
         next.status = "armed";
         scope = next;
         return true;
@@ -481,10 +504,10 @@ namespace
             iteration.OriginalFunctionCallPrevented()) return;
         const auto epoch = generation.load(std::memory_order_acquire);
         if (guard.generation != epoch || !function) return;
-        if (scope.generation == epoch && scope.controller.Get() == context &&
-            (function == scope.fixture_menu_mode || function == scope.fixture_gameplay_mode))
+        if (guard.controller.Get() == context &&
+            (function == guard.fixture_menu_mode || function == guard.fixture_gameplay_mode))
         {
-            if (live_scope(scope)) iteration.PreventOriginalFunctionCall();
+            if (live_guard(guard)) iteration.PreventOriginalFunctionCall();
             return;
         }
         if ((function != guard.interaction && function != guard.sleep) || !live_guard(guard) || !guarded_bed(context)) return;
@@ -503,6 +526,12 @@ namespace
                     ++guard.guest_denials;
                 }
             }
+            else if (guard.host && instigator == guard.pawn.Get() && !resident.save_scope.empty() &&
+                     !configure(instigator, context))
+            {
+                iteration.PreventOriginalFunctionCall();
+                if (iteration.OriginalFunctionCallPrevented()) guard.status = "unsupported_stock_rest_veto";
+            }
             return;
         }
 
@@ -517,13 +546,14 @@ namespace
             ++guard.guest_denials;
             return;
         }
-        if (!guard.profile || scope.bed.Get() != context)
+        if (scope.bed.Get() != context)
         {
             guard.status = "unsupported_stock_rest_veto";
             return;
         }
         auto* caller = frame ? frame->PreviousFrame() : nullptr;
-        const bool insomnia = guard.profile->faction == 0 && caller &&
+        auto* faction = field<Unreal::FByteProperty>(context, STR("Faction"));
+        const bool insomnia = faction && faction->GetPropertyValueInContainer(context) == 0 && caller &&
             caller->Object() == context && caller->Node() == guard.bed_script;
         auto* screen = !insomnia && frame ? qualified_screen(*frame, context) : nullptr;
         if (scope.generation != epoch || (!screen && !insomnia) || !live_scope(scope) || owner_pawn != scope.pawn.Get())
@@ -589,16 +619,22 @@ namespace
     }
 
 
-    bool current_ordinary_host(const host_resume::OrdinaryObservation& host)
+    bool ordinary_rest_guard(const host_resume::OrdinaryObservation& host)
     {
         if (!Unreal::IsInGameThreadRaw() || !host_resume::ordinary_active() || host.phase != session::Phase::hosting ||
             !host.connection || host.connection->pawns.empty() || host.scope.empty() || host.scope != resident.save_scope ||
-            !bound() || !guard.host || !live_guard(guard)) return false;
+            !guard.host || guard.generation != generation.load(std::memory_order_acquire) ||
+            !live_guard(guard)) return false;
         const auto& connection = *host.connection;
         const auto& pawn = connection.pawns.front();
-        return !connection.server_connection && connection.world == scope.world.Get() &&
-            connection.controller == scope.controller.Get() && connection.driver == scope.driver.Get() &&
-            connection.map == host.map && pawn.actor == scope.pawn.Get() && pawn.save == scope.save.Get();
+        return !connection.server_connection && connection.world == guard.world.Get() &&
+            connection.controller == guard.controller.Get() && connection.driver == guard.driver.Get() &&
+            connection.map == host.map && pawn.actor == guard.pawn.Get() && pawn.save == resident.save.Get();
+    }
+
+    bool current_ordinary_host(const host_resume::OrdinaryObservation& host)
+    {
+        return ordinary_rest_guard(host) && bound() && scope.save.Get() == resident.save.Get();
     }
 
     template <typename T>
@@ -739,11 +775,11 @@ namespace
         return points->GetPropertyValueInContainer(args.data());
     }
 
-    std::optional<int> reputation(Unreal::UObject* instance, Unreal::UObject* bed, const Profile& profile)
+    std::optional<int> reputation(Unreal::UObject* instance, Unreal::UObject* bed, const BedSettings& settings)
     {
-        if (!profile.faction) return 0;
+        if (!settings.faction) return 0;
         auto* authored = field<Unreal::FByteProperty>(bed, STR("Faction"));
-        return authored ? faction_reputation(instance, profile.faction, authored) : std::nullopt;
+        return authored ? faction_reputation(instance, settings.faction, authored) : std::nullopt;
     }
 
     std::optional<bool> insomnia_effect(Unreal::UObject* instance)
@@ -773,21 +809,20 @@ namespace
         auto* world = scope.world.Get();
         auto* instance = scope.instance.Get();
         auto* pawn = scope.pawn.Get();
-        const auto& profile = *guard.profile;
         rest::Rest report;
         report.actor = RC::to_utf8_string(bed->GetFullName());
         if (requested != report.actor) return refused("native_rest_actor_unqualified");
-        if (!exact_bed_profile(bed, profile, world) ||
-            !owned_component(object_field(bed, STR("Arrow")), bed, STR("/Script/Engine.ArrowComponent")))
-            return refused("native_rest_stock_bed_changed");
+        const auto settings = bed_settings(bed, world);
+        if (!settings) return refused("native_rest_stock_bed_changed");
 
         const auto level = world->GetName();
         const auto identifier = bed->GetName() + STR("-") + level + STR("-");
-        if (!verify_stock_bed_id(bed, identifier) || !current_ordinary_host(host))
+        if (!saved_bed_name(identifier, level) || !verify_stock_bed_id(bed, identifier) ||
+            !current_ordinary_host(host))
             return refused("native_rest_stock_bed_id_changed");
         if (!measure_reach(pawn, bed, report)) return refused("native_rest_stock_interaction_range_unavailable");
         if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
-        const auto points = reputation(instance, bed, profile);
+        const auto points = reputation(instance, bed, *settings);
         if (!points) return refused("native_rest_reputation_unavailable");
         if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
         const auto effect = insomnia_effect(instance);
@@ -801,8 +836,8 @@ namespace
         report.points = *points;
         report.insomnia = *effect;
         if (report.distance > report.range) report.reason = "out_of_range";
-        else if (profile.faction && *points < profile.minimum) report.reason = "reputation_too_low";
-        else if (!profile.faction && *effect) report.reason = "insomnia_requires_stock_sleep_selection";
+        else if (settings->faction && *points < settings->minimum) report.reason = "reputation_too_low";
+        else if (!settings->faction && *effect) report.reason = "insomnia_requires_stock_sleep_selection";
         report.eligible = report.reason.empty();
         return {rest::Outcome::inspected, {}, std::move(report)};
     }
@@ -878,17 +913,26 @@ namespace
         auto* instance = scope.instance.Get();
         auto* bed = scope.bed.Get();
         auto* save = scope.save.Get();
-        auto* day = find<Unreal::UObject>(placed_path(*guard.profile, STR("DayCycle_SunControler_BP_C_0")).c_str());
         auto* day_type = find<Unreal::UClass>(day_class);
+        if (!day_type || !silverfish::native_zone::cooked_campaign_world(host.map))
+            return refused("native_rest_stock_world_unavailable");
+        std::vector<Unreal::AActor*> days;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, day_type, days);
+        Unreal::UObject* day{};
+        for (auto* actor : days)
+        {
+            if (!is_live(actor) || actor->GetClassPrivate() != day_type || !persistent_actor(actor, world) ||
+                object_field(actor, STR("Game Instance")) != instance) continue;
+            if (day) return refused("native_rest_stock_day_cycle_ambiguous");
+            day = actor;
+        }
         auto* ready = field<Unreal::FBoolProperty>(day, STR("Ready"));
         auto* step = field<Unreal::FDoubleProperty>(day, STR("StaticTimeStep"));
         auto* signal = day ? day->GetFunctionByNameInChain(Unreal::FName{STR("Send_PowerSignal"), Unreal::FNAME_Find}) : nullptr;
         auto* powered = field<Unreal::FBoolProperty>(signal, STR("Powered"));
         auto* instigator = field<Unreal::FObjectProperty>(signal, STR("Instigator"));
-        if (!day_type || !is_live(day) || day->GetClassPrivate() != day_type || !authority(day, world) ||
-            static_cast<Unreal::AActor*>(day)->GetLevel() != object_field(world, STR("PersistentLevel")) ||
-            !ready || !ready->GetPropertyValueInContainer(day) || !step ||
-            !std::isfinite(step->GetPropertyValueInContainer(day)) || object_field(day, STR("Game Instance")) != instance ||
+        if (!authority(day, world) || !ready || !ready->GetPropertyValueInContainer(day) || !step ||
+            !std::isfinite(step->GetPropertyValueInContainer(day)) ||
             !script(signal, day_type, 2, 16) || !is_input(powered, 0) || !is_input(instigator, 8) ||
             instigator->GetPropertyClass().Get() != find<Unreal::UClass>(STR("/Script/Engine.Actor")))
             return refused("native_rest_stock_day_cycle_unavailable");
@@ -903,7 +947,7 @@ namespace
         const std::array names{STR("RespawnLevel"), STR("Bed"), STR("Entrance")};
         std::array<Unreal::FStrProperty*, names.size()> routes{};
         std::array<Unreal::FString, names.size()> previous{};
-        const auto level = RC::to_wstring(report.level);
+        const auto level = RC::to_wstring(host.map);
         const auto id = RC::to_wstring(report.bed);
         const std::array desired{Unreal::FString{level}, Unreal::FString{id}, Unreal::FString{id}};
         for (std::size_t index = 0; index < routes.size(); ++index)
@@ -993,8 +1037,7 @@ namespace
             const auto pawn = lua.get_integer();
             const auto bed = lua.get_integer();
             auto* local = pawn > 0 ? legacy_pawn(static_cast<Address>(pawn)) : nullptr;
-            accepted = local && bed > 0 && configure_guard(local, true) &&
-                address(guard.bed.Get()) == static_cast<Address>(bed) && configure(local, guard.bed.Get());
+            accepted = local && bed > 0 && configure(local, legacy_pawn(static_cast<Address>(bed)));
         }
         lua.set_bool(accepted);
         return 1;
@@ -1060,18 +1103,18 @@ namespace
 
     bool set_fixture_menu_guard(bool arm)
     {
-        scope.fixture_menu_mode = scope.fixture_gameplay_mode = nullptr;
+        guard.fixture_menu_mode = guard.fixture_gameplay_mode = nullptr;
         if (!arm) return true;
-        if (!bound() || Clock::now() >= scope.expires) return false;
+        if (guard.generation != generation.load(std::memory_order_acquire) || !live_guard(guard)) return false;
 
         auto* menu = find<Unreal::UFunction>(menu_mode);
         auto* game = find<Unreal::UFunction>(gameplay_mode);
-        auto* type = scope.controller.Get()->GetClassPrivate();
+        auto* type = guard.controller.Get()->GetClassPrivate();
         if (!menu || !game || menu->GetOuterPrivate() != type || game->GetOuterPrivate() != type ||
             menu->GetReturnProperty() || game->GetReturnProperty() ||
             menu->GetNumParms() != 0 || game->GetNumParms() != 1) return false;
-        scope.fixture_menu_mode = menu;
-        scope.fixture_gameplay_mode = game;
+        guard.fixture_menu_mode = menu;
+        guard.fixture_gameplay_mode = game;
         return true;
     }
 
@@ -1080,9 +1123,8 @@ namespace
         if (!Unreal::IsInGameThreadRaw() || !installed.load(std::memory_order_acquire) || !world || !pawn || !bed ||
             resident.save_scope.empty() || !guard.host) return false;
         const auto epoch = generation.load(std::memory_order_acquire);
-        return guard.generation == epoch && scope.generation == epoch &&
-            guard.world.Get() == world && guard.pawn.Get() == pawn && guard.bed.Get() == bed &&
-            scope.world.Get() == world && scope.pawn.Get() == pawn && scope.bed.Get() == bed;
+        return guard.generation == epoch && guard.world.Get() == world && guard.pawn.Get() == pawn &&
+            live_guard(guard) && guarded_bed(bed);
     }
 
     int lua_test_menu_guard(const Lua& lua)
@@ -1133,7 +1175,7 @@ namespace silverfish::native_stock_rest
             idle();
             return;
         }
-        if (host && guard.profile) configure(local.actor, guard.bed.Get());
+        if (host && scope.bed.Get()) configure(local.actor, scope.bed.Get());
         if (resident.save_scope.empty()) resident.save_scope = save_scope;
         resident.save = save;
     }
@@ -1156,7 +1198,7 @@ namespace silverfish::native_stock_rest
         if (!ordinary_host_rest_scope(world, pawn, bed) || !host_resume::ordinary_active() ||
             native_save_scope::selected_id() != resident.save_scope) return {};
         const auto now = Clock::now();
-        return HostSelectionStatus{bound() && live_guard(guard), now < scope.expires, scope.pending,
+        return HostSelectionStatus{bound() && scope.bed.Get() == bed, now < scope.expires, scope.pending,
             scope.pending && now < scope.request_expires, scope.insomnia, scope.selection, scope.status, guard.status};
     }
 
@@ -1165,7 +1207,8 @@ namespace silverfish::native_stock_rest
     {
         if (!ordinary_host_rest_scope(world, pawn, bed)) return false;
         if (arm && (!env("SILVERFISH_COOP_HEADLESS") || !env("SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF") ||
-                    !host_resume::ordinary_active() || native_save_scope::selected_id() != resident.save_scope)) return false;
+                    !host_resume::ordinary_active() || native_save_scope::selected_id() != resident.save_scope ||
+                    !bed_settings(bed, world))) return false;
         return set_fixture_menu_guard(arm);
     }
 
@@ -1191,7 +1234,20 @@ namespace silverfish::native_stock_rest
 
     Result inspect_ordinary(const host_resume::OrdinaryObservation& host, std::string_view actor)
     {
-        try { return inspect(host, actor); }
+        try
+        {
+            if (!ordinary_rest_guard(host) || actor.empty() || actor.size() > 512)
+                return refused("native_rest_host_unavailable");
+            if (!scope.bed.Get() || RC::to_utf8_string(scope.bed.Get()->GetFullName()) != actor)
+            {
+                const auto split = actor.find(' ');
+                auto* bed = split == actor.npos ? nullptr : silverfish::native_zone::find_level_actor(
+                    host.connection->world, actor.substr(split + 1));
+                if (!bed || RC::to_utf8_string(bed->GetFullName()) != actor || !configure(guard.pawn.Get(), bed))
+                    return refused("native_rest_actor_unqualified");
+            }
+            return inspect(host, actor);
+        }
         catch (const std::exception&) { return refused("native_rest_stock_inspection_failed"); }
     }
 
@@ -1405,22 +1461,33 @@ namespace
         const auto level = bounded_text(stored_level);
         const auto bed_id = bounded_text(stored_bed);
         if (!level || !bed_id) return {};
-        if (level->empty() || (bed_id->empty() && (*level == observatory_level || *level == observatory_package)))
+        if (bed_id->empty() && (level->empty() || *level == observatory_level || *level == observatory_package))
         {
             if (diagnostic) *diagnostic = {};
             return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(observatory_package), {}};
         }
 
-        const auto profile = std::ranges::find_if(profiles, [&](const Profile& candidate) {
-            return *level == profile_level(candidate) || *level == profile_package(candidate);
-        });
-        if (profile == profiles.end() || *bed_id != recovery_bed_id(*profile))
+        RC::StringViewType package;
+        if (silverfish::world_path::package(*level))
+        {
+            const auto world = level->substr(level->rfind(STR('/')) + 1);
+            if (saved_bed_name(*bed_id, world) && silverfish::native_zone::cooked_campaign_world(RC::to_utf8_string(*level)))
+                package = *level;
+        }
+        else
+        {
+            const auto profile = std::ranges::find_if(profiles,
+                [&](const Profile& candidate) { return *level == profile_level(candidate); });
+            if (profile != profiles.end() && *bed_id == recovery_bed_id(*profile))
+                package = profile_package(*profile);
+        }
+        if (package.empty())
         {
             if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
             return {};
         }
         if (diagnostic) *diagnostic = {};
-        return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(profile_package(*profile)),
+        return rest::SavedRestRoute{std::string{source}, RC::to_utf8_string(package),
             RC::to_utf8_string(*bed_id)};
     }
 
@@ -1470,13 +1537,14 @@ namespace
         return profile == profiles.end() ? nullptr : &*profile;
     }
 
-    Unreal::UObject* recovery_actor(Unreal::UWorld* world, const Profile& profile, RC::StringViewType name,
-                                   const Unreal::TCHAR* type_name)
+    Unreal::UObject* recovery_bed(Unreal::UWorld* world, RC::StringViewType id)
     {
-        auto* actor = find<Unreal::UObject>(placed_path(profile, name).c_str());
-        return is_live(actor) && actor->GetClassPrivate() == find<Unreal::UClass>(type_name) &&
-            actor->HasAnyFlags(Unreal::RF_WasLoaded) && actor_in_world(actor, world) &&
-            static_cast<Unreal::AActor*>(actor)->GetLevel() == object_field(world, STR("PersistentLevel")) ? actor : nullptr;
+        if (!is_live(world)) return nullptr;
+        const auto level = world->GetName();
+        const auto name = saved_bed_name(id, level);
+        if (!name) return nullptr;
+        auto* bed = find<Unreal::UObject>(placed_path(world->GetPathName(), *name).c_str());
+        return bed_settings(bed, world) ? bed : nullptr;
     }
 
     Vector recovery_position(Unreal::AActor* actor)
@@ -1501,20 +1569,21 @@ namespace
     std::optional<rest::RecoveryAnchor> recovery_anchor(Unreal::UWorld* world, std::string_view map, std::string_view placement,
         std::string_view id, rest::RecoveryRules rules, silverfish::native_host_travel::StockMarker* target = nullptr)
     {
-        const auto* profile = recovery_profile(world);
-        if (!profile || session::world_package(world) != map) return {};
+        if (!is_live(world) || session::world_package(world) != map) return {};
         rest::RecoveryAnchor anchor{std::string{map}, std::string{id}, {}, std::string{placement}, {}, {}, rules};
         Unreal::UObject* marker{};
         if (placement == "player_start")
         {
             if (RC::to_wstring(map) != observatory_package || !id.empty()) return {};
-            marker = recovery_actor(world, *profile, STR("PlayerStart_4"), STR("/Script/Engine.PlayerStart"));
+            marker = find<Unreal::UObject>(placed_path(world->GetPathName(), STR("PlayerStart_4")).c_str());
+            if (!is_live(marker) || marker->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.PlayerStart")) ||
+                !persistent_actor(marker, world)) return {};
         }
         else
         {
-            const auto expected = recovery_bed_id(*profile);
-            auto* bed = recovery_actor(world, *profile, profile->bed, bed_class);
-            if (!bed || RC::to_wstring(id) != expected) return {};
+            const auto expected = RC::to_wstring(id);
+            auto* bed = recovery_bed(world, expected);
+            if (!bed || !verify_stock_bed_id(bed, expected)) return {};
             if (placement == "arrow")
             {
                 auto* arrow = object_field(bed, STR("Arrow"));
@@ -1533,10 +1602,9 @@ namespace
                 if (target) *target = {bed_ref, arrow_ref, anchor.position, anchor.rotation, anchor.actor, placement};
                 return anchor;
             }
-            if (placement != "alternate" || profile->alternate.empty()) return {};
-            marker = recovery_actor(world, *profile, profile->alternate,
-                STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C"));
-            if (!marker || object_field(bed, STR("Safe_AltSpawn")) != marker || !authority(marker, world)) return {};
+            if (placement != "alternate") return {};
+            marker = object_field(bed, STR("Safe_AltSpawn"));
+            if (!authority(marker, world)) return {};
         }
         if (!marker) return {};
         anchor.actor = RC::to_utf8_string(marker->GetFullName());
@@ -1554,15 +1622,20 @@ namespace
     {
         if (diagnostic) *diagnostic = "party_recovery_stock_rest_marker_unavailable";
         auto* world = roster.world;
-        const auto* profile = recovery_profile(world);
-        auto* bed = profile ? recovery_actor(world, *profile, profile->bed, bed_class) : nullptr;
-        if (!bed || !authority(bed, world) || !exact_bed_profile(bed, *profile, world)) return {};
-        const auto expected_id = recovery_bed_id(*profile);
-        if ((!id.empty() && expected_id != RC::to_wstring(id)) || !verify_stock_bed_id(bed, expected_id)) return {};
+        auto expected_id = RC::to_wstring(id);
+        if (id.empty())
+        {
+            const auto* profile = recovery_profile(world);
+            if (!profile) return {};
+            expected_id = recovery_bed_id(*profile);
+        }
+        auto* bed = recovery_bed(world, expected_id);
+        const auto settings = bed_settings(bed, world);
+        if (!settings || !authority(bed, world)) return {};
         auto* instance = object_field(world, STR("OwningGameInstance"));
-        const auto points = reputation(instance, bed, *profile);
+        const auto points = reputation(instance, bed, *settings);
         if (!points || !recovery_listen_seat(roster, canonical)) return {};
-        auto anchor = recovery_anchor(world, roster.map, *points < profile->minimum && profile->faction ? "alternate" : "arrow",
+        auto anchor = recovery_anchor(world, roster.map, *points < settings->minimum && settings->faction ? "alternate" : "arrow",
             RC::to_utf8_string(expected_id), rules, target);
         if (anchor && diagnostic) *diagnostic = {};
         return anchor;

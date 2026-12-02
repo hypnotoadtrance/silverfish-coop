@@ -8,7 +8,7 @@ import time
 import uuid
 from math import cos, pi, radians, sin
 
-from . import native_dream, native_inventory_wipe, native_resident_party, party
+from . import native_blue, native_dream, native_inventory_wipe, native_resident_party, party
 from .native_gold import valid_guid
 
 
@@ -227,7 +227,7 @@ class TravelRoute:
     @classmethod
     def parse(cls, fields, rules):
         if (type(fields) is not list or len(fields) != 7 or any(not isinstance(value, str) or "|" in value for value in fields)
-                or not fields[0].startswith("/Game/") or not 1 <= len(fields[1]) <= 160 or len(fields[0]) > 300
+                or not native_blue.valid_rest(fields[0], fields[0], "" if fields[1] == "-" else fields[1])
                 or fields[1] == "-" and fields[2] != "1" or fields[1] != "-" and fields[2] != "0"
                 or fields[3:6] != [str(int(rules.keep_slots is not None)),
                                    str(int(rules.drop_bone_pile)), str(int(rules.lose_slot_per_death))]
@@ -508,8 +508,12 @@ class HostWipe:
             inspected = await self.command(bridge, visit, "host", host_pawn, identifier, "inspect")
             rules = inspected.rules if isinstance(inspected, TravelRoute) else inspected
             if isinstance(inspected, TravelRoute):
-                if inspected.destination == visit[0] or inspected.destination not in host.allowed_maps:
+                if inspected.destination == visit[0]:
                     raise party.RuleError("native_wipe_invalid_travel_route")
+                if inspected.destination not in host.allowed_maps:
+                    refusal = await host.qualify_discovered_destination(bridge, inspected.destination, host.roles())
+                    if refusal:
+                        raise party.RuleError(refusal["error"])
                 self.travel = WipeTravel(inspected)
             self.draft = Draft(identifier, visit, host.zone_epoch, members, rules)
         draft = self.draft

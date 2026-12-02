@@ -1993,6 +1993,22 @@ class Host:
             with contextlib.suppress(OSError):
                 self.control.event("native_departure_reports_checked", epoch=epoch, kind=kind, awaiting=len(pending))
 
+    async def qualify_discovered_destination(self, bridge: Bridge, destination: str, roles: dict[str, str]) -> dict | None:
+        if not await native_map_preflight.register(bridge, destination):
+            return {"ok": False, "error": "destination_package_unavailable"}
+        preflight = native_map_preflight.Preflight(destination, self.zone_epoch, set(roles.values()) - {"host"})
+        self.map_preflight = preflight
+        try:
+            if not await preflight.wait():
+                return {"ok": False, "error": "guest_destination_package_unavailable",
+                        "characters": sorted(preflight.missing | preflight.pending)}
+        finally:
+            self.map_preflight = None
+        if self.stopping or self.roles() != roles or self.zone_epoch != preflight.epoch:
+            return {"ok": False, "error": "travel_source_changed"}
+        self.allowed_maps |= {destination}
+        return None
+
     async def travel_authored(self, bridge: Bridge, transport, route: AuthoredRoute,
                               *, exit_crossing: int | None = None) -> dict:
         resident_travel = self.resident_native_host
@@ -2014,19 +2030,8 @@ class Host:
                     or (not route.discovered and route not in AUTHORED_ROUTES)):
                 return {"ok": False, "error": "authored_route_unavailable"}
         if route.discovered and route.destination not in AUTHORED_MAPS | EXPANDED_MAPS:
-            if not await native_map_preflight.register(bridge, route.destination):
-                return {"ok": False, "error": "destination_package_unavailable"}
-            preflight = native_map_preflight.Preflight(route.destination, self.zone_epoch, set(roles.values()) - {"host"})
-            self.map_preflight = preflight
-            try:
-                if not await preflight.wait():
-                    return {"ok": False, "error": "guest_destination_package_unavailable",
-                            "characters": sorted(preflight.missing | preflight.pending)}
-            finally:
-                self.map_preflight = None
-            if self.stopping or self.roles() != roles or self.zone_epoch != preflight.epoch:
-                return {"ok": False, "error": "travel_source_changed"}
-            self.allowed_maps |= {route.destination}
+            if refusal := await self.qualify_discovered_destination(bridge, route.destination, roles):
+                return refusal
         regroup_crossing = exit_crossing if route.kind == "overlap" else None
         if refusal := self.travel_refusal(route.destination, roles, exit_crossing=regroup_crossing):
             return refusal
@@ -2185,7 +2190,11 @@ class Host:
             self.last_game = snapshot
             self.last_seen = time.monotonic()
             destination = route["destination"]
-            if refusal := self.travel_refusal(destination, self.roles(), staying=destination == request.source):
+            roles = self.roles()
+            if self.resident_native_host and destination not in self.allowed_maps:
+                if refusal := await self.qualify_discovered_destination(bridge, destination, roles):
+                    return refusal
+            if refusal := self.travel_refusal(destination, roles, staying=destination == request.source):
                 return refusal
             if self.resident_native_host and destination == request.source:
                 preview = resident_transport.Travel("blue", request.guid, request.source, destination, "Bed", route["bed"])
@@ -2205,8 +2214,7 @@ class Host:
     async def resume_blue(self, bridge: Bridge, transport, *, recovery: bool) -> dict:
         pending = native_blue.ledger(self.party)["pending"]
         try:
-            if (not pending or self.last_game.get("map") != pending["source"] or not self.native_zones
-                    or pending["destination"] not in self.allowed_maps):
+            if not pending or self.last_game.get("map") != pending["source"] or not self.native_zones:
                 raise RuntimeError("Cannot recover Blue Cube travel from the current campaign map")
             if self.resident_native_host:
                 try:
@@ -2215,6 +2223,11 @@ class Host:
                     return {"ok": False, "error": str(error), "pending": True}
                 if (route["destination"], route["bed"]) != (pending["destination"], pending["bed"]):
                     return {"ok": False, "error": "scripted_travel_rest_route_changed", "pending": True}
+                if pending["destination"] not in self.allowed_maps:
+                    if refusal := await self.qualify_discovered_destination(bridge, pending["destination"], self.roles()):
+                        return {**refusal, "pending": True}
+            if pending["destination"] not in self.allowed_maps:
+                raise RuntimeError("Cannot recover Blue Cube travel to an unavailable campaign map")
                 self.last_game, self.last_seen = snapshot, time.monotonic()
             try:
                 snapshot, item = await self.checked_cube(bridge, "blue", "debit", pending["guid"])
@@ -2565,7 +2578,11 @@ class Host:
                 return {"ok": False, "error": "stardust_continuation_unavailable"}
             self.last_game = snapshot
             self.last_seen = time.monotonic()
-            if refusal := self.travel_refusal(destination, self.roles()):
+            roles = self.roles()
+            if self.resident_native_host and route["return_map"] not in self.allowed_maps:
+                if refusal := await self.qualify_discovered_destination(bridge, route["return_map"], roles):
+                    return refusal
+            if refusal := self.travel_refusal(destination, roles):
                 return refusal
             proposed = native_dream.begin(self.party, request.guid, item["quantity"], item["payload"],
                                           route["return_map"], route["return_bed"], source=source, kind=kind,
@@ -2699,6 +2716,9 @@ class Host:
         if not wiped and not requested and not native_dream.return_due(self.party, now):
             return
         roles = self.roles()
+        if self.resident_native_host and trip["return_map"] not in self.allowed_maps:
+            if refusal := await self.qualify_discovered_destination(bridge, trip["return_map"], roles):
+                return refusal
         refusal = None if wiped or trip["phase"] == "returning" else self.travel_refusal(trip["return_map"], roles)
         if refusal:
             if refusal != self.dream_blockers:
@@ -5384,12 +5404,12 @@ class Host:
                  ((*entry, None) for entry in bridge.native_rest_requests()))
         for operation_id, source, pawn, bed, hours, insomnia, sequence in rests:
             local = self.last_game.get("pawns", {}).get("local", {}).get("name")
-            site = native_rest.site(source)
+            site = native_blue.bed_actor(source, bed) if self.resident_native_host else native_rest.site(source)
             if source != self.last_game.get("map") or not site or pawn != local or bed != site[2]:
                 continue
             try:
                 await native_rest.perform(self, bridge, operation_id, hours, insomnia=insomnia,
-                                          sequence=sequence, transport=transport)
+                                          sequence=sequence, transport=transport, actor=bed)
             except (OSError, RuntimeError, ValueError) as error:
                 self.control.event("native_rest_input_denied", operation_id=operation_id, reason=str(error))
                 if self.stopping:

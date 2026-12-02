@@ -39,6 +39,19 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.host.checkpoint_native.assert_awaited_once()
         self.assertFalse(self.host.native_checkpoint_unsafe)
 
+    async def test_mounted_stock_bed_uses_its_interaction_receipt_for_the_checkpoint(self):
+        area = "/CustomCamp/Maps/Shelter"
+        actor = f"CustomSavePoint_C {area}.Shelter:PersistentLevel.CampBed_2"
+        self.host.last_game["map"] = area
+        self.host.allowed_maps.add(area)
+        proof = {**self.proof, "map": area, "actor": actor, "bed": "CampBed_2-Shelter-", "level": "Shelter"}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=proof))
+        result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, actor=actor)
+        self.assertEqual(result["native_rest"], proof)
+        self.assertEqual([call.args[1:4] for call in bridge.command.await_args_list],
+                         [(area, "host-pawn", actor), (area, "host-pawn", actor)])
+        self.assertEqual(self.host.party["checkpoint"], {"map": area, "location": proof["location"]})
+
     async def test_stock_rest_waits_for_guest_reports_before_reading_or_saving(self):
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[self.proof, self.proof]))
         relay = object()
@@ -101,7 +114,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
             self.assertEqual(applied, ["guest reload", "guest inventory layout"])
             self.assertEqual(retire.await_count, 2)
             perform.assert_awaited_once_with(host, bridge, self.operation, 2, insomnia=False,
-                                             sequence=9, transport=transport)
+                                             sequence=9, transport=transport, actor=self.proof["actor"])
 
         async def stop(*_args, **_kwargs):
             if len(applied) == 1:

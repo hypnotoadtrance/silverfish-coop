@@ -29,7 +29,7 @@ class ResidentDreamReceipts(unittest.TestCase):
         self.assertEqual((route["visit_seconds"], route["startup_seconds"], route["fade_seconds"]), (180, 0, 2))
         for wrong in (response.replace(PAWN, "different pawn"),
                       reply(sent, "ready", EXCHANGE, "Tarot_Night", OBSERVATORY, actor),
-                      reply(sent, "ready", SLATE, "Tarot_Night", OBSERVATORY, "SavePoint_BP_C_1-Observitory_P-")):
+                      reply(sent, "ready", SLATE, "Tarot_Night", OBSERVATORY, "SavePoint_BP_C_1-OtherMap-")):
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
                 dream.parse_reply(wrong, sent)
 

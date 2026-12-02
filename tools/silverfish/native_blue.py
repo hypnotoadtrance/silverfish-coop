@@ -1,12 +1,13 @@
 """Commit a Blue Cube use and the host's resolved stock rest destination."""
 
-from . import party
-from .authored_routes import MAPS as EXPANDED_MAPS
+import re
+
+from . import native_map_preflight, party
 from .native_gold import valid_guid
-from .travel import AUTHORED_MAPS, BOROUGH, CITY, DEAD_BRIDGE, LAKE, OBSERVATORY, RUIN_FIELDS, SCAV_BAR
+from .travel import BOROUGH, CITY, DEAD_BRIDGE, LAKE, OBSERVATORY, PLAYTEST_MAPS, RUIN_FIELDS, SCAV_BAR
 
 
-_BED_SOURCES = AUTHORED_MAPS | EXPANDED_MAPS
+_OBJECT_NAME = re.compile(r"[A-Za-z0-9_]{1,96}")
 BED_IDS = {
     BOROUGH: "SavePoint_BP_C_1-Borough-",
     CITY: "SavePoint_BP_C_1-City_01_P-",
@@ -23,15 +24,40 @@ BED_IDS = {
 
 
 def valid_rest(source: str, destination: str, bed: str) -> bool:
-    if (not isinstance(source, str) or source not in _BED_SOURCES
-            or not isinstance(destination, str) or destination not in BED_IDS or not isinstance(bed, str)):
+    if not native_map_preflight.valid_campaign_package(source) or source in PLAYTEST_MAPS:
         return False
-    if not bed:
-        return destination == OBSERVATORY
-    return BED_IDS[destination] == bed
+    return (bed == "" and destination == OBSERVATORY) or bool(bed_name(destination, bed))
+
+
+def bed_name(destination, bed):
+    if (not native_map_preflight.valid_campaign_package(destination)
+            or destination in PLAYTEST_MAPS or not isinstance(bed, str) or len(bed) > 160):
+        return None
+    level = destination.rsplit("/", 1)[1]
+    name, suffix, tail = bed.partition("-")
+    if suffix and tail == level + "-" and _OBJECT_NAME.fullmatch(name):
+        return name
+    return None
+
+
+def bed_actor(destination, actor):
+    if (not native_map_preflight.valid_campaign_package(destination)
+            or destination in PLAYTEST_MAPS or not isinstance(actor, str) or len(actor) > 512):
+        return None
+    actor_class, separator, path = actor.partition(" ")
+    level = destination.rsplit("/", 1)[1]
+    prefix = f"{destination}.{level}:PersistentLevel."
+    name = path.removeprefix(prefix)
+    if separator and path.startswith(prefix) and _OBJECT_NAME.fullmatch(actor_class) and _OBJECT_NAME.fullmatch(name):
+        bed = f"{name}-{level}-"
+        if len(bed) <= 160:
+            return level, bed, actor
+    return None
 
 
 def saved_rest(level: object, bed: object) -> dict | None:
+    if bed_name(level, bed):
+        return {"destination": level, "bed": bed}
     for destination, expected in BED_IDS.items():
         if level in (destination, destination.rsplit("/", 1)[1]) and bed == expected:
             return {"destination": destination, "bed": expected}

@@ -200,11 +200,20 @@ class Travel:
             level = self.destination.rsplit("/", 1)[-1]
             prefix = f"{self.destination}.{level}:PersistentLevel."
             start = _DRAW_STARTS.get(self.destination) if self.kind != "blue" else None
-            bed = native_blue.BED_IDS.get(self.destination, "").split("-", 1)[0]
+            bed_id = self.bed if self.kind == "blue" and self.bed else native_blue.BED_IDS.get(self.destination)
             alternate = _REST_ALTERNATE.get(self.destination)
             if start:
                 valid = placement == "player_start" and actor == f"PlayerStart {prefix}{start}"
+            elif self.kind == "blue" and self.bed:
+                if placement == "arrow":
+                    checkpoint = native_blue.bed_actor(self.destination, actor)
+                    valid = checkpoint is not None and checkpoint[1] == self.bed
+                else:
+                    marker_prefix = f"LevelExit_Spawn_BP_C {prefix}"
+                    valid = (placement == "alternate" and actor.startswith(marker_prefix)
+                             and bool(re.fullmatch(r"[A-Za-z0-9_]{1,96}", actor.removeprefix(marker_prefix))))
             else:
+                bed = native_blue.bed_name(self.destination, bed_id)
                 valid = ((bed and placement == "arrow" and actor == f"SavePoint_BP_C {prefix}{bed}")
                          or (alternate and placement == "alternate" and actor == f"LevelExit_Spawn_BP_C {prefix}{alternate}"))
             if not valid:

@@ -56,3 +56,15 @@ class BlueCubeTests(unittest.TestCase):
         })
         restored = native_blue.arrive(charged, guid, BOROUGH)
         self.assertEqual(native_blue.ledger(restored)["spent"], {guid: "arrived"})
+
+    def test_mounted_bed_uses_full_package_and_exact_persistent_actor(self):
+        destination = "/CoopPack/Maps/Shelter"
+        actor = f"BP_CustomSavePoint_C {destination}.Shelter:PersistentLevel.CampBed_2"
+        bed = "CampBed_2-Shelter-"
+        self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter", bed, actor))
+        self.assertEqual(native_blue.saved_rest(destination, bed), {"destination": destination, "bed": bed})
+        self.assertTrue(native_blue.valid_rest(destination, OBSERVATORY, native_blue.BED_IDS[OBSERVATORY]))
+        self.assertIsNone(native_blue.saved_rest("Shelter", bed))
+        self.assertIsNone(native_blue.bed_actor(destination, "BP_CustomSavePoint_C CampBed_2"))
+        self.assertIsNone(native_blue.bed_actor(destination, actor.replace("PersistentLevel", "StreamedLevel")))
+        self.assertIsNone(native_blue.bed_actor(destination, actor.replace("/CoopPack/", "/OtherPack/")))

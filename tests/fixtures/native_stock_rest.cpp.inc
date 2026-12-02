@@ -122,6 +122,16 @@ namespace
                 if (projected.empty()) return "stock_rest_waiting_guest_clock";
                 row += "\n" + projected;
             }
+            else
+            {
+                auto* level = field<U::FStrProperty>(save, STR("RespawnLevel"));
+                auto* marker = field<U::FStrProperty>(save, STR("Bed"));
+                if (!level || !marker) return "stock_rest_fixture_saved_route_unavailable";
+                const auto saved_level = level->GetPropertyValueInContainer(save);
+                const auto saved_marker = marker->GetPropertyValueInContainer(save);
+                row += std::format("\nstock-rest-route\t{}\t{}", RC::to_utf8_string(*saved_level),
+                    RC::to_utf8_string(*saved_marker));
+            }
             return row;
         }
 
@@ -150,7 +160,7 @@ namespace
         if (!guest)
         {
             const auto status = stock_rest::ordinary_host_selection_status(world, pawn, bed);
-            if (!status || !status->armed || !status->lease_fresh || status->pending)
+            if (!status || status->pending)
                 return "stock_rest_fixture_host_guard_unavailable " + stock_rest_fixture_decisions(status);
             menu_guard.armed = stock_rest::set_ordinary_host_fixture_menu_guard(world, pawn, bed, true);
             if (!menu_guard.armed) return "stock_rest_fixture_host_menu_guard_unavailable";

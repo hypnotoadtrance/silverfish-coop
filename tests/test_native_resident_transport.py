@@ -74,10 +74,22 @@ class ResidentTransportTests(unittest.TestCase):
                          {"source": CROSSROADS, "pawn": PAWN, "destination": OBSERVATORY, "bed": bed})
         rest = transport.parse_rest_reply("\t".join((*header, "-")) + "\n", request)
         self.assertEqual(rest["bed"], "")
-        for invalid in ("\t".join((*header, "SavePoint_BP_C_1-Observitory_P-")) + "\n",
+        for invalid in ("\t".join((*header, "SavePoint_BP_C_1-OtherMap-")) + "\n",
                         "\t".join((*header, bed)).replace(SCOPE, "f" * 32) + "\n"):
             with self.assertRaises(RuntimeError):
                 transport.parse_rest_reply(invalid, request)
+
+    def test_blue_return_checks_the_saved_mounted_bed(self):
+        destination = "/CoopPack/Maps/Shelter"
+        bed = "CampBed_2-Shelter-"
+        route = transport.Travel("blue", GUID, CROSSROADS, destination, "Bed", bed)
+        actor = f"BP_CustomSavePoint_C {destination}.Shelter:PersistentLevel.CampBed_2"
+        proof = {"destination": destination, "placement": "arrow", "location": [0, 0, 150], "actor": actor}
+        game = {"state": "hosting", "map": destination, "native_authored_arrival": proof}
+        route.verify_arrival(game)
+        for replacement in (actor.replace("CampBed_2", "CampBed_1"), actor.replace("/CoopPack/", "/OtherPack/")):
+            with self.assertRaises(RuntimeError):
+                route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": replacement}})
 
     def test_blue_default_rest_marker_is_the_authored_bed(self):
         state = native_blue.begin(party.load_party(None), GUID, CROSSROADS, OBSERVATORY, "")

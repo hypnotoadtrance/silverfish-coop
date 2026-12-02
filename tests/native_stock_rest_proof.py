@@ -98,8 +98,7 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     proof_id = uuid.uuid4().hex
     staged = await _fixture(fixture, 84, "stock-rest-staged", 3, guest_pawn)
     assert int(staged[1]) > 0 and staged[2] == native_rest.ACTOR, staged
-    verified = await native_rest.checked(host, engine.bridge, "native-rest-inspect")
-    assert verified["eligible"] and verified["bed"] == native_rest.BED and verified["actor"] == native_rest.ACTOR, verified
+    expected_pawn = host.last_game["pawns"]["local"]["name"]
     assert checkpoint(engine)["revision"] == before_revision
     prior_events = worker_events(host.control)
     prior_revisions = {row.get("revision") for row in prior_events if row["event"] == "native_rest_checkpoint"}
@@ -113,7 +112,7 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     selected = await _fixture(fixture, 86, "stock-rest-confirmed", 7)
     _, hours, before, after, decision, actor, host_pawn = selected
     assert int(hours) == HOURS and int(before) == int(after) >= int(staged[1]), selected
-    assert (decision, actor, host_pawn) == ("selected", native_rest.ACTOR, verified["pawn"]), selected
+    assert (decision, actor, host_pawn) == ("selected", native_rest.ACTOR, expected_pawn), selected
     runtime.write_json(shared / HOST_SELECTED, {
         **identity, "proof": proof_id, "hours": int(hours), "native_decision": decision,
         "stock_ticks_before": int(before), "stock_ticks_after": int(after), "actor": actor, "host_pawn": host_pawn,
@@ -153,8 +152,11 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     })
     guest = await message(shared / GUEST_CLOCK, matches, timeout=12)
     assert guest["guest_files_unchanged"] is True and len(completed()) == 1 and checkpoint(engine)["revision"] == saved["revision"]
-    raw = await _fixture(fixture, 87, "stock-rest-clock", 2)
-    current = int(raw[1]) / TICKS_PER_SECOND
+    raw = (await fixture.action(87)).decode("utf-8").splitlines()
+    assert len(raw) == 2 and raw[1].split("\t") == ["stock-rest-route", identity["map"], native_rest.BED], raw
+    tag, ticks = raw[0].split("\t")
+    assert tag == "stock-rest-clock", raw
+    current = int(ticks) / TICKS_PER_SECOND
     assert rest["after"] - .25 <= guest["clock"]["seconds"] <= current + .25, (guest, rest, current)
     runtime.write_json(shared / REST_PROOF, {
         **identity, "proof": proof_id, "verified": True, "bed": rest["bed"], "hours": HOURS,
@@ -162,4 +164,5 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
         "host_after": rest["after"], "host_current": current, "guest_clock": guest["clock"],
         "guest_denial": denied["stock_screen_denied"], "guest_files_unchanged": True,
         "additional_bed_denied": denied["additional_bed_denied"], "checkpoint_ready": ready[0],
+        "stock_respawn_package": identity["map"],
     })

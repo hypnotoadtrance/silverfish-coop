@@ -3,14 +3,13 @@
 import math
 import time
 
-from . import native_host_dig_live, native_resident_bags, party
+from . import native_blue, native_host_dig_live, native_resident_bags, party
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
-from .native_blue import BED_IDS
 from .travel import OBSERVATORY
 
 
 LEVEL = OBSERVATORY.rsplit("/", 1)[1]
-BED = BED_IDS[OBSERVATORY]
+BED = native_blue.BED_IDS[OBSERVATORY]
 ACTOR = f"SavePoint_BP_C {OBSERVATORY}.{LEVEL}:PersistentLevel.SavePoint_BP_C_3"
 RESIDENT_INSPECT = "native-resident-rest-inspect"
 RESIDENT_APPLY = "native-resident-rest-apply"
@@ -63,7 +62,7 @@ def parse_resident_reply(raw, fields):
 
 
 def site(map_name: str) -> tuple[str, str, str] | None:
-    bed = BED_IDS.get(map_name)
+    bed = native_blue.BED_IDS.get(map_name)
     if not bed:
         return None
     level = map_name.rsplit("/", 1)[1]
@@ -71,15 +70,17 @@ def site(map_name: str) -> tuple[str, str, str] | None:
     return level, bed, actor
 
 
-async def checked(host, bridge, action: str, *arguments: str, selection: int | None = None) -> dict:
+async def checked(host, bridge, action: str, *arguments: str, selection: int | None = None,
+                  actor: str | None = None) -> dict:
     area = host.last_game.get("map")
-    checkpoint = site(area)
+    resident = getattr(host, "resident_native_host", False)
+    checkpoint = native_blue.bed_actor(area, actor) if resident and actor else site(area)
     pawn = host.last_game.get("pawns", {}).get("local", {}).get("name")
     if (not host.native_zones or host.native_profile is None or not pawn
             or host.last_game.get("state") != "hosting" or area not in host.allowed_maps or not checkpoint):
         raise party.RuleError("native_rest_unavailable")
     level, bed, actor = checkpoint
-    if getattr(host, "resident_native_host", False):
+    if resident:
         if action == "native-rest-inspect":
             proof = await bridge.command(RESIDENT_INSPECT, area, pawn, actor, timeout=3, update_status=False)
         elif action == "native-rest" and selection:
@@ -110,19 +111,19 @@ async def checked(host, bridge, action: str, *arguments: str, selection: int | N
             != (area, pawn, actor, bed, level)
             or len(proof.get("location", ())) != 3 or any(axis is None for axis in proof["location"])):
         raise RuntimeError("The exact stock rest was not verified")
-    if not getattr(host, "resident_native_host", False):
+    if not resident:
         host.last_game, host.last_seen = snapshot, time.monotonic()
     return proof
 
 
 async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool = False,
-                  sequence: int | None = None, transport=None) -> dict:
+                  sequence: int | None = None, transport=None, actor: str | None = None) -> dict:
     if not isinstance(operation_id, str) or not party.REQUEST_ID.fullmatch(operation_id):
         raise party.RuleError("invalid_operation_id")
     if type(hours) is not int or not 0 <= hours <= 10:
         raise party.RuleError("Choose a whole number of rest hours from zero through ten")
     area = host.last_game.get("map")
-    checkpoint = site(area)
+    checkpoint = native_blue.bed_actor(area, actor) if host.resident_native_host and actor else site(area)
     if not checkpoint or host.stopping or host.transitioning or host.native_checkpoint_unsafe:
         raise party.RuleError("native_rest_unavailable")
     fingerprint = ["native-rest", checkpoint[2], hours]
@@ -142,7 +143,7 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
         raise party.RuleError("native_rest_unavailable")
     if host.resident_bags.pending:
         raise party.RuleError(native_resident_bags.PENDING)
-    inspected = await checked(host, bridge, "native-rest-inspect")
+    inspected = await checked(host, bridge, "native-rest-inspect", actor=actor)
     if insomnia and (hours == 0 or inspected["reason"] != "insomnia_requires_stock_sleep_selection"):
         raise party.RuleError("native_rest_insomnia_selection_unavailable")
     if not insomnia and not inspected["eligible"]:
@@ -153,7 +154,7 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
     host.native_checkpoint_unsafe = True
     try:
         selection = (str(hours), "insomnia") if insomnia else (str(hours),)
-        proof = await checked(host, bridge, "native-rest", *selection, selection=sequence)
+        proof = await checked(host, bridge, "native-rest", *selection, selection=sequence, actor=actor)
         before, after = proof.get("before"), proof.get("after")
         if (proof.get("hours") != hours or before is None or after is None or insomnia and proof.get("insomnia") is not True
                 or not math.isclose(after - before, hours * 3600, rel_tol=0, abs_tol=.25)):
