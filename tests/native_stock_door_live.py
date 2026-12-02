@@ -553,8 +553,27 @@ async def stage_streamed_drop(shared, controller, worker, identity, door):
 
     result = await wait_for(dropped_item, "adoption of the streamed stock item", timeout=12)
     item_id = native_world_loot.player_drop_identity(result["drop_id"])
-    await wait_for(lambda: worker.last_game.get(native_world_loot.KEY, {}).get(item_id, {}).get("actor") == item_actor,
-                   "the original streamed stock item on the host", timeout=12)
+    observed = {}
+
+    def original_projected():
+        frame = worker.last_game
+        original = frame.get(native_world_loot.KEY, {}).get(item_id, {}).get("actor")
+        error = frame.get(native_world_loot.ERROR_KEY, {}).get(item_id, {}).get("reason")
+        observation = (original, error, item_id in worker.world_loot.items, worker.world_loot.last_error)
+        if observation not in observed:
+            observed[observation] = frame.get("sequence")
+        return original == item_actor
+
+    try:
+        await wait_for(original_projected, "the original streamed stock item on the host", timeout=12)
+    except AssertionError:
+        runtime.write_json(shared / "b-streamed-drop-projection-timeout.json", {
+            **identity, "id": item_id, "actor": item_actor, "samples": [
+                {"actor": actor, "reason": reason, "included": included, "frame_error": frame_error, "sequence": sequence}
+                for (actor, reason, included, frame_error), sequence in observed.items()
+            ],
+        })
+        raise
     drop = {"id": item_id, "drop_id": result["drop_id"], "actor": item_actor, "guid": result["guid"],
             "class_path": result["class_path"]}
     runtime.write_json(shared / "b-streamed-drop-staged.json", {**identity, **drop})
