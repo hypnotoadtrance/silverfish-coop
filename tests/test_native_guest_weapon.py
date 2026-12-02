@@ -4,7 +4,7 @@ import uuid
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import (
     generate_guest_weapon_registry, guest_weapon_profiles, native_guest_consumable, native_guest_weapon, party, runtime, service,
@@ -368,6 +368,64 @@ class NativeGuestInventoryLifecycleTests(unittest.IsolatedAsyncioTestCase):
             party=player_party, native_pickup=Mock(), control=Mock(),
             checkpoint_native=AsyncMock(),
         )
+
+    async def test_quick_slot_selection_retries_the_same_report_after_a_temporary_refusal(self):
+        guid = "A" * 32
+        weapon = {"status": "equipped", "guid": guid}
+        for refusal in ("game_snapshot_unavailable", "native_actions_busy"):
+            with self.subTest(refusal=refusal):
+                report = {"map": "zone", "pawn": "pawn", "sequence": 1, "guid": guid}
+                client = SimpleNamespace(
+                    last_game={"map": "zone", "pawns": {"local": {"name": "pawn"}},
+                               "native_guest_equipment_selection": report},
+                    host_session="session", zone_epoch="visit", expected_zone="zone", stopping=False,
+                    bridge=SimpleNamespace(input_namespace=uuid.uuid4()), control=Mock(),
+                    gameplay_action=AsyncMock(side_effect=[ValueError(refusal), {"native_guest_weapon": weapon}]),
+                    last_equipment_selection=None, equipment_selection_retry=(None, 0.0),
+                )
+                with patch.object(native_guest_weapon.time, "monotonic", return_value=10) as clock:
+                    await native_guest_weapon.service_equipment_selection(client, True)
+                    self.assertIsNone(client.last_equipment_selection)
+                    client.control.event.assert_not_called()
+                    await native_guest_weapon.service_equipment_selection(client, True)
+                    self.assertEqual(client.gameplay_action.await_count, 1)
+                    clock.return_value = 11
+                    await native_guest_weapon.service_equipment_selection(client, True)
+                    await native_guest_weapon.service_equipment_selection(client, True)
+                sent, retried = client.gameplay_action.await_args_list
+                self.assertEqual(sent, retried)
+                self.assertEqual(client.last_equipment_selection, (("session", "visit", "pawn"), 1))
+                self.assertEqual(client.equipment_selection_retry, (None, 0.0))
+                client.control.event.assert_called_once_with("native_guest_equipment_selected", sequence=1,
+                                                             native_guest_weapon=weapon)
+
+    async def test_quick_slot_selection_retries_follow_the_current_pawn(self):
+        guid, next_guid = "A" * 32, "B" * 32
+        report = {"map": "zone", "pawn": "pawn", "sequence": 1, "guid": guid}
+        client = SimpleNamespace(
+            last_game={"map": "zone", "pawns": {"local": {"name": "pawn"}},
+                       "native_guest_equipment_selection": report},
+            host_session="session", zone_epoch="visit", expected_zone="zone", stopping=False,
+            bridge=SimpleNamespace(input_namespace=uuid.uuid4()), control=Mock(),
+            gameplay_action=AsyncMock(side_effect=[ValueError("game_snapshot_unavailable"),
+                                                   ValueError("native_guest_selection_refused_slot")]),
+            last_equipment_selection=None, equipment_selection_retry=(None, 0.0),
+        )
+        with patch.object(native_guest_weapon.time, "monotonic", return_value=10):
+            await native_guest_weapon.service_equipment_selection(client, True)
+            client.zone_epoch = "new-visit"
+            client.last_game["pawns"]["local"]["name"] = "new-pawn"
+            await native_guest_weapon.service_equipment_selection(client, True)
+            self.assertEqual(client.gameplay_action.await_count, 1)
+            report.update(pawn="new-pawn", sequence=2, guid=next_guid)
+            await native_guest_weapon.service_equipment_selection(client, True)
+            await native_guest_weapon.service_equipment_selection(client, True)
+        first, second = client.gameplay_action.await_args_list
+        self.assertNotEqual(first.args[1], second.args[1])
+        self.assertEqual(second.args[2], f"new-visit@{next_guid}")
+        self.assertEqual(client.last_equipment_selection, (("session", "new-visit", "new-pawn"), 2))
+        client.control.event.assert_called_once_with("native_guest_equipment_selection_rejected", sequence=2,
+                                                     reason="native_guest_selection_refused_slot")
 
     async def test_quick_slot_selection_uses_the_enrolled_guest_without_a_checkpoint(self):
         host = self.host()

@@ -268,8 +268,11 @@ async def service_equipment_selection(client, active: bool) -> None:
         result = await client.gameplay_action(SELECT_EQUIPMENT, operation, f"{client.zone_epoch}@{guid}")
     except (OSError, RuntimeError, ValueError) as error:
         reason = str(error)
+        # Queue backpressure and a changed host snapshot can refuse the
+        # report before the game sees it. Retry only while this selection is current.
         if reason in {"native_guest_selection_unavailable", "game_connection_unavailable",
-                      "guest_weapon_refused_detached_save", "native_guest_weapon_reply_unavailable"}:
+                      "guest_weapon_refused_detached_save", "native_guest_weapon_reply_unavailable",
+                      "game_snapshot_unavailable", "native_actions_busy"}:
             client.equipment_selection_retry = selection, time.monotonic() + .8
             return
         client.control.event("native_guest_equipment_selection_rejected", sequence=sequence, reason=reason)
