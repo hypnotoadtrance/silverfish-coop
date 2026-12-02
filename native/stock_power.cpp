@@ -920,8 +920,8 @@ namespace
         case Kind::generator:
             return project_generator(device, expected.powered) ? std::string_view{} : "stock_switch_generator_unverified";
         case Kind::door_latch:
-            // The stock interaction runs on the acting seat and the host. The
-            // observer needs the lock state without replaying AddToSaveState.
+            // Guests can preview and receive the linked door's lock state
+            // without invoking the latch's AddToSaveState path.
             if (expected.powered && flag(device.latch_door, STR("LockBroken"))) return "stock_switch_latch_broken";
             device.power->SetPropertyValueInContainer(device.latch_door, expected.powered);
             return {};
@@ -1098,13 +1098,6 @@ namespace silverfish::native_stock_power
         auto name = RC::to_utf8_string(actor->GetFullName());
         if (actor_path(name).empty()) return {};
         const auto current = state(*device);
-        if (device->profile->kind == Kind::door_latch)
-        {
-            // The stock callback owns local execution. Report the captured
-            // transition even if an older host frame has since repainted it.
-            return LocalOutcome{std::move(name), {*press.desired_power},
-                current.powered == *press.desired_power, streamed_actor(seat, *device)};
-        }
         if (*press.desired_power && device->profile->kind == Kind::interlock)
         {
             const auto has_power = interlock_has_power(*device);

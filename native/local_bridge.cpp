@@ -3200,31 +3200,6 @@ namespace
                 if (!door_input::consume_resident_interaction(press->sequence)) return;
                 continue;
             }
-            if (press->desired_power)
-            {
-                if (const auto outcome = power::from_press(seat, *press))
-                    if (auto* cache = track_resident_power(outcome->actor, outcome->streamed_occurrence))
-                    {
-                        auto row = resident_input_prefix("native-resident-stock-switch-press", visit, pawn);
-                        row.append(std::to_string(press->sequence)).append("\tstock-switch-state:");
-                        row.append(std::to_string(press->sequence)).append(outcome->state.powered ? ":1:" : ":0:");
-                        append_status_field(row, outcome->actor);
-                        row.push_back('\n');
-                        if (!silverfish::local_bridge::queue_input(std::move(row))) return;
-                        if (outcome->locally_applied) cache->state = outcome->state;
-                        cache->pending = press->sequence;
-                        cache->expires = now + std::chrono::seconds{4};
-                        for (const auto& light : outcome->lights)
-                            if (auto* linked = track_resident_power(light.actor, light.streamed_occurrence))
-                            {
-                                linked->state = light.state;
-                                linked->pending = press->sequence;
-                                linked->expires = now + std::chrono::seconds{4};
-                            }
-                    }
-                if (!door_input::consume_resident_interaction(press->sequence)) return;
-                continue;
-            }
             if (press->placed_loose_pickup)
             {
                 auto prefix = resident_input_prefix("native-resident-placed-pickup-guest", visit, pawn);
@@ -3291,6 +3266,28 @@ namespace
                 row.append(intent->open ? "|open\n" : "|closed\n");
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
                 door::preview_guest(seat, press->component, *intent, press->sequence);
+            }
+            else if (const auto outcome = power::from_press(seat, *press))
+            {
+                if (auto* cache = track_resident_power(outcome->actor, outcome->streamed_occurrence))
+                {
+                    auto row = resident_input_prefix("native-resident-stock-switch-press", visit, pawn);
+                    row.append(std::to_string(press->sequence)).append("\tstock-switch-state:");
+                    row.append(std::to_string(press->sequence)).append(outcome->state.powered ? ":1:" : ":0:");
+                    append_status_field(row, outcome->actor);
+                    row.push_back('\n');
+                    if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+                    if (outcome->locally_applied) cache->state = outcome->state;
+                    cache->pending = press->sequence;
+                    cache->expires = now + std::chrono::seconds{4};
+                    for (const auto& light : outcome->lights)
+                        if (auto* linked = track_resident_power(light.actor, light.streamed_occurrence))
+                        {
+                            linked->state = light.state;
+                            linked->pending = press->sequence;
+                            linked->expires = now + std::chrono::seconds{4};
+                        }
+                }
             }
             if (!door_input::consume_resident_interaction(press->sequence)) return;
         }
