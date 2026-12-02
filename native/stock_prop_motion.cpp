@@ -116,6 +116,11 @@ namespace
     } guest_host_grip;
     U::FWeakObjectPtr pending_host_grip;
     unsigned latest_guest_grip{};
+    struct GuestPropImpact
+    {
+        U::FWeakObjectPtr actor;
+        Clock::time_point expires{};
+    } guest_prop_impact;
     constexpr std::size_t guest_placed_per_observation = 8;
     struct GuestRestWork
     {
@@ -601,6 +606,18 @@ namespace silverfish::native_stock_prop_motion
         return pose ? apply_resting_pose(actor, root, *pose, clear_motion) : RestingReplicaResult::no_sleeping_pose;
     }
 
+    bool predict_guest_prop_impact(U::UObject* viewer, U::UObject* actor, U::UObject* root)
+    {
+        if (!U::IsInGameThreadRaw()) return false;
+        auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
+        if (!live(world) || !live(viewer) || !root || prop_root(actor, world, false) != root ||
+            !unheld_replica(viewer, actor, root) || !simulating(root)) return false;
+        // Let the local stock body show the impulse before applying an older
+        // sleeping snapshot. Stock movement still carries the host's result.
+        guest_prop_impact = {actor, Clock::now() + std::chrono::milliseconds{250}};
+        return true;
+    }
+
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)
     {
         if (!U::IsInGameThreadRaw() || visit.empty() || !snapshot.world || !snapshot.driver ||
@@ -731,7 +748,13 @@ namespace silverfish::native_stock_prop_motion
         for (std::size_t i = 0; i < work.count && Clock::now() < cutoff; ++i)
         {
             auto& entry = *work.bodies[i];
-            const auto result = settle_placed_replica(world, viewer, entry.actor.Get(), entry.clear_motion);
+            auto* actor = entry.actor.Get();
+            if (guest_prop_impact.actor.Get() == actor && Clock::now() < guest_prop_impact.expires)
+            {
+                entry.next_check = guest_prop_impact.expires;
+                continue;
+            }
+            const auto result = settle_placed_replica(world, viewer, actor, entry.clear_motion);
             const bool pending = result == RestingReplicaResult::pose_corrected || result == RestingReplicaResult::sleep_requested;
             // Keep the fallback armed while this host pose still needs a
             // correction or a later retry.
@@ -755,6 +778,7 @@ namespace silverfish::native_stock_prop_motion
         release_guest_host_grip();
         pending_host_grip.Reset();
         latest_guest_grip = 0;
+        guest_prop_impact = {};
         guest_rest_work = {};
         guest_placed = {};
     }

@@ -1633,7 +1633,8 @@ namespace
                     {
                         auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
                         const auto force = ahead(Vector{}, contact->direction, contact->knockback);
-                        apply_prop_impulse(hit_actor.Get(), body, selected->impact, force);
+                        if (prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body))
+                            apply_prop_impulse(hit_actor.Get(), body, selected->impact, force);
                         reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
                     }
                 }

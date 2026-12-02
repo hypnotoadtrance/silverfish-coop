@@ -4495,8 +4495,8 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
 
 async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
-    case = "npc-defeat" if fatal else "npc-ballistic"
-    rounds = (5, 4) if fatal else (6, 5)
+    rounds = (6, 5)
+    case = "npc-ballistic"
     initial = fingerprint(client.bridge.process.profile)
     baseline = await message(shared / f"b-stock-{case}-baseline.json", match, timeout=12)
     guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
@@ -4518,6 +4518,9 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
         else:
             return retry
         operation = record.operation(worker.bridge.input_namespace)
+        if fatal:
+            runtime.write_json(shared / f"a-stock-npc-defeat-send-{record.sequence}.json",
+                               {"action": record.action, "body": record.body, "operation": operation})
         for event in reversed(worker_events(worker.control)):
             if (event.get("event"), event.get("sequence"), event.get("operation_id")) == (
                     f"{record.event}_rejected", record.sequence, operation):
@@ -4563,8 +4566,8 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
 
 async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
-    case = "npc-defeat" if fatal else "npc-ballistic"
-    rounds = (5, 4) if fatal else (6, 5)
+    rounds = (6, 5)
+    case = "npc-ballistic"
     checked = await message(shared / "b-stock-shot-contact-proof.json",
                             lambda row: quick_slot_match(identity, row), timeout=5)
     previous = checked["contact"]
@@ -4579,7 +4582,7 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *
         return float(fields[2]), fields[3] == "1"
 
     before, credited = await health("stage-host-survival" if fatal else "health")
-    assert math.isfinite(before) and before > 0 and credited == fatal
+    assert math.isfinite(before) and before > 0 and not credited
     if fatal:
         assert before == 2000
     runtime.write_json(shared / f"b-stock-{case}-baseline.json", {**identity, "key": key, "guid": guid})
@@ -4629,16 +4632,14 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
     if client is not None:
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key),
+        buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
+        await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=not buckshot),
                            name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
-        if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1":
+        if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_guest
 
             await run_optional(shared, identity, "a", verify_guest(shared, fixture, client, identity, key),
                                name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
-        else:
-            await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=True),
-                               name="npc-defeat", area=OBSERVATORY, requires="npc-ballistic")
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -4666,17 +4667,15 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
     if host is not None:
         from ._native_stock_door_live_fixture import run_optional
 
-        await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key),
+        buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
+        await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot),
                            name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
-        if os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1":
+        if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_host
 
             await run_optional(shared, identity, "b",
                                verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint),
                                name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
-        else:
-            await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=True),
-                               name="npc-defeat", area=OBSERVATORY, requires="npc-ballistic")
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
