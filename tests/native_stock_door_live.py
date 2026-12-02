@@ -9,6 +9,7 @@ import traceback
 import uuid
 
 from tools.silverfish import native_guest_drop, native_loot, native_resident_inventory_drop, native_stock_door, native_world_loot, runtime
+from tools.silverfish import native_guest_drop_record as drop_record
 from tools.silverfish.content_paths import item_class_name, named_actor
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -562,6 +563,24 @@ async def stage_streamed_drop(shared, controller, worker, identity, door):
     return drop
 
 
+def stage_completed_drop_history(worker):
+    ledger = worker.party.setdefault(drop_record.STATE, {})
+    assert len(ledger) < drop_record.MAX_DROPS
+    prior = set(ledger)
+    history = {}
+    for _ in range(drop_record.MAX_DROPS - len(ledger)):
+        drop_id = uuid.uuid4().hex
+        history[drop_id] = {
+            "owner": "host", "guid": uuid.uuid4().hex.upper(), "class_path": drop_record.ITEM,
+            "quantity": 1, "map": OBSERVATORY, "location": [0, 0, 0],
+            "claim_id": uuid.uuid4().hex, "claimed_by": "host",
+        }
+    candidate = {**worker.party, drop_record.STATE: {**history, **ledger}}
+    drop_record.active_frames(candidate, worker.party["players"])
+    worker.party[drop_record.STATE] = candidate[drop_record.STATE]
+    return prior, set(history)
+
+
 async def claim_recovered_streamed_drop(shared, controller, engine, worker, identity, drop):
     collected = await streamed_drop_fixture_action(controller, "stream-drop-collect")
     assert collected == b"streamed-drop-collection-requested", collected
@@ -703,6 +722,7 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
     matches = lambda row: same_visit(row, identity)
     revision = checkpoint(engine)["revision"]
     cleaned = False
+    staged_history = set()
     try:
         actor = await prepare_streamed_door(shared, fixture, identity, "b")
         await host(shared, fixture, engine, worker, identity, character, pawn, checkpoint, actor=actor, trial="door-stream")
@@ -726,7 +746,13 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
                                      host=(engine, character, pawn, checkpoint))
         drop = None
         if os.environ.get(RUNTIME_CRATE_FLAG) == "1":
+            prior_drop_ids, staged_history = stage_completed_drop_history(worker)
             drop = await stage_streamed_drop(shared, controller, worker, identity, actor)
+            after = set(worker.party[drop_record.STATE])
+            assert after - staged_history == prior_drop_ids | {drop["drop_id"]}, after
+            assert len(staged_history - after) == 1, after
+            drop["reclaimed_history_test"] = {"ledger_size_before": len(prior_drop_ids) + len(staged_history),
+                                              "history_rows_replaced": 1, "prior_rows_preserved": len(prior_drop_ids)}
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         cleaned = True
@@ -746,6 +772,10 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
                            {**identity, "actor": actor, "checkpoint_unchanged": True, "verified": True,
                             **({"streamed_drop": drop} if drop else {})})
     finally:
+        if staged_history:
+            ledger = worker.party[drop_record.STATE]
+            for drop_id in staged_history:
+                ledger.pop(drop_id, None)
         if not cleaned:
             with contextlib.suppress(AssertionError, RuntimeError, TimeoutError):
                 await fixture.request_level("restore", b"door_fixture_stream_restored")
