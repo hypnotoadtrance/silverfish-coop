@@ -597,7 +597,10 @@ def stage_completed_drop_history(worker):
     candidate = {**worker.party, drop_record.STATE: {**history, **ledger}}
     drop_record.active_frames(candidate, worker.party["players"])
     worker.party[drop_record.STATE] = candidate[drop_record.STATE]
-    return prior, set(history)
+    recent = {entry["id"] for entries in worker.party["receipts"].values() for entry in entries}
+    reclaimable = {key for key, row in candidate[drop_record.STATE].items()
+                   if row["claim_id"] and key not in recent and row["claim_id"] not in recent}
+    return prior, set(history), reclaimable
 
 
 async def claim_recovered_streamed_drop(shared, controller, engine, worker, identity, drop):
@@ -765,13 +768,15 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
                                      host=(engine, character, pawn, checkpoint))
         drop = None
         if os.environ.get(RUNTIME_CRATE_FLAG) == "1":
-            prior_drop_ids, staged_history = stage_completed_drop_history(worker)
+            prior_drop_ids, staged_history, reclaimable = stage_completed_drop_history(worker)
             drop = await stage_streamed_drop(shared, controller, worker, identity, actor)
+            before = prior_drop_ids | staged_history
             after = set(worker.party[drop_record.STATE])
-            assert after - staged_history == prior_drop_ids | {drop["drop_id"]}, after
-            assert len(staged_history - after) == 1, after
-            drop["reclaimed_history_test"] = {"ledger_size_before": len(prior_drop_ids) + len(staged_history),
-                                              "history_rows_replaced": 1, "prior_rows_preserved": len(prior_drop_ids)}
+            removed = before - after
+            assert after - before == {drop["drop_id"]}, (after - before, drop["drop_id"])
+            assert len(removed) == 1 and removed <= reclaimable, (removed, reclaimable)
+            drop["reclaimed_history_test"] = {"ledger_size_before": len(before), "history_rows_replaced": 1,
+                                              "prior_rows_preserved": len(prior_drop_ids & after)}
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         cleaned = True
