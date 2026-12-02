@@ -1100,8 +1100,10 @@ namespace silverfish::native_stock_power
         const auto current = state(*device);
         if (device->profile->kind == Kind::door_latch)
         {
-            if (!settle_latch(*device, seat.pawn, *press.desired_power)) return {};
-            return LocalOutcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
+            // The stock callback owns local execution. Report the captured
+            // transition even if an older host frame has since repainted it.
+            return LocalOutcome{std::move(name), {*press.desired_power},
+                current.powered == *press.desired_power, streamed_actor(seat, *device)};
         }
         if (*press.desired_power && device->profile->kind == Kind::interlock)
         {
