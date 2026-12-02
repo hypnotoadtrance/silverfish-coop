@@ -65,7 +65,9 @@ namespace
         const auto capture = [&](const void* row) {
             if (items.type(row) != type) return true;
             const auto guid = items.identity(row);
-            const auto rounds = items.rounds->GetPropertyValueInContainer(row);
+            const auto stored_rounds = items.rounds->GetPropertyValueInContainer(row);
+            // Non-ammunition equipment can carry the stock no-magazine sentinel.
+            const auto rounds = kind.rounds == 0 && stored_rounds == -1 ? 0 : stored_rounds;
             return guid != MerchantGuid{} && rounds >= 0 && rounds <= 1000000 &&
                 matching.try_emplace(stock_merchant_identity(guid), rounds).second;
         };
