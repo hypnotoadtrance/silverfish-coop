@@ -691,7 +691,7 @@ async def prove_guest_wipe(shared, fixture, client, identity):
         sent = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
         assert sent == [selection], sent
         if host_first:
-            _write(shared, f"a-{names}-waiting", identity, wipe=first["wipe"])
+            _write(shared, f"a-{names}-waiting", identity, wipe=first["wipe"], selected=selection)
 
         def acknowledged():
             frame = client.gameplay.get(native_resident_wipe.FRAME, {})
@@ -705,7 +705,8 @@ async def prove_guest_wipe(shared, fixture, client, identity):
             accepted = await wait_for(acknowledged, f"guest's {mode} stock Continue acknowledged", timeout=14)
             waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
             assert waiting["widget"] == initial["widget"], (waiting, initial)
-            _write(shared, f"a-{names}-waiting", identity, wipe=accepted["id"], waiting=waiting)
+            _write(shared, f"a-{names}-waiting", identity, wipe=accepted["id"],
+                   selected=selection, waiting=waiting)
         else:
             accepted = {"id": first["wipe"]}
         done = await _read(shared, f"b-{names}-recovered", identity, timeout=20)
@@ -883,12 +884,12 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             finally:
                 await _bone_action(fixture, "restore", None, b"stock-party-bone-restored")
         _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
-               guest_first=True, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
+               guest_first=not host_first, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
                bone_recovered=bool(bags), verified_after_collection=mode == "extract")
-        cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["waiting"]["selected"],
+        cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
-                       "regen": [local["regen"], remote["regen"]], "guest_first": True}
+                       "regen": [local["regen"], remote["regen"]], "guest_first": not host_first}
 
     await _wipe_action(fixture, 104, "restore", "stock-party-wipe-rules-restored", 1)
     assert same_world()
