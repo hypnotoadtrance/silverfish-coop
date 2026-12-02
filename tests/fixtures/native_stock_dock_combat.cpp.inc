@@ -539,6 +539,170 @@ namespace
         return std::format("stock-dock-plank\t{}\t{}\t{}", intact ? 1 : 0, local, replicated);
     }
 
+    struct DockBottleWitness
+    {
+        U::FWeakObjectPtr world, actor, pawn, sound;
+        FixtureVector impact;
+        unsigned audio{}, particles{};
+    };
+    DockBottleWitness dock_bottle;
+
+    std::string dock_bottle_fixture(const Seat& seat, U::AActor* pawn, U::UWorld* world,
+                                    std::string_view verb, std::string_view kind, bool host)
+    {
+        namespace calls = silverfish::weather_reflection;
+        constexpr auto acid = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_AcidBottle.Prop_AcidBottle");
+        constexpr auto booze = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Bottle_Booze01.Prop_Bottle_Booze01");
+        constexpr auto light = STR("/Script/Engine.PrimitiveComponent:SetSimulatePhysics");
+        if (kind != "acid" && kind != "booze") return "dock_bottle_fixture_bad_kind";
+        const auto asset = kind == "acid" ? acid : booze;
+        const auto type_path = std::wstring{asset} + STR("_C");
+        auto* type = host ? load_fixture_item_class(type_path.c_str(), asset) : find<U::UClass>(type_path.c_str());
+        if (!type) return "dock_fixture_waiting_bottle_class";
+        if (verb == "bottle-stage" && host)
+        {
+            const auto roster = session::observe_host_roster(world, dock_combat_map, seat.controller.Get(), pawn, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1) return "dock_fixture_waiting_bottle_guest";
+            auto* guest = roster.roster->guests.front().pawn;
+            if (!live(guest)) return "dock_fixture_waiting_bottle_guest";
+            const auto origin = pawn->K2_GetActorLocation(), other = guest->K2_GetActorLocation();
+            CrateFixtureFloor floor;
+            if (!floor.qualified()) return "dock_bottle_fixture_no_floor_trace";
+            for (unsigned step = 0; step < 8; ++step)
+            {
+                const auto angle = step * std::numbers::pi / 4;
+                const auto x = origin.X() + 650 * std::cos(angle), y = origin.Y() + 650 * std::sin(angle);
+                if (std::hypot(x - other.X(), y - other.Y()) < 400) continue;
+                const auto ground = floor.ground(pawn, guest, nullptr, x, y, origin.Z() + 80, origin.Z() - 350);
+                if (!ground) continue;
+                auto* bottle = stock_weather_spawn(world, pawn, type, U::FVector{x, y, *ground + 120}, 3,
+                                                 [](U::AActor*) { return true; });
+                if (!bottle) continue;
+                auto* mesh = object_field(bottle, STR("PropMesh"));
+                calls::Call simulate{mesh, light, 1, 1};
+                calls::Call replicate{bottle, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
+                calls::Call movement{bottle, STR("/Script/Engine.Actor:SetReplicateMovement"), 1, 1};
+                if (!exact(mesh, STR("/Script/Engine.StaticMeshComponent")) || mesh->GetOuterPrivate() != bottle ||
+                    !bool_field(bottle, STR("DestroyIfBroken"), true) || !simulate.set_bool(STR("bSimulate"), 0, false) ||
+                    !replicate.set_bool(STR("bInReplicates"), 0, true) ||
+                    !movement.set_bool(STR("bInReplicateMovement"), 0, true))
+                {
+                    bottle->K2_DestroyActor();
+                    return "dock_bottle_fixture_not_breakable";
+                }
+                simulate.invoke(mesh);
+                replicate.invoke(bottle);
+                movement.invoke(bottle);
+                calls::invoke_empty(bottle, STR("/Script/Engine.Actor:ForceNetUpdate"));
+                dock_bottle = {world, bottle, pawn, object_field(bottle, STR("Break_SFX")), {x, y, *ground}};
+                const auto staged = bottle->K2_GetActorLocation();
+                return std::format("stock-dock-bottle-ready\t{:.4f}\t{:.4f}\t{:.4f}", staged.X(), staged.Y(), staged.Z());
+            }
+            return "dock_bottle_fixture_no_floor_site";
+        }
+        if (verb == "bottle-watch" && !host)
+        {
+            std::vector<U::AActor*> candidates;
+            U::UGameplayStatics::GetAllActorsOfClass(world, type, candidates);
+            U::AActor* bottle{};
+            for (auto* actor : candidates)
+            {
+                if (!stock_actor(actor, world, 1) || actor->HasAnyFlags(U::RF_WasLoaded) ||
+                    !bool_field(actor, STR("Broken"), false)) continue;
+                if (bottle) return "dock_bottle_fixture_ambiguous_replica";
+                bottle = actor;
+            }
+            if (!bottle) return "dock_fixture_waiting_bottle_replica";
+            auto* sound = object_field(bottle, STR("Break_SFX"));
+            if (!live(sound)) return "dock_bottle_fixture_no_stock_sound";
+            const auto point = bottle->K2_GetActorLocation();
+            constexpr auto spawn_sound = STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation");
+            constexpr auto spawn_particle = STR("/Script/Niagara.NiagaraFunctionLibrary:SpawnSystemAtLocation");
+            static const auto hook = Hooks::RegisterProcessEventPostCallback(
+                [](Iteration& call, U::UObject*, U::UFunction* function, void* args) {
+                    if (!U::IsInGameThreadRaw() || !dock_bottle.world.Get() || !args ||
+                        call.OriginalFunctionCallPrevented() || !function) return;
+                    const bool sound_call = function == find<U::UFunction>(spawn_sound);
+                    if (!sound_call && function != find<U::UFunction>(spawn_particle)) return;
+                    const auto object_arg = [&](const U::TCHAR* field_name) {
+                        auto* argument = field<U::FObjectProperty>(function, field_name);
+                        return argument ? argument->GetObjectPropertyValue(argument->ContainerPtrToValuePtr<void>(args)) : nullptr;
+                    };
+                    auto* location = field<U::FStructProperty>(function, STR("Location"));
+                    if (!location || location->GetSize() != sizeof(FixtureVector) ||
+                        object_arg(STR("WorldContextObject")) != dock_bottle.pawn.Get() || !live(object_arg(STR("ReturnValue")))) return;
+                    FixtureVector point{};
+                    std::memcpy(point.data(), location->ContainerPtrToValuePtr<void>(args), sizeof(point));
+                    const auto& expected = dock_bottle.impact;
+                    if (std::hypot(point[0] - expected[0], point[1] - expected[1], point[2] - expected[2]) >= 100) return;
+                    if (sound_call)
+                    {
+                        auto* sound = object_arg(STR("Sound"));
+                        if (sound && sound == dock_bottle.sound.Get()) ++dock_bottle.audio;
+                    }
+                    else
+                    {
+                        const auto* system = object_arg(STR("SystemTemplate"));
+                        if (system && system->GetPathName() == STR("/Game/Assets/PFX/NI_BrokenBottle_WtLiquid.NI_BrokenBottle_WtLiquid"))
+                            ++dock_bottle.particles;
+                    }
+                }, {false, false, STR("SilverfishCoopPrivate"), STR("Observe stock bottle sound and particles")});
+            if (hook == Hooks::ERROR_ID) return "dock_bottle_fixture_audio_hook_unavailable";
+            dock_bottle = {world, bottle, pawn, sound, {point.X(), point.Y(), point.Z() - 120}};
+            return std::format("stock-dock-bottle-ready\t{:.4f}\t{:.4f}\t{:.4f}", point.X(), point.Y(), point.Z());
+        }
+        if (dock_bottle.world.Get() != world || dock_bottle.pawn.Get() != pawn) return "dock_bottle_fixture_stale_witness";
+        auto* actor = static_cast<U::AActor*>(dock_bottle.actor.Get());
+        const bool intact = stock_actor(actor, world, host ? 3 : 1) && actor->GetClassPrivate() == type &&
+            bool_field(actor, STR("Broken"), false);
+        if (verb == "bottle-local-break" && !host && intact)
+        {
+            auto* method = actor->GetFunctionByNameInChain(STR("PropBroken"));
+            auto* location = field<U::FStructProperty>(method, STR("HitLoc"));
+            auto* source = field<U::FObjectProperty>(method, STR("Instigator"));
+            const auto position = actor->K2_GetActorLocation();
+            struct Args { FixtureVector position; U::AActor* instigator; } args{{position.X(), position.Y(), position.Z()}, pawn};
+            if (!method || method->GetNumParms() != 2 || method->GetParmsSize() != sizeof(args) || method->GetReturnProperty() ||
+                !location || location->GetOffset_Internal() != 0 || location->GetSize() != sizeof(FixtureVector) ||
+                !source || source->GetOffset_Internal() != sizeof(FixtureVector)) return "dock_bottle_fixture_break_schema_unavailable";
+            actor->ProcessEvent(method, &args);
+            return stock_actor(actor, world, 1) && bool_field(actor, STR("Broken"), false)
+                ? "stock-dock-bottle-guest-intact" : "dock_bottle_fixture_guest_broke_prop";
+        }
+        if (verb == "bottle-impact" && host && intact)
+        {
+            auto* mesh = object_field(actor, STR("PropMesh"));
+            calls::Call simulate{mesh, light, 1, 1};
+            constexpr auto bone = sizeof(FixtureVector);
+            calls::Call impulse{mesh, STR("/Script/Engine.PrimitiveComponent:AddImpulse"), 3, bone + sizeof(U::FName) + 1};
+            if (!simulate.set_bool(STR("bSimulate"), 0, true) ||
+                !impulse.structure(STR("Impulse"), 0, bone, STR("/Script/CoreUObject.Vector")) ||
+                !impulse.param<U::FNameProperty>(STR("BoneName"), bone, sizeof(U::FName)) ||
+                !impulse.set_bool(STR("bVelChange"), bone + sizeof(U::FName), true)) return "dock_bottle_fixture_impact_unavailable";
+            simulate.invoke(mesh);
+            impulse.copy_at(0, FixtureVector{0, 0, -1800});
+            impulse.copy_at(bone, U::FName{});
+            impulse.invoke(mesh);
+            return "stock-dock-bottle-released";
+        }
+        if (verb != "bottle-read") return "dock_bottle_fixture_wrong_action";
+        unsigned pools{};
+        if (auto* pool_type = find<U::UClass>(STR("/Game/Classes/Anomalies/AcidPool_BP.AcidPool_BP_C")); kind == "acid" && pool_type)
+        {
+            std::vector<U::AActor*> actors;
+            U::UGameplayStatics::GetAllActorsOfClass(world, pool_type, actors);
+            for (auto* pool : actors)
+            {
+                if ((!stock_actor(pool, world, 3) && (host || !stock_actor(pool, world, 1))) ||
+                    pool->GetActorEnableCollision() != host || bool_field(pool, STR("FizzledOut"), true)) continue;
+                const auto point = pool->K2_GetActorLocation();
+                const auto& p = dock_bottle.impact;
+                if (std::hypot(point.X() - p[0], point.Y() - p[1], point.Z() - p[2]) < 100) ++pools;
+            }
+        }
+        return std::format("stock-dock-bottle-state\t{}\t{}\t{}\t{}", intact, dock_bottle.audio, dock_bottle.particles, pools);
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -559,6 +723,8 @@ namespace
             return dock_flare_fixture(seat, pawn, verb, argument, host);
         if (request.action == 194 && (verb == "plank-break" || verb == "plank-read"))
             return dock_warehouse_debris(seat, world, verb, host);
+        if (request.action == 194 && verb.starts_with("bottle-"))
+            return dock_bottle_fixture(seat, pawn, world, verb, argument, host);
         if (request.action == 193 && (verb == "loadout" || verb == "match-loadout" || verb == "seed-loadout"))
         {
             const auto separator = argument.find('|');

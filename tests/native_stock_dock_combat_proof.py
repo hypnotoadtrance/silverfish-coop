@@ -987,6 +987,52 @@ async def warehouse_debris(shared, fixture, identity, *, host=False):
            board=bool(board), visible=visible, replicated=replicated)
 
 
+async def bottle_impact(shared, fixture, identity, kind, *, host=False):
+    side = "b" if host else "a"
+
+    async def command(verb):
+        return await fixture_reply(fixture, 194, f"bottle-{verb}|{kind}", retry=(b"dock_fixture_waiting_bottle_",))
+
+    async def state():
+        raw = await command("read")
+        tag, intact, audio, particles, pools = raw.split(b"\t")
+        assert tag == b"stock-dock-bottle-state" and intact in {b"true", b"false"}, raw
+        return intact == b"true", int(audio), int(particles), int(pools)
+
+    def position(raw):
+        tag, *coordinates = raw.split(b"\t")
+        assert tag == b"stock-dock-bottle-ready" and len(coordinates) == 3, raw
+        return tuple(map(float, coordinates))
+
+    prefix = f"stock-dock-bottle-{kind}"
+    if host:
+        staged = position(await command("stage"))
+        assert await state() == (True, 0, 0, 0)
+        record(shared, f"b-{prefix}-staged", identity, position=staged)
+        await witness(shared, f"a-{prefix}-intact", identity)
+        assert await command("impact") == b"stock-dock-bottle-released"
+    else:
+        staged = await witness(shared, f"b-{prefix}-staged", identity)
+        watched = position(await command("watch"))
+        assert math.dist(watched, staged["position"]) <= 25, (watched, staged)
+        assert await command("local-break") == b"stock-dock-bottle-guest-intact"
+        assert await state() == (True, 0, 0, 0)
+        record(shared, f"a-{prefix}-intact", identity)
+
+    expected = (False, int(not host), int(not host), int(kind == "acid"))
+    last = None
+    try:
+        async with asyncio.timeout(7):
+            while (last := await state()) != expected:
+                assert last[1] <= 1 and last[2] <= 1 and last[3] <= 1, last
+                await asyncio.sleep(.075)
+    except TimeoutError as error:
+        raise AssertionError(f"{kind} impact on seat {side}: {last!r}, expected {expected!r}") from error
+    await asyncio.sleep(.3)
+    assert await state() == expected
+    record(shared, f"{side}-{prefix}-proof", identity, verified=True, audio=last[1], particles=last[2], pools=last[3])
+
+
 async def guest(shared, fixture, client, identity, role_frame):
     current = await guest_leg(shared, fixture, client, identity, ROUTES[0], role_frame, "entry")
     if current is None:
@@ -998,6 +1044,9 @@ async def guest(shared, fixture, client, identity, role_frame):
     if os.environ.get(DEBRIS_FLAG) == "1":
         await run_optional(shared, current, "a", warehouse_debris(shared, fixture, current),
                            name="warehouse-debris", area=DOCK, timeout=25)
+        for kind in ("booze", "acid"):
+            await run_optional(shared, current, "a", bottle_impact(shared, fixture, current, kind),
+                               name=f"bottle-{kind}", area=DOCK, timeout=27)
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "a", guest_flare(shared, fixture, client, current),
                            name="dock-flare", area=DOCK, timeout=45)
@@ -1021,6 +1070,9 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     if os.environ.get(DEBRIS_FLAG) == "1":
         await run_optional(shared, current, "b", warehouse_debris(shared, fixture, current, host=True),
                            name="warehouse-debris", area=DOCK, timeout=25)
+        for kind in ("booze", "acid"):
+            await run_optional(shared, current, "b", bottle_impact(shared, fixture, current, kind, host=True),
+                               name=f"bottle-{kind}", area=DOCK, timeout=27)
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "b", host_flare(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                            name="dock-flare", area=DOCK, timeout=45)

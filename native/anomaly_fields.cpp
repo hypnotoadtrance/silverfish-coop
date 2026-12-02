@@ -1893,7 +1893,8 @@ namespace
 
         auto* server = object(driver, STR("ServerConnection"));
         const auto local_role = role->GetPropertyValueInContainer(actor);
-        if (guest_session)
+        const bool resident_guest = server && silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        if (guest_session || resident_guest)
         {
             // The acid override spawns its own pool after the inherited glass break.
             // Stop the override before either side effect can run on a guest.

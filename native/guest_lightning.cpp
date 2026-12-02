@@ -839,7 +839,23 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
                 std::hypot(charge.point[0] - point[0], charge.point[1] - point[1], charge.point[2] - point[2]) < 3)
                 retire_charge(charge);
     }
+    const auto play_audio = [&]() -> bool {
+        auto* source = sound_asset.Get();
+        if (!source || (media.falloff && !falloff) || volume <= 0) return false;
+        auto* audio = add_sound(pawn, source, point, {}, static_cast<float>(volume), falloff);
+        if (!audio) return false;
+        if (media.falloff) set_distance(audio, pawn, point);
+        return true;
+    };
     unsigned played{};
+    if (media.prop_break)
+    {
+        // A missing shatter sound must leave the cue retryable. Wait before
+        // spawning debris effects so a retry cannot play them twice.
+        if (!play_audio()) return {};
+        played |= native_weapon_cues::Effect::audio;
+        if (seat.Get() != pawn) return played;
+    }
     if (auto* effect = visual.Get())
         if (auto* result = add_effect(pawn, effect, point, {}, {scale, scale, scale}))
         {
@@ -851,13 +867,7 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
                 *oldest = {world, result, point, Clock::now() + std::chrono::seconds{3}};
             }
         }
-    if (seat.Get() != pawn) return played;
-    if (auto* source = sound_asset.Get(); source && (!media.falloff || falloff) && volume > 0)
-        if (auto* audio = add_sound(pawn, source, point, {}, static_cast<float>(volume), falloff))
-        {
-            if (media.falloff) set_distance(audio, pawn, point);
-            played |= native_weapon_cues::Effect::audio;
-        }
+    if (!media.prop_break && seat.Get() == pawn && play_audio()) played |= native_weapon_cues::Effect::audio;
     return played;
 }
 
