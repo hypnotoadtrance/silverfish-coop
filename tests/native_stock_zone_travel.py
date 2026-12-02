@@ -1796,9 +1796,12 @@ async def await_stock_power(fixture, name, desired, client=None):
                            f"received host state {expected!r}, last projected state {cached!r}") from error
 
 
-async def prove_guest_power(shared, fixture, client, identity):
+WAREHOUSE_LATCH = f"DoorLatch_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.DoorLatch_BP_C_2"
+
+
+async def prove_guest_power(shared, fixture, client, identity, *, label="power"):
     initial = fingerprint(client.bridge.process.profile)
-    test = await message(shared / "b-stock-power-placed.json", lambda row: quick_slot_match(identity, row), timeout=18)
+    test = await message(shared / f"b-stock-{label}-placed.json", lambda row: quick_slot_match(identity, row), timeout=18)
     actor = test["actor"]
     stock = await await_stock_power(fixture, actor, test["state"], client)
     assert stock.endswith(b"\tnone"), stock
@@ -1806,33 +1809,34 @@ async def prove_guest_power(shared, fixture, client, identity):
     press = await fixture.action(27, actor)
     assert press == b"stock_interact_pressed", press
     await await_stock_power(fixture, actor, updated, client)
-    runtime.write_json(shared / "a-stock-power-pressed.json", {**identity, "actor": actor, "state": updated})
-    await message(shared / "b-stock-power-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
+    runtime.write_json(shared / f"a-stock-{label}-pressed.json", {**identity, "actor": actor, "state": updated})
+    await message(shared / f"b-stock-{label}-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
     await await_stock_power(fixture, actor, test["state"], client)
     assert fingerprint(client.bridge.process.profile) == initial
-    runtime.write_json(shared / "a-stock-power-applied.json", {**identity, "actor": actor})
+    runtime.write_json(shared / f"a-stock-{label}-applied.json", {**identity, "actor": actor})
 
 
-async def prove_host_power(shared, fixture, engine, host, identity, checkpoint):
+async def prove_host_power(shared, fixture, engine, host, identity, checkpoint, *, label="power", actor=None):
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    actor = (await fixture.action(26)).decode("ascii")
-    assert native_stock_switch.actor_package(actor) == OBSERVATORY, actor
+    if actor is None:
+        actor = (await fixture.action(26)).decode("ascii")
+    assert native_stock_switch.actor_package(actor) == identity["map"], actor
     stock = await fixture.action(28, actor)
     assert stock in (b"power\t0\tnone", b"power\t1\tnone"), stock
     state = stock.split(b"\t")[1] == b"1"
-    runtime.write_json(shared / "b-stock-power-placed.json", {**identity, "actor": actor, "state": state})
-    changed = await message(shared / "a-stock-power-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
+    runtime.write_json(shared / f"b-stock-{label}-placed.json", {**identity, "actor": actor, "state": state})
+    changed = await message(shared / f"a-stock-{label}-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
     assert changed["actor"] == actor and changed["state"] is not state, changed
     await await_stock_power(fixture, actor, changed["state"])
     press = await fixture.action(27, actor)
     assert press == b"stock_interact_pressed", press
     await await_stock_power(fixture, actor, state)
-    runtime.write_json(shared / "b-stock-power-restored.json", {**identity, "actor": actor})
-    applied = await message(shared / "a-stock-power-applied.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    runtime.write_json(shared / f"b-stock-{label}-restored.json", {**identity, "actor": actor})
+    applied = await message(shared / f"a-stock-{label}-applied.json", lambda row: quick_slot_match(identity, row), timeout=12)
     assert applied["actor"] == actor
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
-    runtime.write_json(shared / "b-stock-power-proof.json", {
+    runtime.write_json(shared / f"b-stock-{label}-proof.json", {
         **applied, "verified": True, "checkpoint_unchanged": True, "initially_powered": state,
     })
 
@@ -5610,6 +5614,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
                 await run_optional(shared, identity, "a", crates.guest_host_trunk(
                     shared, fixture, client, identity), name="host-trunk", area=CROSSROADS, timeout=85)
+        if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a",
+                               prove_guest_power(shared, fixture, client, identity, label="warehouse-latch"),
+                               name="warehouse-latch", area=CROSSROADS)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -6490,6 +6500,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
                 await run_optional(shared, guest, "b", crates.host_stock_trunk(
                     shared, fixture, engine, host, guest, pawn, checkpoint), name="host-trunk", area=CROSSROADS, timeout=85)
+        if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_power(
+                shared, fixture, engine, host, guest, checkpoint, label="warehouse-latch", actor=WAREHOUSE_LATCH),
+                name="warehouse-latch", area=CROSSROADS)
         if index == 1 and os.environ.get(STOCK_JAMMER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

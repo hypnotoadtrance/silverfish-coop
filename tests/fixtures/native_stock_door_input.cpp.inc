@@ -339,6 +339,8 @@ namespace silverfish::stock_power_fixture
     constexpr const char* power_proof = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF";
     constexpr std::string_view warehouse_circuit =
         "CircutBox_BP_C /Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1";
+    constexpr std::string_view warehouse_latch =
+        "DoorLatch_BP_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.DoorLatch_BP_C_2";
 
     bool streamed_lever(std::string_view name)
     {
@@ -356,10 +358,11 @@ namespace silverfish::stock_power_fixture
 
     bool qualified(const power::Seat& seat, std::string_view name = {})
     {
+        const auto* world = name == warehouse_latch ? STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P")
+            : name == warehouse_circuit ? STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P")
+            : STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P");
         return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
-            standing(seat.pawn) && seat.world->GetPathName() == (name == warehouse_circuit
-                ? STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P")
-                : STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"));
+            standing(seat.pawn) && seat.world->GetPathName() == world;
     }
 
     std::string discover_tv(const power::Seat& seat)
@@ -397,6 +400,13 @@ namespace silverfish::stock_power_fixture
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (name == warehouse_latch)
+        {
+            auto* door = object_field(actor, STR("Door"));
+            if (!live(door) || door->GetPathName() != STR("/Game/Classes/Maps/Maps_OverWorld/"
+                "CrossRoads_P.CrossRoads_P:PersistentLevel.Door_Metal_03_Window_BP_C_16"))
+                return "stock_power_fixture_linked_warehouse_door_unavailable";
+        }
         const bool branch = perdition_power(name) && name.starts_with("BasicBranch_BP_C ");
         if (name == warehouse_circuit || streamed_lever(name) || branch)
         {
@@ -513,7 +523,7 @@ namespace silverfish::stock_power_fixture
         if (!qualified(seat, name) || !power::read(seat, name)) return "stock_power_fixture_scope_unavailable";
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return "stock_power_fixture_actor_missing";
-        auto* box = object_field(actor, STR("Box"));
+        auto* box = object_field(actor, name == warehouse_latch ? STR("Box_Knob") : STR("Box"));
         auto* working = field<U::FBoolProperty>(actor, STR("Working"));
         auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
         if (!live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
@@ -553,7 +563,8 @@ namespace silverfish::stock_power_fixture
             outcome = invoke(pawn, box, target, power_proof);
             if (!missed(outcome))
             {
-                if (streamed_lever(name) || perdition_power(name)) pawn->K2_TeleportTo(original, facing);
+                if (name == warehouse_latch || streamed_lever(name) || perdition_power(name))
+                    pawn->K2_TeleportTo(original, facing);
                 return std::string(outcome);
             }
         }

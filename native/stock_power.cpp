@@ -37,7 +37,7 @@ namespace
     using Clock = std::chrono::steady_clock;
 
     enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch,
-                      interlock, generator, branch, scripted_door, alarm, container_alarm, point_light, spot_light };
+                      interlock, generator, branch, scripted_door, door_latch, alarm, container_alarm, point_light, spot_light };
     constexpr auto alarm_type = STR("/Game/Classes/DynamicLights/AlarmLight_BP.AlarmLight_BP_C");
     struct Profile
     {
@@ -58,6 +58,7 @@ namespace
         Profile{STR("/Game/Classes/ScriptingActors/Switch_EatherGenerator_BP.Switch_EatherGenerator_BP_C"), STR("Active"), Kind::generator},
         Profile{STR("/Game/Classes/ScriptingActors/BasicBranch_BP.BasicBranch_BP_C"), STR("Powered"), Kind::branch},
         Profile{STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C"), STR("Open"), Kind::scripted_door},
+        Profile{STR("/Game/Assets/StaticMeshes/Doors/DoorLatch_BP.DoorLatch_BP_C"), STR("Locked"), Kind::door_latch},
         Profile{alarm_type, STR("Looping"), Kind::alarm},
         Profile{STR("/Game/Classes/Actors/Lootables/ElectronicLocker_01_BP.ElectronicLocker_01_BP_C"), STR("Looping"), Kind::container_alarm},
         Profile{STR("/Game/Classes/Actors/Lootables/Loot_Machine_01_BP.Loot_Machine_01_BP_C"), STR("Looping"), Kind::container_alarm},
@@ -142,6 +143,7 @@ namespace
         U::FBoolProperty *power{}, *broken{};
         U::AActor* alarm{};
         U::UObject* alarm_audio{};
+        U::AActor* latch_door{};
     };
 
     bool resolve_alarm(Device& device, U::UObject* value, U::UObject* level)
@@ -194,9 +196,28 @@ namespace
             }
             return resolve_alarm(device, alarm, level) ? std::optional{device} : std::nullopt;
         }
+        constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
+        if (kind->kind == Kind::door_latch)
+        {
+            auto* door_actor = object(actor, STR("Door"));
+            auto* base = find<U::UClass>(STR("/Game/Assets/StaticMeshes/Doors/BasicDoor_Master.BasicDoor_Master_C"));
+            if (!base || !live(door_actor) || !door_actor->IsA(base) || !door_actor->HasAnyFlags(U::RF_WasLoaded) ||
+                flag(door_actor, STR("bActorIsBeingDestroyed"))) return {};
+            device.latch_door = static_cast<U::AActor*>(door_actor);
+            if (!silverfish::native_zone::visible_actor_level(device.latch_door, seat.world)) return {};
+            if (!seat.server)
+            {
+                auto* target_role = field<U::FByteProperty>(door_actor, STR("Role"));
+                if (!target_role || target_role->GetPropertyValueInContainer(door_actor) != 3) return {};
+            }
+            device.power = field<U::FBoolProperty>(door_actor, kind->power);
+            device.hit = component(actor, STR("Box_Knob"), STR("/Script/Engine.BoxComponent"));
+            if (!device.power || !device.hit || !field<U::FBoolProperty>(door_actor, STR("Open")) ||
+                !field<U::FBoolProperty>(door_actor, STR("LockBroken"))) return {};
+            return device;
+        }
         device.power = field<U::FBoolProperty>(actor, kind->power);
         if (!device.power) return {};
-        constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
         if (kind->linked_light())
         {
             const bool spot = kind->kind == Kind::spot_light;
@@ -259,7 +280,7 @@ namespace
 
     Power::State state(const Device& device)
     {
-        auto* receiver = device.alarm ? device.alarm : device.actor;
+        auto* receiver = device.alarm ? device.alarm : device.latch_door ? device.latch_door : device.actor;
         const auto lamp = !device.broken ? Lamp::none :
             device.broken->GetPropertyValueInContainer(receiver) ? Lamp::broken : Lamp::intact;
         return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(receiver), lamp};
@@ -483,6 +504,20 @@ namespace
     {
         return state(device).powered == desired ||
             (press_circuit(device, guest_pawn) && state(device).powered == desired);
+    }
+
+    bool latch_can_toggle(const Device& device)
+    {
+        return !flag(device.latch_door, STR("Open")) && !flag(device.latch_door, STR("LockBroken"));
+    }
+
+    bool settle_latch(const Device& device, U::UObject* pawn, bool desired)
+    {
+        if (state(device).powered == desired) return true;
+        if (!latch_can_toggle(device)) return false;
+        const U::FWeakObjectPtr target{device.latch_door};
+        return press_circuit(device, pawn) && target.Get() == device.latch_door &&
+            object(device.actor, STR("Door")) == device.latch_door && state(device).powered == desired;
     }
 
     const U::TCHAR* power_wiring(const Profile& profile)
@@ -884,6 +919,12 @@ namespace
             return {};
         case Kind::generator:
             return project_generator(device, expected.powered) ? std::string_view{} : "stock_switch_generator_unverified";
+        case Kind::door_latch:
+            // The stock interaction runs on the acting seat and the host. The
+            // observer needs the lock state without replaying AddToSaveState.
+            if (expected.powered && flag(device.latch_door, STR("LockBroken"))) return "stock_switch_latch_broken";
+            device.power->SetPropertyValueInContainer(device.latch_door, expected.powered);
+            return {};
         default:
             break;
         }
@@ -996,6 +1037,7 @@ namespace silverfish::native_stock_power
             !native_interaction_input::guest_interaction_in_reach(seat.pawn, actor, hit)) return {};
         const auto current = state(*device);
         if (kind->kind == Kind::generator && current.powered) return {};
+        if (kind->kind == Kind::door_latch && !latch_can_toggle(*device)) return {};
         if (current.lamp == Lamp::broken || (kind->kind == Kind::television && !flag(actor, STR("Working")))) return {};
         if (kind->flame() && kind->kind != Kind::gas_lamp)
             return current.powered ? std::optional{false} : std::nullopt;
@@ -1048,6 +1090,11 @@ namespace silverfish::native_stock_power
         auto name = RC::to_utf8_string(actor->GetFullName());
         if (actor_path(name).empty()) return {};
         const auto current = state(*device);
+        if (device->profile->kind == Kind::door_latch)
+        {
+            if (!settle_latch(*device, seat.pawn, *press.desired_power)) return {};
+            return LocalOutcome{std::move(name), state(*device), true, streamed_actor(seat, *device)};
+        }
         if (*press.desired_power && device->profile->kind == Kind::interlock)
         {
             const auto has_power = interlock_has_power(*device);
@@ -1200,7 +1247,8 @@ namespace silverfish::native_stock_power
         if (kind == Kind::generator && !desired) return {{}, "stock_switch_generator_cannot_toggle_off"};
         if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
             return {{}, "stock_switch_requires_power"};
-        const bool applied = (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
+        const bool applied = kind == Kind::door_latch ? settle_latch(*device, guest_pawn, desired)
+            : (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied) return {{}, "stock_switch_toggle_unverified"};
         if (matches(seat, host))
