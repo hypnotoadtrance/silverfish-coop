@@ -188,9 +188,15 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
                 "CrossRoads_Office:PersistentLevel.BasicDoor_Master_C_7")
         visit = ("a" * 32, "e" * 32, CROSSROADS, "Player_FP_C guest")
         save = "b" * 32
-        frame = {"visit": visit[1], "actors": [door]}
-        args = (native_loot.LOCKPICK_PROJECT, visit[2], "@".join((*visit[:2], save, visit[3])), door)
-        bridge = SimpleNamespace(command=AsyncMock(return_value={native_loot.CRATE_UNLOCKS: [door]}))
+        crate = next(name for name in CRATES if lockable_container(name, CROSSROADS))
+        frame = {"visit": visit[1], "actors": [door, crate]}
+        args = (native_loot.LOCKPICK_PROJECT, visit[2], "@".join((*visit[:2], save, visit[3])), door, crate)
+        nonce = "0" * 32
+        raw = (f"native-stock-interaction-reply\t1\t{nonce}\tconnected\t{visit[2]}\t8"
+               f"\t{visit[3]}\taccepted\tunlocked\n{door}\n{crate}\n")
+        proof = runtime.Bridge._local_stock_interaction_reply(raw, (nonce, *args))
+        self.assertEqual(proof[native_loot.CRATE_UNLOCKS], [door, crate])
+        bridge = SimpleNamespace(command=AsyncMock(return_value=proof))
         client = SimpleNamespace(stock_interaction_scope=lambda: visit, last_game={"save_scope": save}, bridge=bridge)
         view = native_loot.CrateUnlockView()
         await view.project(client, {**frame, "visit": "f" * 32}, visit)

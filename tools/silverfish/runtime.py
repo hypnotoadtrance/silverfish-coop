@@ -4926,7 +4926,7 @@ class Bridge:
             target_in_area = native_stock_door.matches_area(fields[2], area)
         elif fields[1] == native_loot.LOCKPICK_PROJECT:
             target_in_area = (5 <= len(fields) <= 7 and fields[2] == area
-                              and all(native_loot.resident_lockpick_actor(actor, area, "crate") for actor in fields[4:]))
+                              and all(native_loot.resident_unlock_actor(actor, area) for actor in fields[4:]))
         elif fields[1] == native_loot.LOCKPICK_RESIDENT:
             target_in_area = (len(fields) == 12 and fields[6] == area
                               and native_loot.resident_lockpick_actor(fields[2], area, fields[11]))
