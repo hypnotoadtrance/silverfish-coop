@@ -85,6 +85,7 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.host = object.__new__(Host)
+        self.host.zone_epoch = "visit"
         self.host.native_profile = root / "game-user"
         self.host.pending_host_save = None
         self.host.pending_guest_saves = {}
