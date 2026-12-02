@@ -149,10 +149,20 @@ def _standing(row, baseline, health, *, mirror=False):
             and health - .01 <= row["health"] <= health + 3)
 
 
+def _ready_for_party_trial(row, pawn):
+    return (row["name"] == pawn and not row["dead"] and not row["downed_gate"]
+            and row["health"] > 1 and row["jump"] > 0)
+
+
 async def prove_guest_party(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
     baseline = await _posture(fixture, "local")
-    assert not baseline["dead"] and baseline["health"] > 0 and baseline["jump"] > 0, baseline
+    assert baseline["name"] == identity["pawn"] and not baseline["dead"], baseline
+    _write(shared, "a-stock-party-arrival", identity, posture=baseline)
+    if baseline["downed_gate"]:
+        await _read(shared, "b-stock-party-arrival-revived", identity, timeout=24)
+        baseline = await _await_posture(fixture, "local", lambda row: _ready_for_party_trial(row, identity["pawn"]))
+    assert _ready_for_party_trial(baseline, identity["pawn"]), baseline
     try:
         fired = runtime.read_json(shared / "b-stock-shot-proof.json", limit=16_384)
     except (OSError, ValueError):
@@ -197,8 +207,17 @@ async def prove_guest_party(shared, fixture, client, identity):
 async def prove_host_party(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     committed = checkpoint(engine)
     before = fingerprint(engine.profile, engine.session_directory)
-    await _read(shared, "a-stock-party-initial", identity)
+    arrival = await _read(shared, "a-stock-party-arrival", identity)
     await wait_for(lambda: host.resident_party.visit, "the native party death scope")
+    if arrival["posture"]["downed_gate"]:
+        # The scripted travel route can leave the guest downed before this
+        # independent trial. Reestablish its standing baseline by stock Interact.
+        await _await_posture(fixture, pawn, lambda row: _down(row, {"name": pawn}, mirror=True))
+        await _await_marker(fixture, pawn, True)
+        await _revive_hold(fixture, 103, pawn)
+        restored = await _await_posture(fixture, pawn, lambda row: _ready_for_party_trial(row, pawn))
+        _write(shared, "b-stock-party-arrival-revived", identity, posture=restored)
+    await _read(shared, "a-stock-party-initial", identity)
     receiver = host.native_recipients()[character]
     maximum = host.last_game["pawns"][receiver["alias"]]["max_health"]
     baseline = await _posture(fixture, pawn)
