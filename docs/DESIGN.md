@@ -70,7 +70,7 @@ Project Silverfish co-op is a shared, host-run campaign. The party shares the wo
 - Keep routine campaign changes in memory until the next checkpoint. Save on rest, travel, Save and Quit, or an explicit save request.
 - Keep the latest in-memory drop and reclaim receipts for the current world. If the game thread claims a command and its reply times out, recover the receipt using the same command fields. Readback never repeats the inventory change.
 
-A co-op seat keeps the stock bed guard active throughout its admitted session. The guard covers stock bed functions on visible actors, including inherited behavior. The host can commit rest at a qualified bed. This keeps the single-player sleep routine from loading the local save during co-op. [Stock rest guard](../native/stock_rest.cpp)
+A co-op seat keeps the stock bed guard active throughout its admitted session. The guard covers stock bed functions on visible actors, including inherited behavior. The host’s stock interaction selects a placed bed in the persistent level. The integration checks its stock functions and owned marker, reads the bed’s faction rules and alternate spawn, and advances the world’s stock clock. The save stores the full map package and exact stock bed ID. Blue Cube, Stardust return, and party recovery resolve that same bed in the destination world. For a previously unlisted return map, each admitted seat checks that the cooked package is installed. Streamed or runtime-spawned beds and custom sleep scripts still need dedicated support. [Stock rest guard](../native/stock_rest.cpp)
 
 ## Native game-thread migration
 
