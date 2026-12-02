@@ -680,6 +680,21 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await check
 
+    async def test_mounted_map_deadline_does_not_cancel_an_in_progress_action(self):
+        preflight = native_map_preflight.Preflight("/ShelterPack/Maps/ServiceRoom", "visit", {"scout"})
+        settled = False
+
+        async def finish_action():
+            nonlocal settled
+            await asyncio.sleep(.03)
+            settled = True
+
+        with patch.object(native_map_preflight, "_VOTE_WINDOW", .01):
+            self.assertFalse(await preflight.wait(lambda: True, finish_action))
+        self.assertTrue(settled)
+        self.assertEqual(preflight.pending, {"scout"})
+        self.assertFalse(preflight.missing)
+
     async def test_crossing_cannot_survive_an_application_roster_change(self):
         route = next(route for route in AUTHORED_ROUTES if route.kind == "overlap")
         host = self.host(route.source, route.destination)

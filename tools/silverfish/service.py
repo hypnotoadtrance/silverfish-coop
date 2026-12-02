@@ -1857,10 +1857,13 @@ class Host:
         except (OSError, RuntimeError, ValueError) as error:
             with contextlib.suppress(OSError, RuntimeError, ValueError):
                 last_frame = bridge.snapshot() or {}
+                last_arrival = last_frame.get("native_authored_arrival") or {}
+                last_pawn = last_frame.get("pawns", {}).get("local", {})
                 self.control.event("zone_travel_failed", source=current, destination=destination, stage=stage,
                                    reason=str(error)[:256],
                                    observed_map=last_frame.get("map"), observed_state=last_frame.get("state"),
-                                   host_pawn=bool(last_frame.get("pawns", {}).get("local")),
+                                   host_pawn=bool(last_pawn), arrival_placement=last_arrival.get("placement"),
+                                   arrival_actor=last_arrival.get("actor"),
                                    diagnostic=last_frame.get("diagnostic"),
                                    status_error=bridge.status_error)
             self.stopping = True

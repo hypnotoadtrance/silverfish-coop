@@ -5936,7 +5936,9 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
                                 "characters": [character]}, missed
     assert host.native_request_visit() == source and checkpoint(engine)["revision"] == revision
     assert fingerprint(engine.profile, engine.session_directory) == files
-    runtime.write_json(shared / "b-unlisted-travel-refused.json", {**ready, "departure": missed, "no_save": True})
+    runtime.write_json(shared / "b-unlisted-travel-refused.json", {
+        **ready, "departure": missed, "revision": revision, "no_save": True,
+    })
     await message(shared / "a-unlisted-travel-retry.json", lambda row: quick_slot_match(ready, row), timeout=12)
 
     for index, (verb, destination) in enumerate((("shop", UNLISTED_MAP), ("return", OBSERVATORY)), 1):
@@ -5951,6 +5953,7 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
         arrival = host.last_game["native_authored_arrival"]
         if destination == UNLISTED_MAP:
             assert arrival["placement"].startswith("stock-spawn:"), arrival
+            assert arrival["actor"] == host.last_game["pawns"]["local"]["name"], arrival
         else:
             assert arrival["placement"] == "arrow", arrival
         notice = {"session": host.control.generation, "source": source_map, "source_visit": source_visit,

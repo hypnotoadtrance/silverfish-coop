@@ -591,11 +591,13 @@ static std::optional<travel::Arrival> place_qualified_arrival(const session::Hos
         !session::read_pawn(roster.world, roster.pawn, false, local)) return {};
     const auto fallback = [&](std::string_view reason) -> std::optional<Arrival> {
         diagnostic = reason;
-        if (!allow_stock_spawn) return {};
-        return Arrival{local.name, "stock-spawn:" + std::string{reason}, {local.x, local.y, local.z}};
+        if (!allow_stock_spawn || roster.pawn_name.empty()) return {};
+        return Arrival{roster.pawn_name, "stock-spawn:" + std::string{reason}, {local.x, local.y, local.z}};
     };
 
-    const auto anchor = visible_entrance(roster.world, tag, diagnostic, door, discover_door);
+    auto anchor = visible_entrance(roster.world, tag, diagnostic, door, discover_door);
+    if (!anchor && discover_door && diagnostic == "arrival-door-unavailable")
+        anchor = visible_entrance(roster.world, tag, diagnostic);
     if (!anchor)
     {
         if (diagnostic == "arrival-marker-name-unavailable") return {};
