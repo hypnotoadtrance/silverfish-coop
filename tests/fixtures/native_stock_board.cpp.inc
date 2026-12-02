@@ -964,21 +964,27 @@ namespace
         const auto current = read_dock_door_stream(stream);
         if (perdition && operation == "hidden")
             return result(current && current->loaded && !current->visible ? "hidden" : "waiting");
-        if (perdition && operation == "reset-hidden" && role == Role::client)
+        if (perdition && operation == "reset-local" && role == Role::client)
         {
-            if (!current || !current->loaded || current->visible || !live(current->level)) return result("not-hidden");
+            if (!current || !current->loaded || !current->visible || !live(current->level)) return result("not-visible");
             const auto path = current->level->GetPathName() + STR(".GarageDoor_01_BP_C_2");
             auto* door = find<U::AActor>(path.c_str());
             if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
                 door->GetLevel() != current->level) return result("door-missing");
             auto* open = field<U::FBoolProperty>(door, STR("Open"));
-            auto* construction = door->GetFunctionByNameInChain(U::FName{STR("UserConstructionScript")});
-            if (!open || !open->GetPropertyValueInContainer(door) || !live(construction) ||
-                construction->GetOuterPrivate() != door->GetClassPrivate() || construction->GetNumParms() ||
-                construction->GetParmsSize()) return result("door-reset-unavailable");
-            open->SetPropertyValueInContainer(door, false);
-            door->ProcessEvent(construction, nullptr);
-            return result("hidden-door-reset");
+            auto* close = door->GetFunctionByNameInChain(U::FName{STR("Open_Close")});
+            auto* desired = field<U::FBoolProperty>(close, STR("Open"));
+            auto* links = field<U::FArrayProperty>(door, STR("Power_WhenActivated"));
+            if (!open || !live(close) || close->GetOuterPrivate() != door->GetClassPrivate() ||
+                close->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) || close->GetNumParms() != 1 ||
+                close->GetParmsSize() != 1 || close->GetReturnProperty() || !desired ||
+                desired->GetOffset_Internal() || !desired->HasAnyPropertyFlags(U::CPF_Parm) ||
+                !links || U::FScriptArrayHelper(links, links->ContainerPtrToValuePtr<void>(door)).Num())
+                return result("door-reset-unavailable");
+            std::uint8_t args{};
+            desired->SetPropertyValueInContainer(&args, false);
+            door->ProcessEvent(close, &args);
+            return result(open->GetPropertyValueInContainer(door) ? "door-still-open" : "local-door-reset");
         }
         if (operation != "ready") return result("unknown-action");
         if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
