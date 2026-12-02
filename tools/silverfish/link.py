@@ -39,6 +39,7 @@ except ModuleNotFoundError:
 
 from .native_guest_consumable import RESULT as GUEST_CONSUMABLE_ACTIONS
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
+from .udp_socket import ignore_peer_resets
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
 from .gameplay_snapshot import ROW_CHANGES as GAMEPLAY_ROW_CHANGES
 from .gameplay_snapshot import WORLD_SECTION as GAMEPLAY_WORLD
@@ -2107,6 +2108,7 @@ async def start_host(
         create_protocol=lambda *args, **kwargs: _HostProtocol(link, *args, **kwargs),
         retry=True,
     )
+    ignore_peer_resets(link._server._transport)
     return link
 
 

@@ -1035,6 +1035,28 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         await self.exchange(1200)
         self.assertTrue(self.disconnected.empty())
 
+    async def test_shared_listener_still_admits_guests_after_a_game_socket_disappears(self):
+        new_request = self.guest_request("new-guest")
+        await self.host_for_guests(self.request, new_request)
+        self.assertTrue((await self.connect_guest())["accepted"])
+        await self.exchange(128)
+        vanished = self.request["guest_id"]
+        old_route = self.host.guest_endpoint(vanished)
+        # Simulate a process exit without sending a QUIC close to the shared server.
+        self.client._protocol._transport.abort()
+        for _ in range(3):
+            self.game_host.sendto(b"game update for the lost guest", old_route)
+            await asyncio.sleep(.03)
+
+        self.assertTrue(self.host.connected(vanished))
+        self.assertEqual(await link.direct_request(*self.host.address, {"direct": "discover"}, certificate=None),
+                         {"accepted": False, "reason": "direct_join_disabled"})
+        newcomer = await start_client()
+        self.addAsyncCleanup(newcomer.close)
+        self.assertTrue((await self.connect_guest(new_request, client=newcomer))["accepted"])
+        self.assertEqual(await newcomer.request({"guest_id": "claimed"}),
+                         {"authenticated_guest": new_request["guest_id"], "claimed_guest": "claimed"})
+
     async def test_wrong_certificate_blocks_admission(self):
         with self.assertRaisesRegex(LinkError, "handshake failed"):
             await self.connect_guest(identity=make_server_identity())

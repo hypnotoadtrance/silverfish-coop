@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from .runtime import MOD_VERSION
 from .steamworks import LOBBY_CHAT_UPDATE
+from .udp_socket import ignore_peer_resets
 
 if TYPE_CHECKING:
     from .steamworks import Steamworks
@@ -367,6 +368,7 @@ class SteamTransport:
             transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
                 lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
             )
+            ignore_peer_resets(transport)
             if generation != self._generation:
                 transport.close()
                 raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
