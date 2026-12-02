@@ -2741,7 +2741,8 @@ namespace
         if (seat.server)
         {
             std::erase_if(resident_power, [&](const auto& row) {
-                return row.streamed_occurrence && !door::streamed_actor_visible(seat, row.streamed_occurrence->Get());
+                return row.streamed_occurrence && !door::streamed_actor_visible(seat, row.streamed_occurrence->Get()) &&
+                    power::retire_alarm(seat, row.actor);
             });
         }
         else
@@ -2769,7 +2770,7 @@ namespace
                     .append(std::to_string(resident_power_census)).push_back('\n');
         }
         for (const auto& row : resident_power)
-            if (row.state) append_power_state(frame, area, row.actor, *row.state, seat.server ? 0 : row.version);
+            if (row.state) append_power_state(frame, area, row.actor, *row.state, row.version);
     }
 
     std::string resident_input_prefix(std::string_view action,
@@ -7688,8 +7689,25 @@ namespace
                             const auto row = split_fixed_fields<4>(entry, '|');
                             if (!row || (*row)[0].size() > 384) continue;
                             const auto version = unsigned_field((*row)[3]);
+                            if (!version || *version <= 0) continue;
+                            if ((*row)[2] == "absent")
+                            {
+                                if (*acknowledgement || (*row)[1] != "0") continue;
+                                const auto cache = std::ranges::find(resident_power, (*row)[0], &ResidentPower::actor);
+                                if (cache != resident_power.end())
+                                {
+                                    if (cache->version == 0 || cache->version > static_cast<std::uint64_t>(*version) ||
+                                        (cache->pending && cache->expires > now) ||
+                                        !power::retire_alarm(seat, cache->actor)) continue;
+                                    resident_power.erase(cache);
+                                }
+                                rows.append("native-stock-switch-absent\t").append(area).push_back('\t');
+                                append_status_field(rows, (*row)[0]);
+                                rows.push_back('\n');
+                                continue;
+                            }
                             const auto expected = parse_power_state((*row)[1], (*row)[2]);
-                            if (!version || *version <= 0 || !expected) continue;
+                            if (!expected) continue;
                             const auto target = power::projection_target(seat, (*row)[0]);
                             auto* cache = target ? track_resident_power((*row)[0], *target) : nullptr;
                             if (!cache) continue;
@@ -7702,7 +7720,7 @@ namespace
                             if (!power::apply(seat, cache->actor, *expected).empty()) continue;
                             cache->state = expected;
                             cache->version = *version;
-                            append_power_state(rows, area, cache->actor, *expected);
+                            append_power_state(rows, area, cache->actor, *expected, cache->version);
                         }
                     }
                 }

@@ -2995,6 +2995,80 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
 
 
+async def wall_alarm_devices(fixture):
+    raw = await fixture.action(212, "alarm-ready")
+    status, alarm, locker = raw.decode("ascii").split("\t")
+    assert status == "stock-alarm-ready" and alarm.endswith(".AlarmLight_BP_C_4744")
+    assert locker.endswith(".ElectronicLocker_01_BP_C_1")
+    return alarm, locker
+
+
+async def wall_alarm_state(fixture, device, active):
+    async with asyncio.timeout(6):
+        while True:
+            raw = await fixture.action(212, f"alarm-read-{device}")
+            fields = raw.decode("ascii").split("\t")
+            assert len(fields) == 4 and fields[0] == "stock-alarm-state", raw
+            _, looping, visible, audio = fields
+            if looping == str(int(active)) and (active or visible == "0"):
+                return {"active": looping == "1", "visible": visible == "1", "audio_active": audio == "1"}
+            await asyncio.sleep(.05)
+
+
+async def prove_guest_wall_alarms(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    alarm, locker = await wall_alarm_devices(fixture)
+    assert not (await wall_alarm_state(fixture, "door", False))["visible"]
+    runtime.write_json(shared / "a-stock-wall-alarms-ready.json", {**identity, "door": alarm, "locker": locker})
+    door_started = await wall_alarm_state(fixture, "door", True)
+    door_stopped = await wall_alarm_state(fixture, "door", False)
+    runtime.write_json(shared / "a-stock-wall-door-alarm.json", {**identity, "started": door_started, "stopped": door_stopped})
+    locker_started = await wall_alarm_state(fixture, "locker", True)
+    locker_version = await wait_for(
+        lambda: client.last_game.get(native_stock_switch.KEY, {}).get(locker, {}).get(native_stock_switch.OBSERVED),
+        "the locker alarm on the guest's co-op stream", timeout=6)
+    runtime.write_json(shared / "a-stock-wall-locker-alarm.json", {**identity, "started": locker_started, "version": locker_version})
+    await message(shared / "b-stock-wall-alarms-hidden.json", match, timeout=10)
+    retired = await wall_alarm_state(fixture, "locker", False)
+    frame = client.gameplay[native_stock_switch.KEY]
+    assert locker not in frame["switches"] and frame["sequence"] >= locker_version, frame
+    runtime.write_json(shared / "a-stock-wall-alarms-proof.json",
+                       {**identity, "door": alarm, "locker": locker, "door_started": door_started,
+                        "door_stopped": door_stopped, "locker_started": locker_started, "locker_retired": retired,
+                        "locker_version": locker_version, "census": frame["sequence"], "guest_level_visible": True})
+
+
+async def prove_host_wall_alarms(shared, fixture, host, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    alarm, locker = await wall_alarm_devices(fixture)
+    guest = await message(shared / "a-stock-wall-alarms-ready.json", match, timeout=12)
+    assert guest["door"] == alarm and guest["locker"] == locker, guest
+    await wait_for(lambda: host.last_game.get(native_stock_switch.KEY, {}).get(alarm),
+                   "the stock garage alarm in the host's authored power view", timeout=8)
+    started = await fixture.action(212, "alarm-start-door")
+    assert started == b"stock-alarm-started", started
+    door_on = await wall_alarm_state(fixture, "door", True)
+    door_off = await wall_alarm_state(fixture, "door", False)
+    observed = await message(shared / "a-stock-wall-door-alarm.json", match, timeout=12)
+    assert observed["started"]["active"] and not observed["stopped"]["active"], observed
+    started = await fixture.action(212, "alarm-start-locker")
+    assert started == b"stock-alarm-started", started
+    locker_on = await wall_alarm_state(fixture, "locker", True)
+    observed = await message(shared / "a-stock-wall-locker-alarm.json", match, timeout=12)
+    assert observed["started"]["active"] and (await wall_alarm_state(fixture, "locker", True))["active"], observed
+    assert await fixture.action(212, "alarm-hide") == b"stock-alarm-hide-queued"
+    async with asyncio.timeout(8):
+        while (hidden := await fixture.action(212, "alarm-hidden")) == b"stock-alarm-waiting":
+            await asyncio.sleep(.05)
+    assert hidden == b"stock-alarm-hidden", hidden
+    runtime.write_json(shared / "b-stock-wall-alarms-hidden.json", identity)
+    retired = await message(shared / "a-stock-wall-alarms-proof.json", match, timeout=10)
+    assert retired["guest_level_visible"] and not retired["locker_retired"]["active"], retired
+    runtime.write_json(shared / "b-stock-wall-alarms-proof.json",
+                       {**retired, "host_door_started": door_on, "host_door_stopped": door_off,
+                        "host_locker_started": locker_on, "host_level_hidden": True})
+
+
 async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     actor = await load_wall_tape_trigger(fixture)
@@ -3048,6 +3122,7 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         runtime.write_json(shared / "a-stock-wall-tape-trigger-proof.json",
                            {**identity, "actor": actor, "quest": WALL_TAPE_QUEST, "step": 2, "replayed": True,
                             "rewards_before": before, "rewards_after": rewards})
+        await prove_guest_wall_alarms(shared, fixture, client, identity)
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
     for initiator in ("guest", "host"):
@@ -3074,6 +3149,7 @@ async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoi
         assert await wall_tape_rewards(fixture) == outcome["rewards_after"] == expected
         assert checkpoint(engine)["revision"] == baseline
         runtime.write_json(shared / "b-stock-wall-tape-trigger-proof.json", {**outcome, "checkpoint_unchanged": True})
+        await prove_host_wall_alarms(shared, fixture, host, identity)
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
     for initiator in ("guest", "host"):
@@ -5227,7 +5303,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="simmi", area=OBSERVATORY)
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_wall_tape_trigger(shared, fixture, client, identity),
-                               name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=90)
             await run_optional(shared, identity, "a", prove_guest_scripted_aggression(shared, fixture, client, identity),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
@@ -5974,7 +6050,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
-                               name="wall-tape-trigger", area=OBSERVATORY, timeout=66)
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=90)
             await run_optional(shared, guest, "b", prove_host_scripted_aggression(shared, fixture, guest, pawn, checkpoint, engine),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b",

@@ -727,6 +727,75 @@ namespace
     constexpr auto wall_tape_quest = "QPO_WallTape";
     std::string_view trigger_fixture_quest = wall_tape_quest;
 
+    std::string wall_alarm_fixture(U::UObject* stream, std::string_view operation, Role role)
+    {
+        const auto current = read_dock_door_stream(stream);
+        if (operation == "alarm-hidden")
+            return current && current->loaded && !current->visible ? "stock-alarm-hidden" : "stock-alarm-waiting";
+        if (operation == "alarm-hide" && role == Role::host)
+        {
+            board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            if (!visible.set_bool(STR("bInShouldBeVisible"), 0, false)) return "stock-alarm-hide-failed";
+            visible.invoke(stream);
+            return "stock-alarm-hide-queued";
+        }
+        if (!current || !current->loaded || !current->visible || !live(current->level)) return "stock-alarm-waiting";
+        const auto level = current->level->GetPathName();
+        auto* door = find<U::AActor>((level + STR(".GarageDoor_01_BP_C_0")).c_str());
+        auto* direct = find<U::AActor>((level + STR(".AlarmLight_BP_C_4744")).c_str());
+        auto* locker = find<U::AActor>((level + STR(".ElectronicLocker_01_BP_C_1")).c_str());
+        if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
+            !exact(locker, STR("/Game/Classes/Actors/Lootables/ElectronicLocker_01_BP.ElectronicLocker_01_BP_C")) ||
+            door->GetLevel() != current->level || locker->GetLevel() != current->level) return "stock-alarm-owner-missing";
+        auto* mount = object_field(locker, STR("AlarmLight_BP"));
+        auto* child = U::Cast<U::AActor>(object_field(mount, STR("ChildActor")));
+        constexpr auto alarm_class = STR("/Game/Classes/DynamicLights/AlarmLight_BP.AlarmLight_BP_C");
+        if (!exact(direct, alarm_class) || !exact(child, alarm_class) || direct->GetLevel() != current->level ||
+            child->GetLevel() != current->level) return "stock-alarm-missing";
+        if (operation == "alarm-ready")
+            return std::format("stock-alarm-ready\t{}\t{}",
+                RC::to_utf8_string(direct->GetFullName()), RC::to_utf8_string(locker->GetFullName()));
+        if (operation == "alarm-read-door" || operation == "alarm-read-locker")
+        {
+            auto* alarm = operation == "alarm-read-door" ? direct : child;
+            auto* light = object_field(alarm, STR("PointLight"));
+            auto* audio = object_field(alarm, STR("Audio"));
+            if (!live(light) || !live(audio) || light->GetOuterPrivate() != alarm ||
+                audio->GetOuterPrivate() != alarm || !live(object_field(audio, STR("Sound"))))
+                return "stock-alarm-output-missing";
+            const auto playing = board_calls::read_bool(audio, STR("/Script/Engine.ActorComponent:IsActive"));
+            if (!playing) return "stock-alarm-audio-state-missing";
+            return std::format("stock-alarm-state\t{}\t{}\t{}",
+                int(bool_field(alarm, STR("Looping"), false)), int(bool_field(light, STR("bVisible"), false)), int(*playing));
+        }
+        if (role != Role::host) return "stock-alarm-guest-read-only";
+        if (operation == "alarm-start-locker")
+        {
+            auto* start = child->GetFunctionByNameInChain(U::FName{STR("SoundAlarm")});
+            if (!live(start) || start->GetOuterPrivate() != child->GetClassPrivate() ||
+                start->GetNumParms() || start->GetParmsSize()) return "stock-alarm-locker-method-missing";
+            child->ProcessEvent(start, nullptr);
+            return bool_field(child, STR("Looping"), false) ? "stock-alarm-started" : "stock-alarm-start-failed";
+        }
+        if (operation != "alarm-start-door") return "stock-alarm-unknown-operation";
+        auto* wires = field<U::FArrayProperty>(door, STR("Power_WhenActivated"));
+        auto* target = wires ? U::CastField<U::FObjectProperty>(wires->GetInner()) : nullptr;
+        if (!target) return "stock-alarm-door-wiring-missing";
+        U::FScriptArrayHelper linked(wires, wires->ContainerPtrToValuePtr<void>(door));
+        if (linked.Num() != 1 || target->GetObjectPropertyValue(linked.GetRawPtr(0)) != direct)
+            return "stock-alarm-door-wiring-changed";
+        auto* close = door->GetFunctionByNameInChain(U::FName{STR("Open_Close")});
+        auto* desired = field<U::FBoolProperty>(close, STR("Open"));
+        if (!live(close) || close->GetOuterPrivate() != door->GetClassPrivate() ||
+            close->GetNumParms() != 1 || close->GetParmsSize() != 1 ||
+            !desired || desired->GetOffset_Internal() != 0 || !desired->HasAnyPropertyFlags(U::CPF_Parm))
+            return "stock-alarm-door-method-missing";
+        std::uint8_t args{};
+        desired->SetPropertyValueInContainer(&args, !bool_field(door, STR("Open"), false));
+        door->ProcessEvent(close, &args);
+        return bool_field(direct, STR("Looping"), false) ? "stock-alarm-started" : "stock-alarm-start-failed";
+    }
+
     std::string stock_trigger_fixture(const Seat& seat, std::string_view operation, Role role)
     {
         auto* world = seat.world.Get();
@@ -746,6 +815,7 @@ namespace
         }
         if (!quest_trigger_stream || !quest_trigger_stream->current(seat)) return "quest_trigger_fixture_wrong_scope";
         auto* stream = quest_trigger_stream->stream.Get();
+        if (operation.starts_with("alarm-")) return wall_alarm_fixture(stream, operation, role);
         if (operation == "unload")
         {
             board_calls::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};

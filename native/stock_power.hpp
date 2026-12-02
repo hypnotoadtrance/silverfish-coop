@@ -59,5 +59,6 @@ namespace silverfish::native_stock_power
     Result dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
                     RC::Unreal::UObject* guest_save, std::string_view actor, bool desired);
     std::string_view apply(const Seat& seat, std::string_view actor, State state);
+    bool retire_alarm(const Seat& seat, std::string_view actor);
     void clear_scope();
 }

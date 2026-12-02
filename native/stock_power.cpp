@@ -33,7 +33,8 @@ namespace
     using Clock = std::chrono::steady_clock;
 
     enum class Kind { lantern, gas_lamp, candle, radio, television, circuit, light_switch,
-                      interlock, generator, branch, scripted_door, point_light, spot_light };
+                      interlock, generator, branch, scripted_door, alarm, container_alarm, point_light, spot_light };
+    constexpr auto alarm_type = STR("/Game/Classes/DynamicLights/AlarmLight_BP.AlarmLight_BP_C");
     struct Profile
     {
         const U::TCHAR *type, *power;
@@ -42,6 +43,7 @@ namespace
         bool flame() const { return breakable_lamp() || kind == Kind::candle; }
         bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch || kind == Kind::interlock; }
         bool linked_light() const { return kind == Kind::point_light || kind == Kind::spot_light; }
+        bool alarm() const { return kind == Kind::alarm || kind == Kind::container_alarm; }
     };
 
     constexpr std::array profiles{
@@ -52,6 +54,9 @@ namespace
         Profile{STR("/Game/Classes/ScriptingActors/Switch_EatherGenerator_BP.Switch_EatherGenerator_BP_C"), STR("Active"), Kind::generator},
         Profile{STR("/Game/Classes/ScriptingActors/BasicBranch_BP.BasicBranch_BP_C"), STR("Powered"), Kind::branch},
         Profile{STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C"), STR("Open"), Kind::scripted_door},
+        Profile{alarm_type, STR("Looping"), Kind::alarm},
+        Profile{STR("/Game/Classes/Actors/Lootables/ElectronicLocker_01_BP.ElectronicLocker_01_BP_C"), STR("Looping"), Kind::container_alarm},
+        Profile{STR("/Game/Classes/Actors/Lootables/Loot_Machine_01_BP.Loot_Machine_01_BP_C"), STR("Looping"), Kind::container_alarm},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Lantern_01.Prop_Lantern_01_C"), STR("Lit"), Kind::lantern},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_01.Prop_GassLight_01_C"), STR("Lit"), Kind::gas_lamp},
         Profile{STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GassLight_02.Prop_GassLight_02_C"), STR("Lit"), Kind::gas_lamp},
@@ -125,7 +130,24 @@ namespace
         const Profile* profile{};
         U::UObject *hit{}, *mesh{}, *light{}, *glass{};
         U::FBoolProperty *power{}, *broken{};
+        U::AActor* alarm{};
+        U::UObject* alarm_audio{};
     };
+
+    bool resolve_alarm(Device& device, U::UObject* value, U::UObject* level)
+    {
+        auto* type = find<U::UClass>(alarm_type);
+        if (!live(value) || !type || !value->IsA(type) || flag(value, STR("bActorIsBeingDestroyed"))) return false;
+        auto* alarm = static_cast<U::AActor*>(value);
+        if (alarm->GetLevel() != level) return false;
+        device.light = component(alarm, STR("PointLight"), STR("/Script/Engine.PointLightComponent"));
+        device.alarm_audio = component(alarm, STR("Audio"), STR("/Script/Engine.AudioComponent"));
+        device.mesh = component(alarm, STR("SM_Prop_AlarmLight_01"), STR("/Script/Engine.StaticMeshComponent"));
+        device.power = field<U::FBoolProperty>(alarm, STR("Looping"));
+        device.broken = field<U::FBoolProperty>(alarm, STR("Broken"));
+        device.alarm = alarm;
+        return device.light && device.mesh && device.alarm_audio && device.power && device.broken;
+    }
 
     std::optional<Device> qualify(const Power::Seat& seat, U::UObject* actor, const Profile* kind,
                                   U::UObject* enrolled_level = nullptr, std::string_view* reason = nullptr)
@@ -150,6 +172,18 @@ namespace
         }
         if (reason) *reason = "stock_switch_device_components_unavailable";
         Device device{placed, kind};
+        if (kind->alarm())
+        {
+            auto* alarm = actor;
+            if (kind->kind == Kind::container_alarm)
+            {
+                auto* mount = component(actor, STR("AlarmLight_BP"), STR("/Script/Engine.ChildActorComponent"));
+                alarm = object(mount, STR("ChildActor"));
+                auto* parent = live(alarm) ? field<U::FWeakObjectProperty>(alarm, STR("ParentComponent")) : nullptr;
+                if (!mount || !parent || parent->GetPropertyValueInContainer(alarm).Get() != mount) return {};
+            }
+            return resolve_alarm(device, alarm, level) ? std::optional{device} : std::nullopt;
+        }
         device.power = field<U::FBoolProperty>(actor, kind->power);
         if (!device.power) return {};
         constexpr auto mesh = STR("/Script/Engine.StaticMeshComponent");
@@ -215,9 +249,10 @@ namespace
 
     Power::State state(const Device& device)
     {
+        auto* receiver = device.alarm ? device.alarm : device.actor;
         const auto lamp = !device.broken ? Lamp::none :
-            device.broken->GetPropertyValueInContainer(device.actor) ? Lamp::broken : Lamp::intact;
-        return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(device.actor), lamp};
+            device.broken->GetPropertyValueInContainer(receiver) ? Lamp::broken : Lamp::intact;
+        return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(receiver), lamp};
     }
 
     bool token(std::string_view text)
@@ -271,9 +306,9 @@ namespace
             offset + property->GetSize() <= function->GetParmsSize() ? property : nullptr;
     }
 
-    U::UFunction* method(const Device& device, const U::TCHAR* name, int count, int size)
+    U::UFunction* method(U::UObject* receiver, const U::TCHAR* name, int count, int size)
     {
-        auto* function = device.actor->GetClassPrivate()->GetFunctionByNameInChain(name);
+        auto* function = receiver->GetClassPrivate()->GetFunctionByNameInChain(name);
         if (!live(function) || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             function->GetNumParms() != count || function->GetParmsSize() != size || function->GetReturnProperty())
             return nullptr;
@@ -283,6 +318,11 @@ namespace
         for (const auto& candidate : profiles)
             if (declaring && declaring->GetPathName() == candidate.type) return function;
         return nullptr;
+    }
+
+    U::UFunction* method(const Device& device, const U::TCHAR* name, int count, int size)
+    {
+        return method(device.actor, name, count, size);
     }
 
     U::UFunction* native_method(const U::TCHAR* path, const U::TCHAR* owner, int count, int size)
@@ -438,7 +478,7 @@ namespace
             (press_circuit(device, guest_pawn) && state(device).powered == desired);
     }
 
-    const U::TCHAR* light_wiring(const Profile& profile)
+    const U::TCHAR* power_wiring(const Profile& profile)
     {
         if (profile.kind == Kind::branch) return STR("Actors_ToPower");
         if (profile.kind == Kind::scripted_door) return STR("Power_WhenActivated");
@@ -446,9 +486,9 @@ namespace
         return nullptr;
     }
 
-    void visit_wired_lights(const Power::Seat& seat, const Device& source, const auto& visit)
+    void visit_wired_endpoints(const Power::Seat& seat, const Device& source, const auto& visit)
     {
-        const auto* wiring = light_wiring(*source.profile);
+        const auto* wiring = power_wiring(*source.profile);
         auto* linked = wiring ? field<U::FArrayProperty>(source.actor, wiring) : nullptr;
         auto* entry = linked ? U::CastField<U::FObjectProperty>(linked->GetInner()) : nullptr;
         if (!entry) return;
@@ -458,8 +498,8 @@ namespace
         {
             auto* target = entry->GetObjectPropertyValue(targets.GetRawPtr(index));
             const auto* kind = profile(target);
-            if (kind && kind->linked_light())
-                if (const auto bulb = qualify(seat, target, kind)) visit(*bulb);
+            if (kind && (kind->linked_light() || kind->alarm()))
+                if (const auto endpoint = qualify(seat, target, kind)) visit(*endpoint);
         }
     }
 
@@ -483,7 +523,8 @@ namespace
     std::vector<Power::LightPreview> preview_wired_lights(const Power::Seat& seat, const Device& source, bool desired)
     {
         std::vector<Power::LightPreview> updates;
-        visit_wired_lights(seat, source, [&](const Device& bulb) {
+        visit_wired_endpoints(seat, source, [&](const Device& bulb) {
+            if (!bulb.profile->linked_light()) return;
             const auto current = state(bulb);
             const Power::State expected{desired, Lamp::intact};
             if (current.lamp != Lamp::intact || current == expected || flag(bulb.actor, STR("Flickering"))) return;
@@ -562,10 +603,16 @@ namespace
         std::uint8_t sphere_collision{};
         U::FWeakObjectPtr gas_glass_material;
     };
+    struct GuestAlarm
+    {
+        std::string actor;
+        U::FWeakObjectPtr alarm, level;
+    };
     struct GuestView
     {
         U::FWeakObjectPtr world, pawn, save;
         std::vector<GuestMirror> entries;
+        std::vector<GuestAlarm> alarms;
     };
     thread_local GuestView guest;
 
@@ -575,9 +622,23 @@ namespace
             previous.save.Get() == seat.save;
     }
 
+    bool stop_alarm(const GuestAlarm& entry, U::UWorld* world)
+    {
+        auto* level = entry.level.Get();
+        Device device;
+        if (!live(world) || !live(level) ||
+            (level != object(world, STR("PersistentLevel")) && object(level, STR("OwningWorld")) != world) ||
+            !resolve_alarm(device, entry.alarm.Get(), level)) return true;
+        auto* stop = method(device.alarm, STR("EndAlarm"), 0, 0);
+        if (!stop) return false;
+        device.alarm->ProcessEvent(stop, nullptr);
+        return !flag(device.alarm, STR("Looping")) && !flag(device.light, STR("bVisible"));
+    }
+
     void release_guest()
     {
         auto* world = static_cast<U::UWorld*>(guest.world.Get());
+        for (const auto& entry : guest.alarms) stop_alarm(entry, world);
         for (const auto& entry : guest.entries)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
@@ -610,7 +671,7 @@ namespace
         guest = {};
     }
 
-    GuestMirror* guest_mirror(const Power::Seat& seat, const Device& device)
+    void adopt_guest(const Power::Seat& seat)
     {
         if (!matches(seat, guest))
         {
@@ -619,6 +680,11 @@ namespace
             guest.pawn = seat.pawn;
             guest.save = seat.save;
         }
+    }
+
+    GuestMirror* guest_mirror(const Power::Seat& seat, const Device& device)
+    {
+        adopt_guest(seat);
         std::erase_if(guest.entries, [](const auto& entry) { return !entry.actor.Get(); });
         auto found = std::ranges::find_if(guest.entries, [&](const auto& entry) { return entry.actor.Get() == device.actor; });
         if (found == guest.entries.end())
@@ -630,6 +696,50 @@ namespace
         return &*found;
     }
 
+    bool project_alarm(const Power::Seat& seat, const Device& device, Power::State expected)
+    {
+        if (expected.lamp != Lamp::intact && expected.lamp != Lamp::broken) return false;
+        adopt_guest(seat);
+        auto* alarm = device.alarm;
+        auto* level = alarm->GetLevel();
+        auto name = RC::to_utf8_string(device.actor->GetFullName());
+        auto tracked = std::ranges::find(guest.alarms, name, &GuestAlarm::actor);
+        const auto current = state(device);
+        if (tracked != guest.alarms.end() && tracked->alarm.Get() != alarm)
+        {
+            if (!stop_alarm(*tracked, seat.world)) return false;
+            guest.alarms.erase(tracked);
+            tracked = guest.alarms.end();
+        }
+        if (!expected.powered)
+        {
+            if ((current != expected || flag(alarm, STR("Looping")) || flag(device.light, STR("bVisible"))) &&
+                !stop_alarm({{}, alarm, level}, seat.world)) return false;
+            if (tracked != guest.alarms.end()) guest.alarms.erase(tracked);
+            device.broken->SetPropertyValueInContainer(alarm, expected.lamp == Lamp::broken);
+            return state(device) == expected;
+        }
+        if (tracked == guest.alarms.end() && guest.alarms.size() >= max_actors) return false;
+        if (current != expected)
+        {
+            auto* flash = method(alarm, STR("LightFunc"), 1, 1);
+            auto* on = parameter<U::FBoolProperty>(flash, STR("On"), 0);
+            silverfish::weather_reflection::Call play{device.alarm_audio,
+                STR("/Script/Engine.ActorComponent:Activate"), 1, 1};
+            if (!on || !play.set_bool(STR("bReset"), 0, true)) return false;
+            // SoundAlarm also reports an AI noise and schedules a local end.
+            // Mirror presentation here and let the host report the actual end.
+            device.broken->SetPropertyValueInContainer(alarm, false);
+            std::uint8_t args{};
+            on->SetPropertyValueInContainer(&args, true);
+            alarm->ProcessEvent(flash, &args);
+            play.invoke(device.alarm_audio);
+            device.power->SetPropertyValueInContainer(alarm, true);
+        }
+        if (tracked == guest.alarms.end()) guest.alarms.push_back({std::move(name), alarm, level});
+        return state(device) == expected;
+    }
+
     std::string_view project(const Power::Seat& seat, const Device& device, Power::State expected, bool cue)
     {
         const auto current = state(device);
@@ -639,6 +749,8 @@ namespace
             return project_circuit(device, expected.powered) ? std::string_view{} : "stock_switch_toggle_unverified";
         if (device.profile->linked_light())
             return project_linked_light(device, expected) ? std::string_view{} : "stock_linked_light_unverified";
+        if (device.profile->alarm())
+            return project_alarm(seat, device, expected) ? std::string_view{} : "stock_alarm_unverified";
         switch (device.profile->kind)
         {
         case Kind::branch:
@@ -740,7 +852,7 @@ namespace
             if (const auto device = qualify(seat, actor, exact))
             {
                 enroll(*device);
-                visit_wired_lights(seat, *device, enroll);
+                visit_wired_endpoints(seat, *device, enroll);
             }
         }
     }
@@ -881,6 +993,9 @@ namespace silverfish::native_stock_power
                     const auto settled = state(*device);
                     if (!entry.profile->linked_light() || settled.lamp == Lamp::broken ||
                         !flag(actor, STR("Flickering"))) current = settled;
+                    // Most containers never sound an alarm during a visit.
+                    if (entry.profile->kind == Kind::container_alarm && !entry.published &&
+                        !settled.powered && settled.lamp == Lamp::intact) current.reset();
                 }
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                     current = State{false, Lamp::removed};
@@ -934,7 +1049,7 @@ namespace silverfish::native_stock_power
                 [&](const auto& entry) { return entry.actor.Get() == device->actor; });
             if (mirror != guest.entries.end() && mirror->retired) return State{false, Lamp::removed};
         }
-        if (seat.server && device->light && current.lamp < Lamp::broken &&
+        if (seat.server && device->light && !device->alarm && current.lamp < Lamp::broken &&
             flag(device->light, STR("bVisible")) != current.powered)
         {
             if (reason) *reason = "stock_switch_light_state_unavailable";
@@ -987,6 +1102,16 @@ namespace silverfish::native_stock_power
                 ? std::string_view{} : "stock_switch_subway_valve_projection_unavailable";
         const auto device = locate(seat, actor);
         return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";
+    }
+
+    bool retire_alarm(const Seat& seat, std::string_view actor)
+    {
+        if (!U::IsInGameThreadRaw() || !seat.server || !matches(seat, guest)) return true;
+        const auto entry = std::ranges::find(guest.alarms, actor, &GuestAlarm::actor);
+        if (entry == guest.alarms.end()) return true;
+        if (!stop_alarm(*entry, seat.world)) return false;
+        guest.alarms.erase(entry);
+        return true;
     }
 
     void clear_scope()

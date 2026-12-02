@@ -1,4 +1,4 @@
-"""Share stock switch positions, linked lights, and world prop power."""
+"""Share stock switch positions, linked lights and alarms, and world prop power."""
 
 import re
 import time
@@ -13,6 +13,7 @@ KEY = "native_stock_switches"
 OBSERVED = "observed_at"
 CENSUS = "native_stock_switch_census"
 CENSUS_TAG = "native-stock-switch-census"
+ABSENT_TAG = "native-stock-switch-absent"
 ACTION = TAG + "-interact"
 IGNITE = TAG + "-ignite"
 REPORT = TAG + "-report"
@@ -88,7 +89,7 @@ def parse(fields, phase, area):
     observed = None
     if len(fields) > 9 and fields[-1].startswith("v="):
         observed = parse_version(fields[-1][2:])
-        if phase != "hosting" or not observed:
+        if not observed:
             raise ValueError("Invalid stock switch observation scope")
         fields = fields[:-1]
     if (len(fields) not in (9, 10) or fields[1] != area or not actor_package(fields[2])
@@ -200,20 +201,32 @@ class GuestView:
         size = len("\t".join(("0" * 32, RESIDENT_PROJECT, *args)).encode("utf-8")) + 1
         local = game.get(KEY, {})
         candidates = list(rows.items()) if exact_actor is None else [(exact_actor, rows.get(exact_actor))]
+        census = frame.get("sequence")
+        if exact_actor is None and sequence is None and _version(census) and census:
+            candidates.extend((actor, None) for actor, applied in local.items()
+                              if actor not in rows and 0 < applied.get(OBSERVED, 0) <= census)
         if not candidates:
             return game
         start = self.project_cursor % len(candidates) if exact_actor is None else 0
         for index in range(len(candidates)):
             actor, state = candidates[(start + index) % len(candidates)]
-            if (not actor_package(actor) or not isinstance(state, dict)
-                    or type(state.get("powered")) is not bool or state.get("door") or state.get("lights")
-                    or not _version(version := state.get(OBSERVED)) or not version
-                    or (sequence is None and state_payload(state) == local.get(actor))):
+            if not actor_package(actor):
                 continue
-            condition = state.get("lamp", "-")
-            if condition != "-" and condition not in _LAMP_STATES:
-                continue
-            row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
+            if state is None and actor not in rows and exact_actor is None:
+                row = f"{actor}|0|absent|{census}"
+            else:
+                if (not isinstance(state, dict) or type(state.get("powered")) is not bool
+                        or state.get("door") or state.get("lights")
+                        or not _version(version := state.get(OBSERVED)) or not version):
+                    continue
+                applied = local.get(actor)
+                if (sequence is None and applied is not None and applied.get(OBSERVED, version) >= version
+                        and state_payload(state) == state_payload(applied)):
+                    continue
+                condition = state.get("lamp", "-")
+                if condition != "-" and condition not in _LAMP_STATES:
+                    continue
+                row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
             if size + len(row) + 1 > 1536:
                 break
             size += len(row) + 1
@@ -229,7 +242,8 @@ class GuestView:
             return client.last_game
         if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
             return game
-        return {**game, KEY: local | reply[KEY]}
+        retired = reply.get("retired_switches", ())
+        return {**game, KEY: {actor: row for actor, row in (local | reply[KEY]).items() if actor not in retired}}
 
 
 
@@ -262,19 +276,27 @@ def parse_resident_reply(raw, fields):
         requested = {}
     else:
         raise RuntimeError("The native power receipt did not match the active command")
-    observed = {}
+    observed, retired = {}, set()
     for row in values[1:]:
-        if len(row) < 3 or row[0] != TAG or row[2] in observed or row[2] not in requested:
+        if len(row) < 3 or row[2] in observed or row[2] in retired or row[2] not in requested:
+            raise RuntimeError("The native power receipt returned an unexpected device")
+        power, condition = requested[row[2]]
+        if row[0] == ABSENT_TAG and condition == "absent" and row[1] == area and len(row) == 3:
+            retired.add(row[2])
+            continue
+        if row[0] != TAG:
             raise RuntimeError("The native power receipt returned an unexpected device")
         state = parse(row, phase, area)
-        power, condition = requested[row[2]]
         if state["powered"] is not (power == "1") or condition is not None and state.get("lamp", "-") != condition:
             raise RuntimeError("The native power receipt did not verify the requested state")
         observed[row[2]] = state
     if host and observed.keys() != requested.keys():
         raise RuntimeError("The host did not read back the requested device")
-    return {"map": area, "state": phase, "sequence": sequence, native_stock_door.LOCAL_SCOPE: pawn,
-            KEY: observed, "ack": {"id": nonce, "result": "accepted", "message": "stock switch report applied"}}
+    result = {"map": area, "state": phase, "sequence": sequence, native_stock_door.LOCAL_SCOPE: pawn,
+              KEY: observed, "ack": {"id": nonce, "result": "accepted", "message": "stock switch report applied"}}
+    if retired:
+        result["retired_switches"] = retired
+    return result
 
 def merge_readback(game, actor, row):
     updated = {**game, KEY: {**game.get(KEY, {}), actor: row}}

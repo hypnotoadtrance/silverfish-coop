@@ -135,6 +135,32 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await view.project_resident(client, frame), client.last_game)
         client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
 
+    async def test_resident_guest_retires_a_power_row_only_after_the_host_census_covers_it(self):
+        area, session, epoch, scope, nonce = "/CommunityMaps/Shelter", *("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        pawn = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_1"
+        alarm = f"AlarmLight_BP_C {area}.Shelter:PersistentLevel.AlarmLight_BP_C_2"
+        command = (nonce, switches.RESIDENT_PROJECT, area, "@".join((session, epoch, scope, pawn)), "-",
+                   f"{alarm}|0|absent|13")
+        raw = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t14\t{pawn}\taccepted\t\n"
+               f"{switches.ABSENT_TAG}\t{area}\t{alarm}\n")
+        parsed = switches.parse_resident_reply(raw, command)
+        with self.assertRaisesRegex(RuntimeError, "unexpected device"):
+            switches.parse_resident_reply(raw, (*command[:-1], f"{alarm}|1|intact|13"))
+        state = switches.parse([switches.TAG, area, alarm, "1", "0", "0", "0", "-", "-", "intact", "v=12"],
+                               "connected", area)
+        game = {"map": area, "state": "connected", "pawns": {"local": {"name": pawn}}, "sequence": 14,
+                "save_scope": scope, "native_resident_guest_status": True, switches.KEY: {alarm: state}}
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                 bridge=SimpleNamespace(command=AsyncMock(return_value=parsed)))
+        view = switches.GuestView()
+        frame = {"map": area, "epoch": epoch, "switches": {}}
+        self.assertIs(await view.project_resident(client, frame), game)
+        self.assertIs(await view.project_resident(client, {**frame, "sequence": 11}), game)
+        client.bridge.command.assert_not_awaited()
+        projected = await view.project_resident(client, {**frame, "sequence": 13})
+        self.assertEqual(projected[switches.KEY], {})
+        client.bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+
     async def test_resident_power_projection_skips_the_legacy_projection(self):
         game = {"state": "connected", "native_resident_guest_status": True}
         frame = {"map": "/CommunityMaps/Shelter", "switches": {}}
