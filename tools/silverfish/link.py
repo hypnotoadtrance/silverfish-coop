@@ -42,6 +42,7 @@ from .gameplay_snapshot import BASE as GAMEPLAY_BASE
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
 from .udp_socket import ignore_peer_resets
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
+from .gameplay_snapshot import JOURNAL_ROW_CHANGES as GAMEPLAY_JOURNAL_ROWS
 from .gameplay_snapshot import REVISION as GAMEPLAY_REVISION
 from .gameplay_snapshot import ROW_CHANGES as GAMEPLAY_ROW_CHANGES
 from .gameplay_snapshot import WORLD_SECTION as GAMEPLAY_WORLD
@@ -662,6 +663,9 @@ class _TransportStatistics:
     snapshot_row_delta_responses: int = 0
     snapshot_world_delta_responses: int = 0
     snapshot_field_delta_responses: int = 0
+    snapshot_journal_deltas_encoded: int = 0
+    snapshot_journal_deltas_decoded: int = 0
+    snapshot_journal_delta_encoded_bytes: int = 0
     snapshot_rows_changed: int = 0
     snapshot_plaintext_bytes: int = 0
     snapshot_encoded_bytes: int = 0
@@ -748,6 +752,9 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
             stats.snapshot_world_delta_responses += GAMEPLAY_WORLD in rows
             stats.snapshot_rows_changed += sum(len(patch["changed"]) + len(patch["removed"]) for patch in rows.values())
         stats.snapshot_field_delta_responses += bool(fields)
+        if isinstance(fields, dict) and GAMEPLAY_JOURNAL_ROWS in fields:
+            stats.snapshot_journal_deltas_encoded += 1
+            stats.snapshot_journal_delta_encoded_bytes += len(frame)
         stats.snapshot_responses_compressed += len(frame) < plaintext_size
         stats.snapshot_plaintext_bytes += plaintext_size
         stats.snapshot_encoded_bytes += len(frame)
@@ -2395,6 +2402,10 @@ class _ClientProtocol(_LinkProtocol):
                     elapsed = perf_counter_ns() - started
                     self._stats.snapshot_responses_decoded += 1
                     self._stats.snapshot_received_bytes += len(action.body)
+                    delta = result.get(GAMEPLAY_DELTA)
+                    fields = delta.get(GAMEPLAY_FIELD_CHANGES) if isinstance(delta, dict) else None
+                    if isinstance(fields, dict) and GAMEPLAY_JOURNAL_ROWS in fields:
+                        self._stats.snapshot_journal_deltas_decoded += 1
                     self._stats.snapshot_decode_total_ns += elapsed
                     self._stats.snapshot_decode_max_ns = max(self._stats.snapshot_decode_max_ns, elapsed)
                 action.response.set_result(result)

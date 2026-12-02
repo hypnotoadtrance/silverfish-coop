@@ -216,6 +216,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                  "generation": "session", "zone_epoch": "visit"}
         totals = {"quic_payload_bytes_received": 800_000, "game_wire_payload_bytes_received": 420_000,
                   "snapshot_received_bytes": 180_000, "snapshot_field_delta_responses": 7,
+                  "snapshot_journal_deltas_encoded": 3, "snapshot_journal_deltas_decoded": 2,
+                  "snapshot_journal_delta_encoded_bytes": 817,
                   "relay_queue_departed_frames": 10, "relay_queue_wait_total_ns": 200_000_000,
                   "relay_queue_wait_over_20ms_frames": 4, "relay_queue_wait_over_50ms_frames": 1}
         report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 4),

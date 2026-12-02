@@ -96,6 +96,8 @@ The `quic_packet_mix` section counts QUIC packets and bytes in both directions f
 
 The `peak_sdk_receive_interval` records the busiest sampled interval at the SDK receive boundary. Compare its `steam_activity.sdk_receive_bytes` with `received_bytes` in the same interval to see how many bytes passed the tunnel's checks. `receive_unforwarded_bytes` counts bytes that passed those checks whose local route could not receive them. The SDK count covers data drained from the co-op channel during the interval, including messages discarded before validation. It excludes Steam relay headers and other adapter traffic.
 
+The host's `snapshot_journal_deltas_encoded` and guest's `snapshot_journal_deltas_decoded` count snapshot replies carrying a journal patch. The host's `snapshot_journal_delta_encoded_bytes` measures those entire encoded replies, including any other gameplay changes they carried.
+
 ### Steam Cloud backups
 
 When a hosted session ends, the mod archives its latest committed checkpoint under `%LOCALAPPDATA%\SilverFish\Saved\SaveGames\SilverfishCoopCloud`. The backup includes the world, host and guest characters, and the campaign’s private host identity so returning guests can use their existing characters. Keep the backup files within the host’s Steam account. Steam Auto-Cloud uploads these files on exit and downloads them on launch when Steam Cloud is enabled for Project Silverfish. The mod reads downloaded backups when you open the Host campaign picker. The same Steam account and a compatible mod build are required on the other PC.
