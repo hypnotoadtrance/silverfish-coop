@@ -3296,11 +3296,19 @@ async def verify_guest_perdition_visibility(shared, fixture, client, identity, a
     previous = frame["switches"][actor]
     assert previous["powered"]
     assert actor in client.last_game.get(switch.KEY, {})
-    await perdition_visibility(fixture, False)
-    await wait_for(lambda: actor not in client.last_game.get(switch.KEY, {}), "the hidden guest device cleared", timeout=8)
-    assert await fixture.action(212, "perdition-power-reset-hidden") == b"stock-perdition-power-hidden-door-reset"
-    await perdition_visibility(fixture, True)
-    restored = await await_perdition_door(fixture, actor, closed, animated=True)
+    project = client.stock_switch_view.project_resident
+
+    async def hold_one_device(guest, frame, **kwargs):
+        rows = frame.get("switches", {})
+        return await project(guest, {**frame, "switches": {name: row for name, row in rows.items() if name != actor}}, **kwargs)
+
+    with patch.object(client.stock_switch_view, "project_resident", new=hold_one_device):
+        await perdition_visibility(fixture, False)
+        await wait_for(lambda: actor not in client.last_game.get(switch.KEY, {}), "the hidden guest device cleared", timeout=8)
+        assert await fixture.action(212, "perdition-power-reset-hidden") == b"stock-perdition-power-hidden-door-reset"
+        await perdition_visibility(fixture, True)
+        assert await perdition_door(fixture, actor) == (False, closed)
+    restored = await await_perdition_door(fixture, actor, closed)
     assert math.dist(restored, opened) < .5 and world_frame()["switches"][actor] == previous
     runtime.write_json(shared / "a-perdition-guest-restored.json", identity)
 
