@@ -7531,9 +7531,12 @@ class Client:
 
     async def leave_session(self, operation_id: str | None = None) -> dict:
         """Request an exact detached checkpoint before intentionally stopping this guest."""
-        if self.stock_inventory_job is not None and self.stock_inventory_job[0] == self.stock_interaction_scope():
+        scope = self.stock_interaction_scope()
+        if self.stock_inventory_job is not None and self.stock_inventory_job[0] == scope:
             # An intentional save-and-leave includes the pending backpack mutation.
             await self.stock_inventory_job[2]
+        if self.shop_view:
+            await self.shop_view.flush_mutation(self, scope)
         await self.guest_personal_actions.flush(self)
         if self.check_host_end() or self.stopping or not self.transport.game_access or not self.host_session or not self.zone_epoch:
             raise party.RuleError("native_session_leave_unavailable")
@@ -8492,7 +8495,8 @@ class Client:
         offer = self.departure_offer
         if (not offer or not visit or offer[0] != visit[1] or not self.transport.game_access
                 or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
-                or self.cooked_meals.pending or self.stock_inventory_job is not None):
+                or self.cooked_meals.pending or self.stock_inventory_job is not None
+                or self.shop_view and self.shop_view.mutation_pending(self, visit)):
             self.departure_ready = None
             return
         self.departure_ready = offer
@@ -10214,7 +10218,7 @@ class Client:
             if pause_exit is not None:
                 cleanup.callback(pause_exit.close)
             for view in (self.guest_grants, self.guest_reputation, self.guest_quest_rewards, self.guest_wallet,
-                         self.guest_ui, self.sewer_view, self.resident_barter_view, self.cooked_meals,
+                         self.guest_ui, self.sewer_view, self.resident_barter_view, self.shop_view, self.cooked_meals,
                          self.resident_bags, self.guest_inventory_bootstrap, self.guest_personal_actions):
                 if view is not None:
                     cleanup.push_async_callback(view.close)
@@ -10430,7 +10434,7 @@ class Client:
                     self.stack_drop_projection.last_error = reason
                     self.control.event("stock_drop_projection_unavailable", reason=reason)
             if self.shop_view:
-                await self.shop_view.sync(self, active)
+                await self.shop_view.poll(self, active)
             frame = (self.gameplay.get(native_enemy_shells.FRAME_KEY) if active and self.transport.game_access
                      and self.expected_zone in native_enemy_loot.BY_MAP and time.monotonic() - self.gameplay_seen < 2 else None)
             with contextlib.suppress(OSError, RuntimeError):

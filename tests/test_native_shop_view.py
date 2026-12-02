@@ -386,6 +386,84 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay_action.assert_awaited_once_with("native-finite-shop-list", operation, None)
         view._render_stock.assert_awaited_once_with(client, scope, operation, 2, 500, offers, None)
 
+    async def test_slow_catalog_runs_off_the_guest_loop_and_cancels_after_close(self):
+        actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
+        screen = {"sequence": 1, "map": GUNSMITH, "pawn": pawn, "actor": actor}
+        opening = (2, 1, "open", GUNSMITH, pawn, actor, "-", "-")
+        closed = (3, 1, "close", GUNSMITH, pawn, actor, "-", "-")
+        reading, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def read(*args, **kwargs):
+            reading.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        bridge = SimpleNamespace(native_shop_view_requests=Mock(side_effect=([opening], [closed])),
+                                 input_namespace=uuid.UUID(int=1), command=AsyncMock())
+        game = {"map": GUNSMITH, "pawns": {"local": {"name": pawn}}, "native_resident_guest_status": True,
+                "native_shop_view": {**screen, "stock": True, "state": "pending"},
+                "native_shop_view_request": {**screen, "pending_event": 2}}
+        client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
+                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=read))
+        view = ShopView()
+        self.addAsyncCleanup(view.close)
+        await view.poll(client, True)
+        await asyncio.wait_for(reading.wait(), 1)
+        pending = view.task
+        await view.poll(client, True)
+        self.assertIs(view.task, pending)
+        bridge.native_shop_view_requests.assert_called_once()
+
+        client.last_game = {key: value for key, value in game.items() if not key.startswith("native_shop_view")}
+        await view.poll(client, True)
+        await view.task
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(pending.cancelled())
+        bridge.command.assert_not_awaited()
+        client.gameplay_action.assert_awaited_once()
+
+    async def test_inflight_sale_settles_after_screen_closes_without_repainting(self):
+        actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
+        guid = "A" * 32
+        screen = {"sequence": 1, "map": GUNSMITH, "pawn": pawn, "actor": actor}
+        selling = (2, 1, "sell", GUNSMITH, pawn, actor, guid, "100")
+        sent, receipt = asyncio.Event(), asyncio.Event()
+        proof = {"native_finite_sale": {"guid": guid}}
+
+        async def sell(*args, **kwargs):
+            sent.set()
+            await receipt.wait()
+            return proof
+
+        bridge = SimpleNamespace(native_shop_view_requests=Mock(return_value=[selling]),
+                                 input_namespace=uuid.UUID(int=1), command=AsyncMock())
+        game = {"map": GUNSMITH, "pawns": {"local": {"name": pawn}}, "native_resident_guest_status": True,
+                "native_shop_view": {**screen, "stock": True, "state": "selling", "guid": guid, "price": 100},
+                "native_shop_view_request": {**screen, "pending_event": 2}}
+        client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
+                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=sell))
+        view = ShopView()
+        self.addAsyncCleanup(view.close)
+        view.rendered = (("host", "visit", 1, GUNSMITH, pawn, actor), {})
+        view._project_transfer = AsyncMock()
+        await view.poll(client, True)
+        await asyncio.wait_for(sent.wait(), 1)
+        client.last_game = {key: value for key, value in game.items() if not key.startswith("native_shop_view")}
+        await view.poll(client, True)
+        visit = ("host", "visit", GUNSMITH, pawn)
+        self.assertTrue(view.mutation_pending(client, visit))
+        leaving = asyncio.create_task(view.flush_mutation(client, visit))
+        await asyncio.sleep(0)
+        self.assertFalse(leaving.done())
+        receipt.set()
+        await leaving
+        self.assertFalse(view.mutation_pending(client, visit))
+        view._project_transfer.assert_awaited_once()
+        client.gameplay_action.assert_awaited_once()
+        bridge.command.assert_not_awaited()
+
     async def test_trade_uses_current_catalog_from_its_reply_or_requests_a_fresher_one(self):
         actor, pawn = MERCHANTS[GUNSMITH], "local guest pawn"
         guid = "A" * 32

@@ -2701,11 +2701,31 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     assert await fixture.action(64, guid) == f"stock-shop-local-seed\t{guid}".encode("ascii")
     retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
              b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
-    async with asyncio.timeout(8):
-        while (pressed := await fixture.action(58)) in retry:
-            await asyncio.sleep(.1)
-    assert pressed == b"stock-shop-interact-pressed", pressed
-    before = await merchant_guest_screen(fixture, client, guid)
+    received, release = asyncio.Event(), asyncio.Event()
+    gameplay_action = client.gameplay_action
+
+    async def hold_catalog(action, *arguments, **options):
+        result = await gameplay_action(action, *arguments, **options)
+        if action == native_finite_shop.ACTIONS[0] and not received.is_set():
+            received.set()
+            await release.wait()
+        return result
+
+    with patch.object(client, "gameplay_action", hold_catalog):
+        try:
+            async with asyncio.timeout(8):
+                while (pressed := await fixture.action(58)) in retry:
+                    await asyncio.sleep(.1)
+            assert pressed == b"stock-shop-interact-pressed", pressed
+            await asyncio.wait_for(received.wait(), timeout=5)
+            start = client.last_game["sequence"]
+            assert client.last_game["native_shop_view"]["state"] == "pending"
+            end = await wait_for(lambda: client.last_game["sequence"]
+                                 if client.last_game["sequence"] > start else None,
+                                 "main guest status advancing while the catalog is withheld", timeout=2)
+        finally:
+            release.set()
+        before = await merchant_guest_screen(fixture, client, guid)
     assert (before["rifles"], before["rounds"]) == (1, 4) and before["offers"] > 0, before
     first_event = time.time()
 
@@ -2756,6 +2776,7 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-merchant-proof.json", {
         **identity, "verified": True, "guid": guid, "before": before, "emptied": emptied, "sold": sold, "price": price,
         "bought_back": replaced, "paid": paid,
+        "status_during_catalog_wait": [start, end],
         "sale_ready_ms": sale_ready_ms, "purchase_ready_ms": purchase_ready_ms,
         "sale_catalog_in_reply": sale.get("catalog_in_reply", False),
         "purchase_catalog_in_reply": purchase.get("catalog_in_reply", False),
