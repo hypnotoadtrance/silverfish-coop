@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 import uuid
 
 from test_title_handoff import ready
@@ -324,6 +324,31 @@ class GuestInteractionLeaseTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EmbeddedServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_checkpoint_replans_when_the_guest_quits_before_the_stock_capture(self):
+        live = {"state": "hosting", "map": OBSERVATORY, "save_scope": "scope", "sequence": 17,
+                "native_paired_save_capture": True, "pawns": {"local": {"name": "host"}}}
+        fresh = dict(live, sequence=18)
+        snapshot = dict(fresh, sequence=19)
+        host = SimpleNamespace(last_game=live, last_seen=0, zone_epoch="visit", pending_guest_saves={}, control=Mock())
+        host.guest_capture_targets = lambda: {"character": "old guest pawn"} if host.last_game is live else {}
+        bridge = SimpleNamespace(
+            command=AsyncMock(side_effect=[RuntimeError("host_save_capture_guest_plan"), snapshot]),
+            wait_for=AsyncMock(return_value=fresh),
+        )
+        with patch.object(service.native_host_save, "new_slot", return_value="guest generation"):
+            result = await service.Host.capture_native_checkpoint(
+                host, bridge, "host generation", OBSERVATORY, "host", None, False,
+            )
+        self.assertEqual(result, (snapshot, {}, frozenset()))
+        self.assertIs(host.last_game, fresh)
+        self.assertEqual(bridge.command.await_args_list, [
+            call("native-host-save-capture", "host generation", "-", "old guest pawn", "guest generation", timeout=7),
+            call("native-host-save-capture", "host generation", timeout=7),
+        ])
+        self.assertFalse(bridge.wait_for.await_args.args[0](live))
+        self.assertTrue(bridge.wait_for.await_args.args[0](fresh))
+        host.control.event.assert_not_called()
+
     raw_port, quic_port = 28016, 28017
 
     def setUp(self):

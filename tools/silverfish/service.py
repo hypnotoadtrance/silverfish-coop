@@ -915,6 +915,44 @@ class Host:
         self.last_game, self.last_seen = snapshot, time.monotonic()
         self.control.event("native_world_checkpoint_flushed", **proof)
 
+    async def capture_native_checkpoint(self, bridge: Bridge, slot: str, source: str, pawn: str,
+                                        dig_token: str | None, typed_inventory: bool):
+        scope = self.last_game.get("save_scope")
+        visit = self.zone_epoch
+        for attempt in range(2):
+            pending = frozenset(self.pending_guest_saves)
+            paired = self.last_game.get("native_paired_save_capture") is True
+            typed = typed_inventory or bool(pending)
+            if typed and not paired:
+                raise RuntimeError("The paired typed inventory checkpoint is unavailable")
+            guests = ({character: (target, native_host_save.new_slot())
+                       for character, target in self.guest_capture_targets().items()} if paired else {})
+            arguments = [slot]
+            if guests or dig_token:
+                arguments.append(dig_token or "-")
+                for target, generation in guests.values():
+                    arguments.extend((target, generation))
+            capture = "native-host-save-capture-typed" if typed else "native-host-save-capture"
+            sequence = self.last_game.get("sequence")
+            try:
+                snapshot = await bridge.command(capture, *arguments, timeout=7)
+            except (RuntimeError, TimeoutError) as error:
+                detail = str(error)
+                reason = detail if re.fullmatch(r"host_save_capture_[a-z_]{1,64}", detail) else type(error).__name__
+                if attempt or not paired or detail != "host_save_capture_guest_plan" or type(sequence) is not int:
+                    self.control.event("native_checkpoint_command_failed", reason=reason)
+                    raise
+                # The resident bridge checks the guest roster before writing any
+                # generations. Refresh it if stock Quit removed a pawn between
+                # sampling the plan and executing the capture.
+                fresh = await bridge.wait_for(lambda frame: frame.get("sequence", 0) > sequence, timeout=1)
+                if ((fresh.get("state"), fresh.get("map"), fresh.get("save_scope"), self.zone_epoch,
+                     fresh.get("pawns", {}).get("local", {}).get("name")) != ("hosting", source, scope, visit, pawn)):
+                    raise RuntimeError("The host campaign changed before the checkpoint could be captured") from error
+                self.last_game, self.last_seen = fresh, time.monotonic()
+            else:
+                return snapshot, guests, pending
+
     async def checkpoint_native(self, bridge: Bridge, proposed_party: dict | None = None, *,
                                 unleased_states: dict | None = None,
                                 require_guest_frames: frozenset[str] = frozenset(),
@@ -940,9 +978,6 @@ class Host:
         pending_host = self.pending_host_save is not None
         if pending_host:
             typed_inventory = typed_inventory or self.pending_host_save
-        pending_guests = frozenset(self.pending_guest_saves)
-        require_guest_frames |= pending_guests
-        typed_inventory = typed_inventory or bool(pending_guests)
         source = self.last_game.get("map")
         pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
         if self.last_game.get("state") != "hosting" or not pawn or source not in self.allowed_maps:
@@ -952,27 +987,10 @@ class Host:
         checkpoint_party = self.party if proposed_party is None else proposed_party
         saved_party, escrow_records = await native_loot.flush_pending_escrows(self, bridge, checkpoint_party)
         slot = native_host_save.new_slot()
-        guests = {}
-        if self.last_game.get("native_paired_save_capture") is True:
-            guests = {character: (target, native_host_save.new_slot())
-                      for character, target in self.guest_capture_targets().items()}
-        elif typed_inventory:
-            raise RuntimeError("The paired typed inventory checkpoint is unavailable")
-        arguments = [slot]
-        if guests:
-            arguments.append(dig_token or "-")
-            for target, generation in guests.values():
-                arguments.extend((target, generation))
-        elif dig_token:
-            arguments.append(dig_token)
-        capture = "native-host-save-capture-typed" if typed_inventory else "native-host-save-capture"
-        try:
-            snapshot = await bridge.command(capture, *arguments, timeout=7)
-        except (RuntimeError, TimeoutError) as error:
-            detail = str(error)
-            reason = detail if re.fullmatch(r"host_save_capture_[a-z_]{1,64}", detail) else type(error).__name__
-            self.control.event("native_checkpoint_command_failed", reason=reason)
-            raise
+        snapshot, guests, pending_guests = await self.capture_native_checkpoint(
+            bridge, slot, source, pawn, dig_token, typed_inventory,
+        )
+        require_guest_frames |= pending_guests
         observed = snapshot.get("native_host_save", {})
         expected = {"state": "captured", "slot": slot, "map": source, "pawn": pawn}
         mismatches = [field for field, value in expected.items() if observed.get(field) != value]
