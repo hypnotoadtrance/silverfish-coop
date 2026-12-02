@@ -423,11 +423,14 @@ class Steamworks:
 
     @contextmanager
     def measure_receive_queue(self):
-        counters = {
-            "sdk_receive_queue_samples": 0, "sdk_receive_queue_total_us": 0,
-            "sdk_receive_queue_over_5ms": 0, "sdk_receive_queue_over_10ms": 0, "sdk_receive_queue_over_20ms": 0,
-        } if self._local_network_time is not None else {}
-        self._receive_queue = counters or None
+        counters = {"sdk_receive_messages": 0, "sdk_receive_bytes": 0}
+        if self._local_network_time is not None:
+            counters.update({
+                "sdk_receive_queue_samples": 0, "sdk_receive_queue_total_us": 0,
+                "sdk_receive_queue_over_5ms": 0, "sdk_receive_queue_over_10ms": 0,
+                "sdk_receive_queue_over_20ms": 0,
+            })
+        self._receive_queue = counters
         try:
             yield counters
         finally:
@@ -442,12 +445,16 @@ class Steamworks:
             return [], False
         try:
             counters = self._receive_queue
-            observed = self._local_network_time(self._net_utils) if counters is not None else None
+            observed = (self._local_network_time(self._net_utils)
+                        if counters is not None and self._local_network_time is not None else None)
             received = []
             for message in batch[:count]:
                 if not message:
                     continue
                 frame = message.contents
+                if counters is not None and frame.size > 0:
+                    counters["sdk_receive_messages"] += 1
+                    counters["sdk_receive_bytes"] += frame.size
                 if frame.data and 0 < frame.size <= MAX_DATAGRAM and (peer := self._get_peer(C.byref(frame.peer))):
                     received.append((peer, C.string_at(frame.data, frame.size)))
                     if observed is not None and 0 < frame.received_at_us <= observed:

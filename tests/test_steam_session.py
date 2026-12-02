@@ -116,6 +116,24 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["by_map_and_lobby_size"][0]["mean_steam_receive_queue_us"], 4900)
         self.assertEqual(result["overall"]["peak_receive_interval"]["steam_activity"]["sdk_receive_queue_over_5ms"], 1)
 
+    def test_network_report_keeps_the_sdk_receive_peak_with_its_accepted_traffic(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        report.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_messages": 0, "sdk_receive_bytes": 0})
+        report.sample(11, frame, (0, 0, 80, 85_000, 4), {"sdk_receive_messages": 85, "sdk_receive_bytes": 90_000})
+        report.sample(12, frame, (0, 0, 140, 125_000, 4),
+                      {"sdk_receive_messages": 1_085, "sdk_receive_bytes": 1_090_000})
+        totals = report.result("host", VERSION)["overall"]
+        self.assertEqual(totals["peak_receive_bps"], 680_000)
+        self.assertEqual(totals["peak_sdk_receive_bps"], 8_000_000)
+        sdk_peak = totals["peak_sdk_receive_interval"]
+        self.assertEqual((sdk_peak["map"], sdk_peak["lobby_members"], sdk_peak["received_bytes"]),
+                         (OBSERVATORY, 4, 40_000))
+        self.assertEqual(sdk_peak["steam_activity"],
+                         {"sdk_receive_messages": 1_000, "sdk_receive_bytes": 1_000_000})
+        self.assertEqual(totals["steam_activity"]["sdk_receive_bytes"], 1_090_000)
+
     def test_network_report_keeps_heartbeat_timer_and_snapshot_deltas(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},

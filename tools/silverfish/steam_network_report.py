@@ -88,6 +88,7 @@ class _Traffic:
     received_bytes: int = 0
     peak_send_bps: int | None = None
     peak_receive_bps: int | None = None
+    peak_sdk_receive_bps: int | None = None
     peak_heartbeat_rtt_us: int = 0
     link_activity: dict[str, int] = field(default_factory=dict)
     steam_activity: dict[str, int] = field(default_factory=dict)
@@ -95,6 +96,7 @@ class _Traffic:
     by_peer: dict[str, dict[str, int]] = field(default_factory=dict)
     peak_send_interval: dict | None = None
     peak_receive_interval: dict | None = None
+    peak_sdk_receive_interval: dict | None = None
     frame_timing: dict[str, int | list[int]] = field(default_factory=dict)
     slowest_frame_interval: dict | None = None
 
@@ -111,10 +113,14 @@ class _Traffic:
         frame_peak = longest > previous_longest
         send_bps = round(send_bytes * 8 / seconds)
         receive_bps = round(receive_bytes * 8 / seconds)
+        sdk_receive_bytes = steam_activity.get("sdk_receive_bytes", 0)
+        sdk_receive_bps = round(sdk_receive_bytes * 8 / seconds)
         # A short final interval can still contain the slowest engine frame.
         send_peak = seconds >= SAMPLE_SECONDS and (self.peak_send_bps is None or send_bps > self.peak_send_bps)
         receive_peak = seconds >= SAMPLE_SECONDS and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps)
-        if send_peak or receive_peak or frame_peak:
+        sdk_receive_peak = (seconds >= SAMPLE_SECONDS and sdk_receive_bytes > 0
+                            and (self.peak_sdk_receive_bps is None or sdk_receive_bps > self.peak_sdk_receive_bps))
+        if send_peak or receive_peak or sdk_receive_peak or frame_peak:
             interval = {"seconds": round(seconds, 3), "started_unix_ms": window_ms[0], "ended_unix_ms": window_ms[1],
                         "map": group[0], "lobby_members": group[1],
                         "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
@@ -129,6 +135,9 @@ class _Traffic:
             if receive_peak:
                 self.peak_receive_bps = receive_bps
                 self.peak_receive_interval = interval
+            if sdk_receive_peak:
+                self.peak_sdk_receive_bps = sdk_receive_bps
+                self.peak_sdk_receive_interval = interval
             if frame_peak:
                 self.slowest_frame_interval = interval
         for key, amount in (frame_timing or {}).items():
@@ -158,6 +167,9 @@ class _Traffic:
         steam_samples = self.steam_activity.get("sdk_receive_queue_samples", 0)
         steam_wait = self.steam_activity.get("sdk_receive_queue_total_us", 0)
         totals = asdict(self)
+        if self.peak_sdk_receive_interval is None:
+            del totals["peak_sdk_receive_bps"]
+            del totals["peak_sdk_receive_interval"]
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
         if not self.frame_timing:

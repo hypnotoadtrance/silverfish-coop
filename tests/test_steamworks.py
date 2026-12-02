@@ -179,14 +179,24 @@ class SteamworksTests(unittest.TestCase):
         self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, steamworks._MAX_DATAGRAMS)
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.assert_not_called()
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.return_value = 100_000
+        sdk_bytes = 7 + len(oversized) * (steamworks.MAX_DATAGRAM + 1)
         with api.measure_receive_queue() as counters:
             self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
-            self.assertEqual(counters, {"sdk_receive_queue_samples": 1, "sdk_receive_queue_total_us": 7900,
+            self.assertEqual(counters, {"sdk_receive_messages": steamworks._MAX_DATAGRAMS,
+                                        "sdk_receive_bytes": sdk_bytes,
+                                        "sdk_receive_queue_samples": 1, "sdk_receive_queue_total_us": 7900,
                                         "sdk_receive_queue_over_5ms": 1, "sdk_receive_queue_over_10ms": 0,
                                         "sdk_receive_queue_over_20ms": 0})
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.assert_called_once_with(api._net_utils)
         self.assertEqual(steamworks._MessagePrefix.received_at_us.offset, 160)
         self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, 2 * steamworks._MAX_DATAGRAMS)
+
+        api._local_network_time = None
+        with api.measure_receive_queue() as counters:
+            self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
+            self.assertEqual(counters, {"sdk_receive_messages": steamworks._MAX_DATAGRAMS,
+                                        "sdk_receive_bytes": sdk_bytes})
+        dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.assert_called_once_with(api._net_utils)
 
     def test_presence_cleanup_does_not_modify_another_connect_key(self):
         dll = _Dll()
