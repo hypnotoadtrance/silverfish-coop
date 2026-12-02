@@ -3555,21 +3555,21 @@ async def prove_guest_perdition_power(shared, fixture, client, identity):
             finally:
                 released.set()
         await await_circuit_lights(fixture, actors["branch"], True, lamps=6)
-        await wait_for(lambda: actors["guest_door"] in client.last_game.get(native_stock_switch.KEY, {}),
-                       "the closed guest door observation", timeout=8)
-        assert await fixture.action(212, "perdition-power-sound-arm") == b"stock-perdition-power-sound-armed"
-        assert await perdition_garage_audio(fixture) == (0, 0, 0, 0)
         assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
         first = await await_perdition_door(fixture, actors["guest_door"], initial_doors["guest_door"][1], animated=True)
-        audio = await perdition_garage_audio(fixture)
-        assert audio == (1, 1, 1, 0), audio
         assert await fixture.action(27, actors["guest_lever"]) == b"stock_interact_pressed"
         await await_stock_power(fixture, actors["guest_lever"], False)
         assert await perdition_door(fixture, actors["guest_door"]) == (True, first)
-        assert await perdition_garage_audio(fixture) == audio
+        await wait_for(lambda: actors["host_door"] in client.last_game.get(native_stock_switch.KEY, {}),
+                       "the closed host door observation", timeout=8)
+        armed = await fixture.action(212, "perdition-power-sound-arm-host")
+        assert armed == b"stock-perdition-power-sound-armed", armed
+        assert await perdition_garage_audio(fixture) == (0, 0, 0, 0)
         runtime.write_json(shared / "a-perdition-power-first-door.json", {**identity, "position": first})
 
         second = await await_perdition_door(fixture, actors["host_door"], initial_doors["host_door"][1], animated=True)
+        audio = await perdition_garage_audio(fixture)
+        assert audio == (1, 1, 1, 0), audio
         await verify_guest_perdition_visibility(shared, fixture, client, identity, actors["guest_door"],
                                                 initial_doors["guest_door"][1], first)
         assert fingerprint(client.bridge.process.profile) == initial

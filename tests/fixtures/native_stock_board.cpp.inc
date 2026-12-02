@@ -1131,13 +1131,26 @@ namespace
         }
         if (!current || !current->loaded || !current->visible || !live(current->level)) return result("waiting");
         const auto level = current->level->GetPathName();
-        if (perdition && (operation == "sound-arm" || operation == "sound-read"))
+        if (perdition && (operation == "sound-arm" || operation == "sound-arm-host" || operation == "sound-read"))
         {
-            auto* door = find<U::AActor>((level + STR(".GarageDoor_01_BP_C_2")).c_str());
+            auto* door = operation == "sound-read" ? U::Cast<U::AActor>(garage_witness.door.Get()) :
+                find<U::AActor>((level + (operation == "sound-arm-host" ?
+                    STR(".GarageDoor_01_BP_C_1") : STR(".GarageDoor_01_BP_C_2"))).c_str());
             if (!exact(door, STR("/Game/Assets/StaticMeshes/Doors/GarageDoor_01_BP.GarageDoor_01_BP_C")) ||
                 door->GetLevel() != current->level) return result("sound-door-missing");
-            if (operation == "sound-arm") return result(watch_garage_audio(door) ? "sound-armed" : "sound-unavailable");
-            if (garage_witness.door.Get() != door) return result("sound-witness-unarmed");
+            if (operation != "sound-read")
+            {
+                if (!watch_garage_audio(door)) return result("sound-unavailable");
+                auto* audio = garage_witness.component.Get();
+                board_calls::Call activate{audio, STR("/Script/Engine.ActorComponent:Activate"), 1, 1};
+                if (!activate.set_bool(STR("bReset"), 0, false)) return result("sound-activate-schema-unavailable");
+                activate.invoke(audio);
+                if (!board_calls::invoke_empty(audio, STR("/Script/Engine.AudioComponent:Stop")) ||
+                    garage_witness.calls != std::array{1, 0, 0, 1})
+                    return result("sound-witness-did-not-see-calibration");
+                garage_witness.calls = {};
+                return result("sound-armed");
+            }
             const auto& counts = garage_witness.calls;
             return result("sound\t") + std::format("{}\t{}\t{}\t{}", counts[0], counts[1], counts[2], counts[3]);
         }
