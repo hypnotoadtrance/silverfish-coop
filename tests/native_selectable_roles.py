@@ -35,6 +35,7 @@ ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RES
 NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
+COLD_RESTART = "cold_guest_restart"
 
 
 def context(work):
@@ -267,6 +268,13 @@ async def observe_host(work, engine, host, pause_exit):
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
         **admission,
     })
+    if options.get(COLD_RESTART) is True:
+        from ._native_selectable_recovery_fixture import cold_host
+
+        await cold_host(shared, engine, host, pause_exit, evidence, character, bound, checkpoint)
+        final = await host.end_session(engine.bridge, relay)
+        assert final["revision"] > current["revision"]
+        return
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 
@@ -318,6 +326,11 @@ async def observe_guest(client, pause_exit):
     identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
                 "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
     options = runtime.read_json(shared / SETTINGS)
+    if options.get(COLD_RESTART) is True:
+        from ._native_selectable_recovery_fixture import cold_guest
+
+        await cold_guest(shared, client, pause_exit, {**identity, "map": frame["map"]})
+        return
     if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
         from ._native_stock_door_live_fixture import run_optional
 
@@ -518,6 +531,33 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             assert stock_files(title) == original and not await asyncio.to_thread(owns_udp_port, pid, ports["b"])
             runtime.write_json(shared / "b-result.json", {
                 "pid": pid, "initial": initial, "returned": returned, "host": pair, "solo_save_unchanged": True,
+            })
+            return
+
+        if options.get(COLD_RESTART) is True:
+            stage = "cold_guest_session"
+            b = await message(shared / "b-host-ready.json")
+            generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
+            if (shared / "b-cold-armed.json").is_file():
+                before = await message(shared / "b-cold-reserved.json", timeout=42)
+                assert pid != before["guest_pid"]
+                assert tuple(catalogue.characters) == ((before["character"], NAME),), catalogue.characters
+                character = before["character"]
+            else:
+                assert not catalogue.characters
+                catalogue = await join_settings.create_native(
+                    generation, catalogue.import_id, uuid.uuid4().hex,
+                    GuestCharacter(NAME, CREATOR_APPEARANCE, CREATOR_PROFILE),
+                )
+                ((character, name),) = catalogue.characters
+                assert name == NAME
+            assert b["pid"] != pid and b["port"] == ports["b"]
+            await play_guest(join, join_settings, seat, generation, catalogue, character, pid)
+            proof = await message(shared / "a-cold-returned.json", lambda row: row.get("pid") == pid)
+            returned = await neutral(proof["sequence"])
+            assert stock_files(title) == original
+            runtime.write_json(shared / "a-result.json", {
+                "pid": pid, "initial": initial, "returned": returned, "solo_save_unchanged": True,
             })
             return
 

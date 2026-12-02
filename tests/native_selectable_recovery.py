@@ -1,5 +1,6 @@
 """Exercise real Direct IP packet loss in the isolated pair's existing guest."""
 
+import asyncio
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import re
@@ -275,6 +276,96 @@ def _inventory_difference(before, after):
                                  if before_sections.get(tag) != after_sections.get(tag)],
             "changed_items": _changed_inventory_rows(items_before, items_after),
             "changed_stash_items": _changed_inventory_rows(stashes_before, stashes_after)}
+
+
+async def cold_guest(shared, client, pause_exit, identity):
+    from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
+    from ._native_stock_zone_travel_fixture import StockZoneFixture, quick_slot_row
+
+    engine = client.bridge.process
+    identity = {**identity, "runtime": client.transport.runtime_id}
+    assert identity["runtime"]
+    fixture = StockZoneFixture(client, pause_exit, "guest")
+    returning = (shared / "b-cold-reserved.json").is_file()
+    if not returning:
+        runtime.write_json(shared / "a-guest-joined.json", identity)
+    await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the cold guest's stock inventory")
+    if returning:
+        prior = await message(shared / "b-cold-reserved.json", lambda row: _matches(identity, row))
+        assert prior["guest_pid"] != engine.pid and prior["runtime"] != identity["runtime"], prior
+        restored = quick_slot_row(await fixture.action(17, prior["guid"]), prior["guid"], selected=None)
+        runtime.write_json(shared / "a-cold-returned.json", {**identity, "stock_slot": restored})
+        await message(shared / "b-cold-restored.json", lambda row: _matches(identity, row), timeout=25)
+        current = lambda: fingerprint(engine.profile)
+        departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
+        assert departure["retirement_confirmed"]
+        runtime.write_json(shared / "a-cold-quit.json", {**identity, "revision": departure["revision"], "pause": pause})
+        return
+
+    staged = await message(shared / "b-cold-weapon.json", lambda row: _matches(identity, row), timeout=20)
+    guid = staged["guid"]
+    quick_slot_row(await fixture.action(15, guid), guid, selected=False)
+    assert await fixture.action(16, guid) == b"stock_sidearm_started"
+    def settled():
+        result = _settled_stock_equipment(client, client.last_game)
+        return result if result and result.get("guid") == guid else None
+
+    await wait_for(settled, "the selected cold-test sidearm and host confirmation")
+    runtime.write_json(shared / "a-cold-armed.json", {**identity, "guid": guid})
+    await asyncio.Future()
+
+
+async def cold_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint):
+    from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
+    from ._native_stock_zone_travel_fixture import (
+        StockZoneFixture, assert_checkpoint_unchanged, quick_slot_arguments, quick_slot_row,
+    )
+
+    pawn = await wait_for(bound, "the original guest's confirmed stock binding")
+    guid = uuid.uuid4().hex.upper()
+    current = {**evidence, "map": worker.last_game["map"], "character": character, "guid": guid}
+    member, = (entry for entry in worker.members.members if entry.character_id == character)
+    relay, driver = worker.relay, member.binding.driver
+    old_link = relay._protocols[member.guest_id]
+    fixture = StockZoneFixture(worker, pause_exit, "host")
+    revision = checkpoint(engine)["revision"]
+    files = fingerprint(engine.profile, engine.session_directory)
+    original, _ = await _inventory(engine.bridge, current, pawn)
+    arguments = quick_slot_arguments(worker, character, pawn, guid)
+    quick_slot_row(await fixture.action(15, arguments), guid, selected=False)
+    runtime.write_json(shared / "b-cold-weapon.json", current)
+    armed = await message(shared / "a-cold-armed.json", lambda row: _matches(current, row), timeout=25)
+    assert guid == armed["guid"] and member.runtime_id == armed["runtime"]
+    quick_slot_row(await fixture.action(17, arguments), guid)
+    expected, body = await _inventory(engine.bridge, current, pawn)
+    assert expected != original and guid.encode("ascii") in body
+    stamp = time.time()
+    ready = {**current, "guest_pid": armed["pid"], "runtime": member.runtime_id, "revision": revision,
+             "old_guest_pawn": pawn}
+    runtime.write_json(shared / "b-cold-armed.json", ready)
+    await wait_for(lambda: old_link.terminated and member.disconnected_at is not None and
+                   _event(worker, stamp, "guest_link_lost", guest_id=member.guest_id),
+                   "the killed guest's transport loss", timeout=35)
+    runtime.write_json(shared / "b-cold-reserved.json", ready)
+    returned = await message(shared / "a-cold-returned.json", lambda row: _matches(current, row), timeout=80)
+    assert returned["pid"] != ready["guest_pid"] and returned["runtime"] != ready["runtime"]
+    new_pawn = await wait_for(bound, "the restarted guest's confirmed stock binding")
+    resumed, = (entry for entry in worker.members.members if entry.character_id == character)
+    assert resumed.guest_id == member.guest_id and resumed.runtime_id == returned["runtime"]
+    assert worker.relay is relay and relay._protocols[member.guest_id] is not old_link
+    assert resumed.binding.driver == driver and resumed.binding.pawn == new_pawn
+    assert worker.control.generation == current["session"] and worker.zone_epoch == current["visit"]
+    assert worker.last_game["pawns"]["local"]["name"] == evidence["pawn"]
+    actual, after = await _inventory(engine.bridge, current, new_pawn)
+    assert actual == expected, _inventory_difference(body, after)
+    assert returned["stock_slot"]["guid"] == guid
+    assert_checkpoint_unchanged(engine, checkpoint, revision, files)
+    runtime.write_json(shared / "b-cold-restored.json", {
+        **ready, "verified": True, "inventory": actual, "save_unchanged": True, "new_guest_pid": returned["pid"],
+        "new_runtime": returned["runtime"], "new_guest_pawn": new_pawn, "host_stayed_in_world": True,
+    })
+    departure = await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
+    assert checkpoint(engine)["revision"] == departure["revision"] > revision
 
 
 async def host(shared, engine, worker, evidence, character, bound, checkpoint, role_frame):
