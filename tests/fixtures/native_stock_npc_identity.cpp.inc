@@ -248,20 +248,17 @@ namespace
             }
             if (silverfish::native_guest_item::shared_contact_identity(actor) != contact ||
                 !bool_field(actor, STR("Alive"), true)) return "stock_npc_identity_shot_target_unavailable";
-            if (request.action == 76 && role == Role::client && verb == "stage-local-defeat")
-            {
-                if (!silverfish::native_guest_primary_input::arm_spawned_defeat_fixture(actor))
-                    return "stock_npc_identity_guest_health_unavailable";
-                return "stock-npc-identity-local-health-staged";
-            }
-            if (request.action == 76 && role == Role::client && verb.starts_with("fire|"))
+            const bool fatal = verb.starts_with("fatal-fire|");
+            if (request.action == 76 && role == Role::client && (fatal || verb.starts_with("fire|")))
             {
                 auto* pawn = seat.pawn.Get();
                 auto* held = object_field(pawn, STR("EquipedItem"));
                 if (!live(held) || held->GetClassPrivate()->GetPathName() != quick_slot_pistol)
                     return "stock_npc_identity_shot_sidearm_unavailable";
+                if (fatal && !silverfish::native_guest_primary_input::arm_spawned_defeat_fixture(actor))
+                    return "stock_npc_identity_guest_health_unavailable";
                 const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(
-                    pawn, object_field(pawn, STR("Save")), verb.substr(5), actor);
+                    pawn, object_field(pawn, STR("Save")), verb.substr(verb.find('|') + 1), actor, fatal);
                 if (!shot.accepted) return std::string{shot.message};
                 return std::format("stock-npc-identity-shot\t{}\t{}\t{}\t{}", contact, shot.sequence, shot.before, shot.after);
             }

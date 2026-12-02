@@ -612,10 +612,16 @@ namespace silverfish::native_stock_prop_motion
         auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
         if (!live(world) || !live(viewer) || !root || prop_root(actor, world, false) != root ||
             !unheld_replica(viewer, actor, root) || !simulating(root)) return false;
+        constexpr auto bone = sizeof(U::FName);
+        engine::Call wake{root, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
+        if (!wake.param<U::FNameProperty>(STR("BoneName"), 0, bone) || wake.target->GetReturnProperty()) return false;
         // Let the local stock body show the impulse before applying an older
         // sleeping snapshot. Stock movement still carries the host's result.
         guest_prop_impact = {actor, Clock::now() + std::chrono::milliseconds{250}};
-        return true;
+        wake.copy_at(0, U::FName{});
+        const U::FWeakObjectPtr body{root};
+        wake.invoke(root);
+        return body.Get() == root;
     }
 
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)

@@ -4529,9 +4529,8 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
         return retry
 
     with patch.object(relay, "_send", observe_send):
-        if fatal:
-            assert await fixture.action(76, f"{key}|stage-local-defeat") == b"stock-npc-identity-local-health-staged"
-        stock = await fixture.action(76, f"{key}|fire|{guid}")
+        verb = "fatal-fire" if fatal else "fire"
+        stock = await fixture.action(76, f"{key}|{verb}|{guid}")
         fields = stock.decode("ascii").split("\t")
         assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == list(map(str, rounds)), stock
         sequence = int(fields[2])
