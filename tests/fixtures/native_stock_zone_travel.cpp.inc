@@ -59,6 +59,7 @@ namespace
     constexpr unsigned dock_wall_guest_retreat = 208, dock_wall_host_attempt = 209, dock_wall_host_cross = 210;
     constexpr unsigned stock_jammer_action = 211;
     constexpr unsigned stock_discovered_door_action = 213;
+    constexpr unsigned streamed_rest_first_action = 214, streamed_rest_load_action = 218;
 
     struct ZoneFixtureRequest
     {
@@ -2396,7 +2397,9 @@ namespace
                     result = stock_npc_identity_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 79 && request->action <= 83 && stock_npc_barter_fixture_enabled())
                     result = stock_npc_barter_fixture_run(native_scene->seat, *request, lease->role);
-                else if (request->action >= 84 && request->action <= 87 && stock_rest_fixture_enabled())
+                else if (((request->action >= 84 && request->action <= 87) ||
+                          (request->action >= streamed_rest_first_action && request->action <= streamed_rest_load_action)) &&
+                         stock_rest_fixture_enabled())
                     result = stock_rest_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 88 && request->action <= 92 && stock_melee_fixture_enabled())
                     result = stock_melee_fixture_run(native_scene->seat, *request, lease->role);
@@ -2547,7 +2550,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 180 && action <= 183) && stock_workbench_fixture_enabled();
     action_enabled |= (action >= 75 && action <= 78) && stock_npc_identity_fixture_enabled();
     action_enabled |= (action >= 79 && action <= 83) && stock_npc_barter_fixture_enabled();
-    action_enabled |= (action >= 84 && action <= 87) && stock_rest_fixture_enabled();
+    action_enabled |= ((action >= 84 && action <= 87) ||
+        (action >= streamed_rest_first_action && action <= streamed_rest_load_action)) && stock_rest_fixture_enabled();
     action_enabled |= (action >= 88 && action <= 92) && stock_melee_fixture_enabled();
     action_enabled |= ((action >= 93 && action <= 95) || action == stock_host_prop_impulse_action) &&
         stock_host_prop_fixture_enabled();

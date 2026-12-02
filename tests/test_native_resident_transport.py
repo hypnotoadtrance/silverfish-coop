@@ -91,6 +91,18 @@ class ResidentTransportTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": replacement}})
 
+    def test_blue_return_distinguishes_identically_named_beds_in_streamed_levels(self):
+        destination = "/CoopPack/Maps/Shelter"
+        bed = "/CoopPack/Maps/North.North:PersistentLevel.CampBed_2"
+        route = transport.Travel("blue", GUID, CROSSROADS, destination, "Bed", bed)
+        actor = f"BP_CustomSavePoint_C {bed}"
+        proof = {"destination": destination, "placement": "arrow", "location": [0, 0, 150], "actor": actor}
+        game = {"state": "hosting", "map": destination, "native_authored_arrival": proof}
+        route.verify_arrival(game)
+        duplicate = actor.replace("North.North", "South.South")
+        with self.assertRaises(RuntimeError):
+            route.verify_arrival({**game, "native_authored_arrival": {**proof, "actor": duplicate}})
+
     def test_blue_default_rest_marker_is_the_authored_bed(self):
         state = native_blue.begin(party.load_party(None), GUID, CROSSROADS, OBSERVATORY, "")
         pending = native_blue.ledger(state)["pending"]

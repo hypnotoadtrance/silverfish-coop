@@ -3,6 +3,7 @@
 import re
 
 from . import native_map_preflight, party
+from .content_paths import actor_package
 from .native_gold import valid_guid
 from .travel import BOROUGH, CITY, DEAD_BRIDGE, LAKE, OBSERVATORY, PLAYTEST_MAPS, RUIN_FIELDS, SCAV_BAR
 
@@ -29,13 +30,26 @@ def valid_rest(source: str, destination: str, bed: str) -> bool:
     return (bed == "" and destination == OBSERVATORY) or bool(bed_name(destination, bed))
 
 
+def _placed_actor_path(path):
+    if package := actor_package(path):
+        owner, _, name = path.partition(":PersistentLevel.")
+        export = owner.split(".", 1)[1]
+        if not _OBJECT_NAME.fullmatch(export) or not _OBJECT_NAME.fullmatch(name):
+            return None
+        return package, export, name
+    return None
+
+
 def bed_name(destination, bed):
     if (not native_map_preflight.valid_campaign_package(destination)
-            or destination in PLAYTEST_MAPS or not isinstance(bed, str) or len(bed) > 160):
+            or destination in PLAYTEST_MAPS or not isinstance(bed, str) or len(bed) > 256):
         return None
+    if bed.startswith("/"):
+        placed = _placed_actor_path(bed)
+        return placed[2] if placed and placed[0] != destination else None
     level = destination.rsplit("/", 1)[1]
     name, suffix, tail = bed.partition("-")
-    if suffix and tail == level + "-" and _OBJECT_NAME.fullmatch(name):
+    if len(bed) <= 160 and suffix and tail == level + "-" and _OBJECT_NAME.fullmatch(name):
         return name
     return None
 
@@ -45,14 +59,29 @@ def bed_actor(destination, actor):
             or destination in PLAYTEST_MAPS or not isinstance(actor, str) or len(actor) > 512):
         return None
     actor_class, separator, path = actor.partition(" ")
+    placed = _placed_actor_path(path)
+    if not separator or not _OBJECT_NAME.fullmatch(actor_class) or not placed:
+        return None
+    package, export, name = placed
     level = destination.rsplit("/", 1)[1]
-    prefix = f"{destination}.{level}:PersistentLevel."
-    name = path.removeprefix(prefix)
-    if separator and path.startswith(prefix) and _OBJECT_NAME.fullmatch(actor_class) and _OBJECT_NAME.fullmatch(name):
-        bed = f"{name}-{level}-"
-        if len(bed) <= 160:
-            return level, bed, actor
+    if package == destination and export != level:
+        return None
+    bed = f"{name}-{level}-" if package == destination else path
+    if bed_name(destination, bed):
+        return level, bed, actor
     return None
+
+
+def alternate_actor(destination, bed, actor):
+    prefix = "LevelExit_Spawn_BP_C "
+    placed = _placed_actor_path(actor[len(prefix):]) if actor.startswith(prefix) else None
+    if not placed:
+        return False
+    owner = placed[:2]
+    if owner == (destination, destination.rsplit("/", 1)[1]):
+        return True
+    primary = _placed_actor_path(bed)
+    return primary is not None and owner == primary[:2]
 
 
 def saved_rest(level: object, bed: object) -> dict | None:

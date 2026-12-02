@@ -359,6 +359,27 @@ namespace
         return bed.substr(0, split);
     }
 
+    bool streamed_bed_path(RC::StringViewType path, RC::StringViewType map)
+    {
+        constexpr RC::StringViewType separator{STR(":PersistentLevel.")};
+        const auto level = path.find(separator);
+        const auto owner = path.substr(0, level);
+        const auto dot = owner.find(STR('.'));
+        if (path.size() > 256 || level == path.npos || dot == owner.npos) return false;
+        const auto package = owner.substr(0, dot);
+        return package != map && silverfish::world_path::package(package) &&
+            named_object(owner.substr(dot + 1)) && named_object(path.substr(level + separator.size()));
+    }
+
+    bool visible_placed_actor(Unreal::UObject* actor, Unreal::UObject* world)
+    {
+        if (!actor_in_world(actor, world) || !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+            !named_object(actor->GetName())) return false;
+        auto* placed = static_cast<Unreal::AActor*>(actor);
+        return actor->GetOuterPrivate() == placed->GetLevel() &&
+            silverfish::native_zone::visible_actor_level(placed, static_cast<Unreal::UWorld*>(world));
+    }
+
     bool persistent_actor(Unreal::UObject* actor, Unreal::UObject* world)
     {
         return actor_in_world(actor, world) && actor->HasAnyFlags(Unreal::RF_WasLoaded) &&
@@ -376,7 +397,7 @@ namespace
     std::optional<BedSettings> bed_settings(Unreal::UObject* bed, Unreal::UObject* world)
     {
         auto* base = find<Unreal::UClass>(bed_class);
-        if (!base || !is_live(bed) || !bed->IsA(base) || !persistent_actor(bed, world)) return {};
+        if (!base || !is_live(bed) || !bed->IsA(base) || !visible_placed_actor(bed, world)) return {};
         for (const auto* path : {interaction_path, sleep_path, bed_script_path})
         {
             auto* function = find<Unreal::UFunction>(path);
@@ -389,7 +410,10 @@ namespace
         if (!faction || !minimum || !is_live(arrow) || arrow->GetOuterPrivate() != bed ||
             arrow->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.ArrowComponent")) ||
             (alternate && (!is_live(alternate) || alternate->GetClassPrivate() != find<Unreal::UClass>(alternate_class) ||
-                           !persistent_actor(alternate, world)))) return {};
+                           !visible_placed_actor(alternate, world) ||
+                           (!persistent_actor(alternate, world) &&
+                            static_cast<Unreal::AActor*>(alternate)->GetLevel() !=
+                                static_cast<Unreal::AActor*>(bed)->GetLevel())))) return {};
         return BedSettings{faction->GetPropertyValueInContainer(bed), minimum->GetPropertyValueInContainer(bed), alternate};
     }
 
@@ -434,8 +458,7 @@ namespace
             !authority(pawn, world) || !authority(controller, world) || !authority(bed, world) ||
             !is_false(pawn, STR("Dead")) || !is_false(controller, STR("Loading"))) return false;
 
-        auto* level = object_field(world, STR("PersistentLevel"));
-        return level && static_cast<Unreal::AActor*>(bed)->GetLevel() == level &&
+        return visible_placed_actor(bed, world) &&
                object_field(world, STR("NetDriver")) == net && object_field(net, STR("World")) == world &&
                field<Unreal::FObjectProperty>(net, STR("ServerConnection")) && !object_field(net, STR("ServerConnection")) &&
                object_field(world, STR("OwningGameInstance")) == instance &&
@@ -820,6 +843,9 @@ namespace
         if (!saved_bed_name(identifier, level) || !verify_stock_bed_id(bed, identifier) ||
             !current_ordinary_host(host))
             return refused("native_rest_stock_bed_id_changed");
+        const auto marker = persistent_actor(bed, world) ? identifier : bed->GetPathName();
+        if (marker != identifier && !streamed_bed_path(marker, RC::to_wstring(host.map)))
+            return refused("native_rest_stock_bed_id_changed");
         if (!measure_reach(pawn, bed, report)) return refused("native_rest_stock_interaction_range_unavailable");
         if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
         const auto points = reputation(instance, bed, *settings);
@@ -831,7 +857,7 @@ namespace
 
         report.map = host.map;
         report.pawn = host.connection->pawns.front().name;
-        report.bed = RC::to_utf8_string(identifier);
+        report.bed = RC::to_utf8_string(marker);
         report.level = RC::to_utf8_string(level);
         report.points = *points;
         report.insomnia = *effect;
@@ -949,7 +975,9 @@ namespace
         std::array<Unreal::FString, names.size()> previous{};
         const auto level = RC::to_wstring(host.map);
         const auto id = RC::to_wstring(report.bed);
-        const std::array desired{Unreal::FString{level}, Unreal::FString{id}, Unreal::FString{id}};
+        // Keep the stock entrance while co-op recovery retains the exact streamed actor.
+        const auto entrance = bed->GetName() + STR("-") + world->GetName() + STR("-");
+        const std::array desired{Unreal::FString{level}, Unreal::FString{id}, Unreal::FString{entrance}};
         for (std::size_t index = 0; index < routes.size(); ++index)
         {
             routes[index] = field<Unreal::FStrProperty>(save, names[index]);
@@ -1471,7 +1499,8 @@ namespace
         if (silverfish::world_path::package(*level))
         {
             const auto world = level->substr(level->rfind(STR('/')) + 1);
-            if (saved_bed_name(*bed_id, world) && silverfish::native_zone::cooked_campaign_world(RC::to_utf8_string(*level)))
+            if ((saved_bed_name(*bed_id, world) || streamed_bed_path(*bed_id, *level)) &&
+                silverfish::native_zone::cooked_campaign_world(RC::to_utf8_string(*level)))
                 package = *level;
         }
         else
@@ -1540,6 +1569,11 @@ namespace
     Unreal::UObject* recovery_bed(Unreal::UWorld* world, RC::StringViewType id)
     {
         if (!is_live(world)) return nullptr;
+        if (streamed_bed_path(id, RC::to_wstring(session::world_package(world))))
+        {
+            auto* bed = silverfish::native_zone::find_streamed_level_actor(world, RC::to_utf8_string(id), true);
+            return bed_settings(bed, world) ? bed : nullptr;
+        }
         const auto level = world->GetName();
         const auto name = saved_bed_name(id, level);
         if (!name) return nullptr;
@@ -1583,7 +1617,9 @@ namespace
         {
             const auto expected = RC::to_wstring(id);
             auto* bed = recovery_bed(world, expected);
-            if (!bed || !verify_stock_bed_id(bed, expected)) return {};
+            if (!bed) return {};
+            const auto stock_id = bed->GetName() + STR("-") + world->GetName() + STR("-");
+            if (!verify_stock_bed_id(bed, stock_id)) return {};
             if (placement == "arrow")
             {
                 auto* arrow = object_field(bed, STR("Arrow"));

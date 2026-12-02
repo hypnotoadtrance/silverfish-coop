@@ -5430,6 +5430,8 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
 
+        await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client, streamed=True),
+                           name="streamed-rest", area=OBSERVATORY, timeout=60)
         await run_optional(shared, identity, "a", prove_guest_stock_rest(shared, fixture, identity, client),
                            name="rest", area=OBSERVATORY)
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":
@@ -6184,6 +6186,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_rest_proof_fixture import prove_host_stock_rest
 
+        await run_optional(shared, guest, "b",
+                           prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host, streamed=True),
+                           name="streamed-rest", area=OBSERVATORY, timeout=60)
         await run_optional(shared, guest, "b", prove_host_stock_rest(shared, fixture, guest, pawn, checkpoint, engine, host),
                            name="rest", area=OBSERVATORY)
     if os.environ.get(STOCK_NPC_IDENTITY_FLAG) == "1" and os.environ.get(STOCK_SPAWNED_NPC_SHOT_FLAG) != "1":

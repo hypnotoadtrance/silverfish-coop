@@ -209,9 +209,7 @@ class Travel:
                     checkpoint = native_blue.bed_actor(self.destination, actor)
                     valid = checkpoint is not None and checkpoint[1] == self.bed
                 else:
-                    marker_prefix = f"LevelExit_Spawn_BP_C {prefix}"
-                    valid = (placement == "alternate" and actor.startswith(marker_prefix)
-                             and bool(re.fullmatch(r"[A-Za-z0-9_]{1,96}", actor.removeprefix(marker_prefix))))
+                    valid = placement == "alternate" and native_blue.alternate_actor(self.destination, self.bed, actor)
             else:
                 bed = native_blue.bed_name(self.destination, bed_id)
                 valid = ((bed and placement == "arrow" and actor == f"SavePoint_BP_C {prefix}{bed}")

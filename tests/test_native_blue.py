@@ -67,4 +67,14 @@ class BlueCubeTests(unittest.TestCase):
         self.assertIsNone(native_blue.saved_rest("Shelter", bed))
         self.assertIsNone(native_blue.bed_actor(destination, "BP_CustomSavePoint_C CampBed_2"))
         self.assertIsNone(native_blue.bed_actor(destination, actor.replace("PersistentLevel", "StreamedLevel")))
-        self.assertIsNone(native_blue.bed_actor(destination, actor.replace("/CoopPack/", "/OtherPack/")))
+        self.assertIsNone(native_blue.bed_actor(destination, actor.replace(".Shelter:", ".WrongExport:")))
+
+    def test_streamed_beds_with_identical_stock_ids_keep_distinct_checkpoints(self):
+        destination = "/CoopPack/Maps/Shelter"
+        paths = [f"/CoopPack/Maps/{wing}.{wing}:PersistentLevel.CampBed_2" for wing in ("North", "South")]
+        for path in paths:
+            actor = f"BP_CustomSavePoint_C {path}"
+            self.assertEqual(native_blue.bed_actor(destination, actor), ("Shelter", path, actor))
+            self.assertEqual(native_blue.saved_rest(destination, path), {"destination": destination, "bed": path})
+        self.assertIsNone(native_blue.saved_rest(destination, paths[0] + ".Arrow"))
+        self.assertIsNone(native_blue.saved_rest(destination, paths[0].replace("/CoopPack/Maps/North.North", destination + ".Shelter")))

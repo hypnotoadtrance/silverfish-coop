@@ -17,6 +17,26 @@ namespace
 
     namespace stock_rest = silverfish::native_stock_rest;
 
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    U::UObject* stock_rest_fixture_streamed_bed(const Seat& seat)
+    {
+        static std::optional<DockDoorStream> stream;
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        if (!stream || !stream->current(seat))
+        {
+            auto* level = load_proof_level(world, STR("/Game/Classes/Maps/Maps_SafeZones/Shop_ScavBar_P"),
+                STR("CoopRestSublevel"));
+            if (!level) return nullptr;
+            stream.emplace(DockDoorStream{seat.world, seat.driver, level});
+        }
+        const auto loaded = read_dock_door_stream(stream->stream.Get());
+        if (!loaded || !loaded->loaded || !loaded->visible || !live(loaded->level)) return nullptr;
+        const auto path = loaded->level->GetPathName() + STR(".SavePoint_BP_C_1");
+        auto* bed = silverfish::native_zone::find_streamed_level_actor(world, RC::to_utf8_string(path), true);
+        return bed && bed->GetLevel() == loaded->level ? bed : nullptr;
+    }
+#endif
+
     struct StockRestFixtureMenuGuard
     {
         U::UWorld* world;
@@ -101,19 +121,33 @@ namespace
         auto* controller = seat.controller.Get();
         auto* instance = seat.instance.Get();
         auto* save = object_field(instance, STR("SaveSlot_Ref"));
-        auto* bed = find<U::UObject>(stock_rest_fixture_bed_path);
+        const bool streamed = request.action >= streamed_rest_first_action;
+        const auto action = streamed ? request.action - streamed_rest_first_action + 84 : request.action;
+        auto* bed = streamed ? nullptr : find<U::UObject>(stock_rest_fixture_bed_path);
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+        if (streamed)
+        {
+            if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map)
+                return "stock_rest_fixture_scope_unavailable";
+            bed = stock_rest_fixture_streamed_bed(seat);
+            if (!bed) return "stock_rest_fixture_stream_loading";
+            if (request.action == streamed_rest_load_action)
+                return "stock-rest-stream-loaded\t" + RC::to_utf8_string(bed->GetFullName());
+        }
+#endif
         auto* box = object_field(bed, STR("Box"));
         if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map ||
             !exact(bed, stock_rest_fixture_bed_class) || !bed->HasAnyFlags(U::RF_WasLoaded) ||
-            bed->GetPathName() != stock_rest_fixture_bed_path || !silverfish::weather_reflection::live_actor(bed, world) ||
-            (role == Role::host && !stock_actor(bed, world, 3)) ||
+            (!streamed && bed->GetPathName() != stock_rest_fixture_bed_path) ||
+            !silverfish::weather_reflection::live_actor(bed, world) ||
+            (role == Role::host && !streamed && !stock_actor(bed, world, 3)) ||
             !exact(box, stock_box_type) || box->GetOuterPrivate() != bed ||
             !exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
             object_field(pawn, STR("Save")) != save || !bool_field(pawn, STR("Dead"), false))
             return "stock_rest_fixture_scope_unavailable";
         const auto ticks = stock_rest_fixture_clock(save);
         if (!ticks) return "stock_rest_fixture_clock_unavailable";
-        if (request.action == 87)
+        if (action == 87)
         {
             auto row = std::format("stock-rest-clock\t{}", *ticks);
             if (role == Role::client)
@@ -139,7 +173,7 @@ namespace
         if (menus.size() != 0) return "stock_rest_fixture_menu_busy";
         const auto center = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         if (!center) return "stock_rest_fixture_bed_box_unavailable";
-        if (request.action == 84 && role == Role::host)
+        if (action == 84 && role == Role::host)
         {
             std::size_t next{};
             auto* actor = static_cast<U::AActor*>(bed);
@@ -150,8 +184,8 @@ namespace
             if (!remote.starts_with("stock-rest-approach\t")) return remote;
             return std::format("stock-rest-staged\t{}\t{}", *ticks, RC::to_utf8_string(bed->GetFullName()));
         }
-        const bool guest = request.action == 85 && role == Role::client;
-        if (!guest && (request.action != 86 || role != Role::host)) return "stock_rest_fixture_action_unavailable";
+        const bool guest = action == 85 && role == Role::client;
+        if (!guest && (action != 86 || role != Role::host)) return "stock_rest_fixture_action_unavailable";
         if (!stock_rest_fixture_at_bed(pawn, *center)) return "stock_rest_waiting_bed_approach";
 
         const auto veto = guest ? stock_rest::ordinary_guest_veto(world, pawn, bed) : std::nullopt;
