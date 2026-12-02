@@ -519,9 +519,24 @@ namespace
             row->CopyCompleteValue(slot, empty.get());
             return "stock-dock-reload-family-cleared";
         }
-        if (verb == "reload-family-hold" || verb == "reload-family-restore")
-            return stock_melee_select(pawn, verb == "reload-family-hold" ? 0 : 1)
-                ? "stock-dock-reload-family-selected" : "dock_reload_family_select_failed";
+        if (verb == "reload-family-hold")
+            return stock_melee_select(pawn, 0) ? "stock-dock-reload-family-selected" : "dock_reload_family_select_failed";
+        if (verb == "reload-family-restore")
+        {
+            if (!bool_field(pawn, STR("Reloading"), false) || (primary_held && !bool_field(held, STR("Reloading"), false)))
+                return "dock_reload_family_waiting_restore";
+            return stock_melee_select(pawn, 1) ? "stock-dock-reload-family-selected" : "dock_reload_family_select_failed";
+        }
+        if (verb == "reload-family-sidearm")
+        {
+            auto* sidearm = slots.GetRawPtr(1);
+            auto* selected = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
+            if (selected && selected->GetPropertyValueInContainer(save) == 1 && live(held) &&
+                items.type(sidearm) == held->GetClassPrivate() &&
+                melee_items::local_equipped_identity(pawn, held) == stock_merchant_identity(items.identity(sidearm)))
+                return "stock-dock-reload-family-restored";
+            return "dock_reload_family_waiting_restore";
+        }
         if (!primary_held) return "dock_reload_family_waiting_primary";
         if (verb == "reload-family-read")
         {

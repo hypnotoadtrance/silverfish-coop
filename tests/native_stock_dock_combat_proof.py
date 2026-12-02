@@ -1125,8 +1125,11 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         record(shared, f"a-{prefix}-applied", identity, receipt=result)
         await witness(shared, f"b-{prefix}-applied", identity)
     finally:
-        assert await action("restore") == b"stock-dock-reload-family-selected"
+        retry_restore = (b"dock_reload_family_waiting_restore",)
+        assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
+        assert await action("sidearm", retry=retry_restore) == b"stock-dock-reload-family-restored"
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
+        record(shared, f"a-{prefix}-restored", identity)
     assert fingerprint(client.bridge.process.profile) == baseline
 
 
@@ -1156,6 +1159,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
         assert receipt["receipt"]["reload"] == predicted["report"]
         assert await rounds() == (predicted["magazine"], predicted["reserve"])
         record(shared, f"b-{prefix}-applied", identity, before=expected, after=predicted)
+        await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))
         raise
