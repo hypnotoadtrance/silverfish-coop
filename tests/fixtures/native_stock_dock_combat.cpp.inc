@@ -889,6 +889,30 @@ namespace
             return dock_warehouse_debris(seat, world, verb, host);
         if (request.action == 194 && verb.starts_with("bottle-"))
             return dock_bottle_fixture(seat, pawn, world, verb, argument, host);
+        if (request.action == 194 && verb == "combat-baseline" &&
+            enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"))
+        {
+            auto* fighter = host ? dock_combat_peer(seat, argument) : pawn;
+            if (!live(fighter) || RC::to_utf8_string(fighter->GetFullName()) != argument ||
+                !bool_field(fighter, STR("Dead"), false) ||
+                silverfish::native_resident_party_view::downed(world, fighter))
+                return "dock_fixture_combat_baseline_requires_standing_guest";
+            auto* profile = object_field(fighter, STR("Save"));
+            auto* hp = field<U::FDoubleProperty>(profile, STR("PlayerHealth"));
+            auto* regen = field<U::FDoubleProperty>(profile, STR("PlayerRegen"));
+            auto* maximum = field<U::FDoubleProperty>(fighter, STR("MaxHealth"));
+            const auto before = dock_player_health(fighter);
+            if (!hp || !regen || !maximum || !before || *before <= 0.)
+                return "dock_fixture_combat_baseline_vitals_unavailable";
+            const auto ceiling = maximum->GetPropertyValueInContainer(fighter);
+            if (!std::isfinite(ceiling) || ceiling < 120. || ceiling > 5000.)
+                return "dock_fixture_combat_baseline_invalid_maximum";
+            // Start this independent combat trial after the prior fall and revive
+            // checks. Seed only the isolated guest's stock health before combat.
+            regen->SetPropertyValueInContainer(profile, ceiling);
+            hp->SetPropertyValueInContainer(profile, ceiling);
+            return std::format("stock-dock-combat-baseline\t{:.6f}\t{:.6f}", *before, ceiling);
+        }
         if (request.action == 193 && (verb == "loadout" || verb == "match-loadout" || verb == "seed-loadout"))
         {
             const auto separator = argument.find('|');

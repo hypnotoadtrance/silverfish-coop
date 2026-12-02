@@ -436,7 +436,8 @@ async def prepare_standing_guest(shared, fixture, host, identity, character, paw
         assert before["name"] == pawn and not before["dead"], before
         await wait_for(lambda: host.party["players"][character]["downed"], "the admitted guest's downed state", timeout=5)
         assert host.party["wipe"] is None and host.zone_epoch == identity["visit"]
-        assert await _action(fixture, revive, "regroup|" + pawn) == ["stock-party-regrouped", pawn]
+        regroup = await _action(fixture, revive, "regroup|" + pawn)
+        assert regroup == ["stock-party-regrouped", pawn], (stage, before, regroup)
         for attempt in range(2):
             # The first press can miss while the moved pawn is still settling.
             if (await _posture(fixture, pawn, action=posture))["downed_gate"]:

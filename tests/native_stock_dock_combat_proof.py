@@ -556,6 +556,11 @@ async def guest_worker_pickup(shared, fixture, client, identity):
 
 async def guest_fight(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        seeded = await witness(shared, "b-stock-dock-combat-baseline", identity)
+        local = await combat_baseline(fixture, identity["pawn"])
+        assert local["health"] == seeded["health"], (local, seeded)
+        record(shared, "a-stock-dock-combat-baseline", identity, **local)
     request = await witness(shared, "b-stock-dock-loadout", identity, timeout=18)
     loadout = request["loadout"]
     guid, rounds = loadout["guid"], loadout["rounds"]
@@ -687,6 +692,11 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
 
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
+    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+        seeded = await combat_baseline(fixture, pawn)
+        record(shared, "b-stock-dock-combat-baseline", identity, **seeded)
+        guest = await witness(shared, "a-stock-dock-combat-baseline", identity)
+        assert guest["health"] == seeded["health"], (guest, seeded)
     character = identity["character"]
     seed = uuid.uuid4().hex.upper()
     loadout = loadout_sample(await fixture_reply(fixture, 193, f"loadout|{seed}|{pawn}",
@@ -1172,6 +1182,15 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     assert worker.zone_epoch == identity["visit"]
+
+
+async def combat_baseline(fixture, pawn):
+    raw = await fixture_reply(fixture, 194, f"combat-baseline|{pawn}")
+    fields = raw.split(b"\t")
+    assert len(fields) == 3 and fields[0] == b"stock-dock-combat-baseline", raw
+    before, health = map(float, fields[1:])
+    assert 0 < before and 120 <= health <= 5000, raw
+    return {"before": before, "health": health}
 
 
 async def guest(shared, fixture, client, identity, role_frame):
