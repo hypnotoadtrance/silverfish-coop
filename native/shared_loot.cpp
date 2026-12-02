@@ -2,6 +2,7 @@
 #include "content_paths.hpp"
 #include "authored_pickup.hpp"
 #include "authored_loot_registry.hpp"
+#include "authored_loot_presentation.hpp"
 #include "loot_crate_input.hpp"
 #include "electronic_locker.hpp"
 #include "enemy_loot.hpp"
@@ -2740,7 +2741,11 @@ namespace silverfish::shared_loot
             for (auto* current = type; live(current); current = current->GetSuperClass())
             {
                 if (const auto family = families.find(current->GetPathName()); family != families.end())
-                    return family->second->pry_entry ? nullptr : family->second;
+                {
+                    const auto* stock = family->second;
+                    const auto* presentation = authored_loot::presentation_for(stock);
+                    return stock->pry_entry || (presentation && presentation->random_lid) ? nullptr : stock;
+                }
                 // A data-only child can change defaults and meshes while retaining the stock graph.
                 const Unreal::TFieldRange<Unreal::UFunction> functions(current, Unreal::EFieldIterationFlags::None);
                 if (!current->HasAnyClassFlags(Unreal::CLASS_CompiledFromBlueprint) ||

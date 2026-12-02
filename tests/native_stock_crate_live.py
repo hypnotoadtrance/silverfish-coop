@@ -311,7 +311,7 @@ def check_roll(roll, character, area, crate):
     assert (roll["map"], roll["crate"], roll["opener"]) == (area, crate, character), roll
     assert party.REQUEST_ID.fullmatch(roll["id"]) and isinstance(roll["lucky_looter"], bool)
     assert native_loot.valid_loot_trait_calls(crate, roll["trait_calls"]), roll
-    minimum = 0 if crate in (CROSSROADS_CRATE, DISCOVERED_CRATE, LAB_CABINET) else 1
+    minimum = 0 if crate in (CROSSROADS_CRATE, DISCOVERED_CRATE, LAB_CABINET) or "|" in crate else 1
     assert minimum <= len(roll["items"]) <= native_loot.loot_capacity(crate), roll
     ids = {row["guid"] for row in roll["items"]}
     assert len(ids) == len(roll["items"]) and all(native_loot.valid_guid(key) for key in ids), roll
@@ -342,7 +342,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     cabinet = crate in (OBSERVATORY_CABINET, LAB_CABINET)
     if cabinet:
         assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
-    lid_before = await crate_lid_pose(fixture) if crate in (CROSSROADS_CRATE, DISCOVERED_CRATE) else None
+    lid_before = await crate_lid_pose(fixture) if area == CROSSROADS else None
     assert local_roll(client.control, crate) is None
     runtime.write_json(shared / f"a-{stem}-ready.json", identity)
     expected_scope = (identity["session"], identity["visit"], area, identity["pawn"])

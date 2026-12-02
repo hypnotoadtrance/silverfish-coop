@@ -8,7 +8,7 @@ import time
 import traceback
 import uuid
 
-from tools.silverfish import native_stock_door, runtime
+from tools.silverfish import native_loot, native_stock_door, runtime
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import message, wait_for
@@ -530,6 +530,39 @@ async def require_streamed_cabinet_ground(shared, identity):
         await crates.require_cabinet_ground(shared, identity)
 
 
+class StreamedPlacedCrateFixture:
+    def __init__(self, controller):
+        self.controller = controller
+
+    async def action(self, action, argument=""):
+        if action in (9, 10, 11, 12, 187):
+            argument = "placed-stream|" + argument
+        return await self.controller.action(action, argument)
+
+
+async def streamed_placed_crate(shared, controller, worker, identity, door, *, host=None):
+    if (os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF") != "1"
+            or os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF") != "1"):
+        return None
+    from . import _native_stock_crate_live_fixture as crates
+
+    level = door.split(" ", 1)[1].rsplit(".", 1)[0]
+    crate = f"LootCrate_Small_BP_C {crates.DISCOVERED_CRATE_CLASS} {CROSSROADS}|{level}.LootCrate_Small_BP_C_0"
+    fixture = StreamedPlacedCrateFixture(controller)
+    name = "streamed-placed-crate"
+    if host:
+        engine, character, pawn, checkpoint = host
+        run = crates.host(shared, fixture, engine, worker, identity, character, pawn, checkpoint, crate=crate, name=name)
+        side = "b"
+    else:
+        run = crates.guest(shared, fixture, worker, identity, crate=crate, name=name)
+        side = "a"
+    await crates.run_optional(shared, identity, side, run, name=name, area=CROSSROADS)
+    adopted = await message(shared, "b-stock-streamed-placed-crate-outcome.json",
+                            lambda row: same_visit(row, identity), timeout=14)
+    return crate if adopted["verified"] else None
+
+
 async def guest_streamed(shared, controller, client, identity):
     fixture = StreamedDoorFixture(controller)
     matches = lambda row: same_visit(row, identity)
@@ -537,6 +570,7 @@ async def guest_streamed(shared, controller, client, identity):
     try:
         actor = await prepare_streamed_door(shared, fixture, identity, "a")
         await guest(shared, fixture, client, identity, actor=actor, trial="door-stream")
+        crate = await streamed_placed_crate(shared, controller, client, identity, actor)
         ready = await message(shared / "b-stock-door-stream-hide-ready.json", matches, timeout=12)
         exact_scope = identity["session"], identity["visit"], CROSSROADS, identity["pawn"]
 
@@ -555,6 +589,9 @@ async def guest_streamed(shared, controller, client, identity):
         await wait_for(lambda: actor not in client.last_game.get(native_stock_door.KEY, {}),
                        "retirement of the hidden guest hinge")
         assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
+        if crate:
+            await wait_for(lambda: crate not in client.last_game.get("native_loot_crates", {}),
+                           "retirement of the hidden authored crate")
         runtime.write_json(shared / "a-stock-door-stream-hidden.json", {**identity, "guest_location": restored_location})
         opened = await message(shared / "b-stock-door-stream-hidden-open.json", matches, timeout=15)
         assert await fixture.action(7) == b"door_fixture_placed_actor_absent"
@@ -563,6 +600,9 @@ async def guest_streamed(shared, controller, client, identity):
         await wait_for(lambda: status_door(client, True, actor=actor), "streamed hinge catch-up on show", timeout=9)
         restored = await sample(fixture, True)
         same_hinge(restored, opened["hinge"])
+        if crate:
+            await wait_for(lambda: client.last_game.get("native_loot_crates", {}).get(crate, {}).get("state") == "exhausted",
+                           "the same opened authored crate after stream show")
         runtime.write_json(shared / "a-stock-door-stream-reshown.json", {**identity, "hinge": restored})
         await message(shared / "b-stock-door-stream-restore.json", matches, timeout=12)
         await streamed_runtime_crate(shared, controller, fixture, client, identity, actor)
@@ -594,6 +634,8 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
     try:
         actor = await prepare_streamed_door(shared, fixture, identity, "b")
         await host(shared, fixture, engine, worker, identity, character, pawn, checkpoint, actor=actor, trial="door-stream")
+        crate = await streamed_placed_crate(shared, controller, worker, identity, actor,
+                                           host=(engine, character, pawn, checkpoint))
         closed_hinge = await sample(fixture, False)
         await fixture.request_level("restore", b"door_fixture_stream_restored")
         runtime.write_json(shared / "b-stock-door-stream-hide-ready.json", {**identity, "knob": closed_hinge["knob"]})
@@ -616,6 +658,10 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         await wait_for(lambda: actor not in worker.last_game.get(native_stock_door.KEY, {}),
                        "retirement of the unloaded host hinge")
         runtime.write_json(shared / "b-stock-door-stream-unloaded.json", identity)
+        if crate:
+            await wait_for(lambda: crate not in worker.last_game.get("native_loot_crates", {}),
+                           "retirement of the unloaded host crate")
+            assert (roll := worker.party[native_loot.STATE_KEY].get(crate)) and not roll.get("runtime_visit"), roll
         final = await message(shared / "a-stock-door-stream-lifecycle.json", matches, timeout=15)
         assert final["verified"] and final["stale_refused"] and final["actor"] == actor, final
         assert checkpoint(engine)["revision"] == revision
