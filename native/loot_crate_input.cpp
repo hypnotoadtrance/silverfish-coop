@@ -377,7 +377,7 @@ namespace
         const auto split = identity.find(' ');
         if (split == identity.npos) return nullptr;
         const bool discovered = !hinged && identity.find(' ', split + 1) != identity.npos;
-        auto* actor = discovered ? silverfish::shared_loot::find_resident_crate(world, identity)
+        auto* actor = discovered ? silverfish::shared_loot::find_resident_crate(world, identity, true)
             : find<U::UObject>(RC::to_wstring(identity.substr(split + 1)).c_str());
         auto* base = find<U::UClass>(hinged ? STR("/Game/Assets/StaticMeshes/Doors/BasicDoor_Master.BasicDoor_Master_C") :
             STR("/Game/Classes/Actors/Lootables/LootContainer_Master_BP.LootContainer_Master_BP_C"));
