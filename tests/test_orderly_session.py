@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 from tools.silverfish import link, party
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.runtime import MAP
-from tools.silverfish.service import Client, Host
+from tools.silverfish.service import Client, GuestLeave, Host
 
 
 SESSION, EPOCH, OPERATION = "a" * 32, "b" * 32, "c" * 32
@@ -128,6 +128,28 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
             relay.announce_session_end.assert_awaited_once_with(SESSION, 17)
             self.assertTrue(host.stopping)
             self.assertEqual(host.session_stop_reason, "host_session_ended")
+
+    async def test_host_save_and_quit_keeps_the_confirmed_guest_checkpoint(self):
+        with CampaignStore(Path(self.enterContext(tempfile.TemporaryDirectory())) / "save") as store:
+            leaving = store.issue_invitation("Alice", "Scout")
+            staying = store.issue_invitation("Bob", "Cook")
+            host = self.host(store, leaving)
+            guest_id, character = leaving["guest_id"], leaving["character_id"]
+            remaining = staying["character_id"]
+            host.roles = lambda: {"host": "host", "guest": character, "guest2": remaining}
+            await self.guest_request(host, guest_id, link.GUEST_LEAVE)
+            confirmed = await self.guest_request(host, guest_id, link.GUEST_LEAVE_CONFIRM)
+            self.assertEqual(confirmed["guest_leave"]["character_id"], character)
+            host.prepared_guest_leaves[staying["guest_id"]] = GuestLeave(
+                remaining, "previous pawn", OPERATION, "previous-visit", 13, time.monotonic() + 12,
+            )
+            host.confirmed_guest_leaves.add(staying["guest_id"])
+            host.checkpoint_native.return_value = 18
+            relay = SimpleNamespace(announce_session_end=AsyncMock(return_value=1))
+
+            self.assertEqual(await host.end_session("bridge", relay), {"revision": 18, "peers_acknowledged": 1})
+            host.checkpoint_native.assert_awaited_with("bridge", require_guest_frames=frozenset({remaining}))
+            relay.announce_session_end.assert_awaited_once_with(SESSION, 18)
 
     async def test_guest_client_stops_only_after_its_own_durable_receipt(self):
         exact = {"session_id": SESSION, "zone_epoch": EPOCH, "operation_id": OPERATION,

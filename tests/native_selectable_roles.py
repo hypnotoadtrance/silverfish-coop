@@ -273,8 +273,12 @@ async def observe_host(work, engine, host, pause_exit):
         from ._native_selectable_recovery_fixture import cold_host
 
         await cold_host(shared, engine, host, pause_exit, evidence, character, bound, checkpoint)
+        before_end = checkpoint(engine)
+        assert character_state(before_end, character)["native_guest_save"]["character_id"] == character
         final = await host.end_session(engine.bridge, relay)
-        assert final["revision"] > current["revision"]
+        saved = checkpoint(engine)
+        assert saved["revision"] == final["revision"] > before_end["revision"]
+        assert character_state(saved, character)["native_guest_save"]["character_id"] == character
         return
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional

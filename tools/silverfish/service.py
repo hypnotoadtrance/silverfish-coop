@@ -1081,7 +1081,13 @@ class Host:
         try:
             if self.smg_holds:
                 await self.smg_holds.settle(bridge, stop_all=True)
-            required = frozenset(self.roles().values()) - {"host"} if self.persist_native_guest else frozenset()
+            required = frozenset()
+            if self.persist_native_guest:
+                # A confirmed Quit has already committed this guest's exact save.
+                # The pawn can vanish before the link finishes retiring.
+                committed_leaves = {leave.character for guest_id, leave in self.prepared_guest_leaves.items()
+                                    if guest_id in self.confirmed_guest_leaves and leave.epoch == self.zone_epoch}
+                required = frozenset(self.roles().values()) - {"host"} - committed_leaves
             revision = await self.checkpoint_native(bridge, require_guest_frames=required)
         finally:
             self.transitioning = False
