@@ -21,6 +21,12 @@
             bool streamed{};
         };
 
+        struct ObservedPlacement
+        {
+            Unreal::FWeakObjectPtr actor, level;
+            bool streamed{};
+        };
+
         struct RuntimeCrates
         {
             Unreal::FWeakObjectPtr world, driver, server, base, marker_type;
@@ -33,6 +39,7 @@
             std::deque<std::string> ended;
             std::unordered_map<unsigned, RuntimeCrateBinding> ids;
             std::unordered_map<Unreal::UObject*, unsigned> actors;
+            std::unordered_map<std::string, ObservedPlacement> placements;
         };
 
         thread_local RuntimeCrates runtime_crates;
@@ -181,7 +188,24 @@
         void install_runtime_crate_hooks()
         {
             runtime_crate_hooks[0] = Hook::RegisterBeginPlayPostCallback(
-                [](Iteration&, Unreal::AActor* actor) { enqueue_runtime_crate(actor); },
+                [](Iteration&, Unreal::AActor* actor)
+                {
+                    if (!Unreal::IsInGameThreadRaw()) return;
+                    auto& registry = runtime_crates;
+                    if (!live(actor) || !actor->HasAnyFlags(Unreal::RF_WasLoaded))
+                    {
+                        enqueue_runtime_crate(actor);
+                        return;
+                    }
+                    auto* base = Unreal::Cast<Unreal::UClass>(registry.base.Get());
+                    auto* world = Unreal::Cast<Unreal::UWorld>(registry.world.Get());
+                    if (registry.placements.empty() || !base || !actor->IsA(base) || !runtime_scope(world) ||
+                        crate_level_world(actor) != world) return;
+                    const auto* profile = resident_crate_profile(actor, world);
+                    if (!profile || !profile->discovery_index) return;
+                    const auto name = resident_container_name(actor, *profile);
+                    if (registry.placements.contains(name)) remember_resident_placement(world, actor, *profile, name);
+                },
                 {false, false, owner, STR("Observe stock runtime crate births")});
             runtime_crate_hooks[1] = Hook::RegisterProcessEventPostCallback(
                 [](const Iteration& call, Unreal::UObject* actor, Unreal::UFunction* function, void*)
@@ -211,12 +235,22 @@
 
     static std::string resident_container_name(Unreal::UObject* actor, const authored_loot::Profile& profile)
     {
-        if (!profile.runtime_id) return RC::to_utf8_string(actor->GetFullName());
+        if (!profile.discovery_index) return RC::to_utf8_string(actor->GetFullName());
         const std::basic_string_view<Unreal::TCHAR> stock{profile.stock_class->actor_class}, world{profile.world};
         const auto delimiter = stock.rfind(STR('.'));
         if (delimiter == stock.npos) return {};
         auto type = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
-        auto name = RC::to_utf8_string(stock.substr(delimiter + 1)) + " " + type + " runtime:" +
+        auto name = RC::to_utf8_string(stock.substr(delimiter + 1)) + " " + type + " ";
+        if (!profile.runtime_id)
+        {
+            auto* placed = static_cast<Unreal::AActor*>(actor);
+            auto* parent = crate_level_world(placed);
+            if (!live(parent)) return {};
+            if (placed->GetLevel() != object_field(parent, STR("PersistentLevel")))
+                name += session_observation::world_package(parent) + '|';
+            return name + RC::to_utf8_string(actor->GetPathName());
+        }
+        name += "runtime:" +
             RC::to_utf8_string(world.substr(0, world.find(STR('.')))) + ":" + std::to_string(profile.runtime_id);
         auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
         if (level != object_field(runtime_crates.world.Get(), STR("PersistentLevel")))
@@ -229,6 +263,23 @@
             name.append("|").append(path);
         }
         return name;
+    }
+
+    static void remember_resident_placement(Unreal::UWorld* world, Unreal::AActor* actor,
+        const authored_loot::Profile& profile, std::string_view name)
+    {
+        if (!profile.discovery_index || profile.runtime_id || name.empty() || !runtime_scope(world)) return;
+        auto& observed = runtime_crates.placements;
+        auto key = std::string{name};
+        if (observed.size() >= crate_runtime_limit && !observed.contains(key))
+        {
+            const auto absent = std::ranges::find_if(observed, [](const auto& row) { return !row.second.actor.Get(); });
+            if (absent == observed.end()) return;
+            observed.erase(absent);
+        }
+        auto* level = actor->GetLevel();
+        observed.insert_or_assign(std::move(key), ObservedPlacement{actor, level,
+            level != object_field(world, STR("PersistentLevel"))});
     }
 
     static const authored_loot::Profile* resident_runtime_profile(Unreal::UObject* actor)
@@ -373,6 +424,17 @@
             }
             if (!entry.streamed && !runtime_crate_visible(crate, world, host)) continue;
             frame.append("native-loot-crate-state\t").append(entry.name)
+                .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");
+        }
+        for (const auto& [name, entry] : registry.placements)
+        {
+            auto* crate = Unreal::Cast<Unreal::AActor>(entry.actor.Get());
+            auto* level = entry.level.Get();
+            if (!live(crate) || !live(level) || crate->GetLevel() != level ||
+                !read_bool(crate, STR("bActorIsBeingDestroyed"), false) ||
+                (entry.streamed && (object_field(level, STR("OwningWorld")) != world ||
+                    !read_bool(level, STR("bIsVisible"), true)))) continue;
+            frame.append("native-loot-crate-state\t").append(name)
                 .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");
         }
         for (const auto& name : registry.ended)

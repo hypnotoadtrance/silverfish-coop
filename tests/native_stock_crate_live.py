@@ -44,6 +44,8 @@ CABINET_PICKUP_RETRY = {"door_fixture_guest_input_not_ready", "door_fixture_stoc
 CRATE = f"LootCrate_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCrate_Small_BP_C_1"
 OBSERVATORY_CABINET = f"LootCabnet_Small_BP_C {OBSERVATORY}.Observitory_P:PersistentLevel.LootCabnet_Small_BP_C_3"
 CROSSROADS_CRATE = f"LootCrate_Small_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_3"
+DISCOVERED_CRATE_CLASS = "/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C"
+DISCOVERED_CRATE = f"LootCrate_Small_BP_C {DISCOVERED_CRATE_CLASS} {CROSSROADS}.CrossRoads_P:PersistentLevel.LootCrate_Small_BP_C_8"
 COMPLETE = "b-stock-crate-proof.json"
 CLAIM_COMPLETE = "b-stock-crate-claim-proof.json"
 FRAME_SAMPLE_FLAG = "SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF"
@@ -309,7 +311,7 @@ def check_roll(roll, character, area, crate):
     assert (roll["map"], roll["crate"], roll["opener"]) == (area, crate, character), roll
     assert party.REQUEST_ID.fullmatch(roll["id"]) and isinstance(roll["lucky_looter"], bool)
     assert native_loot.valid_loot_trait_calls(crate, roll["trait_calls"]), roll
-    minimum = 0 if crate in (CROSSROADS_CRATE, LAB_CABINET) else 1
+    minimum = 0 if crate in (CROSSROADS_CRATE, DISCOVERED_CRATE, LAB_CABINET) else 1
     assert minimum <= len(roll["items"]) <= native_loot.loot_capacity(crate), roll
     ids = {row["guid"] for row in roll["items"]}
     assert len(ids) == len(roll["items"]) and all(native_loot.valid_guid(key) for key in ids), roll
@@ -340,7 +342,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
     cabinet = crate in (OBSERVATORY_CABINET, LAB_CABINET)
     if cabinet:
         assert not small_cabinet_doors_open(await stock_small_cabinet_pose(fixture, crate))
-    lid_before = await crate_lid_pose(fixture) if (area, crate) == (CROSSROADS, CROSSROADS_CRATE) else None
+    lid_before = await crate_lid_pose(fixture) if crate in (CROSSROADS_CRATE, DISCOVERED_CRATE) else None
     assert local_roll(client.control, crate) is None
     runtime.write_json(shared / f"a-{stem}-ready.json", identity)
     expected_scope = (identity["session"], identity["visit"], area, identity["pawn"])

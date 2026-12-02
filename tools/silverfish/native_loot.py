@@ -6,7 +6,7 @@ import uuid
 
 from . import native_host_save, native_inventory_grant, native_pickup_audio, native_stock_door, party
 from .authored_cash import CASH_RANGES
-from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, resident_dumpster, runtime_crate,
+from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container, loot_capacity, random_lid, resident_dumpster, resident_placed_crate, runtime_crate,
                             valid_lid_angle, valid_loot_trait_calls)
 from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
@@ -414,7 +414,7 @@ class ResidentCrateReplenishment:
         if scope != self.scope:
             self.scope = scope
             self.remaining = {name: roll["id"] for name, roll in rolls_in_area(ledger, scope[0]).items()
-                              if name in CRATES and "|" not in name}
+                              if resident_placed_crate(name)}
             self.unavailable.clear()
             self.retry_at = 0.
         return {name: roll_id for name, roll_id in self.remaining.items() if ledger.get(name, {}).get("id") == roll_id}

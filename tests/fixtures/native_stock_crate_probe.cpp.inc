@@ -1297,6 +1297,8 @@ namespace
         const bool lab_cabinet = map == "/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P" &&
             enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF");
         const bool cabinet = observatory_cabinet || lab_cabinet;
+        const bool discovered = crossroads && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF") &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF");
         if ((!crossroads && !lab_cabinet && map != stock_crate_map) || !bool_field(pawn, STR("Dead"), false))
             return "crate_fixture_wrong_stock_world";
         if (crossroads && request.action == 9 && request.pawn.starts_with("trunk-"))
@@ -1337,7 +1339,8 @@ namespace
                 }
             }
         }
-        const auto* suffix = crossroads ? STR(":PersistentLevel.LootCrate_Small_BP_C_3") :
+        const auto* suffix = discovered ? STR(":PersistentLevel.LootCrate_Small_BP_C_8") :
+            crossroads ? STR(":PersistentLevel.LootCrate_Small_BP_C_3") :
             lab_cabinet ? STR(":PersistentLevel.LootCabnet_Small_BP_C_5") :
             observatory_cabinet ? STR(":PersistentLevel.LootCabnet_Small_BP_C_3") : STR(":PersistentLevel.LootCrate_Small_BP_C_1");
         const auto path = world->GetPathName() + suffix;

@@ -5466,12 +5466,15 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_crossroads_fall(shared, fixture, client, identity),
                                name="crossroads-fall", timeout=60)
-        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1":
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and (
+                os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1" or os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1"):
             from . import _native_stock_crate_live_fixture as crates
 
+            discovered = os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) == "1"
+            crate_case = "discovered-crate" if discovered else "crossroads-crate"
+            crate = crates.DISCOVERED_CRATE if discovered else crates.CROSSROADS_CRATE
             await crates.run_optional(shared, identity, "a", crates.guest(
-                shared, fixture, client, identity, crate=crates.CROSSROADS_CRATE, name="crossroads-crate"),
-                name="crossroads-crate", area=CROSSROADS)
+                shared, fixture, client, identity, crate=crate, name=crate_case), name=crate_case, area=CROSSROADS)
             if AUTHORED_TRUNK_TRIAL:
                 from ._native_stock_door_live_fixture import run_optional
 
@@ -6289,12 +6292,16 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                prove_host_crossroads_fall(shared, fixture, engine, host, guest, character, pawn, checkpoint,
                                                           host_scope=identity["scope"]),
                                name="crossroads-fall", timeout=60)
-        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1":
+        if index == 1 and os.environ.get(STOCK_CRATE_FLAG) == "1" and (
+                os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) != "1" or os.environ.get(STOCK_SCRIPTED_TRAVEL_FLAG) == "1"):
             from . import _native_stock_crate_live_fixture as crates
 
+            discovered = os.environ.get(STOCK_OBSERVATORY_CABINET_FLAG) == "1"
+            crate_case = "discovered-crate" if discovered else "crossroads-crate"
+            crate = crates.DISCOVERED_CRATE if discovered else crates.CROSSROADS_CRATE
             await crates.run_optional(shared, guest, "b", crates.host(
                 shared, fixture, engine, host, guest, character, pawn, checkpoint,
-                crate=crates.CROSSROADS_CRATE, name="crossroads-crate"), name="crossroads-crate", area=CROSSROADS)
+                crate=crate, name=crate_case), name=crate_case, area=CROSSROADS)
             if AUTHORED_TRUNK_TRIAL:
                 from ._native_stock_door_live_fixture import run_optional
 

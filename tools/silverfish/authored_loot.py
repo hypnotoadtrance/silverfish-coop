@@ -536,6 +536,19 @@ def runtime_crate(crate: object) -> bool:
     return isinstance(crate, str) and crate.rsplit(" ", 1)[-1].startswith("runtime:")
 
 
+def discovered_crate(crate: object) -> bool:
+    if not isinstance(crate, str) or len(crate) > 896:
+        return False
+    family, _, rest = crate.partition(" ")
+    actual_class, separator, source = rest.partition(" ")
+    return bool(separator and family in DISCOVERED_CAPACITIES and item_class_name(actual_class)
+                and actor_source_map(source))
+
+
+def resident_placed_crate(crate: object) -> bool:
+    return isinstance(crate, str) and (crate in CRATES or discovered_crate(crate))
+
+
 def crate_area(crate: object) -> str | None:
     if not isinstance(crate, str) or len(crate) > 896:
         return None

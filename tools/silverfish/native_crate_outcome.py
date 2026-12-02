@@ -30,7 +30,7 @@ def supported(crate, area, *, resident=False):
     if resident and isinstance(crate, str) and native_loot.resident_vehicle(crate, area):
         return True
     return (isinstance(crate, str) and isinstance(area, str) and crate_area(crate) == area
-            and (not resident or crate in native_loot.CRATES or native_loot.runtime_crate(crate))
+            and (not resident or native_loot.resident_placed_crate(crate) or native_loot.runtime_crate(crate))
             and (not native_loot.lockable_container(crate, area)
                  or resident and crate.partition(" ")[0] in KEYED_LOCK_CLASSES)
             and (not native_loot.random_lid(crate) or resident and native_loot.resident_dumpster(crate, area))
@@ -87,7 +87,7 @@ def decode_report(target, area, *, resident=False):
         ids, actors = set(), set()
         _, _, sublevel = crate.partition("|")
         sublevel_world = sublevel.partition(":")[0]
-        streamed_runtime = bool(sublevel_world) and native_loot.runtime_crate(crate)
+        streamed = bool(sublevel_world)
         for item, text in zip(items, typed, strict=True):
             if not isinstance(item, dict) or item.keys() != {"actor", "guid", "class_path", "ammo", "transform"}:
                 raise ValueError("Invalid stock item result")
@@ -97,7 +97,7 @@ def decode_report(target, area, *, resident=False):
                     or not isinstance(actor, str) or len(actor) > 512 or actor in actors
                     or not (actor.startswith(f"{family} {area}.")
                             or sublevel_world and actor.startswith(f"{family} {sublevel_world}:PersistentLevel."))
-                    or streamed_runtime and actor_package(actor.partition(" ")[2]) is None
+                    or streamed and actor_package(actor.partition(" ")[2]) is None
                     or type(ammo) is not int or not -1 <= ammo < 2**31 or not valid_item_transform(transform)
                     or not isinstance(text, str) or not text.startswith("(")):
                 raise ValueError("Unqualified stock item result")

@@ -271,6 +271,15 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
     async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
         await self.check_resident_adoption_and_claim()
 
+    async def test_resident_discovered_crate_claim_survives_the_checkpoint_view(self):
+        self.crate = (f"LootCrate_Small_BP_C /ExampleMod/Containers/SupplyCrate.SupplyCrate_C "
+                      f"{OBSERVATORY}.Observitory_P:PersistentLevel.SupplyCrate_1")
+        self.assertNotIn(self.crate, native_loot.CRATES)
+        await self.check_resident_adoption_and_claim()
+        checkpoint = native_loot.checkpoint_party(self.host.party)[native_loot.STATE_KEY][self.crate]
+        self.assertNotIn("runtime_visit", checkpoint)
+        self.assertTrue(checkpoint["items"][0]["claimed_by"])
+
     async def test_resident_runtime_crate_adoption_and_claim_settle_once_in_memory(self):
         self.crate = runtime_crate(3)
         self.assertFalse(transfer.supported(self.crate, "/Game/Maps/Intro/Intro_P", resident=True))
@@ -367,6 +376,33 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), reply)
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
+
+    async def test_discovered_stream_roll_projects_again_after_its_actor_unloads(self):
+        variant = "/ExampleMod/Containers/SupplyCrate.SupplyCrate_C"
+        crate = f"LootCrate_Small_BP_C {variant} {OBSERVATORY}|{STREAM_LEVEL}.SupplyCrate_1"
+        item = {**self.item, "actor": f"Item_Bandage_C {STREAM_LEVEL}.Item_Bandage_C_11"}
+        outcome = {**self.outcome, "items": [item]}
+        body = transfer.report_body(self.epoch, crate, outcome)
+        self.assertEqual(transfer.decode_report(body, OBSERVATORY, resident=True)["items"], [item])
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            transfer.decode_report(body, CROSSROADS, resident=True)
+        with self.assertRaisesRegex(party.RuleError, "outcome_invalid"):
+            transfer.decode_report(body.replace(".Item_Bandage_C_11", ".Item_Bandage_C_11:Invalid"),
+                                   OBSERVATORY, resident=True)
+        rolls = {crate: transfer.observed_roll(crate, OBSERVATORY, "guest", "a" * 32, outcome)}
+        game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "guest pawn"}}}
+        opened = {**game, "native_loot_crates": {crate: {"state": "exhausted", "map": OBSERVATORY, "crate": crate}}}
+        self.assertEqual(list(native_world_loot._crate_items(rolls, OBSERVATORY, {})), [])
+        self.assertEqual(len(list(native_world_loot._crate_items(rolls, OBSERVATORY, opened["native_loot_crates"]))), 1)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[opened,
+            RuntimeError("native_loot_crate_input_scope_unavailable"), opened]))
+        projection = native_world_loot.ResidentCrateProjection()
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope"), opened)
+        self.assertIs(await projection.sync(bridge, opened, rolls, "scope"), opened)
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope"), game)
+        projection.retry[crate] = (0., .25, None)
+        self.assertIs(await projection.sync(bridge, game, rolls, "scope"), opened)
+        self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [crate] * 3)
 
     async def test_resident_vehicle_projects_the_confirmed_lid_and_open_lock(self):
         crate = next(name for name, area in native_loot.CRATES.items()

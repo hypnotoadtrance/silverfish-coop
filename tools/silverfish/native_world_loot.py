@@ -214,11 +214,13 @@ class ResidentCrateProjection:
                 if crate in self.retry and self.retry[crate][2] != generation:
                     del self.retry[crate]
                 return now >= self.retry.get(crate, (0.,))[0]
-            # The local stock roll already opened this placed crate. Let its
-            # items appear while the report is pending. Runtime markers and
-            # vehicle lids still require their own readback above.
-            return (crate in native_loot.CRATES and "|" not in crate and crate not in local_crates
-                    and crate not in self.projected and now >= self.retry.get(crate, (0., 0.))[0])
+            if not native_loot.resident_placed_crate(crate) or crate in local_crates:
+                return False
+            if crate not in native_loot.CRATES:
+                # A streamed placement can unload and return during the same visit.
+                state = states.get(crate, {}).get("state")
+                return state != "exhausted" and now >= self.retry.get(crate, (0.,))[0]
+            return crate not in self.projected and now >= self.retry.get(crate, (0.,))[0]
 
         ready = sorted(crate for crate in native_loot.rolls_in_area(rolls, area) if needs_projection(crate))
         if not ready:
@@ -238,7 +240,7 @@ class ResidentCrateProjection:
         except RuntimeError as error:
             if str(error) != "native_loot_crate_input_scope_unavailable":
                 raise
-            if crate in native_loot.CRATES:
+            if native_loot.resident_placed_crate(crate):
                 delay = min(self.retry.get(crate, (0., .125))[1] * 2, 16.)
                 generation = (rolls[crate].get("id"), angle) if lid else None
                 self.retry[crate] = time.monotonic() + delay, delay, generation
@@ -250,12 +252,11 @@ class ResidentCrateProjection:
         native_loot._verify_opened(reply, area, crate, lid, angle)
         if lid and reply.get(native_loot.VEHICLE_LOCKS, {}).get(crate) is not False:
             raise RuntimeError("The stock trunk lock did not match its exhausted projection")
-        if crate in native_loot.CRATES:
-            if lid:
-                self.vehicle_rolls[crate] = rolls[crate].get("id"), angle
-            else:
-                self.projected.add(crate)
-            self.retry.pop(crate, None)
+        if lid:
+            self.vehicle_rolls[crate] = rolls[crate].get("id"), angle
+        elif crate in native_loot.CRATES:
+            self.projected.add(crate)
+        self.retry.pop(crate, None)
         self.cursor = crate
         return reply
 
@@ -443,7 +444,8 @@ class Projection:
 
     def note_local_crate_open(self, generation, resident, roll):
         area, crate = roll["map"], roll["crate"]
-        if native_loot.CRATES.get(crate) != area or "|" in crate or native_loot.resident_vehicle(crate, area):
+        if (native_loot.crate_area(crate) != area or not native_loot.resident_placed_crate(crate)
+                or native_loot.resident_vehicle(crate, area)):
             return
         scope = generation, resident
         if self._local_crate_scope != scope:
@@ -569,8 +571,10 @@ class Projection:
                 # Prioritize the first item frame over unrelated lid work. Once
                 # it lands the normal pass can apply any remaining lids.
                 if not first_local_frames:
+                    local_placements = {crate for crate in local_opened if "|" not in crate}
                     game = await self._resident_crates.sync(
-                        bridge, game, rolls, resident, local_crates=set(local_crates) | local_opened.keys())
+                        bridge, game, rolls, resident,
+                        local_crates=set(local_crates) | local_placements | local_previews.keys())
                 local_crates = set(local_crates) | local_previews.keys()
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
