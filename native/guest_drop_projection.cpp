@@ -1635,15 +1635,26 @@ namespace silverfish::native_guest_drop_projection
         return frame;
     }
 
+    bool resident_pickup_in_reach(U::UObject* pawn, U::UObject* component)
+    {
+        if (!ready() || !live(component)) return false;
+        auto* actor = component->GetOuterPrivate();
+        const auto* entry = projection_for(actor);
+        return entry && entry->lease.resident && entry->lease.pawn.Get() == pawn && entry->actor.box.Get() == component &&
+            entry->lease.claimable && entry->lease.visible && !entry->lease.simulating && scope_current(entry->lease) &&
+            managed_item(*entry, actor) && input::resident_interaction_in_reach(pawn, actor, component);
+    }
+
     std::optional<ResidentPickup> resident_pickup(const ResidentSeat& seat, const input::ResidentPress& press)
     {
-        if (!ready() || !press.sequence || press.pawn != seat.pawn || !live(press.component)) return {};
+        // Movement after Interact cannot revoke the captured reach check. The same visit and actor still have to be live.
+        if (!ready() || !press.sequence || !input::captured_resident_pickup(press.sequence) || press.pawn != seat.pawn ||
+            !live(press.component) || !input::resident_loose_pickup_active(seat.pawn)) return {};
         auto* actor = press.component->GetOuterPrivate();
         auto* entry = projection_for(actor);
         if (!entry || !resident_scope_matches(entry->lease, seat) || !entry->lease.claimable || !entry->lease.visible ||
             entry->lease.simulating || !scope_current(entry->lease) || !managed_item(*entry, actor) ||
-            entry->actor.box.Get() != press.component || object(actor, STR("Box")) != press.component ||
-            !input::resident_interaction_in_reach(seat.pawn, actor, press.component)) return {};
+            entry->actor.box.Get() != press.component || object(actor, STR("Box")) != press.component) return {};
         const auto current = input::peek_resident_interaction();
         if (!current || current->sequence != press.sequence || current->component != press.component ||
             current->pawn != seat.pawn) return {};

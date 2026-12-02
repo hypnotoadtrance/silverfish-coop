@@ -78,6 +78,7 @@ namespace silverfish::native_guest_drop_projection
 
     std::vector<ResidentOwnedMotion> resident_owned_motion(const ResidentSeat& seat);
     ResidentFrame apply_resident_frame(const ResidentSeat& seat, std::string_view epoch, std::span<const ResidentItem> items);
+    bool resident_pickup_in_reach(RC::Unreal::UObject* pawn, RC::Unreal::UObject* component);
     std::optional<ResidentPickup> resident_pickup(const ResidentSeat& seat,
         const native_interaction_input::ResidentPress& press);
     bool resident_nearby_pickup_pending();

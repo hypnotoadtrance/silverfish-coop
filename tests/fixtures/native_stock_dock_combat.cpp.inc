@@ -952,6 +952,7 @@ namespace
                 !silverfish::native_guest_drop_projection::owns_actor(loot)) return "dock_fixture_drop_focus_schema";
             const auto initial = pawn->K2_GetActorLocation();
             const auto facing = pawn->K2_GetActorRotation();
+            const bool started_in_reach = silverfish::native_interaction_input::resident_interaction_in_reach(pawn, loot, box);
             std::size_t lane{};
             std::string result = "no_floor_lane";
             for (unsigned attempt = 0; attempt != 8; ++attempt)
@@ -963,7 +964,16 @@ namespace
                     continue;
                 }
                 result = stock_pickup_press(seat, loot, box, dock_combat_flag);
-                if (result == "stock_interact_pressed") return result;
+                if (result == "stock_interact_pressed")
+                {
+                    // Restore the exact stock position before the game tick can drain the input.
+                    // If that position was out of reach, the recorded press must still settle.
+                    if (started_in_reach) return result;
+                    if (!pawn->K2_TeleportTo(initial, facing) ||
+                        silverfish::native_interaction_input::resident_interaction_in_reach(pawn, loot, box))
+                        return "dock_fixture_drop_retreat_unverified";
+                    return "stock_interact_pressed_then_retreated";
+                }
                 if (!result.starts_with("stock_placed_waiting_interact\tdoor_fixture_stock_focus_missed_exact_knob") &&
                     !result.starts_with("stock_placed_waiting_interact\tdoor_fixture_guest_not_at_knob")) break;
             }

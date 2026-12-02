@@ -286,6 +286,7 @@ namespace
         bool host_crate{}, host_crate_published{}, host_vehicle_pry{}, guest_vehicle_pry{};
         bool nearby_pickup{};
         std::uint64_t revive_injury{};
+        bool projected_pickup_in_reach{};
     };
 
     struct ResidentInteraction
@@ -2182,19 +2183,22 @@ namespace
         if (auto* casualty = resident_revive_peer(pawn)) return {0, {}, {}, {}, casualty};
 #endif
         namespace power = silverfish::native_stock_power;
+        namespace drops = silverfish::native_guest_drop_projection;
         if (resident.binding.host)
         {
             auto focus = pressed_focus(pawn, false);
             auto* component = focus.Get();
-            if (component && silverfish::native_guest_drop_projection::owns_actor(component->GetOuterPrivate()))
-                return {0, {}, focus};
+            if (component && drops::owns_actor(component->GetOuterPrivate()))
+                return {.focus = focus, .projected_pickup_in_reach = drops::resident_pickup_in_reach(pawn, component)};
             return {};
         }
         const auto seat = resident_power_seat(pawn);
         auto focus = pressed_focus(pawn, false);
         if (!focus.Get())
             focus = power::lantern_focus(seat, object_field(pawn, STR("ActorBeingLookedAt")));
-        if (focus.Get()) return {0, {}, focus, power::capture_press(seat, focus.Get())};
+        if (auto* component = focus.Get())
+            return {.focus = focus, .desired_power = power::capture_press(seat, component),
+                .projected_pickup_in_reach = drops::resident_pickup_in_reach(pawn, component)};
         return {};
     }
 
@@ -4362,6 +4366,12 @@ namespace silverfish::native_interaction_input
         return ResidentPress{press.sequence, pawn, press.focus.Get(), press.desired_power, revive,
             press.placed_loose_pickup, press.broker_station, press.broker_offer, press.host_crate, press.host_crate_published,
             press.host_vehicle_pry, press.guest_vehicle_pry, press.nearby_pickup, press.revive_injury};
+    }
+
+    bool captured_resident_pickup(std::uint64_t sequence)
+    {
+        return resident.count && resident.receipts[resident.first].sequence == sequence &&
+            resident.receipts[resident.first].projected_pickup_in_reach;
     }
 
     bool resident_loose_pickup_active(Unreal::UObject* pawn)

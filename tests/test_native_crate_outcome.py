@@ -770,28 +770,14 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge.command.assert_awaited_once()
 
         raw_status = {**next_frame, "sequence": 6}
-        client.last_game = raw_status
-        client._retain_local_crate_readbacks(observed)
-        self.assertEqual(client.last_game, {**raw_status, native_world_loot.KEY: observed[native_world_loot.KEY]})
-
-        # A newer native row wins, and a different save or resolved pickup cannot revive the old actor.
-        existing = {**observed[native_world_loot.KEY][identity], "sequence": 3}
-        client.last_game = {**raw_status, native_world_loot.KEY: {identity: existing}}
-        client._retain_local_crate_readbacks(observed)
-        self.assertEqual(client.last_game[native_world_loot.KEY][identity], existing)
-        for refused_status in ({**raw_status, "save_scope": "b" * 32},
-                               {**raw_status, "pawns": {"local": {"name": pawn.replace("_1", "_2")}}}):
-            client.last_game = refused_status
-            client._retain_local_crate_readbacks(observed)
-            self.assertIs(client.last_game, refused_status)
-        client.world_loot.retired.add(identity)
-        client.last_game = raw_status
-        client._retain_local_crate_readbacks(observed)
-        self.assertIs(client.last_game, raw_status)
-        client.world_loot.retired.clear()
+        carry = client.world_loot.with_resident_readbacks
+        generation = f"{session}:0"
+        expected = {**raw_status, native_world_loot.KEY: observed[native_world_loot.KEY]}
+        self.assertEqual(carry(raw_status, generation, self.epoch), expected)
         settling.set_result(roll)
-        client._retain_local_crate_readbacks(observed)
-        self.assertIs(client.last_game, raw_status)
+        self.assertEqual(carry(raw_status, generation, self.epoch), expected)
+        client.world_loot._remember_retirement(identity)
+        self.assertIs(carry(raw_status, generation, self.epoch), raw_status)
 
     async def test_resident_projected_pickup_reuses_exact_typed_claim_after_link_timeout(self):
         session, owner, operation = "c" * 32, uuid.UUID(int=1), "a" * 32

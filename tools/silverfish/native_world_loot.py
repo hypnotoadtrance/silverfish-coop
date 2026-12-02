@@ -40,6 +40,8 @@ _TARGET = re.compile(r"world-loot:([0-9a-f]{32}):([0-9a-f]{32})(?::([1-9][0-9]{0
 _MAX_VISIBLE = 64
 _VISIBILITY_RADIUS = 1800
 _WORLD_LOOT_REFRESH = .65
+_RESIDENT_FRAME_LIFETIME = 2.0  # The native projection lease lasts two seconds.
+_READBACK_FIELDS = (KEY, ERROR_KEY, PHYSICS)
 _FALL_UNAVAILABLE = "stock_drop_projection_fall_unavailable"
 
 
@@ -424,6 +426,16 @@ class _LocalCrateOpen:
     needs_frame: bool = True
 
 
+@dataclass(frozen=True)
+class _ResidentReadbacks:
+    generation: str
+    visit: str
+    save_scope: str
+    seat: tuple[str, str, str]
+    expires_at: float
+    rows: dict
+
+
 class Projection:
     def __init__(self):
         self.epoch = None
@@ -442,6 +454,19 @@ class Projection:
         self._resident_crates = ResidentCrateProjection()
         self._local_crate_scope = None
         self._local_crate_opens = {}
+        self._resident_readbacks = None
+
+    def with_resident_readbacks(self, game, generation, visit):
+        frame = self._resident_readbacks
+        if (frame is None or frame.generation != generation or frame.visit != visit
+                or frame.save_scope != game.get("save_scope") or time.monotonic() >= frame.expires_at
+                or frame.seat != (game.get("state"), game.get("map"), game.get("pawns", {}).get("local", {}).get("name"))):
+            return game
+        # Native loot commands report their own rows. The ordinary game status has
+        # a separate sequence and can advance while this reply is in flight.
+        if not frame.rows and not any(key in game for key in _READBACK_FIELDS):
+            return game
+        return {**{key: value for key, value in game.items() if key not in _READBACK_FIELDS}, **frame.rows}
 
     def note_local_crate_open(self, generation, resident, roll):
         area, crate = roll["map"], roll["crate"]
@@ -544,6 +569,7 @@ class Projection:
         phase = game.get("state")
         if phase not in {"hosting", "connected"} or not isinstance(zone, str):
             self.previous = None
+            self._resident_readbacks = None
             self.seat = None
             self.items = {}
             self.moving.clear()
@@ -579,6 +605,7 @@ class Projection:
                 local_crates = set(local_crates) | local_previews.keys()
         epoch = uuid.uuid5(uuid.NAMESPACE_OID, f"{generation}:{zone}:{area}:world-loot").hex
         if epoch != self.epoch:
+            self._resident_readbacks = None
             self.retired.clear()
             self.presses.clear()
             self.moving.clear()
@@ -648,7 +675,7 @@ class Projection:
                 opening.needs_frame = False
             return game
         if signature == self.previous and now < self.next_sync and not first_local_frames:
-            return game
+            return self.with_resident_readbacks(game, generation, zone) if resident is not None else game
         self.next_sync = now + _WORLD_LOOT_REFRESH
         self.previous = signature
         request = (area, epoch, *args) if resident is None else (area, epoch, resident, *args)
@@ -663,13 +690,16 @@ class Projection:
         if FRAME_REPLY in snapshot:
             if snapshot[FRAME_REPLY] != seat:
                 raise RuntimeError("The stock world loot reply belonged to a different game seat")
-            merged = game.copy()
-            for key in (KEY, ERROR_KEY, PHYSICS):
-                if snapshot[key]:
-                    merged[key] = snapshot[key]
-                else:
-                    merged.pop(key, None)
-            snapshot = merged
+            rows = {key: snapshot[key] for key in _READBACK_FIELDS if snapshot[key]}
+            if resident is not None:
+                if self.retired:
+                    rows = {key: filtered for key, group in rows.items()
+                            if (filtered := {identity: row for identity, row in group.items() if identity not in self.retired})}
+                self._resident_readbacks = _ResidentReadbacks(
+                    generation, zone, game.get("save_scope"), seat, now + _RESIDENT_FRAME_LIFETIME, rows)
+                snapshot = self.with_resident_readbacks(game, generation, zone)
+            else:
+                snapshot = {**{key: value for key, value in game.items() if key not in _READBACK_FIELDS}, **rows}
         for identity, error in snapshot.get(ERROR_KEY, {}).items():
             if error["epoch"] == epoch and error["reason"] == _FALL_UNAVAILABLE:
                 self._falling.pop(identity, None)
@@ -707,6 +737,11 @@ class Projection:
         self.retired.add(identity)
         self.items.pop(identity, None)
         self._falling.pop(identity, None)
+        if frame := self._resident_readbacks:
+            self._resident_readbacks = replace(frame, rows={
+                key: remaining for key, group in frame.rows.items()
+                if (remaining := {key_id: row for key_id, row in group.items() if key_id != identity})
+            })
 
     @staticmethod
     def _after_retirement(game, snapshot, identity):

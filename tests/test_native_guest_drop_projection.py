@@ -205,6 +205,17 @@ class DropProjectionTests(unittest.IsolatedAsyncioTestCase):
                 fields = bridge.command.await_args.args[4].split("|")
                 self.assertEqual((fields[:3], fields[-2:]), ([identity, record.ITEM, "moving"], ["9", ACTOR]))
                 self.assertEqual(snapshot[loot.KEY][identity]["actor"], ACTOR)
+                fresh = {**game, "sequence": 9, "health": {"value": 20}}
+                self.assertEqual(view.with_resident_readbacks(fresh, "first", zone),
+                                 {**fresh, loot.KEY: snapshot[loot.KEY]})
+                for changed in ({"save_scope": "4" * 32}, {"state": "ready"},
+                                {"pawns": {"local": {"name": PAWN.replace("404", "405")}}}):
+                    different = {**fresh, **changed}
+                    self.assertIs(view.with_resident_readbacks(different, "first", zone), different)
+                self.assertIs(view.with_resident_readbacks(fresh, "reconnected", zone), fresh)
+                self.assertIs(view.with_resident_readbacks(fresh, "first", "f" * 32), fresh)
+                with patch.object(loot.time, "monotonic", return_value=view._resident_readbacks.expires_at):
+                    self.assertIs(view.with_resident_readbacks(fresh, "first", zone), fresh)
                 self.assertEqual(view.claim_target(game, (view.epoch, identity, 8)), (drop.RECLAIM, ID))
                 with self.assertRaisesRegex(RuntimeError, "resident drop actor"):
                     await view.sync(

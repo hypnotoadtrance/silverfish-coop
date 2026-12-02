@@ -542,6 +542,7 @@ async def guest_worker_pickup(shared, fixture, client, identity):
         return sequence if sequence > initial_sequence else None
 
     observed_actors = set()
+    retreated_before_publication = False
     for attempt in range(1, 4):
         witness_name = f"a-stock-dock-loot-press-{attempt}"
         item = await wait_for(lambda: accepted_press() or projected(), "the exact worker's settled stock loot replica",
@@ -557,7 +558,7 @@ async def guest_worker_pickup(shared, fixture, client, identity):
             b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_guest_input_not_ready",
             b"dock_fixture_drop_focus_unavailable\tstock_placed_waiting_interact\tdoor_fixture_stock_input_not_ready",
         ), timeout=2)
-        if pressed not in (b"stock_interact_pressed", b"dock_fixture_drop_absent"):
+        if pressed not in (b"stock_interact_pressed", b"stock_interact_pressed_then_retreated", b"dock_fixture_drop_absent"):
             record(shared, witness_name, identity, drop_id=drop["drop_id"], actor=actor, reply=pressed.decode("utf-8"))
             raise AssertionError(pressed)
         try:
@@ -571,6 +572,7 @@ async def guest_worker_pickup(shared, fixture, client, identity):
         # A report accepted by the worker already has an idempotent retry. A refreshed
         # view may use a new actor for the same scoped drop if the earlier press did not reach it.
         if sequence is not None:
+            retreated_before_publication = pressed == b"stock_interact_pressed_then_retreated"
             break
     else:
         raise AssertionError(f"The guest worker did not accept the recorded stock presses for {drop['drop_id']}")
@@ -581,7 +583,7 @@ async def guest_worker_pickup(shared, fixture, client, identity):
     row = await fixture_reply(fixture, 133, claim["inventory_guid"], retry=(b"stock_reload_fixture_row_missing",))
     assert row.split(b"\t", 3)[:3] == [b"stock-reload-row", claim["inventory_guid"].encode("ascii"),
                                        drop["class_path"].encode("ascii")], row[:300]
-    return {"actor": item["actor"], "claimed": claim}
+    return {"actor": actor, "claimed": claim, "retreated_before_publication": retreated_before_publication}
 
 
 async def guest_fight(shared, fixture, client, identity):
