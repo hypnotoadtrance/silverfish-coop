@@ -218,8 +218,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(counts[f"{direction}_datagram_packets"], 2)
                 self.assertGreater(counts[f"{direction}_datagram_bytes"], 96)
                 self.assertGreater(counts[f"{direction}_stream_packets"], 0)
-                self.assertEqual(counts[f"{direction}_unreal_fragment_frames"], 2)
-                self.assertEqual(counts[f"{direction}_unreal_fragment_frame_bytes"], 112)
+                self.assertEqual(counts[f"{direction}_unreal_compact_frames"], 2)
+                self.assertEqual(counts[f"{direction}_unreal_compact_frame_bytes"], 98)
                 self.assertEqual(counts[f"{direction}_drop_pose_frames"], 1)
                 self.assertEqual(counts[f"{direction}_drop_pose_frame_bytes"], 56)
         self.assertIsNone(link._configuration(is_client=True).quic_logger)
@@ -481,6 +481,25 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.client.statistics()["relay_queue_expired_frames"], link._MAX_QUEUED_FRAMES)
             self.assertFalse(protocol._quic._datagrams_pending)
 
+    async def test_compact_packets_evict_one_at_a_time_and_reject_invalid_lengths(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        pending = protocol._quic._datagrams_pending
+        payload = b"same stock packet"
+        with patch.object(protocol, "_transmit_soon"):
+            for _ in range(link._MAX_QUEUED_FRAMES + 1):
+                protocol.forward_game_packet(payload)
+            self.assertEqual(list(pending), [link._COMPACT_GAME_HEADER + payload] * link._MAX_QUEUED_FRAMES)
+            self.assertEqual(protocol._stats.relay_queue_evicted_frames, 1)
+            pending.clear()
+            protocol._game_enqueued.clear()
+        stats = protocol._stats
+        before = stats.game_fragments_rejected
+        for size in (0, link._FRAGMENT_SIZE + 1):
+            frame = DatagramFrameReceived(link._COMPACT_GAME_HEADER + bytes(size))
+            self.assertIsNone(protocol._game_payload(frame))
+        self.assertEqual(stats.game_fragments_rejected - before, 2)
+
     async def test_full_game_queue_keeps_latest_heartbeat_and_evicts_only_oldest_presentation(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol
@@ -621,14 +640,13 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             protocol.forward_game_packet(secrets.token_bytes(link._FRAGMENT_SIZE + 1))
             clock.return_value = now + link._GAME_QUEUE_AGE / 2
             self.assertTrue(self.client.send_prop_pose(b"fresh"))
-            packet_id = protocol._next_packet_id
             update = b"new Unreal packet"
             protocol.forward_game_packet(update)
 
             protocol._expire_game_queue(now + link._GAME_QUEUE_AGE + .001)
             self.assertEqual(list(pending), [
                 link._PROP_POSE_HEADER + b"fresh",
-                link._FRAGMENT_HEADER.pack(packet_id, len(update), 0) + update,
+                link._COMPACT_GAME_HEADER + update,
             ])
             self.assertEqual(self.client.statistics()["relay_queue_expired_frames"], 2)
             protocol._expire_game_queue(clock.return_value + link._GAME_QUEUE_AGE + .001)
@@ -1243,7 +1261,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         host = self.host._protocols[self.request["guest_id"]]
         random = Random(7)
         game_packet = random.randbytes(link._FRAGMENT_SIZE)
-        game_only_budget = 1064
+        game_only_budget = len(game_packet) + len(link._COMPACT_GAME_HEADER) + 32
         request = link._encode_action({"action": "snapshot", "zone_epoch": "9" * 32})
         reply = random.randbytes(2 * link._STREAM_RESERVATION_BYTES)
 
@@ -1334,7 +1352,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
               patch.object(protocol._transport, "sendto"),
               patch.object(protocol, "_transmit_soon")):
             snapshot_id = quic.get_next_available_stream_id()
-            action_budget = len(game_packet) + link._FRAGMENT_HEADER.size + 33
+            action_budget = len(game_packet) + len(link._COMPACT_GAME_HEADER) + 33
             with patch.object(protocol, "transmit"):
                 protocol._send_action_stream(snapshot_id, snapshot, snapshot=True)
                 action_id = quic.get_next_available_stream_id()
@@ -1488,6 +1506,28 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         target = "AD12" * 500
         self.assertEqual((await self.client.request({"action": "transfer", "target": target}))["target"], target)
         self.assertEqual(self.client.statistics()["interaction_requests_compressed"], 0)
+        await self.exchange(48)
+        self.assertEqual(self.client.statistics()["game_compact_packets_received"], 0)
+
+    async def test_previous_alpn_preserves_fragment_headers_and_request_compression(self):
+        configure = link._configuration
+
+        def previous_client(*, is_client):
+            configuration = configure(is_client=is_client)
+            if is_client:
+                configuration.alpn_protocols = [link._COMPRESSED_REQUEST_ALPN]
+            return configuration
+
+        with link.measure_quic_packet_mix() as packet_mix, patch.object(link, "_configuration", previous_client):
+            await self.host_for_guests(self.request)
+            self.assertTrue((await self.connect_guest())["accepted"])
+            self.assertTrue(self.client._protocol.compressed_requests)
+            self.assertFalse(self.client._protocol.compact_game)
+            await self.exchange(48)
+            counts = packet_mix()
+            self.assertEqual(counts["sent_unreal_fragment_frame_bytes"], 112)
+            self.assertEqual(counts["received_unreal_fragment_frame_bytes"], 112)
+            self.assertNotIn("sent_unreal_compact_frames", counts)
 
     def test_compressed_gameplay_requests_preserve_plain_limits_and_allow_one_frame(self):
         stats = link._TransportStatistics()

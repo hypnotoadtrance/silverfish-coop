@@ -58,6 +58,7 @@ host_action_current: ContextVar[Callable[[], bool] | None] = ContextVar("host_ac
 
 _ALPN = "silverfish-coop-direct/1"
 _COMPRESSED_REQUEST_ALPN = "silverfish-coop-direct/2"
+_COMPACT_GAME_ALPN = "silverfish-coop-direct/3"
 _TLS_NAME = "silverfish-coop.invalid"
 _ADMISSION_STREAM = 0
 _END_SESSION_STREAM = 1
@@ -153,6 +154,10 @@ _FRAGMENT_SIZE = 1024
 _STREAM_RESERVATION_BYTES = 4 * _FRAGMENT_SIZE
 LOOT_MOTION_MAX_PACKET = _FRAGMENT_SIZE
 _FRAGMENT_HEADER = struct.Struct("!IHH")
+# Compact game packets are complete, uncompressed datagrams. Negotiating the
+# marker reserves the matching high byte in the fragmented packet ID space.
+_COMPACT_GAME_HEADER = b"\xff"
+_COMPACT_PACKET_ID_LIMIT = _COMPACT_GAME_HEADER[0] << 24
 _COMPRESSED_FRAGMENT = 1 << 15
 _NATIVE_FRAGMENT_REJECTED = 0
 _NATIVE_FRAGMENT_COMPRESSED = 3
@@ -411,8 +416,10 @@ class _PacketMixTrace(QuicLoggerTrace):
                 if frame.get("frame_type") == "stream":
                     self._count_stream(direction, frame)
 
-    def count_datagram_frame(self, direction: str, frame: bytes) -> None:
-        if len(frame) <= _FRAGMENT_HEADER.size:
+    def count_datagram_frame(self, direction: str, frame: bytes, *, compact_game: bool = False) -> None:
+        if compact_game and frame.startswith(_COMPACT_GAME_HEADER):
+            kind = "unreal_compact"
+        elif len(frame) <= _FRAGMENT_HEADER.size:
             kind = "unknown"
         elif frame[4:6] != b"\0\0":
             kind = "unreal_fragment"
@@ -477,7 +484,7 @@ def _configuration(is_client: bool) -> QuicConfiguration:
     packet_mix = _packet_mix_logger.get()
     return QuicConfiguration(
         is_client=is_client,
-        alpn_protocols=[_COMPRESSED_REQUEST_ALPN, _ALPN],
+        alpn_protocols=[_COMPACT_GAME_ALPN, _COMPRESSED_REQUEST_ALPN, _ALPN],
         idle_timeout=PEER_IDLE_TIMEOUT,
         max_data=_MAX_ADMISSION + _MAX_ACTION_FRAME * (_MAX_ACTIONS - 1) + frame,
         max_stream_data=frame,
@@ -603,6 +610,8 @@ class _TransportStatistics:
     game_wire_payload_bytes_queued: int = 0
     game_wire_payload_bytes_received: int = 0
     game_packets_compressed: int = 0
+    game_compact_packets_queued: int = 0
+    game_compact_packets_received: int = 0
     game_fragments_queued: int = 0
     game_fragments_queued_native: int = 0
     game_fragments_received: int = 0
@@ -1109,6 +1118,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         self.authorized = False
         self.game_access = False
         self.compressed_requests = False
+        self.compact_game = False
         self._admission_buffer = bytearray()
         self._admission_finished = False
         self._reassembler: _Reassembler | None = None
@@ -1157,6 +1167,10 @@ class _LinkProtocol(QuicConnectionProtocol):
             # aioquic 1.3 advertises a 25 ms maximum ACK delay. Let it group
             # ACKs over a short window only after gameplay admission.
             self._quic._ack_delay = _GAME_ACK_DELAY
+
+    def _negotiate_capabilities(self, alpn: str | None) -> None:
+        self.compressed_requests = alpn in (_COMPRESSED_REQUEST_ALPN, _COMPACT_GAME_ALPN)
+        self.compact_game = alpn == _COMPACT_GAME_ALPN
 
     def send_admission(self, payload: bytes) -> None:
         self._quic.send_stream_data(_ADMISSION_STREAM, payload, end_stream=True)
@@ -1243,6 +1257,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         now = self._loop.time()
         self._expire_game_queue(now)
         count = (len(data) + _FRAGMENT_SIZE - 1) // _FRAGMENT_SIZE
+        compact = self.compact_game and not flag and count == 1
         pending = self._quic._datagrams_pending
         # Evict the oldest queued packet as a group when the path is congested.
         # Unreal implements its own reliability above this datagram transport.
@@ -1250,29 +1265,35 @@ class _LinkProtocol(QuicConnectionProtocol):
         first_game = int(bool(pending and pending[0].startswith(_HEARTBEAT_HEADER)))
         before = len(pending)
         while len(pending) - first_game + count > _MAX_QUEUED_FRAMES:
-            packet = pending[first_game][:6]
+            oldest = pending[first_game]
+            packet = oldest[:6]
             del pending[first_game]
             del self._game_enqueued[first_game]
             # Control and presentation frames share a zero-size header prefix.
             # Only genuine fragments of the same Unreal packet form a group.
-            if packet[4:] != b"\0\0":
+            if (not self.compact_game or not oldest.startswith(_COMPACT_GAME_HEADER)) and packet[4:] != b"\0\0":
                 while len(pending) > first_game and pending[first_game].startswith(packet):
                     del pending[first_game]
                     del self._game_enqueued[first_game]
         stats.relay_queue_evicted_frames += before - len(pending)
         if not pending:
             self._next_game_expiry = now + _GAME_QUEUE_AGE
-        packet_id = self._next_packet_id
-        self._next_packet_id = (packet_id + 1) % 2**32
-        if _native_game_datagram is not None:
-            frames = _native_game_datagram.fragment(packet_id, data, flag)
-            pending.extend(frames)
-            stats.game_fragments_queued_native += len(frames)
+        if compact:
+            pending.append(_COMPACT_GAME_HEADER + data)
+            stats.game_compact_packets_queued += 1
         else:
-            for index in range(count):
-                start = index * _FRAGMENT_SIZE
-                frame = _FRAGMENT_HEADER.pack(packet_id, len(data), index | flag)
-                self._quic.send_datagram_frame(frame + data[start:start + _FRAGMENT_SIZE])
+            packet_id = self._next_packet_id
+            limit = _COMPACT_PACKET_ID_LIMIT if self.compact_game else 2**32
+            self._next_packet_id = (packet_id + 1) % limit
+            if _native_game_datagram is not None:
+                frames = _native_game_datagram.fragment(packet_id, data, flag)
+                pending.extend(frames)
+                stats.game_fragments_queued_native += len(frames)
+            else:
+                for index in range(count):
+                    start = index * _FRAGMENT_SIZE
+                    frame = _FRAGMENT_HEADER.pack(packet_id, len(data), index | flag)
+                    self._quic.send_datagram_frame(frame + data[start:start + _FRAGMENT_SIZE])
         self._game_enqueued.extend([now] * count)
         stats.game_packets_queued += 1
         stats.game_payload_bytes_queued += original_size
@@ -1400,7 +1421,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                 # Count only frames that left QUIC's queue. Replaced, expired,
                 # or congestion-blocked frames do not count as sent.
                 for frame in measured_frames[:departed]:
-                    trace.count_datagram_frame("sent", frame)
+                    trace.count_datagram_frame("sent", frame, compact_game=self.compact_game)
             if departed:
                 stats = self._stats
                 waited = 0.
@@ -1436,16 +1457,27 @@ class _LinkProtocol(QuicConnectionProtocol):
 
     def _game_payload(self, event: events.DatagramFrameReceived) -> bytes | None:
         if self.authorized and self.game_access and not self.terminated:
+            frame = event.data
+            if self.compact_game and frame.startswith(_COMPACT_GAME_HEADER):
+                stats = self._stats
+                stats.game_fragments_received += 1
+                if not 1 < len(frame) <= _FRAGMENT_SIZE + 1:
+                    stats.game_fragments_rejected += 1
+                    return None
+                stats.game_wire_payload_bytes_received += len(frame) - 1
+                stats.game_compact_packets_received += 1
+                stats.game_packets_reassembled += 1
+                return frame[1:]
             if self._reassembler is None:
                 codec = _native_game_datagram
                 self._reassembler = _Reassembler(self._stats, codec.open_receiver() if codec is not None else None)
-            return self._reassembler.receive(event.data, self._loop.time())
+            return self._reassembler.receive(frame, self._loop.time())
         return None
 
     def _measure_received_datagram(self, frame: bytes) -> None:
         trace = self._packet_mix_trace
         if trace is not None and trace.capture.active:
-            trace.count_datagram_frame("received", frame)
+            trace.count_datagram_frame("received", frame, compact_game=self.compact_game)
 
 
 class _HostProtocol(_LinkProtocol):
@@ -1500,7 +1532,7 @@ class _HostProtocol(_LinkProtocol):
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
         if isinstance(event, events.HandshakeCompleted):
-            self.compressed_requests = event.alpn_protocol == _COMPRESSED_REQUEST_ALPN
+            self._negotiate_capabilities(event.alpn_protocol)
         elif isinstance(event, events.StreamDataReceived):
             if event.stream_id == _ADMISSION_STREAM:
                 payload = self._admission_payload(event)
@@ -2204,7 +2236,7 @@ class _ClientProtocol(_LinkProtocol):
 
     def quic_event_received(self, event: events.QuicEvent) -> None:
         if isinstance(event, events.HandshakeCompleted):
-            self.compressed_requests = event.alpn_protocol == _COMPRESSED_REQUEST_ALPN
+            self._negotiate_capabilities(event.alpn_protocol)
             self.handshake.set()
         elif isinstance(event, events.PingAcknowledged) and not self.game_access:
             self._acknowledge_keepalive(event.uid)

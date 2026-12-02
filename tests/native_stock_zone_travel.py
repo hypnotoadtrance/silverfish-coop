@@ -26,7 +26,7 @@ from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted, _loaded_bridge_library
+from tools.silverfish.local_bridge import FRAME_INTERVAL_UPPER_US, LocalCommandNotSubmitted, _loaded_bridge_library
 from tools.silverfish.travel import CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
@@ -595,6 +595,8 @@ def _verified_steam_frame_timing(sample, seconds):
     assert min(phases) >= 0 and phases[1] > 0 and 0 < sum(phases) <= interval, sample
     assert interval <= sample["total_us"] <= round(seconds * 1e6) + interval, sample
     assert 0 <= sample["over_50_ms"] <= sample["over_33_ms"] <= sample["frames"], sample
+    if counts := sample.get("interval_counts"):
+        assert len(counts) == len(FRAME_INTERVAL_UPPER_US) + 1 and sum(counts) == sample["frames"], sample
     return {**sample, "pid": os.getpid()}
 
 
@@ -624,6 +626,7 @@ async def _sample_crossroads_transport_window(shared, fixture, worker, identity,
         "quic_payload_bytes_sent", "quic_payload_bytes_received", "quic_datagrams_sent", "quic_datagrams_received",
         "quic_timer_callbacks", "quic_timer_late_over_20ms", "quic_timer_late_over_100ms",
         "game_packets_queued", "game_packets_compressed", "game_payload_bytes_queued", "game_wire_payload_bytes_queued",
+        "game_compact_packets_queued", "game_compact_packets_received",
         "game_payload_bytes_delivered", "snapshot_plaintext_bytes", "snapshot_encoded_bytes", "snapshot_received_bytes",
         "snapshot_requests_issued", "snapshot_requests_received", "snapshot_replies_queued", "snapshot_client_timeouts",
         "snapshot_priority_passes",
