@@ -1317,7 +1317,7 @@ namespace
                Clock::now() < host_drop_scope.expires;
     }
 
-    [[nodiscard]] bool exact_canonical_drop_row(Unreal::UObject* save, const ItemView& card,
+    [[nodiscard]] const void* exact_canonical_drop_row(Unreal::UObject* save, const ItemView& card,
                                                 const Guid& guid, std::int32_t saved_ammo, Unreal::UObject* item_class,
                                                 std::optional<int> equipped_index = {}, bool require_droppable = true)
     {
@@ -1333,12 +1333,12 @@ namespace
             !item_struct(equipment->GetInner(), card.structure) || !item_struct(armor, card.structure) ||
             !item_struct(helmet, card.structure) || !fields.valid() || !count_field || !class_field || !never_drop ||
             (require_droppable && never_drop->GetPropertyValueInContainer(card.value)))
-            return false;
+            return nullptr;
 
         Unreal::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
         Unreal::FScriptArrayHelper loadout(equipment, equipment->ContainerPtrToValuePtr<void>(save));
         if (pack.Num() < 0 || pack.Num() > inventory_limit || loadout.Num() < 0 || loadout.Num() > inventory_limit)
-            return false;
+            return nullptr;
 
         const auto source = equipped_index.value_or(-1);
         const bool quick_slot = source >= 0 && source < 8;
@@ -1359,48 +1359,51 @@ namespace
             }
             return true;
         };
-        if (!verify_rows(pack, false) || !verify_rows(loadout, true)) return false;
+        if (!verify_rows(pack, false) || !verify_rows(loadout, true)) return nullptr;
         const auto* body = armor->ContainerPtrToValuePtr<void>(save);
         const auto* head = helmet->ContainerPtrToValuePtr<void>(save);
-        if (source == 8) return !found && fields.read(head) == guid && fields.read(body) != guid && matches(head);
-        if (source == 9) return !found && fields.read(body) == guid && fields.read(head) != guid && matches(body);
-        return found && fields.read(body) != guid && fields.read(head) != guid;
+        if (source == 8) return !found && fields.read(head) == guid && fields.read(body) != guid && matches(head) ? head : nullptr;
+        if (source == 9) return !found && fields.read(body) == guid && fields.read(head) != guid && matches(body) ? body : nullptr;
+        return fields.read(body) != guid && fields.read(head) != guid ? found : nullptr;
     }
 
     [[nodiscard]] Unreal::UFunction* stock_no_args(Unreal::UObject* object, const Unreal::FName& name);
     std::optional<bool> stock_use_is_quest_objective(Unreal::UObject* save, Unreal::FMapProperty* map, Unreal::UClass* item);
 
-    [[nodiscard]] std::optional<int> drop_equipment_index(Unreal::UObject* manager, Unreal::UObject* slot)
+    [[nodiscard]] std::optional<int> stock_equipment_source_slot(Unreal::UObject* manager, Unreal::UObject* screen,
+        Unreal::UObject* slot, Unreal::UObject* controller, Unreal::UObject* pawn, Unreal::UObject* instance)
     {
-        if (!exact_class(slot, equipment_slot_path) || !same_widget_player(slot) ||
-            object_field(slot, STR("Target")) != scope.pawn.Get() ||
+        if (!exact_class(slot, equipment_slot_path) || !same_widget_player(slot, controller, pawn) ||
             object_field(slot, STR("ItemManager")) != manager || !array_has_widget(manager, STR("EquipSlots"), slot, false))
             return {};
         auto* index = field<Unreal::FIntProperty>(slot, STR("ItemIndex"));
         auto* inventory = field<Unreal::FIntProperty>(slot, STR("InventoryIndex"));
-        const auto value = index ? index->GetPropertyValueInContainer(slot) : -1;
-        return inventory && inventory->GetPropertyValueInContainer(slot) == 0 && value >= 0 && value < 8
-            ? std::optional{value} : std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<int> unequip_worn_slot(Unreal::UObject* manager, Unreal::UObject* screen, Unreal::UObject* slot)
-    {
-        if (!exact_class(slot, equipment_slot_path) || !same_widget_player(slot) ||
-            object_field(slot, STR("ItemManager")) != manager || !array_has_widget(manager, STR("EquipSlots"), slot, false) ||
-            object_field(slot, STR("Target")) != object_field(scope.world.Get(), STR("OwningGameInstance"))) return {};
-        auto* inventory = field<Unreal::FIntProperty>(slot, STR("InventoryIndex"));
-        auto* index = field<Unreal::FIntProperty>(slot, STR("ItemIndex"));
-        if (!inventory || inventory->GetPropertyValueInContainer(slot) != 1 || !index) return {};
+        if (!inventory || !index) return {};
         const auto value = index->GetPropertyValueInContainer(slot);
+        const auto kind = inventory->GetPropertyValueInContainer(slot);
+        auto* target = object_field(slot, STR("Target"));
+        if (kind == 0 && target == pawn && value >= 0 && value < 8) return value;
+        if (kind != 1 || !screen || !instance || target != instance) return {};
         if (value == 0 && object_field(screen, STR("ItemSlot_H")) == slot) return 8;
         if (value == 1 && object_field(screen, STR("ItemSlot_B")) == slot) return 9;
         return {};
     }
 
+    [[nodiscard]] std::optional<int> drop_equipment_index(Unreal::UObject* manager, Unreal::UObject* slot)
+    {
+        return stock_equipment_source_slot(manager, nullptr, slot, scope.controller.Get(), scope.pawn.Get(), nullptr);
+    }
+
     [[nodiscard]] std::optional<int> unequip_source_slot(Unreal::UObject* manager, Unreal::UObject* screen, Unreal::UObject* slot)
     {
-        if (const auto quick = drop_equipment_index(manager, slot)) return quick;
-        return unequip_worn_slot(manager, screen, slot);
+        return stock_equipment_source_slot(manager, screen, slot, scope.controller.Get(), scope.pawn.Get(),
+            object_field(scope.world.Get(), STR("OwningGameInstance")));
+    }
+
+    [[nodiscard]] std::optional<int> unequip_worn_slot(Unreal::UObject* manager, Unreal::UObject* screen, Unreal::UObject* slot)
+    {
+        const auto index = unequip_source_slot(manager, screen, slot);
+        return index && *index >= 8 ? index : std::nullopt;
     }
 
     [[nodiscard]] std::optional<int> worn_destination(Unreal::UObject* item_class)

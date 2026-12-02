@@ -1,5 +1,6 @@
     // Shared by stock context Drop, Ctrl-click, and dragging a whole row to Nearby.
     constexpr auto stock_drop_take = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C:TakeCard");
+    constexpr auto stock_slot_drop_take = STR("/Game/Classes/GUI/New/Components/ItemSlot.ItemSlot_C:TakeCard");
     constexpr auto stock_drop_insert = STR("/Game/Classes/GUI/New/Components/InventoryPanel.InventoryPanel_C:InsertItem");
     constexpr auto stock_drop_add = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C:AddItem");
     constexpr std::size_t max_stock_drop_records = 64;
@@ -103,20 +104,25 @@
     {
         static const Unreal::FName take{STR("TakeCard")};
         if (resident_drop.scope.empty() || !function || function->GetFName() != take || !args ||
-            iteration.OriginalFunctionCallPrevented() || !exact_class(panel, panel_path) ||
+            iteration.OriginalFunctionCallPrevented() || !live(panel) ||
             function->GetOuterPrivate() != panel->GetClassPrivate() || function->GetNumParms() != 3 ||
             function->GetReturnProperty() || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
 
+        const bool backpack = function == find<Unreal::UFunction>(stock_drop_take);
+        if (!backpack && function != find<Unreal::UFunction>(stock_slot_drop_take)) return;
         auto* manager = object_field(panel, STR("ItemManager"));
         auto* screen = object_field(manager, STR("ParentScreen"));
-        if (object_field(screen, STR("BackpackPanel")) != panel || !resident_drop_current() ||
-            !resident_drop_menu(screen) || !exact_backpack_panel(panel, manager) ||
-            object_field(panel, STR("Target")) != resident_drop.instance.Get()) return;
+        if (!resident_drop_current() || !resident_drop_menu(screen)) return;
+        auto* pawn = resident_drop.pawn.Get();
+        auto* controller = resident_drop.controller.Get();
+        auto* instance = resident_drop.instance.Get();
+        const auto slot = backpack ? std::nullopt : stock_equipment_source_slot(manager, screen, panel, controller, pawn, instance);
+        if (backpack ? (object_field(screen, STR("BackpackPanel")) != panel || !exact_backpack_panel(panel, manager) ||
+                        object_field(panel, STR("Target")) != instance) : !slot) return;
 
         resident_drop.source = {};
         auto* input = field<Unreal::FObjectProperty>(function, STR("ItemCard"));
-        if (!stock_drop_parameter(input, function, 0) ||
-            function != Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, stock_drop_take)) return;
+        if (!stock_drop_parameter(input, function, 0)) return;
         auto* card = object_value(input, args);
         const auto item = card_item(card);
         const GuidFields identity(item.structure);
@@ -124,16 +130,18 @@
             field<Unreal::FClassProperty>(item.structure, item_class_name), item.value));
         auto* never_drop = field<Unreal::FBoolProperty>(item.structure, item_never_drop_name);
         auto* card_row = field<Unreal::FStructProperty>(card, STR("Item"));
-        if (!type || !item.value || !identity.valid() || !never_drop || !card_row || item.panel != panel ||
+        auto* ammo = field<Unreal::FIntProperty>(item.structure, item_ammo_name);
+        if (!type || !item.value || !identity.valid() || !never_drop || !card_row || !ammo || item.panel != panel ||
             never_drop->GetPropertyValueInContainer(item.value) || object_field(card, STR("ItemManager")) != manager ||
-            !same_widget_player(card, resident_drop.controller.Get(), resident_drop.pawn.Get()) ||
-            !array_has_widget(panel, STR("Cards"), card, false)) return;
+            !same_widget_player(card, controller, pawn) ||
+            (backpack ? !array_has_widget(panel, STR("Cards"), card, false) : object_field(panel, STR("ItemCard")) != card)) return;
 
         const auto guid = identity.read(item.value);
         auto* save = resident_drop.save.Get();
-        const auto row = guid != Guid{} ? resident_use_row(save, item.structure, type, guid) : std::nullopt;
-        if (!row || !row->value || !card_row->Identical(row->value, item.value)) return;
-        if (auto stock = silverfish::loot_escrow::export_stock_inventory_row(save, card_row, row->value))
+        const auto rounds = ammo->GetPropertyValueInContainer(item.value);
+        const auto* row = guid != Guid{} ? exact_canonical_drop_row(save, item, guid, rounds, type, slot) : nullptr;
+        if (!row || !card_row->Identical(row, item.value)) return;
+        if (auto stock = silverfish::loot_escrow::export_stock_inventory_row(save, card_row, row))
             resident_drop.source = {screen, type, guid, std::move(*stock)};
     }
 
@@ -155,8 +163,8 @@
         if (!exact_class(floor, panel_path) || object_field(manager, STR("DropLocation")) != floor ||
             object_field(floor, STR("Target")) != screen || object_field(floor, STR("ItemManager")) != manager ||
             !floor_index || floor_index->GetPropertyValueInContainer(floor) != 0 || !parent || parent->Object() != floor ||
-            parent->Node() != Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, stock_drop_insert) ||
-            function != Unreal::UObjectGlobals::StaticFindObject<Unreal::UFunction*>(nullptr, nullptr, stock_drop_add)) return;
+            parent->Node() != find<Unreal::UFunction>(stock_drop_insert) ||
+            function != find<Unreal::UFunction>(stock_drop_add)) return;
 
         auto* item = field<Unreal::FStructProperty>(function, STR("Item"));
         auto* inventory = field<Unreal::FIntProperty>(function, STR("Inventory"));

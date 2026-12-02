@@ -917,23 +917,27 @@ namespace
     {
         int count{};
         const void* row{};
+        Unreal::FProperty* storage{};
+        int index{-1};
     };
 
     bool inspect_owner(const Inventory& inventory, Unreal::UObject* save, const Guid& guid, Match& match)
     {
-        const auto inspect = [&](const void* row) {
+        const auto inspect = [&](const void* row, Unreal::FProperty* storage, int index = -1) {
             if (inventory.identity(row) != guid) return;
             ++match.count;
             match.row = row;
+            match.storage = storage;
+            match.index = index;
         };
         for (auto* property : {inventory.backpack, inventory.equipment})
         {
             Unreal::FScriptArrayHelper rows(property, property->ContainerPtrToValuePtr<void>(save));
             if (rows.Num() < 0 || rows.Num() > max_inventory) return false;
-            for (int index = 0; index < rows.Num(); ++index) inspect(rows.GetRawPtr(index));
+            for (int index = 0; index < rows.Num(); ++index) inspect(rows.GetRawPtr(index), property, index);
         }
-        inspect(inventory.armor->ContainerPtrToValuePtr<void>(save));
-        inspect(inventory.helmet->ContainerPtrToValuePtr<void>(save));
+        inspect(inventory.armor->ContainerPtrToValuePtr<void>(save), inventory.armor);
+        inspect(inventory.helmet->ContainerPtrToValuePtr<void>(save), inventory.helmet);
         return true;
     }
 
@@ -1418,23 +1422,38 @@ namespace silverfish::loot_escrow
         if (save == stock || inventory.klass(match.row) != type)
             return "native_drop_debit_unverified";
 
-        auto* target = backpack->ContainerPtrToValuePtr<void>(save);
-        Unreal::FScriptArrayHelper rows(backpack, target);
-        int index = 0;
-        while (index < rows.Num() && rows.GetRawPtr(index) != match.row) ++index;
-        if (index == rows.Num()) return "native_drop_debit_backpack_required";
-        auto before = copy_value(backpack, target);
-        auto after = before ? copy_value(backpack, before.get()) : Value{};
+        auto* storage = match.storage;
+        auto* target = storage->ContainerPtrToValuePtr<void>(save);
+        auto before = copy_value(storage, target);
+        auto after = before ? copy_value(storage, before.get()) : Value{};
         if (!after) return "native_drop_debit_snapshot";
-        Unreal::FScriptArrayHelper staged(backpack, after.get());
-        staged.RemoveValues(index, 1);
-        backpack->CopyCompleteValue(target, after.get());
+        if (storage == backpack)
+        {
+            Unreal::FScriptArrayHelper staged(backpack, after.get());
+            staged.RemoveValues(match.index, 1);
+        }
+        else
+        {
+            // An equipped slot keeps its index. Apply the owner's stock
+            // removal to the detached save with a default empty item row.
+            const auto empty = Value{inventory.row->AllocateAndInitializeValue(), DestroyValue{inventory.row}};
+            if (!empty || inventory.klass(empty.get()) || inventory.identity(empty.get()) != Guid{})
+                return "native_drop_debit_empty_slot_unavailable";
+            auto* slot = after.get();
+            if (storage == inventory.equipment)
+            {
+                Unreal::FScriptArrayHelper staged(inventory.equipment, after.get());
+                slot = staged.GetRawPtr(match.index);
+            }
+            inventory.row->CopyCompleteValue(slot, empty.get());
+        }
+        storage->CopyCompleteValue(target, after.get());
         Match remaining;
-        if (qualify(owner) && backpack->Identical(after.get(), target) &&
+        if (qualify(owner) && storage->Identical(after.get(), target) &&
             inspect_owner(inventory, save, guid, remaining) && !remaining.count) return {};
-        if (qualify(owner) && backpack->Identical(after.get(), target))
-            backpack->CopyCompleteValue(target, before.get());
-        return qualify(owner) && backpack->Identical(before.get(), target)
+        if (qualify(owner) && storage->Identical(after.get(), target))
+            storage->CopyCompleteValue(target, before.get());
+        return qualify(owner) && storage->Identical(before.get(), target)
             ? "native_drop_debit_rolled_back" : "mutation_unverified_native_drop_debit";
     }
 
