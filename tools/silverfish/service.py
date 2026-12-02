@@ -5869,9 +5869,11 @@ class Host:
                 if (self.native_requests.empty() and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge)
-                if (not self.stopping and self.native_requests.empty() and not self.resident_placed_pickups.pending
-                        and not self.resident_drops.pending and not buried_pending
+                if (not self.stopping and (self.native_requests.empty() or self.native_checkpoint_unsafe)
+                        and not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
+                    # A transport that already owns the checkpoint guard has to be
+                    # able to resume before requests can drain.
                     await self.service_resident_transport(bridge, transport)
                     if not self.stopping and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)

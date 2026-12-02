@@ -158,7 +158,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
                     party={}, resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
-                    native_requests=Mock(empty=Mock(return_value=True)),
+                    native_requests=Mock(empty=Mock(return_value=not unsafe)),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
                     control=SimpleNamespace(generation=SESSION), zone_epoch=EPOCH,
                     pickup_audio=Mock(), pickup_playback=SimpleNamespace(sync=AsyncMock()),
@@ -182,6 +182,11 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
 
                 await Host.run_resident_host(host, bridge, transport)
 
+                host.service_resident_transport.assert_awaited_once_with(bridge, transport)
+                if unsafe:
+                    host.service_authored_zone_requests.assert_not_awaited()
+                else:
+                    host.service_authored_zone_requests.assert_awaited_once_with(bridge, transport)
                 expected = [call.requests(bridge, transport)]
                 if advances:
                     expected.append(call.advance(host, bridge, transport))
