@@ -267,6 +267,7 @@ namespace silverfish::stock_door_fixture
             if constexpr (!dispatch) result = "stock_focus_matched";
             else
             {
+                std::optional<bool> latch_intent;
                 if constexpr (!host)
                 {
                     if (flag == "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF" &&
@@ -274,7 +275,8 @@ namespace silverfish::stock_door_fixture
                             STR("/Game/Assets/StaticMeshes/Doors/DoorLatch_BP.DoorLatch_BP_C"))
                     {
                         const auto power_seat = resident_power_seat(pawn);
-                        if (!silverfish::native_stock_power::capture_press(power_seat, knob).has_value())
+                        latch_intent = silverfish::native_stock_power::capture_press(power_seat, knob);
+                        if (!latch_intent)
                         {
                             restore.set(camera, saved);
                             pawn->ProcessEvent(trace, nullptr);
@@ -295,6 +297,9 @@ namespace silverfish::stock_door_fixture
                 result = (host || (resident_sequence == before + 1 && resident.count == 1 &&
                     resident.receipts[resident.first].focus.Get() == knob))
                     ? "stock_interact_pressed" : "door_fixture_exact_press_not_recorded";
+                if (latch_intent && result == "stock_interact_pressed" &&
+                    resident.receipts[resident.first].desired_power != latch_intent)
+                    result = "stock_power_fixture_latch_intent_missing_from_input_queue";
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
                 if constexpr (!host)
                     if (timing && result == "stock_interact_pressed") timing->sequence = resident_sequence;

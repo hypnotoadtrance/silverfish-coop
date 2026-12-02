@@ -1809,7 +1809,11 @@ async def prove_guest_power(shared, fixture, client, identity, *, label="power")
     press = await fixture.action(27, actor)
     assert press == b"stock_interact_pressed", press
     await await_stock_power(fixture, actor, updated, client)
-    runtime.write_json(shared / f"a-stock-{label}-pressed.json", {**identity, "actor": actor, "state": updated})
+    published = client.last_game.get(native_stock_switch.KEY, {}).get(actor)
+    host_state = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(actor)
+    runtime.write_json(shared / f"a-stock-{label}-pressed.json", {
+        **identity, "actor": actor, "state": updated, "native_guest_state": published, "host_state": host_state,
+    })
     await message(shared / f"b-stock-{label}-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
     await await_stock_power(fixture, actor, test["state"], client)
     assert fingerprint(client.bridge.process.profile) == initial
