@@ -620,13 +620,13 @@ namespace
             const auto listener = pawn->K2_GetActorLocation();
             if (std::hypot(point.X() - listener.X(), point.Y() - listener.Y()) > 2500)
                 return "dock_bottle_fixture_outside_listening_range";
-            constexpr auto spawn_sound = STR("/Script/Engine.GameplayStatics:SpawnSoundAtLocation");
+            constexpr auto play_sound = STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation");
             constexpr auto spawn_particle = STR("/Script/Niagara.NiagaraFunctionLibrary:SpawnSystemAtLocation");
             static const auto hook = Hooks::RegisterProcessEventPostCallback(
                 [](Iteration& call, U::UObject*, U::UFunction* function, void* args) {
                     if (!U::IsInGameThreadRaw() || !dock_bottle.world.Get() || !args ||
                         call.OriginalFunctionCallPrevented() || !function) return;
-                    const bool sound_call = function == find<U::UFunction>(spawn_sound);
+                    const bool sound_call = function == find<U::UFunction>(play_sound);
                     if (!sound_call && function != find<U::UFunction>(spawn_particle)) return;
                     const auto object_arg = [&](const U::TCHAR* field_name) {
                         auto* argument = field<U::FObjectProperty>(function, field_name);
@@ -634,7 +634,8 @@ namespace
                     };
                     auto* location = field<U::FStructProperty>(function, STR("Location"));
                     if (!location || location->GetSize() != sizeof(FixtureVector) ||
-                        object_arg(STR("WorldContextObject")) != dock_bottle.pawn.Get() || !live(object_arg(STR("ReturnValue")))) return;
+                        object_arg(STR("WorldContextObject")) != dock_bottle.pawn.Get() ||
+                        (!sound_call && !live(object_arg(STR("ReturnValue"))))) return;
                     FixtureVector point{};
                     std::memcpy(point.data(), location->ContainerPtrToValuePtr<void>(args), sizeof(point));
                     const auto& expected = dock_bottle.impact;

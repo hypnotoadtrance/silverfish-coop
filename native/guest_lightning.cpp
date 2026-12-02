@@ -829,7 +829,7 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
     const U::FWeakObjectPtr visual{media.particle ? asset(media.particle, system_class) : nullptr};
     const U::FWeakObjectPtr sound_asset{asset(media.sound, media.sound_class)};
     auto* falloff = media.falloff ? asset(media.falloff, STR("/Script/Engine.SoundAttenuation")) : nullptr;
-    if (seat.Get() != pawn || (media.prop_break && (!sound_asset.Get() || !falloff))) return {};
+    if (seat.Get() != pawn) return {};
     auto* world = pawn->GetWorld();
     if (media.kind == "charge" || media.kind == "blast")
     {
@@ -850,9 +850,26 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
     unsigned played{};
     if (media.prop_break)
     {
-        // A missing shatter sound must leave the cue retryable. Wait before
-        // spawning debris effects so a retry cannot play them twice.
-        if (!play_audio()) return {};
+        // Stock shatters are one-shots. Unlike a MetaSound, the SoundCue
+        // doesn't need an audio component or the Distance parameter.
+        auto* sound = sound_asset.Get();
+        auto* statics = silverfish::weather_reflection::find(STR("/Script/Engine.Default__GameplayStatics"));
+        silverfish::weather_reflection::Call play{
+            statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+        if (!sound || (media.particle && !visual.Get()) || volume <= 0 ||
+            !play.object(STR("WorldContextObject"), 0, object_class) ||
+            !play.object(STR("Sound"), 8, STR("/Script/Engine.SoundBase")) ||
+            !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_type) ||
+            !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+            !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float)) ||
+            !play.object(STR("AttenuationSettings"), 0x50, STR("/Script/Engine.SoundAttenuation"))) return {};
+        play.copy_at(0, static_cast<U::UObject*>(pawn));
+        play.copy_at(8, sound);
+        play.copy_at(0x10, point);
+        play.copy_at(0x40, static_cast<float>(volume));
+        play.copy_at(0x44, 1.f);
+        play.copy_at(0x50, falloff);
+        play.invoke(statics);
         played |= native_weapon_cues::Effect::audio;
         if (seat.Get() != pawn) return played;
     }
