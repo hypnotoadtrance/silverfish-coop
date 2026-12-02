@@ -2710,7 +2710,7 @@ namespace silverfish::native_guest_primary_input
     bool arm_spawned_defeat_fixture(U::AActor* target)
     {
         if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
-            !env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") ||
+            (!env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") && !env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF")) ||
             !current_resident_shooter() || !silverfish::campaign_npc::is_spawned_stock_npc(target) ||
             !silverfish::campaign_npc::is_actor_in_visible_world(
                 target, static_cast<U::UWorld*>(resident_shots.seat.world.Get())) ||
@@ -2830,7 +2830,8 @@ namespace silverfish::native_guest_primary_input
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const auto actor = native_guest_item::shared_contact_identity(target);
-            const bool marked = env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") &&
+            const bool marked = (env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") ||
+                env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF")) &&
                 actor.starts_with("npc:") && silverfish::campaign_npc::is_spawned_stock_npc(target);
             const bool destructible = jammer_proof && native_guest_item::is_authored_destructible_contact(target, world);
             const bool active_npc = (placed_enemy(target) || marked) && alive && alive->GetPropertyValueInContainer(target);

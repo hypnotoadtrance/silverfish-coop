@@ -10,6 +10,9 @@ namespace
     constexpr std::string_view stock_identity_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr auto stock_identity_npc_asset = STR("/Game/Classes/NPCs/NPC_LoneStalker.NPC_LoneStalker");
     constexpr auto stock_identity_npc_type = STR("/Game/Classes/NPCs/NPC_LoneStalker.NPC_LoneStalker_C");
+    constexpr std::string_view stock_flayer_map = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
+    constexpr auto stock_flayer_asset = STR("/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer");
+    constexpr auto stock_flayer_type = STR("/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer_C");
     constexpr auto stock_identity_marker_type = STR("/Script/Engine.TargetPoint");
     constexpr std::string_view stock_identity_prefix = "5346434F4F504241525445520000";
     constexpr double stock_identity_height = 262144.0;
@@ -34,6 +37,11 @@ namespace
     {
         static const bool allowed = zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF");
         return allowed;
+    }
+
+    bool stock_flayer_fixture(U::UWorld* world)
+    {
+        return enabled(L"SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF") && session::world_package(world) == stock_flayer_map;
     }
 
     unsigned stock_identity_number(std::string_view key)
@@ -76,7 +84,7 @@ namespace
     bool stock_identity_actor(U::AActor* actor, U::UWorld* world, int role)
     {
         return stock_actor(actor, world, role) && npc_identity::is_spawned_stock_npc(actor) &&
-            actor->GetClassPrivate()->GetPathName() == stock_identity_npc_type;
+            actor->GetClassPrivate()->GetPathName() == (stock_flayer_fixture(world) ? stock_flayer_type : stock_identity_npc_type);
     }
 
     std::optional<int> stock_identity_collision(U::UObject* component)
@@ -178,7 +186,9 @@ namespace
         cook_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
         auto* result = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
         CrateFixtureFloor floor;
-        if (!target || !capsule_type || !capsule || capsule->GetClassPrivate() != capsule_type || !result || !floor.qualified())
+        const bool flayer = stock_flayer_fixture(world);
+        if ((!flayer && !target) || !capsule_type || !capsule || capsule->GetClassPrivate() != capsule_type ||
+            !result || !floor.qualified())
             return positions;
         height.invoke(capsule);
         const auto half_height = result->GetPropertyValueInContainer(height.data.data());
@@ -186,7 +196,8 @@ namespace
 
         // Use the same authored outdoor campfire and local floor ray as Eat All.
         // Keep the cook approach positions available for the subsequent barter test.
-        const auto& point = target->center;
+        const auto origin = guest->K2_GetActorLocation();
+        const auto point = flayer ? FixtureVector{origin.X(), origin.Y(), origin.Z()} : target->center;
         constexpr std::array offsets{
             std::array{0., -240.}, std::array{-240., 0.}, std::array{0., 240.}, std::array{240., 0.},
             std::array{-205., -205.}, std::array{-205., 205.}, std::array{205., -205.}, std::array{205., 205.},
@@ -207,10 +218,12 @@ namespace
     std::string stock_identity_spawn(const Seat& seat, U::UWorld* world,
         StockIdentityWitness& witness = stock_identity_witness)
     {
-        auto* type = load_fixture_item_class(stock_identity_npc_type, stock_identity_npc_asset);
+        const bool flayer = stock_flayer_fixture(world);
+        auto* type = load_fixture_item_class(flayer ? stock_flayer_type : stock_identity_npc_type,
+            flayer ? stock_flayer_asset : stock_identity_npc_asset);
         if (!type || !type->IsChildOf(find<U::UClass>(STR("/Script/Engine.Character"))))
             return "stock_npc_identity_class_unavailable";
-        const auto roster = session::observe_host_roster(world, stock_identity_map, seat.controller.Get(),
+        const auto roster = session::observe_host_roster(world, session::world_package(world), seat.controller.Get(),
             U::Cast<U::AActor>(seat.pawn.Get()), 1);
         if (!roster.roster || roster.roster->guests.size() != 1 ||
             roster.roster->guests.front().state != session::RosterMemberState::ready)
@@ -259,7 +272,7 @@ namespace
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
         if (!stock_npc_identity_fixture_enabled() || !U::IsInGameThreadRaw() || !live(world) ||
-            session::world_package(world) != stock_identity_map)
+            (session::world_package(world) != stock_identity_map && !stock_flayer_fixture(world)))
             return "stock_npc_identity_wrong_scene";
         auto& witness = stock_identity_witness;
         if (witness.world.Get() != world)
@@ -289,7 +302,7 @@ namespace
 
         const std::string_view payload{request.pawn};
         if (const auto separator = payload.find('|'); separator != std::string_view::npos &&
-            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF"))
+            (stock_flayer_fixture(world) || enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF")))
         {
             const auto key = payload.substr(0, separator), verb = payload.substr(separator + 1);
             const auto number = stock_identity_number(key);
@@ -325,7 +338,7 @@ namespace
 
             if (request.action == 77 && role == Role::host && (verb == "health" || verb == "stage-host-survival"))
             {
-                const auto roster = session::observe_host_roster(world, stock_identity_map, seat.controller.Get(),
+                const auto roster = session::observe_host_roster(world, session::world_package(world), seat.controller.Get(),
                     U::Cast<U::AActor>(seat.pawn.Get()), 1);
                 auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
                 if (!roster.roster || roster.roster->guests.size() != 1 || !health ||

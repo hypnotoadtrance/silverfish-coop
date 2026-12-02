@@ -61,6 +61,7 @@ STOCK_BOARD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BOARD_PROOF"
 STOCK_COOKED_MEAL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_COOKED_MEAL_PROOF"
 STOCK_MERCHANT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MERCHANT_PROOF"
 STOCK_WORKBENCH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WORKBENCH_PROOF"
+STOCK_FLAYER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_SPAWNED_NPC_SHOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF"
@@ -1429,7 +1430,7 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     initial = package_save_fingerprint(engine)
     revision = checkpoint(engine)["revision"]
     weapon_guid = quick_slot_proof(shared)["host"]["guid"]
-    rounds = rounds_after_jammer(shared)
+    rounds = rounds_after_crossroads(shared)
     reserve_after = 9 - (8 - rounds)
     reserve_guid = uuid.uuid4().hex.upper()
     seeded = await fixture.action(22, quick_slot_arguments(host, character, pawn, reserve_guid))
@@ -2359,9 +2360,12 @@ async def prove_host_quick_slot(shared, fixture, engine, host, identity, charact
         "retried_snapshot_refusal": retry_operation})
 
 
-def rounds_after_jammer(shared):
-    path = shared / "b-stock-jammer-proof.json"
-    return runtime.read_json(path).get("rounds", 7) if path.is_file() else 7
+def rounds_after_crossroads(shared):
+    for name in ("b-stock-flayer-weapon-after.json", "b-stock-jammer-proof.json"):
+        path = shared / name
+        if path.is_file():
+            return runtime.read_json(path).get("rounds", 7)
+    return 7
 
 
 def quick_slot_proof(shared):
@@ -4701,7 +4705,7 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
     died = await stock_corpse_sample(fixture, action, key)
     living = before["state"]
     assert living["alive"] and living["capsule"] > 0 and not died["alive"] and living["actor"] == died["actor"], (before, died)
-    if not host and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+    if not host and identity["map"] == OBSERVATORY and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
         assert living["trader_box"] > 0, before
     runtime.write_json(shared / f"{prefix}-dead.json", {**identity, "key": key, "state": died})
     if host:
@@ -4727,15 +4731,16 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
 
 async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
-    rounds = (6, 5)
     case = "npc-ballistic"
     initial = fingerprint(client.bridge.process.profile)
     baseline = await message(shared / f"b-stock-{case}-baseline.json", match, timeout=12)
+    rounds = tuple(baseline["rounds"])
+    assert len(rounds) == 2 and rounds[0] == rounds[1] + 1 and rounds[1] >= 0, baseline
     if fatal:
         state = await stock_corpse_sample(fixture, 76, key)
         runtime.write_json(shared / "a-stock-npc-corpse-living.json", {**identity, "key": key, "state": state})
     guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
-    scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
+    scope = (identity["session"], identity["visit"], identity["scope"], identity["map"], identity["pawn"])
     relay = client.guest_personal_actions
     send = relay._send
     rejected = {}
@@ -4811,16 +4816,22 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
     runtime.write_json(shared / f"a-stock-{case}-replayed.json", {**identity, "key": key, "contact": receipt})
 
 
-async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *, fatal=False):
+async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *, fatal=False, weapon=None):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
-    rounds = (6, 5)
     case = "npc-ballistic"
-    checked = await message(shared / "b-stock-shot-contact-proof.json",
-                            lambda row: quick_slot_match(identity, row), timeout=5)
-    previous = checked["contact"]
-    _, guid, *_ = native_resident_combat.parse_body(native_resident_combat.CONTACT, previous["contact"], previous["sequence"])
+    if weapon is None:
+        checked = await message(shared / "b-stock-shot-contact-proof.json",
+                                lambda row: quick_slot_match(identity, row), timeout=5)
+        previous = checked["contact"]
+        _, guid, *_ = native_resident_combat.parse_body(
+            native_resident_combat.CONTACT, previous["contact"], previous["sequence"])
+        assert checked["rounds_after"] == 6
+        before_rounds = checked["rounds_after"]
+    else:
+        guid, before_rounds = weapon
+    assert before_rounds > 0
+    rounds = (before_rounds, before_rounds - 1)
     target = f"npc:{int(key[-4:], 16)}"
-    assert checked["rounds_after"] == 6
 
     async def health(verb="health"):
         raw = await fixture.action(77, f"{key}|{verb}")
@@ -4834,13 +4845,14 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *
         assert before == 2000
         state = await stock_corpse_sample(fixture, 77, key)
         runtime.write_json(shared / "b-stock-npc-corpse-living.json", {**identity, "key": key, "state": state})
-    runtime.write_json(shared / f"b-stock-{case}-baseline.json", {**identity, "key": key, "guid": guid})
+    runtime.write_json(shared / f"b-stock-{case}-baseline.json",
+                       {**identity, "key": key, "guid": guid, "rounds": rounds})
     fired = await message(shared / f"a-stock-{case}-fired.json", match, timeout=18)
 
     def applied():
         visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
         if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
-                identity["session"], identity["visit"], OBSERVATORY, pawn):
+                identity["session"], identity["visit"], identity["map"], pawn):
             return None
         shot = receipts.get(fired["shot"], (None, {}))[1].get(native_resident_combat.ShotInput.result_key)
         if not shot or shot["shot"] != f"{guid}|{rounds[0]}|{rounds[1]}":
@@ -4873,25 +4885,25 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None, *, ba
     _, shared_key, item_class, replica = observed
     assert (shared_key, item_class) == (key, ready["npc_class"]), observed
     runtime.write_json(shared / "a-stock-npc-identity-observed.json", {**identity, "key": key, "actor": replica})
-    if os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+    if identity["map"] == OBSERVATORY and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "a", prove_guest_npc_barter(shared, fixture, identity, key, barter_client),
-                           name="npc-barter", area=OBSERVATORY)
+                           name="npc-barter", area=identity["map"])
     if client is not None:
         from ._native_stock_door_live_fixture import run_optional
 
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=not buckshot),
-                           name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
+                           name="npc-ballistic", area=identity["map"], requires="shot-contact")
         if not buckshot:
             await run_optional(shared, identity, "a", prove_npc_corpse(shared, fixture, identity, key, host=False),
-                               name="npc-corpse", area=OBSERVATORY, requires="npc-ballistic")
+                               name="npc-corpse", area=identity["map"], requires="npc-ballistic")
         if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_guest
 
             await run_optional(shared, identity, "a", verify_guest(shared, fixture, client, identity, key),
-                               name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
+                               name="buckshot", area=identity["map"], requires="npc-ballistic", timeout=32)
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -4900,7 +4912,7 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None, *, ba
     })
 
 
-async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine, host=None, pawn=None):
+async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine, host=None, pawn=None, *, weapon=None):
     match = lambda row: quick_slot_match(identity, row)
     baseline = checkpoint(engine)["revision"]
     result = await await_npc_fixture(fixture, 75, "", "stock_npc_identity_waiting_roster",
@@ -4911,32 +4923,56 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
     runtime.write_json(shared / "b-stock-npc-identity-ready.json", ready)
     replica = await message(shared / "a-stock-npc-identity-observed.json", match, timeout=18)
     assert replica["key"] == key, replica
-    if os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
+    if identity["map"] == OBSERVATORY and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "b", prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engine),
-                           name="npc-barter", area=OBSERVATORY)
+                           name="npc-barter", area=identity["map"])
     if host is not None:
         from ._native_stock_door_live_fixture import run_optional
 
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
-        await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot),
-                           name="npc-ballistic", area=OBSERVATORY, requires="shot-contact")
+        await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot, weapon=weapon),
+                           name="npc-ballistic", area=identity["map"], requires="shot-contact")
         if not buckshot:
             await run_optional(shared, identity, "b", prove_npc_corpse(shared, fixture, identity, key, host=True),
-                               name="npc-corpse", area=OBSERVATORY, requires="npc-ballistic")
+                               name="npc-corpse", area=identity["map"], requires="npc-ballistic")
         if buckshot:
             from ._native_stock_buckshot_proof_fixture import verify_host
 
             await run_optional(shared, identity, "b",
                                verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint),
-                               name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
+                               name="buckshot", area=identity["map"], requires="npc-ballistic", timeout=32)
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
     await message(shared / "a-stock-npc-identity-proof.json", match, timeout=14)
     assert baseline == checkpoint(engine)["revision"]
     runtime.write_json(shared / "b-stock-npc-identity-proof.json", {**ready, "verified": True, "checkpoint_unchanged": True})
+
+
+async def prove_stock_flayer_defeat(shared, fixture, identity, *, client=None, engine=None, host=None,
+                                    pawn=None, checkpoint=None):
+    folder = shared / "crossroads-flayer"
+    folder.mkdir(exist_ok=True)
+    if client is not None:
+        await prove_guest_npc_identity(folder, fixture, identity, client)
+    else:
+        guid = quick_slot_proof(shared)["host"]["guid"]
+        before = rounds_after_crossroads(shared)
+        try:
+            await prove_host_npc_identity(folder, fixture, identity, checkpoint, engine, host, pawn, weapon=(guid, before))
+        finally:
+            visit = identity["session"], identity["visit"], CROSSROADS, identity["character"], pawn
+            rows = stock_reload_rows(await engine.bridge.capture_guest_inventory(*visit))
+            rounds = int(RELOAD_ROUNDS.search(rows[guid][2])[1])
+            runtime.write_json(shared / "b-stock-flayer-weapon-after.json", {**identity, "rounds": rounds})
+    tag = "b" if host is not None else "a"
+    for name in ("npc-ballistic", "npc-corpse"):
+        path = folder / f"{tag}-stock-{name}-outcome.json"
+        assert runtime.read_json(path)["verified"], path
+    spawn = runtime.read_json(folder / "b-stock-npc-identity-ready.json")
+    assert spawn["npc_class"] == "/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer_C", spawn
 
 
 async def stock_host_prop_fixture(fixture, action):
@@ -5920,6 +5956,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="guest-prop")
             await run_optional(shared, identity, "a", prove_guest_stock_ladder(shared, fixture, client, identity),
                                name="ladder", timeout=55)
+        if index == 1 and os.environ.get(STOCK_FLAYER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_stock_flayer_defeat(shared, fixture, identity, client=client),
+                               name="flayer-defeat", area=CROSSROADS, timeout=110)
     complete = await message(shared / COMPLETE, lambda row: row.get("session") == identity["session"], timeout=45)
     assert complete["legs"][-1]["arrival_visit"] == identity["visit"], complete
     combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
@@ -6606,7 +6647,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         quick_slot_departure = None
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             guid = seed["host"]["guid"]
-            rounds = rounds_after_jammer(shared) if index > 1 else 7
+            rounds = rounds_after_crossroads(shared) if index > 1 else 7
             try:
                 quick_slot_departure = await quick_slot_canonical(engine, host, character, pawn, guid, route.source, rounds)
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
@@ -6707,7 +6748,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             try:
                 guid = seed["host"]["guid"]
-                rounds = rounds_after_jammer(shared) if index > 1 else 7
+                rounds = rounds_after_crossroads(shared) if index > 1 else 7
                 payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
@@ -6817,6 +6858,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="guest-prop")
             await run_optional(shared, guest, "b", prove_host_stock_ladder(shared, fixture, engine, guest, pawn, checkpoint),
                                name="ladder", timeout=55)
+        if index == 1 and os.environ.get(STOCK_FLAYER_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_stock_flayer_defeat(
+                shared, fixture, guest, engine=engine, host=host, pawn=pawn, checkpoint=checkpoint),
+                name="flayer-defeat", area=CROSSROADS, timeout=110)
     runtime.write_json(shared / COMPLETE, {"pid": engine.pid, "session": session, "legs": legs,
                                          "verified": True, "character": character})
     combat_ready = os.environ.get(STOCK_RELOAD_FLAG) == "1" and quick_slot_proof(shared)
