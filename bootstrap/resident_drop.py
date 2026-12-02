@@ -16,8 +16,8 @@ from .resident_install import _GAME_BUILD
 
 
 _SHIPPING_SHA256 = "1d7a6642748f8682798828d649d0fd8b855b92608f30e7428d12bdc6a290a454"
-# UE4SS v4.0.0 plus the two object-index patches in native/patches.
-_OBJECT_INDEX_LOADER_SHA256 = "184f92158c86468bc6f346a319b5340f83ee0dd6401b42b3c24f8e67a646362c"
+# UE4SS v4.0.0 with the object-index and travel dispatch patches in native/patches.
+_OBJECT_INDEX_LOADER_SHA256 = "85fb3da0ec21a9090ef482c662dfd57cba2b68265c9f5d4e165d5efd3e7b60c9"
 _BINARIES = runtime.SHIPPING.parent
 _MODS = _BINARIES / "ue4ss" / "Mods"
 _EMBEDDED = _MODS / install_stage.MOD
@@ -86,8 +86,8 @@ _FULL_INSTALL = ("Use this ZIP for a first install or an update. It includes the
                  "ZIP replaces bundled UE4SS files, including UE4SS-settings.ini.")
 _OBJECT_INDEX_INSTALL = (
     "Use this ZIP for a first install or an update. It includes UE4SS v4.0.0\n"
-    "with the Silverfish Co-op object-index validation patch. Its MIT license\n"
-    "is included. Updating replaces the bundled loader and UE4SS-settings.ini."
+    "with the Silverfish Co-op object-index and travel dispatch patches. Its\n"
+    "MIT license is included. Updating replaces the bundled loader and UE4SS-settings.ini."
 )
 _PRIVATE_NATIVE = """Project Silverfish Co-op | Private native-only test {version}
 

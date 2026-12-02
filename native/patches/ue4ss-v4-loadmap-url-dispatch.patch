@@ -1,0 +1,37 @@
+--- a/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp
++++ b/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp
+@@ -9,4 +9,5 @@
+ #include <exception>
+ #include <cstdint>
++#include <type_traits>
+-
++
+ #include <polyhook2/Detour/x64Detour.hpp>
+@@ -61,4 +62,11 @@
+         using FCallbackVector = std::vector<std::shared_ptr<FCallbackDataType>>;
+         using FCallbackVectorImmutablePtr = std::shared_ptr<const FCallbackVector>;
++
++        // LoadMap's entry argument owns the URL for the lifetime of the detour.
++        // Borrow it internally. The engine call and each registered callback
++        // retain their existing by-value signature and independent copy.
++        template<typename Arg>
++        using TDispatchArg = std::conditional_t<DetourTarget == EDetourTarget::LoadMap && std::is_same_v<Arg, FURL>,
++                                               const Arg&, Arg>;
+-
++
+         // Pulls the metadata for the EDetourTarget value.
+@@ -369,5 +377,5 @@
+         // Postcondition:   1. All registered and valid callbacks are called with the provided args
+         //                  2. Semantics of TCallbackIterationDataImpl are respected, especially where it involves the final return value.
+-        InHookReturnType Invoke(InArgs... Args)
++        InHookReturnType Invoke(TDispatchArg<InArgs>... Args)
+         {
+             // Make the ICallbackIterationData that gets passed by reference to each callback
+@@ -414,5 +422,6 @@
+     UE_HOOK_PROTECTED:
+         // Invokes callbacks from the given snapshot, which the caller must retain through return value resolution.
+-        void InvokeCallbacks(const FCallbackVector& Callbacks, TCallbackIterationData<InHookReturnType>& IterationData, InArgs... Args)
++        void InvokeCallbacks(const FCallbackVector& Callbacks, TCallbackIterationData<InHookReturnType>& IterationData,
++                             TDispatchArg<InArgs>... Args)
+         {
+             // Single try/catch for the entire loop to minimize overhead (only enter try block once per invocation)
