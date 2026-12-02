@@ -3849,7 +3849,37 @@ async def prove_guest_board(shared, fixture, client, identity):
     assert client.wire_board is not None, "The host did not advertise stock board support to the guest"
     await message(shared / "b-stock-board-ready.json",
                   lambda row: quick_slot_match(identity, row), timeout=10)
-    menu, interaction = await open_stock_board(fixture, client, identity)
+    received, release = asyncio.Event(), asyncio.Event()
+    gameplay_action = client.gameplay_action
+
+    async def hold_catalogue(action, *arguments, **options):
+        result = await gameplay_action(action, *arguments, **options)
+        if action == native_board_contract.CATALOG and not received.is_set():
+            received.set()
+            await release.wait()
+        return result
+
+    client.gameplay_action = hold_catalogue
+    opening = asyncio.create_task(open_stock_board(fixture, client, identity))
+    try:
+        await asyncio.wait_for(received.wait(), 5)
+        initial = client.last_game["sequence"]
+
+        def updating():
+            snapshot = client.last_game
+            menu = snapshot.get(native_board_contract.MENU_KEY, {})
+            if menu.get("state") == "loading" and snapshot["sequence"] > initial:
+                return snapshot["sequence"]
+            return None
+
+        advanced = await wait_for(updating, "guest status while the stock board catalogue waits", timeout=2)
+        release.set()
+        menu, interaction = await opening
+    finally:
+        release.set()
+        opening.cancel()
+        await asyncio.gather(opening, return_exceptions=True)
+        client.gameplay_action = gameplay_action
     selected = (await fixture.action(50)).decode("utf-8")
     tag, quest, *_ = selected.split("\t")
     assert tag == "stock-board-accept-pressed" and native_board_contract.quest_id(quest), selected
@@ -3857,7 +3887,7 @@ async def prove_guest_board(shared, fixture, client, identity):
                             lambda row: quick_slot_match(identity, row) and row.get("quest") == quest, timeout=12)
     row = await verify_guest_quest_row(client, quest, receipt["journal_row"])
     evidence = {**identity, "verified": True, "quest": quest, "journal_row": row, "menu": menu,
-                "interaction": interaction, "selection": selected}
+                "interaction": interaction, "selection": selected, "status_during_catalogue_wait": [initial, advanced]}
     runtime.write_json(shared / "a-stock-board-selection.json", evidence)
 
     ready = await message(shared / "b-stock-board-objective.json",

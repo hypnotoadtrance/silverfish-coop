@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import time
 import unittest
@@ -12,6 +13,92 @@ from tools.silverfish import native_board_contract, native_rewards, native_turre
 
 
 class WireBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_catalogue_wait_allows_updates_and_reopening(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
+        scope = ("a" * 32, "b" * 32, area, pawn)
+        bridge = SimpleNamespace(input_namespace=uuid.uuid4(), native_wire_board_requests=Mock(), command=AsyncMock())
+        view = wire.WireBoardView(bridge, Mock())
+        self.addAsyncCleanup(view.close)
+        entered, cancelled = asyncio.Event(), asyncio.Event()
+        catalog = {native_board_contract.CATALOG_KEY: {"map": area, "pawn": "HostReplica",
+                                                       "board": board, "offers": [quest], "turnins": []}}
+
+        async def list_offers(_action, _operation, _target):
+            if not entered.is_set():
+                entered.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    cancelled.set()
+            return catalog
+
+        client = SimpleNamespace(host_session=scope[0], zone_epoch=scope[1], stock_interaction_scope=lambda: scope,
+                                 gameplay_action=AsyncMock(side_effect=list_offers))
+
+        def frame(sequence, state, opened):
+            return {"map": area, "pawns": {"local": {"name": pawn}}, native_board_contract.MENU_KEY: {
+                "map": area, "pawn": pawn, "board": board, "quest": "-", "state": state,
+                "sequence": sequence, "open": opened,
+            }}
+
+        async def open_board(sequence):
+            client.last_game = frame(sequence, "loading", sequence)
+            bridge.native_wire_board_requests.return_value = [(sequence, sequence, "stock-view", area, pawn, board, "-")]
+            await view.poll_guest(client, True)
+
+        await open_board(1)
+        await asyncio.wait_for(entered.wait(), 1)
+        bridge.native_wire_board_requests.return_value = []
+        await view.poll_guest(client, True)
+        bridge.command.assert_not_awaited()
+        self.assertFalse(view.mutation_pending(scope))
+        bridge.command.return_value = {**frame(2, "visible", 2), native_board_contract.MENU_REPLY: True}
+        await open_board(2)
+        await asyncio.wait_for(view.guest_job[2], 1)
+        self.assertTrue(cancelled.is_set())
+        bridge.command.assert_awaited_once_with(native_board_contract.MENU_OPEN, "2", area, pawn, quest, "-", timeout=3)
+        self.assertEqual(view.stock_open.identity, (f"{scope[0]}:{scope[1]}", area, pawn, board, 2))
+
+    async def test_guest_departure_waits_for_confirmed_board_turn_in_without_repainting(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
+        scope = ("a" * 32, "b" * 32, area, pawn)
+        pressed = (2, 1, "stock-turnin", area, pawn, board, quest)
+        bridge = SimpleNamespace(input_namespace=uuid.uuid4(), native_wire_board_requests=Mock(return_value=[pressed]),
+                                 command=AsyncMock())
+        view = wire.WireBoardView(bridge, Mock())
+        self.addAsyncCleanup(view.close)
+        view.stock_open = wire.StockMenu((f"{scope[0]}:{scope[1]}", area, pawn, board, 1), frozenset(), frozenset({quest}))
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def turn_in(_action, _operation, _target):
+            entered.set()
+            await release.wait()
+            return {"quest_id": quest, "step": -10}
+
+        snapshot = {"native_resident_guest_status": True, "map": area, "pawns": {"local": {"name": pawn}}}
+        client = SimpleNamespace(host_session=scope[0], zone_epoch=scope[1], stock_interaction_scope=lambda: scope,
+                                 last_game={**snapshot, native_board_contract.MENU_KEY: {
+                                     "map": area, "pawn": pawn, "board": board, "quest": quest,
+                                     "state": "redeeming", "sequence": 2, "open": 1}},
+                                 gameplay_action=AsyncMock(side_effect=turn_in))
+        await view.poll_guest(client, True)
+        await asyncio.wait_for(entered.wait(), 1)
+        client.last_game = snapshot
+        await view.poll_guest(client, True)
+        self.assertTrue(view.mutation_pending(scope))
+        leaving = asyncio.create_task(view.flush_mutation(scope))
+        await asyncio.sleep(0)
+        self.assertFalse(leaving.done())
+        release.set()
+        await asyncio.wait_for(leaving, 1)
+        self.assertFalse(view.mutation_pending(scope))
+        client.gameplay_action.assert_awaited_once()
+        self.assertEqual(client.gameplay_action.await_args.args[0::2],
+                         ("native-quest-turnin", native_board_contract.menu_target(scope[1], board, quest)))
+        bridge.command.assert_not_awaited()
+
     async def test_stock_photo_refusal_and_replay_are_scoped_to_the_loaded_visit(self):
         data = party.new_party()
         party.add_player(data, "host")

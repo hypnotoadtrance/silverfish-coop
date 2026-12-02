@@ -7537,6 +7537,9 @@ class Client:
             await self.stock_inventory_job[2]
         if self.shop_view:
             await self.shop_view.flush_mutation(self, scope)
+        if self.wire_board and scope and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+            await self.wire_board.poll_guest(self, active=True)
+            await self.wire_board.flush_mutation(scope)
         await self.guest_personal_actions.flush(self)
         if self.check_host_end() or self.stopping or not self.transport.game_access or not self.host_session or not self.zone_epoch:
             raise party.RuleError("native_session_leave_unavailable")
@@ -8496,7 +8499,8 @@ class Client:
         if (not offer or not visit or offer[0] != visit[1] or not self.transport.game_access
                 or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
                 or self.cooked_meals.pending or self.stock_inventory_job is not None
-                or self.shop_view and self.shop_view.mutation_pending(self, visit)):
+                or self.shop_view and self.shop_view.mutation_pending(self, visit)
+                or self.wire_board and self.wire_board.mutation_pending(visit)):
             self.departure_ready = None
             return
         self.departure_ready = offer
@@ -10218,7 +10222,8 @@ class Client:
             if pause_exit is not None:
                 cleanup.callback(pause_exit.close)
             for view in (self.guest_grants, self.guest_reputation, self.guest_quest_rewards, self.guest_wallet,
-                         self.guest_ui, self.sewer_view, self.resident_barter_view, self.shop_view, self.cooked_meals,
+                         self.guest_ui, self.sewer_view, self.resident_barter_view, self.shop_view, self.wire_board,
+                         self.cooked_meals,
                          self.resident_bags, self.guest_inventory_bootstrap, self.guest_personal_actions):
                 if view is not None:
                     cleanup.push_async_callback(view.close)
@@ -10369,13 +10374,17 @@ class Client:
                 self.last_game = await native_flashlight.project_peers(self.bridge, self.last_game, peer_beams, self.zone_epoch)
             await self.service_broker_input(active)
             if self.wire_board:
+                resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
                 epoch = f"{self.host_session}:{self.zone_epoch}" if self.host_session and self.zone_epoch else None
                 current = active and not self.stopping and epoch and time.monotonic() - self.gameplay_seen < 2
-                self.last_game = await self.wire_board.sync(
-                    self.last_game, epoch, current, self.gameplay_action, visit=self.zone_epoch,
-                )
+                if resident:
+                    await self.wire_board.poll_guest(self, current)
+                else:
+                    self.last_game = await self.wire_board.sync(
+                        self.last_game, epoch, current, self.gameplay_action, visit=self.zone_epoch,
+                    )
                 notes_pending = any(record.journal_note for record in self.guest_personal_actions.pending)
-                if current and self.last_game.get("native_resident_guest_status") and not notes_pending:
+                if current and resident and not notes_pending:
                     await self.stock_quest_journal.refresh(self)
             if self.dialogue_view:
                 current = active and not self.stopping and self.host_session and self.zone_epoch and time.monotonic() - self.gameplay_seen < 2

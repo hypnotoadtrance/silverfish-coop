@@ -1,5 +1,6 @@
 """Route stock board presses through the authenticated contract service."""
 
+import asyncio
 from dataclasses import dataclass
 import time
 import uuid
@@ -127,13 +128,30 @@ class WireBoardView:
         self.opened = None
         self.stock_open = None
         self.pending = None
+        self.guest_job = None
+        self.reading_catalog = False
 
     async def sync(self, snapshot, epoch, active, action, *, visit=None):
+        event = self._take_request(snapshot, epoch, active)
+        if event is None:
+            return snapshot
+        return await self._handle(snapshot, epoch, event, action, visit=visit)
+
+    @staticmethod
+    def _matches(snapshot, event):
+        sequence, opened, kind, area, pawn, board, quest = event
+        menu = "native_wire_board_stock" if kind.startswith("stock-") else "native_wire_board"
+        shown = snapshot.get(menu, {})
+        return ((area, pawn) == (snapshot.get("map"), snapshot.get("pawns", {}).get("local", {}).get("name"))
+                and tuple(shown.get(name) for name in ("map", "pawn", "board", "quest", "state", "sequence", "open"))
+                == (area, pawn, board, quest, WAITING[kind], sequence, opened))
+
+    def _take_request(self, snapshot, epoch, active):
         events = self.bridge.native_wire_board_requests()
         now = time.monotonic()
         if not epoch:
             self.opened = self.stock_open = self.pending = None
-            return snapshot
+            return None
         if events:
             self.pending = (epoch, now, events[-1])
         if self.pending and (self.pending[0] != epoch or now - self.pending[1] > 2):
@@ -141,32 +159,77 @@ class WireBoardView:
         if not active:
             self.opened = self.stock_open = None
         if not self.pending:
-            return snapshot
+            return None
+        event = self.pending[2]
         pawn = snapshot.get("pawns", {}).get("local", {}).get("name")
-        sequence, opened, kind, area, actor, board, quest = self.pending[2]
+        sequence, opened, kind, area, actor, board, quest = event
         if not active:
             # The guest can reach a board before fresh party state arrives for the visit.
             if kind != "stock-view" or (area, actor) != (snapshot.get("map"), pawn):
                 self.pending = None
-            return snapshot
+            return None
         stock_menu = kind.startswith("stock-")
-        shown = snapshot.get("native_wire_board_stock" if stock_menu else "native_wire_board", {})
         expected_quest = (quest == "-" and opened == sequence if kind == "stock-view" else
                           native_board_contract.quest_id(quest) if stock_menu else quest in QUESTS.get(area, ()))
         board_matches = native_board_contract.board_matches_map(board, area) if stock_menu else board == BOARDS.get(area)
-        if (sequence <= self.latest or area != snapshot.get("map") or actor != pawn or not board_matches
-                or not expected_quest
-                or tuple(shown.get(name) for name in ("map", "pawn", "board", "quest", "state", "sequence", "open"))
-                != (area, actor, board, quest, WAITING[kind], sequence, opened)):
-            return snapshot
+        if sequence <= self.latest or not board_matches or not expected_quest or not self._matches(snapshot, event):
+            return None
         self.pending = None
         self.latest = sequence
+        return event
+
+    async def close(self):
+        if self.guest_job is not None:
+            task = self.guest_job[2]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.guest_job = None
+
+    def mutation_pending(self, scope):
+        return (self.guest_job is not None and self.guest_job[0] == scope
+                and self.guest_job[1][2] in ("stock-start", "stock-turnin", "start", "turnin")
+                and not self.guest_job[2].done())
+
+    async def flush_mutation(self, scope):
+        if self.mutation_pending(scope):
+            await asyncio.shield(self.guest_job[2])
+
+    async def poll_guest(self, client, active):
+        """Keep host catalogue and quest requests off the resident guest loop."""
+        scope = client.stock_interaction_scope()
+        if self.guest_job is not None:
+            previous, event, task = self.guest_job
+            if task.done():
+                await task
+                self.guest_job = None
+            elif self.reading_catalog and (scope != previous or not self._matches(client.last_game, event)):
+                await self.close()
+            else:
+                return
+        epoch = f"{client.host_session}:{client.zone_epoch}" if client.host_session and client.zone_epoch else None
+        snapshot = client.last_game
+        event = self._take_request(snapshot, epoch, active and scope is not None)
+        if event is None:
+            return
+
+        def current():
+            return client.stock_interaction_scope() == scope and self._matches(client.last_game, event)
+
+        if scope and current():
+            task = asyncio.create_task(self._handle(snapshot, epoch, event, client.gameplay_action,
+                                                    visit=scope[1], current=current))
+            self.guest_job = scope, event, task
+
+    async def _handle(self, snapshot, epoch, event, action, *, visit=None, current=None):
+        sequence, opened, kind, area, pawn, board, quest = event
+        if current is not None and not current():
+            return snapshot
         operation = uuid.uuid5(self.bridge.input_namespace, f"{epoch}:{pawn}:wire-board:{sequence}").hex
         if kind == "stock-view":
-            return await self._open_stock_menu(snapshot, epoch, area, pawn, board, sequence, operation, action)
-        if stock_menu:
+            return await self._open_stock_menu(snapshot, epoch, area, pawn, board, sequence, operation, action, current)
+        if kind.startswith("stock-"):
             return await self._stock_menu(snapshot, epoch, area, pawn, board, quest, kind, sequence, opened,
-                                          operation, action, visit=epoch if visit is None else visit)
+                                          operation, action, visit=epoch if visit is None else visit, current=current)
         identity = (epoch, area, pawn, board, quest, opened)
         try:
             state = await self._perform(identity, kind, sequence, operation, action)
@@ -176,6 +239,8 @@ class WireBoardView:
             state = "unavailable"
             self.control.event("native_wire_board_interaction_rejected", sequence=sequence, operation_id=operation,
                                kind=kind, reason=str(error), board=board, quest=quest)
+        if current is not None and not current():
+            return snapshot
         try:
             rendered = await self.bridge.command("native-wire-board-render", str(sequence), area, pawn, state, timeout=2)
             report = rendered.get("native_wire_board", {})
@@ -189,10 +254,16 @@ class WireBoardView:
             self.control.event("native_wire_board_render_rejected", operation_id=operation, reason=str(error))
         return snapshot
 
-    async def _open_stock_menu(self, snapshot, epoch, area, pawn, board, sequence, operation, action):
+    async def _open_stock_menu(self, snapshot, epoch, area, pawn, board, sequence, operation, action, current):
         self.opened = self.stock_open = None
         try:
-            catalog = (await action(native_board_contract.CATALOG, operation, board))[native_board_contract.CATALOG_KEY]
+            self.reading_catalog = True
+            try:
+                catalog = (await action(native_board_contract.CATALOG, operation, board))[native_board_contract.CATALOG_KEY]
+            finally:
+                self.reading_catalog = False
+            if current is not None and not current():
+                return snapshot
             if (catalog.get("map"), catalog.get("board")) != (area, board) or not catalog.get("pawn"):
                 raise RuntimeError("The host board catalog did not identify the requested board")
             offers, turnins = catalog["offers"], catalog["turnins"]
@@ -218,7 +289,7 @@ class WireBoardView:
             return snapshot
 
     async def _stock_menu(self, snapshot, epoch, area, pawn, board, quest, kind, sequence, opened,
-                          operation, action, *, visit):
+                          operation, action, *, visit, current):
         starting = kind == "stock-start"
         menu = self.stock_open
         projected = opened < sequence and menu and menu.identity == (epoch, area, pawn, board, opened)
@@ -250,6 +321,8 @@ class WireBoardView:
             state = "unavailable"
             self.control.event("native_wire_board_interaction_rejected", sequence=sequence, operation_id=operation,
                                kind=kind, reason=str(error), board=board, quest=quest)
+        if current is not None and not current():
+            return snapshot
         try:
             reply = await self.bridge.command(native_board_contract.MENU_RESULT, str(sequence), area, pawn, quest, state, timeout=2)
             return snapshot if reply.get(native_board_contract.MENU_REPLY) else reply
