@@ -301,7 +301,7 @@ namespace
 
         const bool stage = request.action == (host ? 88u : 89u);
         const bool cleanup = request.action == 92;
-        if (!stage && !cleanup && request.action != (host ? 91u : 90u))
+        if (!stage && !cleanup && request.action != 91u && !(request.action == 90u && !host))
             return "stock_melee_fixture_action_unavailable";
         const bool player = !player_target.empty();
         auto* toolbox = player ? nullptr : find<U::AActor>(melee_fixture_target);
@@ -499,6 +499,15 @@ namespace
             }
             return std::format("stock-melee-guest-staged\t{}\t{}", melee_fixture_guid_text, label);
         }
+        if (request.action == 91)
+        {
+            const auto velocity = player ? std::nullopt : stock_melee_velocity(mesh);
+            if (!witness.tapped || !velocity) return "stock_melee_fixture_guest_motion_unavailable";
+            return std::format("stock-melee-guest-motion\t{}\t{}\t{:.8f}\t{:.8f}", melee_fixture_guid_text, label,
+                std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]),
+                std::hypot((*center)[0] - witness.prop_origin[0], (*center)[1] - witness.prop_origin[1],
+                           (*center)[2] - witness.prop_origin[2]));
+        }
         if (witness.tapped || witness.changed_aim || !held_matches())
             return "stock_melee_fixture_guest_tap_unavailable";
         auto* camera = object_field(pawn, STR("Camera"));
@@ -551,6 +560,7 @@ namespace
             restore_aim();
             return "stock_melee_fixture_stock_start_not_bound";
         }
+        witness.prop_origin = *center;
         witness.tapped = true;
         if (!melee_fixture::present_local_input(pawn, weapon, false, melee_fixture_guid_text))
             return "stock_melee_fixture_stock_release_unverified";

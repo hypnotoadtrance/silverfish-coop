@@ -2049,12 +2049,12 @@ namespace
             STR("/Script/CoreUObject.Vector"));
         if (actor.empty() || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        if (!player && !destructible && !resident_shots.contact &&
-            silverfish::campaign_npc::is_authored_stock_character_npc(target))
+        if (!player && !destructible && !resident_shots.contact)
         {
+            auto* character = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
             auto* role = field<U::FByteProperty>(target, STR("Role"));
             auto* health = field<U::FDoubleProperty>(target, STR("Health"));
-            if (role && role->GetPropertyValueInContainer(target) == 1 && health)
+            if (character && target->IsA(character) && role && role->GetPropertyValueInContainer(target) == 1 && health)
             {
                 const auto before = health->GetPropertyValueInContainer(target);
                 if (std::isfinite(before) && before > 0. && before <= maximum_contact_health)

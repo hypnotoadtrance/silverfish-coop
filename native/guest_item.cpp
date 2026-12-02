@@ -1917,24 +1917,40 @@ namespace
             hit->CopyCompleteValue(original, result);
     }
 
-    void settle_reported_npc_defeat(Unreal::UObject* target, Unreal::UObject* pawn, Unreal::FDoubleProperty* health,
+    bool settle_reported_npc_defeat(Unreal::UObject* target, Unreal::UObject* pawn, Unreal::FDoubleProperty* health,
         double surviving_health)
     {
-        if (!live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true) ||
-            object(target, STR("LastDamagedMe")) != pawn) return;
-        auto* die = find<Unreal::UFunction>(
+        if (!live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true)) return false;
+        auto* base = find<Unreal::UFunction>(
             STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:Die"));
-        if (!die || target->GetFunctionByNameInChain(die->GetFName()) != die ||
+        auto* character = base ? Unreal::Cast<Unreal::UClass>(base->GetOuterPrivate()) : nullptr;
+        auto* credit = field<Unreal::FObjectProperty>(target, STR("LastDamagedMe"));
+        auto* killer_class = credit ? credit->GetPropertyClass().Get() : nullptr;
+        auto* die = character && target->IsA(character) ? target->GetFunctionByNameInChain(base->GetFName()) : nullptr;
+        if (!health || !killer_class || !pawn->IsA(killer_class) || !die ||
             die->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || die->GetNumParms() != 0 ||
-            die->GetParmsSize() != 0 || die->GetReturnProperty()) return;
+            die->GetParmsSize() != 0 || die->GetReturnProperty()) return false;
+        auto* inherited = static_cast<Unreal::UStruct*>(die);
+        while (inherited && inherited != base) inherited = inherited->GetSuperStruct();
+        if (!inherited) return false;
 
-        // Die resolves the credited kill and schedules the stock loot and witness effects.
+        // The admitted shooter reported a verified local defeat. The host's pose
+        // and resistances can differ, so the host's damage roll can leave it alive.
+        // Die owns the credited kill, stock loot and witness effects.
         const Unreal::FWeakObjectPtr lifetime{target};
+        const Unreal::FWeakObjectPtr previous_killer{object(target, STR("LastDamagedMe"))};
+        credit->SetObjectPropertyValue(credit->ContainerPtrToValuePtr<void>(target), pawn);
         health->SetPropertyValueInContainer(target, 0.0);
         target->ProcessEvent(die, nullptr);
-        if (auto* remaining = lifetime.Get(); live(remaining) && boolean(remaining, STR("Alive"), true) &&
-            health->GetPropertyValueInContainer(remaining) == 0.0)
+        auto* remaining = lifetime.Get();
+        if (!live(remaining) || boolean(remaining, STR("Alive"), false)) return true;
+        if (health->GetPropertyValueInContainer(remaining) == 0.0)
+        {
             health->SetPropertyValueInContainer(remaining, surviving_health);
+            if (object(remaining, STR("LastDamagedMe")) == pawn)
+                credit->SetObjectPropertyValue(credit->ContainerPtrToValuePtr<void>(remaining), previous_killer.Get());
+        }
+        return false;
     }
 
     std::string_view apply_resident_contact(const Context& context, Unreal::UClass* projectile, std::string_view identity,
@@ -2006,7 +2022,10 @@ namespace
         arguments.initialize(call.hit);
         auto* data = arguments.data.data();
         if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
+        {
+            if (guest_defeat && settle_reported_npc_defeat(target, context.pawn, health, before)) return "defeated";
             return "native_weapon_contact_component";
+        }
         if (!bone.empty()) enrich_resident_projectile_bone(target, call.hit, data, bone);
         auto* channels = call.damage->ContainerPtrToValuePtr<void>(data);
         // The stock projectile sets every non-ballistic channel to zero.
@@ -2032,9 +2051,9 @@ namespace
         double after = health->GetPropertyValueInContainer(player ? owner : remaining);
         if (!std::isfinite(after) || !std::isfinite(call.total->GetPropertyValueInContainer(data)))
             return "mutation_unverified_guest_weapon_contact";
-        if (guest_defeat && after > 0.0 && after < before)
+        if (guest_defeat && after > 0.0)
         {
-            settle_reported_npc_defeat(remaining, context.pawn, health, after);
+            if (settle_reported_npc_defeat(remaining, context.pawn, health, after)) return "defeated";
             remaining = lifetime.Get();
             if (!live(remaining)) return "defeated";
             after = health->GetPropertyValueInContainer(remaining);

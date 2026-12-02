@@ -4493,10 +4493,12 @@ async def prove_host_npc_barter(shared, fixture, identity, key, checkpoint, engi
     })
 
 
-async def prove_guest_npc_ballistic(shared, fixture, client, identity, key):
+async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
+    case = "npc-defeat" if fatal else "npc-ballistic"
+    rounds = (5, 4) if fatal else (6, 5)
     initial = fingerprint(client.bridge.process.profile)
-    baseline = await message(shared / "b-stock-npc-ballistic-baseline.json", match, timeout=12)
+    baseline = await message(shared / f"b-stock-{case}-baseline.json", match, timeout=12)
     guid, target = baseline["guid"], f"npc:{int(key[-4:], 16)}"
     scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
     relay = client.guest_personal_actions
@@ -4507,7 +4509,7 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key):
         retry = await send(worker, record)
         if retry or worker is not client or record.scope != scope or relay.current_scope(worker) != scope:
             return retry
-        if isinstance(record, native_resident_combat.ShotInput) and record.body == f"{guid}|6|5":
+        if isinstance(record, native_resident_combat.ShotInput) and record.body == f"{guid}|{rounds[0]}|{rounds[1]}":
             firing = record.sequence
         elif isinstance(record, native_resident_combat.ContactInput):
             firing, item, actor, *_ = native_resident_combat.parse_body(record.action, record.body, record.sequence)
@@ -4524,36 +4526,45 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key):
         return retry
 
     with patch.object(relay, "_send", observe_send):
+        if fatal:
+            assert await fixture.action(76, f"{key}|stage-local-defeat") == b"stock-npc-identity-local-health-staged"
         stock = await fixture.action(76, f"{key}|fire|{guid}")
         fields = stock.decode("ascii").split("\t")
-        assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == ["6", "5"], stock
+        assert len(fields) == 5 and fields[:2] == ["stock-npc-identity-shot", target] and fields[3:] == list(map(str, rounds)), stock
         sequence = int(fields[2])
-        runtime.write_json(shared / "a-stock-npc-ballistic-fired.json", {**identity, "key": key, "shot": sequence})
+        runtime.write_json(shared / f"a-stock-{case}-fired.json", {**identity, "key": key, "shot": sequence})
 
         def outcome():
             if refusal := rejected.get(sequence):
                 evidence = {**identity, "key": key, "shot": sequence, "guid": guid, "target": target, **refusal}
-                runtime.write_json(shared / "a-stock-npc-ballistic-rejected.json", evidence)
+                runtime.write_json(shared / f"a-stock-{case}-rejected.json", evidence)
                 raise AssertionError(("Stock spawned NPC shot or contact terminally rejected", evidence))
             try:
-                row = runtime.read_json(shared / "b-stock-npc-ballistic-applied.json")
+                row = runtime.read_json(shared / f"b-stock-{case}-applied.json")
             except (FileNotFoundError, PermissionError):
                 return None
             return row["contact"] if match(row) else None
 
         receipt = await wait_for(outcome, "the host result for the exact spawned NPC shot", timeout=17)
-    firing, item, actor, *_ = native_resident_combat.parse_body(
+    details = native_resident_combat.parse_body(
         native_resident_combat.CONTACT, receipt["contact"], receipt["sequence"])
-    assert (firing, item, actor, receipt["effect"]) == (sequence, guid, target, "damaged"), receipt
+    assert details[:3] == (sequence, guid, target), receipt
+    assert receipt["effect"] == ("defeated" if fatal else "damaged"), receipt
+    if fatal:
+        assert len(details) == 7, details
+        before, after = map(float, details[6].split(","))
+        assert before == 1 and after <= 0, details
     requested = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['contact']}"
     replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], requested)
     assert replay[native_resident_combat.ContactInput.result_key] == receipt, replay
     assert fingerprint(client.bridge.process.profile) == initial
-    runtime.write_json(shared / "a-stock-npc-ballistic-replayed.json", {**identity, "key": key, "contact": receipt})
+    runtime.write_json(shared / f"a-stock-{case}-replayed.json", {**identity, "key": key, "contact": receipt})
 
 
-async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key):
+async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, *, fatal=False):
     match = lambda row: quick_slot_match(identity, row) and row["key"] == key
+    case = "npc-defeat" if fatal else "npc-ballistic"
+    rounds = (5, 4) if fatal else (6, 5)
     checked = await message(shared / "b-stock-shot-contact-proof.json",
                             lambda row: quick_slot_match(identity, row), timeout=5)
     previous = checked["contact"]
@@ -4561,16 +4572,18 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key):
     target = f"npc:{int(key[-4:], 16)}"
     assert checked["rounds_after"] == 6
 
-    async def health():
-        raw = await fixture.action(77, f"{key}|health")
+    async def health(verb="health"):
+        raw = await fixture.action(77, f"{key}|{verb}")
         fields = raw.decode("ascii").split("\t")
         assert len(fields) == 4 and fields[:2] == ["stock-npc-identity-health", target] and fields[3] in {"0", "1"}, raw
         return float(fields[2]), fields[3] == "1"
 
-    before, credited = await health()
-    assert math.isfinite(before) and before > 0 and not credited
-    runtime.write_json(shared / "b-stock-npc-ballistic-baseline.json", {**identity, "key": key, "guid": guid})
-    fired = await message(shared / "a-stock-npc-ballistic-fired.json", match, timeout=18)
+    before, credited = await health("stage-host-survival" if fatal else "health")
+    assert math.isfinite(before) and before > 0 and credited == fatal
+    if fatal:
+        assert before == 2000
+    runtime.write_json(shared / f"b-stock-{case}-baseline.json", {**identity, "key": key, "guid": guid})
+    fired = await message(shared / f"a-stock-{case}-fired.json", match, timeout=18)
 
     def applied():
         visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
@@ -4578,7 +4591,7 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key):
                 identity["session"], identity["visit"], OBSERVATORY, pawn):
             return None
         shot = receipts.get(fired["shot"], (None, {}))[1].get(native_resident_combat.ShotInput.result_key)
-        if not shot or shot["shot"] != f"{guid}|6|5":
+        if not shot or shot["shot"] != f"{guid}|{rounds[0]}|{rounds[1]}":
             return None
         for _, result in receipts.values():
             contact = result.get(native_resident_combat.ContactInput.result_key)
@@ -4588,13 +4601,15 @@ async def prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key):
 
     receipt = await wait_for(applied, "the settled contact on the same spawned NPC", timeout=14)
     after, credited = await health()
-    assert 0 < after < before and credited and receipt["effect"] == "damaged", (before, after, credited, receipt)
-    runtime.write_json(shared / "b-stock-npc-ballistic-applied.json", {**identity, "key": key, "contact": receipt})
-    repeated = await message(shared / "a-stock-npc-ballistic-replayed.json", match, timeout=14)
+    assert credited and (after <= 0 if fatal else 0 < after < before), (before, after, credited, receipt)
+    assert receipt["effect"] == ("defeated" if fatal else "damaged"), receipt
+    runtime.write_json(shared / f"b-stock-{case}-applied.json", {**identity, "key": key, "contact": receipt})
+    repeated = await message(shared / f"a-stock-{case}-replayed.json", match, timeout=14)
     assert repeated["contact"] == receipt and await health() == (after, True), repeated
-    runtime.write_json(shared / "b-stock-npc-ballistic-proof.json", {
+    runtime.write_json(shared / f"b-stock-{case}-proof.json", {
         **identity, "verified": True, "key": key, "target": target, "shot": fired["shot"], "contact": receipt,
-        "health_before": before, "health_after": after, "guest_credit": True, "rounds_before": 6, "rounds_after": 5,
+        "health_before": before, "health_after": after, "guest_credit": True,
+        "rounds_before": rounds[0], "rounds_after": rounds[1],
     })
 
 
@@ -4621,6 +4636,9 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None):
 
             await run_optional(shared, identity, "a", verify_guest(shared, fixture, client, identity, key),
                                name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
+        else:
+            await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=True),
+                               name="npc-defeat", area=OBSERVATORY, requires="npc-ballistic")
     await message(shared / "b-stock-npc-identity-retired.json", match, timeout=14)
     retired = await await_npc_fixture(fixture, 78, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
@@ -4656,6 +4674,9 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
             await run_optional(shared, identity, "b",
                                verify_host(shared, fixture, host, engine, identity, pawn, key, checkpoint),
                                name="buckshot", area=OBSERVATORY, requires="npc-ballistic", timeout=32)
+        else:
+            await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=True),
+                               name="npc-defeat", area=OBSERVATORY, requires="npc-ballistic")
     retired = await await_npc_fixture(fixture, 77, key, "stock_npc_identity_waiting_retirement")
     assert retired == ["stock-npc-identity-retired", key], retired
     runtime.write_json(shared / "b-stock-npc-identity-retired.json", ready)
@@ -5741,6 +5762,21 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
     initial = fingerprint(client.bridge.process.profile)
     prepared = await message(shared / "b-stock-melee-staged.json", match, timeout=10)
     guid, target = prepared["guid"], prepared["target"]
+    relay = client.guest_personal_actions
+    send = relay._send
+    local_motion = {}
+
+    async def observe_send(worker, record):
+        if (worker is client and isinstance(record, native_resident_combat.MeleeContactInput)
+                and record.body.startswith(f"{guid}|") and not local_motion):
+            row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 5)
+            assert row[:2] == [guid, target], row
+            speed, displacement = map(float, row[2:])
+            local_motion.update(speed=speed, displacement=displacement)
+        return await send(worker, record)
+
+    observer = patch.object(relay, "_send", observe_send)
+    observer.start()
     failure = None
     try:
         staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
@@ -5769,6 +5805,7 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
                                                and event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
         assert contact["event"] == "native_melee_contact_relayed", contact
+        assert local_motion and max(local_motion.values()) > 2, local_motion
         runtime.write_json(shared / "a-stock-melee-contact.json",
                            {**identity, "operation_id": contact["operation_id"], "sequence": contact["sequence"]})
         applied = await message(shared / "b-stock-melee-applied.json", match, timeout=22)
@@ -5778,11 +5815,14 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
         replay = await client.gameplay_action(native_resident_combat.MELEE, proof["operation_id"], requested)
         assert replay[native_resident_combat.MeleeContactInput.result_key] == proof, replay
         assert fingerprint(client.bridge.process.profile) == initial
-        runtime.write_json(shared / "a-stock-melee-replayed.json", {**identity, "verified": True, "contact": proof})
+        runtime.write_json(shared / "a-stock-melee-replayed.json", {
+            **identity, "verified": True, "contact": proof, "local_motion_before_relay": local_motion,
+        })
     except BaseException as error:
         failure = error
         raise
     finally:
+        observer.stop()
         await _stock_melee_cleanup(fixture, "local", guid, failure)
     runtime.write_json(shared / "a-stock-melee-cleaned.json", {**identity, "guid": guid})
 

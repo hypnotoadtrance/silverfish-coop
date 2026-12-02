@@ -227,11 +227,11 @@ namespace
             }
             if (!number || witness.key != key || witness.retirement_requested ||
                 !stock_identity_actor(actor, world, role == Role::host ? 3 : 1) ||
-                npc_identity::resolve_resident_npc(world, key) != actor ||
-                silverfish::native_guest_item::shared_contact_identity(actor) != contact ||
-                !bool_field(actor, STR("Alive"), true)) return "stock_npc_identity_shot_target_unavailable";
+                (npc_identity::resolve_resident_npc(world, key) != actor &&
+                 npc_identity::resolve_resident_corpse(world, number) != actor))
+                return "stock_npc_identity_shot_target_unavailable";
 
-            if (request.action == 77 && role == Role::host && verb == "health")
+            if (request.action == 77 && role == Role::host && (verb == "health" || verb == "stage-host-survival"))
             {
                 const auto roster = session::observe_host_roster(world, stock_identity_map, seat.controller.Get(),
                     U::Cast<U::AActor>(seat.pawn.Get()), 1);
@@ -239,10 +239,22 @@ namespace
                 if (!roster.roster || roster.roster->guests.size() != 1 || !health ||
                     roster.roster->guests.front().state != session::RosterMemberState::ready)
                     return "stock_npc_identity_shot_health_unavailable";
+                if (verb == "stage-host-survival" && bool_field(actor, STR("Alive"), true))
+                    health->SetPropertyValueInContainer(actor, 2000.);
                 const auto value = health->GetPropertyValueInContainer(actor);
-                if (!std::isfinite(value) || value <= 0.) return "stock_npc_identity_shot_health_unavailable";
+                if (!std::isfinite(value)) return "stock_npc_identity_shot_health_unavailable";
                 const auto credit = object_field(actor, STR("LastDamagedMe")) == roster.roster->guests.front().pawn;
                 return std::format("stock-npc-identity-health\t{}\t{:.8f}\t{}", contact, value, credit ? 1 : 0);
+            }
+            if (silverfish::native_guest_item::shared_contact_identity(actor) != contact ||
+                !bool_field(actor, STR("Alive"), true)) return "stock_npc_identity_shot_target_unavailable";
+            if (request.action == 76 && role == Role::client && verb == "stage-local-defeat")
+            {
+                auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+                if (!health || health->GetPropertyValueInContainer(actor) <= 1.)
+                    return "stock_npc_identity_guest_health_unavailable";
+                health->SetPropertyValueInContainer(actor, 1.);
+                return "stock-npc-identity-local-health-staged";
             }
             if (request.action == 76 && role == Role::client && verb.starts_with("fire|"))
             {
@@ -282,7 +294,7 @@ namespace
             {
                 if (!stock_identity_actor(actor, world, 3) ||
                     (npc_identity::resolve_resident_npc(world, request.pawn) != actor &&
-                     (!stock_buckshot_fixture_enabled() || npc_identity::resolve_resident_corpse(world, number) != actor)))
+                     npc_identity::resolve_resident_corpse(world, number) != actor))
                     return "stock_npc_identity_host_binding_lost";
                 witness.retirement_requested = true;
                 actor->K2_DestroyActor();

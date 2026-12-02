@@ -361,6 +361,7 @@ namespace
     bool placed_destructible(U::UObject* candidate, U::UWorld* world);
     bool placed_physics_prop(U::UObject* candidate, U::UWorld* world);
     bool physics_prop_target(U::UObject* candidate);
+    void apply_prop_impulse(U::UObject* target, U::UObject* component, const Vector& position, const Vector& force);
 
     std::optional<TraceProof> local_pawn_contact(U::UObject* weapon, U::UObject* pawn, const SweepHit& hit,
         const Vector& origin, const Vector& end, const Vector& direction, float width)
@@ -413,7 +414,8 @@ namespace
     std::optional<TraceProof> stock_trace(U::UObject* pipe, U::UObject* pawn, U::UObject* enemy,
                                           std::string_view* refusal = nullptr, TraceDiagnostic* diagnostic = nullptr,
                                           double reach = sweep_range, float sweep_width = sweep_radius,
-                                          bool local_contact = false, bool runtime_props = false)
+                                          bool local_contact = false, bool runtime_props = false,
+                                          TraceBuffer* local_prop_hit = nullptr)
     {
         const auto reject = [&](std::string_view reason) -> std::optional<TraceProof> {
             if (refusal) *refusal = reason;
@@ -467,18 +469,21 @@ namespace
         {
             const auto* row = line_hit->ContainerPtrToValuePtr<void>(data);
             if (diagnostic) diagnostic->component = hit.component->GetPropertyValueInContainer(row).Get();
-            const auto impact = read_vector(hit.impact, row, impact_vector_path);
-            if (!impact || !hit.blocking->GetPropertyValueInContainer(row) || !hit.contact_component(row, reach))
+            const bool initial_overlap = local_contact && hit.penetrating->GetPropertyValueInContainer(row);
+            const auto impact = initial_overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
+            if (!impact || !hit.blocking->GetPropertyValueInContainer(row) ||
+                (!initial_overlap && !hit.contact_component(row, reach)))
                 return reject("line_contact");
             // Stock clips the sphere's sweep at this surface. The sphere contacts below
             // still have to belong to the exact target, even when the ray hits a wall.
             contact = *impact;
         }
-        if (std::hypot(contact[0] - (*origin)[0], contact[1] - (*origin)[1], contact[2] - (*origin)[2]) <= sweep_width)
-            return reject("line_too_near");
+        const bool near_surface = std::hypot(contact[0] - (*origin)[0],
+            contact[1] - (*origin)[1], contact[2] - (*origin)[2]) <= sweep_width;
+        if (near_surface && !local_contact) return reject("line_too_near");
 
         TraceBuffer area;
-        const auto end = ahead(contact, *direction, -sweep_width);
+        const auto end = near_surface ? *origin : ahead(contact, *direction, -sweep_width);
         const auto accept_local = [&](TraceProof proof) -> std::optional<TraceProof> {
             if (refusal) *refusal = "ready";
             if (diagnostic) diagnostic->reason = "ready";
@@ -525,8 +530,17 @@ namespace
                     (prop_mesh && (runtime_reference || placed_physics_prop(target, world)))))
                 {
                     const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
-                    if (impact) return accept_local(TraceProof{*origin, *direction, *impact, component,
-                        hit.bone->GetPropertyValueInContainer(row), runtime_reference});
+                    if (impact)
+                    {
+                        if (local_prop_hit && prop_mesh)
+                        {
+                            local_prop_hit->initialize(hit_entry);
+                            hit_entry->CopyCompleteValue(hit_entry->ContainerPtrToValuePtr<void>(
+                                local_prop_hit->values.data()), row);
+                        }
+                        return accept_local(TraceProof{*origin, *direction, *impact, component,
+                            hit.bone->GetPropertyValueInContainer(row), runtime_reference});
+                    }
                 }
                 continue;
             }
@@ -803,6 +817,7 @@ namespace
     using DamageChannels = std::array<double, damage_channels.size()>;
 
     using GuestMeleeContact = melee::MeleeContact;
+    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact);
     static_assert(std::tuple_size_v<decltype(GuestMeleeContact::damage)> == damage_channels.size());
 
     constexpr std::string_view player_identity_prefix = "player:";
@@ -1580,13 +1595,21 @@ namespace
         attack.pipe = weapon;
         attack.animation = animation;
         attack.contact = frame.Node();
+        TraceBuffer prop_hit;
         auto selected = stock_attack(attack, frame.Locals()) ?
-            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius, local, resident) : std::nullopt;
+            stock_trace(weapon, pawn, nullptr, &status, nullptr, attack.range, attack.radius,
+                local, resident, resident ? &prop_hit : nullptr) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
+        U::FWeakObjectPtr hit_actor, hit_body;
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
+            if (prop_hit.count)
+            {
+                hit_actor = receiver;
+                hit_body = selected->first;
+            }
             identity = selected->runtime_reference ? std::format("runtime:{}", selected->runtime_reference)
                                                    : melee::player_contact_identity(receiver);
             if (identity.empty()) identity = silverfish::native_guest_item::shared_contact_identity(receiver);
@@ -1602,7 +1625,18 @@ namespace
             {
                 if (resident_contacts.current() && resident_contacts.pending.size() < 32 &&
                     resident_contact_sequence < max_resident_contact_sequence)
-                    resident_contacts.pending.push_back({++resident_contact_sequence, std::string{resident_guid}, std::move(*contact)});
+                {
+                    resident_contacts.pending.push_back({++resident_contact_sequence, std::string{resident_guid}, *contact});
+                    // Predict only the local presentation of the same reported body.
+                    // The host still applies the stock damage and shares the result.
+                    if (auto* body = hit_body.Get(); body && hit_actor.Get() && prop_hit.count)
+                    {
+                        auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
+                        const auto force = ahead(Vector{}, contact->direction, contact->knockback);
+                        apply_prop_impulse(hit_actor.Get(), body, selected->impact, force);
+                        reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
+                    }
+                }
             }
             else
             {
@@ -2362,24 +2396,21 @@ namespace
         return "reported_contact_component_trace_miss";
     }
 
-    void reported_prop_impulse(U::UObject* target, const void* hit, const Vector& force)
+    void apply_prop_impulse(U::UObject* target, U::UObject* component, const Vector& position, const Vector& force)
     {
-        const SweepHit fields;
-        auto* component = fields.bound() ? fields.component->GetPropertyValueInContainer(hit).Get() : nullptr;
         if (!live(component) || component->GetOuterPrivate() != target || object(target, STR("PropMesh")) != component)
             return;
-        const auto position = read_vector(fields.impact, hit, impact_vector_path);
         auto* call = find<U::UFunction>(STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"));
         auto* impulse = parameter<U::FStructProperty>(call, STR("Impulse"));
         auto* location = parameter<U::FStructProperty>(call, STR("Location"));
         auto* bone = parameter<U::FNameProperty>(call, STR("BoneName"));
-        if (!position || !call || !call->HasAnyFunctionFlags(U::FUNC_Native) || call->GetNumParms() != 3 ||
+        if (!call || !call->HasAnyFunctionFlags(U::FUNC_Native) || call->GetNumParms() != 3 ||
             call->GetReturnProperty() || call->GetParmsSize() > sizeof(TraceBuffer::values) ||
             !vector_field(impulse) || !vector_field(location) || !bone) return;
         TraceBuffer arguments;
         auto* data = arguments.values.data();
         std::memcpy(impulse->ContainerPtrToValuePtr<void>(data), force.data(), sizeof(Vector));
-        std::memcpy(location->ContainerPtrToValuePtr<void>(data), position->data(), sizeof(Vector));
+        std::memcpy(location->ContainerPtrToValuePtr<void>(data), position.data(), sizeof(Vector));
         bone->SetPropertyValueInContainer(data, U::FName{});
         component->ProcessEvent(call, data);
     }
@@ -2517,7 +2548,13 @@ namespace
         if (lifetime.Get() != target) return {"reported_contact_target"};
         target->ProcessEvent(call, storage);
         auto* remaining = lifetime.Get();
-        if (prop && live(remaining)) reported_prop_impulse(remaining, impact, impulse);
+        if (prop && live(remaining))
+        {
+            const SweepHit fields;
+            const auto point = read_vector(fields.impact, impact, impact_vector_path);
+            if (point && fields.component)
+                apply_prop_impulse(remaining, fields.component->GetPropertyValueInContainer(impact).Get(), *point, impulse);
+        }
         const auto after = live(remaining) ? std::max(0.0, target_health(remaining, player)) : 0.0;
         return {"reported_contact_applied", before, after, player || destructible || prop ?
             std::max(0.0, before - after) : total->GetPropertyValueInContainer(storage),
