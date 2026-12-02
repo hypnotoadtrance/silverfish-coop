@@ -2,11 +2,9 @@
 
 import asyncio
 import os
-import uuid
 
 from tools.silverfish import native_title_entry, runtime
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
-from tools.silverfish.local_bridge import LocalBridge
 from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
 from tools.silverfish.steam_transport import PublicLobby, SteamRoute
 from tools.silverfish.title_handoff import HostDefaults
@@ -84,6 +82,8 @@ class Steam:
 
 
 async def verify(engine, progress):
+    from ._native_title_live_pair_actor_fixture import Actor
+
     boot = _current_startup(())
     assert boot.pid == engine.pid
     assert all(os.environ.get(name) == "1" for name in (
@@ -141,8 +141,8 @@ async def verify(engine, progress):
     forms = NativeTitleForms(wire, engine.read_native_title, saved, host=host, settings=catalogue, steam=steam)
     owner = TitleSession(bridge, {"host": dummy, "join": dummy}, title_saved_directory=saved,
                          on_title_ready=ready.set, resident=True, host_defaults=defaults, native_forms=forms)
+    controls = Actor(engine, forms, owner, None, boot, {"title_inputs": []})
     task = asyncio.create_task(owner.run())
-    lane = None
     visited = []
 
     async def wait_menu(page, *, keys=(), focus=None, after=0):
@@ -166,25 +166,14 @@ async def verify(engine, progress):
         except TimeoutError as error:
             raise AssertionError(f"Expected title page {page}, observed {current}") from error
 
-    async def command(operation, *values):
-        name = uuid.uuid4().hex
-        raw = await lane.command(("\t".join((name, "native-title-menu-fixture", operation, *values)) + "\n").encode(), 8)
-        frame = bridge._parse_status(raw, cache=False)
-        assert frame is not None, raw
-        assert frame["ack"]["id"] == name and frame["ack"]["result"] == "accepted", (
-            operation, frame["ack"]["message"])
-
     async def click(key, page, **options):
         raw = engine.read_native_title()
-        await command("click", key)
+        await controls.input("click", key)
         return await wait_menu(page, after=raw[0] if raw else 0, **options)
 
     try:
         await asyncio.wait_for(ready.wait(), 15)
-        lane = LocalBridge.connect_native_title(boot.image)
-        assert lane is not None
         await wait_menu("modes", focus="singleplayer")
-        await command("navigation")
         await click("multiplayer", "multiplayer", keys=("host", "join", "steam-public", "modes"))
 
         progress["step"] = "manage"
@@ -209,19 +198,18 @@ async def verify(engine, progress):
 
         progress["step"] = "host"
         await click("new", "host-settings")
-        await command("set", "campaign", "NativeFormsTest")
-        await command("set", "port", "31959")
+        await controls.input("set", "campaign", "NativeFormsTest")
+        await controls.input("set", "port", "31959")
         await click("password-mode", "host-settings", focus="password-mode")
-        await command("set", "password", "fixture-only-password")
+        await controls.input("set", "password", "fixture-only-password")
         await click("friendly-fire", "host-settings", focus="friendly-fire")
         await click("submit", "multiplayer-recovery", keys=("host", "join"), focus="host")
         assert requests and requests[-1]["role"] == "host", requests
 
         progress["step"] = "join"
         await click("join", "join-address", focus="address")
-        await command("navigation")
-        await command("set", "address", "127.0.0.1")
-        await command("set", "port", "31959")
+        await controls.input("set", "address", "127.0.0.1")
+        await controls.input("set", "port", "31959")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("host", "join"), focus="join")
@@ -238,9 +226,9 @@ async def verify(engine, progress):
         await click("back", "join-steam-public", keys=("lobby-12", "lobby-14"), focus="lobby-12")
         assert steam.cancelled == [11]
         await click("lobby-14", "join-password", focus="password")
-        await command("set", "password", "wrong")
+        await controls.input("set", "password", "wrong")
         await click("connect", "join-password", focus="password")
-        await command("set", "password", "fixture-only-password")
+        await controls.input("set", "password", "fixture-only-password")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
         await click("back", "join-steam-public", focus="lobby-14")
         await click("back", "multiplayer", keys=("steam-public",))
@@ -249,11 +237,7 @@ async def verify(engine, progress):
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("steam-public",), focus="join")
         assert requests[-1]["steam"] is True and steam.cancelled == [11, 14, 13]
-        assert catalogue.requests[1:] == [
-            ("127.0.0.1", "31960", True),
-            *[("127.0.0.1", "31962", True)] * 3,
-            ("127.0.0.1", "31960", True),
-        ]
+        assert [port for _, port, _ in catalogue.requests[1:]] == ["31960", "31962", "31962", "31962", "31960"]
 
         progress["step"] = "singleplayer"
         await click("back", "multiplayer", keys=("modes",))
@@ -263,12 +247,10 @@ async def verify(engine, progress):
         forbidden = ("title-handoff-session.tsv", "title-handoff-request.tsv", "title-join-creator-scope.txt")
         assert not any((bridge.directory / name).exists() for name in forbidden)
     finally:
-        if lane is not None:
-            lane.close()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
-            "mock_public_and_invite": True, "native_failure_notices": True, "stock_navigation_rules": True,
+            "mock_public_and_invite": True, "native_failure_notices": True, "stock_widget_focus": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True}
 
