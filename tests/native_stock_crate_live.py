@@ -83,10 +83,14 @@ async def run_optional(shared, identity, side, run, *, name="crate", area=OBSERV
     await run_stock_optional(shared, identity, side, run, name=name, area=area)
 
 
+def samples_guest_ticks(area):
+    return area in (OBSERVATORY, CROSSROADS) and os.environ.get(FRAME_SAMPLE_FLAG) == "1"
+
+
 @asynccontextmanager
 async def sample_guest_ticks(fixture, area):
     sample = {}
-    if area not in (OBSERVATORY, CROSSROADS) or os.environ.get(FRAME_SAMPLE_FLAG) != "1":
+    if not samples_guest_ticks(area):
         yield sample
         return
 
@@ -473,7 +477,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
 
     interaction = await wait_for(operation_complete, "the same stock crate operation on the guest worker")
     assert interaction["native_loot_roll"] == roll
-    if os.environ.get(FRAME_SAMPLE_FLAG) == "1":
+    if samples_guest_ticks(area):
         timing = sample.get("engine_tick")
         assert timing and timing["max_crate_roll_us"] > 0 and timing["max_crate_receipt_us"] > 0, sample
         phase = sample.get("crate_open")
