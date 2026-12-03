@@ -1088,6 +1088,35 @@ namespace
         }
     };
 
+    struct MagazineMass
+    {
+        Unreal::FDoubleProperty *stored{}, *held{};
+        double previous{}, previous_held{}, next{};
+
+        void bind(const Inventory& inventory, Unreal::UObject* receiver, double change)
+        {
+            auto* weight = field<Unreal::FDoubleProperty>(inventory.type->GetStruct().Get(), weight_name);
+            if (!weight) return;
+            previous = weight->GetPropertyValueInContainer(inventory.item);
+            next = previous + change;
+            if (!std::isfinite(previous) || previous < 0 || !std::isfinite(next) || next < 0) return;
+            stored = weight;
+            held = field<Unreal::FDoubleProperty>(receiver, STR("Weight"));
+            if (held) previous_held = held->GetPropertyValueInContainer(receiver);
+        }
+
+        bool apply(const Inventory& inventory, Unreal::UObject* receiver, bool rollback) const
+        {
+            if (!stored) return true;
+            const auto mass = rollback ? previous : next;
+            const auto held_mass = rollback ? previous_held : next;
+            stored->SetPropertyValueInContainer(inventory.item, mass);
+            if (held) held->SetPropertyValueInContainer(receiver, held_mass);
+            return stored->GetPropertyValueInContainer(inventory.item) == mass &&
+                (!held || held->GetPropertyValueInContainer(receiver) == held_mass);
+        }
+    };
+
     int equip(const Lua& lua, const Context& context, const Inventory& inventory)
     {
         const bool camera = context.weapon == find<Unreal::UClass>(camera_path);
@@ -6019,12 +6048,19 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
         inventory.ammo->GetPropertyValueInContainer(inventory.item) != before)
         return {false, "native_weapon_shot_magazine_changed"};
 
-    // Mirror only the stock ammo write. The guest ran the firing graph and
-    // spent this round locally. A receiver created later loads the new count.
+    MagazineMass mass;
+    const auto* round = resident_direct_round(projectile);
+    AmmoStackSchema ammunition;
+    if (round && ammunition.read(find<Unreal::UClass>(round->item), inventory))
+        mass.bind(inventory, receiver, -ammunition.unit_weight);
+
+    // The guest already fired. Keep the detached inventory's loaded weight
+    // and round count together without running a second firing graph.
     const auto commit = [&](int value) {
         if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
         inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
-        return (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
+        return mass.apply(inventory, receiver, value == before) &&
+            (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
             inventory.ammo->GetPropertyValueInContainer(inventory.item) == value;
     };
     if (commit(after))
@@ -6360,8 +6396,16 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
         }
     }
 
+    MagazineMass mass;
+    AmmoStackSchema replacement_ammo;
+    if (!switched || replacement_ammo.read(find<Unreal::UClass>(selected->item), inventory))
+    {
+        const auto loaded_weight = (switched ? replacement_ammo : stack_schema).unit_weight * reload.rounds_after;
+        mass.bind(inventory, receiver, loaded_weight - stack_schema.unit_weight * old_loaded);
+    }
+
     const auto commit = [&](const void* backpack, int value, const void* item, const void* live_round,
-                            const profiles::StockAmmo* expected) {
+                            const profiles::StockAmmo* expected, bool rollback) {
         if (item)
         {
             type->CopyCompleteValue(type->ContainerPtrToValuePtr<void>(inventory.item), type->ContainerPtrToValuePtr<void>(item));
@@ -6376,15 +6420,15 @@ std::string_view silverfish::native_guest_item::apply_detached_reload(Unreal::UO
         inventory.ammo->SetPropertyValueInContainer(inventory.item, value);
         if (rounds) rounds->SetPropertyValueInContainer(receiver, value);
         int births{};
-        return inventory.backpack->Identical(bag, backpack) &&
+        return mass.apply(inventory, receiver, rollback) && inventory.backpack->Identical(bag, backpack) &&
             inventory.ammo->GetPropertyValueInContainer(inventory.item) == value &&
             (!rounds || rounds->GetPropertyValueInContainer(receiver) == value) &&
             (!item || (resident_saved_projectile(context, inventory, births) == find<Unreal::UClass>(expected->projectile) &&
                 (!receiver || (resident_projectile(receiver) == find<Unreal::UClass>(expected->projectile) &&
                                mounted_payload_matches(receiver, inventory)))));
     };
-    if (commit(staged.get(), reload.rounds_after, new_item.get(), new_round, selected)) return "applied";
-    return commit(previous.get(), old_loaded, old_item.get(), old_round.get(), round) ? "native_weapon_reload_rolled_back"
+    if (commit(staged.get(), reload.rounds_after, new_item.get(), new_round, selected, false)) return "applied";
+    return commit(previous.get(), old_loaded, old_item.get(), old_round.get(), round, true) ? "native_weapon_reload_rolled_back"
                                                                                    : "mutation_unverified_guest_weapon_reload";
 }
 
