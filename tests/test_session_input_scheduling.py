@@ -29,6 +29,44 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         return client
 
+    async def test_join_mounted_map_keeps_admission_until_registry_confirms_package(self):
+        area = "/CommunityPack/Maps/Shelter"
+        changes = (
+            (("unavailable", "world"), True, False),
+            (("missing",), False, False),
+            (("world",), False, True),
+        )
+        for statuses, joined, disconnected in changes:
+            with self.subTest(statuses=statuses, disconnected=disconnected):
+                client = self.guest(AsyncMock())
+                client.invite.update(guest_id="peer", credential="secret", game_build="build")
+                client.transport.runtime_id = None
+                client.transport.game_access = True
+                client.transport.disconnect = AsyncMock()
+                client.dynamic_maps = True
+                replies = iter(statuses)
+
+                async def probe(*args, **kwargs):
+                    if disconnected:
+                        client.transport.game_access = False
+                    return {"ack": {"message": f"map-package:{next(replies)}"}}
+
+                client.bridge.command = AsyncMock(side_effect=probe)
+                admission = {"accepted": True, "session_id": "a" * 32, "zone_epoch": "b" * 32,
+                             "character_id": "guest", "zone": area}
+                with patch.object(service, "open_admission", AsyncMock(return_value=admission)):
+                    if joined:
+                        self.assertEqual(await client.connect(), admission)
+                        self.assertIn(area, client.allowed_maps)
+                        self.assertEqual(client.expected_zone, area)
+                        client.transport.disconnect.assert_not_awaited()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "map is unavailable"):
+                            await client.connect()
+                        self.assertNotIn(area, client.allowed_maps)
+                        client.transport.disconnect.assert_awaited_once()
+                self.assertEqual(client.bridge.command.await_count, len(statuses))
+
     async def test_guest_worker_failure_does_not_interrupt_session_or_leave_cleanup(self):
         client = self.guest(AsyncMock())
         client.bridge = runtime.Bridge(Path("unused"), None)

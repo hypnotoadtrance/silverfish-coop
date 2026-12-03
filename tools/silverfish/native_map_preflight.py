@@ -27,23 +27,17 @@ def parse_stock_reply(raw: str, request: tuple[str, ...]) -> dict:
     return {"ack": {"id": request[0], "message": f"map-package:{fields[4]}"}}
 
 
-async def _probe(bridge, package: str, *, skip_if_busy: bool = False) -> bool | None:
+async def _probe(bridge, package: str) -> bool | None:
     if not valid_campaign_package(package):
         return False
     try:
-        options = {"skip_if_busy": True} if skip_if_busy else {}
-        frame = await bridge.command("native-map-package", package, "register", timeout=3, **options)
+        frame = await bridge.command("native-map-package", package, "register", timeout=3, skip_if_busy=True)
     except (OSError, RuntimeError, ValueError):
         return None
     verdict = frame.get("ack", {}).get("message")
     if verdict in ("map-package:world", "map-package:missing"):
         return verdict == "map-package:world"
     return None
-
-
-async def register(bridge, package: str) -> bool:
-    """Resolve the canonical World asset locally before enabling the stock route."""
-    return await _probe(bridge, package) is True
 
 
 async def wait_for_package(bridge, package: str, *, source_current=None, service_source=None) -> bool | None:
@@ -53,7 +47,7 @@ async def wait_for_package(bridge, package: str, *, source_current=None, service
     while loop.time() < deadline and (source_current is None or source_current()):
         try:
             async with asyncio.timeout_at(deadline):
-                verdict = await _probe(bridge, package, skip_if_busy=True)
+                verdict = await _probe(bridge, package)
         except TimeoutError:
             return None
         if verdict is not None:

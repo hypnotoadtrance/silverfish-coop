@@ -6745,7 +6745,8 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                                  runtime_listener=runtime_listener, **game_options)
                 bridge = Bridge(bridge_directory, process)
             ready = await bridge.wait_for(lambda state: state["state"] == "ready")
-            if dynamic_entry and not resident_native and not await native_map_preflight.register(bridge, entry_map):
+            if (dynamic_entry and not resident_native
+                    and await native_map_preflight.wait_for_package(bridge, entry_map) is not True):
                 raise ValueError(f"The save's map package is unavailable: {entry_map}")
             if save_scope:
                 if embedded is None:
@@ -7312,7 +7313,9 @@ class Client:
             await self.transport.disconnect()
             raise RuntimeError("Host did not return a valid zone")
         if destination not in self.allowed_maps:
-            if not self.dynamic_maps or not await native_map_preflight.register(self.bridge, destination):
+            installed = self.dynamic_maps and await native_map_preflight.wait_for_package(
+                self.bridge, destination, source_current=lambda: self.transport.game_access)
+            if installed is not True or not self.transport.game_access:
                 await self.transport.disconnect()
                 raise RuntimeError(f"The host's map is unavailable on this guest: {destination}")
             self.allowed_maps |= {destination}

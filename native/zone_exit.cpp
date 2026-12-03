@@ -699,7 +699,23 @@ namespace
 
         const auto* metadata = result->ContainerPtrToValuePtr<void>(storage.data());
         const auto& resolved_package = *found_package->ContainerPtrToValuePtr<Unreal::FName>(metadata);
-        if (resolved_package.IsNone()) return "missing";
+        if (resolved_package.IsNone())
+        {
+            // A miss during the initial asset scan is inconclusive. Keep the
+            // query nonblocking so the host can still serve its current level.
+            auto* scan = find<Unreal::UFunction>(STR("/Script/AssetRegistry.AssetRegistry:IsLoadingAssets"));
+            auto* loading = scan ? Unreal::CastField<Unreal::FBoolProperty>(scan->GetReturnProperty()) : nullptr;
+            if (loading && scan->HasAnyFunctionFlags(Unreal::FUNC_Native) &&
+                !scan->HasAnyFunctionFlags(Unreal::FUNC_Net | Unreal::FUNC_Static) &&
+                scan->GetNumParms() == 1 && scan->GetParmsSize() == 1 &&
+                loading->GetOffset_Internal() == 0 && loading->GetSize() == 1)
+            {
+                std::uint8_t pending{};
+                registry->ProcessEvent(scan, &pending);
+                if (loading->GetPropertyValueInContainer(&pending)) return "registry-loading";
+            }
+            return "missing";
+        }
         const auto& resolved_asset = *found_asset->ContainerPtrToValuePtr<Unreal::FName>(metadata);
         if (resolved_package.ToString() != package || resolved_asset.ToString() != asset_name) return "missing";
         const auto& asset_class = *found_class->ContainerPtrToValuePtr<Unreal::FTopLevelAssetPath>(metadata);
