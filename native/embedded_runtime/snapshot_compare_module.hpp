@@ -19,9 +19,11 @@ namespace silverfish::snapshot_compare
         decltype(&PyDict_Size) dict_size{};
         decltype(&PyDict_Next) dict_next{};
         decltype(&PyDict_New) dict_new{};
+        decltype(&PyDict_Copy) dict_copy{};
         decltype(&PyDict_GetItemWithError) dict_get{};
         decltype(&PyDict_SetItem) dict_set{};
         decltype(&PyList_New) list_new{};
+        decltype(&PyList_GetSlice) list_slice{};
         decltype(&PyList_Append) list_append{};
         decltype(&PyList_Sort) list_sort{};
         decltype(&PySet_New) set_new{};
@@ -57,9 +59,11 @@ namespace silverfish::snapshot_compare
             return slot != nullptr;
         };
         return load(api.dict_size, "PyDict_Size") && load(api.dict_next, "PyDict_Next") &&
-            load(api.dict_new, "PyDict_New") && load(api.dict_get, "PyDict_GetItemWithError") &&
+            load(api.dict_new, "PyDict_New") && load(api.dict_copy, "PyDict_Copy") &&
+            load(api.dict_get, "PyDict_GetItemWithError") &&
             load(api.dict_set, "PyDict_SetItem") && load(api.list_new, "PyList_New") &&
-            load(api.list_append, "PyList_Append") && load(api.list_sort, "PyList_Sort") &&
+            load(api.list_slice, "PyList_GetSlice") && load(api.list_append, "PyList_Append") &&
+            load(api.list_sort, "PyList_Sort") &&
             load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
             load(api.text_length, "PyUnicode_GetLength") && load(api.text_bytes, "PyUnicode_AsUTF8AndSize") &&
@@ -177,10 +181,16 @@ namespace silverfish::snapshot_compare
     };
     using Owned = std::unique_ptr<PyObject, Release>;
 
+    inline bool wire_scalar(PyObject* value, PyObject* none) noexcept
+    {
+        const auto* type = Py_TYPE(value);
+        return type == api.string || type == api.integer || type == api.floating || type == api.boolean || value == none;
+    }
+
     inline PyObject* copy_wire_value(PyObject* value, PyObject* none, unsigned depth, bool& supported) noexcept
     {
         const auto* type = Py_TYPE(value);
-        if (type == api.string || type == api.integer || type == api.floating || type == api.boolean || value == none)
+        if (wire_scalar(value, none))
         {
             api.retain(value);
             return value;
@@ -192,7 +202,7 @@ namespace silverfish::snapshot_compare
         }
         if (type == api.dictionary)
         {
-            Owned result(api.dict_new());
+            Owned result(api.dict_copy(value));
             if (!result) return nullptr;
             Py_ssize_t position = 0;
             PyObject *key{}, *child{};
@@ -203,6 +213,7 @@ namespace silverfish::snapshot_compare
                     supported = false;
                     return nullptr;
                 }
+                if (wire_scalar(child, none)) continue;
                 Owned copy(copy_wire_value(child, none, depth + 1, supported));
                 if (!copy || api.dict_set(result.get(), key, copy.get()) < 0) return nullptr;
             }
@@ -212,6 +223,14 @@ namespace silverfish::snapshot_compare
         {
             const bool list = type == api.list;
             const auto length = list ? PyList_GET_SIZE(value) : PyTuple_GET_SIZE(value);
+            // Actor rosters and ID lists can have hundreds of immutable strings.
+            // Check their types, then let Python copy all references in one call.
+            if (list && length >= 16)
+            {
+                Py_ssize_t index = 0;
+                while (index < length && Py_TYPE(PyList_GET_ITEM(value, index)) == api.string) ++index;
+                if (index == length) return api.list_slice(value, 0, length);
+            }
             Owned result(list ? api.list_new(length) : api.tuple_new(length));
             if (!result) return nullptr;
             for (Py_ssize_t i = 0; i < length; ++i)

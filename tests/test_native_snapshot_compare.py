@@ -191,6 +191,21 @@ class NativeSnapshotProcessingTests(unittest.TestCase):
         self.assertIsNone(snapshot._native_copy_frame(value))
         self.assertEqual(snapshot._copy_frame(value), value)
 
+    def test_copy_long_lists_without_sharing_mutable_entries(self):
+        class CustomId(str):
+            pass
+
+        ids = [f"Door_{index}_山" for index in range(64)]
+        mixed = [*ids, {"open": False}]
+        frame = {"ids": ids, "mixed": mixed}
+        result = snapshot._native_copy_frame(frame)
+        self.assertEqual(result, frame)
+        result["ids"].clear()
+        result["mixed"][-1]["open"] = True
+        self.assertEqual(len(ids), 64)
+        self.assertFalse(mixed[-1]["open"])
+        self.assertIsNone(snapshot._native_copy_frame([*ids, CustomId("custom")]))
+
     def test_difference_preserves_wire_types_and_order(self):
         before = {"z": 3, "vacuum": 9, "door": {"open": False}, "a": 1, "quantity": 3}
         after = {"quantity": 3.0, "door": {"open": False}, "z": 3, "drop": ["bandage"]}
