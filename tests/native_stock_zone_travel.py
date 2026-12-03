@@ -212,7 +212,7 @@ def quick_slot_arguments(host, character, pawn, guid):
     return "|".join((host.last_game["save_scope"], character, pawn, guid))
 
 
-async def quick_slot_canonical(engine, host, character, pawn, guid, area, expected_rounds=7):
+async def quick_slot_canonical(engine, host, character, pawn, guid, area, expected_rounds=7, *, captured=None):
     body = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, area, character, pawn)
     header, *rows = body.splitlines()
     layout, _, _, selected, _ = header.split(b"\t")
@@ -222,6 +222,8 @@ async def quick_slot_canonical(engine, host, character, pawn, guid, area, expect
     count = re.search(rb"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b", row[5])
     assert row[4] == QUICK_SLOT_PISTOL and count, row
     assert int(count[1]) == expected_rounds, row
+    if captured is not None:
+        captured.update(item=row[5].decode("utf-8"), magazine=int(count[1]))
     return sha256(row[5]).hexdigest()
 
 
@@ -7013,11 +7015,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         assert host.zone_epoch == guest["visit"] and (old_driver is None or old_driver == driver)
         revision = checkpoint(engine)["revision"]
         quick_slot_departure = None
+        departure_item = {}
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
             guid = seed["host"]["guid"]
             rounds = rounds_after_crossroads(shared) if index > 1 else 7
             try:
-                quick_slot_departure = await quick_slot_canonical(engine, host, character, pawn, guid, route.source, rounds)
+                quick_slot_departure = await quick_slot_canonical(engine, host, character, pawn, guid, route.source, rounds,
+                                                                  captured=departure_item)
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
                 quick_slot_departure = {"error": repr(error)}
         recovered = False
@@ -7114,17 +7118,24 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                      "destination_driver": old_driver, "guest_pawn": target, "guest_save": guest_save,
                      "verified_inventory": inventory})
         if os.environ.get(STOCK_QUICK_SLOT_FLAG) == "1" and (seed := quick_slot_proof(shared)):
+            arrival_item = {}
             try:
                 guid = seed["host"]["guid"]
                 rounds = rounds_after_crossroads(shared) if index > 1 else 7
-                payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds)
+                payload = await quick_slot_canonical(engine, host, character, target, guid, route.destination, rounds,
+                                                     captured=arrival_item)
                 local = guest["quick_slot"]
                 assert local["guid"] == guid and local["selected"] == 1 and local["actor"] != seed["guest"]["actor"]
                 assert payload == quick_slot_departure, (payload, quick_slot_departure)
                 legs[-1]["quick_slot"] = {"verified": True, "guid": guid, "guest": local, "canonical_slot": 1,
                                           "payload_sha256": payload}
             except (AssertionError, KeyError, RuntimeError, TimeoutError) as error:
-                legs[-1]["quick_slot"] = {"verified": False, "error": repr(error)}
+                legs[-1]["quick_slot"] = {"verified": False, "error": repr(error),
+                    "departure_item": departure_item, "arrival_item": arrival_item}
+                runtime.write_json(shared / f"b-stock-quick-slot-crossing-{index}.json", {
+                    "session": session, "visit": visit, "source": route.source, "destination": route.destination,
+                    **legs[-1]["quick_slot"],
+                })
         pawn = target
         if downed_travel:
             from ._native_stock_party_proof_fixture import prove_host_downed_travel_arrival
