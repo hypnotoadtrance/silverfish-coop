@@ -6351,8 +6351,14 @@ class Host:
                         for actor, row in game.get(native_stock_switch.KEY, {}).items()}
         if scope != self.gameplay_change_scope:
             self.gameplay_change_quest_sources = frozenset()
+            self.gameplay_change_world_rosters: dict[str, tuple[str, ...]] = {}
         if (placements := game.get(native_loose_pickup.QUEST_SOURCES)) is not None:
             self.gameplay_change_quest_sources = placements.keys()
+        for key in (native_destructibles.KEY, native_anomaly_effects.ACID_POOLS):
+            # Stock publishes an empty list when the last actor goes away.
+            # Missing observations hold the last roster until a complete sample.
+            if (rows := game.get(key)) is not None:
+                self.gameplay_change_world_rosters[key] = tuple(rows)
         # A missing census preserves the last observed set. Only visibility edges
         # need an early snapshot. Motion continues on its normal cadences.
         visible_drops = frozenset(drop_id for drop_id, row in self.party.get(native_guest_drop_record.STATE, {}).items()
@@ -6367,8 +6373,8 @@ class Host:
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
-                 voice_revision, game.get(native_mushrooms.KEY),
-                 game.get(native_flood_jammer.RESIDENT_STATE) == "hidden")
+                 voice_revision, game.get(native_mushrooms.KEY), game.get(native_flood_jammer.RESIDENT_STATE) == "hidden",
+                 tuple(self.gameplay_change_world_rosters.items()))
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
             character: (tuple(self.guest_wallet_receipts.get(character, ())),

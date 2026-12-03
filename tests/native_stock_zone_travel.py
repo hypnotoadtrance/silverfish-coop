@@ -5633,7 +5633,18 @@ async def prove_host_stock_mine(shared, fixture, host, identity):
                 cues[row[0]] = row
         return bool(cues)
 
-    assert await stock_mine_action(fixture, 186, target) == b"stock-mine-detonated"
+    original_notice = host.relay.send_gameplay_change
+    notices = []
+
+    def observe_notice(epoch, *, allowed=None):
+        if epoch == identity["visit"] and allowed is None and (actors := roster()) is not None and target not in actors:
+            notices.append(time.perf_counter_ns())
+        original_notice(epoch, allowed=allowed)
+
+    began = time.perf_counter_ns()
+    with patch.object(host.relay, "send_gameplay_change", new=observe_notice):
+        assert await stock_mine_action(fixture, 186, target) == b"stock-mine-detonated"
+        await wait_for(lambda: notices, "the breakable roster change notice", timeout=3)
     await wait_for(sample_cues, "the host's stock mine blast cue", timeout=7)
     cue, = cues.values()
     runtime.write_json(shared / "b-stock-placed-mine-cue.json", {**identity, "mine": target, "cue": cue})
@@ -5649,6 +5660,7 @@ async def prove_host_stock_mine(shared, fixture, host, identity):
     runtime.write_json(shared / "b-stock-placed-mine-proof.json", {
         **identity, "verified": True, "mine": target, "position": mine["position"], "cue": cue,
         "host_actor_absent": True, "guest_actor_retired": True,
+        "notice_ms_from_detonate_request": round((notices[0] - began) / 1_000_000, 2),
     })
 
 
@@ -5665,10 +5677,19 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
     assert visit == (identity["session"], identity["visit"], LAKE, identity["pawn"])
     stock_command = client.bridge.command
     stock_project = playback.project
+    consume_notice = client.transport.consume_gameplay_change
     observed_frames = {}
     commands = []
+    notices = []
+    mine_projections = []
+
+    def observe_notice():
+        notices.append(time.perf_counter_ns())
+        return consume_notice()
 
     async def observe_command(action, *args, **kwargs):
+        if action == native_destructibles.RESIDENT_COMMAND and target not in args[-1].split("|"):
+            mine_projections.append((time.perf_counter_ns(), notices[-1] if notices else None))
         if action != native_anomaly_effects.RESIDENT_STOCK_EXPLOSION:
             return await stock_command(action, *args, **kwargs)
         entry = {"cue": args[-1]}
@@ -5689,13 +5710,15 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
         return await stock_project(peer, frame, current_visit)
 
     try:
-        with (patch.object(client.bridge, "command", observe_command), patch.object(playback, "project", observe_frame)):
+        with (patch.object(client.bridge, "command", observe_command), patch.object(playback, "project", observe_frame),
+              patch.object(client.transport, "consume_gameplay_change", new=observe_notice)):
             runtime.write_json(shared / "a-stock-placed-mine-ready.json", {**identity, **before})
             expected = await message(shared / "b-stock-placed-mine-cue.json", match, timeout=12)
             assert expected["mine"] == target
             serial = expected["cue"][0]
             await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
                            "the guest's exact stock mine presentation acknowledgment", timeout=8)
+            await wait_for(lambda: mine_projections, "the guest's snapshot without the mine", timeout=6)
     finally:
         runtime.write_json(shared / "a-stock-placed-mine-playback.json", {
             **identity, "frames": observed_frames, "commands": commands, "played": list(playback.played),
@@ -5704,8 +5727,11 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
         while (retired := stock_mine_sample(await stock_mine_action(fixture, 185, target)))["state"] != "retired":
             await asyncio.sleep(.05)
     assert retired["mine"] == target and math.dist(retired["position"], before["position"]) < 1
+    applied_at, notice_at = mine_projections[0]
+    assert notice_at is not None and applied_at >= notice_at, (mine_projections, notices)
     runtime.write_json(shared / "a-stock-placed-mine-proof.json", {
         **identity, "verified": True, **retired, "cue": expected["cue"], "playback_acknowledged": True,
+        "notice_to_projection_ms": round((applied_at - notice_at) / 1_000_000, 2),
     })
 
 

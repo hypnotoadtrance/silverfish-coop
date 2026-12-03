@@ -3888,6 +3888,40 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.publish_gameplay_change(transport)
         transport.send_gameplay_change.assert_not_called()
 
+    def test_host_notifies_for_world_roster_edges_without_polling_unchanged_state(self):
+        host = service.Host.__new__(service.Host)
+        host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
+        host.gameplay_change_scope = host.gameplay_change_state = None
+        host.gameplay_change_avatar_rows = {}
+        host.game_link_connected = Mock(return_value=True)
+        host.zone_epoch = "a" * 32
+        host.stock_doors = native_stock_door.Interactions()
+        host.world_loot = service.native_world_loot.Projection()
+        host.guest_wallet_receipts = {}
+        host.guest_pickup_revisions = {}
+        host.party = {}
+        stock = {"state": "hosting", "map": OBSERVATORY}
+        breakables, acid = service.native_destructibles.KEY, service.native_anomaly_effects.ACID_POOLS
+        transport = Mock(spec=service.link.HostLink)
+
+        def observe(notices, **rosters):
+            host.last_game = {**stock, **rosters}
+            host.publish_gameplay_change(transport)
+            self.assertEqual(transport.send_gameplay_change.call_count, notices)
+
+        observe(0, **{breakables: ["LandMine_C_1"], acid: []})
+        observe(0, **{breakables: ["LandMine_C_1"], acid: []})
+        observe(0)
+        observe(1, **{breakables: [], acid: []})
+        observe(1)
+        observe(2, **{acid: ["AcidPool_C_1:a"]})
+        observe(2, **{acid: ["AcidPool_C_1:a"]})
+        observe(3, **{acid: []})
+        host.zone_epoch = "b" * 32
+        observe(3, **{breakables: ["LandMine_C_2"], acid: []})
+        observe(4, **{breakables: [], acid: []})
+        self.assertEqual(transport.send_gameplay_change.call_args.args, (host.zone_epoch,))
+
     def test_host_notifies_for_loose_pickups_and_quest_visibility_edges(self):
         host = service.Host.__new__(service.Host)
         host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
