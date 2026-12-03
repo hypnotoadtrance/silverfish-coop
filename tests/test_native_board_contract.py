@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_quest, native_rewards, party, runtime
-from tools.silverfish.local_bridge import LocalBridge, LocalCommandInvalidPayload
+from tools.silverfish.local_bridge import (
+    LocalBridge, LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable,
+)
 from tools.silverfish.travel import BLACK_MARKET, OBSERVATORY, SCIENTIST_SHOP, SHOPKEEP
 
 
@@ -483,6 +485,65 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(replay, {**receipt, "effect": "native_quest_already_settled"})
                 self.assertEqual(library.SilverfishBridgeCancelV1.call_count, int(not refused_before_queue))
                 host.checkpoint_native.assert_not_awaited()
+
+    async def test_lost_board_reply_recovers_the_exact_settlement_without_reapplying(self):
+        for lost in (TimeoutError("mailbox expired"), LocalCommandReplyUnavailable("reply copy failed")):
+            with self.subTest(lost=type(lost).__name__):
+                host = self.host()
+                quest = UNREGISTERED_KILL
+                inspected = result(quest, "turnin", "inspect", 2, board.COMPLETE, cash=300, xp=1)
+                paid = result(quest, "turnin", "apply", 2, board.COMPLETE, cash=300, xp=1)
+                already = result(quest, "turnin", "inspect", board.COMPLETE, None)
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+                    inspected, lost, paid, already,
+                ]))
+
+                receipt = await board.perform(host, bridge, "guest", "turnin", quest)
+                replay = await board.perform(host, bridge, "guest", "turnin", quest)
+
+                inspect_call, apply, recover, repeat = bridge.command.await_args_list
+                self.assertEqual(inspect_call.args[2], "inspect")
+                self.assertEqual(apply.args[2], "apply")
+                self.assertRegex(apply.kwargs["command_id"], party.REQUEST_ID)
+                self.assertEqual(recover.args, (board.COMMAND, "turnin", "recover", PAWN, BOARD, quest))
+                self.assertEqual(recover.kwargs["command_id"], apply.kwargs["command_id"])
+                self.assertEqual(repeat.args[2], "inspect")
+                self.assertEqual((receipt["cash"], receipt["xp"], host.party["economy"]["wallet"]), (300, 1, 317))
+                self.assertEqual(replay, {**receipt, "effect": "native_quest_already_settled"})
+                self.assertEqual(host.party["players"]["guest"][native_rewards.PENDING], 1)
+                self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
+                host.checkpoint_native.assert_not_awaited()
+
+    async def test_missing_board_recovery_keeps_ambiguous_mutation_unsafe(self):
+        for missing in (LocalCommandNotSubmitted("readback was never claimed"),
+                        RuntimeError("native_board_contract_receipt_unavailable")):
+            with self.subTest(missing=type(missing).__name__):
+                host = self.host()
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+                    result(EYE, "start", "inspect", None, 1),
+                    TimeoutError("mailbox expired after claim"),
+                    missing,
+                ]))
+                with self.assertRaisesRegex(RuntimeError, "receipt.*unavailable"):
+                    await board.perform(host, bridge, "guest", "start", EYE)
+                self.assertEqual(host.party.get("native_quests", {}), {})
+                self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
+                self.assertFalse(host.transitioning)
+                host.checkpoint_native.assert_not_awaited()
+
+    def test_recovered_board_receipt_requires_the_matching_apply_identity(self):
+        header = (board.MENU_REPLY, "1", VISIT, "hosting", SHOPKEEP, "accepted", "applied")
+        row = (board.COMMAND, "start", "apply", SHOPKEEP, PAWN, BOARD, EYE,
+               "applied", "-", "1", "1", "17", "17", "3", "3", "0", "0",
+               "-", "-", "-", "-", "-", "-")
+        reply = "\t".join(header) + "\n" + "\t".join(row) + "\n"
+        fields = (VISIT, board.COMMAND, "start", "recover", PAWN, BOARD, EYE)
+        proof = runtime.Bridge._local_board_menu_reply(reply, fields)[board.KEY]
+        self.assertEqual((proof["quest"], proof["state"], proof["step_after"]), (EYE, "applied", 1))
+        for field, value in ((0, GUID), (4, "Player_FP_C AnotherGuest"), (6, UNREGISTERED_KILL)):
+            wrong = (*fields[:field], value, *fields[field + 1:])
+            with self.assertRaisesRegex(RuntimeError, "did not match"):
+                runtime.Bridge._local_board_menu_reply(reply, wrong)
 
     async def test_unsubmitted_board_apply_payload_does_not_stop_the_campaign(self):
         host = self.host()

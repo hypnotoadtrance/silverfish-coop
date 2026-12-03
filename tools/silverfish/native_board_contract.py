@@ -2,10 +2,11 @@
 
 import re
 import time
+import uuid
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_stock_quest_journal, party
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .native_stock_quest_journal import runtime_source
@@ -231,8 +232,20 @@ def scope(host, actor, selected_board):
 
 
 async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
+    options = {"timeout": 5}
+    if mode == "apply" and getattr(bridge, "local_bridge", None) is not None:
+        options["command_id"] = uuid.uuid4().hex
     try:
-        snapshot = await bridge.command(command, verb, mode, pawn, board, quest, *arguments, timeout=5)
+        try:
+            snapshot = await bridge.command(command, verb, mode, pawn, board, quest, *arguments, **options)
+        except (TimeoutError, LocalCommandReplyUnavailable):
+            if "command_id" not in options:
+                raise
+            try:
+                snapshot = await bridge.command(command, verb, "recover", pawn, board, quest,
+                                                timeout=1.5, command_id=options["command_id"])
+            except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
+                raise LocalCommandReplyUnavailable("The stock board settlement receipt is unavailable") from error
     except LocalCommandNotSubmitted as error:
         # The game never claimed this command. The stock menu can keep the
         # offer open so the player can retry against the current journal.

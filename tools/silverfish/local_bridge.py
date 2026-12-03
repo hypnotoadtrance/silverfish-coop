@@ -509,12 +509,12 @@ class LocalBridge(LocalStatus):
                     if size == 0:
                         raise TimeoutError("The game did not acknowledge the local co-op command")
                     if size < 0:
-                        raise RuntimeError("The local co-op command receipt is unavailable")
+                        raise LocalCommandReplyUnavailable("The local co-op command receipt is unavailable")
                     if timing is not None:
                         timing["native_reply_us"] = time.monotonic_ns() // 1000
                     buffer = ctypes.create_string_buffer(size)
                     if not self._copy(ticket, buffer, size):
-                        raise RuntimeError("The local co-op command receipt changed")
+                        raise LocalCommandReplyUnavailable("The local co-op command receipt changed")
                     return buffer.raw.decode("utf-8")
                 finally:
                     self._cancel(ticket)

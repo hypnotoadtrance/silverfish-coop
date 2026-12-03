@@ -8349,6 +8349,38 @@ namespace
         return {};
     }
 
+    silverfish::stock_board_contract::Result resident_board_result(const observation::Snapshot& connection,
+        std::span<const std::string_view> fields, silverfish::stock_board_contract::Source source)
+    {
+        namespace contract = silverfish::stock_board_contract;
+        struct Receipt
+        {
+            RC::Unreal::FWeakObjectPtr world, canonical;
+            std::vector<std::string> identity;
+            contract::Result result;
+        };
+        // The worker serializes host board settlements. Retain the latest result
+        // even if its mailbox ticket expires while the game is applying it.
+        static thread_local std::optional<Receipt> receipt;
+        auto* canonical = connection.pawns.empty() ? nullptr : connection.pawns.front().save;
+        const std::array identity{fields[0], fields[1], fields[2], fields[4], fields[5], fields[6]};
+        if (receipt && (receipt->world.Get() != connection.world || receipt->canonical.Get() != canonical))
+            receipt.reset();
+        if (fields[3] == "recover")
+        {
+            if (fields.size() == 7 && canonical && receipt && std::ranges::equal(receipt->identity, identity))
+                return receipt->result;
+            return {false, "native_board_contract_receipt_unavailable", {}};
+        }
+        if (fields[3] == "apply" && receipt && receipt->identity.front() == fields[0])
+            return {false, "native_board_contract_command_id_reused", {}};
+        auto result = contract::action(connection, fields[4], fields[5], fields[6], fields[2], fields[3],
+            fields.subspan(7), source);
+        if (fields[3] == "apply" && canonical && native_scope_id(fields[0]))
+            receipt = Receipt{connection.world, canonical, {identity.begin(), identity.end()}, result};
+        return result;
+    }
+
     void dispatch_resident_quest(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine,
         const std::shared_ptr<const std::string>& body)
@@ -8512,7 +8544,10 @@ namespace
             return;
         }
 
-        contract::Result result{false, "stock_board_contract_scope_unavailable", {}};
+        const bool recovering = action != NativeCommand::resident_board_catalog &&
+            fields.size() == 7 && fields[3] == "recover";
+        contract::Result result{false,
+            recovering ? "native_board_contract_receipt_unavailable" : "stock_board_contract_scope_unavailable", {}};
         if (connection)
         {
             if (action == NativeCommand::resident_board_catalog)
@@ -8524,7 +8559,7 @@ namespace
                 if (action == NativeCommand::resident_broker_station) source = contract::Source::broker_station;
                 if (action == NativeCommand::resident_broker_offer) source = contract::Source::broker_dialogue;
                 if (action == NativeCommand::resident_dialogue_turnin) source = contract::Source::dialogue_turnin;
-                result = contract::action(*connection, fields[4], fields[5], fields[6], fields[2], fields[3], fields.subspan(7), source);
+                result = resident_board_result(*connection, fields, source);
             }
         }
         std::string reply;

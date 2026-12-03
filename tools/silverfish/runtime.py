@@ -4847,13 +4847,14 @@ class Bridge:
                          native_board_contract.BROKER_OFFER_COMMAND, native_board_contract.DIALOGUE_COMMAND)
                 and len(fields) in (7, 10, 11)):
             verb, mode, pawn, board, quest = fields[2:7]
+            receipt_mode = "apply" if mode == "recover" else mode
             if (phase != "hosting" or not native_board_contract.board_matches_map(board, area)
                     or fields[1] == native_board_contract.BROKER_COMMAND and
                     (board != native_broker.STATION or verb != "turnin" or quest not in native_broker.QUESTS)
                     or fields[1] == native_board_contract.BROKER_OFFER_COMMAND and
                     (verb != "start" or not native_broker.stock_offer(area, board, quest))
                     or fields[1] == native_board_contract.DIALOGUE_COMMAND and verb != "turnin"
-                    or row[:7] != [native_board_contract.COMMAND, verb, mode, area, pawn, board, quest]):
+                    or row[:7] != [native_board_contract.COMMAND, verb, receipt_mode, area, pawn, board, quest]):
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
@@ -5068,8 +5069,13 @@ class Bridge:
         return reply
 
     async def command(self, action: str, *arguments: str, timeout: float = 8, update_status: bool = True,
-                      catalog_body: bytes | None = None, timing=None, skip_if_busy: bool = False) -> dict:
-        fields = (uuid.uuid4().hex, action, *arguments)
+                      catalog_body: bytes | None = None, timing=None, skip_if_busy: bool = False,
+                      command_id: str | None = None) -> dict:
+        if command_id is not None and (not isinstance(command_id, str)
+                                       or not re.fullmatch(r"[0-9a-f]{32}", command_id)
+                                       or command_id == "0" * 32):
+            raise LocalCommandInvalidPayload("Invalid game bridge command ID")
+        fields = (command_id or uuid.uuid4().hex, action, *arguments)
         if timing is not None:
             timing["bridge_ticket"] = fields[0]
         first_adopt_payload = 7
