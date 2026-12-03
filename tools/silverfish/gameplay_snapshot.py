@@ -55,6 +55,8 @@ ROSTER_UPDATES = "gameplay_roster_updates"
 ROSTER_LEVEL = 5
 HEALTH_SEQUENCE_UPDATES = "gameplay_health_sequence_updates"
 HEALTH_SEQUENCE_LEVEL = 6
+PLACED_PICKUP_UPDATES = "gameplay_placed_pickup_updates"
+PLACED_PICKUP_LEVEL = 7
 HEALTH_SEQUENCE = "health_seq"
 JOURNAL_ROW_CHANGES = "native_stock_quest_journal_rows"
 ROW_CHANGES = "rows"
@@ -64,6 +66,12 @@ WORLD_SECTION = "host_world"
 _HEALTH_SECTION = "native_guest_health"
 _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
+_PICKUP_SECTION = "native_resident_placed_pickups"
+_PICKUP_FIELDS = {
+    "native_placed_pickup_items": (_PICKUP_SECTION, "items"),
+    "native_placed_pickup_replenished": (_PICKUP_SECTION, "replenished"),
+}
+_PICKUP_TABLES = {"items", "replenished"}
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _MAX_PEERS = 16
 _DELTA_CAPABILITIES = (ROW_UPDATES, WORLD_UPDATES, PLACEMENT_UPDATES, DROP_UPDATES, FIELD_UPDATES)
@@ -71,6 +79,7 @@ _TABLES = {
     WORLD_SECTION: None,
     _PLACEMENT_SECTION: "items",
     _DROP_SECTION: None,
+    _PICKUP_SECTION: None,
     "native_loot_rolls": None,
     "native_stock_enemy_loot": None,
     "native_stock_doors": "doors",
@@ -85,6 +94,7 @@ _FIELD_PATHS = {
     "native_world_view": (WORLD_SECTION, "native_world_view"),
     _SCENE_FIELD: (WORLD_SECTION, _SCENE_FIELD),
     JOURNAL_ROW_CHANGES: (WORLD_SECTION, _JOURNAL_FIELD),
+    **_PICKUP_FIELDS,
 }
 _ROSTER_SECTIONS = {
     "native_destructible_roster": None,
@@ -234,10 +244,18 @@ def _apply_rows(gameplay: dict, sections: dict) -> None:
                 gameplay[section]["sequence"] = patch["sequence"]
 
 
-def _extract_fields(old, changed, rows, *, scene_updates, journal_updates):
+def _pickup_visit(frame, scope):
+    return (isinstance(frame, dict) and frame.keys() - _PICKUP_TABLES == {"session", "epoch", "map"}
+            and isinstance(frame.get("items"), dict) and _revision(frame["session"])
+            and ("replenished" not in frame or isinstance(frame["replenished"], dict))
+            and (frame["epoch"], frame["map"]) == scope[:2])
+
+
+def _extract_fields(old, changed, rows, *, scene_updates, journal_updates, pickup_updates):
     patches = {}
     for key, (section, field) in _FIELD_PATHS.items():
-        if (key == _SCENE_FIELD and not scene_updates) or (key == JOURNAL_ROW_CHANGES and not journal_updates):
+        if (key == _SCENE_FIELD and not scene_updates or key == JOURNAL_ROW_CHANGES and not journal_updates
+                or key in _PICKUP_FIELDS and not pickup_updates):
             continue
         if section not in old or (section not in changed and section not in rows):
             continue
@@ -398,7 +416,9 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        health_sequence_updates = valid_base and type(field_updates) is int and field_updates == HEALTH_SEQUENCE_LEVEL
+        placed_pickup_updates = valid_base and type(field_updates) is int and field_updates == PLACED_PICKUP_LEVEL
+        health_sequence_updates = (placed_pickup_updates
+                                   or valid_base and type(field_updates) is int and field_updates == HEALTH_SEQUENCE_LEVEL)
         roster_updates = health_sequence_updates or valid_base and type(field_updates) is int and field_updates == ROSTER_LEVEL
         journal_updates = roster_updates or valid_base and type(field_updates) is int and field_updates == JOURNAL_ROW_LEVEL
         compact = journal_updates or valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
@@ -433,6 +453,10 @@ class HostSnapshots:
                 del reply["gameplay"]
                 self._peers.move_to_end(key)
                 return reply
+            old_pickups, current_pickups = old.get(_PICKUP_SECTION), changed.get(_PICKUP_SECTION)
+            pickup_updates = (placed_pickup_updates and _pickup_visit(old_pickups, scope)
+                              and _pickup_visit(current_pickups, scope)
+                              and old_pickups["session"] == current_pickups["session"])
             rows = {}
             if row_updates:
                 for section in sorted(changed.keys() & old.keys() & _TABLES.keys()):
@@ -442,13 +466,16 @@ class HostSnapshots:
                         continue
                     if section == _DROP_SECTION and not drop_updates:
                         continue
+                    if section == _PICKUP_SECTION and not pickup_updates:
+                        continue
                     if patch := _row_patch(section, old[section], changed[section]):
                         rows[section] = patch
                         del changed[section]
             scene_updates = compact or type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
             fields = {}
             if row_updates and world_updates and (field_updates is True or scene_updates):
-                fields = _extract_fields(old, changed, rows, scene_updates=scene_updates, journal_updates=journal_updates)
+                fields = _extract_fields(old, changed, rows, scene_updates=scene_updates,
+                                         journal_updates=journal_updates, pickup_updates=pickup_updates)
             rosters = _extract_rosters(old, changed, scope) if roster_updates else {}
             if rows or fields or rosters or len(changed) + len(removed) < len(current):
                 cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
@@ -479,6 +506,7 @@ class HostSnapshots:
             reply[JOURNAL_ROW_UPDATES] = True
             reply[ROSTER_UPDATES] = True
             reply[HEALTH_SEQUENCE_UPDATES] = True
+            reply[PLACED_PICKUP_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -513,6 +541,7 @@ class ClientSnapshots:
         self.journal_row_updates = False
         self.roster_updates = False
         self.health_sequence_updates = False
+        self.placed_pickup_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -533,6 +562,7 @@ class ClientSnapshots:
         self.journal_row_updates = self.compact_deltas and reply.get(JOURNAL_ROW_UPDATES) is True
         self.roster_updates = self.journal_row_updates and reply.get(ROSTER_UPDATES) is True
         self.health_sequence_updates = self.roster_updates and reply.get(HEALTH_SEQUENCE_UPDATES) is True
+        self.placed_pickup_updates = self.health_sequence_updates and reply.get(PLACED_PICKUP_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -559,10 +589,17 @@ class ClientSnapshots:
                          or _DROP_SECTION in sections and not self.drop_updates
                          or sections.keys() & (changed.keys() | set(removed))):
             return None
+        if (_PICKUP_SECTION in sections or fields.keys() & _PICKUP_FIELDS.keys()) and (
+                not self.placed_pickup_updates or not _pickup_visit(base.get(_PICKUP_SECTION), scope)):
+            return None
         for section, rows in sections.items():
             previous_section = base[section]
             table = _table(previous_section, _TABLES[section])
             if table is None or not isinstance(rows, dict) or not _valid_patch(table, rows.get("changed"), rows.get("removed")):
+                return None
+            if section == _PICKUP_SECTION and (not rows["changed"].keys() <= _PICKUP_TABLES
+                                               or not set(rows["removed"]) <= {"replenished"}
+                                               or not all(isinstance(value, dict) for value in rows["changed"].values())):
                 return None
             if "sequence" in rows and (section not in _SEQUENCED_TABLES or "sequence" not in previous_section
                                        or not _sequence(rows["sequence"])):

@@ -13,7 +13,7 @@ import uuid
 from tools.silverfish import (
     gameplay_snapshot, guest_request_scope, guest_weapon_profiles, interaction_timing, native_flashlight, native_guest_weapon,
     native_loot, native_pickup_audio,
-    native_player_avatar, native_stock_door, native_stock_quest_journal, native_world_loot,
+    native_player_avatar, native_resident_placed_pickup, native_stock_door, native_stock_quest_journal, native_world_loot,
     runtime, service,
 )
 from tools.silverfish.authored_loot import full_name
@@ -1094,7 +1094,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.PLACED_PICKUP_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1375,7 +1375,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.PLACED_PICKUP_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1633,7 +1633,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.guest_personal_actions.health_after = 10
         health["sequence"] = 10
         await refresh()
-        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.PLACED_PICKUP_LEVEL)
         self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 10)
         self.assertEqual(received[-1][snapshot.DELTA], {"changed": {}, "removed": []})
         self.assertEqual(client.gameplay_snapshots.base, base)
@@ -1671,6 +1671,102 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         await refresh()
         self.assertNotIn(snapshot.DELTA, received[-1])
         self.assertEqual(client.gameplay[section], health)
+
+    def test_placed_pickup_deltas_preserve_exact_occurrences_and_replenishment(self):
+        snapshot = gameplay_snapshot
+        section = native_resident_placed_pickup.FRAME
+        host = snapshot.HostSnapshots()
+        guest, legacy = snapshot.ClientSnapshots(), snapshot.ClientSnapshots()
+        item_class = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+        names = [f"{OBSERVATORY}.Observitory_P:PersistentLevel.Bandage_BP_C_{n}" for n in range(40)]
+        pickups = {"session": "1" * 32, "map": OBSERVATORY, "epoch": "a" * 32,
+                   "items": dict.fromkeys(names[:20], item_class),
+                   "replenished": dict.fromkeys(names[20:39], item_class)}
+        gameplay = {section: pickups, "players": {}}
+
+        def exchange(reader, peer, level):
+            reply = host.encode(peer, "character", reader.base or "", {
+                "ok": True, "zone_epoch": pickups["epoch"], "zone": pickups["map"], "viewer_role": "guest",
+                "travel_in_progress": False, "gameplay": gameplay.copy(),
+            }, field_updates=level)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], len(wire)
+
+        baseline, _ = exchange(guest, "guest", False)
+        self.assertEqual(guest.read(baseline), gameplay)
+        legacy_baseline, _ = exchange(legacy, "legacy", False)
+        del legacy_baseline[snapshot.PLACED_PICKUP_UPDATES]
+        self.assertEqual(legacy.read(legacy_baseline), gameplay)
+        self.assertTrue(legacy.health_sequence_updates)
+        self.assertFalse(legacy.placed_pickup_updates)
+
+        pickups["replenished"][names[0]] = pickups["items"].pop(names[0])
+        abandoned, _ = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        pickups["items"][names[20]] = pickups["replenished"].pop(names[20])
+        new, new_size = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        old, old_size = exchange(legacy, "legacy", snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(new[snapshot.BASE], baseline[snapshot.REVISION])
+        self.assertNotEqual(new[snapshot.REVISION], abandoned[snapshot.REVISION])
+        self.assertEqual(new[snapshot.DELTA][snapshot.FIELD_CHANGES], {
+            "native_placed_pickup_items": {"changed": {names[20]: item_class}, "removed": [names[0]]},
+            "native_placed_pickup_replenished": {"changed": {names[0]: item_class}, "removed": [names[20]]},
+        })
+        self.assertEqual(old[snapshot.DELTA]["changed"][section], pickups)
+        self.assertLess(new_size, old_size)
+        self.assertEqual(guest.read(new), gameplay)
+        self.assertEqual(legacy.read(old), gameplay)
+
+        del pickups["replenished"]
+        pickups["items"][names[-1]] = item_class
+        new, _ = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(new[snapshot.DELTA][snapshot.ROW_CHANGES][section]["removed"], ["replenished"])
+        self.assertEqual(guest.read(new), gameplay)
+        pickups["replenished"] = {names[1]: pickups["items"].pop(names[1])}
+        new, _ = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(guest.read(new), gameplay)
+
+        pickups["session"] = "2" * 32
+        pickups["items"].pop(names[2])
+        new, _ = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(new[snapshot.DELTA]["changed"][section], pickups)
+        self.assertEqual(guest.read(new), gameplay)
+        pickups.update(epoch="b" * 32, map=CROSSROADS, items={})
+        del pickups["replenished"]
+        new, _ = exchange(guest, "guest", snapshot.PLACED_PICKUP_LEVEL)
+        self.assertNotIn(snapshot.DELTA, new)
+        self.assertEqual(guest.read(new), gameplay)
+
+    def test_placed_pickup_delta_rejects_unnegotiated_fields_and_changed_visit_metadata(self):
+        snapshot = gameplay_snapshot
+        section = native_resident_placed_pickup.FRAME
+        epoch = "a" * 32
+        scope = {"zone_epoch": epoch, "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False}
+        host = snapshot.HostSnapshots()
+        full = host.encode("guest", "character", "", {**scope, "gameplay": {section: {
+            "session": "1" * 32, "epoch": epoch, "map": OBSERVATORY, "items": {"x": "item"},
+        }}})
+        cases = (
+            (False, scope, {snapshot.FIELD_CHANGES: {
+                "native_placed_pickup_items": {"changed": {}, "removed": ["x"]},
+            }}),
+            (True, {**scope, "zone_epoch": "b" * 32}, {snapshot.FIELD_CHANGES: {
+                "native_placed_pickup_items": {"changed": {}, "removed": ["x"]},
+            }}),
+            (True, scope, {snapshot.ROW_CHANGES: {
+                section: {"changed": {"session": "2" * 32}, "removed": []},
+            }}),
+            (True, scope, {snapshot.ROW_CHANGES: {
+                section: {"changed": {}, "removed": ["items"]},
+            }}),
+        )
+        for supported, reply_scope, patch in cases:
+            with self.subTest(supported=supported, scope=reply_scope, patch=patch):
+                reader = snapshot.ClientSnapshots()
+                reader.read({**full, snapshot.PLACED_PICKUP_UPDATES: supported})
+                with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+                    reader.read({**reply_scope, snapshot.BASE: reader.base, snapshot.REVISION: "a" * 32,
+                                 snapshot.DELTA: {"changed": {}, "removed": [], **patch}})
+                self.assertIsNone(reader.base)
 
     def test_snapshot_rejects_conflicting_unnegotiated_and_malformed_health_samples(self):
         snapshot = gameplay_snapshot
