@@ -1380,6 +1380,37 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
                                      claim, (local_view, first_visit, "16"),
                                      (native_world_loot.PRESENT_CLAIM, epoch, identity), (local_view, epoch, "1")])
 
+    async def test_mounted_weather_waits_for_the_visible_local_day_controller(self):
+        area, epoch = "/WeatherMod/Maps/Ridge", uuid.uuid4().hex
+        actor = "DayCycle_SunControler_BP_C /WeatherMod/Maps/RidgeWeather.Weather:PersistentLevel.DayCycle_0"
+        source = dict(map=area, actor=actor, mode="sample", sequence=14, game_seconds=1000, pitch=20, yaw=40, roll=0,
+                      sun_x=0, sun_y=0, sun_z=1, sun_intensity=5, sun_visible=True)
+        weather = service.native_weather_view
+        command = AsyncMock(side_effect=RuntimeError(weather.DAY_UNAVAILABLE))
+        client = self.client(SimpleNamespace(command=command), area, epoch, source)
+        await client.project_world_view()
+        command.assert_not_awaited()
+
+        client.last_game[weather.LOCAL_CAPABILITY] = True
+        source["actor"] = actor.replace("DayCycle_0", "DayCycle_0.Extra")
+        await client.project_world_view()
+        command.assert_not_awaited()
+
+        source["actor"] = actor
+        await client.project_world_view()
+        await client.project_world_view()
+        command.assert_awaited_once()
+        self.assertEqual(command.await_args.args[:5], (weather.LOCAL_APPLY, epoch, "14", area, actor))
+        self.assertNotIn("native_world_view", client.last_game)
+
+        source["sequence"] = 15
+        proof = dict(source, mode="applied", epoch=epoch, save_unchanged=True)
+        command.side_effect = None
+        command.return_value = {**client.last_game, "native_world_view": proof}
+        await client.project_world_view()
+        self.assertEqual(client.last_game["native_world_view"], proof)
+        self.assertEqual(command.await_count, 2)
+
     async def test_repeated_world_sample_after_missing_reply_allows_the_next_sample_and_a_new_binding(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
         actor = service.WORLD_VIEW_ACTORS[area]

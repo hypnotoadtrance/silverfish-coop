@@ -1300,7 +1300,7 @@ class Host:
         world_view = self.last_game.get("native_world_view")
         area = self.last_game.get("map")
         if (world_view and world_view.get("mode") == "sample" and world_view.get("map") == area
-                and world_view.get("actor") == WORLD_VIEW_ACTORS.get(area)):
+                and native_weather_view.valid_day_actor(area, world_view.get("actor"))):
             view["host_world"]["native_world_view"] = world_view
             if sirens := native_weather_view.siren_frame(self.last_game, area):
                 view["host_world"][native_weather_view.KEY] = sirens
@@ -9025,12 +9025,16 @@ class Client:
         if scope is None:
             return
         _, epoch, area, _ = scope
-        expected_actor = WORLD_VIEW_ACTORS.get(area)
-        if time.monotonic() - self.gameplay_seen >= 2 or not expected_actor:
+        if time.monotonic() - self.gameplay_seen >= 2:
             return
         frame = self.gameplay.get("host_world", {}).get("native_world_view")
-        if (not isinstance(frame, dict) or frame.get("map") != area or frame.get("mode") != "sample"
-                or frame.get("actor") != expected_actor):
+        if not isinstance(frame, dict) or frame.get("map") != area or frame.get("mode") != "sample":
+            return
+        expected_actor = frame.get("actor")
+        native_apply = self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is True
+        discovered = area not in WORLD_VIEW_ACTORS
+        if (not native_weather_view.valid_day_actor(area, expected_actor)
+                or (discovered and not native_apply)):
             return
         sequence = frame.get("sequence")
         if type(sequence) is not int or not 0 < sequence < 2**53:
@@ -9059,7 +9063,7 @@ class Client:
         rain_present = native_weather_view.valid_rain(rain)
         weather_args = tuple("-" if value is None else str(value) for value in weather) if weather_present or rain_present else ()
         rain_args = tuple(map(str, rain)) if rain_present else ()
-        action = (native_weather_view.LOCAL_APPLY if self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is True
+        action = (native_weather_view.LOCAL_APPLY if native_apply
                   else "native-world-view-apply")
         # Reserve half of the three-second visual lease to renew even
         # under sustained input. The first sample in a visit also waits its turn.
@@ -9077,11 +9081,12 @@ class Client:
             # The next projection pass can use the latest host sample.
             return
         except RuntimeError as error:
-            if str(error) != native_weather_view.ALREADY_OBSERVED:
+            unavailable = discovered and str(error) == native_weather_view.DAY_UNAVAILABLE
+            if str(error) != native_weather_view.ALREADY_OBSERVED and not unavailable:
                 raise
             if self.stock_interaction_scope() == scope:
-                # The local weather lease may already have expired. Remember
-                # the ordering without rekindling it or projecting old weather.
+                # A streamed controller may be missing or the local lease may
+                # have expired. Retry with the next host sample.
                 self.world_view_cursor = scope, sequence
             return
         if self.stock_interaction_scope() != scope:

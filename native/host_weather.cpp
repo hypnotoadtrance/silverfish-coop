@@ -4,6 +4,7 @@
 #include "session_observation.hpp"
 #include "storm_ambience_stock.hpp"
 #include "world_path.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaUObject.hpp>
@@ -47,6 +49,7 @@ namespace
 #include "authored_world_view.inc"
 
     constexpr auto day_class = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
+    constexpr std::string_view day_prefix{"DayCycle_SunControler_BP_C "};
     constexpr auto sky_class = STR("/Game/Assets/StaticMeshes/Mesh_SkyBox/BP_Sky_Sphere_Custom.BP_Sky_Sphere_Custom_C");
     constexpr auto fog_class = STR("/Script/Engine.ExponentialHeightFog");
     constexpr auto cloud_class = STR("/Script/Engine.VolumetricCloud");
@@ -254,22 +257,42 @@ namespace
             static_cast<U::AActor*>(object)->GetWorld() == world;
     }
 
-    U::UObject* attached_actor(U::UObject* actor, U::UWorld* world, const U::TCHAR* type, std::string_view name)
+    namespace zone = silverfish::native_zone;
+
+    U::UObject* attached_actor(U::UObject* actor, U::UWorld* world, const U::TCHAR* type, std::string_view name,
+        bool discovered = false)
     {
-        return exact(actor, type) && live_actor(actor, world) && boolean(actor, STR("bReplicates")) == false &&
-            actor->GetFullName() == RC::to_wstring(name) ? actor : nullptr;
+        if (!exact(actor, type) || !live_actor(actor, world) || boolean(actor, STR("bReplicates")) != false)
+            return nullptr;
+        if (discovered)
+        {
+            auto* placed = static_cast<U::AActor*>(actor);
+            if (!placed->HasAnyFlags(U::RF_WasLoaded) || !zone::visible_actor_level(placed, world))
+                return nullptr;
+        }
+        return (discovered && name.empty()) || actor->GetFullName() == RC::to_wstring(name) ? actor : nullptr;
     }
 
-    U::UObject* authored_day(U::UWorld* world, U::UObject* instance, std::string_view name)
+    bool ready_day(U::UObject* day, U::UObject* instance)
     {
-        const auto space = name.find(' ');
-        const auto separator = name.find(':', space);
-        if (space == name.npos || separator == name.npos ||
-            !silverfish::world_path::object(name.substr(space + 1, separator - space - 1))) return nullptr;
-        auto* day = attached_actor(find<U::AActor>(RC::to_wstring(name.substr(space + 1)).c_str()), world, day_class, name);
         return day && boolean(day, STR("Ready")) == true && boolean(day, STR("OnlyTrackTime")) == false &&
-            boolean(day, STR("UpdateInRealTime")).has_value() && object_field(day, STR("Game Instance")) == instance
-            ? day : nullptr;
+            boolean(day, STR("UpdateInRealTime")).has_value() && object_field(day, STR("Game Instance")) == instance;
+    }
+
+    U::UObject* authored_day(U::UWorld* world, U::UObject* instance, std::string_view name, bool discovered = false)
+    {
+        if (!name.starts_with(day_prefix)) return nullptr;
+        const auto path = name.substr(day_prefix.size());
+        U::AActor* candidate{};
+        if (discovered) candidate = zone::find_level_actor(world, path);
+        else
+        {
+            const auto separator = path.find(':');
+            if (separator == path.npos || !silverfish::world_path::object(path.substr(0, separator))) return nullptr;
+            candidate = find<U::AActor>(RC::to_wstring(path).c_str());
+        }
+        auto* day = attached_actor(candidate, world, day_class, name, discovered);
+        return ready_day(day, instance) ? day : nullptr;
     }
 
     std::optional<double> saved_seconds(U::UObject* save)
@@ -337,9 +360,10 @@ namespace
         U::UObject *sky{}, *mesh{}, *material{};
     };
 
-    std::optional<SkyTargets> sky_targets(U::UWorld* world, U::UObject* day, U::UObject* light, std::string_view name)
+    std::optional<SkyTargets> sky_targets(U::UWorld* world, U::UObject* day, U::UObject* light,
+        std::string_view name, bool discovered = false)
     {
-        auto* sky = attached_actor(object_field(day, STR("SkySphere")), world, sky_class, name);
+        auto* sky = attached_actor(object_field(day, STR("SkySphere")), world, sky_class, name, discovered);
         if (!sky || object_field(sky, STR("Sun_Component")) != light) return {};
         auto* mesh = object_field(sky, STR("SkySphereMesh"));
         auto* material = object_field(sky, STR("Sky material"));
@@ -365,10 +389,10 @@ namespace
     };
 
     std::optional<WeatherTargets> weather_targets(U::UWorld* world, U::UObject* day,
-        std::string_view fog_name, std::string_view cloud_name)
+        std::string_view fog_name, std::string_view cloud_name, bool discovered = false)
     {
-        auto* fog = attached_actor(object_field(day, STR("HightFog")), world, fog_class, fog_name);
-        auto* cloud = attached_actor(object_field(day, STR("Clouds_Ref")), world, cloud_class, cloud_name);
+        auto* fog = attached_actor(object_field(day, STR("HightFog")), world, fog_class, fog_name, discovered);
+        auto* cloud = attached_actor(object_field(day, STR("Clouds_Ref")), world, cloud_class, cloud_name, discovered);
         auto* height = object_field(fog, STR("Component"));
         auto* volume = object_field(cloud, STR("VolumetricCloudComponent"));
         auto* material = object_field(day, STR("ClodMat_Inst"));
@@ -581,7 +605,7 @@ namespace
     {
         U::FWeakObjectPtr world, driver, controller, pawn, save, blast, siren;
         U::UFunction *blast_address{}, *siren_address{};
-        const Profile* bound_profile{};
+        std::string map;
         Clock::time_point expires{}, next_sample{};
         std::string sample;
         std::array<Strike, 4> strikes{};
@@ -896,24 +920,71 @@ const weather::Profile* weather::profile(std::string_view area)
     return found != profiles.end() && found->map == area ? &*found : nullptr;
 }
 
+std::optional<weather::Profile> weather::profile_for_actor(std::string_view area, std::string_view day)
+{
+    if (const auto* known = profile(area))
+        return known->day == day ? std::optional{*known} : std::nullopt;
+    if (!world_path::package(area) || !day.starts_with(day_prefix) || day.size() > day_prefix.size() + 384) return {};
+    const auto path = day.substr(day_prefix.size());
+    const auto dot = path.find('.');
+    constexpr std::string_view level{":PersistentLevel."};
+    const auto separator = path.find(level);
+    if (dot == path.npos || separator == path.npos || separator <= dot + 1 ||
+        !world_path::package(path.substr(0, dot))) return {};
+    const auto token = [](std::string_view value) {
+        return !value.empty() && std::ranges::all_of(value, [](char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        });
+    };
+    if (!token(path.substr(dot + 1, separator - dot - 1)) || !token(path.substr(separator + level.size()))) return {};
+    return Profile{area, {}, day, {}, {}, {}};
+}
+
+namespace
+{
+    std::string discover_day(U::UWorld* world, U::UObject* instance)
+    {
+        if (!U::FUObjectHashTables::IsAvailable()) return {};
+        auto* type = find<U::UClass>(day_class);
+        if (!type) return {};
+        std::vector<U::FWeakObjectPtr> candidates;
+        U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(type, [&](U::UObjectBase* base) {
+            auto* object = static_cast<U::UObject*>(base);
+            if (live(object) && object->GetClassPrivate() == type && object->HasAnyFlags(U::RF_WasLoaded))
+                candidates.emplace_back(object);
+        });
+        std::string result;
+        for (const auto& candidate : candidates)
+        {
+            auto* day = attached_actor(candidate.Get(), world, day_class, {}, true);
+            if (!ready_day(day, instance) || !sun_targets(day)) continue;
+            if (!result.empty()) return {};
+            result = RC::to_utf8_string(day->GetFullName());
+        }
+        return result;
+    }
+}
+
 std::optional<weather::Targets> weather::resolve_targets(U::UWorld* world, U::UObject* instance, const Profile& profile)
 {
+    const bool discovered = profile.world.empty();
     if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables() || !live(world) ||
         !exact(instance, instance_class) || object_field(world, STR("OwningGameInstance")) != instance ||
-        !silverfish::world_path::package(profile.map) || world->GetFullName() != RC::to_wstring(profile.world)) return {};
+        !world_path::package(profile.map) || (!discovered && world->GetFullName() != RC::to_wstring(profile.world)))
+        return {};
     const auto path = world->GetPathName();
     if (std::wstring_view{path}.substr(0, path.find('.')) != RC::to_wstring(profile.map)) return {};
-    auto* day = authored_day(world, instance, profile.day);
+    auto* day = authored_day(world, instance, profile.day, discovered);
     const auto sun = day ? sun_targets(day) : std::nullopt;
     if (!sun) return {};
     Targets result{day, sun->north, sun->sun, sun->light};
-    if (const auto sky = sky_targets(world, day, sun->light, profile.sky))
+    if (const auto sky = sky_targets(world, day, sun->light, profile.sky, discovered))
     {
         result.sky = sky->sky;
         result.sky_mesh = sky->mesh;
         result.sky_material = sky->material;
     }
-    if (const auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud))
+    if (const auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud, discovered))
     {
         result.fog = fog_cloud->fog;
         result.height = fog_cloud->height;
@@ -952,20 +1023,19 @@ void weather::append_resident(std::string& frame, const session_observation::Sna
     }
     const auto& local = host.pawns.front();
     const auto now = Clock::now();
-    if (!resident.bound_profile || resident.bound_profile->map != host.map || resident.world.Get() != host.world ||
+    if (resident.map != host.map || resident.world.Get() != host.world ||
         resident.driver.Get() != host.driver || resident.controller.Get() != host.controller ||
         resident.pawn.Get() != local.actor || resident.save.Get() != local.save)
     {
         resident = {};
-        const auto* selected = profile(host.map);
-        if (!selected || local.controller != host.controller ||
+        if (!world_path::package(std::string_view{host.map}) || local.controller != host.controller ||
             !current_host(host.world, host.driver, host.controller, local.actor, local.save)) return;
         resident.world = host.world;
         resident.driver = host.driver;
         resident.controller = host.controller;
         resident.pawn = local.actor;
         resident.save = local.save;
-        resident.bound_profile = selected;
+        resident.map = host.map;
     }
     resident.expires = now + observer_lease;
     if (now >= resident.next_sample)
@@ -987,13 +1057,16 @@ void weather::append_resident(std::string& frame, const session_observation::Sna
             resident.siren_address = find<U::UFunction>(siren_function);
             resident.siren = resident.siren_address;
         }
-        const auto& selected = *resident.bound_profile;
-        const auto targets = resolve_targets(host.world, object_field(host.world, STR("OwningGameInstance")), selected);
+        auto* instance = object_field(host.world, STR("OwningGameInstance"));
+        const auto* known = profile(host.map);
+        const auto day = known ? std::string{} : discover_day(host.world, instance);
+        const auto selected = known ? std::optional{*known} : profile_for_actor(host.map, day);
+        const auto targets = selected ? resolve_targets(host.world, instance, *selected) : std::nullopt;
         if (targets && sample_serial < max_serial)
         {
-            if (const auto observed = read_view(host.world, local.save, selected, *targets))
+            if (const auto observed = read_view(host.world, local.save, *selected, *targets))
             {
-                resident.sample = sample_row(selected, *observed, ++sample_serial);
+                resident.sample = sample_row(*selected, *observed, ++sample_serial);
                 append_storm_ambience(resident.sample, host.world, targets->day);
             }
         }

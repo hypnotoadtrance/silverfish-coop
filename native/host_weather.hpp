@@ -35,6 +35,7 @@ namespace silverfish::native_host_weather
     };
 
     const Profile* profile(std::string_view area);
+    std::optional<Profile> profile_for_actor(std::string_view area, std::string_view day);
     std::optional<Targets> resolve_targets(RC::Unreal::UWorld* world, RC::Unreal::UObject* instance,
         const Profile& profile);
     std::optional<Sample> read_view(RC::Unreal::UWorld* world, RC::Unreal::UObject* save,

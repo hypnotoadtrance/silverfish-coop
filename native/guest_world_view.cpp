@@ -90,9 +90,15 @@ namespace
     struct Lease
     {
         U::FWeakObjectPtr world, instance, driver, connection, pawn, save;
-        const host::Profile* profile{};
         std::array<U::FWeakObjectPtr, targets.size()> topology;
-        std::string visit;
+        std::string map, day, visit;
+
+        host::Profile profile() const
+        {
+            if (const auto* known = host::profile(map)) return *known;
+            return {map, {}, day, {}, {}, {}};
+        }
+
         host::Sample original, requested;
         bool realtime{}, changed_weather{}, rain_skipped{};
         std::int64_t saved_ticks{};
@@ -482,7 +488,7 @@ namespace
     {
         std::string_view visit;
         std::uint64_t sequence{};
-        const host::Profile* profile{};
+        host::Profile profile{};
         host::Sample sample;
     };
 
@@ -523,8 +529,9 @@ namespace
         const auto [end, issue] = std::from_chars(serial.data(), serial.data() + serial.size(), result.sequence);
         if (issue != std::errc{} || end != serial.data() + serial.size() || !result.sequence ||
             result.sequence > 9'007'199'254'740'991ull) return {};
-        result.profile = host::profile(fields[4]);
-        if (!result.profile || fields[5] != result.profile->day) return {};
+        const auto profile = host::profile_for_actor(fields[4], fields[5]);
+        if (!profile) return {};
+        result.profile = *profile;
         using Range = std::pair<double, double>;
         constexpr Range angles{-360, 360}, unit{-1.01, 1.01};
         const auto clock = number(fields[6], 0, 922337203685.0);
@@ -569,7 +576,7 @@ namespace
     bool same_scope(const Lease& current, U::UWorld* world, const join::ClockSeat& seat, const host::Profile& profile,
         std::string_view visit)
     {
-        return current.world.Get() == world && current.profile == &profile && current.visit == visit &&
+        return current.world.Get() == world && current.map == profile.map && current.day == profile.day && current.visit == visit &&
             current.driver.Get() == seat.driver && current.connection.Get() == seat.connection &&
             current.pawn.Get() == seat.pawn && current.save.Get() == seat.save &&
             current.instance.Get() == object_field(world, STR("OwningGameInstance"));
@@ -644,7 +651,7 @@ namespace
         const bool projected_objects_restored = protect([&] {
             const auto old = weak_targets(previous);
             auto* instance = previous.instance.Get();
-            const auto current = host::resolve_targets(world, instance, *previous.profile);
+            const auto current = host::resolve_targets(world, instance, previous.profile());
             bool day_restored = true;
             if (live_actor(old.day, world) && instance && object_field(old.day, STR("Game Instance")) == instance)
                 day_restored = write_flag(old.day, updater, previous.realtime);
@@ -677,7 +684,7 @@ namespace
         const auto seconds = current.requested.seconds;
         const auto minutes = static_cast<std::uint64_t>(seconds) / 60;
         std::string row = std::format("native-world-view\tapplied\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            current.profile->map, current.profile->day, current.visit, current.sequence, seconds, observed.north[0],
+            current.map, current.day, current.visit, current.sequence, seconds, observed.north[0],
             observed.north[1], observed.north[2], observed.sun[0], observed.sun[1], observed.sun[2],
             observed.visible ? 1 : 0, observed.intensity);
         if (observed.sky)
@@ -701,7 +708,7 @@ namespace
     bool observe(Lease& current, const host::Targets& scene, U::UWorld* world, const join::ClockSeat& seat)
     {
         if (flag(scene.day, updater) != false || game_ticks(seat.save) != current.saved_ticks) return false;
-        const auto measured = host::read_view(world, seat.save, *current.profile, scene);
+        const auto measured = host::read_view(world, seat.save, current.profile(), scene);
         if (!measured || !matches_sun(*measured, current.requested)) return false;
         const bool sky = current.requested.sky && measured->sky &&
             matches_direction(*measured->sky, *current.requested.sky);
@@ -722,8 +729,8 @@ namespace
     {
         if (!lease) return false;
         const auto now = Clock::now();
-        const auto bound = join::clock_seat(world, lease->visit, lease->profile->map);
-        if (!bound || lease->expires <= now || !same_scope(*lease, world, *bound, *lease->profile, lease->visit))
+        const auto bound = join::clock_seat(world, lease->visit, lease->map);
+        if (!bound || lease->expires <= now || !same_scope(*lease, world, *bound, lease->profile(), lease->visit))
         {
             release();
             return false;
@@ -736,7 +743,7 @@ namespace
         }
         if (now >= lease->next_check)
         {
-            const auto scene = host::resolve_targets(world, lease->instance.Get(), *lease->profile);
+            const auto scene = host::resolve_targets(world, lease->instance.Get(), lease->profile());
             if (!scene || !same_topology(*lease, *scene) || !observe(*lease, *scene, world, *bound))
             {
                 release();
@@ -762,7 +769,7 @@ namespace
         const auto reject = [&](std::string_view problem, std::string_view pawn = "-") {
             return report(fields[0], bridge_sequence, pawn, problem);
         };
-        const auto seat = join::clock_seat(world, frame.visit, frame.profile->map);
+        const auto seat = join::clock_seat(world, frame.visit, frame.profile.map);
         if (!seat || !live(world) || bridge_sequence <= 0) return reject(invalid);
         const auto pawn = RC::to_utf8_string(seat->pawn->GetFullName());
         if (pawn.empty() || pawn.size() > 512 || pawn.find_first_of("\t\r\n") != pawn.npos) return reject(invalid);
@@ -772,18 +779,18 @@ namespace
         const auto ticks = game_ticks(seat->save);
         if (!ticks) return reject("native_world_clock_unavailable", pawn);
         auto* instance = object_field(world, STR("OwningGameInstance"));
-        if (lease && !same_scope(*lease, world, *seat, *frame.profile, frame.visit) && !release())
+        if (lease && !same_scope(*lease, world, *seat, frame.profile, frame.visit) && !release())
             return reject("native_world_projection_restore_unverified", pawn);
-        auto scene = host::resolve_targets(world, instance, *frame.profile);
+        auto scene = host::resolve_targets(world, instance, frame.profile);
         if (lease && (!scene || !same_topology(*lease, *scene)))
         {
             if (!release()) return reject("native_world_projection_restore_unverified", pawn);
-            scene = host::resolve_targets(world, instance, *frame.profile);
+            scene = host::resolve_targets(world, instance, frame.profile);
         }
         if (!scene) return reject("native_world_day_cycle_unavailable", pawn);
         if (!lease)
         {
-            const auto stock = host::read_view(world, seat->save, *frame.profile, *scene);
+            const auto stock = host::read_view(world, seat->save, frame.profile, *scene);
             const auto realtime = flag(scene->day, updater);
             if (!stock || !realtime) return reject("native_world_sun_readback_unavailable", pawn);
             if (frame.sample.weather && !stock->weather) return reject("native_world_weather_components_unavailable", pawn);
@@ -794,7 +801,8 @@ namespace
             current.connection = seat->connection;
             current.pawn = seat->pawn;
             current.save = seat->save;
-            current.profile = frame.profile;
+            current.map = frame.profile.map;
+            current.day = frame.profile.day;
             current.visit = frame.visit;
             current.original = *stock;
             current.realtime = *realtime;
@@ -860,7 +868,7 @@ namespace silverfish::native_guest_world_view
 
     bool has_lease(U::UWorld* world, std::string_view visit, std::string_view map)
     {
-        if (!U::IsInGameThreadRaw() || !lease || lease->visit != visit || lease->profile->map != map) return false;
+        if (!U::IsInGameThreadRaw() || !lease || lease->visit != visit || lease->map != map) return false;
         try { return current_lease(world); }
         catch (const std::exception&) { release(); return false; }
     }

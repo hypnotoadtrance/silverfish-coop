@@ -5,8 +5,11 @@ import math
 import re
 import time
 
+from .authored_world_view import WORLD_VIEW_ACTORS
+from .content_paths import actor_package
 from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
+from .native_map_preflight import valid_campaign_package
 
 KEY = "native_weather_sirens"
 SIREN_PLAY = "native-weather-siren-play"
@@ -26,9 +29,20 @@ LIGHTNING_MIN_LIFE = 0.08
 LOCAL_APPLY = "native-world-view-apply-local"
 LOCAL_CAPABILITY = "native_world_view_apply_local"
 ALREADY_OBSERVED = "native_world_snapshot_already_observed"
+DAY_UNAVAILABLE = "native_world_day_cycle_unavailable"
 RAIN_FIELDS = ("rain_intensity", "rain_x", "rain_y", "rain_z")
 MAX_SIRENS = 4
 _SOURCE = re.compile(r"/Game/[A-Za-z0-9_/.:]{1,378}")
+
+
+def valid_day_actor(area, actor):
+    if not valid_campaign_package(area) or not isinstance(actor, str):
+        return False
+    if authored := WORLD_VIEW_ACTORS.get(area):
+        return actor == authored
+    actor_class, _, path = actor.partition(" ")
+    return (actor_class == "DayCycle_SunControler_BP_C" and actor_package(path) is not None
+            and "-" not in path)
 
 
 def valid_rain(values):
