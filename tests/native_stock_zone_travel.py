@@ -6941,10 +6941,14 @@ async def prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, c
     revision = checkpoint(engine)["revision"]
 
     async def wait_for_wall(step, pending):
-        async with asyncio.timeout(5):
-            while (reply := await fixture.action(step, pawn)) in pending:
-                await asyncio.sleep(.08)
-            return reply
+        reply = b""
+        try:
+            async with asyncio.timeout(5):
+                while (reply := await fixture.action(step, pawn)) in pending:
+                    await asyncio.sleep(.08)
+                return reply
+        except TimeoutError as error:
+            raise TimeoutError(f"Wall probe {step} did not settle after {reply!r}") from error
 
     outcomes = []
     for source in ("actor", "overlap", "query"):
@@ -6961,11 +6965,17 @@ async def prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, c
         assert blocked == b"stock_wall_blocked_separated_host", (source, blocked)
         assert host.native_request_visit() == visit and checkpoint(engine)["revision"] == revision
         outcomes.append(source)
+    runtime.write_json(shared / "b-wall-source-collision-modes.json", {
+        "verified": True, "map": visit[1], "visit": visit[0], "revision": revision, "modes": outcomes,
+    })
+
     async def read_shape():
-        reply = await wait_for_wall(222, (b"stock-wall-fixture-waiting-for-resize",))
-        label, width, length = reply.split(b"\t")
-        assert label == b"stock-wall-fixture-sized", reply
-        return [float(width), float(length)]
+        reply = await wait_for_wall(222, (b"stock-wall-fixture-waiting-for-resize",
+                                          b"zone_fixture_wall_no_blocker_hit",
+                                          b"zone_fixture_wall_separated_pawn_crossed"))
+        fields = reply.split(b"\t")
+        assert len(fields) == 3 and fields[0] == b"stock-wall-fixture-sized", reply
+        return [float(value) for value in fields[1:]]
 
     original = await read_shape()
     try:
