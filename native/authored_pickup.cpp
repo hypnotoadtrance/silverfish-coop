@@ -1493,13 +1493,14 @@ namespace
             state.save.Get() == resident_quest_save(world, pawn);
     }
 
-    bool resident_quest_identity(U::UWorld* world, const ResidentAuthoredQuestActor& entry, bool visible_level = false)
+    std::optional<U::FName> resident_quest_identity(U::UWorld* world, const ResidentAuthoredQuestActor& entry,
+        bool visible_level = false)
     {
         auto* actor = entry.actor.Get();
         const auto quest = resident_authored_quest_id(world, actor, visible_level);
-        return quest && source_box(actor) == entry.box.Get() &&
-            RC::to_utf8_string(quest->ToString()) == entry.quest &&
-            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) == entry.class_path;
+        if (!quest || source_box(actor) != entry.box.Get() || RC::to_utf8_string(quest->ToString()) != entry.quest ||
+            RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != entry.class_path) return {};
+        return quest;
     }
 
     bool hide_resident_authored_quest(U::UWorld* world, ResidentAuthoredQuestActor& entry)
@@ -1593,8 +1594,10 @@ namespace
     bool active_resident_authored_quest(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
     {
         auto* actor = U::Cast<U::AActor>(entry.actor.Get());
-        return !entry.retired && actor && resident_quest_identity(world, entry, true) && role(actor) == 3 &&
-            silverfish::native_quest_rewards::active_dead_drop(resident_authored_quests.save.Get(), actor);
+        if (entry.retired || !actor) return false;
+        const auto quest = resident_quest_identity(world, entry, true);
+        return quest && role(actor) == 3 && silverfish::native_stock_quest_journal::active_item_objective(
+            resident_authored_quests.save.Get(), *quest, actor->GetClassPrivate());
     }
 
     ResidentAuthoredQuestActor* current_resident_authored_quest(U::UWorld* world, const ResidentSource& binding)
@@ -4460,7 +4463,15 @@ namespace silverfish::native_authored_pickup
         auto* item = source.contains('|') && !pose
             ? silverfish::native_zone::find_streamed_level_actor(world, path, false)
             : silverfish::native_zone::find_level_actor(world, path);
-        if (!live(item)) return "native_quest_placement_actor_pending";
+        if (!live(item))
+        {
+            // A guest clear can race the level unloading. A replacement starts without a projection.
+            const auto known = state.sources.find(source);
+            if (!host && !pose && (known == state.sources.end() ||
+                (!live(known->second.actor.Get()) && known->second.class_path == class_path &&
+                    known->second.quest == quest))) return "cleared";
+            return "native_quest_placement_actor_pending";
+        }
         if (RC::to_utf8_string(item->GetPathName()) != path ||
             RC::to_utf8_string(item->GetClassPrivate()->GetPathName()) != class_path)
             return "native_quest_placement_identity_unqualified";

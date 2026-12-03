@@ -159,6 +159,15 @@ namespace
                 track && track->GetSize() == sizeof(U::FName) && entries.bind(save, STR("ActiveQuests"), row, sparse_limit);
         }
 
+        U::FArrayProperty* objective_items() const
+        {
+            auto* items = field<U::FArrayProperty>(type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+            auto* objective = items ? U::CastField<U::FClassProperty>(items->GetInner()) : nullptr;
+            auto* item_type = find<U::UClass>(item_path);
+            return item_type && objective && objective->GetArrayDim() == 1 &&
+                objective->GetMetaClass().Get() == item_type ? items : nullptr;
+        }
+
         bool bind_display()
         {
             auto* name = field<U::FTextProperty>(type, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
@@ -167,16 +176,13 @@ namespace
             auto* icon = field<U::FObjectProperty>(type, STR("Icon_91_1888AD0747DA23F500530E9AAC14D830"));
             auto* descriptions = field<U::FArrayProperty>(type, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
             auto* images = field<U::FArrayProperty>(type, STR("Images_ByStep_92_0AB9A29B482457A8FB719ABB327DDD56"));
-            auto* objectives = field<U::FArrayProperty>(type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+            auto* objectives = objective_items();
             auto* texture_type = find<U::UClass>(STR("/Script/Engine.Texture2D"));
-            auto* item_type = find<U::UClass>(item_path);
             auto* detail = descriptions ? U::CastField<U::FTextProperty>(descriptions->GetInner()) : nullptr;
             auto* image = images ? U::CastField<U::FObjectProperty>(images->GetInner()) : nullptr;
-            auto* objective = objectives ? U::CastField<U::FClassProperty>(objectives->GetInner()) : nullptr;
-            if (!name || !giver || !kind || !texture_type || !item_type || !icon ||
+            if (!name || !giver || !kind || !texture_type || !objectives || !icon ||
                 icon->GetPropertyClass().Get() != texture_type || !detail || detail->GetArrayDim() != 1 ||
-                !image || image->GetArrayDim() != 1 || image->GetPropertyClass().Get() != texture_type ||
-                !objective || objective->GetArrayDim() != 1 || objective->GetMetaClass().Get() != item_type) return false;
+                !image || image->GetArrayDim() != 1 || image->GetPropertyClass().Get() != texture_type) return false;
             display = {name, giver, kind, icon, descriptions, images, objectives};
             return true;
         }
@@ -884,6 +890,25 @@ std::optional<int> journal::active_step(U::UObject* canonical, std::string_view 
     const U::FName key{RC::to_wstring(quest).c_str(), U::FNAME_Find};
     const auto* entry = key.IsNone() ? nullptr : rows.entries.find_value(rows.entries.data(canonical), key);
     return entry ? std::optional{rows.step->GetPropertyValueInContainer(entry)} : std::nullopt;
+}
+
+bool journal::active_item_objective(U::UObject* canonical, const U::FName& quest, U::UClass* item)
+{
+    QuestMap rows;
+    if (!U::IsInGameThreadRaw() || quest.IsNone() || !live(item) || !rows.bind(canonical)) return false;
+    const auto* entry = rows.entries.find_value(rows.entries.data(canonical), quest);
+    if (!entry) return false;
+    const auto step = rows.step->GetPropertyValueInContainer(entry);
+    if (step < 1 || step > rows.final->GetPropertyValueInContainer(entry)) return false;
+
+    auto* objectives = rows.objective_items();
+    if (!objectives) return false;
+    auto* objective = U::CastField<U::FClassProperty>(objectives->GetInner());
+    U::FScriptArrayHelper classes(objectives, objectives->ContainerPtrToValuePtr<void>(entry));
+    if (classes.Num() < 1 || classes.Num() > detail_limit) return false;
+    for (int index = 0; index < classes.Num(); ++index)
+        if (objective->GetObjectPropertyValue(classes.GetRawPtr(index)) == item) return true;
+    return false;
 }
 
 std::optional<int> journal::save_flag(U::UObject* canonical, std::string_view name)

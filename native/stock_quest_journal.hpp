@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace RC::Unreal { class AActor; class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
+namespace RC::Unreal { class AActor; class FName; class UClass; class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_quest_journal
@@ -81,6 +81,8 @@ namespace silverfish::native_stock_quest_journal
     std::string canonical_rows(const session_observation::Snapshot& host);
     bool inactive_or_at_step(RC::Unreal::UObject* canonical, std::string_view quest, int step);
     std::optional<int> active_step(RC::Unreal::UObject* canonical, std::string_view quest);
+    bool active_item_objective(RC::Unreal::UObject* canonical, const RC::Unreal::FName& quest,
+        RC::Unreal::UClass* item);
     std::optional<int> save_flag(RC::Unreal::UObject* canonical, std::string_view key);
     struct MissingContactState
     {
