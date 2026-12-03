@@ -1448,6 +1448,13 @@ namespace
         return refused("stock_deferred_spawn_finish_unavailable");
     }
 
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+    std::string stock_board_approach(const Seat&, const ZoneFixtureRequest&, U::AActor*,
+        const FixtureVector&, std::string_view, std::size_t*);
+    bool stock_party_approach(U::AActor* actor, U::AActor* anchor, bool reposition);
+    bool stock_fixture_publish_guest_pose(const Seat&, U::AActor* pawn);
+#endif
+
     std::string stock_discovered_door_fixture(const Seat& seat, const ZoneFixtureRequest& request)
     {
         constexpr std::string_view observatory = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
@@ -1484,6 +1491,25 @@ namespace
             interact->GetNumParms() != 2 || interact->GetParmsSize() != 2 * sizeof(void*) ||
             interact->GetOuterPrivate() != type)
             return "stock_discovered_door_fixture_input_unavailable";
+
+        if (!round_trip)
+        {
+            auto* placed = U::Cast<U::AActor>(stock);
+            auto* peer = roster.roster->guests.front().pawn;
+            if (!stock_actor(placed, world, 3) || !bool_field(pawn, STR("Dead"), false) ||
+                !bool_field(peer, STR("Dead"), false)) return "stock_discovered_door_fixture_party_unavailable";
+#ifdef SILVERFISH_PRIVATE_STOCK_CRATE
+            // Start the door check at the authored exit, away from PlayerStart.
+            const auto at = placed->K2_GetActorLocation();
+            const ZoneFixtureRequest local{request.token, "local", request.action, request.serial};
+            std::size_t side{};
+            const auto approach = stock_board_approach(seat, local, placed, {at.X(), at.Y(), at.Z()},
+                "stock-discovered-door-approach", &side);
+            if (!approach.starts_with("stock-discovered-door-approach\t")) return approach;
+            if (!stock_party_approach(peer, pawn, true) || !stock_fixture_publish_guest_pose(seat, peer))
+                return "stock_discovered_door_fixture_guest_approach_unavailable";
+#endif
+        }
 
         const auto position = pawn->K2_GetActorLocation();
         auto* door = stock_weather_spawn(world, pawn, type,

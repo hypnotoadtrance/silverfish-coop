@@ -5755,9 +5755,20 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             raw = await fixture.action(213, old_guest)
             assert raw.startswith(b"stock-discovered-door-interacted\t"), raw
             door_name = raw.split(b"\t", 1)[1].decode()
-            event = await wait_for(lambda: next((row for row in worker_events(host.control, since=started)
-                if row.get("event") == "native_authored_zone_request" and row.get("actor") == door_name), None),
-                "the stock discovered door's travel result", timeout=42)
+
+            def door_outcome():
+                events = worker_events(host.control, since=started)
+                for row in events:
+                    if row.get("event") == "native_authored_zone_request" and row.get("actor") == door_name:
+                        return row
+                    if (row.get("event"), row.get("effect")) == ("gameplay_action", "downed"):
+                        runtime.write_json(shared / "b-stock-scripted-door-interrupted.json", {
+                            **identity, "visit": prior_visit, "map": source, "actor": door_name, "event": row,
+                        })
+                        raise AssertionError(f"The party was downed before the Cistern door settled: {row['target']}")
+                return None
+
+            event = await wait_for(door_outcome, "the stock discovered door's travel result", timeout=42)
             assert event["discovered"] and event["kind"] == "door" and event["exit_crossing"] > 0, event
             assert (event["source"], event["destination"], event["entrance"], event["travel_time_step"]) == (
                 CISTERN, CROSSROADS, "CR_Cstrn", 7), event
