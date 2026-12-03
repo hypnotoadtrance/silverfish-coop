@@ -126,7 +126,7 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
             return (census() or {}).get(QUEST_SOURCE)
 
         try:
-            placed = await wait_for(row, "the two-objective stage-three quest pickup", timeout=14)
+            placed = await wait_for(row, "the streamed pickup for a quest with two objectives", timeout=14)
         except AssertionError as error:
             error.add_note(f"Host quest census {census()!r}")
             raise

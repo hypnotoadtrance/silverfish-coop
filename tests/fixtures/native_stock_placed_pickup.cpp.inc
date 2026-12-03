@@ -465,9 +465,8 @@ namespace
     std::size_t quest_pickup_approach{};
     bool quest_pickup_journal_created{};
 
-    bool prepare_quest_pickup_journal(U::UObject* save, U::UObject* actor, const U::FName& quest)
+    bool prepare_quest_pickup_journal(U::UObject* instance, U::UObject* save, U::AActor* actor, const U::FName& quest)
     {
-        auto* table = find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
         TurninMap active;
         auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
         auto* schema = row ? row->GetStruct().Get() : nullptr;
@@ -476,19 +475,24 @@ namespace
         auto* items = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
         auto* item = items ? U::CastField<U::FClassProperty>(items->GetInner()) : nullptr;
         auto* bandage = find<U::UClass>(fixture_bandage_class);
-        const auto* definition = table && schema && table->GetRowStruct().Get() == schema
-            ? table->FindRowUnchecked(quest) : nullptr;
-        if (!definition || !step || !final || !item || !bandage || active.row(quest)) return false;
-        auto* entry = active.add(quest, row);
+        auto* method = instance->GetClassPrivate()->GetFunctionByNameInChain(U::FName{STR("AddQuest_ByName"), U::FNAME_Find});
+        auto* key = field<U::FNameProperty>(method, STR("Quest_ID"));
+        if (!step || !final || !item || !bandage || active.row(quest) || !key || key->GetOffset_Internal() ||
+            !key->HasAnyPropertyFlags(U::CPF_Parm) || method->GetNumParms() != 1 ||
+            method->GetParmsSize() != sizeof(U::FName) || method->GetReturnProperty()) return false;
+        const U::FWeakObjectPtr case_lifetime{actor}, save_lifetime{save};
+        U::FName arguments = quest;
+        instance->ProcessEvent(method, &arguments);
+        if (save_lifetime.Get() != save || object_field(instance, STR("SaveSlot_Ref")) != save) return false;
+        auto* entry = active.row(quest);
         if (!entry) return false;
-        row->CopyCompleteValue(entry, definition);
         U::FScriptArrayHelper objectives(items, items->ContainerPtrToValuePtr<void>(entry));
-        const bool authored = objectives.Num() == 1 && item->GetObjectPropertyValue(objectives.GetRawPtr()) == actor->GetClassPrivate();
+        const bool authored = case_lifetime.Get() == actor && step->GetPropertyValueInContainer(entry) == 1 &&
+            objectives.Num() == 1 && item->GetObjectPropertyValue(objectives.GetRawPtr()) == actor->GetClassPrivate();
         if (authored)
         {
             item->SetObjectPropertyValue(objectives.GetRawPtr(objectives.AddValues(1)), bandage);
             final->SetPropertyValueInContainer(entry, 3);
-            step->SetPropertyValueInContainer(entry, 3);
             namespace journal = silverfish::native_stock_quest_journal;
             if (journal::active_item_objective(save, quest, bandage) &&
                 journal::active_item_objective(save, quest, actor->GetClassPrivate())) return true;
@@ -520,7 +524,7 @@ namespace
     {
         auto* book = stock_placed_actor(world, RC::to_utf8_string(world->GetPathName()) +
             ":PersistentLevel" + std::string{stock_placed_book});
-        // The stock case can stay at its hidden parking position when a fixture opens at a later quest step.
+        // Use the stock book's exposed position for the ordinary Interact approach.
         if (!book || !stock_placed_position_board(actor, book->K2_GetActorLocation())) return false;
         actor->SetActorHiddenInGame(false);
         actor->SetActorEnableCollision(true);
@@ -590,10 +594,12 @@ namespace
             mode->SetPropertyValueInContainer(actor, 2);
             if (verb == "quest-author")
                 return notify_quest_pickup(actor, pawn) ? "stock-placed-quest-author" : "stock_placed_fixture_quest_ping";
-            if (!prepare_quest_pickup_journal(save, actor, quest)) return "stock_placed_fixture_quest_journal";
+            if (!prepare_quest_pickup_journal(seat.instance.Get(), save, actor, quest))
+                return "stock_placed_fixture_quest_journal";
             quest_pickup_journal_created = true;
-            if (!notify_quest_pickup(actor, pawn)) return "stock_placed_fixture_quest_ping";
-            return reveal_quest_pickup(world, actor) ? "stock-placed-quest-activate" : "stock_placed_fixture_quest_reveal";
+            actor->SetActorHiddenInGame(false);
+            actor->SetActorEnableCollision(true);
+            return "stock-placed-quest-activate";
         }
         auto* box = object_field(actor, STR("Box"));
         const auto source = std::string{stock_merchant_map} + "|" + std::string{quest_pickup_actor};
