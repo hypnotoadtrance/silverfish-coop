@@ -19,8 +19,8 @@ An unofficial UE4SS mod that adds co-op via Steam invites or Direct IP to the Wi
 
 ## Install or update
 
-1. Close Project Silverfish on both PCs.
-2. Check the features and test coverage in the release notes. Download **Silverfish-Coop-RC-*.zip**. Both players need the same ZIP and a compatible Steam game build. [Release candidates by publication date](docs/RELEASES.md)
+1. Close Project Silverfish on every PC in the party.
+2. Check the features and test coverage in the release notes. Download **Silverfish-Coop-RC-*.zip**. Everyone needs the same ZIP and a compatible Steam game build. [Release candidates by publication date](docs/RELEASES.md)
 3. In Steam, right-click **Project Silverfish** and choose **Manage → Browse local files**. The game folder contains `SilverFish.exe`.
 4. Extract the ZIP and merge its `SilverFish` folder into the game folder. Replace existing bundled files when prompted. This also updates the included UE4SS loader and its settings.
    If you are upgrading from a Lua build to a Lua-free candidate, follow the extra activation steps before launch. [Lua-free upgrade instructions](bootstrap/README.md#foreground-steam-development-package)

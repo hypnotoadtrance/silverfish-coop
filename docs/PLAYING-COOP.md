@@ -76,7 +76,7 @@ The group confirms Steam joining and Public lobby discovery in its playtests. Au
 
 The network worker targets a 20 Hz heartbeat on active Steam and Direct IP connections. It also checks host world changes every 50 ms. Requests and action cues can still send as soon as they are ready. Unreal applies gameplay changes on its game thread, so low frame rates can still delay when an update appears in the world.
 
-For a Steam bandwidth playtest, enable the report on the PCs you want to measure. Before hosting or joining, run this in PowerShell.
+For a Steam bandwidth playtest, enable the report on the host and guests. With three or four players, capture idle time and ordinary looting and combat in Crossroads or Depot. Before hosting or joining, run this in PowerShell.
 
 ```powershell
 $sfCoopWorkspace = Join-Path $env:LOCALAPPDATA 'SilverfishCoop\Resident'
