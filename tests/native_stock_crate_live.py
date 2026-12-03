@@ -832,7 +832,21 @@ async def streamed_runtime_pickup_focus(shared, fixture, client, identity, roll,
 
     replica = await wait_for(current_projection, "the exact streamed crate projection for stock focus", timeout=2)
     actor = replica["actor"]
-    candidates = (None,) if cabinet else (before["side"],) if before else range(8)
+    if cabinet:
+        candidates = (None,)
+    elif before:
+        candidates = (before["side"],)
+    else:
+        birth = await wait_message(shared, f"b-{stem}-born.json", identity)
+        assert birth["crate"] == roll["crate"], birth
+        crate = birth["spawned_position"]
+        position, rotation = item["transform"]["position"], item["transform"]["rotation"]
+        dx, dy = position[0] - crate[0], position[1] - crate[1]
+        # The roll can land against the toolbox. Try the side away from the box first.
+        angles = (0, 45, -45, 90, -90, 135, -135, 180)
+        bearings = tuple(math.radians(rotation[1] + angle) for angle in angles)
+        candidates = sorted(range(len(angles)), key=lambda side:
+                            -(dx * math.cos(bearings[side]) + dy * math.sin(bearings[side])))
     action = "pickup-press" if before else "pickup-check"
     accepted = PRESSED.decode("ascii") if before else "stock_focus_matched"
     attempts = []
