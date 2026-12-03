@@ -57,9 +57,12 @@ HEALTH_SEQUENCE_UPDATES = "gameplay_health_sequence_updates"
 HEALTH_SEQUENCE_LEVEL = 6
 PLACED_PICKUP_UPDATES = "gameplay_placed_pickup_updates"
 PLACED_PICKUP_LEVEL = 7
+CRATE_ITEM_UPDATES = "gameplay_crate_item_updates"
+CRATE_ITEM_LEVEL = 8
 HEALTH_SEQUENCE = "health_seq"
 JOURNAL_ROW_CHANGES = "native_stock_quest_journal_rows"
 ROW_CHANGES = "rows"
+ITEM_CHANGES = "item_changes"
 FIELD_CHANGES = "fields"
 ROSTER_CHANGES = "rosters"
 WORLD_SECTION = "host_world"
@@ -67,6 +70,8 @@ _HEALTH_SECTION = "native_guest_health"
 _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
 _PICKUP_SECTION = "native_resident_placed_pickups"
+_CRATE_SECTION = "native_loot_rolls"
+_CRATE_ITEM_IDENTITY = {"guid", "class_path"}
 _PICKUP_FIELDS = {
     "native_placed_pickup_items": (_PICKUP_SECTION, "items"),
     "native_placed_pickup_replenished": (_PICKUP_SECTION, "replenished"),
@@ -80,7 +85,7 @@ _TABLES = {
     _PLACEMENT_SECTION: "items",
     _DROP_SECTION: None,
     _PICKUP_SECTION: None,
-    "native_loot_rolls": None,
+    _CRATE_SECTION: None,
     "native_stock_enemy_loot": None,
     "native_stock_doors": "doors",
     "native_stock_switches": "switches",
@@ -175,7 +180,28 @@ def _table(section, field):
     return None
 
 
-def _row_patch(section, before, after):
+def _crate_item_patch(before, after):
+    if not isinstance(before, dict) or not isinstance(after, dict) or before.keys() != after.keys():
+        return None
+    old, new = before.get("items"), after.get("items")
+    if (not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new)
+            or not old or not all(_same_value(before[key], after[key]) for key in before.keys() - {"items"})):
+        return None
+    patch = []
+    for index, (previous, current) in enumerate(zip(old, new)):
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            return None
+        changed, removed = _difference(previous, current)
+        if _CRATE_ITEM_IDENTITY & (changed.keys() | set(removed)):
+            return None
+        if changed or removed:
+            patch.append([index, changed, removed])
+            if len(patch) > max(1, len(new) // 2):
+                return None
+    return patch or None
+
+
+def _row_patch(section, before, after, *, crate_updates=False):
     field = _TABLES[section]
     old, new = _table(before, field), _table(after, field)
     if old is None or new is None:
@@ -191,7 +217,15 @@ def _row_patch(section, before, after):
                 return None
             metadata[key] = after[key]
     changed, removed = _difference(old, new)
+    items = {}
+    if crate_updates and section == _CRATE_SECTION:
+        for crate in changed.keys() & old.keys():
+            if patch := _crate_item_patch(old[crate], changed[crate]):
+                items[crate] = patch
+                del changed[crate]
     count = len(changed) + len(removed)
+    if items:
+        return {"changed": changed, "removed": removed, ITEM_CHANGES: items}
     if metadata and not count or 0 < count <= len(new) // 2 and len(new) >= 4:
         return {"changed": changed, "removed": removed, **metadata}
     return None
@@ -236,12 +270,41 @@ def _apply_rows(gameplay: dict, sections: dict) -> None:
         field = _TABLES[section]
         previous = gameplay[section]
         updated = _apply(_table(previous, field), patch["changed"], patch["removed"])
+        for crate, changes in patch.get(ITEM_CHANGES, {}).items():
+            roll = updated[crate]
+            items = roll["items"].copy()
+            for index, changed, removed in changes:
+                items[index] = _apply(items[index], changed, removed)
+            updated[crate] = {**roll, "items": items}
         if field is None:
             gameplay[section] = updated
         else:
             gameplay[section] = {**previous, field: updated}
             if "sequence" in patch:
                 gameplay[section]["sequence"] = patch["sequence"]
+
+
+def _valid_crate_item_updates(table, rows):
+    updates = rows[ITEM_CHANGES]
+    if (not isinstance(updates, dict) or not updates
+            or not updates.keys() <= table.keys() - rows["changed"].keys() - set(rows["removed"])):
+        return False
+    for crate, changes in updates.items():
+        roll = table[crate]
+        items = roll.get("items") if isinstance(roll, dict) else None
+        if not isinstance(items, list) or not isinstance(changes, list) or not 0 < len(changes) <= max(1, len(items) // 2):
+            return False
+        last = -1
+        for edit in changes:
+            if not isinstance(edit, list) or len(edit) != 3:
+                return False
+            index, changed, removed = edit
+            if (type(index) is not int or not last < index < len(items) or not isinstance(items[index], dict)
+                    or not _valid_patch(items[index], changed, removed)
+                    or _CRATE_ITEM_IDENTITY & (changed.keys() | set(removed)) or not (changed or removed)):
+                return False
+            last = index
+    return True
 
 
 def _pickup_visit(frame, scope):
@@ -416,7 +479,9 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        placed_pickup_updates = valid_base and type(field_updates) is int and field_updates == PLACED_PICKUP_LEVEL
+        crate_updates = valid_base and type(field_updates) is int and field_updates == CRATE_ITEM_LEVEL
+        placed_pickup_updates = (crate_updates
+                                 or valid_base and type(field_updates) is int and field_updates == PLACED_PICKUP_LEVEL)
         health_sequence_updates = (placed_pickup_updates
                                    or valid_base and type(field_updates) is int and field_updates == HEALTH_SEQUENCE_LEVEL)
         roster_updates = health_sequence_updates or valid_base and type(field_updates) is int and field_updates == ROSTER_LEVEL
@@ -468,7 +533,7 @@ class HostSnapshots:
                         continue
                     if section == _PICKUP_SECTION and not pickup_updates:
                         continue
-                    if patch := _row_patch(section, old[section], changed[section]):
+                    if patch := _row_patch(section, old[section], changed[section], crate_updates=crate_updates):
                         rows[section] = patch
                         del changed[section]
             scene_updates = compact or type(field_updates) is int and field_updates == SCENE_FIELD_LEVEL
@@ -507,6 +572,7 @@ class HostSnapshots:
             reply[ROSTER_UPDATES] = True
             reply[HEALTH_SEQUENCE_UPDATES] = True
             reply[PLACED_PICKUP_UPDATES] = True
+            reply[CRATE_ITEM_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -542,6 +608,7 @@ class ClientSnapshots:
         self.roster_updates = False
         self.health_sequence_updates = False
         self.placed_pickup_updates = False
+        self.crate_item_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -563,6 +630,7 @@ class ClientSnapshots:
         self.roster_updates = self.journal_row_updates and reply.get(ROSTER_UPDATES) is True
         self.health_sequence_updates = self.roster_updates and reply.get(HEALTH_SEQUENCE_UPDATES) is True
         self.placed_pickup_updates = self.health_sequence_updates and reply.get(PLACED_PICKUP_UPDATES) is True
+        self.crate_item_updates = self.placed_pickup_updates and reply.get(CRATE_ITEM_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -596,6 +664,9 @@ class ClientSnapshots:
             previous_section = base[section]
             table = _table(previous_section, _TABLES[section])
             if table is None or not isinstance(rows, dict) or not _valid_patch(table, rows.get("changed"), rows.get("removed")):
+                return None
+            if ITEM_CHANGES in rows and (section != _CRATE_SECTION or not self.crate_item_updates
+                                         or not _valid_crate_item_updates(table, rows)):
                 return None
             if section == _PICKUP_SECTION and (not rows["changed"].keys() <= _PICKUP_TABLES
                                                or not set(rows["removed"]) <= {"replenished"}

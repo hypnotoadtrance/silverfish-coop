@@ -1094,7 +1094,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.CRATE_ITEM_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1128,6 +1128,62 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(compact_wire), len(actor_wire))
         self.assertLess(len(compact_wire), len(service.link._encode_response(legacy, snapshot=True)))
         self.assertEqual(stats.snapshot_world_delta_responses, 1)
+
+    def test_crate_item_delta_preserves_exact_order_and_acknowledged_baseline(self):
+        snapshot = gameplay_snapshot
+        host = snapshot.HostSnapshots()
+        guest, legacy = snapshot.ClientSnapshots(), snapshot.ClientSnapshots()
+        crate = full_name(OBSERVATORY, "Loot_Fridge_BP_C_4", "Loot_Fridge_BP_C")
+        item_class = "/Game/Classes/Items/Item_CannedBeans.Item_CannedBeans_C"
+        items = [{"guid": uuid.uuid5(uuid.NAMESPACE_DNS, str(index)).hex.upper(),
+                  "class_path": item_class, "quantity": 1, "transform": {"position": [12, index, 42]}}
+                 for index in range(7)]
+        roll = {"id": "1" * 32, "map": OBSERVATORY, "crate": crate, "items": items}
+        state = {native_loot.STATE_KEY: {crate: roll}, "players": {}}
+
+        def exchange(peer, base="", level=False):
+            reply = host.encode(peer, peer, base, {
+                "ok": True, "zone_epoch": "f" * 32, "zone": OBSERVATORY, "viewer_role": "guest",
+                "travel_in_progress": False, "gameplay": state.copy(),
+            }, field_updates=level)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], len(wire)
+
+        baseline, _ = exchange("guest")
+        display = guest.read(deepcopy(baseline))
+        display[native_loot.STATE_KEY][crate]["items"][0]["quantity"] = 999
+        legacy_base, _ = exchange("legacy")
+        del legacy_base[snapshot.CRATE_ITEM_UPDATES]
+        legacy.read(legacy_base)
+        items[0]["claimed_by"] = "c" * 32
+        lost, _ = exchange("guest", guest.base, snapshot.CRATE_ITEM_LEVEL)
+        items[3]["transform"]["position"][2] += 10
+        latest, size = exchange("guest", guest.base, snapshot.CRATE_ITEM_LEVEL)
+        old, old_size = exchange("legacy", legacy.base, snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(latest[snapshot.BASE], baseline[snapshot.REVISION])
+        self.assertNotEqual(latest[snapshot.REVISION], lost[snapshot.REVISION])
+        patches = latest[snapshot.DELTA][snapshot.ROW_CHANGES][native_loot.STATE_KEY]
+        expected = [[0, {"claimed_by": "c" * 32}, []], [3, {"transform": items[3]["transform"]}, []]]
+        self.assertEqual(patches, {"changed": {}, "removed": [], snapshot.ITEM_CHANGES: {crate: expected}})
+        self.assertLess(size, old_size)
+        self.assertEqual(guest.read(latest), state)
+        self.assertEqual(legacy.read(old), state)
+
+        for invalid in ([], [[True, expected[0][1], []]], [expected[0], expected[0]],
+                        [[0, {"guid": items[3]["guid"]}, []]], [[7, expected[0][1], []]]):
+            with self.subTest(invalid=invalid):
+                bad = deepcopy(latest)
+                bad[snapshot.DELTA][snapshot.ROW_CHANGES][native_loot.STATE_KEY][snapshot.ITEM_CHANGES][crate] = invalid
+                reader = snapshot.ClientSnapshots()
+                reader.read(deepcopy(baseline))
+                with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+                    reader.read(bad)
+                self.assertIsNone(reader.base)
+
+        items[0], items[1] = items[1], items[0]
+        reordered, _ = exchange("guest", guest.base, snapshot.CRATE_ITEM_LEVEL)
+        self.assertEqual(reordered[snapshot.DELTA]["changed"][native_loot.STATE_KEY], state[native_loot.STATE_KEY])
+        self.assertEqual(guest.read(reordered), state)
 
     async def test_quest_placement_updates_compact_only_negotiated_rows(self):
         loose = service.native_loose_pickup
@@ -1375,7 +1431,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.CRATE_ITEM_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1633,7 +1689,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.guest_personal_actions.health_after = 10
         health["sequence"] = 10
         await refresh()
-        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.PLACED_PICKUP_LEVEL)
+        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.CRATE_ITEM_LEVEL)
         self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 10)
         self.assertEqual(received[-1][snapshot.DELTA], {"changed": {}, "removed": []})
         self.assertEqual(client.gameplay_snapshots.base, base)
