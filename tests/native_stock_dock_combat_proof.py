@@ -9,7 +9,8 @@ from unittest.mock import patch
 import uuid
 
 from tools.silverfish import (
-    native_damage_feedback, native_flare, native_guest_drop_record, native_guest_ui, native_host_save,
+    gameplay_snapshot, native_damage_feedback, native_destructibles, native_flare, native_guest_drop_record,
+    native_guest_ui, native_host_save,
     native_resident_combat, native_world_loot, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
@@ -28,6 +29,7 @@ RECONCILIATION_SHOT = 2
 DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 WAREHOUSE_CIRCUIT = f"CircutBox_BP_C {DOCK}.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1"
+WAREHOUSE_PLANK = "Dest_WoodPlank_BP_C_1"
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
 RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
@@ -1056,6 +1058,82 @@ async def warehouse_debris(shared, fixture, identity, *, host=False):
            board=bool(board), visible=visible, replicated=replicated)
 
 
+async def host_warehouse_roster(shared, fixture, engine, worker, identity, checkpoint):
+    area, visit = identity["map"], identity["visit"]
+    assert area == DOCK and worker.zone_epoch == visit
+
+    def stock_rows():
+        rows = worker.last_game.get(native_destructibles.KEY)
+        return rows if native_destructibles.valid_roster(rows) and WAREHOUSE_PLANK in rows else None
+
+    stock = await wait_for(stock_rows, "the Warehouse plank in the native host roster", timeout=10)
+    # Small maps can have fewer rows than the production sparse threshold.
+    # The optional fixture entries represent no actor and never change.
+    padding = [f"SFCoopFixturePresent_{index:02d}" for index in range(max(0, 10 - len(stock)))]
+    snapshot_for_guest = worker.snapshot_for_guest
+
+    def padded_snapshot(*args, **kwargs):
+        reply = snapshot_for_guest(*args, **kwargs)
+        if (reply.get("zone"), reply.get("zone_epoch")) == (area, visit):
+            roster = reply.get("gameplay", {}).get(native_destructibles.KEY)
+            if roster:
+                roster["actors"] = sorted([*roster["actors"], *padding])
+        return reply
+
+    revision = checkpoint(engine)["revision"]
+    counter = "snapshot_roster_deltas_encoded"
+    sent = worker.relay.statistics()[counter]
+    with patch.object(worker, "snapshot_for_guest", side_effect=padded_snapshot):
+        record(shared, "b-stock-warehouse-roster-ready", identity, stock_count=len(stock), padding=padding)
+        await witness(shared, "a-stock-warehouse-roster-ready", identity)
+        await warehouse_debris(shared, fixture, identity, host=True)
+        applied = await witness(shared, "a-stock-warehouse-roster-proof", identity, timeout=12)
+        assert applied["verified"] and WAREHOUSE_PLANK in applied["patch"]["removed"], applied
+    assert worker.relay.statistics()[counter] > sent
+    assert checkpoint(engine)["revision"] == revision and worker.zone_epoch == visit
+    record(shared, "b-stock-warehouse-roster-proof", identity, verified=True, revision=revision,
+           encoded=worker.relay.statistics()[counter] - sent, stock_count=len(stock), padding=len(padding))
+
+
+async def guest_warehouse_roster(shared, fixture, client, identity):
+    stage = await witness(shared, "b-stock-warehouse-roster-ready", identity, timeout=14)
+    assert gameplay_snapshot._native_roster_members is not None, "The embedded roster parser did not load"
+    counter = "snapshot_roster_deltas_decoded"
+    decoded = client.transport.statistics()[counter]
+    reader = client.gameplay_snapshots
+    read = reader.read
+    observed = None
+
+    def read_and_observe(reply):
+        nonlocal observed
+        result = read(reply)
+        patch = reply.get(gameplay_snapshot.DELTA, {}).get(gameplay_snapshot.ROSTER_CHANGES, {}).get(
+            native_destructibles.KEY)
+        if patch and WAREHOUSE_PLANK in patch["removed"]:
+            observed = patch, tuple(result[native_destructibles.KEY]["actors"])
+        return result
+
+    def baseline_ready():
+        roster = client.gameplay.get(native_destructibles.KEY, {})
+        ids = roster.get("actors", ())
+        return (reader.roster_updates and roster.get("epoch") == identity["visit"]
+                and WAREHOUSE_PLANK in ids and set(stage["padding"]) <= set(ids))
+
+    with patch.object(reader, "read", side_effect=read_and_observe):
+        await wait_for(baseline_ready, "the admitted guest's Warehouse breakable roster", timeout=10)
+        record(shared, "a-stock-warehouse-roster-ready", identity)
+        await warehouse_debris(shared, fixture, identity)
+        await wait_for(lambda: observed, "the stock plank removal in a received sparse roster", timeout=10)
+        patch_rows, actors = observed
+        assert WAREHOUSE_PLANK not in actors and set(stage["padding"]) <= set(actors)
+        await wait_for(lambda: client.destructible_playback.applied == (client.stock_interaction_scope(), actors),
+                       "the native game bridge acknowledging the reconstructed roster", timeout=10)
+    assert client.transport.statistics()[counter] > decoded
+    record(shared, "a-stock-warehouse-roster-proof", identity, verified=True,
+           decoded=client.transport.statistics()[counter] - decoded, patch=patch_rows,
+           stock_count=stage["stock_count"], padding=len(stage["padding"]))
+
+
 async def bottle_impact(shared, fixture, identity, kind, *, host=False):
     side = "b" if host else "a"
 
@@ -1252,8 +1330,8 @@ async def guest(shared, fixture, client, identity, role_frame):
         await run_optional(shared, current, "a", warehouse_switch(shared, fixture, current, host=False),
                            name="warehouse-circuit", area=DOCK, timeout=35)
     if os.environ.get(DEBRIS_FLAG) == "1":
-        await run_optional(shared, current, "a", warehouse_debris(shared, fixture, current),
-                           name="warehouse-debris", area=DOCK, timeout=25)
+        await run_optional(shared, current, "a", guest_warehouse_roster(shared, fixture, client, current),
+                           name="warehouse-debris", area=DOCK, timeout=40)
         for kind in ("booze", "acid"):
             await run_optional(shared, current, "a", bottle_impact(shared, fixture, current, kind),
                                name=f"bottle-{kind}", area=DOCK, timeout=27)
@@ -1271,6 +1349,14 @@ async def guest(shared, fixture, client, identity, role_frame):
             await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=40)
     returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
+    if os.environ.get(DEBRIS_FLAG) == "1":
+        def current_roster():
+            confirmed = client.gameplay_snapshots._confirmed
+            return (confirmed is not None and confirmed.scope[:2] == (returned["visit"], OBSERVATORY)
+                    and client.gameplay.get(native_destructibles.KEY, {}).get("map") in (None, OBSERVATORY))
+
+        await wait_for(current_roster, "a fresh snapshot baseline after the Dock roster's visit", timeout=12)
+        record(shared, "a-stock-warehouse-roster-new-visit", returned, verified=True, previous_visit=current["visit"])
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         await verify_standing_guest(shared, fixture, returned, "dock-return")
     return returned
@@ -1289,8 +1375,8 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         await run_optional(shared, current, "b", warehouse_switch(shared, fixture, current, host=True),
                            name="warehouse-circuit", area=DOCK, timeout=35)
     if os.environ.get(DEBRIS_FLAG) == "1":
-        await run_optional(shared, current, "b", warehouse_debris(shared, fixture, current, host=True),
-                           name="warehouse-debris", area=DOCK, timeout=25)
+        await run_optional(shared, current, "b", host_warehouse_roster(shared, fixture, engine, worker, current, checkpoint),
+                           name="warehouse-debris", area=DOCK, timeout=40)
         for kind in ("booze", "acid"):
             await run_optional(shared, current, "b", bottle_impact(shared, fixture, current, kind, host=True),
                                name=f"bottle-{kind}", area=DOCK, timeout=27)
