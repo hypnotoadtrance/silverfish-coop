@@ -686,7 +686,9 @@ class _TransportStatistics:
 
 
 def _compress_frame(frame: bytes) -> bytes:
-    compressor = zlib.compressobj(level=1, zdict=_SNAPSHOT_DICTIONARY)
+    # The bundled zlib-ng level 2 compresses hex fields in application
+    # messages more effectively while retaining the same wire format.
+    compressor = zlib.compressobj(level=2, zdict=_SNAPSHOT_DICTIONARY)
     return _COMPRESSED_SNAPSHOT + compressor.compress(frame) + compressor.flush()
 
 

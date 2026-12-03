@@ -1480,7 +1480,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         protocol = self.client._protocol
         self.assertTrue(protocol.compressed_requests)
         self.assertTrue(self.host._protocols[self.request["guest_id"]].compressed_requests)
-        payload = {"action": "transfer", "target": "stock-item:" + "1A4C" * 500}
+        payload = {"action": "transfer", "target": "stock-item:" + Random(17).randbytes(640).hex()}
         seen = []
 
         async def received(_, request):
