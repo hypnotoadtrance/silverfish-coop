@@ -8183,16 +8183,18 @@ class Client:
                 try:
                     result = await self.gameplay_action(native_crate_outcome.REPORT, operation, report)
                 except link.LinkError:
-                    if not resident or not native_loot.resident_vehicle(crate, area) or attempt == 3:
+                    if not resident or attempt == 3:
                         raise
-                    # The original local roll and operation remain exact if a reply is lost.
+                    # The host may already have accepted this exact roll.
+                    await asyncio.sleep(.05)
                     continue
                 except ValueError as error:
                     if resident:
-                        if str(error) != native_loot.REPLENISHMENT_PENDING or attempt == 3:
+                        if attempt == 3 or str(error) not in (
+                                native_loot.REPLENISHMENT_PENDING, "native_loot_bridge_busy",
+                                "native_actions_busy", "game_snapshot_unavailable"):
                             raise
-                        # The exact stock roll already exists locally. Retransmit
-                        # its receipt while the host finishes checking the visit.
+                        # Keep the local loot and the original operation while the host catches up.
                         await asyncio.sleep(.05)
                         continue
                     if not str(error).startswith("native_loot_import_") or self.stock_interaction_scope() != scope:

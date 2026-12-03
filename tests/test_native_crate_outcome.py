@@ -8,7 +8,7 @@ import uuid
 
 from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
 from tools.silverfish import native_loot, native_world_loot, party, runtime, service
-from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT, LocalCommandReplyUnavailable
+from tools.silverfish.local_bridge import CRATE_OUTCOME_INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.runtime import NATIVE_RESIDENT_GUEST_STATUS, _read_crate_state, split_crate_input_outcomes
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -611,6 +611,54 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first, second)
         self.assertEqual(first.args[:2], (transfer.REPORT, operation))
         client.bridge.command.assert_not_awaited()
+
+    async def test_ordinary_crate_reuses_its_roll_after_busy_bridge_and_lost_host_reply(self):
+        client, scope = self.confirmed_pickup_client()
+        client.bridge.local_bridge = object()
+        client.provisional_crate_rolls = {}
+        client.trace_crate_timing = False
+        client.world_loot_wake = asyncio.Event()
+        client.world_loot = native_world_loot.Projection()
+        client.stack_drop_projection = SimpleNamespace(admission=0)
+        client.gameplay = {}
+        owner = client.invite["character_id"]
+        party.add_player(self.host.party, owner)
+        self.host.native_recipients = lambda: {owner: {"connected": True, "pawn": "guest pawn"}}
+        operation = "a" * 32
+        adopted = False
+
+        async def adopt(action, pawn, crate, slot, character, *items, **options):
+            nonlocal adopted
+            self.assertEqual((action, pawn, crate, character), (transfer.ADOPT, "guest pawn", self.crate, owner))
+            if self.bridge.command.await_count == 1:
+                raise LocalCommandNotSubmitted("host bridge occupied")
+            self.assertFalse(adopted)
+            adopted = True
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = adopt
+        issued = []
+
+        async def send(action, nonce, report):
+            issued.append((action, nonce, report))
+            _, local, settlement = client.provisional_crate_rolls[self.crate]
+            self.assertEqual((local["id"], local["items"]), (operation, self.outcome["items"]))
+            self.assertFalse(settlement.done())
+            result = await transfer.accept(self.host, self.bridge, owner, report, nonce, resident=True)
+            if len(issued) == 2:
+                raise link.ActionTimeout("host reply lost after adoption")
+            client.gameplay[native_loot.STATE_KEY] = {self.crate: result["native_loot_roll"]}
+            return result
+
+        client.gameplay_action = AsyncMock(side_effect=send)
+        result = await client.open_stock_crate(scope, operation, self.crate, 9, {"outcome": self.outcome})
+        self.assertEqual(issued, [(transfer.REPORT, operation, issued[0][2])] * 3)
+        self.assertEqual(result["native_loot_roll"], client.gameplay[native_loot.STATE_KEY][self.crate])
+        self.assertEqual([row["id"] for row in self.host.party["receipts"][owner]], [operation])
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertFalse(client.provisional_crate_rolls)
+        client.bridge.command.assert_not_awaited()
+        self.assertEqual(self.bridge.command.await_count, 2)
 
     def test_resident_crate_and_pickup_inputs_keep_separate_scoped_queues(self):
         bridge = runtime.Bridge(None, None)

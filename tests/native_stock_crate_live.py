@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
 from tools.silverfish.authored_loot import SMALL_CABINET as LAB_CABINET
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
@@ -565,7 +566,25 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
     stem = f"stock-{name}"
     failure = None
     try:
-        proof = await host_open(shared, fixture, engine, host, identity, character, pawn, checkpoint, crate, stem)
+        if crate == CRATE and name == "crate":
+            command = engine.bridge.local_bridge.command
+            reports = []
+            adopt = native_crate_outcome.ADOPT.encode("ascii")
+
+            async def refuse_first_adoption(payload, timeout, **options):
+                fields = payload.rstrip(b"\n").split(b"\t", 5)
+                if len(fields) == 6 and fields[1] == adopt and fields[3].decode("ascii") == crate:
+                    reports.append((fields[2], fields[3], fields[5]))
+                    if len(reports) == 1:
+                        raise LocalCommandNotSubmitted("crate adoption fixture held the native command lane")
+                return await command(payload, timeout, **options)
+
+            with patch.object(engine.bridge.local_bridge, "command", refuse_first_adoption):
+                proof = await host_open(shared, fixture, engine, host, identity, character, pawn, checkpoint, crate, stem)
+            assert len(reports) == 2 and reports[0] == reports[1], reports
+            proof["busy_adoption_retried"] = True
+        else:
+            proof = await host_open(shared, fixture, engine, host, identity, character, pawn, checkpoint, crate, stem)
     except BaseException as error:
         failure = error
         raise
