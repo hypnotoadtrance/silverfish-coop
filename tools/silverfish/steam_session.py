@@ -134,12 +134,12 @@ class _TitleSteamJoin:
             self._public_expires = time.monotonic() + _TITLE_OFFER_LIFETIME
             return rows
 
-    async def _join(self, lobby: int) -> SteamRoute:
+    async def _join(self, lobby: int, *, public_listing: PublicLobby | None = None) -> SteamRoute:
         session = self._session
         self._require_idle()
         self._reset_offers()
         try:
-            route = await session.transport.join(lobby)
+            route = await session.transport.join(lobby, public_listing=public_listing)
             if session._role or session.pump.done() or session.transport.lobby != route.lobby:
                 raise SteamTransportError("The Steam title lobby was closed before it was ready.")
         except BaseException:
@@ -156,7 +156,7 @@ class _TitleSteamJoin:
                 raise SteamTransportError("The public lobby selection expired.")
             if not row.compatible:
                 raise SteamBuildMismatch(row.version)
-            return await self._join(lobby)
+            return await self._join(lobby, public_listing=row)
 
     async def take_invite(self) -> SteamRoute | None:
         async with self._session._lock:
@@ -270,7 +270,8 @@ class SteamSession:
                 # Keep checking cancellation while Steam retires a previous lobby request.
                 deferred_invite = lobby, time.monotonic() + _DEFERRED_INVITE_TIMEOUT
 
-    async def open_lobby(self, lobby: int, *, browser_nonce: str | None = None) -> bool:
+    async def open_lobby(self, lobby: int, *, browser_nonce: str | None = None,
+                         public_listing: PublicLobby | None = None) -> bool:
         if self.title_join is not None:
             return False
         async with self._lock:
@@ -283,7 +284,7 @@ class SteamSession:
             source = "\tbrowser" if browser_nonce else ""
             _status(self.title_bridge, "joining_lobby")
             try:
-                route = await self.transport.join(lobby)
+                route = await self.transport.join(lobby, public_listing=public_listing)
                 if self._role or self.pump.done():
                     self._leave()
                     return False

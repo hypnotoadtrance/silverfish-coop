@@ -5,7 +5,7 @@ import time
 from typing import Protocol
 
 from . import direct_ip
-from .steam_transport import PublicLobby, SteamBuildMismatch, SteamRoute
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamRoute
 from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
 from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
 
@@ -238,13 +238,21 @@ class JoinForms:
     async def _open_lobby(self, key):
         row = next(row for row in self._lobbies if key == f"lobby-{row.lobby}")
         if time.monotonic() >= self._lobbies_expires:
-            return await self._search()
+            refreshed = await self._search(previous_lobby=row.lobby)
+            current = next((lobby for lobby in self._lobbies if lobby.lobby == row.lobby), None)
+            if current is None:
+                return refreshed
+            if (current.owner, current.fingerprint) != (row.owner, row.fingerprint):
+                return self._lobby_page("This lobby changed. Select it again to join.", focus=key)
+            row = current
         if not row.compatible:
             return self._lobby_page("The lobby is running an incompatible build.")
         try:
             self._route = await self._steam.open_lobby(row.lobby)
         except SteamBuildMismatch:
-            return await self._search("The lobby is running an incompatible build.")
+            return await self._search("The lobby is running an incompatible build.", previous_lobby=row.lobby)
+        except SteamLobbyChanged:
+            return await self._search("This lobby changed. Select it again to join.", previous_lobby=row.lobby)
         except (OSError, RuntimeError, ValueError):
             return await self._search("Could not join this Steam lobby.")
         return await self._connect()

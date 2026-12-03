@@ -35,7 +35,7 @@ class _Steam:
         return False
 
     async def public_lobbies(self):
-        return (PublicLobby(11, "Fixture Public Host", BUILD, True),)
+        return (PublicLobby(11, "Fixture Public Host", BUILD, True, 99, FINGERPRINT),)
 
     async def open_lobby(self, lobby):
         assert lobby == self.route.lobby and self.opened == 0

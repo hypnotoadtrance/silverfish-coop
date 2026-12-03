@@ -20,7 +20,7 @@ from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
-    _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _MAGIC, _PUBLIC_KEY,
+    _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_join_forms import JoinForms
@@ -541,6 +541,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(browse.choices[0].label, f"Fixture Host · {VERSION}")
                 self.assertIs(await forms.handle(f"lobby-{LOBBY + 1}", {}), browse)
                 self.assertIsNone(guest.transport.lobby)
+                # The same listing can refresh and open without requiring another click.
+                forms._lobbies_expires = guest.title_join._public_expires = 0
 
                 catalogue = await forms.handle(lobby_key, {})
                 self.assertEqual((catalogue.name, catalogue.fields, catalogue.note),
@@ -588,6 +590,86 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(guest.transport.lobby, LOBBY)
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_native_public_protected_lobby_prompts_only_after_the_host_requests_password(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        _, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        store = self.enterContext(CampaignStore(self.directory / "campaign"))
+        control = self.enterContext(Control(self.directory / "host-run", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True},
+                                          "fixture password", steam_profile=host.transport.peer_profile)
+        server = await link.start_host(
+            "127.0.0.1", 0, "127.0.0.1", 32123, identity, authority.admit, authority.disconnected,
+            on_request=authority.guest_request, enroll=enrollment,
+        )
+        self.addAsyncCleanup(server.close)
+        profile = self.directory / "guest-profile"
+        profile.mkdir()
+        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=profile,
+                                     endpoint_fingerprint=guest.fingerprint_for, native_title=True, timeout=6)
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(settings.close)
+        self.addAsyncCleanup(forms.close)
+        async with host.playing(role="host"):
+            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+            with patch.object(service, "staged_build", return_value=BUILD):
+                listing = await forms.open("steam-public")
+                self.assertEqual(listing.fields, ())
+                page = await forms.handle(listing.focus, {})
+                self.assertEqual((page.name, page.focus), ("join-password", "password"))
+                self.assertTrue(page.fields[0].password)
+                rejected = await forms.handle("connect", {"password": "incorrect"})
+                self.assertEqual((rejected.name, rejected.focus), ("join-password", "password"))
+                catalogue = await forms.handle("connect", {"password": "fixture password"})
+                self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
+                self.assertEqual(guest.transport.lobby, LOBBY)
+        self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_public_selection_requires_the_same_campaign_and_public_listing(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        original, replacement = "e" * 64, "f" * 64
+        await host.transport.host(32124, fingerprint=original, access="public")
+        saved = self.platform.metadata.copy()
+        settings = Mock(spec=TitleJoinSettings)
+        settings.connect_native = AsyncMock(return_value=NativeJoinCatalog("c" * 32, (), None, ""))
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        key = f"lobby-{LOBBY}"
+
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                self.platform.metadata.update(saved)
+                listing = await forms.open("steam-public")
+                self.assertEqual(listing.focus, key)
+                if expired:
+                    forms._lobbies_expires = guest.title_join._public_expires = 0
+                self.platform.metadata[_METADATA_KEY] = saved[_METADATA_KEY].replace(original, replacement)
+                with patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as enter:
+                    refreshed = await forms.handle(key, {})
+                self.assertEqual(enter.call_count, 0 if expired else 1)
+                self.assertEqual((refreshed.name, refreshed.focus, refreshed.note),
+                                 ("join-steam-public", key, "This lobby changed. Select it again to join."))
+                settings.connect_native.assert_not_awaited()
+                self.assertIsNone(guest.transport.lobby)
+                self.assertIsNone(guest._route)
+
+        del self.platform.metadata[_PUBLIC_KEY]
+        unavailable = await forms.handle(key, {})
+        self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
+        settings.connect_native.assert_not_awaited()
+        self.assertIsNone(guest.transport.lobby)
+
+        self.platform.metadata.update(saved)
+        await forms.handle("refresh", {})
+        catalogue = await forms.handle(key, {})
+        self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
+        settings.connect_native.assert_awaited_once()
+        self.assertEqual(settings.connect_native.await_args.args[-2:], ("", original))
 
     async def test_guest_transport_loss_reopens_catalogue_and_admits_a_fresh_runtime(self):
         idle_timeout = 3.5

@@ -57,9 +57,9 @@ class Steam:
         return self.invited
 
     async def public_lobbies(self):
-        open_lobbies = (PublicLobby(11, "Fixture Public Host", "fixture-build", True),) if self.public_available else ()
-        return (*open_lobbies, PublicLobby(12, "Other Build", "other-build", False),
-                PublicLobby(14, "Protected Host", "fixture-build", True))
+        open_lobbies = (PublicLobby(11, "Fixture Public Host", "fixture-build", True, 99, FINGERPRINT),) if self.public_available else ()
+        return (*open_lobbies, PublicLobby(12, "Other Build", "other-build", False, 100, FINGERPRINT),
+                PublicLobby(14, "Protected Host", "fixture-build", True, 99, FINGERPRINT))
 
     async def open_lobby(self, lobby):
         assert lobby in (11, 14) and self.route is None

@@ -28,7 +28,7 @@ _PUBLIC_KEY = "silverfishcoop-public"
 _HOST_NAME = "silverfishcoop-host"
 _BUILD_KEY = "silverfishcoop-build"
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
-_DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):{_FINGERPRINT.pattern}")
+_DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):({_FINGERPRINT.pattern})")
 _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
 _MAGIC = b"SFQ1"
@@ -55,6 +55,10 @@ _CALLBACK_SESSION_REQUEST = 1251
 
 class SteamTransportError(RuntimeError):
     """A Steam lobby or relay failure safe to show in the game UI."""
+
+
+class SteamLobbyChanged(SteamTransportError):
+    """A public listing no longer identifies the lobby that Steam opened."""
 
 
 class SteamBuildMismatch(SteamTransportError):
@@ -94,6 +98,8 @@ class PublicLobby:
     host_name: str
     version: str | None
     compatible: bool
+    owner: int
+    fingerprint: str
 
 
 @dataclass(slots=True)
@@ -335,12 +341,12 @@ class SteamTransport:
             if marker and _steam_id(host_id := int(marker[1])) and host_id != self.api.local_id:
                 version, compatible = self._lobby_build(lobby)
                 results.append(PublicLobby(lobby, self._display_name(self.api.lobby_data(lobby, _HOST_NAME)),
-                                           version, compatible))
+                                           version, compatible, host_id, marker[2]))
         return tuple(results)
 
-    async def join(self, lobby: int) -> SteamRoute:
-        """Join a Steam invite and bind the local endpoint for catalogue and gameplay."""
-        if not _steam_id(lobby):
+    async def join(self, lobby: int, *, public_listing: PublicLobby | None = None) -> SteamRoute:
+        """Join a Steam lobby and bind the local endpoint for catalogue and gameplay."""
+        if not _steam_id(lobby) or public_listing is not None and public_listing.lobby != lobby:
             raise SteamTransportError("The Steam invite has an invalid lobby.")
         lobby = await self._lobby_call(lobby)
         self.lobby = lobby
@@ -361,6 +367,10 @@ class SteamTransport:
             host_version, compatible = self._lobby_build(lobby)
             if not compatible:
                 raise SteamBuildMismatch(host_version)
+            if public_listing is not None and (
+                    (owner, fingerprint) != (public_listing.owner, public_listing.fingerprint)
+                    or self.api.lobby_data(lobby, _PUBLIC_KEY) != _METADATA_VERSION):
+                raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
             self._owner = owner
             self._refresh_roster()
             if not self._allowed(owner):
