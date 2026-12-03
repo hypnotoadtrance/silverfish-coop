@@ -2,11 +2,10 @@
 
 import re
 import time
-import uuid
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_stock_quest_journal, party
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .native_stock_quest_journal import runtime_source
@@ -232,20 +231,13 @@ def scope(host, actor, selected_board):
 
 
 async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
-    options = {"timeout": 5}
-    if mode == "apply" and getattr(bridge, "local_bridge", None) is not None:
-        options["command_id"] = uuid.uuid4().hex
+    request = command, verb, mode, pawn, board, quest, *arguments
     try:
-        try:
-            snapshot = await bridge.command(command, verb, mode, pawn, board, quest, *arguments, **options)
-        except (TimeoutError, LocalCommandReplyUnavailable):
-            if "command_id" not in options:
-                raise
-            try:
-                snapshot = await bridge.command(command, verb, "recover", pawn, board, quest,
-                                                timeout=1.5, command_id=options["command_id"])
-            except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
-                raise LocalCommandReplyUnavailable("The stock board settlement receipt is unavailable") from error
+        if mode == "apply":
+            read = command, verb, "recover", pawn, board, quest
+            snapshot = await command_with_receipt(bridge, request, read, timeout=5)
+        else:
+            snapshot = await bridge.command(*request, timeout=5)
     except LocalCommandNotSubmitted as error:
         # The game never claimed this command. The stock menu can keep the
         # offer open so the player can retry against the current journal.

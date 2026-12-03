@@ -29,6 +29,20 @@ from tools.silverfish.service import Client, Host
 from tools.silverfish.udp_ownership import verify_loopback_socket
 
 
+class ActionDeadlineTests(unittest.TestCase):
+    def test_visit_and_merchant_keep_the_native_settlement_budget(self):
+        trade = {"action": "native-finite-shop-buy", "operation_id": "b" * 32, "target": "A" * 32 + "@40"}
+        scoped = {**trade, "zone_epoch": "a" * 32, "merchant": "Shop_BP_C Observatory.Counter"}
+        self.assertEqual(link.checkpoint_action_timeout(trade), 15.0)
+        self.assertEqual(link.checkpoint_action_timeout(scoped), 15.0)
+        self.assertEqual(link.checkpoint_action_timeout({
+            "action": "native-quest-turnin", "operation_id": "b" * 32,
+            "target": "Clt_DrillHead", "zone_epoch": "a" * 32,
+        }), 28.0)
+        self.assertIsNone(link.checkpoint_action_timeout({**scoped, "action": "snapshot"}))
+        self.assertIsNone(link.checkpoint_action_timeout({**scoped, "unrelated": True}))
+
+
 class NetworkTickTests(unittest.IsolatedAsyncioTestCase):
     async def test_early_work_keeps_the_periodic_deadline(self):
         now = 0.

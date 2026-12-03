@@ -7,6 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish import native_resident_barter as barter
 from tools.silverfish import party
 from tools.silverfish.travel import OBSERVATORY
@@ -118,7 +119,7 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exchange_recovers_after_lost_native_reply_and_preserves_worker_receipt(self):
         report = barter.parse_reply(*exchange_reply())
-        self.bridge.command.side_effect = [asyncio.TimeoutError(), report]
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("lost barter reply"), report]
         with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)) as retain:
             output = await self.perform()
             self.assertEqual(await self.perform(), output)

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_finite_shop, native_shop_view, party, runtime
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.native_finite_shop import GUNSMITH, MERCHANTS, matching_report
 from tools.silverfish.native_shop_view import ShopView
 
@@ -74,13 +75,25 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                                native_recipients=lambda: {"guest": {"pawn": pawn, "connected": True}},
                                party=party.load_party(None))
         host.party["players"]["guest"] = {"downed": False}
-        bridge = SimpleNamespace(command=AsyncMock(side_effect=[dict(game, native_finite_shop=quote),
-                         dict(game, native_finite_shop=filed, **{native_finite_shop.REPLY: True})]))
+        inspected = dict(game, native_finite_shop=quote)
+        settled = dict(game, native_finite_shop=filed, **{native_finite_shop.REPLY: True})
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+            inspected, LocalCommandNotSubmitted("game did not claim trade"),
+            inspected, LocalCommandReplyUnavailable("trade reply changed"), settled,
+        ]))
         args = host, bridge, "guest", "native-finite-shop-sell"
+        with self.assertRaisesRegex(party.RuleError, "finite_shop_refused_bridge_busy"):
+            await native_finite_shop.perform(*args, f"{guid}@12/4", session, merchant=actor)
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping)
+        self.assertFalse(host.party["receipts"])
         result = await native_finite_shop.perform(*args, f"{guid}@12/4", session, merchant=actor)
         self.assertEqual(await native_finite_shop.perform(*args, f"{guid}@12/4", session, merchant=actor), result)
-        self.assertEqual(bridge.command.await_count, 2)
-        bridge.command.assert_awaited_with("native-finite-shop-sell", pawn, guid, "4", "12", "100", actor, timeout=7)
+        self.assertEqual(bridge.command.await_count, 5)
+        applied, recovered = bridge.command.await_args_list[-2:]
+        self.assertEqual(applied.args, ("native-finite-shop-sell", pawn, guid, "4", "12", "100", actor))
+        self.assertEqual(recovered.args, (native_finite_shop.RECOVER, *applied.args))
+        self.assertEqual(recovered.kwargs["command_id"], applied.kwargs["command_id"])
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping)
         host.checkpoint_native.assert_not_awaited()
         self.assertEqual(result["native_finite_sale"]["remaining_quantity"], 6)
         self.assertEqual(host.party["economy"]["wallet"], 112)

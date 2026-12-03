@@ -7,6 +7,7 @@ import time
 
 from . import party
 from .content_paths import actor_package, item_class_name
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
 from .native_map_preflight import valid_campaign_package
 from .native_gold import valid_guid
 from .native_tape_profiles import BLANK_CLASS
@@ -34,7 +35,8 @@ TRADE_REPORTS = {
     "native-finite-shop-buy": "native_finite_purchase",
     "native-finite-shop-sell": "native_finite_sale",
 }
-COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity")
+RECOVER = "native-finite-shop-recover"
+COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity", RECOVER)
 REPLY = "native-finite-shop-reply"
 PURCHASED_ROW = "native-finite-shop-purchased-row"
 REMAINING_ROW = "native-finite-shop-remaining-row"
@@ -110,6 +112,8 @@ def parse_resident_reply(raw, fields):
     _, _, _, phase, area, accepted, message = rows[0]
     if accepted != "accepted":
         raise RuntimeError(message or "The native merchant request was refused")
+    if fields[1] == RECOVER:
+        fields = (fields[0], *fields[2:])
     if len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
         raise RuntimeError("The native merchant receipt omitted the stock report")
     try:
@@ -319,8 +323,15 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     try:
         try:
             invocation = "native-finite-shop-buy-quantity" if not sale and selected_quantity is not None else action
-            snapshot = await bridge.command(invocation, pawn, guid, str(quantity), str(price), str(wallet),
-                                            *merchant_args, timeout=7)
+            arguments = pawn, guid, str(quantity), str(price), str(wallet), *merchant_args
+            if resident:
+                snapshot = await command_with_receipt(bridge, (invocation, *arguments),
+                                                      (RECOVER, invocation, *arguments), timeout=7)
+            else:
+                snapshot = await bridge.command(invocation, *arguments, timeout=7)
+        except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
+            host.native_checkpoint_unsafe = False
+            raise party.RuleError("finite_shop_refused_bridge_busy") from error
         except RuntimeError as error:
             if str(error).startswith("finite_shop_refused_"):
                 host.native_checkpoint_unsafe = False

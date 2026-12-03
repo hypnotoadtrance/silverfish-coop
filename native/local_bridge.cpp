@@ -229,6 +229,7 @@ namespace
     constexpr std::string_view merchant_sell_action = "native-finite-shop-sell";
     constexpr std::string_view merchant_buy_action = "native-finite-shop-buy";
     constexpr std::string_view merchant_buy_quantity_action = "native-finite-shop-buy-quantity";
+    constexpr std::string_view merchant_recover_action = "native-finite-shop-recover";
     constexpr std::string_view take_ammo_host_action = "native-inventory-take-ammo";
     constexpr std::string_view take_ammo_guest_action = "native-resident-take-ammo-local";
     constexpr std::string_view guest_inventory_capture_action = "native-guest-inventory-bootstrap-capture";
@@ -581,12 +582,17 @@ namespace
             (fields.size() == 13 && (fields[7] == "receive" || fields[7] == "reduce" || fields[7] == "restore-ammo"));
     }
 
+    bool merchant_mutation(std::string_view action)
+    {
+        return action == merchant_sell_action || action == merchant_buy_action || action == merchant_buy_quantity_action;
+    }
+
     bool merchant_field_count(std::string_view action, std::size_t count)
     {
         if (action == merchant_list_action) return count == 3 || count == 4;
         if (action == merchant_quote_action) return count == 4 || count == 5;
-        return (action == merchant_sell_action || action == merchant_buy_action || action == merchant_buy_quantity_action) &&
-            (count == 7 || count == 8);
+        if (action == merchant_recover_action) return count == 8 || count == 9;
+        return merchant_mutation(action) && (count == 7 || count == 8);
     }
 
     std::size_t native_field_limit(NativeCommand action)
@@ -700,8 +706,8 @@ namespace
                 if (action == silverfish::native_resident_barter::exchange_action) return NativeCommand::resident_barter_exchange;
                 if (action == silverfish::native_resident_sewer::authority_action) return NativeCommand::resident_sewer_host;
                 if (action == take_ammo_host_action) return NativeCommand::resident_take_ammo_host;
-                if (action == merchant_list_action || action == merchant_quote_action || action == merchant_sell_action ||
-                    action == merchant_buy_action || action == merchant_buy_quantity_action) return NativeCommand::resident_merchant;
+                if (action == merchant_list_action || action == merchant_quote_action || action == merchant_recover_action ||
+                    merchant_mutation(action)) return NativeCommand::resident_merchant;
                 if (action == resident_cooked_meal_action) return NativeCommand::resident_cooked_meal;
                 if (action == resident_passive_tick_action) return NativeCommand::resident_passive_tick;
                 if (action == resident_personal_consumable_action && id_end + 1 + payload.size() <= resident_item_use_limit)
@@ -8349,23 +8355,36 @@ namespace
         return {};
     }
 
+    template <typename Result>
+    struct ResidentMutationReceipt
+    {
+        RC::Unreal::FWeakObjectPtr world, canonical;
+        std::vector<std::string> identity;
+        Result result;
+
+        static auto* save(const observation::Snapshot& connection)
+        {
+            return connection.pawns.empty() ? nullptr : connection.pawns.front().save;
+        }
+
+        bool belongs_to(const observation::Snapshot& connection) const
+        {
+            auto* current = save(connection);
+            return current && world.Get() == connection.world && canonical.Get() == current;
+        }
+    };
+
     silverfish::stock_board_contract::Result resident_board_result(const observation::Snapshot& connection,
         std::span<const std::string_view> fields, silverfish::stock_board_contract::Source source)
     {
         namespace contract = silverfish::stock_board_contract;
-        struct Receipt
-        {
-            RC::Unreal::FWeakObjectPtr world, canonical;
-            std::vector<std::string> identity;
-            contract::Result result;
-        };
+        using Receipt = ResidentMutationReceipt<contract::Result>;
         // The worker serializes host board settlements. Retain the latest result
         // even if its mailbox ticket expires while the game is applying it.
         static thread_local std::optional<Receipt> receipt;
-        auto* canonical = connection.pawns.empty() ? nullptr : connection.pawns.front().save;
+        auto* canonical = Receipt::save(connection);
         const std::array identity{fields[0], fields[1], fields[2], fields[4], fields[5], fields[6]};
-        if (receipt && (receipt->world.Get() != connection.world || receipt->canonical.Get() != canonical))
-            receipt.reset();
+        if (receipt && !receipt->belongs_to(connection)) receipt.reset();
         if (fields[3] == "recover")
         {
             if (fields.size() == 7 && canonical && receipt && std::ranges::equal(receipt->identity, identity))
@@ -9507,6 +9526,50 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
+    silverfish::finite_shop::Result resident_stock_trade(const observation::Snapshot& connection,
+        std::span<const std::string_view> fields)
+    {
+        namespace shop = silverfish::finite_shop;
+        using Receipt = ResidentMutationReceipt<shop::Result>;
+        static thread_local std::optional<Receipt> receipt;
+        if (receipt && !receipt->belongs_to(connection)) receipt.reset();
+        const auto verb = fields[1];
+        if (verb == merchant_recover_action)
+        {
+            if (receipt && receipt->identity.front() == fields[0] &&
+                std::ranges::equal(std::span{receipt->identity}.subspan(1), fields.subspan(2)))
+                return receipt->result;
+            return {false, "native_finite_shop_receipt_unavailable", {}};
+        }
+        const bool mutation = merchant_mutation(verb);
+        if (mutation && receipt && receipt->identity.front() == fields[0])
+            return {false, "native_finite_shop_command_id_reused", {}};
+
+        const bool listing = verb == merchant_list_action, quote = verb == merchant_quote_action;
+        const std::size_t required = listing ? 3 : quote ? 4 : 7;
+        shop::Request request;
+        if (listing) request.operation = shop::Operation::list;
+        else if (quote) request.operation = shop::Operation::quote_sale;
+        else if (verb == merchant_sell_action) request.operation = shop::Operation::sell;
+        else if (verb == merchant_buy_quantity_action) request.operation = shop::Operation::buy_quantity;
+        else request.operation = shop::Operation::buy;
+        request.pawn = fields[2];
+        if (fields.size() > required) request.merchant = fields.back();
+        if (!listing) request.guid = fields[3];
+        if (mutation)
+        {
+            request.quantity = title_number<int>(fields[4]).value_or(-1);
+            request.price = title_number<int>(fields[5]).value_or(-1);
+            request.wallet = title_number<int>(fields[6]).value_or(-1);
+        }
+        auto result = shop::transact_stock(connection, request);
+        // Only this bounded result survives the request. The readback above
+        // never needs a live menu, a second stock quote, or another exchange.
+        if (auto* canonical = Receipt::save(connection); mutation && canonical && native_scope_id(fields[0]))
+            receipt = Receipt{connection.world, canonical, {fields.begin(), fields.end()}, result};
+        return result;
+    }
+
     void dispatch_resident_shop(std::int64_t ticket, NativeCommand action,
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine,
         const std::shared_ptr<const std::string>& catalog)
@@ -9527,28 +9590,10 @@ namespace
 
         const auto area = observation::world_package(world);
         const auto host = silverfish::native_host_resume::observe_ordinary(world, std::nullopt);
-        shop::Result result{false, "finite_shop_refused_ordinary_host_scope", {}};
+        shop::Result result{false, fields[1] == merchant_recover_action ? "native_finite_shop_receipt_unavailable"
+            : "finite_shop_refused_ordinary_host_scope", {}};
         if (host && host->phase == observation::Phase::hosting && host->connection)
-        {
-            const bool listing = fields[1] == merchant_list_action, quote = fields[1] == merchant_quote_action;
-            const std::size_t required = listing ? 3 : quote ? 4 : 7;
-            shop::Request request;
-            if (listing) request.operation = shop::Operation::list;
-            else if (quote) request.operation = shop::Operation::quote_sale;
-            else if (fields[1] == merchant_sell_action) request.operation = shop::Operation::sell;
-            else if (fields[1] == merchant_buy_quantity_action) request.operation = shop::Operation::buy_quantity;
-            else request.operation = shop::Operation::buy;
-            request.pawn = fields[2];
-            if (fields.size() > required) request.merchant = fields.back();
-            if (!listing) request.guid = fields[3];
-            if (!listing && !quote)
-            {
-                request.quantity = title_number<int>(fields[4]).value_or(-1);
-                request.price = title_number<int>(fields[5]).value_or(-1);
-                request.wallet = title_number<int>(fields[6]).value_or(-1);
-            }
-            result = shop::transact_stock(*host->connection, request);
-        }
+            result = resident_stock_trade(*host->connection, fields);
         std::string reply;
         append_loot_columns(reply, {"native-finite-shop-reply", "1", fields[0], "hosting", area,
             result.accepted ? "accepted" : "error", result.message});

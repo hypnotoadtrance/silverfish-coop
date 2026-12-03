@@ -33,6 +33,7 @@ _CARD = re.compile(r"stock:(shelf|limited|buyback|backpack):([0-9A-F]{32})\Z")
 _QUANTITY_CARD = re.compile(r"stock-(open|cancel|amount):(shelf|limited|buyback):([0-9A-F]{32})(?::([1-9][0-9]{0,9}))?\Z")
 _UNLOAD_CARD = re.compile(r"stock-unload:([0-9A-F]{32})\Z")
 _REFRESH_AFTER_REFUSAL = {
+    "finite_shop_refused_bridge_busy",
     "native_finite_shop_quote_changed", "native_finite_shop_item_unavailable", "insufficient_funds",
     "insufficient_merchant_funds", "finite_shop_refused_shop_quote_changed",
     "finite_shop_refused_shop_funds_unavailable", "finite_shop_refused_shop_offer_no_longer_available",

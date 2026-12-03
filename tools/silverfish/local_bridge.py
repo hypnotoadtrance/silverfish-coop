@@ -8,6 +8,7 @@ from enum import IntEnum
 import os
 from pathlib import Path
 import time
+import uuid
 
 from .guest_request_scope import mark_effect
 
@@ -50,11 +51,25 @@ class LocalCommandDeferred(LocalCommandNotSubmitted):
 
 
 class LocalCommandReplyUnavailable(RuntimeError):
-    """The game could have executed the command before both replies were lost."""
+    """The game may have executed the command without a readable reply."""
 
 
 class LocalCommandInvalidPayload(ValueError):
     """The worker rejected a command before submitting it to the game."""
+
+
+async def command_with_receipt(bridge, apply, read, *, timeout):
+    """Recover the exact native receipt without executing the mutation again."""
+    if getattr(bridge, "local_bridge", None) is None:
+        return await bridge.command(*apply, timeout=timeout)
+    command_id = uuid.uuid4().hex
+    try:
+        return await bridge.command(*apply, timeout=timeout, command_id=command_id)
+    except (TimeoutError, LocalCommandReplyUnavailable):
+        try:
+            return await bridge.command(*read, timeout=1.5, command_id=command_id)
+        except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
+            raise LocalCommandReplyUnavailable("The stock settlement receipt is unavailable") from error
 
 
 COMBAT_REPLY_WAIT = 0.75

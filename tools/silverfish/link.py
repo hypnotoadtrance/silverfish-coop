@@ -226,7 +226,9 @@ _ACTION_ERRORS = {
 
 def checkpoint_action_timeout(payload: Action) -> float | None:
     """Return the bounded request budget for a stock action that can take a checkpoint."""
-    if payload.keys() != {"action", "operation_id", "target"} or not isinstance(payload["action"], str):
+    required = {"action", "operation_id", "target"}
+    if (not required <= payload.keys() <= required | {"zone_epoch", "merchant"}
+            or not isinstance(payload["action"], str)):
         return None
     action, target = payload["action"], payload["target"]
     if action == "native-quest-turnin" and target == "Clt_Wire":

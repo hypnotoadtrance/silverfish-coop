@@ -12,7 +12,7 @@ import zlib
 
 from . import native_finite_shop, native_guest_inventory, native_inventory, native_npc_barter, party
 from .content_paths import actor_package, item_class_name
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_gold import valid_guid
 
 
@@ -292,7 +292,7 @@ class HostBarter:
                 if not verified(result):
                     raise BarterReplyError("The stock NPC barter result did not match the admitted view")
                 break
-            except (TimeoutError, BarterReplyError):
+            except (TimeoutError, LocalCommandReplyUnavailable, BarterReplyError):
                 if timeout != 1.0:
                     raise
             except LocalCommandNotSubmitted as error:
