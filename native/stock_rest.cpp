@@ -368,10 +368,9 @@ namespace
             named_object(owner.substr(dot + 1)) && named_object(path.substr(level + separator.size()));
     }
 
-    bool visible_placed_actor(Unreal::UObject* actor, Unreal::UObject* world)
+    bool visible_level_actor(Unreal::UObject* actor, Unreal::UObject* world)
     {
         if (!is_live(actor) || !is_false(actor, STR("bActorIsBeingDestroyed")) ||
-            !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
             !named_object(actor->GetName())) return false;
         auto* placed = static_cast<Unreal::AActor*>(actor);
         // UE4SS GetWorld follows outers to the streamed package's world.
@@ -379,6 +378,20 @@ namespace
         return actor->GetOuterPrivate() == placed->GetLevel() &&
             silverfish::native_zone::visible_actor_level(placed, static_cast<Unreal::UWorld*>(world));
     }
+
+    bool visible_placed_actor(Unreal::UObject* actor, Unreal::UObject* world)
+    {
+        return visible_level_actor(actor, world) && actor->HasAnyFlags(Unreal::RF_WasLoaded);
+    }
+
+    std::optional<RC::StringViewType> rest_start_name(RC::StringViewType marker)
+    {
+        constexpr RC::StringViewType prefix{STR("start:")};
+        if (!marker.starts_with(prefix) || !named_object(marker.substr(prefix.size()))) return {};
+        return marker.substr(prefix.size());
+    }
+
+    Unreal::AActor* persistent_recovery_start(Unreal::UWorld* world, RC::StringViewType exact_name = {});
 
     bool persistent_actor(Unreal::UObject* actor, Unreal::UObject* world)
     {
@@ -397,7 +410,7 @@ namespace
     std::optional<BedSettings> bed_settings(Unreal::UObject* bed, Unreal::UObject* world)
     {
         auto* base = find<Unreal::UClass>(bed_class);
-        if (!base || !is_live(bed) || !bed->IsA(base) || !visible_placed_actor(bed, world)) return {};
+        if (!base || !is_live(bed) || !bed->IsA(base) || !visible_level_actor(bed, world)) return {};
         for (const auto* path : {interaction_path, sleep_path, bed_script_path})
         {
             auto* function = find<Unreal::UFunction>(path);
@@ -458,7 +471,7 @@ namespace
             !authority(pawn, world) || !authority(controller, world) || !has_role(bed, 3) ||
             !is_false(pawn, STR("Dead")) || !is_false(controller, STR("Loading"))) return false;
 
-        return visible_placed_actor(bed, world) &&
+        return visible_level_actor(bed, world) &&
                object_field(world, STR("NetDriver")) == net && object_field(net, STR("World")) == world &&
                field<Unreal::FObjectProperty>(net, STR("ServerConnection")) && !object_field(net, STR("ServerConnection")) &&
                object_field(world, STR("OwningGameInstance")) == instance &&
@@ -825,6 +838,27 @@ namespace
     rest::Result refused(std::string_view reason) { return {rest::Outcome::refused, reason, {}}; }
     rest::Result unverified(std::string_view reason) { return {rest::Outcome::unverified, reason, {}}; }
 
+    struct CheckpointMarker { RC::StringType bed, entrance; };
+
+    std::optional<CheckpointMarker> checkpoint_marker(Unreal::UObject* bed, Unreal::UWorld* world, std::string_view map)
+    {
+        if (!bed->HasAnyFlags(Unreal::RF_WasLoaded))
+        {
+            // A generated bed can vanish when the destination world is loaded again.
+            auto* start = persistent_recovery_start(world);
+            if (!start) return {};
+            const auto name = start->GetName();
+            return CheckpointMarker{STR("start:") + name, name};
+        }
+        const auto level = world->GetName();
+        const auto id = bed->GetName() + STR("-") + level + STR("-");
+        if (!saved_bed_name(id, level) || !verify_stock_bed_id(bed, world, id)) return {};
+        if (persistent_actor(bed, world)) return CheckpointMarker{id, id};
+        const auto path = bed->GetPathName();
+        if (!streamed_bed_path(path, RC::to_wstring(map))) return {};
+        return CheckpointMarker{path, id};
+    }
+
     rest::Result inspect(const host_resume::OrdinaryObservation& host, std::string_view requested)
     {
         if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
@@ -838,13 +872,8 @@ namespace
         const auto settings = bed_settings(bed, world);
         if (!settings) return refused("native_rest_stock_bed_changed");
 
-        const auto level = world->GetName();
-        const auto identifier = bed->GetName() + STR("-") + level + STR("-");
-        if (!saved_bed_name(identifier, level) || !verify_stock_bed_id(bed, world, identifier) ||
-            !current_ordinary_host(host))
-            return refused("native_rest_stock_bed_id_changed");
-        const auto marker = persistent_actor(bed, world) ? identifier : bed->GetPathName();
-        if (marker != identifier && !streamed_bed_path(marker, RC::to_wstring(host.map)))
+        const auto marker = checkpoint_marker(bed, static_cast<Unreal::UWorld*>(world), host.map);
+        if (!marker || !current_ordinary_host(host))
             return refused("native_rest_stock_bed_id_changed");
         if (!measure_reach(pawn, bed, report)) return refused("native_rest_stock_interaction_range_unavailable");
         if (!current_ordinary_host(host)) return refused("native_rest_host_unavailable");
@@ -857,8 +886,8 @@ namespace
 
         report.map = host.map;
         report.pawn = host.connection->pawns.front().name;
-        report.bed = RC::to_utf8_string(marker);
-        report.level = RC::to_utf8_string(level);
+        report.bed = RC::to_utf8_string(marker->bed);
+        report.level = RC::to_utf8_string(world->GetName());
         report.points = *points;
         report.insomnia = *effect;
         if (report.distance > report.range) report.reason = "out_of_range";
@@ -974,10 +1003,10 @@ namespace
         std::array<Unreal::FStrProperty*, names.size()> routes{};
         std::array<Unreal::FString, names.size()> previous{};
         const auto level = RC::to_wstring(host.map);
-        const auto id = RC::to_wstring(report.bed);
-        // Keep the stock entrance while co-op recovery retains the exact streamed actor.
-        const auto entrance = bed->GetName() + STR("-") + world->GetName() + STR("-");
-        const std::array desired{Unreal::FString{level}, Unreal::FString{id}, Unreal::FString{entrance}};
+        const auto marker = checkpoint_marker(bed, world, host.map);
+        if (!marker || marker->bed != RC::to_wstring(report.bed) || !current_ordinary_host(host))
+            return refused("native_rest_stock_bed_id_changed");
+        const std::array desired{Unreal::FString{level}, Unreal::FString{marker->bed}, Unreal::FString{marker->entrance}};
         for (std::size_t index = 0; index < routes.size(); ++index)
         {
             routes[index] = field<Unreal::FStrProperty>(save, names[index]);
@@ -1499,7 +1528,7 @@ namespace
         if (silverfish::world_path::package(*level))
         {
             const auto world = level->substr(level->rfind(STR('/')) + 1);
-            if ((saved_bed_name(*bed_id, world) || streamed_bed_path(*bed_id, *level)) &&
+            if ((saved_bed_name(*bed_id, world) || streamed_bed_path(*bed_id, *level) || rest_start_name(*bed_id)) &&
                 silverfish::native_zone::cooked_campaign_world(RC::to_utf8_string(*level)))
                 package = *level;
         }
@@ -1572,13 +1601,13 @@ namespace
         if (streamed_bed_path(id, RC::to_wstring(session::world_package(world))))
         {
             auto* bed = silverfish::native_zone::find_streamed_level_actor(world, RC::to_utf8_string(id), true);
-            return bed_settings(bed, world) ? bed : nullptr;
+            return visible_placed_actor(bed, world) && bed_settings(bed, world) ? bed : nullptr;
         }
         const auto level = world->GetName();
         const auto name = saved_bed_name(id, level);
         if (!name) return nullptr;
         auto* bed = find<Unreal::UObject>(placed_path(world->GetPathName(), *name).c_str());
-        return bed_settings(bed, world) ? bed : nullptr;
+        return visible_placed_actor(bed, world) && bed_settings(bed, world) ? bed : nullptr;
     }
 
     Vector recovery_position(Unreal::AActor* actor)
@@ -1595,10 +1624,16 @@ namespace
 
     bool recovery_coordinates(const Vector& point) { return std::ranges::all_of(point, coordinate); }
 
-    Unreal::AActor* persistent_recovery_start(Unreal::UWorld* world)
+    Unreal::AActor* persistent_recovery_start(Unreal::UWorld* world, RC::StringViewType exact_name)
     {
         auto* type = find<Unreal::UClass>(STR("/Script/Engine.PlayerStart"));
         if (!type) return nullptr;
+        if (!exact_name.empty())
+        {
+            auto* start = find<Unreal::UObject>(placed_path(world->GetPathName(), exact_name).c_str());
+            return persistent_actor(start, world) && start->IsA(type) && has_role(start, 3)
+                ? static_cast<Unreal::AActor*>(start) : nullptr;
+        }
         std::vector<Unreal::AActor*> starts;
         Unreal::UGameplayStatics::GetAllActorsOfClass(world, type, starts);
         const bool observatory = session::world_package(world) == RC::to_utf8_string(observatory_package);
@@ -1606,7 +1641,7 @@ namespace
         RC::StringType name;
         for (auto* start : starts)
         {
-            if (!persistent_actor(start, world)) continue;
+            if (!persistent_actor(start, world) || !has_role(start, 3)) continue;
             const auto candidate = start->GetName();
             if (observatory && candidate == STR("PlayerStart_4")) return start;
             if (!selected || candidate < name)
@@ -1638,8 +1673,12 @@ namespace
         }
         else if (placement == "fallback_start")
         {
-            if (!streamed_bed_path(RC::to_wstring(id), RC::to_wstring(map))) return {};
-            marker = persistent_recovery_start(world);
+            const auto marker_id = RC::to_wstring(id);
+            if (const auto name = rest_start_name(marker_id))
+                marker = persistent_recovery_start(world, *name);
+            else if (streamed_bed_path(marker_id, RC::to_wstring(map)))
+                marker = persistent_recovery_start(world);
+            else return {};
         }
         else
         {
@@ -1709,8 +1748,13 @@ namespace
         std::string_view id, rest::RecoveryRules rules, std::string_view* diagnostic,
         bool allow_fallback, silverfish::native_host_travel::StockMarker* target = nullptr)
     {
-        if (auto anchor = faction_rest_anchor(roster, canonical, id, rules, diagnostic, target)) return anchor;
-        if (!allow_fallback || !id.starts_with("/") || !recovery_listen_seat(roster, canonical)) return {};
+        const bool named_start = rest_start_name(RC::to_wstring(id)).has_value();
+        if (!named_start)
+        {
+            if (auto anchor = faction_rest_anchor(roster, canonical, id, rules, diagnostic, target)) return anchor;
+            if (!allow_fallback || !id.starts_with("/")) return {};
+        }
+        if (!recovery_listen_seat(roster, canonical)) return {};
         auto anchor = recovery_anchor(roster.world, roster.map, "fallback_start", id, rules, target);
         if (anchor && diagnostic) *diagnostic = {};
         return anchor;

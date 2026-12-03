@@ -40,6 +40,13 @@ def _placed_actor_path(path):
     return None
 
 
+def rest_start_name(bed):
+    if not isinstance(bed, str):
+        return None
+    prefix, separator, name = bed.partition(":")
+    return name if prefix == "start" and separator and _OBJECT_NAME.fullmatch(name) else None
+
+
 def bed_name(destination, bed):
     if (not native_map_preflight.valid_campaign_package(destination)
             or destination in PLAYTEST_MAPS or not isinstance(bed, str) or len(bed) > 256):
@@ -47,6 +54,8 @@ def bed_name(destination, bed):
     if bed.startswith("/"):
         placed = _placed_actor_path(bed)
         return placed[2] if placed and placed[0] != destination else None
+    if start := rest_start_name(bed):
+        return start
     level = destination.rsplit("/", 1)[1]
     name, suffix, tail = bed.partition("-")
     if len(bed) <= 160 and suffix and tail == level + "-" and _OBJECT_NAME.fullmatch(name):
@@ -87,11 +96,14 @@ def alternate_actor(destination, bed, actor):
 def fallback_start_actor(bed, actor, *, destination=None):
     actor_class, _, path = actor.partition(" ")
     placed = _placed_actor_path(path)
-    if not _OBJECT_NAME.fullmatch(actor_class) or not placed or not bed.startswith("/"):
+    if not _OBJECT_NAME.fullmatch(actor_class) or not placed:
         return False
-    package, export, _ = placed
+    package, export, name = placed
+    start = rest_start_name(bed)
+    if not start and (not isinstance(bed, str) or not bed.startswith("/")):
+        return False
     return ((destination is None or package == destination) and package.rsplit("/", 1)[1] == export
-            and bool(bed_name(package, bed)))
+            and bool(bed_name(package, bed)) and (not start or name == start))
 
 
 def saved_rest(level: object, bed: object) -> dict | None:

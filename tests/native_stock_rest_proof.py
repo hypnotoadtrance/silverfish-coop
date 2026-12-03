@@ -22,9 +22,11 @@ RETRY = {b"zone_fixture_pause_lease_unavailable", b"stock_rest_waiting_bed_appro
          b"stock_rest_waiting_guest_clock", b"stock_rest_fixture_stream_loading"}
 
 
-def _scenario(shared, streamed):
+def _scenario(shared, streamed, spawned):
     if streamed:
         return (lambda name: shared / name.replace("stock-rest", "stock-streamed-rest")), 130
+    if spawned:
+        return (lambda name: shared / name.replace("stock-rest", "stock-runtime-rest")), 0
     return (lambda name: shared / name), 0
 
 
@@ -72,19 +74,24 @@ def _projected_clock(worker, visit, after):
     return None
 
 
-async def prove_guest_stock_rest(shared, fixture, identity, client, *, streamed=False):
+async def prove_guest_stock_rest(shared, fixture, identity, client, *, streamed=False, spawned=False):
     assert identity["map"] == native_rest.OBSERVATORY
     before = fingerprint(client.bridge.process.profile)
-    path, action_offset = _scenario(shared, streamed)
+    path, action_offset = _scenario(shared, streamed, spawned)
+    args = ("runtime",) if spawned else ()
     actor = native_rest.ACTOR
     if streamed:
         _, actor = await _fixture(fixture, 218, "stock-rest-stream-loaded", 2)
         runtime.write_json(path("a-stock-rest-loaded.json"), {**identity, "actor": actor})
+    if spawned:
+        _, actor = await _fixture(fixture, 84, "stock-rest-runtime-loaded", 2, *args)
+        runtime.write_json(path("a-stock-rest-loaded.json"), {**identity, "actor": actor})
     staged = await message(path(REST_STAGED), lambda row: _same_visit(identity, row), timeout=18)
-    assert staged["actor"] == actor, staged
+    if not spawned:
+        assert staged["actor"] == actor, staged
     scope = staged["proof"]
     matches = lambda row: _same_visit(identity, row) and row.get("proof") == scope
-    denied = await _fixture(fixture, 85 + action_offset, "stock-rest-guest-denied", 4)
+    denied = await _fixture(fixture, 85 + action_offset, "stock-rest-guest-denied", 4, *args)
     assert int(denied[1]) == int(denied[2]) and denied[3] != actor, denied
     runtime.write_json(path(GUEST_DENIED), {
         **identity, "proof": scope, "pre_rest_ticks": int(denied[1]), "stock_screen_denied": True,
@@ -94,7 +101,7 @@ async def prove_guest_stock_rest(shared, fixture, identity, client, *, streamed=
     after = committed["after"]
     await wait_for(lambda: _projected_clock(client, identity["visit"], after),
                    "the new stock rest time in the active guest projection", timeout=10)
-    projected = _guest_world_clock(await fixture.action(87 + action_offset), identity["visit"])
+    projected = _guest_world_clock(await fixture.action(87 + action_offset, *args), identity["visit"])
     assert projected["seconds"] >= after - .25, (projected, committed)
     assert fingerprint(client.bridge.process.profile) == before, "Guest rest wrote to the private save files"
     runtime.write_json(path(GUEST_CLOCK), {
@@ -102,12 +109,14 @@ async def prove_guest_stock_rest(shared, fixture, identity, client, *, streamed=
     })
 
 
-async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoint, engine, host, *, streamed=False):
+async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoint, engine, host, *,
+                                streamed=False, spawned=False):
     assert identity["map"] == native_rest.OBSERVATORY and host.resident_native_host
     baseline = checkpoint(engine)
     before_revision = baseline["revision"]
     proof_id = uuid.uuid4().hex
-    path, action_offset = _scenario(shared, streamed)
+    path, action_offset = _scenario(shared, streamed, spawned)
+    args = ("runtime",) if spawned else ()
     actor, bed = native_rest.ACTOR, native_rest.BED
     if streamed:
         _, actor = await _fixture(fixture, 218, "stock-rest-stream-loaded", 2)
@@ -115,7 +124,12 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
         assert remote["actor"] == actor and "/CoopRestSublevel." in actor, remote
         _, bed, _ = native_blue.bed_actor(identity["map"], actor)
         assert bed.startswith("/") and bed == actor.partition(" ")[2]
-    staged = await _fixture(fixture, 84 + action_offset, "stock-rest-staged", 3, guest_pawn)
+    if spawned:
+        _, actor = await _fixture(fixture, 84, "stock-rest-runtime-loaded", 2, *args)
+        await message(path("a-stock-rest-loaded.json"), lambda row: _same_visit(identity, row), timeout=12)
+        bed = "start:PlayerStart_4"
+    staged = await _fixture(fixture, 84 + action_offset, "stock-rest-staged", 3,
+                            f"runtime|{guest_pawn}" if spawned else guest_pawn)
     assert int(staged[1]) > 0 and staged[2] == actor, staged
     expected_pawn = host.last_game["pawns"]["local"]["name"]
     assert checkpoint(engine)["revision"] == before_revision
@@ -128,7 +142,7 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     denied = await message(path(GUEST_DENIED), matches, timeout=12)
     assert denied["stock_screen_denied"] is True and denied["additional_bed_denied"] != actor
     assert checkpoint(engine)["revision"] == before_revision
-    selected = await _fixture(fixture, 86 + action_offset, "stock-rest-confirmed", 7)
+    selected = await _fixture(fixture, 86 + action_offset, "stock-rest-confirmed", 7, *args)
     _, hours, before, after, decision, selected_actor, host_pawn = selected
     assert int(hours) == HOURS and int(before) == int(after) >= int(staged[1]), selected
     assert (decision, selected_actor, host_pawn) == ("selected", actor, expected_pawn), selected
@@ -171,13 +185,18 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
     })
     guest = await message(path(GUEST_CLOCK), matches, timeout=12)
     assert guest["guest_files_unchanged"] is True and len(completed()) == 1 and checkpoint(engine)["revision"] == saved["revision"]
-    raw = (await fixture.action(87 + action_offset)).decode("utf-8").splitlines()
-    assert len(raw) == (4 if streamed else 2) and raw[1].split("\t") == [
+    raw = (await fixture.action(87 + action_offset, *args)).decode("utf-8").splitlines()
+    assert len(raw) == (4 if streamed or spawned else 2) and raw[1].split("\t") == [
         "stock-rest-route", identity["map"], bed,
     ], raw
     if streamed:
         assert raw[2].split("\t") == ["stock-rest-entrance", "SavePoint_BP_C_1-Observitory_P-"], raw
         assert raw[3].split("\t") == ["stock-rest-anchor", "arrow", actor], raw
+    if spawned:
+        assert raw[2].split("\t") == ["stock-rest-entrance", "PlayerStart_4"], raw
+        start = f"PlayerStart {identity['map']}.Observitory_P:PersistentLevel.PlayerStart_4"
+        assert raw[3].split("\t") == ["stock-rest-anchor", "fallback_start", start], raw
+    if streamed or spawned:
         _, route = await native_resident_transport.saved_rest(host, engine.bridge)
         assert (route["destination"], route["bed"]) == (identity["map"], bed), route
     tag, ticks = raw[0].split("\t")
@@ -191,5 +210,5 @@ async def prove_host_stock_rest(shared, fixture, identity, guest_pawn, checkpoin
         "guest_denial": denied["stock_screen_denied"], "guest_files_unchanged": True,
         "additional_bed_denied": denied["additional_bed_denied"], "checkpoint_ready": ready[0],
         "stock_respawn_package": identity["map"], "actor": actor,
-        "native_recovery_and_warp_anchor_checked": streamed,
+        "native_recovery_and_warp_anchor_checked": streamed or spawned,
     })

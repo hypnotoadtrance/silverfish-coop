@@ -124,8 +124,27 @@ namespace
         auto* instance = seat.instance.Get();
         auto* save = object_field(instance, STR("SaveSlot_Ref"));
         const bool streamed = request.action >= streamed_rest_first_action;
+        const bool spawned = request.pawn == "runtime" || request.pawn.starts_with("runtime|");
         const auto action = streamed ? request.action - streamed_rest_first_action + 84 : request.action;
         auto* bed = streamed ? nullptr : find<U::UObject>(stock_rest_fixture_bed_path);
+        static U::FWeakObjectPtr runtime_bed;
+        if (spawned)
+        {
+            if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map)
+                return "stock_rest_fixture_scope_unavailable";
+            if (action == 84 && request.pawn == "runtime")
+            {
+                if (!exact(bed, stock_rest_fixture_bed_class)) return "stock_rest_fixture_base_bed_unavailable";
+                auto position = static_cast<U::AActor*>(bed)->K2_GetActorLocation();
+                position.SetZ(position.Z() + 150.);
+                runtime_bed = stock_weather_spawn(world, static_cast<U::AActor*>(pawn), bed->GetClassPrivate(),
+                    position, role == Role::host ? 3 : 1, [](U::AActor*) { return true; });
+                auto* created = runtime_bed.Get();
+                if (!live(created) || created->HasAnyFlags(U::RF_WasLoaded)) return "stock_rest_fixture_spawn_failed";
+                return "stock-rest-runtime-loaded\t" + RC::to_utf8_string(created->GetFullName());
+            }
+            bed = runtime_bed.Get();
+        }
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
         if (streamed)
         {
@@ -146,7 +165,8 @@ namespace
             : silverfish::weather_reflection::live_actor(bed, world);
         const bool owned_box = exact(box, stock_box_type) && box->GetOuterPrivate() == bed;
         if (!stock_rest_fixture_enabled() || session::world_package(world) != stock_rest_fixture_map ||
-            !correct_bed_class || !was_loaded || (!streamed && bed->GetPathName() != stock_rest_fixture_bed_path) ||
+            !correct_bed_class || was_loaded == spawned ||
+            (!streamed && !spawned && bed->GetPathName() != stock_rest_fixture_bed_path) ||
             !same_world ||
             (role == Role::host && !streamed && !stock_actor(bed, world, 3)) ||
             !owned_box ||
@@ -165,6 +185,7 @@ namespace
                 auto projected = silverfish::native_guest_world_view::rows(world);
                 if (projected.empty()) return "stock_rest_waiting_guest_clock";
                 row += "\n" + projected;
+                if (spawned) static_cast<U::AActor*>(bed)->K2_DestroyActor();
             }
             else
             {
@@ -175,7 +196,7 @@ namespace
                 const auto saved_marker = marker->GetPropertyValueInContainer(save);
                 row += std::format("\nstock-rest-route\t{}\t{}", RC::to_utf8_string(*saved_level),
                     RC::to_utf8_string(*saved_marker));
-                if (streamed)
+                if (streamed || spawned)
                 {
                     auto* entrance = field<U::FStrProperty>(save, STR("Entrance"));
                     if (!entrance) return "stock_rest_fixture_saved_entrance_unavailable";
@@ -185,8 +206,18 @@ namespace
                     if (!host || !host->roster) return "stock_rest_fixture_saved_scope_unavailable";
                     std::string_view diagnostic;
                     const auto route = stock_rest::inspect_saved_rest(*host, diagnostic);
+                    const auto actor = spawned ? std::string("PlayerStart ") +
+                        stock_rest_fixture_map + ".Observitory_P:PersistentLevel.PlayerStart_4" :
+                        RC::to_utf8_string(bed->GetFullName());
+                    if (spawned)
+                    {
+                        static_cast<U::AActor*>(bed)->K2_DestroyActor();
+                        if (live(runtime_bed.Get()) &&
+                            bool_field(runtime_bed.Get(), STR("bActorIsBeingDestroyed"), false))
+                            return "stock_rest_fixture_actor_still_active";
+                    }
                     const auto recover = stock_rest::inspect_recovery(*host, &diagnostic);
-                    if (!route || !recover || recover->actor != RC::to_utf8_string(bed->GetFullName()) ||
+                    if (!route || !recover || recover->actor != actor ||
                         recover->bed != route->bed)
                         return "stock_rest_fixture_saved_anchor_unavailable " + std::string(diagnostic);
                     const auto warp = stock_rest::warp_saved_rest(*host->roster, save, *route, true, diagnostic);
@@ -209,7 +240,9 @@ namespace
             const ZoneFixtureRequest host_approach{request.token, "local", request.action, request.serial};
             const auto local = stock_board_approach(seat, host_approach, actor, *center, "stock-rest-approach", &next);
             if (!local.starts_with("stock-rest-approach\t")) return local;
-            const auto remote = stock_board_approach(seat, request, actor, *center, "stock-rest-approach", &next);
+            const ZoneFixtureRequest remote_request{request.token,
+                spawned ? request.pawn.substr(8) : request.pawn, request.action, request.serial};
+            const auto remote = stock_board_approach(seat, remote_request, actor, *center, "stock-rest-approach", &next);
             if (!remote.starts_with("stock-rest-approach\t")) return remote;
             return std::format("stock-rest-staged\t{}\t{}", *ticks, RC::to_utf8_string(bed->GetFullName()));
         }

@@ -69,6 +69,22 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         self.assertEqual(settle.await_count, 2)
         self.host.checkpoint_native.assert_awaited_once()
 
+    async def test_spawned_bed_persists_verified_fallback_start(self):
+        actor = self.proof["actor"].replace("SavePoint_BP_C_3", "SavePoint_BP_C_2147482500")
+        inspected = {**self.proof, "actor": actor, "bed": "start:PlayerStart_4"}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=inspected))
+        result = await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, actor=actor)
+        self.assertEqual(result["native_rest"]["bed"], "start:PlayerStart_4")
+        self.host.checkpoint_native.assert_awaited_once()
+
+    async def test_spawned_bed_rejects_a_changed_checkpoint_receipt(self):
+        actor = self.proof["actor"].replace("SavePoint_BP_C_3", "SavePoint_BP_C_2147482500")
+        inspected = {**self.proof, "actor": actor, "bed": "start:PlayerStart_4"}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[inspected, {**inspected, "bed": "start:PlayerStart_5"}]))
+        with self.assertRaisesRegex(RuntimeError, "exact stock rest was not verified"):
+            await native_rest.perform(self.host, bridge, self.operation, 2, sequence=9, actor=actor)
+        self.host.checkpoint_native.assert_not_awaited()
+
     async def test_resident_host_loop_settles_guest_work_before_stock_rest_and_travel(self):
         host = self.host
         host.wire_board_enabled = False

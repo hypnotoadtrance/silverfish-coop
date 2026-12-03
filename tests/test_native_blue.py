@@ -78,3 +78,15 @@ class BlueCubeTests(unittest.TestCase):
             self.assertEqual(native_blue.saved_rest(destination, path), {"destination": destination, "bed": path})
         self.assertIsNone(native_blue.saved_rest(destination, paths[0] + ".Arrow"))
         self.assertIsNone(native_blue.saved_rest(destination, paths[0].replace("/CoopPack/Maps/North.North", destination + ".Shelter")))
+
+    def test_runtime_rest_requires_its_exact_persistent_start(self):
+        destination = "/CoopPack/Maps/Shelter"
+        marker = "start:CampEntry_1"
+        actor = f"PlayerStart {destination}.Shelter:PersistentLevel.CampEntry_1"
+        self.assertEqual(native_blue.saved_rest(destination, marker), {"destination": destination, "bed": marker})
+        self.assertTrue(native_blue.valid_rest(CROSSROADS, destination, marker))
+        self.assertTrue(native_blue.fallback_start_actor(marker, actor, destination=destination))
+        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("CampEntry_1", "CampEntry_2")))
+        self.assertFalse(native_blue.fallback_start_actor(marker, actor.replace("Shelter:", "OtherExport:")))
+        self.assertFalse(native_blue.fallback_start_actor(marker, actor, destination=OBSERVATORY))
+        self.assertIsNone(native_blue.saved_rest(destination, "start:CampEntry_1.Component"))

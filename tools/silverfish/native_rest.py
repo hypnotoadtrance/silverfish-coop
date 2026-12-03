@@ -71,7 +71,7 @@ def site(map_name: str) -> tuple[str, str, str] | None:
 
 
 async def checked(host, bridge, action: str, *arguments: str, selection: int | None = None,
-                  actor: str | None = None) -> dict:
+                  actor: str | None = None, expected_marker: str | None = None) -> dict:
     area = host.last_game.get("map")
     resident = getattr(host, "resident_native_host", False)
     checkpoint = native_blue.bed_actor(area, actor) if resident and actor else site(area)
@@ -107,8 +107,12 @@ async def checked(host, bridge, action: str, *arguments: str, selection: int | N
         if (snapshot.get("state"), snapshot.get("map")) != ("hosting", area):
             raise RuntimeError("The exact stock rest was not verified")
         proof = snapshot.get("native_rest", {})
-    if ((proof.get("map"), proof.get("pawn"), proof.get("actor"), proof.get("bed"), proof.get("level"))
-            != (area, pawn, actor, bed, level)
+    marker = proof.get("bed")
+    valid_marker = marker == (expected_marker or bed)
+    if resident and action == "native-rest-inspect" and native_blue.rest_start_name(marker):
+        valid_marker = bool(native_blue.bed_name(area, marker))
+    if ((proof.get("map"), proof.get("pawn"), proof.get("actor"), proof.get("level"))
+            != (area, pawn, actor, level) or not valid_marker
             or len(proof.get("location", ())) != 3 or any(axis is None for axis in proof["location"])):
         raise RuntimeError("The exact stock rest was not verified")
     if not resident:
@@ -154,7 +158,8 @@ async def perform(host, bridge, operation_id: str, hours: int, *, insomnia: bool
     host.native_checkpoint_unsafe = True
     try:
         selection = (str(hours), "insomnia") if insomnia else (str(hours),)
-        proof = await checked(host, bridge, "native-rest", *selection, selection=sequence, actor=actor)
+        proof = await checked(host, bridge, "native-rest", *selection, selection=sequence, actor=actor,
+                              expected_marker=inspected["bed"])
         before, after = proof.get("before"), proof.get("after")
         if (proof.get("hours") != hours or before is None or after is None or insomnia and proof.get("insomnia") is not True
                 or not math.isclose(after - before, hours * 3600, rel_tol=0, abs_tol=.25)):
