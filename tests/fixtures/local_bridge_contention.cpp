@@ -43,6 +43,9 @@ int main()
 
     assert(take(lua) == 1 && !lua_toboolean(stack, 1));
     lua_settop(stack, 0);
+    // This standalone fixture has no Unreal startup hooks to activate the bridge.
+    runtime_initialized = true;
+    script_driver_ready = true;
     assert(SilverfishBridgeOpenV1() == 1 && SilverfishBridgeEnableStatusV1() == 1);
 
     assert(SilverfishBridgePublishAvatarPosesV1("pose", 4) == 1);
@@ -305,4 +308,23 @@ int main()
     assert(!SilverfishBridgeCopyV1(ticket, output.data(), packet_size));
     SilverfishBridgeCloseV1();
     assert(SilverfishBridgeStatusRevisionV1() == 0);
+
+    // Isolate the native receipt lookup from the stock graph, which needs a live pawn.
+    const ResidentGuestSave guest{};
+    constexpr std::string_view visit = "test-visit";
+    constexpr std::string_view operation = "op:0123456789abcdef0123456789abcdef";
+    constexpr std::string_view body = "0123456789ABCDEF0123456789ABCDEF|contact:1,2,3,0,0,1:/Game/Physics/Dirt.Dirt";
+    clear_resident_combat_receipts();
+    assert(settle_resident_dig(guest, visit, 2, operation, body, true) == combat_receipt_unavailable);
+    assert(resident_dig_receipts.empty());
+    resident_dig_receipts.push_back({{}, {}, {}, std::string{visit}, std::string{operation},
+        std::string{body}, 2, "applied", "-"});
+    assert(settle_resident_dig(guest, visit, 2, operation, body, true) == "applied");
+    assert(settle_resident_dig(guest, visit, 2, operation, body, false) == "applied");
+    assert(settle_resident_dig(guest, visit, 2, operation, "different", true) == "stock_guest_dig_operation_conflict");
+    assert(settle_resident_dig(guest, visit, 3, operation, body, true) == "stock_guest_dig_operation_conflict");
+    assert(settle_resident_dig(guest, "next-visit", 2, operation, body, true) == combat_receipt_unavailable);
+    assert(resident_dig_receipts.size() == 1);
+    clear_resident_combat_receipts();
+    assert(settle_resident_dig(guest, visit, 2, operation, body, true) == combat_receipt_unavailable);
 }

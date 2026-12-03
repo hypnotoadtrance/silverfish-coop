@@ -4069,6 +4069,14 @@ namespace
     };
     thread_local std::deque<ResidentMeleeReceipt> resident_melee_receipts, resident_dig_receipts;
 
+    void clear_resident_combat_receipts()
+    {
+        resident_reload_receipts.clear();
+        resident_shot_receipts.clear();
+        resident_melee_receipts.clear();
+        resident_dig_receipts.clear();
+    }
+
     void append_resident_equipment(std::string& frame, const silverfish::session_observation::HostRoster& roster)
     {
         namespace session = silverfish::session_observation;
@@ -4179,11 +4187,9 @@ namespace
             discard_resident_escrows();
             resident_equipment.clear();
             resident_held.clear();
-            resident_reload_receipts.clear();
+            clear_resident_combat_receipts();
             resident_layout_receipts.clear();
             resident_consumable_receipts.clear();
-            resident_shot_receipts.clear();
-            resident_melee_receipts.clear();
             silverfish::native_stock_prop_motion::clear_ordinary_host();
             loot::clear_resident_junk();
             host_prop::clear();
@@ -4204,11 +4210,9 @@ namespace
             discard_resident_escrows();
             resident_equipment.clear();
             resident_held.clear();
-            resident_reload_receipts.clear();
+            clear_resident_combat_receipts();
             resident_layout_receipts.clear();
             resident_consumable_receipts.clear();
-            resident_shot_receipts.clear();
-            resident_melee_receipts.clear();
             silverfish::native_stock_prop_motion::clear_ordinary_host();
             loot::clear_resident_junk();
             host_prop::clear();
