@@ -1467,7 +1467,8 @@ def lose_stock_combat_reply(bridge, action, matches):
     mutations, reads = [], []
 
     async def command(name, *args, **options):
-        if name not in (action, recover) or not matches(args[4]):
+        if (name not in (action, recover) or not matches(args[4])
+                or mutations and args != mutations[0][0]):
             return await original(name, *args, **options)
         if name == action:
             assert not mutations
@@ -6845,19 +6846,21 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
 
         player, = await wait_for(admitted, "the guest's admitted avatar identity", timeout=5)
         since = time.time()
-        runtime.write_json(shared / "b-stock-melee-held.json", {**identity, "guid": guid})
-        for lane in range(4):
-            if lane:
-                next_guid, next_target, next_health, position = await stage()
-                assert (next_guid, next_target, next_health) == (guid, target, before)
-            runtime.write_json(shared / f"b-stock-melee-approach-{lane}.json", {**identity, "position": position})
-            attempt = await message(shared / f"a-stock-melee-attempt-{lane}.json", match, timeout=14)
-            if attempt["result"] == "tapped":
-                break
-        else:
-            raise AssertionError(f"Guest could not reach the toolbox with a stock sweep: {attempt!r}")
-        operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
-        contact = await wait_for(lambda: outcome(operation), "the host's melee receipt for the guest's action", timeout=10)
+        with lose_stock_combat_reply(engine.bridge, native_resident_combat.MELEE,
+                                     lambda body: body.startswith(f"{guid}|{target};")):
+            runtime.write_json(shared / "b-stock-melee-held.json", {**identity, "guid": guid})
+            for lane in range(4):
+                if lane:
+                    next_guid, next_target, next_health, position = await stage()
+                    assert (next_guid, next_target, next_health) == (guid, target, before)
+                runtime.write_json(shared / f"b-stock-melee-approach-{lane}.json", {**identity, "position": position})
+                attempt = await message(shared / f"a-stock-melee-attempt-{lane}.json", match, timeout=14)
+                if attempt["result"] == "tapped":
+                    break
+            else:
+                raise AssertionError(f"Guest could not reach the toolbox with a stock sweep: {attempt!r}")
+            operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
+            contact = await wait_for(lambda: outcome(operation), "the host's melee receipt for the guest's action", timeout=10)
         runtime.write_json(shared / "b-stock-melee-receipt.json", {**identity, "contact": contact})
         assert contact["contact"].startswith(f"{guid}|{target};"), contact
         latest = None
@@ -6886,6 +6889,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
             **identity, "verified": True, "target": target, "guid": guid, "before": before, "after": after,
             "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact, "avatar_clip": cue["clip"],
             "prior_checkpoint_mirror": mirror,
+            "read_only_recovery": True,
         })
     except BaseException as error:
         failure = error

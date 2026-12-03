@@ -10,6 +10,7 @@ from tools.silverfish import native_resident_combat as combat, runtime
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
+from ._native_stock_zone_travel_fixture import lose_stock_combat_reply
 
 
 FLAG = "SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF"
@@ -199,27 +200,29 @@ async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, c
     target = f"npc:{int((target_key or key)[-4:], 16)}"
     try:
         assert await action(fixture, key, case, "seed", f"{guid}|{pawn}", host=True) == "stock-buckshot-seeded"
-        witness(shared, identity, key, case.path("b", "staged"), guid=guid)
-        fired = await receive(shared, identity, key, case.path("a", "fired"))
-        shot = fired["shot"]
-        assert (fired["guid"], fired["before"], fired["after"], fired["projectile_births"]) == (
-            guid, SHELLS, SHELLS - 1, case.projectiles), fired
+        with lose_stock_combat_reply(engine.bridge, combat.CONTACT,
+                                     lambda body: f"|{guid}|#" in body and ";" in body):
+            witness(shared, identity, key, case.path("b", "staged"), guid=guid)
+            fired = await receive(shared, identity, key, case.path("a", "fired"))
+            shot = fired["shot"]
+            assert (fired["guid"], fired["before"], fired["after"], fired["projectile_births"]) == (
+                guid, SHELLS, SHELLS - 1, case.projectiles), fired
 
-        previous, unchanged_since = (), time.monotonic()
+            previous, unchanged_since = (), time.monotonic()
 
-        def settled():
-            nonlocal previous, unchanged_since
-            debit, contacts = stock_receipts(host, identity, pawn, guid, shot)
-            ordinals, damaging = pellet_effects(contacts, shot, guid, target, case)
-            signature = tuple(row["operation_id"] for row in contacts)
-            now = time.monotonic()
-            if signature != previous:
-                previous, unchanged_since = signature, now
-            if debit and damaging >= case.minimum_damage and now - unchanged_since >= .20:
-                return debit, contacts, ordinals, damaging
-            return None
+            def settled():
+                nonlocal previous, unchanged_since
+                debit, contacts = stock_receipts(host, identity, pawn, guid, shot)
+                ordinals, damaging = pellet_effects(contacts, shot, guid, target, case)
+                signature = tuple(row["operation_id"] for row in contacts)
+                now = time.monotonic()
+                if signature != previous:
+                    previous, unchanged_since = signature, now
+                if debit and damaging >= case.minimum_damage and now - unchanged_since >= .20:
+                    return debit, contacts, ordinals, damaging
+                return None
 
-        debit, contacts, ordinals, damaging = await wait_for(settled, f"stock {case.name} projectile contact", timeout=4)
+            debit, contacts, ordinals, damaging = await wait_for(settled, f"stock {case.name} projectile contact", timeout=4)
         health_after = await target_health(fixture, key, case)
         assert health_after[0] < health_before[0] and health_after[2], (health_before, health_after, contacts)
         witness(shared, identity, key, case.path("b", "contact"), guid=guid, shot=shot, target=target, contacts=contacts)
@@ -241,7 +244,7 @@ async def verify_host_case(shared, fixture, host, engine, identity, pawn, key, c
                 magazine_before=SHELLS, magazine_after=SHELLS - 1, damage_count=damaging,
                 health_before=health_before, health_after=health_after, debit=debit, contacts=contacts,
                 ordinals=ordinals, pellets_per_report=[len(row["effect"].removeprefix("pellets:")) for row in contacts],
-                replayed=replayed, checkpoint_unchanged=True)
+                replayed=replayed, checkpoint_unchanged=True, read_only_recovery=True)
 
 
 def hyperball_target(raw, original):
