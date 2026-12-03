@@ -8,7 +8,7 @@ from . import (native_guest_inventory, native_guest_melee, native_guest_weapon, 
                native_inventory, native_inventory_layout, party)
 from .content_paths import actor_source_map, named_actor
 from .guest_weapon_profiles import AMMO_BY_PATH
-from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 
 
@@ -18,6 +18,8 @@ MELEE = "native-resident-melee-contact"
 DIG = "native-resident-dig-contact"
 RELOAD = "native-resident-weapon-reload-result"
 ACTIONS = (SHOT, CONTACT, MELEE, DIG, RELOAD)
+RECOVER_SUFFIX = "-recover"
+LOCAL_COMMANDS = (*ACTIONS, *(action + RECOVER_SUFFIX for action in ACTIONS))
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
 MAX_MELEE_BODY = 768
@@ -216,7 +218,7 @@ def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
     return None
 
 
-class ShotReceiptError(RuntimeError):
+class ShotReceiptError(LocalCommandReplyUnavailable):
     """A dispatch reply did not identify the specific shot or contact."""
 
 
@@ -225,11 +227,12 @@ def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     if len(row) != 11 or len(fields) != 8:
         raise ShotReceiptError("Invalid native stock shot receipt")
     tag, schema, nonce, area, pawn, character, visit, sequence, operation, status, effect = row
-    expected = fields[1] + "-reply", "1", fields[0], *fields[2:6], fields[7]
+    action = fields[1].removesuffix(RECOVER_SUFFIX)
+    expected = action + "-reply", "1", fields[0], *fields[2:6], fields[7]
     accepted = status in native_inventory_layout.ACCEPTED
-    if accepted and fields[1] == CONTACT:
+    if accepted and action == CONTACT:
         effect_matches = _contact_effect(fields[6], effect)
-    elif accepted and fields[1] == MELEE:
+    elif accepted and action == MELEE:
         effect_matches = effect in ("hit", "defeated")
     else:
         effect_matches = effect == "-"
@@ -296,25 +299,16 @@ class HostCombat:
                 or lookup(host, guest_id, character, session, epoch) != visit):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
-        async def dispatch():
-            receipt = await combat_command(
-                bridge, (action, visit.pawn, character, epoch, str(sequence), body), operation, timeout=2)
-            if (receipt.get("status") in native_inventory_layout.ACCEPTED and
-                    (receipt.get("map"), receipt.get("pawn"), receipt.get("character")) !=
-                    (visit.area, visit.pawn, character)):
-                raise ShotReceiptError("Native stock shot receipt named a different guest")
-            return receipt
-
+        arguments = (visit.pawn, character, epoch, str(sequence), body, f"op:{operation}")
         try:
-            try:
-                receipt = await dispatch()
-            except ShotReceiptError:
-                receipt = await dispatch()
-        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            receipt = await command_with_receipt(
+                bridge, (action, *arguments), (action + RECOVER_SUFFIX, *arguments), timeout=.75)
+        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
             raise party.RuleError("native_weapon_shot_reply_unavailable") from error
-        except ShotReceiptError as error:
-            self.quarantine(host, visit, operation, str(error))
-            raise party.RuleError("native_weapon_shot_verification_required") from error
+        if (lookup(host, guest_id, character, session, epoch) != visit
+                or receipt.get("status") in native_inventory_layout.ACCEPTED
+                and (receipt["map"], receipt["pawn"], receipt["character"]) != (visit.area, visit.pawn, character)):
+            raise party.RuleError("native_weapon_shot_owner_unavailable")
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
@@ -338,7 +332,7 @@ class HostCombat:
         return result
 
     def quarantine(self, host, visit, operation, reason):
-        # A verified refusal leaves stock state intact. Only a lost or uncertain outcome needs reconciliation.
+        # An explicitly unverified native mutation needs reconciliation before later reports.
         self.quarantined[visit.character] = visit
         host.control.event("native_weapon_shot_unverified", character_id=visit.character,
                            operation_id=operation, reason=reason[:160])

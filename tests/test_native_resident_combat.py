@@ -25,6 +25,10 @@ MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
 
+def recovery(command):
+    return command[0] + combat.RECOVER_SUFFIX, *command[1:]
+
+
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
     async def test_reload_report_preserves_large_typed_stack_transfers(self):
         ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
@@ -39,16 +43,23 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         record = combat.parse_input(wire(body))
         self.assertEqual(record.target, f"{SESSION}@{EPOCH}@2@{body}")
 
+        commands = []
+
         async def command(payload, timeout):
             nonce, action, pawn, character, visit, sequence, sent, operation = payload.decode("ascii").rstrip("\n").split("\t")
-            self.assertEqual((action, pawn, character, visit, sequence, sent, operation),
-                             (combat.RELOAD, PAWN, OWNER, EPOCH, "2", body, f"op:{OP}"))
-            return f"{action}-reply\t1\t{nonce}\t{AREA}\t{pawn}\t{character}\t{visit}\t{sequence}\t{operation}\tapplied\t-\n"
+            self.assertEqual((pawn, character, visit, sequence, sent, operation),
+                             (PAWN, OWNER, EPOCH, "2", body, f"op:{OP}"))
+            commands.append((nonce, action))
+            if action == combat.RELOAD:
+                return "malformed reply\n"
+            return f"{combat.RELOAD}-reply\t1\t{nonce}\t{AREA}\t{pawn}\t{character}\t{visit}\t{sequence}\t{operation}\tapplied\t-\n"
 
         bridge = runtime.Bridge(Path("."), None)
         bridge.local_bridge = SimpleNamespace(command=command)
-        result = await combat.combat_command(bridge, (combat.RELOAD, PAWN, OWNER, EPOCH, "2", body), OP, timeout=2)
+        requested = (combat.RELOAD, PAWN, OWNER, EPOCH, "2", body, f"op:{OP}")
+        result = await combat.command_with_receipt(bridge, requested, recovery(requested), timeout=.75)
         self.assertEqual(result["status"], "applied")
+        self.assertEqual(commands, [(commands[0][0], combat.RELOAD), (commands[0][0], recovery(requested)[0])])
         for malformed in (body.replace("|128|64|", "|128|63|"), body + ";" + stacks.split(";")[0],
                           body.replace(stacks[:32], GUID), body.replace("|0|64|", "|00|64|"),
                           body.replace(ammo, ammo + "_unknown")):
@@ -89,8 +100,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
-            patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
-                combat.ShotReceiptError("retry the expired bridge reply"), receipt, receipt,
+            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, side_effect=(
+                receipt, receipt,
             )) as dispatch,
         ):
             before = f"{SESSION}@{EPOCH}@1@{reload}"
@@ -102,8 +113,9 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 await state.apply(host, bridge, "peer", OWNER, OP, after.replace("@2@", "@1@"), combat.SHOT)
             await state.apply(host, bridge, "peer", OWNER, "4" * 32, after, combat.SHOT)
             self.assertEqual([call.args[1][0] for call in dispatch.await_args_list],
-                             [combat.RELOAD, combat.RELOAD, combat.SHOT])
-            self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
+                             [combat.RELOAD, combat.SHOT])
+            for invocation in dispatch.await_args_list:
+                self.assertEqual(invocation.args[2], recovery(invocation.args[1]))
 
     def test_resident_melee_accepts_bounded_runtime_prop_references(self):
         guid, hit = MELEE_CONTACT.replace(TARGET, "runtime:65535").rsplit(";", 1)[0].split("|")
@@ -232,7 +244,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
-            patch.object(combat, "combat_command", new_callable=AsyncMock, return_value={
+            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, return_value={
                 "map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dk",
             }) as dispatch,
         ):
@@ -258,8 +270,8 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
-            patch.object(combat, "combat_command", new_callable=AsyncMock, side_effect=(
-                combat.ShotReceiptError("verify again"), {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
+            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, side_effect=(
+                {**receipt, "effect": "-"}, {**receipt, "effect": "defeated"},
                 {**receipt, "effect": "hit"}, {**receipt, "effect": "-"}, {**receipt, "effect": "damaged"},
                 {**receipt, "effect": "damaged"},
             )) as dispatch,
@@ -272,24 +284,23 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, next_op, contact, combat.CONTACT), result)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "defeated")
             self.assertEqual(result[combat.ContactInput.result_key]["contact"], DEFEAT_CONTACT)
-            self.assertEqual(dispatch.await_args.args[1][-1], DEFEAT_CONTACT)
+            self.assertEqual(dispatch.await_args.args[1][-2], DEFEAT_CONTACT)
             with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 await state.apply(host, bridge, "peer", OWNER, next_op, contact.replace("Spine1", "Head"), combat.CONTACT)
-            self.assertEqual(dispatch.await_args_list[0], dispatch.await_args_list[1])
-            self.assertEqual(dispatch.await_count, 3)
+            self.assertEqual(dispatch.await_count, 2)
             melee = f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}"
             strike = await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE)
             self.assertEqual(strike[combat.MeleeContactInput.result_key]["effect"], "hit")
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee, combat.MELEE), strike)
             with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 await state.apply(host, bridge, "peer", OWNER, "5" * 32, melee.replace("spine_02", "head"), combat.MELEE)
-            self.assertEqual(dispatch.await_count, 4)
+            self.assertEqual(dispatch.await_count, 3)
             dig = f"{SESSION}@{EPOCH}@1@{DIG_CONTACT}"
             dig_op = "6" * 32
             hole = await state.apply(host, bridge, "peer", OWNER, dig_op, dig, combat.DIG)
             self.assertEqual(hole[combat.DigInput.result_key]["contact"], DIG_CONTACT)
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, dig_op, dig, combat.DIG), hole)
-            self.assertEqual(dispatch.await_count, 5)
+            self.assertEqual(dispatch.await_count, 4)
             host.party["players"][OWNER]["downed"] = True
             with self.assertRaisesRegex(combat.party.RuleError, "player_unavailable"):
                 await state.apply(host, bridge, "peer", OWNER, "7" * 32, dig.replace("@1@", "@2@"), combat.DIG)
@@ -301,12 +312,15 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             player_hit = f"{SESSION}@{EPOCH}@3@{PLAYER_CONTACT}"
             result = await state.apply(host, bridge, "peer", OWNER, "8" * 32, player_hit, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
-            self.assertEqual(dispatch.await_args.args[1][-1], PLAYER_CONTACT)
+            self.assertEqual(dispatch.await_args.args[1][-2], PLAYER_CONTACT)
             spawned_hit = f"{SESSION}@{EPOCH}@4@{SPAWNED_CONTACT}"
             result = await state.apply(host, bridge, "peer", OWNER, "9" * 32, spawned_hit, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
-            self.assertEqual(dispatch.await_args.args[1], (combat.CONTACT, PAWN, OWNER, EPOCH, "4", SPAWNED_CONTACT))
+            self.assertEqual(dispatch.await_args.args[1],
+                             (combat.CONTACT, PAWN, OWNER, EPOCH, "4", SPAWNED_CONTACT, "op:" + "9" * 32))
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, "9" * 32, spawned_hit, combat.CONTACT),
                              result)
-            self.assertEqual(dispatch.await_count, 7)
+            self.assertEqual(dispatch.await_count, 6)
+            for invocation in dispatch.await_args_list:
+                self.assertEqual(invocation.args[2], recovery(invocation.args[1]))
         self.assertFalse(host.stopping)

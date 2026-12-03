@@ -170,6 +170,8 @@ namespace
     constexpr std::string_view resident_personal_consumable_recover = "native-resident-personal-consumable-recover";
     constexpr std::string_view resident_passive_tick_action = "native-resident-passive-tick";
     constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
+    constexpr std::string_view resident_combat_read_suffix = "-recover";
+    constexpr std::string_view combat_receipt_unavailable = "native_weapon_shot_reply_unavailable";
     constexpr std::string_view resident_melee_action = "native-resident-melee-contact";
     constexpr std::size_t resident_melee_body_limit = 768;
     namespace melee = silverfish::native_guest_melee;
@@ -632,6 +634,8 @@ namespace
         const auto action_end = payload.find('\t');
         if (action_end == payload.npos) return NativeCommand::none;
         const auto action = payload.substr(0, action_end);
+        const auto combat_action = action.ends_with(resident_combat_read_suffix)
+            ? action.substr(0, action.size() - resident_combat_read_suffix.size()) : action;
         if (owner != ResidentOwner::none && resident_status_enabled && !coop_lua_registered)
         {
             if (action == "native-resident-weapon-cues-play") return NativeCommand::resident_weapon_cues;
@@ -715,7 +719,7 @@ namespace
                 if ((action == resident_personal_consumable_action || action == resident_personal_consumable_recover) &&
                     id_end + 1 + payload.size() <= resident_item_use_limit)
                     return NativeCommand::resident_personal_consumable;
-                if (action == "native-resident-weapon-reload-result" &&
+                if (combat_action == "native-resident-weapon-reload-result" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_reload_body_limit + 1024)
                     return NativeCommand::resident_weapon_reload_result;
                 if (action == "native-resident-inventory-layout" &&
@@ -734,11 +738,11 @@ namespace
         {
             if (action == "native-guest-weapon-select") return NativeCommand::resident_equipment_select;
             if (action == "native-guest-weapon-reload") return NativeCommand::resident_weapon_reload;
-            if (action == "native-resident-dig-contact") return NativeCommand::resident_dig_contact;
+            if (combat_action == "native-resident-dig-contact") return NativeCommand::resident_dig_contact;
             if (action == "native-resident-throwable") return NativeCommand::resident_throwable;
-            if (action == "native-resident-weapon-shot") return NativeCommand::resident_weapon_shot;
-            if (action == "native-resident-weapon-contact") return NativeCommand::resident_weapon_contact;
-            if (action == resident_melee_action) return NativeCommand::resident_melee_contact;
+            if (combat_action == "native-resident-weapon-shot") return NativeCommand::resident_weapon_shot;
+            if (combat_action == "native-resident-weapon-contact") return NativeCommand::resident_weapon_contact;
+            if (combat_action == resident_melee_action) return NativeCommand::resident_melee_contact;
             if (action == "native-resident-lockpick") return NativeCommand::resident_lockpick;
             if (action == "native-resident-stock-switch-report") return NativeCommand::resident_power_report;
         }
@@ -4040,6 +4044,7 @@ namespace
     struct ResidentContactReceipt
     {
         std::string operation, body, status, effect;
+        std::int64_t sequence{};
     };
 
     struct ResidentShotReceipt
@@ -7286,13 +7291,18 @@ namespace
     }
 
     ResidentShotOutcome settle_resident_contacts(const ResidentGuestSave& guest, ResidentShotReceipt& shot,
-        std::string_view operation, std::string_view body, std::string_view impacts)
+        std::int64_t sequence, std::string_view operation, std::string_view body, std::string_view impacts,
+        bool recovering)
     {
         namespace items = silverfish::native_guest_item;
-        const auto prior = std::ranges::find(shot.contacts, operation, &ResidentContactReceipt::operation);
+        const auto prior = std::ranges::find_if(shot.contacts, [&](const ResidentContactReceipt& entry) {
+            return entry.operation == operation || entry.sequence == sequence;
+        });
         if (prior != shot.contacts.end())
-            return prior->body == body ? ResidentShotOutcome{prior->status, prior->effect}
-                                      : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
+            return prior->body == body && prior->operation == operation && prior->sequence == sequence
+                ? ResidentShotOutcome{prior->status, prior->effect}
+                : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
+        if (recovering) return {std::string{combat_receipt_unavailable}};
 
         const bool pellets = impacts.starts_with('#');
         if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit ||
@@ -7346,7 +7356,7 @@ namespace
             outcome.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : 'x');
         }
         shot.contact_ordinals |= ordinals;
-        shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect});
+        shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect, sequence});
         return outcome;
     }
 
@@ -7371,7 +7381,7 @@ namespace
     }
 
     ResidentShotOutcome settle_resident_shot(const ResidentGuestSave& guest, NativeCommand action, std::string_view visit,
-        std::int64_t sequence, std::string_view operation, std::string_view body)
+        std::int64_t sequence, std::string_view operation, std::string_view body, bool recovering)
     {
         namespace items = silverfish::native_guest_item;
         const bool contact = action == NativeCommand::resident_weapon_contact;
@@ -7398,13 +7408,14 @@ namespace
         {
             if (found == receipts.end() || found->action != NativeCommand::resident_weapon_shot ||
                 found->shot_status != "applied" || found->guid != guid)
-                return {"native_weapon_contact_shot_unavailable"};
-            return settle_resident_contacts(guest, *found, operation, body, body.substr(second + 1));
+                return {recovering ? std::string{combat_receipt_unavailable} : "native_weapon_contact_shot_unavailable"};
+            return settle_resident_contacts(guest, *found, sequence, operation, body, body.substr(second + 1), recovering);
         }
 
         if (found != receipts.end())
             return found->action == action && found->operation == operation && found->body == body
                 ? ResidentShotOutcome{found->shot_status} : ResidentShotOutcome{"native_weapon_shot_operation_conflict"};
+        if (recovering) return {std::string{combat_receipt_unavailable}};
         if (std::ranges::any_of(receipts, [&](const auto& entry) { return owner(entry) && entry.sequence > sequence; }))
             return {"native_weapon_shot_sequence"};
         std::string_view status;
@@ -7467,7 +7478,8 @@ namespace
         const auto operation = fields[7], body = fields[6];
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = silverfish::session_observation::world_package(world);
-        ResidentShotOutcome outcome{"native_weapon_shot_owner_unavailable"};
+        const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
+        ResidentShotOutcome outcome{recovering ? std::string{combat_receipt_unavailable} : "native_weapon_shot_owner_unavailable"};
         const auto limit = action == NativeCommand::resident_weapon_reload_result
             ? silverfish::native_guest_item::resident_reload_body_limit : 640;
         if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= limit &&
@@ -7475,7 +7487,7 @@ namespace
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
-                outcome = settle_resident_shot(*guest, action, fields[4], *sequence, operation, body);
+                outcome = settle_resident_shot(*guest, action, fields[4], *sequence, operation, body, recovering);
         }
         std::string output;
         const auto tag = action == NativeCommand::resident_weapon_reload_result ? "native-resident-weapon-reload-result-reply" :
@@ -7519,7 +7531,7 @@ namespace
     }
 
     ResidentShotOutcome settle_resident_melee(const ResidentGuestSave& guest, std::string_view visit,
-        std::int64_t sequence, std::string_view operation, std::string_view body)
+        std::int64_t sequence, std::string_view operation, std::string_view body, bool recovering)
     {
         const auto owned = [&](const ResidentMeleeReceipt& receipt) {
             return receipt.world.Get() == guest.host.world && receipt.pawn.Get() == guest.pawn &&
@@ -7534,6 +7546,7 @@ namespace
                 return {"native_melee_contact_operation_conflict"};
             return {std::string{prior->status}, std::string{prior->effect}};
         }
+        if (recovering) return {std::string{combat_receipt_unavailable}};
         if (std::ranges::any_of(receipts, [&](const auto& receipt) {
                 return owned(receipt) && receipt.sequence > sequence;
             })) return {"native_melee_contact_sequence_expired"};
@@ -7561,13 +7574,14 @@ namespace
         const auto operation = fields[7], body = fields[6];
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = observation::world_package(world);
-        ResidentShotOutcome outcome{"native_melee_contact_owner_unavailable"};
+        const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
+        ResidentShotOutcome outcome{recovering ? std::string{combat_receipt_unavailable} : "native_melee_contact_owner_unavailable"};
         if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= resident_melee_body_limit &&
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
-                outcome = settle_resident_melee(*guest, fields[4], *sequence, operation, body);
+                outcome = settle_resident_melee(*guest, fields[4], *sequence, operation, body, recovering);
         }
         std::string output;
         append_loot_columns(output, {"native-resident-melee-contact-reply", "1", fields[0], area,
@@ -7576,7 +7590,7 @@ namespace
     }
 
     std::string_view settle_resident_dig(const ResidentGuestSave& guest, std::string_view visit,
-        std::int64_t sequence, std::string_view operation, std::string_view body)
+        std::int64_t sequence, std::string_view operation, std::string_view body, bool recovering)
     {
         const auto owned = [&](const ResidentMeleeReceipt& receipt) {
             return receipt.world.Get() == guest.host.world && receipt.pawn.Get() == guest.pawn &&
@@ -7590,6 +7604,7 @@ namespace
             return prior->sequence == sequence && prior->operation == operation && prior->body == body
                 ? prior->status : "stock_guest_dig_operation_conflict";
         }
+        if (recovering) return combat_receipt_unavailable;
         if (std::ranges::any_of(receipts, [&](const auto& receipt) { return owned(receipt) && receipt.sequence > sequence; }))
             return "stock_guest_dig_sequence_expired";
         const auto fields = split_fixed_fields<2>(body, '|');
@@ -7626,13 +7641,14 @@ namespace
         const auto operation = fields[7], body = fields[6];
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = observation::world_package(world);
-        std::string_view outcome{"stock_guest_dig_owner_unqualified"};
+        const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
+        std::string_view outcome = recovering ? combat_receipt_unavailable : "stock_guest_dig_owner_unqualified";
         if (world && resident_status_sequence(status) && fields[2].size() <= 512 && body.size() <= 640 &&
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
-                outcome = settle_resident_dig(*guest, fields[4], *sequence, operation, body);
+                outcome = settle_resident_dig(*guest, fields[4], *sequence, operation, body, recovering);
         }
         std::string output;
         append_loot_columns(output, {"native-resident-dig-contact-reply", "1", fields[0], area,

@@ -1460,6 +1460,37 @@ async def prove_guest_reload(shared, fixture, client, identity):
                                                                "guest_reloaded_before_send": True})
 
 
+@contextmanager
+def lose_stock_combat_reply(bridge, action, matches):
+    original = bridge.command
+    recover = action + native_resident_combat.RECOVER_SUFFIX
+    mutations, reads = [], []
+
+    async def command(name, *args, **options):
+        if name not in (action, recover) or not matches(args[4]):
+            return await original(name, *args, **options)
+        if name == action:
+            assert not mutations
+            missing = await original(recover, *args, timeout=2, update_status=False)
+            assert missing["status"] == "native_weapon_shot_reply_unavailable", missing
+            applied = await original(name, *args, **options)
+            assert applied["status"] == "applied", applied
+            mutations.append((args, options["command_id"], applied))
+            raise LocalCommandReplyUnavailable("private loss after stock combat settlement")
+        receipt = await original(name, *args, **options)
+        reads.append((args, options["command_id"], receipt))
+        if action == native_resident_combat.CONTACT:
+            altered = list(args)
+            altered[3] = str(int(altered[3]) + 1)
+            conflict = await original(recover, *altered, timeout=2, update_status=False)
+            assert conflict["status"] == "native_weapon_contact_operation_conflict", conflict
+        return receipt
+
+    with patch.object(bridge, "command", new=command):
+        yield
+    assert len(mutations) == 1 and reads == mutations, (mutations, reads)
+
+
 async def prove_host_reload(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     initial = package_save_fingerprint(engine)
     revision = checkpoint(engine)["revision"]
@@ -1485,9 +1516,11 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     assert int(RELOAD_ROUNDS.search(retained[weapon_guid][2])[1]) == rounds
     assert int(RELOAD_ROUNDS.search(retained[reserve_guid][2])[1]) == 9
     prefix = f"{identity['session']}@{identity['visit']}@"
-    with stale_first_queue_snapshot(host, character, native_resident_combat.RELOAD,
-                                    lambda target: target.startswith(prefix)
-                                    and target.split("@", 3)[-1].startswith(f"{weapon_guid}|")) as attempts:
+    with (stale_first_queue_snapshot(host, character, native_resident_combat.RELOAD,
+                                     lambda target: target.startswith(prefix)
+                                     and target.split("@", 3)[-1].startswith(f"{weapon_guid}|")) as attempts,
+          lose_stock_combat_reply(engine.bridge, native_resident_combat.RELOAD,
+                                  lambda body: body.startswith(f"{weapon_guid}|"))):
         runtime.write_json(shared / "b-stock-local-reload-before-relay.json",
                            {**identity, "host_loaded": rounds, "host_reserve": 9})
         evidence = await message(shared / "a-stock-reload-applied.json", match, timeout=14)
@@ -1513,7 +1546,7 @@ async def prove_host_reload(shared, fixture, engine, host, identity, character, 
     assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == initial
     runtime.write_json(shared / "b-stock-reload-proof.json",
                        {**evidence, "verified": True, "checkpoint_unchanged": True, "observer_cycle": cycle,
-                        "retried_snapshot_refusal": retry_operation})
+                        "retried_snapshot_refusal": retry_operation, "read_only_recovery": True})
 
 
 RELOAD_ROUNDS = re.compile(r"\bAmmo_6_4B455DAC4579E0B5AA2B1794FFE3E788=([0-9]+)\b")
@@ -1783,11 +1816,7 @@ async def prove_host_shot_contact(shared, fixture, engine, host, identity, chara
     shot = await message(shared / "b-stock-shot-proof.json", match, timeout=5)
     target, before, alive = await stock_contact_health(fixture)
     assert alive and before > 0, (target, before, alive)
-    runtime.write_json(shared / "b-stock-shot-contact-baseline.json", {
-        **identity, "target": target, "guid": shot["guid"], "health": before,
-    })
-    guest = await message(shared / "a-stock-shot-contact-fired.json", match, timeout=18)
-    sequence = guest["shot_sequence"]
+    sequence = None
 
     def outcome():
         visit, receipts = host.resident_combat.completed.get(character, (None, {}))
@@ -1800,7 +1829,14 @@ async def prove_host_shot_contact(shared, fixture, engine, host, identity, chara
                 return proof
         return None
 
-    contact = await wait_for(outcome, "the host's contact receipt for the exact stock shot", timeout=15)
+    with lose_stock_combat_reply(engine.bridge, native_resident_combat.CONTACT,
+                                 lambda body: f"|{shot['guid']}|{target}|" in body):
+        runtime.write_json(shared / "b-stock-shot-contact-baseline.json", {
+            **identity, "target": target, "guid": shot["guid"], "health": before,
+        })
+        guest = await message(shared / "a-stock-shot-contact-fired.json", match, timeout=18)
+        sequence = guest["shot_sequence"]
+        contact = await wait_for(outcome, "the host's contact receipt for the exact stock shot", timeout=15)
     actual, after, still_alive = await stock_contact_health(fixture)
     assert actual == target and after < before and contact["effect"] == ("damaged" if still_alive else "defeated")
     runtime.write_json(shared / "b-stock-shot-contact-applied.json", {**identity, "contact": contact})
@@ -1815,7 +1851,7 @@ async def prove_host_shot_contact(shared, fixture, engine, host, identity, chara
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / "b-stock-shot-contact-proof.json", {
         **replay, "verified": True, "checkpoint_unchanged": True, "target": target,
-        "health_before": before, "health_after": after, "rounds_after": 6,
+        "health_before": before, "health_after": after, "rounds_after": 6, "read_only_recovery": True,
     })
 
 

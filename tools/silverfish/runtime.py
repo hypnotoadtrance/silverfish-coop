@@ -5105,7 +5105,7 @@ class Bridge:
                     return native_inventory_layout.MAX_STASH_BYTES
                 if index == 4 and action == native_stock_quest_journal.DIALOGUE:
                     return native_stock_quest_journal.MAX_NOTE_REPORT
-                if index == 6 and action == native_resident_combat.RELOAD:
+                if index == 6 and action.removesuffix(native_resident_combat.RECOVER_SUFFIX) == native_resident_combat.RELOAD:
                     return native_resident_combat.MAX_RELOAD_BODY
             if index == 4 and action in native_resident_consumable.LOCAL_COMMANDS and self.local_bridge is not None:
                 return native_resident_consumable.MAX_CONTAINER_BODY
@@ -5227,7 +5227,7 @@ class Bridge:
                           MATRIX_TRAVEL,
                           "native-resident-host-rest-travel", "native-resident-green-options", "native-resident-dream-stock",
                           native_shop_view.PROJECT_ITEM, native_rewards.RESIDENT, native_rewards.PROJECT,
-                          *native_resident_combat.ACTIONS,
+                          *native_resident_combat.LOCAL_COMMANDS,
                           *native_resident_barter.ACTIONS, *native_resident_barter_guest.ACTIONS, *native_rest.RESIDENT_ACTIONS,
                           native_resident_party.MARKERS,
                           native_resident_sewer.AUTHORITY, native_resident_sewer.VIEW, native_resident_sewer.SETTLE):
@@ -5280,7 +5280,7 @@ class Bridge:
                 return native_resident_consumable.parse_reply(raw, fields)
             if action == native_resident_passives.ACTION:
                 return native_resident_passives.parse_reply(raw, fields)
-            if action in native_resident_combat.ACTIONS:
+            if action in native_resident_combat.LOCAL_COMMANDS:
                 return native_resident_combat.parse_reply(raw, fields)
             if action == native_ladder.COMMAND:
                 return native_ladder.parse_reply(raw, fields)
