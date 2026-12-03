@@ -4313,7 +4313,8 @@ async def prove_guest_board(shared, fixture, client, identity):
         opening.cancel()
         await asyncio.gather(opening, return_exceptions=True)
         client.gameplay_action = gameplay_action
-    selected = (await fixture.action(50)).decode("utf-8")
+    selected = (await fixture.action(50, "Jmr_CrossRoads")).decode("utf-8")
+    assert selected.startswith("stock-board-accept-pressed\tJmr_CrossRoads\t"), selected
     tag, quest, *_ = selected.split("\t")
     assert tag == "stock-board-accept-pressed" and native_board_contract.quest_id(quest), selected
     receipt = await message(shared / "b-stock-board-accepted.json",
@@ -4459,6 +4460,7 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
     host_before, guest_before, wallet_before = await stock_balances()
     start = time.time()
     objective = (await fixture.action(70, quest)).decode("utf-8")
+    assert objective.startswith("stock-board-objective-ready\t"), objective
     tag, identifier, before, expected, raw_cash, raw_xp = objective.split("\t")
     assert (tag, identifier, before, expected) == ("stock-board-objective-ready", quest, "1", "2"), objective
     cash, xp = int(raw_cash), int(raw_xp)
@@ -4613,6 +4615,7 @@ async def prove_host_journal_delta(shared, fixture, host, identity):
 
 async def prove_guest_simmi(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
+    assert await fixture.action(74, "mounted-ensure") == b"stock-mounted-journal-mounted"
     await message(shared / "b-stock-simmi-ready.json", match, timeout=12)
     await prove_guest_mission_documents(shared, fixture, client, identity)
     await prove_guest_journal_delta(shared, client, identity)
@@ -4820,6 +4823,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
 async def prove_host_simmi(shared, fixture, host, identity, character, pawn, checkpoint, engine):
     match = lambda row: quick_slot_match(identity, row)
     baseline = checkpoint(engine)["revision"]
+    assert await fixture.action(72, "mounted-ensure") == b"stock-mounted-journal-mounted"
     start = time.time()
     approach = (await fixture.action(66, pawn)).decode("utf-8")
     tag, x, y, z, before_xp, after_xp = approach.split("\t")

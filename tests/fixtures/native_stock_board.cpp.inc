@@ -1236,7 +1236,8 @@ namespace
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_board_actor);
         if (!board) return "board_fixture_exact_board_unavailable";
         if ((request.action == 50 || request.action == 53) && role == Role::client)
-            return stock_board_click(seat, board, request.action == 53);
+            return request.pawn.empty() ? stock_board_click(seat, board, request.action == 53)
+                : stock_board_click(seat, board, request.action == 53, request.pawn, true);
         if (request.action == 52 && role == Role::host) return stock_board_mark_photo(seat);
 
         auto* box = object_field(board, STR("Box"));

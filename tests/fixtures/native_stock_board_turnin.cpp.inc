@@ -444,7 +444,15 @@ namespace
             }
             return seed ? "stock-journal-delta-seeded" : "stock-journal-delta-cleared";
         }
-        if ((role == Role::host && action == "mounted-seed") || (role == Role::client && action == "mounted-mount"))
+        const bool ensure_table = action == "mounted-ensure";
+        if (ensure_table && table)
+        {
+            const U::FName document{STR("SFCoop_MountedMissionDocument"), U::FNAME_Find};
+            return table->GetRowStruct().Get() == schema && !document.IsNone() && table->FindRowUnchecked(document)
+                ? "stock-mounted-journal-mounted" : "stock_mounted_journal_document_unavailable";
+        }
+        if (ensure_table || (role == Role::host && action == "mounted-seed") ||
+            (role == Role::client && action == "mounted-mount"))
         {
             auto* stock = find<U::UDataTable>(stock_path);
             const U::FName reference{STR("Photo_BrnzQuarry"), U::FNAME_Find};
@@ -484,7 +492,7 @@ namespace
             U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));
             if (sequence.Num() != 0) return "stock_mounted_journal_source_changed";
             follows_name->SetPropertyValue(sequence.GetRawPtr(sequence.AddValues(1)), followup);
-            if (role == Role::client) return "stock-mounted-journal-mounted";
+            if (ensure_table || role == Role::client) return "stock-mounted-journal-mounted";
             auto* entry = active.add(name, row);
             if (!entry) return "stock_mounted_journal_active_unavailable";
             row->CopyCompleteValue(entry, mounted);
