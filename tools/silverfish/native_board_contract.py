@@ -5,6 +5,7 @@ import time
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_stock_quest_journal, party
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .native_stock_quest_journal import runtime_source
@@ -232,6 +233,14 @@ def scope(host, actor, selected_board):
 async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
     try:
         snapshot = await bridge.command(command, verb, mode, pawn, board, quest, *arguments, timeout=5)
+    except LocalCommandNotSubmitted as error:
+        # The game never claimed this command. The stock menu can keep the
+        # offer open so the player can retry against the current journal.
+        host.native_checkpoint_unsafe = False
+        raise party.RuleError("native_board_bridge_busy") from error
+    except LocalCommandInvalidPayload as error:
+        host.native_checkpoint_unsafe = False
+        raise party.RuleError("native_board_contract_payload_invalid") from error
     except RuntimeError as error:
         if str(error).startswith(REFUSAL):
             host.native_checkpoint_unsafe = False

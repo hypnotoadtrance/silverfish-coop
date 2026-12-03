@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_quest, native_rewards, party, runtime
+from tools.silverfish.local_bridge import LocalBridge, LocalCommandInvalidPayload
 from tools.silverfish.travel import BLACK_MARKET, OBSERVATORY, SCIENTIST_SHOP, SHOPKEEP
 
 
@@ -434,6 +435,65 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((reply["wallet"], reply["cash"], reply["xp"]), (3025, 3000, 1))
         self.assertEqual(host.party["economy"]["wallet"], 3025)
         host.checkpoint_native.assert_not_awaited()
+
+    async def test_unsubmitted_dead_drop_turnin_keeps_session_open_and_can_be_retried(self):
+        for refused_before_queue in (True, False):
+            with self.subTest(refused_before_queue=refused_before_queue):
+                host = self.host()
+                host.resident_native_host = True
+                host.zone_epoch = VISIT
+                host.allowed_maps = {BLACK_MARKET}
+                host.last_game["map"] = BLACK_MARKET
+                market_board = native_computer_board.BOARDS[BLACK_MARKET]
+                quest = native_computer_board.DEAD_DROP.quest_id
+                selected = board.menu_target(VISIT, market_board, quest)
+                recipe = dict(cash=300, xp=1, guid=GUID, board_name=market_board, area=BLACK_MARKET)
+                inspected = result(quest, "turnin", "inspect", 1, board.COMPLETE, **recipe)
+                paid = result(quest, "turnin", "apply", 1, board.COMPLETE, **recipe)
+                already = result(quest, "turnin", "inspect", board.COMPLETE, None,
+                                 board_name=market_board, area=BLACK_MARKET)
+                library = Mock()
+                library.SilverfishBridgeSubmitV1.return_value = 0 if refused_before_queue else 19
+                library.SilverfishBridgeWaitV1.return_value = -2
+                mailbox = LocalBridge(library)
+
+                async def command(*fields, timeout):
+                    mode = fields[2]
+                    if mode == "apply" and not rejected:
+                        return await mailbox.command("\t".join(fields).encode(), timeout)
+                    if mode == "apply":
+                        return paid
+                    return already if completed else inspected
+
+                rejected = completed = False
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+                with patch.object(board.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)):
+                    with self.assertRaisesRegex(party.RuleError, "native_board_bridge_busy"):
+                        await native_quest.action(host, bridge, "guest", "native-quest-turnin", selected)
+                    self.assertEqual(host.party.get("native_quests", {}), {})
+                    self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
+                    rejected = True
+                    receipt = await native_quest.action(host, bridge, "guest", "native-quest-turnin", selected)
+                    completed = True
+                    replay = await native_quest.action(host, bridge, "guest", "native-quest-turnin", selected)
+
+                self.assertEqual((receipt["cash"], receipt["xp"], receipt["consumed_guid"]), (300, 1, GUID))
+                self.assertEqual(host.party["economy"]["wallet"], 317)
+                self.assertEqual(host.party["players"]["guest"][native_rewards.PENDING], 1)
+                self.assertEqual(replay, {**receipt, "effect": "native_quest_already_settled"})
+                self.assertEqual(library.SilverfishBridgeCancelV1.call_count, int(not refused_before_queue))
+                host.checkpoint_native.assert_not_awaited()
+
+    async def test_unsubmitted_board_apply_payload_does_not_stop_the_campaign(self):
+        host = self.host()
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(EYE, "start", "inspect", None, 1),
+            LocalCommandInvalidPayload("Invalid game bridge command value"),
+        ]))
+        with self.assertRaisesRegex(party.RuleError, "native_board_contract_payload_invalid"):
+            await board.perform(host, bridge, "guest", "start", EYE)
+        self.assertEqual(host.party.get("native_quests", {}), {})
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
 
     async def test_guest_deposit_preserves_the_original_stack_and_counts_one_unit(self):
         host = self.host()
