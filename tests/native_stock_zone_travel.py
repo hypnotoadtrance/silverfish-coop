@@ -5564,15 +5564,46 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
     assert before["state"] == "intact" and math.dist(before["position"], ready["position"]) < 1, before
     position = _scripted_location(client.last_game["pawns"]["local"])
     assert position and math.dist(position, before["position"]) < native_anomaly_effects.KINDS["blast"]
-    runtime.write_json(shared / "a-stock-placed-mine-ready.json", {**identity, **before})
-    expected = await message(shared / "b-stock-placed-mine-cue.json", match, timeout=12)
-    assert expected["mine"] == target
     playback = client.stock_explosion_playback
     visit = client.stock_interaction_scope()
     assert visit == (identity["session"], identity["visit"], LAKE, identity["pawn"])
-    serial = expected["cue"][0]
-    await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
-                   "the guest's exact stock mine presentation acknowledgment", timeout=8)
+    stock_command = client.bridge.command
+    stock_project = playback.project
+    observed_frames = {}
+    commands = []
+
+    async def observe_command(action, *args, **kwargs):
+        if action != native_anomaly_effects.RESIDENT_STOCK_EXPLOSION:
+            return await stock_command(action, *args, **kwargs)
+        entry = {"cue": args[-1]}
+        commands.append(entry)
+        try:
+            result = await stock_command(action, *args, **kwargs)
+            entry["view"] = result.get(native_anomaly_effects.STOCK_EXPLOSION_VIEW)
+            return result
+        except (OSError, RuntimeError, ValueError) as error:
+            entry["error"] = repr(error)
+            raise
+
+    async def observe_frame(peer, frame, current_visit):
+        for row in frame.get("cues", ()):
+            observed_frames[row[0]] = {"cue": row, "visit_matches": current_visit == visit,
+                "scope_matches": peer.last_game.get("save_scope") == identity["scope"],
+                "current": native_anomaly_effects._current_roster(peer, frame, current_visit)}
+        return await stock_project(peer, frame, current_visit)
+
+    try:
+        with (patch.object(client.bridge, "command", observe_command), patch.object(playback, "project", observe_frame)):
+            runtime.write_json(shared / "a-stock-placed-mine-ready.json", {**identity, **before})
+            expected = await message(shared / "b-stock-placed-mine-cue.json", match, timeout=12)
+            assert expected["mine"] == target
+            serial = expected["cue"][0]
+            await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
+                           "the guest's exact stock mine presentation acknowledgment", timeout=8)
+    finally:
+        runtime.write_json(shared / "a-stock-placed-mine-playback.json", {
+            **identity, "frames": observed_frames, "commands": commands, "played": list(playback.played),
+        })
     async with asyncio.timeout(8):
         while (retired := stock_mine_sample(await stock_mine_action(fixture, 185, target)))["state"] != "retired":
             await asyncio.sleep(.05)

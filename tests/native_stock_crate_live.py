@@ -84,9 +84,9 @@ async def run_optional(shared, identity, side, run, *, name="crate", area=OBSERV
 
 
 @asynccontextmanager
-async def sample_guest_ticks(fixture):
+async def sample_guest_ticks(fixture, area):
     sample = {}
-    if os.environ.get(FRAME_SAMPLE_FLAG) != "1":
+    if area not in (OBSERVATORY, CROSSROADS) or os.environ.get(FRAME_SAMPLE_FLAG) != "1":
         yield sample
         return
 
@@ -390,7 +390,7 @@ async def guest(shared, fixture, client, identity, *, crate=CRATE, name="crate")
                         client, staged["position"], identity=identity, tolerance=35, label="the guest's exact crate approach")
                     if cabinet:
                         runtime.write_json(shared / f"a-{stem}-at-{side}.json", {**identity, "position": position})
-                async with sample_guest_ticks(fixture) as sample:
+                async with sample_guest_ticks(fixture, area) as sample:
                     attempts = []
                     for _ in range(6 if cabinet else 15):
                         requested_us = time.monotonic_ns() // 1000
@@ -677,7 +677,7 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
             return True
         return None
 
-    async with sample_guest_ticks(fixture) as sample:
+    async with sample_guest_ticks(fixture, area) as sample:
         if pre_hide_focus:
             pressed = await streamed_runtime_pickup_focus(
                 shared, fixture, client, identity, roll, "after-show", before=pre_hide_focus, stem=stem)
