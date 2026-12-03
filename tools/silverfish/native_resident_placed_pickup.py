@@ -644,11 +644,11 @@ class GuestView:
         return True
 
     @staticmethod
-    def _published(scope, frame, key="items"):
+    def _published_rows(scope, frame, key="items"):
         if (not isinstance(frame, dict) or (frame.get("session"), frame.get("epoch"), frame.get("map")) != scope[:3]
                 or not isinstance(rows := frame.get(key), dict) or len(rows) > 4096):
             return {}
-        return {source: item for source, item in rows.items() if source_map(source, item) == scope[2]}
+        return rows
 
     async def _command(self, client, scope, source, class_path, verb, *args, **bridge_options):
         if source_map(source, class_path) != scope[2] or not self._observe(client, scope):
@@ -671,9 +671,12 @@ class GuestView:
             return
         if self._frame is not frame:
             self._frame = frame
-            retired = self._published(scope, frame)
-            self._replenished = {source: class_path for source, class_path in self._published(
-                scope, frame, "replenished").items() if "|" in source and source not in retired}
+            retired = {source: item for source, item in self._published_rows(scope, frame).items()
+                       if source_map(source, item) == scope[2]}
+            self._replenished = {
+                source: item for source, item in self._published_rows(scope, frame, "replenished").items()
+                if source not in retired and source_map(source, item) == scope[2] and "|" in source
+            }
             for source, class_path in self._replenished.items():
                 if self.confirmed.get(source) == class_path:
                     self.pending[source] = class_path
@@ -847,8 +850,10 @@ class GuestView:
         return {"pickup_inventory_result": status}
 
     async def restore(self, client, scope, source, class_path):
-        if (not self._observe(client, scope) or source_map(source, class_path) != scope[2]
-                or source in self.confirmed or source in self._published(scope, client.gameplay.get(FRAME))):
+        if (not self._observe(client, scope) or source_map(source, class_path) != scope[2] or source in self.confirmed):
+            return False
+        published_class = self._published_rows(scope, client.gameplay.get(FRAME)).get(source)
+        if source_map(source, published_class) == scope[2]:
             return False
         await self._command(client, scope, source, class_path, "restore")
         return True

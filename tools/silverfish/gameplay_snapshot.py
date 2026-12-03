@@ -637,6 +637,10 @@ class ClientSnapshots:
         gameplay.update(restored)
         return gameplay
 
+    def read_only_section(self, section: str, fallback=None):
+        """Borrow an acknowledged section for projection without editing the baseline."""
+        return self._confirmed.gameplay.get(section) if self._confirmed else fallback
+
     def read(self, reply: dict) -> dict:
         revision = reply.get(REVISION)
         scope = _scope(reply)

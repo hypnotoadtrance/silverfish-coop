@@ -8,7 +8,7 @@ import uuid
 
 from tools.silverfish import native_inventory_grant, native_loose_pickup, native_mushrooms, native_pickup_audio, native_world_loot, party, service
 from tools.silverfish import native_resident_placed_pickup as pickup
-from tools.silverfish import native_dead_drop
+from tools.silverfish import gameplay_snapshot, link, native_dead_drop
 from tools.silverfish.authored_cash import SMALL_STACK
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
@@ -929,6 +929,50 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             (pickup.VIEW, SESSION, EPOCH, SAVE, OBSERVATORY, pawn(1), SOURCE, CLASS, "apply", GUID, TEXT, prior),
             (pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, OBSERVATORY, pawn(3), SOURCE, CLASS, "restore"),
         ])
+
+    async def test_pickup_projection_reuses_acknowledged_rows_across_unrelated_snapshots(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        item_frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {SOURCE: CLASS}}
+        host, snapshots = gameplay_snapshot.HostSnapshots(), gameplay_snapshot.ClientSnapshots()
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "retired"}))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        view = pickup.GuestView()
+
+        def receive(sequence):
+            reply = host.encode("guest", OWNER, snapshots.base or "", {
+                "zone_epoch": EPOCH, "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False,
+                "gameplay": {pickup.FRAME: item_frame, "players": {"sequence": sequence}},
+            }, field_updates=gameplay_snapshot.PLACED_PICKUP_LEVEL if snapshots.base else False)
+            return snapshots.read(link._decode_response(link._encode_response(reply, snapshot=True))["result"])
+
+        displayed = receive(1)
+        first = snapshots.read_only_section(pickup.FRAME)
+        self.assertIsNot(first, displayed[pickup.FRAME])
+        with patch.object(pickup, "source_map", wraps=pickup.source_map) as validate:
+            await view.project(client, first)
+            first_count = validate.call_count
+            self.assertGreater(first_count, 0)
+            displayed[pickup.FRAME]["items"].clear()
+            for sequence in range(2, 10):
+                displayed = receive(sequence)
+                self.assertIs(snapshots.read_only_section(pickup.FRAME), first)
+                self.assertEqual(displayed[pickup.FRAME]["items"], {SOURCE: CLASS})
+                await view.project(client, snapshots.read_only_section(pickup.FRAME))
+            self.assertEqual(validate.call_count, first_count)
+            self.assertEqual(bridge.command.await_count, 1)
+
+            item_frame["items"][OTHER] = CLASS
+            receive(10)
+            second = snapshots.read_only_section(pickup.FRAME)
+            self.assertIsNot(second, first)
+            await view.project(client, second)
+            self.assertEqual(bridge.command.await_count, 2)
+            self.assertEqual(view.hidden, {SOURCE: CLASS, OTHER: CLASS})
+
+            # A changed pawn or save must reapply even the same publication.
+            client.last_game["save_scope"] = NEXT_EPOCH
+            await view.project(client, second)
+            self.assertEqual(bridge.command.await_count, 4)
 
     async def test_unavailable_source_is_retried_without_blocking_other_confirmed_items(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)

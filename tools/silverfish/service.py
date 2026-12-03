@@ -8839,7 +8839,8 @@ class Client:
                 await self.resident_party.observe_casualties(self)
                 await self.resident_party.presses(self, self.bridge.resident_party_presses())
             visit = self.stock_interaction_scope()
-            if placed := self.gameplay.get(native_resident_placed_pickup.FRAME):
+            pickup_frame = native_resident_placed_pickup.FRAME
+            if placed := self.gameplay_snapshots.read_only_section(pickup_frame, self.gameplay.get(pickup_frame)):
                 await self.resident_placed_pickup_view.project(self, placed)
             if placement := self.gameplay.get(native_dead_drop.FRAME):
                 await self.resident_placed_pickup_view.project_quest(self, placement, visit)
