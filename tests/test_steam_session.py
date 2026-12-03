@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import zlib
 
 from tools.silverfish import (
-    direct_ip, embedded_startup, link, native_title_entry, runtime, service, steam_browser,
+    direct_ip, embedded_startup, interaction_timing, link, native_title_entry, runtime, service, steam_browser,
     steam_network_report, steam_session,
 )
 from tools.silverfish.campaign import CampaignStore
@@ -195,6 +195,43 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(observed["link_activity"], totals)
         self.assertEqual(observed["mean_heartbeat_rtt_us"], 66_000)
         self.assertEqual(observed["peak_receive_interval"]["link_activity"], totals)
+
+    def test_network_report_keeps_slow_heartbeat_even_after_a_newer_ack(self):
+        report = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        stats = SimpleNamespace(keepalive_probes_acked=0, keepalive_rtt_total_us=0, keepalive_rtt_over_100ms=0)
+        protocol = SimpleNamespace(game_access=True, _heartbeat_timing=None, _stats=stats, _keepalive_latest_ack=0,
+                                   _keepalive_probes={1: 245_000_000, 2: 380_000_000, 3: 200_000_000},
+                                   keepalive_rtt_us=-1)
+        report.sample(10, {**frame, "transport": vars(stats).copy()}, (0, 0, 0, 0, 2), {})
+        with interaction_timing.capture() as capture, patch.object(link, "perf_counter_ns", return_value=400_000_000):
+            link._ClientProtocol._acknowledge_keepalive(protocol, 2)
+            link._ClientProtocol._acknowledge_keepalive(protocol, 1)
+            link._ClientProtocol._acknowledge_keepalive(protocol, 1)
+            sampled = {**vars(stats), "keepalive_rtt_us": protocol.keepalive_rtt_us}
+            report.sample(11, {**frame, "transport": sampled}, (0, 0, 2, 210, 2), {},
+                          heartbeat_window=capture.take_heartbeat_window())
+            protocol.game_access = False
+            link._ClientProtocol._acknowledge_keepalive(protocol, 3)
+            self.assertEqual(capture.take_heartbeat_window(), {})
+            protocol.game_access = True
+            protocol._keepalive_probes[4] = 210_000_000
+            link._ClientProtocol._acknowledge_keepalive(protocol, 4)
+            report.sample(12, {**frame, "zone_epoch": "new-visit"}, (0, 0, 3, 330, 2), {},
+                          heartbeat_window=capture.take_heartbeat_window())
+
+        result = report.result("guest", VERSION)
+        totals = result["overall"]
+        self.assertEqual(totals["peak_heartbeat_rtt_us"], 20_000)
+        self.assertEqual(totals["gameplay_heartbeat"], {"replies": 3, "replies_over_100_ms": 2, "max_rtt_us": 190_000})
+        stable, travel = result["by_map_and_lobby_size"]
+        self.assertEqual(stable["gameplay_heartbeat"], {"replies": 2, "replies_over_100_ms": 1, "max_rtt_us": 155_000})
+        peak = stable["slowest_gameplay_heartbeat_interval"]
+        self.assertEqual((peak["map"], peak["lobby_members"], peak["received_bytes"]), (OBSERVATORY, 2, 210))
+        crossing = totals["slowest_gameplay_heartbeat_interval"]
+        self.assertEqual(crossing, travel["slowest_gameplay_heartbeat_interval"])
+        self.assertEqual((crossing["map"], crossing["received_bytes"]), (None, 120))
 
     def test_network_report_keeps_the_slowest_frame_interval_with_its_traffic(self):
         report = steam_network_report._Report()
@@ -425,6 +462,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await client.gameplay_action(loose.CLAIM, "b" * 32, target),
                                      {"fixture": "private_item"})
                     await queued
+                    await self.ready(lambda: wire.statistics()["keepalive_probes_acked"] > 0)
                     self.assertFalse(any(report.exists() for report in reports.values()))
                     await wire.close()
             await server.close()
@@ -435,6 +473,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(guest_timing["guest_round_trip"]["pickup"]["accepted"], 1)
         self.assertNotIn("guest_round_trip", host_timing)
         self.assertNotIn("host_settlement", guest_timing)
+        guest_heartbeat = runtime.read_json(reports["guest"])["overall"]["gameplay_heartbeat"]
+        self.assertGreaterEqual(guest_heartbeat["replies"], 1)
+        self.assertGreater(guest_heartbeat["max_rtt_us"], 0)
+        self.assertNotIn("gameplay_heartbeat", runtime.read_json(reports["host"])["overall"])
         for report in reports.values():
             self.assertNotIn("private_item", report.read_text())
             self.assertNotIn(request["guest_id"], report.read_text())

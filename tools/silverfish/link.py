@@ -37,6 +37,7 @@ try:
 except ModuleNotFoundError:
     _native_game_datagram = None
 
+from . import interaction_timing
 from .native_guest_consumable import RESULT as GUEST_CONSUMABLE_ACTIONS
 from .gameplay_snapshot import BASE as GAMEPLAY_BASE
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
@@ -2451,6 +2452,8 @@ class _ClientProtocol(_LinkProtocol):
         elapsed_us = (received_ns - sent_ns) // 1000
         if self._heartbeat_timing is not None and self.game_access:
             self._heartbeat_timing.received(sequence, received_ns)
+        if self.game_access and (capture := interaction_timing.active.get()) is not None:
+            capture.gameplay_heartbeat(elapsed_us)
         self._stats.keepalive_probes_acked += 1
         self._stats.keepalive_rtt_total_us += elapsed_us
         self._stats.keepalive_rtt_over_100ms += elapsed_us > 100_000

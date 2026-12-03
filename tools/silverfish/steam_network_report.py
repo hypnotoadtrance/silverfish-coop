@@ -107,9 +107,11 @@ class _Traffic:
     peak_adapter_receive_interval: dict | None = None
     frame_timing: dict[str, int | list[int]] = field(default_factory=dict)
     slowest_frame_interval: dict | None = None
+    gameplay_heartbeat: dict[str, int] = field(default_factory=dict)
+    slowest_gameplay_heartbeat_interval: dict | None = None
 
     def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix,
-            frame_timing, adapter_activity):
+            frame_timing, adapter_activity, heartbeat_window):
         sent, send_bytes, received, receive_bytes = counters
         self.seconds += seconds
         self.samples += 1
@@ -120,6 +122,7 @@ class _Traffic:
         longest = (frame_timing or {}).get("longest", {}).get("interval_us", 0)
         previous_longest = (self.slowest_frame_interval or {}).get("frame_timing", {}).get("longest", {}).get("interval_us", 0)
         frame_peak = longest > previous_longest
+        heartbeat_peak = heartbeat_window and heartbeat_window["max_rtt_us"] > self.gameplay_heartbeat.get("max_rtt_us", -1)
         send_bps = round(send_bytes * 8 / seconds)
         receive_bps = round(receive_bytes * 8 / seconds)
         sdk_receive_bytes = steam_activity.get("sdk_receive_bytes", 0)
@@ -134,7 +137,7 @@ class _Traffic:
         adapter_peak = (seconds >= SAMPLE_SECONDS and adapter_receive_bps is not None
                         and (self.peak_adapter_receive_bps is None
                              or adapter_receive_bps > self.peak_adapter_receive_bps))
-        if send_peak or receive_peak or sdk_receive_peak or frame_peak or adapter_peak:
+        if send_peak or receive_peak or sdk_receive_peak or frame_peak or adapter_peak or heartbeat_peak:
             interval = {"seconds": round(seconds, 3), "started_unix_ms": window_ms[0], "ended_unix_ms": window_ms[1],
                         "map": group[0], "lobby_members": group[1],
                         "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
@@ -145,6 +148,8 @@ class _Traffic:
                 interval["frame_timing"] = frame_timing
             if adapter_activity:
                 interval["adapter_activity"] = adapter_activity
+            if heartbeat_window:
+                interval["gameplay_heartbeat"] = heartbeat_window
             if send_peak:
                 self.peak_send_bps = send_bps
                 self.peak_send_interval = interval
@@ -159,6 +164,13 @@ class _Traffic:
             if adapter_peak:
                 self.peak_adapter_receive_bps = adapter_receive_bps
                 self.peak_adapter_receive_interval = interval
+            if heartbeat_peak:
+                self.slowest_gameplay_heartbeat_interval = interval
+        if heartbeat_window:
+            for key in ("replies", "replies_over_100_ms"):
+                self.gameplay_heartbeat[key] = self.gameplay_heartbeat.get(key, 0) + heartbeat_window[key]
+            self.gameplay_heartbeat["max_rtt_us"] = max(self.gameplay_heartbeat.get("max_rtt_us", 0),
+                                                       heartbeat_window["max_rtt_us"])
         for key, amount in (frame_timing or {}).items():
             if key == "interval_counts":
                 totals = self.frame_timing.setdefault(key, [0] * (len(FRAME_INTERVAL_UPPER_US) + 1))
@@ -194,6 +206,9 @@ class _Traffic:
             del totals["peak_adapter_receive_interval"]
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
+        if not self.gameplay_heartbeat:
+            del totals["gameplay_heartbeat"]
+            del totals["slowest_gameplay_heartbeat_interval"]
         if not self.frame_timing:
             del totals["frame_timing"]
             del totals["slowest_frame_interval"]
@@ -243,7 +258,7 @@ class _Report:
         self.epoch_offset = time.time() - time.monotonic()
 
     def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None,
-               adapter_counters=None):
+               adapter_counters=None, heartbeat_window=None):
         packets, lobby_members = counters[:4], counters[4]
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
@@ -266,7 +281,8 @@ class _Report:
                           if (after := pressure.get(key, before)) > before}
         mix_activity = {key: after - last_mix.get(key, 0) for key, after in packet_mix.items()
                         if after > last_mix.get(key, 0)}
-        if not (lobby_members or last_group[1] or any(delta) or steam_activity or mix_activity or frame_timing):
+        if not (lobby_members or last_group[1] or any(delta) or steam_activity or mix_activity
+                or frame_timing or heartbeat_window):
             return
         peer_activity = {}
         for peer, totals in peers.items():
@@ -294,9 +310,9 @@ class _Report:
         window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
         adapters = _adapter_activity(last_adapters, adapter_counters)
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
-                               peer_activity, mix_activity, frame_timing, adapters)
+                               peer_activity, mix_activity, frame_timing, adapters, heartbeat_window)
         self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
-                       frame_timing, adapters)
+                       frame_timing, adapters, heartbeat_window)
 
     def result(self, role, version):
         report = {
@@ -330,7 +346,8 @@ async def capture(work, run, transport, role):
             adapters = await asyncio.to_thread(windows_adapters.byte_counters)
         report.sample(time.monotonic(), resident_status(run) or {}, transport.traffic_counters(),
                       transport.pressure_counters(), transport.peer_traffic_counters(), packet_mix=packet_mix(),
-                      frame_timing=frames.take() if frames else None, adapter_counters=adapters)
+                      frame_timing=frames.take() if frames else None, adapter_counters=adapters,
+                      heartbeat_window=interactions.take_heartbeat_window())
 
     async def watch():
         while True:
@@ -353,7 +370,8 @@ async def capture(work, run, transport, role):
         if frames is not None:
             frames.close()
         total = report.total
-        if total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix or total.frame_timing:
+        if (total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix
+                or total.frame_timing or total.gameplay_heartbeat):
             # The opt-in report is written once after the session, outside the engine thread.
             result = report.result(role, transport.version)
             if measured := interactions.result():

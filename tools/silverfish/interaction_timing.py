@@ -1,4 +1,4 @@
-"""Bounded, opt-in timings for shared gameplay requests."""
+"""Bounded, opt-in timings for shared gameplay requests and heartbeats."""
 
 from bisect import bisect_left
 from contextlib import contextmanager
@@ -54,6 +54,19 @@ class _Capture:
         self.settlement = {}
         self.busy = {}
         self.pending = {}
+        self.heartbeat_window = {}
+
+    def gameplay_heartbeat(self, elapsed_us):
+        window = self.heartbeat_window
+        if not window:
+            window.update(replies=0, replies_over_100_ms=0, max_rtt_us=0)
+        window["replies"] += 1
+        window["replies_over_100_ms"] += elapsed_us > 100_000
+        window["max_rtt_us"] = max(window["max_rtt_us"], elapsed_us)
+
+    def take_heartbeat_window(self):
+        window, self.heartbeat_window = self.heartbeat_window, {}
+        return window
 
     @staticmethod
     def _record(table, category, started, ended, accepted):
