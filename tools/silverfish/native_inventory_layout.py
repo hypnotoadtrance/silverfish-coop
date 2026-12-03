@@ -13,12 +13,14 @@ from . import native_guest_inventory, native_inventory, party
 from .content_paths import item_class_name, named_actor
 from .local_bridge import (
     INPUT_CAPACITY, INPUT_LIMIT, LocalCommandInvalidPayload, LocalCommandNotSubmitted,
-    LocalCommandReplyUnavailable, combat_command,
+    LocalCommandReplyUnavailable, command_with_receipt,
 )
 from .travel import OBSERVATORY
 
 
 ACTION = "native-resident-inventory-layout"
+RECOVER = ACTION + "-recover"
+LOCAL_COMMANDS = (ACTION, RECOVER)
 INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_inventory_layout"
@@ -238,7 +240,7 @@ def parse_target(target: str | None) -> tuple[str, str, int, str]:
     return parts
 
 
-class LayoutReceiptError(RuntimeError):
+class LayoutReceiptError(LocalCommandReplyUnavailable):
     """The game reply could not verify the inventory operation."""
 
 
@@ -283,31 +285,24 @@ class HostLayouts:
         if not retained or view(host, guest_id, character, session, epoch) != visit:
             raise party.RuleError("native_inventory_layout_host_unavailable")
 
-        async def settle():
-            receipt = await combat_command(bridge, (ACTION, visit.pawn, character, delta), operation, timeout=3)
-            if (receipt.get("status") in ACCEPTED and
-                    (receipt.get("map"), receipt.get("pawn"), receipt.get("character")) != (
-                        visit.area, visit.pawn, character)):
-                raise LayoutReceiptError("The native inventory layout receipt did not match the admitted guest")
-            return receipt
-
+        arguments = (visit.pawn, character, delta, f"op:{operation}")
         host.native_checkpoint_unsafe = True
         try:
             try:
-                try:
-                    receipt = await settle()
-                except LayoutReceiptError as error:
-                    if view(host, guest_id, character, session, epoch, allow_unverified_checkpoint=True) != visit:
-                        raise LocalCommandReplyUnavailable("The inventory owner's visit ended") from error
-                    with contextlib.suppress(OSError):
-                        host.control.event("native_inventory_layout_receipt_retry", character_id=character,
-                                           operation_id=operation, reason=str(error))
-                    receipt = await settle()
+                receipt = await command_with_receipt(
+                    bridge, (ACTION, *arguments), (RECOVER, *arguments), timeout=.75)
+                if (receipt.get("status") in ACCEPTED
+                        and (receipt.get("map"), receipt.get("pawn"), receipt.get("character")) != (
+                            visit.area, visit.pawn, character)):
+                    raise LayoutReceiptError("The native inventory layout receipt did not match the admitted guest")
             except LocalCommandInvalidPayload as error:
                 host.native_checkpoint_unsafe = False
                 raise party.RuleError("native_inventory_layout_invalid_request") from error
-            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
                 host.native_checkpoint_unsafe = False
+                with contextlib.suppress(OSError):
+                    host.control.event("native_inventory_layout_receipt_unavailable", character_id=character,
+                                       operation_id=operation, reason=str(error)[:160])
                 raise party.RuleError("native_inventory_layout_reply_unavailable") from error
             status = receipt.get("status")
             if status not in ACCEPTED:

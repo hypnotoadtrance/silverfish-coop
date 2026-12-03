@@ -722,7 +722,7 @@ namespace
                 if (combat_action == "native-resident-weapon-reload-result" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_reload_body_limit + 1024)
                     return NativeCommand::resident_weapon_reload_result;
-                if (action == "native-resident-inventory-layout" &&
+                if (combat_action == "native-resident-inventory-layout" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_stash_report_limit + 1024)
                     return NativeCommand::resident_inventory_layout;
                 for (const auto& [name, command] : resident_host_loot_actions)
@@ -4018,7 +4018,7 @@ namespace
     struct ResidentLayoutReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
-        std::string operation, body;
+        std::string scope, operation, body;
         std::string_view outcome;
     };
     thread_local std::deque<ResidentLayoutReceipt> resident_layout_receipts;
@@ -6912,7 +6912,9 @@ namespace
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = session::world_package(world);
         const auto operation = fields[5], body = fields[4];
-        std::string_view outcome = "native_inventory_layout_owner_unavailable";
+        const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
+        std::string_view outcome = recovering ? "native_inventory_layout_reply_unavailable" :
+                                                "native_inventory_layout_owner_unavailable";
         const auto body_limit = body.starts_with("stash|") || body.starts_with("pack|") || body.starts_with("bench|")
             ? items::resident_stash_report_limit : 699;
         if (world && sequence && fields[2].size() <= 512 && body.size() <= body_limit &&
@@ -6930,17 +6932,17 @@ namespace
                 {
                     const auto receipt = std::ranges::find_if(resident_layout_receipts, [&](const auto& entry) {
                         return entry.world.Get() == world && entry.pawn.Get() == member->pawn &&
-                            entry.save.Get() == save && entry.operation == operation;
+                            entry.save.Get() == save && entry.scope == observed->scope && entry.operation == operation;
                     });
                     if (receipt != resident_layout_receipts.end())
                         outcome = receipt->body == body ? receipt->outcome : "native_inventory_layout_operation_conflict";
-                    else
+                    else if (!recovering)
                     {
                         outcome = items::apply_detached_inventory_layout(member->pawn, save, body);
                         if (outcome == "applied" || outcome == "already-applied" || outcome.starts_with("mutation_unverified_"))
                         {
                             if (resident_layout_receipts.size() >= 64) resident_layout_receipts.pop_front();
-                            resident_layout_receipts.push_back({world, member->pawn, save,
+                            resident_layout_receipts.push_back({world, member->pawn, save, std::string{observed->scope},
                                 std::string{operation}, std::string{body}, outcome});
                         }
                     }

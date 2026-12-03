@@ -17,7 +17,7 @@ from unittest.mock import patch
 from tools.silverfish import (
     link, local_bridge, native_anomaly_effects, native_blue, native_board_contract, native_destructibles, native_dream,
     native_finite_shop, native_flood_jammer, native_guest_weapon,
-    native_guest_clock, native_guest_drop_record, native_host_save, native_inventory,
+    native_guest_clock, native_guest_drop_record, native_host_save, native_inventory, native_inventory_layout,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
     native_resident_transport, native_sealed_package,
     native_stock_quest_journal, native_stock_switch, native_storm_ambience,
@@ -1342,13 +1342,14 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     assert seed[0] == "backpack", seed
     command = engine.bridge.local_bridge.command
     attempts = []
+    commands = {action.encode("ascii") for action in native_inventory_layout.LOCAL_COMMANDS}
 
     async def with_one_bad_receipt(payload, timeout, **kwargs):
         reply = await command(payload, timeout, **kwargs)
         fields = payload.split(b"\t", 5)
-        if (fields[1:2] == [b"native-resident-inventory-layout"] and fields[4].startswith(b"stash|")
+        if (len(fields) == 6 and fields[1] in commands and fields[4].startswith(b"stash|")
                 and guid.encode("ascii") in fields[4]):
-            attempts.append((fields[4], fields[5], reply.split("\t")[-1].strip()))
+            attempts.append((fields[1], fields[0], fields[4], fields[5], reply.split("\t")[-1].strip()))
             if len(attempts) == 1:
                 return "truncated\n"
         return reply
@@ -1369,8 +1370,18 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     _, sequence, operation, delta, _ = host.guest_inventory_layouts.completed[character]
     assert (sequence, operation) == (moved["sequence"], moved["operation"]) and moved["guid"] == guid
     assert delta.startswith("stash|248DE49340F13D2C5060A1BB4D0491C8|"), delta
-    assert len(delta) > 1024 and len(attempts) == 2 and attempts[0] == attempts[1] and attempts[0][2] == "applied", attempts
+    assert len(delta) > 1024 and len(attempts) == 2, attempts
+    apply, recover = attempts
+    assert apply[0] == native_inventory_layout.ACTION.encode("ascii"), attempts
+    assert recover == (native_inventory_layout.RECOVER.encode("ascii"), *apply[1:]) and recover[-1] == "applied", attempts
     portion = moved["portion"]
+    missing = await engine.bridge.command(
+        native_inventory_layout.RECOVER, pawn, character, delta, f"op:{uuid.uuid4().hex}")
+    assert missing["status"] == "native_inventory_layout_reply_unavailable", missing
+    changed = delta.replace(portion, uuid.uuid4().hex.upper(), 1)
+    assert changed != delta and native_inventory_layout.valid_body(changed)
+    refused = await engine.bridge.command(native_inventory_layout.RECOVER, pawn, character, changed, f"op:{operation}")
+    assert refused["status"] == "native_inventory_layout_operation_conflict", refused
 
     async def retained():
         current = await engine.bridge.capture_guest_inventory(*scope)

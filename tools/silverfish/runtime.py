@@ -5101,7 +5101,7 @@ class Bridge:
                        (10,) if action == native_board_contract.COMMAND else ())
         def field_limit(index):
             if self.local_bridge is not None:
-                if index == 4 and action == native_inventory_layout.ACTION:
+                if index == 4 and action in native_inventory_layout.LOCAL_COMMANDS:
                     return native_inventory_layout.MAX_STASH_BYTES
                 if index == 4 and action == native_stock_quest_journal.DIALOGUE:
                     return native_stock_quest_journal.MAX_NOTE_REPORT
@@ -5209,7 +5209,8 @@ class Bridge:
                 raise RuntimeError("Native bone bags require the resident in-memory bridge")
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
-            if action in (native_inventory_layout.ACTION, *native_resident_consumable.LOCAL_COMMANDS, native_resident_passives.ACTION,
+            if action in (*native_inventory_layout.LOCAL_COMMANDS, *native_resident_consumable.LOCAL_COMMANDS,
+                          native_resident_passives.ACTION,
                           native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
                           native_board_contract.DIALOGUE_COMMAND,
                           native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
@@ -5246,7 +5247,7 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
             if action in native_flare.LOCAL_COMMANDS:
                 return native_flare.parse_resident_reply(raw, fields)
-            if action == native_inventory_layout.ACTION:
+            if action in native_inventory_layout.LOCAL_COMMANDS:
                 return native_inventory_layout.parse_reply(raw, fields)
             if action == "native-resident-transport-stock":
                 from .native_resident_transport import parse_reply
