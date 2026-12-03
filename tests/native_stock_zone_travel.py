@@ -17,7 +17,7 @@ from unittest.mock import patch
 from tools.silverfish import (
     link, local_bridge, native_anomaly_effects, native_blue, native_board_contract, native_destructibles, native_dream,
     native_finite_shop, native_flood_jammer, native_guest_weapon,
-    native_guest_clock, native_host_save, native_inventory,
+    native_guest_clock, native_guest_drop_record, native_host_save, native_inventory,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
     native_resident_transport, native_sealed_package,
     native_stock_quest_journal, native_stock_switch, native_storm_ambience,
@@ -1523,55 +1523,161 @@ async def stock_dig_shared_hole(fixture):
             await asyncio.sleep(.10)
 
 
-async def prove_guest_dig_recovery(shared, fixture, client, identity):
+FARMHOUSE_DIG = "farmhouse|"
+
+
+async def stock_farmhouse_products(fixture):
+    tag, count, source, actor = (await fixture.action(235, FARMHOUSE_DIG)).decode().split("\t")
+    assert tag == "stock-farmhouse-products", (tag, count, source, actor)
+    return {"count": int(count), "source": bool(int(source)), "actor": actor}
+
+
+async def stock_farmhouse_visible(fixture, present):
+    async with asyncio.timeout(6):
+        while True:
+            view = await stock_farmhouse_products(fixture)
+            assert view["count"] <= 1, view
+            if bool(view["count"]) == present:
+                return view
+            await asyncio.sleep(.10)
+
+
+async def guest_farmhouse_pickup(shared, fixture, client, identity, drop):
+    item_id = native_world_loot.player_drop_identity(drop["drop_id"])
+
+    def projection():
+        row = client.last_game.get(native_world_loot.KEY, {}).get(item_id)
+        if (row and not row.get("moving") and
+                (row.get("map"), row.get("pawn"), row.get("class_path")) ==
+                (CROSSROADS, identity["pawn"], native_sealed_package.CLASS)):
+            return row
+        return None
+
+    actor = (await wait_for(projection, "the excavated farmhouse package replica", timeout=8))["actor"]
+    visible = await stock_farmhouse_visible(fixture, True)
+    assert visible["actor"] == actor, (visible, actor)
+    async with asyncio.timeout(6):
+        while True:
+            pressed = await fixture.action(238, FARMHOUSE_DIG + actor)
+            if pressed == b"stock_interact_pressed":
+                break
+            assert pressed.startswith((b"stock-farmhouse-waiting-for-projection",
+                                       b"stock_placed_waiting_interact")), pressed
+            await asyncio.sleep(.12)
+    received = await message(shared / "b-stock-farmhouse-claimed.json",
+                             lambda row: quick_slot_match(identity, row), timeout=12)
+    assert received["guid"] == drop["guid"]
+    await stock_farmhouse_visible(fixture, False)
+    expected = f"stock-reload-row\t{drop['guid']}\t{native_sealed_package.CLASS}\t".encode("ascii")
+    async with asyncio.timeout(8):
+        while True:
+            row = await fixture.action(133, drop["guid"])
+            if row != b"stock_reload_fixture_row_missing":
+                assert row.startswith(expected), row
+                break
+            await asyncio.sleep(.12)
+    return await guest_stock_package_use(shared, fixture, client, identity, 231, seeded=False)
+
+
+async def prove_guest_dig_recovery(shared, fixture, client, identity, *, farmhouse=False):
     match = lambda row: quick_slot_match(identity, row)
     initial = fingerprint(client.bridge.process.profile)
-    assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
-    ready = await message(shared / "b-stock-dig-seeded.json", match, timeout=16)
-    owner, guid = "local", ready["guid"]
+    case = "farmhouse" if farmhouse else "dig"
+    owner = FARMHOUSE_DIG + "local" if farmhouse else "local"
+    if farmhouse:
+        assert (await stock_farmhouse_products(fixture))["count"] == 0
+    else:
+        assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
+    ready = await message(shared / f"b-stock-{case}-seeded.json", match, timeout=16)
+    guid = ready["guid"]
     await stock_dig_action(fixture, 233, owner, f"stock-dig-staged\t{guid}".encode(), b"stock-dig-waiting-for-spade")
     try:
-        await message(shared / "b-stock-dig-armed.json", match, timeout=12)
+        await message(shared / f"b-stock-{case}-armed.json", match, timeout=12)
         relay = client.guest_personal_actions
-
         send = relay._send
         reports = []
 
         async def observe_send(worker, record):
             if worker is client and isinstance(record, native_resident_combat.DigInput) and record.body.startswith(f"{guid}|"):
-                preview = await stock_dig_holes(fixture)
-                assert preview == {"shared": 0, "preview": 1, "point": []}, preview
+                if farmhouse:
+                    assert (await stock_farmhouse_products(fixture))["count"] == 0
+                else:
+                    preview = await stock_dig_holes(fixture)
+                    assert preview == {"shared": 0, "preview": 1, "point": []}, preview
                 reports.append(record.body)
             return await send(worker, record)
 
         with patch.object(relay, "_send", observe_send):
             await stock_dig_action(fixture, 236, owner, b"stock-dig-pressed", b"stock-dig-waiting-for-position")
-            applied = await message(shared / "b-stock-dig-applied.json", match, timeout=16)
+            applied = await message(shared / f"b-stock-{case}-applied.json", match, timeout=20)
         proof = applied["receipt"]
         assert reports == [proof["contact"]], (reports, proof)
-        guest = await stock_dig_shared_hole(fixture)
-        assert math.dist(guest["point"], applied["hole"]["point"]) < 1, (guest, applied)
+        guest = await stock_farmhouse_visible(fixture, True) if farmhouse else await stock_dig_shared_hole(fixture)
+        if not farmhouse:
+            assert math.dist(guest["point"], applied["hole"]["point"]) < 1, (guest, applied)
         target = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
         replay = await client.gameplay_action(native_resident_combat.DIG, proof["operation_id"], target)
-        assert replay[native_resident_combat.DigInput.result_key] == proof and await stock_dig_holes(fixture) == guest
+        assert replay[native_resident_combat.DigInput.result_key] == proof
+        current = await stock_farmhouse_products(fixture) if farmhouse else await stock_dig_holes(fixture)
+        assert current == guest, current
+        runtime.write_json(shared / f"a-stock-{case}-replayed.json",
+                           {**identity, "verified": True, "view": guest, "preview_before_relay": not farmhouse})
+        if farmhouse:
+            await message(shared / "b-stock-farmhouse-ready-to-claim.json", match, timeout=8)
+            await guest_farmhouse_pickup(shared, fixture, client, identity, applied["drop"])
         assert fingerprint(client.bridge.process.profile) == initial
-        runtime.write_json(shared / "a-stock-dig-replayed.json",
-                           {**identity, "verified": True, "hole": guest, "preview_before_relay": True})
     finally:
         await stock_dig_action(fixture, 237, owner, b"stock-dig-restored", b"stock-dig-waiting-for-original-item")
-    runtime.write_json(shared / "a-stock-dig-restored.json", identity)
+    runtime.write_json(shared / f"a-stock-{case}-restored.json", identity)
 
 
-async def prove_host_dig_recovery(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+async def host_farmhouse_drop(host, identity, contact):
+    def born():
+        drops = host.party.get(native_guest_drop_record.STATE, {})
+        matching = [(drop_id, row) for drop_id, row in drops.items()
+                    if native_guest_drop_record.farmhouse_birth(row["map"], row["class_path"], row.get("pickup_flag"))
+                    and row.get("claim_id") is None]
+        assert len(matching) <= 1, matching
+        return matching[0] if matching and not host.last_game.get("native_buried_birth_pending") else None
+
+    drop_id, row = await wait_for(born, "one adopted stock farmhouse package", timeout=10)
+    assert math.dist(row["location"], contact) < 180, row
+    completed = [event for event in worker_events(host.control) if
+                 event.get("event") == "native_resident_inventory_drop_published" and event.get("drop_id") == drop_id]
+    assert len(completed) == 1 and completed[0]["guid"] == row["guid"], completed
+    return {"drop_id": drop_id, "guid": row["guid"], "class_path": row["class_path"], "map": identity["map"]}
+
+
+async def host_farmhouse_open(shared, fixture, engine, host, identity, character, pawn, drop):
+    claim = await wait_for(lambda: next((event for event in worker_events(host.control) if
+                          event.get("event") == "native_resident_inventory_drop_claimed"
+                          and event.get("drop_id") == drop["drop_id"]), None),
+                          "the guest's stock farmhouse package claim", timeout=14)
+    assert claim["claimed_by"] == character and claim["inventory_guid"] == drop["guid"], claim
+    assert drop["drop_id"] not in host.party.get(native_guest_drop_record.STATE, {})
+    await stock_farmhouse_visible(fixture, False)
+    runtime.write_json(shared / "b-stock-farmhouse-claimed.json", {**identity, "guid": drop["guid"]})
+    member, = (member for member in host.members.members if member.character_id == character)
+    scope = host.control.generation, host.zone_epoch, CROSSROADS, character, pawn
+    return await prove_sealed_package_receipt(
+        shared, engine, host, identity, member, character, pawn, scope, drop["guid"], 231)
+
+
+async def prove_host_dig_recovery(shared, fixture, engine, host, identity, character, pawn, checkpoint, *, farmhouse=False):
     match = lambda row: quick_slot_match(identity, row)
     owner = f"{host.last_game['save_scope']}|{character}|{pawn}"
+    case = "farmhouse" if farmhouse else "dig"
+    if farmhouse:
+        owner = FARMHOUSE_DIG + owner
+        assert await stock_farmhouse_products(fixture) == {"count": 0, "source": True, "actor": ""}
+    else:
+        assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
-    assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
     tag, guid = (await fixture.action(233, owner)).decode().split("\t")
     assert tag == "stock-dig-staged" and len(guid) == 32 and guid.isascii(), (tag, guid)
     try:
-        runtime.write_json(shared / "b-stock-dig-seeded.json", {**identity, "guid": guid})
+        runtime.write_json(shared / f"b-stock-{case}-seeded.json", {**identity, "guid": guid})
         await stock_dig_action(fixture, 234, owner, b"stock-dig-held", b"stock-dig-waiting-for-spade")
 
         def receipt():
@@ -1579,30 +1685,44 @@ async def prove_host_dig_recovery(shared, fixture, engine, host, identity, chara
             if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
                     identity["session"], identity["visit"], CROSSROADS, pawn):
                 return None
-            for _fingerprint, result in receipts.values():
+            for _fingerprint, result in reversed(receipts.values()):
                 proof = result[native_resident_combat.DigInput.result_key]
-                if proof["contact"].startswith(f"{guid}|"):
+                _, point, _normal, _material = native_resident_combat.parse_body(
+                    native_resident_combat.DIG, proof["contact"], proof["sequence"])
+                if proof["contact"].startswith(f"{guid}|") and math.dist(point, expected) < 50:
                     return proof
             return None
 
+        expected = (1665.2143 if farmhouse else 2265.2143, 5811.3060, 339.1511)
         with lose_stock_combat_reply(engine.bridge, native_resident_combat.DIG,
                                      lambda body: body.startswith(f"{guid}|")):
-            runtime.write_json(shared / "b-stock-dig-armed.json", identity)
+            runtime.write_json(shared / f"b-stock-{case}-armed.json", identity)
             proof = await wait_for(receipt, "one recovered host shovel settlement", timeout=12)
         _, contact, _normal, _material = native_resident_combat.parse_body(
             native_resident_combat.DIG, proof["contact"], proof["sequence"])
-        hole = await stock_dig_shared_hole(fixture)
-        assert math.dist(hole["point"], contact) < 5, (hole, proof)
-        runtime.write_json(shared / "b-stock-dig-applied.json", {**identity, "receipt": proof, "hole": hole})
-        guest = await message(shared / "a-stock-dig-replayed.json", match, timeout=12)
-        assert guest["verified"] and guest["preview_before_relay"] and await stock_dig_holes(fixture) == hole
-        await message(shared / "a-stock-dig-restored.json", match, timeout=10)
+        if farmhouse:
+            drop = await host_farmhouse_drop(host, identity, contact)
+            view = await stock_farmhouse_visible(fixture, True)
+            assert not view["source"], view
+            result = {"drop": drop}
+        else:
+            view = await stock_dig_shared_hole(fixture)
+            assert math.dist(view["point"], contact) < 5, (view, proof)
+            result = {}
+        runtime.write_json(shared / f"b-stock-{case}-applied.json", {**identity, "receipt": proof, "hole": view, **result})
+        guest = await message(shared / f"a-stock-{case}-replayed.json", match, timeout=12)
+        current = await stock_farmhouse_products(fixture) if farmhouse else await stock_dig_holes(fixture)
+        assert guest["verified"] and current == view, (guest, current)
+        if farmhouse:
+            runtime.write_json(shared / "b-stock-farmhouse-ready-to-claim.json", identity)
+            result["opened"] = await host_farmhouse_open(shared, fixture, engine, host, identity, character, pawn, drop)
+        await message(shared / f"a-stock-{case}-restored.json", match, timeout=10)
     finally:
         await stock_dig_action(fixture, 237, owner, b"stock-dig-restored", b"stock-dig-waiting-for-original-item")
     assert_checkpoint_unchanged(engine, checkpoint, revision, before)
-    runtime.write_json(shared / "b-stock-dig-proof.json", {
-        **identity, "verified": True, "checkpoint_unchanged": True, "reply_recovered": True,
-        "hole": hole, "guest_hole": guest["hole"], "sequence": proof["sequence"], "operation": proof["operation_id"],
+    runtime.write_json(shared / f"b-stock-{case}-proof.json", {
+        **identity, **result, "verified": True, "checkpoint_unchanged": True, "reply_recovered": True,
+        "hole": view, "guest_hole": guest["view"], "sequence": proof["sequence"], "operation": proof["operation_id"],
     })
 
 
@@ -2412,26 +2532,40 @@ STOCK_PACKAGES = (
 )
 
 
+def stock_package_cases():
+    return [row for row in STOCK_PACKAGES
+            if row[0] != 231 or os.environ.get(STOCK_DIG_FLAG) != "1"]
+
+
+async def guest_stock_package_use(shared, fixture, client, identity, seed_action, *, seeded=True):
+    seed = await message(shared / f"b-stock-package-{seed_action}.json",
+                         lambda row: quick_slot_match(identity, row), timeout=14)
+    guid = seed["guid"]
+    if seeded:
+        assert await fixture.action(seed_action, guid) == b"stock_package_seeded"
+    await reopen_stock_inventory(fixture, guid)
+    seen = {row.get("operation_id") for row in worker_events(client.control)}
+    assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
+    event = "native_sealed_package" if seed_action == 231 else "native_container_item_use"
+    outcome = await wait_for(lambda: next((row for row in worker_events(client.control)
+                                            if row.get("event") in (f"{event}_relayed", f"{event}_rejected")
+                                            and row.get("operation_id") not in seen), None),
+                             "the stock package settlement", timeout=13)
+    assert outcome["event"] == f"{event}_relayed", outcome
+    if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
+        assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+        async with asyncio.timeout(5):
+            while await fixture.action(20) != b"stock-inventory\tclosed\t0":
+                await asyncio.sleep(.1)
+    runtime.write_json(shared / f"a-stock-package-{seed_action}.json", {**identity, "guid": guid, "outcome": outcome})
+    return outcome
+
+
 async def prove_guest_packages(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
-    for seed_action, item_class in STOCK_PACKAGES:
-        seed = await message(shared / f"b-stock-package-{seed_action}.json",
-                             lambda row: quick_slot_match(identity, row), timeout=14)
-        guid = seed["guid"]
-        assert await fixture.action(seed_action, guid) == b"stock_package_seeded"
-        await reopen_stock_inventory(fixture, guid)
-        seen = {row.get("operation_id") for row in worker_events(client.control)}
-        assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
-        event = "native_sealed_package" if item_class == native_sealed_package.CLASS else "native_container_item_use"
-        outcome = await wait_for(lambda: next((row for row in worker_events(client.control)
-                                                if row.get("event") in (f"{event}_relayed", f"{event}_rejected")
-                                                and row.get("operation_id") not in seen), None),
-                                 "the stock package settlement", timeout=13)
-        assert outcome["event"] == f"{event}_relayed", outcome
-        if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
-            assert await fixture.action(19) == b"stock_inventory_tab_invoked"
+    for seed_action, _ in stock_package_cases():
+        await guest_stock_package_use(shared, fixture, client, identity, seed_action)
         assert fingerprint(client.bridge.process.profile) == before
-        runtime.write_json(shared / f"a-stock-package-{seed_action}.json", {**identity, "guid": guid, "outcome": outcome})
 
 
 def package_save_fingerprint(engine):
@@ -2445,7 +2579,7 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     save = host.last_game["save_scope"]
     read = engine.bridge.capture_guest_inventory
     before = await read(*scope)
-    missing = await engine.bridge.command(native_sealed_package.RECOVER, save, OBSERVATORY, pawn, character,
+    missing = await engine.bridge.command(native_sealed_package.RECOVER, save, identity["map"], pawn, character,
         uuid.uuid4().hex, guid, "1", "0", timeout=4, update_status=False)
     assert missing["status"] == "guest_missing_contact_package_refused_receipt_unavailable", missing
     assert await read(*scope) == before
@@ -2499,7 +2633,7 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
     read = engine.bridge.capture_guest_inventory
     member, = (member for member in host.members.members if member.character_id == character)
     evidence = {}
-    for seed_action, item_class in STOCK_PACKAGES:
+    for seed_action, item_class in stock_package_cases():
         guid = uuid.uuid4().hex.upper()
         assert await fixture.action(seed_action, quick_slot_arguments(host, character, pawn, guid)) == b"stock_package_seeded"
         if item_class == native_sealed_package.CLASS:
@@ -6674,6 +6808,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_dig_recovery(shared, fixture, client, identity),
                                name="dig-recovery", area=CROSSROADS, timeout=60)
+            await run_optional(shared, identity, "a", prove_guest_dig_recovery(
+                shared, fixture, client, identity, farmhouse=True),
+                name="farmhouse-excavation", area=CROSSROADS, timeout=95, requires="dig-recovery")
         if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -7741,6 +7878,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
             await run_optional(shared, guest, "b", prove_host_dig_recovery(
                 shared, fixture, engine, host, guest, character, pawn, checkpoint),
                 name="dig-recovery", area=CROSSROADS, timeout=60)
+            await run_optional(shared, guest, "b", prove_host_dig_recovery(
+                shared, fixture, engine, host, guest, character, pawn, checkpoint, farmhouse=True),
+                name="farmhouse-excavation", area=CROSSROADS, timeout=95, requires="dig-recovery")
         if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 

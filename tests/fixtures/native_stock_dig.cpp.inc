@@ -11,6 +11,11 @@ namespace
     // The ordinary hole is outside the authored buried package's trigger radius.
     constexpr FixtureVector dig_fixture_site{2265.2143, 5811.3060, 339.1511};
 
+    constexpr FixtureVector farmhouse_site{1665.2143, 5811.3060, 339.1511};
+    constexpr auto farmhouse_source = STR("/Game/Classes/Maps/Maps_OverWorld/"
+        "CrossRoads_P.CrossRoads_P:PersistentLevel.BurriedItem_BP_C_1");
+    constexpr auto farmhouse_class = STR("/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C");
+
     bool stock_dig_fixture_enabled()
     {
         return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DIG_PROOF");
@@ -25,7 +30,7 @@ namespace
         melee_fixture::StockCameraPose camera_pose;
         std::string previous;
         int slot{-1};
-        bool aimed{}, moved{};
+        bool aimed{}, moved{}, farmhouse{};
     };
     DigFixtureSeat dig_witness;
 
@@ -54,7 +59,30 @@ namespace
         return std::format("stock-dig-holes\t{}\t{}{}", shared, preview, poses);
     }
 
-    bool move_stock_digger(U::AActor* pawn, U::AActor* other, double offset)
+    std::string stock_farmhouse_products(U::UWorld* world, bool host)
+    {
+        const auto* type = find<U::UClass>(farmhouse_class);
+        unsigned products{};
+        std::string actor;
+        U::UObjectGlobals::ForEachUObject([&](U::UObject* candidate, int, int) {
+            if (!type || !live(candidate) || candidate->GetClassPrivate() != type ||
+                candidate->HasAnyFlags(static_cast<U::EObjectFlags>(U::RF_ClassDefaultObject | U::RF_ArchetypeObject)) ||
+                !bool_field(candidate, STR("bHidden"), false) ||
+                !bool_field(candidate, STR("bActorIsBeingDestroyed"), false)) return RC::LoopAction::Continue;
+            auto* item = static_cast<U::AActor*>(candidate);
+            if (item->GetWorld() != world || !item->GetActorEnableCollision()) return RC::LoopAction::Continue;
+            const auto point = item->K2_GetActorLocation();
+            if (std::hypot(point.X() - farmhouse_site[0], point.Y() - farmhouse_site[1]) > 180.)
+                return RC::LoopAction::Continue;
+            ++products;
+            if (products == 1) actor = RC::to_utf8_string(item->GetFullName());
+            return RC::LoopAction::Continue;
+        });
+        const bool source = host && stock_actor(find<U::AActor>(farmhouse_source), world, 3);
+        return std::format("stock-farmhouse-products\t{}\t{}\t{}", products, source ? 1 : 0, actor);
+    }
+
+    bool move_stock_digger(U::AActor* pawn, U::AActor* other, const FixtureVector& site, double offset)
     {
         CrateFixtureFloor ground;
         auto* capsule = object_field(pawn, STR("CapsuleComponent"));
@@ -65,8 +93,8 @@ namespace
         float height{};
         capsule->ProcessEvent(half, &height);
         if (!std::isfinite(height) || height < 20.f || height > 150.f) return false;
-        const auto x = dig_fixture_site[0] + offset, y = dig_fixture_site[1];
-        const auto base = dig_fixture_site[2];
+        const auto x = site[0] + offset, y = site[1];
+        const auto base = site[2];
         const auto floor = ground.ground(pawn, other, object_field(pawn, STR("EquipedItem")), x, y, base + 230., base - 400.);
         if (!floor || !pawn->K2_TeleportTo(U::FVector{x, y, *floor + height + 2.}, pawn->K2_GetActorRotation())) return false;
         melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
@@ -84,12 +112,26 @@ namespace
             !exact(canonical, melee_fixture_save) || object_field(local, STR("Save")) != canonical ||
             !bool_field(local, STR("Dead"), false) || ObjectArray(controller, STR("MenuStack")).size() != 0)
             return "stock_dig_fixture_scope_unavailable";
-        if (request.action == 235) return stock_dig_holes(world, host);
+        std::string_view owner = request.pawn;
+        constexpr std::string_view farmhouse_prefix = "farmhouse|";
+        const bool farmhouse = owner.starts_with(farmhouse_prefix);
+        if (farmhouse) owner.remove_prefix(farmhouse_prefix.size());
+        const auto& site = farmhouse ? farmhouse_site : dig_fixture_site;
+        const double guest_offset = farmhouse ? 75. : -35.;
+        if (request.action == 235) return farmhouse ? stock_farmhouse_products(world, host) : stock_dig_holes(world, host);
+        if (request.action == 238)
+        {
+            if (host || !farmhouse) return "stock_farmhouse_fixture_guest_required";
+            auto* item = stock_drop_actor(world, owner);
+            auto* box = object_field(item, STR("Box"));
+            if (!exact(item, farmhouse_class) || !silverfish::native_guest_drop_projection::owns_actor(item) ||
+                !live(box) || box->GetOuterPrivate() != item) return "stock-farmhouse-waiting-for-projection";
+            return stock_pickup_press(seat, item, box, "SILVERFISH_COOP_NATIVE_STOCK_DIG_PROOF");
+        }
         auto* pawn = local;
         auto* save = canonical;
         if (host)
         {
-            const std::string_view owner = request.pawn;
             const auto split = owner.find('|');
             const auto following = split == owner.npos ? owner.npos : owner.find('|', split + 1);
             if (following == owner.npos || owner.find('|', following + 1) != owner.npos)
@@ -106,11 +148,12 @@ namespace
                 object_field(pawn, STR("Save")) != save || !bool_field(pawn, STR("Dead"), false))
                 return "stock_dig_fixture_detached_save_unavailable";
         }
-        else if (role != Role::client || request.pawn != "local" || !melee_items::inventory_bootstrap_ready(save))
+        else if (role != Role::client || owner != "local" || !melee_items::inventory_bootstrap_ready(save))
             return "stock_dig_fixture_guest_unavailable";
 
         auto& witness = dig_witness;
-        const bool staged = witness.world.Get() == world && witness.pawn.Get() == pawn && witness.save.Get() == save;
+        const bool staged = witness.world.Get() == world && witness.pawn.Get() == pawn &&
+            witness.save.Get() == save && witness.farmhouse == farmhouse;
         auto* type = request.action == 233 ? load_fixture_item_class(dig_fixture_class, dig_fixture_asset)
                                           : find<U::UClass>(dig_fixture_class);
         MeleeFixtureSlots layout{save};
@@ -133,12 +176,13 @@ namespace
                     held_guid.empty() || !layout.seed(pawn, save, type, slots, dig_fixture_guid))
                     return "stock_dig_fixture_seed_unavailable";
                 witness = {world, pawn, save, pawn->K2_GetActorLocation(), local->K2_GetActorLocation(),
-                    pawn->K2_GetActorRotation(), local->K2_GetActorRotation(), {}, {}, held_guid, selection};
+                    pawn->K2_GetActorRotation(), local->K2_GetActorRotation(), {}, {}, held_guid, selection,
+                    false, false, farmhouse};
             }
             if (host && !witness.moved)
             {
-                if (!move_stock_digger(local, pawn, 220.)) return "stock_dig_fixture_host_approach_unavailable";
-                if (!move_stock_digger(pawn, local, -35.))
+                if (!move_stock_digger(local, pawn, site, farmhouse ? -190. : 220.)) return "stock_dig_fixture_host_approach_unavailable";
+                if (!move_stock_digger(pawn, local, site, guest_offset))
                 {
                     local->K2_TeleportTo(witness.host_origin, witness.host_facing);
                     return "stock_dig_fixture_guest_approach_unavailable";
@@ -188,17 +232,17 @@ namespace
         }
         if (request.action != 236 || host || !selected || witness.aimed) return "stock_dig_fixture_input_unavailable";
         const auto position = pawn->K2_GetActorLocation();
-        if (std::hypot(position.X() - dig_fixture_site[0] + 35., position.Y() - dig_fixture_site[1]) > 22.)
+        if (std::hypot(position.X() - site[0] - guest_offset, position.Y() - site[1]) > 22.)
             return "stock-dig-waiting-for-position";
         auto* camera = object_field(pawn, STR("Camera"));
         const auto eye = zone_fixture_vector(camera, melee_fixture_location);
         const auto control = stock_melee_control_rotation(controller);
         CrateFixtureFloor ground;
-        const auto base = dig_fixture_site[2];
-        const auto floor = ground.qualified() ? ground.ground(pawn, nullptr, held, dig_fixture_site[0], dig_fixture_site[1],
+        const auto base = site[2];
+        const auto floor = ground.qualified() ? ground.ground(pawn, nullptr, held, site[0], site[1],
             base + 230., base - 400.) : std::nullopt;
         if (!eye || !control || !floor) return "stock_dig_fixture_aim_geometry_unavailable";
-        const auto x = dig_fixture_site[0] - (*eye)[0], y = dig_fixture_site[1] - (*eye)[1], z = *floor - (*eye)[2];
+        const auto x = site[0] - (*eye)[0], y = site[1] - (*eye)[1], z = *floor - (*eye)[2];
         const auto horizontal = std::hypot(x, y);
         if (std::hypot(horizontal, z) > 260. || z >= -25.) return "stock_dig_fixture_out_of_range";
         constexpr auto degrees = 180. / std::numbers::pi;
