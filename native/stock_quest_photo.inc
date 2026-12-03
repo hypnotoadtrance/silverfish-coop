@@ -257,6 +257,8 @@
         std::string report;
         bool rewards{};
         bool forced{};
+        std::string table;
+        bool mounted_completion{};
         std::vector<U::FName> reward_flags;
         PropertyValue flags_before;
     };

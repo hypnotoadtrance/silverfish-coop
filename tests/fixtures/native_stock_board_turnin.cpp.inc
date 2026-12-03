@@ -485,6 +485,8 @@ namespace
             const U::FName document_key{STR("SFCoop_MountedMissionDocument"), U::FNAME_Add};
             table->AddRow(document_key, companion_row, schema);
             if (!table->FindRowUnchecked(document_key)) return "stock_mounted_journal_document_unavailable";
+            for (const auto* key : {STR("SFCoop_MountedForcedGuest"), STR("Photo_DB_Turrets")})
+                table->AddRow(U::FName{key, U::FNAME_Add}, companion_row, schema);
             for (int index = 0; index < journal_delta_rows; ++index)
                 table->AddRow(journal_delta_key(index), next, schema);
             cash->SetPropertyValueInContainer(companion_row, 137);

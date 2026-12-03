@@ -853,20 +853,28 @@ namespace
         return bool_field(direct, STR("Looping"), true) ? "stock-alarm-started" : "stock-alarm-start-failed";
     }
 
+    std::string stock_mounted_journal_fixture(U::UObject* save, std::string_view action, Role role);
+    bool trigger_fixture_mounted{};
+
     std::string stock_trigger_fixture(const Seat& seat, std::string_view operation, Role role)
     {
         auto* world = seat.world.Get();
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         namespace journal = silverfish::native_stock_quest_journal;
-        if (operation == "load" || operation == "load-forced-guest" || operation == "load-forced-host")
+        if (operation == "load" || operation.starts_with("load-forced-"))
         {
             if (quest_trigger_stream) return "quest_trigger_fixture_already_loaded";
-            const bool guest = operation == "load-forced-guest";
-            const bool host = operation == "load-forced-host";
+            trigger_fixture_mounted = operation.starts_with("load-forced-mounted-");
+            const bool guest = operation.ends_with("-guest");
+            const bool host = operation.ends_with("-host");
+            if (operation != "load" && !guest && !host) return "quest_trigger_fixture_load_unavailable";
             auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_OverWorld/TheWall_01_P"),
-                guest ? STR("CoopForcedGuestTrigger") : host ? STR("CoopForcedHostTrigger") : STR("CoopQuestTriggerSublevel"));
+                guest ? (trigger_fixture_mounted ? STR("CoopMountedGuestTrigger") : STR("CoopForcedGuestTrigger")) :
+                host ? (trigger_fixture_mounted ? STR("CoopMountedHostTrigger") : STR("CoopForcedHostTrigger")) :
+                STR("CoopQuestTriggerSublevel"));
             if (!stream) return "quest_trigger_fixture_load_failed";
-            trigger_fixture_quest = guest ? "Raid_Refinery" : host ? "Sab_Alter_01" : wall_tape_quest;
+            trigger_fixture_quest = guest ? (trigger_fixture_mounted ? "SFCoop_MountedForcedGuest" : "Raid_Refinery") :
+                host ? (trigger_fixture_mounted ? "Photo_DB_Turrets" : "Sab_Alter_01") : wall_tape_quest;
             quest_trigger_stream.emplace(DockDoorStream{seat.world, seat.driver, U::FWeakObjectPtr{stream}});
             return "stock-quest-trigger-loading";
         }
@@ -926,12 +934,26 @@ namespace
                 auto* xp = field<U::FIntProperty>(trigger, STR("XP_IfForced"));
                 auto* cached = field<U::FNameProperty>(trigger, STR("QuestName"));
                 auto* tracked = field<U::FStructProperty>(trigger, STR("TrackedQuest"));
-                auto* row = tracked ? field<U::FNameProperty>(tracked->GetStruct().Get(), STR("RowName")) : nullptr;
-                const U::FName quest{RC::to_wstring(trigger_fixture_quest).c_str(), U::FNAME_Find};
+                auto* handle = tracked ? tracked->GetStruct().Get() : nullptr;
+                auto* row = field<U::FNameProperty>(handle, STR("RowName"));
+                const U::FName quest{RC::to_wstring(trigger_fixture_quest).c_str(),
+                    trigger_fixture_mounted ? U::FNAME_Add : U::FNAME_Find};
                 if (!xp || !cached || !row || quest.IsNone()) return "quest_trigger_fixture_force_schema";
+                auto* destination = tracked->ContainerPtrToValuePtr<void>(trigger);
+                if (trigger_fixture_mounted)
+                {
+                    if (stock_mounted_journal_fixture(save, "mounted-ensure", role) != "stock-mounted-journal-mounted")
+                        return "quest_trigger_fixture_mounted_table_missing";
+                    auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"));
+                    auto* source = field<U::FObjectProperty>(handle, STR("DataTable"));
+                    if (!table || !source || !journal::loaded_template(find<U::UScriptStruct>(stock_board_quest_schema),
+                        trigger_fixture_quest, RC::to_utf8_string(table->GetPathName())))
+                        return "quest_trigger_fixture_mounted_row_missing";
+                    source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(destination), table);
+                }
                 xp->SetPropertyValueInContainer(trigger, 3);
                 cached->SetPropertyValueInContainer(trigger, quest);
-                row->SetPropertyValueInContainer(tracked->ContainerPtrToValuePtr<void>(trigger), quest);
+                row->SetPropertyValueInContainer(destination, quest);
             }
             return "stock-quest-trigger-configured";
         }

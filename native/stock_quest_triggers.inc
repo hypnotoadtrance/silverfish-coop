@@ -2,7 +2,7 @@
     constexpr auto trigger_signal_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C:Send_PowerSignal");
     constexpr auto trigger_rewards_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C:QuestRewards");
     constexpr auto trigger_xp_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GivePlayer_XP");
-    constexpr int nullified_quest_step = -7;
+    constexpr auto trigger_nullify_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Nullify_Quest");
 
     bool quest_trigger_signal(U::UFunction* function)
     {
@@ -93,9 +93,11 @@
         bool tracked{};
         TriggerRewards rewards;
         std::optional<int> forced_xp;
+        std::string table;
     };
 
-    std::optional<QuestTriggerRecipe> quest_trigger_recipe(U::AActor* actor, U::UObject* save, QuestMap& journal)
+    std::optional<QuestTriggerRecipe> quest_trigger_recipe(U::AActor* actor, U::UObject* save, QuestMap& journal,
+        bool completing_nullification = false)
     {
         auto* tracked = field<U::FStructProperty>(actor, STR("TrackedQuest"));
         auto* type = tracked ? tracked->GetStruct().Get() : nullptr;
@@ -121,14 +123,19 @@
         auto* forced = field<U::FBoolProperty>(actor, STR("ForceComplete"));
         auto* xp = field<U::FIntProperty>(actor, STR("XP_IfForced"));
         std::optional<int> forced_xp;
-        // Nullify_Quest looks up an absent row in the stock table.
-        if (source == stock && forced && xp && forced->GetPropertyValueInContainer(actor))
+        if (forced && xp && forced->GetPropertyValueInContainer(actor))
             if (const int points = xp->GetPropertyValueInContainer(actor); points >= 0) forced_xp = points;
-        if (final <= 0 || (!row && !forced_xp) || (row && journal.final->GetPropertyValueInContainer(row) != final)) return {};
+        const bool replacing_stock_terminal = completing_nullification && row && forced_xp &&
+            journal.step->GetPropertyValueInContainer(row) == nullified_quest_step;
+        if (final <= 0 || (!row && !forced_xp) ||
+            (row && !replacing_stock_terminal && journal.final->GetPropertyValueInContainer(row) != final)) return {};
+        auto table_path = source == stock ? std::string{} : RC::to_utf8_string(source->GetPathName());
+        if (source != stock && !valid_table_path(table_path)) return {};
         auto rewards = quest_trigger_rewards(actor);
         if (!rewards) return {};
         return QuestTriggerRecipe{key, definition, row, starts, change, final,
-            !journal.track->GetPropertyValueInContainer(definition).IsNone(), std::move(*rewards), forced_xp};
+            !journal.track->GetPropertyValueInContainer(definition).IsNone(), std::move(*rewards), forced_xp,
+            std::move(table_path)};
     }
 
     bool active_trigger_step(const QuestTriggerRecipe& recipe, int step)
@@ -197,8 +204,10 @@
             DialogueFlagMap flags;
             if (!flags.bind(save) || !(flags_before = flags.copy())) return;
         }
-        capture = QuestTriggerCapture{actor, recipe->key, channel, after, recipe->final,
-            std::format("{}|{}|{}|{}", path, id, before, after), recipe->rewards.present, forced,
+        auto report = std::format("{}|{}|{}|{}", path, id, before, after);
+        if (!recipe->table.empty()) report.append("|").append(recipe->table);
+        capture = QuestTriggerCapture{actor, recipe->key, channel, after, recipe->final, std::move(report),
+            recipe->rewards.present, forced, std::move(recipe->table), false,
             std::move(recipe->rewards.flags), std::move(flags_before)};
     }
 
@@ -213,6 +222,49 @@
     std::string_view complete_forced_trigger(U::UWorld* world, U::AActor* actor, U::UObject* save,
         QuestMap& journal, QuestTriggerRecipe recipe, bool locally_created);
 
+    void complete_mounted_nullification(U::UObject* target, U::UFunction* function, const void* args,
+        U::FFrame* frame, bool ran)
+    {
+        const bool host = photo_guest.session.empty();
+        auto& active = host ? photo_host.trigger : photo_guest.trigger;
+        static const U::FName nullify{STR("Nullify_Quest")};
+        if (!active || !active->forced || active->table.empty() || active->mounted_completion ||
+            !ran || !function || function->GetFName() != nullify || function != find<U::UFunction>(trigger_nullify_path) ||
+            function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(U::FName) ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+            return;
+        auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());
+        auto* save = dialogue_save(world, host);
+        if (!save || target != object(world, STR("OwningGameInstance"))) return;
+        U::FNameProperty* name{};
+        for (auto* property : U::TFieldRange<U::FProperty>(function, U::EFieldIterationFlags::None))
+        {
+            if (!property->HasAnyPropertyFlags(U::CPF_Parm)) continue;
+            name = U::CastField<U::FNameProperty>(property);
+            break;
+        }
+        if (!name || name->GetArrayDim() != 1 || name->GetSize() != sizeof(U::FName) ||
+            name->GetOffset_Internal() != 0) return;
+        const void* address = args;
+        if (frame)
+        {
+            for (auto [out, remaining] = std::pair{frame->OutParms(), 8}; out && remaining > 0;
+                 out = out->NextOutParm, --remaining)
+                if (out->Property == name && out->PropAddr) { address = out->PropAddr; break; }
+        }
+        if (!address || name->GetPropertyValue(address) != active->quest) return;
+        auto* actor = quest_trigger_actor(active->actor.Get(), world);
+        QuestMap quests;
+        const auto recipe = actor ? quest_trigger_recipe(actor, save, quests, true) : std::nullopt;
+        if (!recipe || recipe->key != active->quest || recipe->table != active->table || recipe->final != active->final ||
+            !recipe->forced_xp || (recipe->row && quests.step->GetPropertyValueInContainer(recipe->row) != nullified_quest_step))
+            return;
+        // Stock Nullify_Quest looks up an absent entry in the base table. Use
+        // the exact definition on the trigger when the stock call finishes.
+        auto* row = insert_quest(quests, quests.entries.data(save), recipe->key, recipe->definition, nullified_quest_step);
+        active->mounted_completion = row && quests.step->GetPropertyValueInContainer(row) == nullified_quest_step;
+    }
+
     void complete_quest_trigger(U::UObject* actor, U::UFunction* function, int channel, bool ran)
     {
         if (!quest_trigger_signal(function)) return;
@@ -220,7 +272,7 @@
         auto& active = host ? photo_host.trigger : photo_guest.trigger;
         if (!active || active->channel != channel || active->actor.Get() != actor) return;
         auto capture = std::exchange(active, std::nullopt);
-        if (!ran) return;
+        if (!ran || (capture->forced && !capture->table.empty() && !capture->mounted_completion)) return;
         auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());
         QuestMap journal;
         auto* save = dialogue_save(world, host);
@@ -374,17 +426,18 @@
 
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
     {
-        std::array<std::string_view, 4> fields{};
+        std::array<std::string_view, 5> fields{};
         std::size_t count{};
         for (const auto part : std::views::split(body, '|'))
         {
             if (count == fields.size()) return "stock_dialogue_trigger_invalid";
             fields[count++] = {part.begin(), part.end()};
         }
-        const auto [path, id, old_step, new_step] = fields;
+        const auto [path, id, old_step, new_step, table] = fields;
         const auto before = number(old_step), after = number(new_step);
         const bool forced = before == 0 && after == nullified_quest_step;
-        if (count != fields.size() || path.empty() || path.size() > 384 || !valid_id(id) ||
+        if ((count != 4 && count != 5) || (count == 5 && !valid_table_path(table)) ||
+            path.empty() || path.size() > 384 || !valid_id(id) ||
             !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
@@ -392,7 +445,7 @@
         if (!actor) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
-        if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id)
+        if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id || recipe->table != table)
             return "stock_dialogue_trigger_unavailable";
         if (forced)
         {

@@ -3442,13 +3442,18 @@ async def wall_tape_xp(fixture):
     return [int(value) for value in points]
 
 
-async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, initiator):
+async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, initiator, mounted=False):
     match = lambda row: quick_slot_match(identity, row)
     side = "b" if host else "a"
     other = "a" if host else "b"
     prefix = f"forced-{initiator}-trigger"
     quest = "Raid_Refinery" if initiator == "guest" else "Sab_Alter_01"
-    actor = await load_wall_tape_trigger(fixture, f"load-forced-{initiator}")
+    variant = ""
+    if mounted:
+        prefix += "-mounted"
+        quest = "SFCoop_MountedForcedGuest" if initiator == "guest" else "Photo_DB_Turrets"
+        variant = "mounted-"
+    actor = await load_wall_tape_trigger(fixture, f"load-forced-{variant}{initiator}")
     try:
         assert await fixture.action(212, "configure-rewards") == b"stock-quest-trigger-configured"
         assert await fixture.action(212, "step") == b"stock-quest-trigger-step\t0"
@@ -3462,6 +3467,8 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             assert await fixture.action(212, "insert") == b"stock-quest-trigger-inserted"
         elif acting:
             report_body = f"!step|{actor}|{quest}|0|-7"
+            if mounted:
+                report_body += f"|{MOUNTED_JOURNAL_TABLE}"
             released = asyncio.Event()
             send = worker.gameplay_action
             start = time.time()
@@ -3487,6 +3494,15 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             for operation in (receipt["operation_id"], uuid.uuid4().hex):
                 replay = await worker.gameplay_action(report.action, operation, report.target)
                 assert replay[report.result_key]["status"] == "already-applied", replay
+            if mounted:
+                incorrect = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"],
+                    report_body.removesuffix(MOUNTED_JOURNAL_TABLE) + "/QuestMod/Tables/Wrong.Wrong")
+                try:
+                    await worker.gameplay_action(incorrect.action, uuid.uuid4().hex, incorrect.target)
+                except ValueError as error:
+                    assert str(error) == "stock_dialogue_trigger_unavailable", error
+                else:
+                    raise AssertionError("The host accepted the trigger with a different configured table")
 
         expected = [before[0] + 3, before[1] + (0 if host else 3)]
         async with asyncio.timeout(12):
@@ -3497,8 +3513,17 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             wanted = [value + award for value, award in zip(rewards_before, (7, 9, 5), strict=True)]
             while await wall_tape_rewards(fixture) != wanted:
                 await asyncio.sleep(.15)
+        if mounted:
+            if host:
+                def configured_row():
+                    frame = worker.stock_quest_journal.frame(OBSERVATORY, identity["visit"]) or {}
+                    return frame.get("templates", {}).get(quest) == MOUNTED_JOURNAL_TABLE
+                await wait_for(configured_row, "the configured mounted table on the host", timeout=8)
+            else:
+                await verify_guest_quest_row(worker, quest, f"{quest}|-7|2|{MOUNTED_JOURNAL_TABLE}")
         runtime.write_json(shared / f"{side}-{prefix}-proof.json",
-                           {**identity, "quest": quest, "xp": [before, actual], "verified": True})
+                           {**identity, "quest": quest, "xp": [before, actual], "verified": True,
+                            "table": MOUNTED_JOURNAL_TABLE if mounted else None})
         await message(shared / f"{other}-{prefix}-proof.json", match, timeout=12)
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
@@ -3636,8 +3661,9 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         await prove_guest_wall_alarms(shared, fixture, client, identity)
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
-    for initiator in ("guest", "host"):
-        await prove_forced_wall_trigger(shared, fixture, client, identity, host=False, initiator=initiator)
+    for mounted in (False, True):
+        for initiator in ("guest", "host"):
+            await prove_forced_wall_trigger(shared, fixture, client, identity, host=False, initiator=initiator, mounted=mounted)
 
 
 async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoint, engine):
@@ -3663,8 +3689,9 @@ async def prove_host_wall_tape_trigger(shared, fixture, host, identity, checkpoi
         await prove_host_wall_alarms(shared, fixture, host, identity)
     finally:
         assert await fixture.action(212, "unload") == b"stock-quest-trigger-unloading"
-    for initiator in ("guest", "host"):
-        await prove_forced_wall_trigger(shared, fixture, host, identity, host=True, initiator=initiator)
+    for mounted in (False, True):
+        for initiator in ("guest", "host"):
+            await prove_forced_wall_trigger(shared, fixture, host, identity, host=True, initiator=initiator, mounted=mounted)
     assert checkpoint(engine)["revision"] == baseline
 
 
@@ -6770,7 +6797,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                            name="simmi", area=OBSERVATORY)
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_wall_tape_trigger(shared, fixture, client, identity),
-                               name="wall-tape-trigger", area=OBSERVATORY, timeout=90)
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=120)
             await run_optional(shared, identity, "a", prove_guest_scripted_aggression(shared, fixture, client, identity),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, identity, "a", prove_guest_campaign_counter(shared, fixture, client, identity),
@@ -7704,7 +7731,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         if os.environ.get(STOCK_QUEST_TRIGGER_FLAG) == "1":
             await run_optional(shared, guest, "b",
                                prove_host_wall_tape_trigger(shared, fixture, host, guest, checkpoint, engine),
-                               name="wall-tape-trigger", area=OBSERVATORY, timeout=90)
+                               name="wall-tape-trigger", area=OBSERVATORY, timeout=120)
             await run_optional(shared, guest, "b", prove_host_scripted_aggression(shared, fixture, guest, pawn, checkpoint, engine),
                                name="scripted-aggression", area=OBSERVATORY, timeout=72)
             await run_optional(shared, guest, "b",

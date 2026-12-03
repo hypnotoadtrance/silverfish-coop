@@ -250,13 +250,21 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
     def test_trigger_progress_uses_the_live_object_path_and_stock_transitions(self):
         actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Quest_Trigger_BP_C_1"
 
-        def report(path, quest, first, last):
-            return "\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", f"!step|{path}|{quest}|{first}|{last}")).encode()
+        def report(path, quest, first, last, table=None):
+            body = f"!step|{path}|{quest}|{first}|{last}"
+            if table is not None:
+                body += "|" + table
+            return "\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", body)).encode()
 
         result = journal.parse_dialogue_input(report(actor, "QPO_WallTape", 1, 2))
         self.assertEqual(result.target, f"{SESSION}@{VISIT}@12@!step|{actor}|QPO_WallTape|1|2")
         forced = journal.parse_dialogue_input(report(actor, "Raid_Refinery", 0, -7))
         self.assertEqual(forced.target, f"{SESSION}@{VISIT}@12@!step|{actor}|Raid_Refinery|0|-7")
+        table = "/QuestMod/Tables/Contracts.Contracts"
+        mounted = journal.parse_dialogue_input(report(actor, "MountedQuest", 0, -7, table))
+        self.assertEqual(mounted.target, f"{SESSION}@{VISIT}@12@!step|{actor}|MountedQuest|0|-7|{table}")
+        for invalid in ("", "/QuestMod/Tables/Contracts", table + "|Extra"):
+            self.assertIsNone(journal.parse_dialogue_input(report(actor, "MountedQuest", 0, -7, invalid)))
         for path, quest, first, last in (
             (actor.rsplit(":", 1)[0], "QPO_WallTape", 1, 2),
             (actor, "None", 1, 2),

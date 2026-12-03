@@ -192,9 +192,9 @@ def _dialogue_outcome(body):
         return len(body[7:]) <= 384 and actor_package(body[7:]) is not None
     if isinstance(body, str) and body.startswith("!step|"):
         fields = body[6:].split("|")
-        if len(fields) != 4:
+        if len(fields) not in (4, 5) or (len(fields) == 5 and not table_object_path(fields[4])):
             return False
-        path, quest, source, destination = fields
+        path, quest, source, destination = fields[:4]
         before, after = _integer(source), _integer(destination)
         return (actor_package(path) is not None and quest_id(quest)
                 and before is not None and after is not None

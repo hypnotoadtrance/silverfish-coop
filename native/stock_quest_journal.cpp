@@ -61,6 +61,7 @@ namespace
     constexpr int sparse_limit = 1024;
     constexpr int flag_limit = 16384;
     constexpr int detail_limit = 128;
+    constexpr int nullified_quest_step = -7;
 
     template <typename T>
     T* find(const U::TCHAR* path)
@@ -437,7 +438,7 @@ namespace
         const auto* rows = quests.entries.data(save);
         std::vector<Row> result;
         std::size_t runtime_bytes{};
-        bool display_bound{};
+        std::optional<bool> display_bound;
         for (int index = 0; index < rows->GetMaxIndex(); ++index)
         {
             if (!rows->IsValidIndex(index)) continue;
@@ -449,23 +450,29 @@ namespace
             const auto final = quests.final->GetPropertyValueInContainer(data);
             if (final <= 0) continue;
             std::string source;
-            if (!table->FindRowUnchecked(key))
+            auto step = quests.step->GetPropertyValueInContainer(data);
+            const auto* stock = table->FindRowUnchecked(key);
+            bool needs_template = !stock;
+            if (stock && step == nullified_quest_step)
             {
+                if (!display_bound.has_value()) display_bound = quests.bind_display();
+                needs_template = *display_bound && (quests.final->GetPropertyValueInContainer(stock) != final ||
+                    !quests.same_display(stock, data));
+            }
+            if (needs_template)
+            {
+                if (!display_bound.has_value()) display_bound = quests.bind_display();
                 if (!mounted)
-                {
-                    display_bound = quests.bind_display();
-                    mounted = display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
-                }
+                    mounted = *display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
                 source = mounted_source(quests, *mounted, key, data);
                 if (source.empty())
                 {
-                    if (!display_bound || runtime_bytes >= journal::runtime_body_limit) continue;
+                    if (!*display_bound || runtime_bytes >= journal::runtime_body_limit) continue;
                     source = capture_runtime_display(quests, data);
                     if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes) continue;
                     runtime_bytes += source.size();
                 }
             }
-            auto step = quests.step->GetPropertyValueInContainer(data);
             std::string tracker;
             const auto flag = quests.track->GetPropertyValueInContainer(data);
             if (!flag.IsNone())
