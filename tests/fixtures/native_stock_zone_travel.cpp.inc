@@ -63,6 +63,8 @@ namespace
     constexpr unsigned stock_jammer_action = 211;
     constexpr unsigned stock_discovered_door_action = 213;
     constexpr unsigned streamed_rest_first_action = 214, streamed_rest_load_action = 218;
+    constexpr unsigned disable_stock_wall = 219, pass_disabled_stock_wall = 220, restore_stock_wall = 221;
+    constexpr unsigned read_stock_wall_shape = 222;
 
     struct ZoneFixtureRequest
     {
@@ -170,12 +172,110 @@ namespace
         return reflect::owner(component->GetPropertyValueInContainer(result).Get());
     }
 
+    struct WallFixtureState
+    {
+        U::FWeakObjectPtr source, box;
+        std::string disabled;
+        std::uint8_t collision{};
+        FixtureVector extent{};
+    };
+    WallFixtureState wall_fixture_state;
+
+    std::string wall_fixture_toggle(U::AActor* source, U::UObject* box, std::string_view disable)
+    {
+        namespace reflect = silverfish::weather_reflection;
+        using Byte = U::FByteProperty;
+        constexpr auto query_path = STR("/Script/Engine.PrimitiveComponent:K2_IsQueryCollisionEnabled");
+        reflect::Call read{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        reflect::Call collision{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        reflect::Call overlap{box, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1, 1};
+        reflect::Call resize{box, STR("/Script/Engine.BoxComponent:SetBoxExtent"), 2, 25};
+        auto* mode = read.param<Byte>(STR("ReturnValue"), 0, 1, true);
+        if (!mode || !collision.param<Byte>(STR("NewType"), 0, 1) ||
+            !overlap.param<U::FBoolProperty>(STR("bInGenerateOverlapEvents"), 0, 1) ||
+            !resize.structure(STR("InBoxExtent"), 0, sizeof(FixtureVector), STR("/Script/CoreUObject.Vector")) ||
+            !resize.set_bool(STR("bUpdateOverlaps"), sizeof(FixtureVector), true)) return "stock_wall_fixture_schema";
+        const auto set_extent = [&](const FixtureVector& extent) {
+            resize.copy_at(0, extent);
+            resize.invoke(box);
+        };
+
+        auto& state = wall_fixture_state;
+        if (!disable.empty())
+        {
+            if (state.source.Get() || !source->GetActorEnableCollision() ||
+                reflect::flag(box, STR("bGenerateOverlapEvents")) != true ||
+                reflect::read_bool(box, query_path) != true ||
+                (disable != "actor" && disable != "overlap" && disable != "query" && disable != "resize"))
+                return "stock_wall_fixture_not_active";
+            read.invoke(box);
+            const WallFixtureState saved{source, box, std::string{disable},
+                mode->GetPropertyValueInContainer(read.data.data())};
+            if (disable == "resize")
+            {
+                const auto extent = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetUnscaledBoxExtent"));
+                const auto scaled = zone_fixture_vector(box, STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+                if (!extent || !scaled || (*scaled)[0] < 1. || (*scaled)[1] < 1.) return "stock_wall_fixture_extent";
+                state = saved;
+                state.extent = *extent;
+                auto wider = *extent;
+                for (std::size_t dimension = 0; dimension < 2; ++dimension)
+                    wider[dimension] *= 1. + (60. / (*scaled)[dimension]);
+                set_extent(wider);
+                return "stock-wall-source-resized";
+            }
+            state = saved;
+            if (disable == "actor") source->SetActorEnableCollision(false);
+            if (disable == "overlap")
+            {
+                overlap.set_bool(STR("bInGenerateOverlapEvents"), 0, false);
+                overlap.invoke(box);
+            }
+            if (disable == "query")
+            {
+                constexpr std::uint8_t no_collision = 0;
+                collision.copy_at(0, no_collision);
+                collision.invoke(box);
+            }
+            const bool disabled = !source->GetActorEnableCollision() || reflect::flag(box, STR("bGenerateOverlapEvents")) == false ||
+                reflect::read_bool(box, query_path) == false;
+            return disabled ? "stock-wall-source-disabled	" + std::string{disable} : "stock_wall_fixture_disable_failed";
+        }
+        if (state.source.Get() != source || state.box.Get() != box) return "stock_wall_fixture_restore_scope";
+        if (state.disabled == "resize") set_extent(state.extent);
+        if (state.disabled == "actor") source->SetActorEnableCollision(true);
+        if (state.disabled == "overlap")
+        {
+            overlap.set_bool(STR("bInGenerateOverlapEvents"), 0, true);
+            overlap.invoke(box);
+        }
+        if (state.disabled == "query")
+        {
+            collision.copy_at(0, state.collision);
+            collision.invoke(box);
+        }
+        if (!source->GetActorEnableCollision() || reflect::flag(box, STR("bGenerateOverlapEvents")) != true ||
+            reflect::read_bool(box, query_path) != true) return "stock_wall_fixture_restore_failed";
+        state = {};
+        return "stock-wall-source-restored";
+    }
+
     std::string zone_fixture_cross(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const auto map = session::world_package(world);
         const StockOverlap* route{};
         unsigned step = request.action;
+        auto pawn_name = std::string_view{request.pawn};
+        std::string_view disable;
+        if (step == disable_stock_wall)
+        {
+            const auto separator = pawn_name.find('|');
+            if (separator == pawn_name.npos) return "stock_wall_fixture_request";
+            disable = pawn_name.substr(0, separator);
+            pawn_name.remove_prefix(separator + 1);
+            if (disable.empty()) return "stock_wall_fixture_request";
+        }
         std::span<const StockOverlap> candidates{stock_overlaps};
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
         if (((step >= 190 && step <= 192) || (step >= dock_wall_host_retreat && step <= dock_wall_host_cross)) &&
@@ -195,7 +295,7 @@ namespace
             const auto roster = session::observe_host_roster(world, map, seat.controller.Get(), local, 1);
             if (!roster.roster || roster.roster->guests.size() != 1) return "zone_fixture_roster_unavailable";
             const auto& peer = roster.roster->guests.front();
-            if (peer.state == session::RosterMemberState::ready && peer.pawn_name == request.pawn) remote = peer.pawn;
+            if (peer.state == session::RosterMemberState::ready && peer.pawn_name == pawn_name) remote = peer.pawn;
         }
         else if (step == dock_wall_guest_attempt && RC::to_utf8_string(local->GetFullName()) == request.pawn)
         {
@@ -225,7 +325,16 @@ namespace
         auto* box = object_field(exit, STR("Box"));
         auto* arrow = object_field(marker, STR("Arrow"));
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != exit ||
-            !live(arrow) || arrow->GetOuterPrivate() != marker || !bool_field(box, STR("bGenerateOverlapEvents"), true))
+            !live(arrow) || arrow->GetOuterPrivate() != marker)
+            return "zone_fixture_stock_components_unavailable";
+        if (step == disable_stock_wall || step == restore_stock_wall)
+            return wall_fixture_toggle(static_cast<U::AActor*>(exit), box, disable);
+        if (step == pass_disabled_stock_wall)
+        {
+            if (wall_fixture_state.source.Get() != exit || wall_fixture_state.box.Get() != box)
+                return "stock_wall_fixture_disabled_scope";
+        }
+        else if (!bool_field(box, STR("bGenerateOverlapEvents"), true))
             return "zone_fixture_stock_components_unavailable";
         const auto location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
         const auto center = zone_fixture_vector(box, location), anchor = zone_fixture_vector(arrow, location);
@@ -280,7 +389,24 @@ namespace
             force_update(retreating);
             return "stock_wall_party_separated";
         }
-        if (step == 199 || step == 200 || step == dock_wall_guest_attempt ||
+        if (step == pass_disabled_stock_wall)
+        {
+            if (wall_square(remote->K2_GetActorLocation(), original) <= 1500. * 1500.)
+                return "zone_fixture_wall_party_distance_mismatch";
+            const FixtureVector origin{original.X(), original.Y(), original.Z()};
+            const auto lane = std::clamp(zone_fixture_side(origin, *center, tangent), -interior, interior);
+            const auto target = point(std::max(0., depth - 135.), lane, original.GetZ());
+            const auto hit = zone_fixture_sweep(local, target);
+            const auto gap = wall_square(local->K2_GetActorLocation(), target);
+            const bool inside = zone_fixture_overlap(box, local) == true;
+            if (!local->K2_TeleportTo(original, facing))
+                return "zone_fixture_wall_approach_restore_failed";
+            if (!hit || inside) return "stock_wall_fixture_disabled_sweep_failed";
+            if (*hit && exact(*hit, STR("/Script/Engine.TriggerBox")) && !(*hit)->HasAnyFlags(U::RF_WasLoaded))
+                return "stock-wall-fixture-waiting-for-removal";
+            return !*hit && gap < 1. ? "stock-wall-disabled-pawn-passed" : "stock_wall_fixture_disabled_still_blocked";
+        }
+        if (step == 199 || step == 200 || step == read_stock_wall_shape || step == dock_wall_guest_attempt ||
             step == dock_wall_host_attempt || step == dock_wall_host_cross)
         {
             const bool expect_block = step != 200 && step != dock_wall_host_cross;
@@ -295,14 +421,24 @@ namespace
             const bool inside = zone_fixture_overlap(box, local) == true;
             const auto gap = wall_square(local->K2_GetActorLocation(), target);
             if (!expect_block && inside) return "stock_overlap_entered";
-            if (expect_block && (inside || gap < 1.))
-                return "zone_fixture_wall_separated_pawn_crossed";
             if (!local->K2_TeleportTo(original, facing) || zone_fixture_overlap(box, local) != false)
                 return "zone_fixture_wall_approach_restore_failed";
+            if (expect_block && (inside || gap < 1.))
+                return "zone_fixture_wall_separated_pawn_crossed";
             if (!exact(*hit, STR("/Script/Engine.TriggerBox")) || (*hit)->HasAnyFlags(U::RF_WasLoaded))
                 return *hit ? "zone_fixture_wall_hit_wrong_actor:" + RC::to_utf8_string((*hit)->GetFullName())
                             : "zone_fixture_wall_no_blocker_hit";
             if (!expect_block) return "zone_fixture_wall_waiting_for_regroup";
+            if (step == read_stock_wall_shape)
+            {
+                const auto* extent_path = STR("/Script/Engine.BoxComponent:GetScaledBoxExtent");
+                const auto hit_extent = zone_fixture_vector(object_field(*hit, STR("RootComponent")), extent_path);
+                if (!hit_extent) return "stock_wall_fixture_blocker_extent";
+                if (std::abs((*hit_extent)[0] - (*extent)[0]) >= .1 ||
+                    std::abs((*hit_extent)[1] - (*extent)[1]) >= .1)
+                    return "stock-wall-fixture-waiting-for-resize";
+                return std::format("stock-wall-fixture-sized\t{:.2f}\t{:.2f}", (*hit_extent)[0], (*hit_extent)[1]);
+            }
             return role == Role::host ? "stock_wall_blocked_separated_host" : "stock_wall_blocked_separated_guest";
         }
         if (step == 4)
@@ -2634,6 +2770,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 {
     bool action_enabled = action >= 1 && action <= 4;
     action_enabled |= action >= 198 && action <= 200;
+    action_enabled |= action >= disable_stock_wall && action <= read_stock_wall_shape;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
     action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
     action_enabled |= action >= dock_wall_host_retreat && action <= dock_wall_host_cross &&

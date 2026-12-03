@@ -13,7 +13,7 @@
     struct ResidentWall
     {
         Unreal::FWeakObjectPtr source, box, blocker, ignored_capsule;
-        Point center, extent;
+        Point center, extent, rotation;
         std::array<Point, 3> axes;
 
         double distance_to(const Point& at) const
@@ -148,49 +148,93 @@
         return nullptr;
     }
 
+    Unreal::UObject* resident_wall_box(Unreal::UObject* source, Unreal::UWorld* world)
+    {
+        auto* actor = static_cast<Unreal::AActor*>(source);
+        if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision() ||
+            !actor->HasAnyFlags(Unreal::RF_WasLoaded) || !active_exit_level(actor, world)) return nullptr;
+        auto* parent = field<Unreal::FWeakObjectProperty>(actor, STR("ParentComponent"));
+        if (parent && parent->GetPropertyValueInContainer(actor).Get()) return nullptr;
+        auto* box = wall_engine::object_field(actor, STR("Box"));
+        if (!wall_engine::exact(box, wall_box_class) || wall_engine::owner(box) != actor ||
+            wall_engine::flag(box, STR("bGenerateOverlapEvents")) != true) return nullptr;
+        return box;
+    }
+
+    std::optional<ResidentWall> read_resident_wall(Unreal::UWorld* world, Unreal::UObject* source,
+                                                  Unreal::UObject* box, const Point& at)
+    {
+        if (!box) return {};
+        const auto center = wall_transform_part(box, wall_location_path);
+        const auto extent = wall_transform_part(box, wall_extent_path);
+        if (!center || !extent || std::min({extent->x, extent->y, extent->z}) < 1 ||
+            std::max({extent->x, extent->y, extent->z}) > 10000) return {};
+        const auto offset = at - *center;
+        const double reach = std::hypot(extent->x, extent->y, extent->z) + wall_discovery_distance;
+        if (offset.dot(offset) > reach * reach) return {};
+
+        if (wall_engine::read_bool(box, STR("/Script/Engine.PrimitiveComponent:K2_IsQueryCollisionEnabled")) != true)
+            return {};
+        wall_engine::Call response{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel"), 2, 2};
+        auto* result = response.param<Unreal::FByteProperty>(STR("ReturnValue"), 1, 1, true);
+        if (!result || !response.param<Unreal::FByteProperty>(STR("Channel"), 0, 1)) return {};
+        constexpr std::uint8_t pawn_channel = 2, ignore = 0;
+        response.copy_at(0, pawn_channel);
+        response.invoke(box);
+        if (result->GetPropertyValueInContainer(response.data.data()) == ignore) return {};
+
+        const auto* route = expanded_route(scope, source);
+        if (route ? !is_expanded_exit(scope, source, world, *route) || !matches_expanded_exit(source, *route)
+                  : !discover_exit(source, box, world)) return {};
+        const auto turns = wall_transform_part(box, wall_rotation_path, wall_rotator);
+        if (!turns) return {};
+        return ResidentWall{source, box, {}, {}, *center, *extent, *turns, {}};
+    }
+
     void discover_resident_walls(Unreal::UWorld* world, const Point& at)
     {
-        std::erase_if(resident_walls.walls, [world](auto& wall) {
+        std::erase_if(resident_walls.walls, [&](auto& wall) {
             auto* source = wall.source.Get();
-            if (live_actor_for_wall(source) && active_exit_level(source, world) &&
-                wall_engine::object_field(source, STR("Box")) == wall.box.Get() &&
-                live_actor_for_wall(wall.blocker.Get())) return false;
+            auto* box = resident_wall_box(source, world);
+            if (box && box == wall.box.Get() && live_actor_for_wall(wall.blocker.Get()))
+            {
+                auto current = read_resident_wall(world, source, box, at);
+                if (current)
+                {
+                    const auto center = current->center - wall.center, extent = current->extent - wall.extent;
+                    const auto rotation = current->rotation - wall.rotation;
+                    // Stock transforms can round-trip through the attachment graph.
+                    if (center.dot(center) < .01 && extent.dot(extent) < .01 &&
+                        std::abs(std::remainder(rotation.x, 360.)) < .01 &&
+                        std::abs(std::remainder(rotation.y, 360.)) < .01 &&
+                        std::abs(std::remainder(rotation.z, 360.)) < .01)
+                        return false;
+                }
+            }
+            if (scope.approach.actor.Get() == source) scope.approach = {};
             release_wall(wall);
             return true;
         });
+
         std::vector<Unreal::AActor*> actors;
         Unreal::UGameplayStatics::GetAllActorsOfClass(world, scope.exit_class, actors);
         constexpr std::size_t candidate_limit = 128;
         for (auto* actor : std::span{actors}.first(std::min(actors.size(), candidate_limit)))
         {
-            if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision() ||
-                !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
-                std::ranges::any_of(resident_walls.walls, [actor](const auto& wall) { return wall.source.Get() == actor; })) continue;
-            auto* parent = field<Unreal::FWeakObjectProperty>(actor, STR("ParentComponent"));
-            if (parent && parent->GetPropertyValueInContainer(actor).Get()) continue;
-            auto* box = wall_engine::object_field(actor, STR("Box"));
-            if (!wall_engine::exact(box, wall_box_class) || wall_engine::owner(box) != actor ||
-                wall_engine::flag(box, STR("bGenerateOverlapEvents")) != true) continue;
-            const auto center = wall_transform_part(box, wall_location_path);
-            const auto extent = wall_transform_part(box, wall_extent_path);
-            if (!center || !extent || std::min({extent->x, extent->y, extent->z}) < 1 ||
-                std::max({extent->x, extent->y, extent->z}) > 10000) continue;
-            const auto offset = at - *center;
-            const double reach = std::hypot(extent->x, extent->y, extent->z) + wall_discovery_distance;
-            if (offset.dot(offset) > reach * reach) continue;
-            const auto* route = expanded_route(scope, actor);
-            if (route ? !is_expanded_exit(scope, actor, world, *route) || !matches_expanded_exit(actor, *route)
-                      : !discover_exit(actor, box, world)) continue;
-            const auto turns = wall_transform_part(box, wall_rotation_path, wall_rotator);
+            if (std::ranges::any_of(resident_walls.walls, [actor](const auto& wall) { return wall.source.Get() == actor; }))
+                continue;
+            auto* box = resident_wall_box(actor, world);
+            auto wall = read_resident_wall(world, actor, box, at);
+            if (!wall) continue;
             const auto x = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
             const auto y = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetRightVector"));
             const auto z = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetUpVector"));
-            if (!turns || !x || !y || !z) continue;
-            ResidentWall wall{actor, box, {}, {}, *center, *extent, {*x, *y, *z}};
-            if (auto* blocker = spawn_exit_wall(world, wall, *turns))
+            if (!x || !y || !z) continue;
+            wall->axes = {*x, *y, *z};
+            if (auto* blocker = spawn_exit_wall(world, *wall, wall->rotation))
             {
-                wall.blocker = blocker;
-                resident_walls.walls.push_back(std::move(wall));
+                wall->blocker = blocker;
+                resident_walls.walls.push_back(std::move(*wall));
             }
         }
     }
@@ -221,7 +265,7 @@
             resident_walls.scan_position = position;
             discover_resident_walls(world, position);
         }
-        if (!scope.host || resident_walls.walls.empty()) return;
+        if (!scope.host) return;
 
         auto* capsule = wall_engine::object_field(pawn, STR("CapsuleComponent"));
         ResidentWall* nearest{};

@@ -6935,6 +6935,55 @@ def assert_stock_melee_player_cleanup(shared, side):
         assert (shared / "b-stock-melee-player-rule-restored.json").is_file(), "The stock melee rule was not restored"
 
 
+async def prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, checkpoint):
+    prior = fingerprint(engine.profile, engine.session_directory)
+    visit = host.native_request_visit()
+    revision = checkpoint(engine)["revision"]
+
+    async def wait_for_wall(step, pending):
+        async with asyncio.timeout(5):
+            while (reply := await fixture.action(step, pawn)) in pending:
+                await asyncio.sleep(.08)
+            return reply
+
+    outcomes = []
+    for source in ("actor", "overlap", "query"):
+        try:
+            disabled = await fixture.action(219, f"{source}|{pawn}")
+            assert disabled == f"stock-wall-source-disabled\t{source}".encode(), disabled
+            passed = await wait_for_wall(220, (b"stock-wall-fixture-waiting-for-removal",))
+            assert passed == b"stock-wall-disabled-pawn-passed", (source, passed)
+        finally:
+            restored = await fixture.action(221, pawn)
+        assert restored == b"stock-wall-source-restored", (source, restored)
+        blocked = await wait_for_wall(199, (b"zone_fixture_wall_no_blocker_hit",
+                                           b"zone_fixture_wall_separated_pawn_crossed"))
+        assert blocked == b"stock_wall_blocked_separated_host", (source, blocked)
+        assert host.native_request_visit() == visit and checkpoint(engine)["revision"] == revision
+        outcomes.append(source)
+    async def read_shape():
+        reply = await wait_for_wall(222, (b"stock-wall-fixture-waiting-for-resize",))
+        label, width, length = reply.split(b"\t")
+        assert label == b"stock-wall-fixture-sized", reply
+        return [float(width), float(length)]
+
+    original = await read_shape()
+    try:
+        assert await fixture.action(219, f"resize|{pawn}") == b"stock-wall-source-resized"
+        enlarged = await read_shape()
+        assert all(abs(after - before - 60) < .15 for before, after in zip(original, enlarged)), (original, enlarged)
+    finally:
+        restored = await fixture.action(221, pawn)
+    assert restored == b"stock-wall-source-restored", restored
+    assert await read_shape() == original
+    assert host.native_request_visit() == visit and checkpoint(engine)["revision"] == revision
+    assert fingerprint(engine.profile, engine.session_directory) == prior
+    runtime.write_json(shared / "b-wall-source-lifecycle.json", {
+        "verified": True, "map": visit[1], "visit": visit[0], "revision": revision, "modes": outcomes,
+        "original_extent": original, "enlarged_extent": enlarged,
+    })
+
+
 async def travel_host(shared, engine, host, pause_exit, identity, character, pawn, name, checkpoint, bound):
     fixture = StockZoneFixture(host, pause_exit, "host")
     session = identity["session"]
@@ -7154,15 +7203,19 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 await run_optional(shared, guest, "b", prove_host_downed_travel_source(
                     shared, fixture, engine, host, guest, pawn, checkpoint, identity["scope"]),
                     name="downed-travel-source", area=OBSERVATORY, timeout=55)
-            sweep = index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF") == "1"
+            lifecycle = index == 1 and runtime.read_json(shared / SELECTABLE_SETTINGS).get("stock_wall_lifecycle") is True
+            sweep = lifecycle or index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF") == "1"
             if sweep:
                 actual = await fixture.action(198, pawn)
                 assert actual == b"stock_wall_party_separated", (route, actual)
                 # The pair approached together before this test. Wait for that approach to expire.
                 await asyncio.sleep(1)
-                for step, expected_reply in ((199, b"stock_wall_blocked_separated_host"), (2, b"stock_approach_positioned")):
-                    actual = await fixture.action(step, pawn)
-                    assert actual == expected_reply, (route, step, actual)
+                actual = await fixture.action(199, pawn)
+                assert actual == b"stock_wall_blocked_separated_host", (route, actual)
+                if lifecycle:
+                    await prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, checkpoint)
+                actual = await fixture.action(2, pawn)
+                assert actual == b"stock_approach_positioned", (route, actual)
             crossing = 200 if sweep else 4
             async with asyncio.timeout(5):
                 while True:
