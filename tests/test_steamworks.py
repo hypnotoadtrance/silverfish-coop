@@ -74,6 +74,21 @@ class _Dll:
 
 
 class SteamworksTests(unittest.TestCase):
+    def test_lobby_member_enumeration_requires_every_distinct_member(self):
+        dll = _Dll()
+        api = steamworks.Steamworks(dll)
+        self.addCleanup(api.close)
+        first, second = 76561198000000001, 76561198000000002
+        dll.SteamAPI_ISteamMatchmaking_GetNumLobbyMembers.return_value = 2
+        for results, expected in (
+            ((first, second), {first, second}),
+            ((first, 0), set()),
+            ((first, first), set()),
+        ):
+            with self.subTest(results=results):
+                dll.SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex.side_effect = results
+                self.assertEqual(api.lobby_members(17), expected)
+
     def test_wrong_app_refuses_before_manual_dispatch(self):
         dll = _Dll(app=480)
         with self.assertRaisesRegex(steamworks.SteamError, "Project Silverfish app context"):

@@ -340,7 +340,10 @@ class Steamworks:
         count = self._members(self._matchmaking, lobby_id)
         if not 0 < count <= 250:
             return set()
-        return {member for index in range(count) if (member := self._member(self._matchmaking, lobby_id, index))}
+        members = {self._member(self._matchmaking, lobby_id, index) for index in range(count)}
+        if 0 in members or len(members) != count:
+            return set()
+        return members
 
     def lobby_data(self, lobby_id: int, key: str) -> str:
         self._require_open()

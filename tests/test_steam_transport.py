@@ -737,21 +737,29 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         client.sendto(b"initial", (route.host, route.port))
         _, source = await game_inbox.receive()
 
-        platform.owner = 0
-        host._refresh_roster()
-        guest._refresh_roster()
-        client.sendto(b"while unavailable", (route.host, route.port))
-        with self.assertRaises(TimeoutError):
-            await asyncio.wait_for(game_inbox.packets.get(), .1)
-        self.assertEqual((host.lobby, guest.lobby), (LOBBY, LOBBY))
+        for owner, host_members, guest_members in (
+            (0, {HOST, GUEST}, {HOST, GUEST}),
+            (HOST, {OUTSIDER}, {HOST}),
+        ):
+            with self.subTest(owner=owner, members=host_members):
+                platform.owner = owner
+                with (patch.object(host.api, "lobby_members", return_value=host_members),
+                      patch.object(guest.api, "lobby_members", return_value=guest_members)):
+                    host._refresh_roster()
+                    guest._refresh_roster()
+                    self.assertFalse(host._allowed(OUTSIDER))
+                    client.sendto(b"while unavailable", (route.host, route.port))
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(game_inbox.packets.get(), .1)
+                    self.assertEqual((host.lobby, guest.lobby), (LOBBY, LOBBY))
 
-        platform.owner = HOST
-        host._refresh_roster()
-        guest._refresh_roster()
-        client.sendto(b"resumed", (route.host, route.port))
-        self.assertEqual(await game_inbox.receive(), (b"resumed", source))
-        game.sendto(b"reply after reconnect", source)
-        self.assertEqual((await client_inbox.receive())[0], b"reply after reconnect")
+                platform.owner = HOST
+                host._refresh_roster()
+                guest._refresh_roster()
+                client.sendto(b"resumed", (route.host, route.port))
+                self.assertEqual(await game_inbox.receive(), (b"resumed", source))
+                game.sendto(b"reply after reconnect", source)
+                self.assertEqual((await client_inbox.receive())[0], b"reply after reconnect")
 
     async def test_late_success_after_cancel_releases_the_steam_lobby(self):
         platform = Platform()

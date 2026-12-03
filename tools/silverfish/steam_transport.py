@@ -468,8 +468,10 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
-        if not members or len(members) > _MAX_MEMBERS or not all(map(_steam_id, members)):
-            # A temporary Steam outage should not discard the UDP endpoints used by QUIC.
+        if (owner not in members or self.api.local_id not in members
+                or len(members) > _MAX_MEMBERS or not all(map(_steam_id, members))):
+            # Suspend forwarding until Steam returns a complete roster. Keep the
+            # UDP endpoints so QUIC can resume on the same route.
             self._members = set()
             return
         self._members = members
