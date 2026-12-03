@@ -1,5 +1,6 @@
 #include "guest_melee.hpp"
 #include "campaign_npc.hpp"
+#include "content_paths.hpp"
 #include "guest_item.hpp"
 #include "enemy_loot_registry.hpp"
 #include "guest_join.hpp"
@@ -66,6 +67,8 @@ namespace
     constexpr auto effects_sweep = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:MeleeSweep");
     constexpr auto pipe_path = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_OldPipe.MeleeWep_OldPipe_C");
     constexpr auto master_path = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Master_BP.MeleeWep_Master_BP_C");
+    constexpr auto crowbar_path = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Crowbar.MeleeWep_Crowbar_C");
+    constexpr auto spade_path = STR("/Game/Classes/Equipment/MeleeWep_Spade.MeleeWep_Spade_C");
     constexpr auto equipment_path = STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C");
     constexpr auto animator_path = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Assets/MeleeWep_AnimBP.MeleeWep_AnimBP_C");
     constexpr auto sequence_path = STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Assets/MeleWep_Anim/Melee_Slash_01.Melee_Slash_01");
@@ -1558,6 +1561,18 @@ namespace
         return report;
     }
 
+    bool stock_contact_notify(U::UObject* weapon, U::FFrame& frame)
+    {
+        auto* animation = object(weapon, STR("As Melee Wep Anim BP"));
+        auto* animator = find<U::UClass>(animator_path);
+        auto* graph = frame.PreviousFrame();
+        auto* notify = graph ? graph->PreviousFrame() : nullptr;
+        return live(animation) && animator && graph && graph->Object() == animation && notify &&
+            notify->Object() == animation && graph->Node() && notify->Node() &&
+            graph->Node() == local_function(animation, animator, STR("ExecuteUbergraph_MeleeWep_AnimBP"), 1) &&
+            notify->Node() == local_function(animation, animator, STR("AnimNotify_Hit"), 0) && frame.Locals();
+    }
+
     // Read the authored animation's Contact on the owning client. Probe mode
     // retains the fence so the isolated guest cannot mutate the replica.
     void sample_guest_contact(U::UObject* weapon, U::FFrame& frame,
@@ -1571,13 +1586,8 @@ namespace
         if (!local && !diagnostic) return;
         auto* pawn = resident ? resident_pawn : local ? local_contact_pawn.Get() : probe.pawn.Get();
         if (!live(pawn) || object(pawn, STR("EquipedItem")) != weapon ||
-            object(weapon, STR("User")) != pawn || object(weapon, STR("Player_Ref")) != pawn) return;
-        auto* animation = object(weapon, STR("As Melee Wep Anim BP"));
-        auto* graph = frame.PreviousFrame();
-        auto* notify = graph ? graph->PreviousFrame() : nullptr;
-        if (!live(animation) || !graph || graph->Object() != animation || !notify ||
-            notify->Object() != animation || !notify->Node() ||
-            notify->Node()->GetFName() != U::FName{STR("AnimNotify_Hit"), U::FNAME_Find} || !frame.Locals()) return;
+            object(weapon, STR("User")) != pawn || object(weapon, STR("Player_Ref")) != pawn ||
+            (!resident && !stock_contact_notify(weapon, frame))) return;
 
         if (diagnostic)
         {
@@ -1590,7 +1600,7 @@ namespace
         attack.mode = SwingMode::ordinary;
         attack.input.active = true;
         attack.pipe = weapon;
-        attack.animation = animation;
+        attack.animation = object(weapon, STR("As Melee Wep Anim BP"));
         attack.contact = frame.Node();
         TraceBuffer prop_hit;
         auto selected = stock_attack(attack, frame.Locals()) ?
@@ -1663,7 +1673,8 @@ namespace
         const bool held = object(pawn, STR("EquipedItem")) == weapon && object(weapon, STR("Player_Ref")) == pawn &&
             object(weapon, STR("User")) == pawn &&
             melee::ordinary_weapon(weapon) && static_cast<U::AActor*>(weapon)->GetWorld() == current.world.Get() &&
-            local_function(weapon, find<U::UClass>(master_path), STR("Contact"), 1) == contact;
+            local_function(weapon, find<U::UClass>(master_path), STR("Contact"), 1) == contact &&
+            stock_contact_notify(weapon, frame);
         if ((!held && !fenced) || !current.current()) return false;
         if (call.OriginalFunctionCallPrevented()) return true;
         call.PreventOriginalFunctionCall();
@@ -2706,8 +2717,10 @@ bool silverfish::native_guest_melee::ordinary_weapon(RC::Unreal::UObject* weapon
     auto* type = weapon->GetClassPrivate();
     if (!master || !type || type == master || !type->IsChildOf(master)) return false;
     const auto name = type->GetPathName();
-    return name.starts_with(STR("/Game/Classes/Weapons/MeleeWeapons/")) &&
-        name != STR("/Game/Classes/Weapons/MeleeWeapons/MeleeWep_Crowbar.MeleeWep_Crowbar_C") &&
+    if (!silverfish::content_paths::item_class(std::wstring_view{name})) return false;
+    for (auto* tool_path : {crowbar_path, spade_path})
+        if (auto* tool = find<U::UClass>(tool_path); tool && type->IsChildOf(tool)) return false;
+    return !weapon->GetPropertyByNameInChain(STR("InputIntercept")) &&
         local_function(weapon, master, STR("Use_Item_Primary"), 2) &&
         local_function(weapon, master, STR("Contact"), 1);
 }
