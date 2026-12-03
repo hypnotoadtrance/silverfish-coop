@@ -592,7 +592,7 @@ def select_claim(roll):
     return item, native_world_loot.crate_identity(roll["id"], item["guid"])
 
 
-async def press_runtime_crate_pickup(shared, fixture, identity, actor, stem):
+async def press_projected_crate_pickup(shared, fixture, identity, actor, stem, *, allow_nearby):
     attempts = []
     clock = asyncio.get_running_loop().time
 
@@ -624,7 +624,7 @@ async def press_runtime_crate_pickup(shared, fixture, identity, actor, stem):
                 return requested, "interact"
             assert fields[0] in {"door_fixture_stock_focus_missed_exact_knob", "door_fixture_guest_not_at_knob"}, result
 
-        for side in (None, 1, 3):
+        for side in ((None, 1, 3) if allow_nearby else ()):
             if side is not None:
                 _, positioned = await action(f"pickup-approach-{side}")
                 if positioned == "board_fixture_exact_floor_unavailable":
@@ -645,7 +645,7 @@ async def press_runtime_crate_pickup(shared, fixture, identity, actor, stem):
                     await asyncio.sleep(.10)
             finally:
                 await menu("nearby-close")
-        raise AssertionError(f"The exact projected Toolbox item could not be reached by stock input: {attempts!r}")
+        raise AssertionError(f"The exact projected crate item could not be reached by stock input: {attempts!r}")
     finally:
         runtime.write_json(shared / f"a-{stem}-pickup-input.json", {
             **identity, "actor": actor, "attempts": attempts,
@@ -688,12 +688,17 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
             assert pressed, f"The restored container item did not receive stock Interact from {pre_hide_focus!r}"
             requested, input_source = pressed["requested_unix"], "interact"
         elif native_loot.runtime_crate(crate):
-            requested, input_source = await press_runtime_crate_pickup(shared, fixture, identity, replica["actor"], stem)
+            requested, input_source = await press_projected_crate_pickup(
+                shared, fixture, identity, replica["actor"], stem, allow_nearby=True)
         else:
             requested = time.time()
             pressed = await fixture.action(13, replica["actor"])
-            assert pressed == PRESSED, pressed
-            input_source = "interact"
+            if pressed in CABINET_APPROACH_REFUSED:
+                requested, input_source = await press_projected_crate_pickup(
+                    shared, fixture, identity, replica["actor"], stem, allow_nearby=False)
+            else:
+                assert pressed == PRESSED, pressed
+                input_source = "interact"
         applied = await wait_message(shared, f"b-{stem}-claim-accepted.json", identity, timeout=12)
         claim = applied["claim"]
         assert claim["guid"] == item["guid"] and claim["claimed_by"] == identity["character"]
