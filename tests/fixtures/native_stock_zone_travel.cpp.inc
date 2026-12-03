@@ -3,6 +3,7 @@
 #include "guest_primary_input.hpp"
 #include "stock_power.hpp"
 #include "host_guest_save.hpp"
+#include "host_travel.hpp"
 #include "host_weather.hpp"
 #include "inventory_view.hpp"
 #include "loot_escrow.hpp"
@@ -1455,6 +1456,70 @@ namespace
     bool stock_fixture_publish_guest_pose(const Seat&, U::AActor* pawn);
 #endif
 
+    std::string stock_arrival_marker_fixture(const session::HostRoster& roster)
+    {
+        constexpr std::string_view tag{"CoopFixtureArrivalMarker"};
+        constexpr auto marker_path = STR("/Game/Classes/ScriptingActors/LevelExit_Spawn_BP.LevelExit_Spawn_BP_C");
+        constexpr auto door_path = STR("/Game/Classes/Actors/Dungeon_TransitionDoor_BP.Dungeon_TransitionDoor_BP_C");
+        auto* marker_type = U::Cast<U::UClass>(U::FSoftObjectPath{U::FString{marker_path}}.TryLoad());
+        auto* door_type = U::Cast<U::UClass>(U::FSoftObjectPath{U::FString{door_path}}.TryLoad());
+        if (!marker_type || !door_type) return "stock_arrival_marker_class_unavailable";
+
+        std::vector<U::FWeakObjectPtr> spawned;
+        const auto cleanup = [&](void*) {
+            for (const auto& reference : spawned)
+                if (auto* actor = U::Cast<U::AActor>(reference.Get()); stock_actor(actor, roster.world, 3))
+                    actor->K2_DestroyActor();
+        };
+        const std::unique_ptr<void, decltype(cleanup)> scoped{roster.world, cleanup};
+        const auto position = roster.pawn->K2_GetActorLocation();
+        const auto spawn = [&](U::UClass* type, double offset) {
+            auto* actor = stock_weather_spawn(roster.world, roster.pawn, type,
+                U::FVector{position.X() + offset, position.Y(), position.Z() + 300.}, 1, [](U::AActor*) { return true; });
+            if (actor) spawned.emplace_back(actor);
+            return actor;
+        };
+        const auto set_tag = [](U::UObject* actor) {
+            auto* field_tag = field<U::FStrProperty>(actor, STR("EntranceTag"));
+            if (!live(actor) || !field_tag || field_tag->GetArrayDim() != 1) return false;
+            field_tag->SetPropertyValueInContainer(actor, U::FString{STR("CoopFixtureArrivalMarker")});
+            return true;
+        };
+        auto* door = spawn(door_type, 280.);
+        auto* component = object_field(door, STR("LevelExit_Spawn_BP"));
+        auto* child = object_field(component, STR("ChildActor"));
+        if (!live(child) || child->GetClassPrivate() != marker_type || !set_tag(child))
+            return "stock_arrival_marker_door_child_unavailable";
+
+        using silverfish::native_host_travel::warp_entrance_party;
+        std::string_view diagnostic;
+        if (warp_entrance_party(roster, tag, true, diagnostic))
+            return "stock_arrival_marker_attached_selected";
+        auto* standalone = spawn(marker_type, 380.);
+        if (!set_tag(standalone)) return "stock_arrival_marker_standalone_unavailable";
+        const auto expected_name = RC::to_utf8_string(standalone->GetFullName());
+        const auto selected = [&] {
+            auto result = warp_entrance_party(roster, tag, true, diagnostic);
+            return result && result->actor == expected_name && result->placement == "arrow";
+        };
+        if (!selected()) return "stock_arrival_marker_standalone_rejected	" + std::string{diagnostic};
+
+        auto* second = spawn(marker_type, 480.);
+        auto* arrow_property = field<U::FObjectProperty>(second, STR("Arrow"));
+        auto* second_arrow = object_field(second, STR("Arrow"));
+        auto* foreign_arrow = object_field(standalone, STR("Arrow"));
+        if (!set_tag(second) || !arrow_property || !live(second_arrow) || !live(foreign_arrow))
+            return "stock_arrival_marker_second_unavailable";
+        auto* arrow_value = arrow_property->ContainerPtrToValuePtr<void>(second);
+        arrow_property->SetObjectPropertyValue(arrow_value, foreign_arrow);
+        const bool rejected_foreign_arrow = selected();
+        arrow_property->SetObjectPropertyValue(arrow_value, second_arrow);
+        if (!rejected_foreign_arrow) return "stock_arrival_marker_foreign_arrow_counted";
+        if (warp_entrance_party(roster, tag, true, diagnostic))
+            return "stock_arrival_marker_duplicate_selected";
+        return "stock-arrival-marker-qualified	" + expected_name;
+    }
+
     std::string stock_discovered_door_fixture(const Seat& seat, const ZoneFixtureRequest& request)
     {
         constexpr std::string_view observatory = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
@@ -1469,15 +1534,19 @@ namespace
         std::string_view guest = request.pawn;
         const bool outbound = guest.starts_with("shop|");
         const bool returning = guest.starts_with("return|");
+        constexpr std::string_view marker_probe{"marker|"};
+        const bool check_marker = guest.starts_with(marker_probe);
+        if (check_marker) guest.remove_prefix(marker_probe.size());
         const bool round_trip = outbound || returning;
         if (round_trip)
             guest.remove_prefix(outbound ? sizeof("shop|") - 1 : sizeof("return|") - 1);
-        if (area != (outbound ? observatory : returning ? shop : cistern) || !stock_actor(pawn, world, 3))
+        if (area != (outbound || check_marker ? observatory : returning ? shop : cistern) || !stock_actor(pawn, world, 3))
             return "stock_discovered_door_fixture_wrong_world";
         const auto roster = session::observe_host_roster(world, area, seat.controller.Get(), pawn, 1);
         if (!roster.roster || roster.roster->guests.size() != 1 || !roster.roster->guests.front().pawn ||
             roster.roster->guests.front().pawn_name != guest)
             return "stock_discovered_door_fixture_roster_missing";
+        if (check_marker) return stock_arrival_marker_fixture(*roster.roster);
         U::UObject* stock = round_trip ? nullptr : find<U::UObject>(source);
         auto* source_child = stock ? object_field(stock, STR("As Level Exit BP")) : nullptr;
         auto* type = stock ? stock->GetClassPrivate() : find<U::UClass>(door_class);

@@ -6048,6 +6048,16 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
         assert departure["destination"] == destination and departure["travel_time_step"] == 7, departure
         return departure
 
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("stock_arrival_candidates") is True:
+        reply = await fixture.action(213, f"marker|{bound()}")
+        prefix = b"stock-arrival-marker-qualified\t"
+        assert reply.startswith(prefix), reply
+        assert host.native_request_visit() == source and checkpoint(engine)["revision"] == revision
+        assert fingerprint(engine.profile, engine.session_directory) == files
+        runtime.write_json(shared / "b-arrival-marker-candidates.json", {
+            **ready, "actor": reply.removeprefix(prefix).decode("utf-8"), "revision": revision, "verified": True,
+        })
+
     missed = await open_door("shop", UNLISTED_MAP)
     assert missed["result"] == {"ok": False, "error": "guest_destination_package_unavailable",
                                 "characters": [character]}, missed

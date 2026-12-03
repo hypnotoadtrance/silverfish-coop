@@ -370,44 +370,74 @@ namespace
             return name.Len() == static_cast<int>(entrance.size()) && std::wstring_view{*name, entrance.size()} == entrance;
         };
 
-        U::AActor* marker{};
-        U::AActor* door{};
-        U::UObject* component{};
+        auto* parent_getter = loaded<U::UFunction>(parent_cache, STR("/Script/Engine.Actor:GetParentComponent"));
+        auto* owner_getter = loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"));
+        std::optional<EntranceAnchor> anchor;
+        const auto read_marker = [&](U::AActor* marker, U::AActor* door, U::UObject* component) {
+            const U::FWeakObjectPtr marker_ref{marker}, door_ref{door};
+            const auto parent = object_result(marker, parent_getter);
+            if (!parent || *parent != component || marker_ref.Get() != marker)
+                return unavailable(door ? "arrival-door-unavailable" : "entrance-not-standalone");
+            auto* arrow = object_property(marker, STR("Arrow"));
+            if (!live(arrow) || arrow->GetClassPrivate() != arrow_type || object_result(arrow, owner_getter) != marker)
+                return unavailable("arrival-arrow-unavailable");
+
+            const U::FWeakObjectPtr arrow_ref{arrow};
+            auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
+            auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
+            const auto position = component_transform(arrow, loaded<U::UFunction>(location_cache,
+                STR("/Script/Engine.SceneComponent:K2_GetComponentLocation")), vector);
+            const auto rotation = component_transform(arrow, loaded<U::UFunction>(rotation_cache,
+                STR("/Script/Engine.SceneComponent:K2_GetComponentRotation")), rotator);
+            if (!position || !rotation || arrow_ref.Get() != arrow || marker_ref.Get() != marker || door_ref.Get() != door)
+                return unavailable("arrival-arrow-unavailable");
+            auto* placed = door ? door : marker;
+            const bool persistent = placed->GetOuterPrivate() == object_property(world, STR("PersistentLevel"));
+            auto name = RC::to_utf8_string(placed->GetFullName());
+            if (name.empty() || name.size() > 512 || name.find_first_of("\t\r\n") != name.npos)
+                return unavailable("arrival-marker-name-unavailable");
+            return std::optional{EntranceAnchor{marker_ref, arrow_ref, vector, rotator, *position, *rotation,
+                std::move(name), persistent ? "arrow" : "streamed-arrow"}};
+        };
+
         if (door_name.empty() && !discover_door)
         {
-            bool duplicate{};
-            U::FUObjectHashTables::Get().ForEachObjectOfClass(marker_type, [&](U::UObjectBase* base) {
+            diagnostic = "entrance-unavailable";
+            std::vector<U::FWeakObjectPtr> candidates;
+            U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(marker_type, [&](U::UObjectBase* base) {
                 auto* object = static_cast<U::UObject*>(base);
-                if (!live(object) || object->GetClassPrivate() != marker_type) return;
-                auto* candidate = static_cast<U::AActor*>(object);
-                if (matches_tag(candidate) && silverfish::native_zone::visible_actor_level(candidate, world))
-                {
-                    duplicate |= marker != nullptr;
-                    marker = candidate;
-                }
+                if (live(object)) candidates.emplace_back(object);
             });
-            if (duplicate) return unavailable("duplicate-entrance-tag");
-            if (!marker) return unavailable("entrance-unavailable");
+            for (const auto& reference : candidates)
+            {
+                auto* candidate = static_cast<U::AActor*>(reference.Get());
+                if (!live(candidate) || !matches_tag(candidate) ||
+                    !silverfish::native_zone::visible_actor_level(candidate, world)) continue;
+                if (auto resolved = read_marker(candidate, nullptr, nullptr))
+                {
+                    if (anchor) return unavailable("duplicate-entrance-tag");
+                    anchor = std::move(resolved);
+                }
+            }
         }
         else
         {
+            diagnostic = "arrival-door-unavailable";
             static U::FWeakObjectPtr child_type_cache, door_type_cache;
             auto* component_type = loaded<U::UClass>(child_type_cache, STR("/Script/Engine.ChildActorComponent"));
             auto* door_type = loaded<U::UClass>(door_type_cache,
                 STR("/Game/Classes/Actors/Dungeon_TransitionDoor_BP.Dungeon_TransitionDoor_BP_C"));
-            if (!component_type || !door_type) return unavailable("arrival-door-unavailable");
-            const auto find_marker = [&](U::AActor* candidate) {
+            if (!component_type || !door_type) return {};
+            const auto find_marker = [&](U::AActor* candidate) -> std::optional<EntranceAnchor> {
                 if (!live(candidate) || !candidate->HasAnyFlags(U::RF_WasLoaded) ||
-                    !silverfish::native_zone::visible_actor_level(candidate, world)) return;
+                    !silverfish::native_zone::visible_actor_level(candidate, world)) return {};
                 auto* owned = object_property(candidate, STR("LevelExit_Spawn_BP"));
                 auto* child = U::Cast<U::AActor>(object_property(owned, STR("ChildActor")));
                 if (!live(owned) || owned->GetClassPrivate() != component_type || owned->GetOuterPrivate() != candidate ||
-                    object_result(owned, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != candidate ||
-                    !live(child) || child->GetClassPrivate() != marker_type || child->GetLevel() != candidate->GetLevel() ||
-                    !matches_tag(child)) return;
-                door = candidate;
-                component = owned;
-                marker = child;
+                    object_result(owned, owner_getter) != candidate || !live(child) || !child->IsA(marker_type) ||
+                    (!discover_door && child->GetClassPrivate() != marker_type) ||
+                    child->GetLevel() != candidate->GetLevel() || !matches_tag(child)) return {};
+                return read_marker(child, candidate, owned);
             };
             if (discover_door)
             {
@@ -415,14 +445,14 @@ namespace
                 U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(door_type, [&](U::UObjectBase* base) {
                     if (live(static_cast<U::UObject*>(base))) candidates.emplace_back(static_cast<U::UObject*>(base));
                 });
-                bool duplicate{};
                 for (const auto& reference : candidates)
                 {
-                    auto* previous = marker;
-                    find_marker(static_cast<U::AActor*>(reference.Get()));
-                    duplicate |= previous && marker != previous;
+                    if (auto resolved = find_marker(static_cast<U::AActor*>(reference.Get())))
+                    {
+                        if (anchor) return unavailable("duplicate-entrance-tag");
+                        anchor = std::move(resolved);
+                    }
                 }
-                if (duplicate) return unavailable("duplicate-entrance-tag");
             }
             else
             {
@@ -430,35 +460,10 @@ namespace
                 auto* candidate = silverfish::loaded_objects::find<U::AActor>(path.c_str());
                 if (live(candidate) && candidate->GetClassPrivate() == door_type &&
                     candidate->GetOuterPrivate() == object_property(world, STR("PersistentLevel")))
-                    find_marker(candidate);
+                    anchor = find_marker(candidate);
             }
-            if (!marker) return unavailable("arrival-door-unavailable");
         }
-        const U::FWeakObjectPtr marker_ref{marker}, door_ref{door};
-        const auto parent = object_result(marker,
-            loaded<U::UFunction>(parent_cache, STR("/Script/Engine.Actor:GetParentComponent")));
-        if (!parent || *parent != component || marker_ref.Get() != marker)
-            return unavailable(door ? "arrival-door-unavailable" : "entrance-not-standalone");
-        auto* arrow = object_property(marker, STR("Arrow"));
-        if (!live(arrow) || arrow->GetClassPrivate() != arrow_type ||
-            object_result(arrow, loaded<U::UFunction>(owner_cache, STR("/Script/Engine.ActorComponent:GetOwner"))) != marker)
-            return unavailable("arrival-arrow-unavailable");
-
-        const U::FWeakObjectPtr arrow_ref{arrow};
-        auto* vector = loaded<U::UScriptStruct>(vector_cache, STR("/Script/CoreUObject.Vector"));
-        auto* rotator = loaded<U::UScriptStruct>(rotator_cache, STR("/Script/CoreUObject.Rotator"));
-        const auto position = component_transform(arrow, loaded<U::UFunction>(location_cache,
-            STR("/Script/Engine.SceneComponent:K2_GetComponentLocation")), vector);
-        const auto rotation = component_transform(arrow, loaded<U::UFunction>(rotation_cache,
-            STR("/Script/Engine.SceneComponent:K2_GetComponentRotation")), rotator);
-        if (!position || !rotation || arrow_ref.Get() != arrow || marker_ref.Get() != marker || door_ref.Get() != door)
-            return unavailable("arrival-arrow-unavailable");
-        const bool persistent = (door ? door : marker)->GetOuterPrivate() == object_property(world, STR("PersistentLevel"));
-        const auto full_name = RC::to_utf8_string((door ? door : marker)->GetFullName());
-        if (full_name.empty() || full_name.size() > 512 || full_name.find_first_of("\t\r\n") != full_name.npos)
-            return unavailable("arrival-marker-name-unavailable");
-        return EntranceAnchor{marker_ref, arrow_ref, vector, rotator, *position, *rotation, full_name,
-            persistent ? "arrow" : "streamed-arrow"};
+        return anchor;
     }
 
     bool connected_guest(U::UWorld* world, U::UObject* controller, const travel::GuestConnection& expected)
