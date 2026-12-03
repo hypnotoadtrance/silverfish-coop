@@ -9451,9 +9451,10 @@ class Client:
 
     def resident_world_loot_inputs(self, visit, deferred):
         rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_world_loot_presses())
-        for session, epoch, _, _, _, projection, identity, sequence in rows:
+        for session, epoch, _, _, _, projection, identity, sequence, heard in rows:
             operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
-            yield operation.hex, f"world-loot:{projection}:{identity}:{sequence}"
+            target = f"world-loot:{projection}:{identity}:{sequence}"
+            yield operation.hex, target + ":heard" if heard else target
 
     def resident_placed_pickup_inputs(self, visit, deferred):
         rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_placed_pickup_presses())
@@ -10142,10 +10143,14 @@ class Client:
                         raise RuntimeError("The confirmed world pickup did not match the requested item")
                     await self.present_confirmed_resident_pickup(
                         scope, operation, loot, source, metadata, claimed, inventory)
-                    return result
+                elif resident:
+                    await self.present_resident_crate_pickup(scope, operation, loot, claim, source,
+                                                             metadata, inventory, result)
                 if resident:
-                    return await self.present_resident_crate_pickup(scope, operation, loot, claim, source,
-                                                                   metadata, inventory, result)
+                    if (cue and self.stock_interaction_scope() == scope
+                            and self.resident_world_loot_metadata(scope) == metadata):
+                        await self.pickup_playback.sync(self.bridge, self.control, self.last_game, cue, scope[1], scope[0])
+                    return result
                 applied = False
                 try:
                     game = self.last_game

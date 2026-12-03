@@ -4,6 +4,7 @@
 #include "guest_drop_maps.hpp"
 #include "guest_join.hpp"
 #include "host_resume.hpp"
+#include "resident_avatar_equipment.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
 #include "transport_items.hpp"
@@ -61,6 +62,7 @@ namespace
     constexpr auto weapon_base_path = STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C");
     constexpr auto equipment_base_path = STR("/Game/Classes/Equipment/Equipment_Master_BP.Equipment_Master_BP_C");
     constexpr auto item_path = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
+    constexpr auto cash_base_path = STR("/Game/Classes/Items/Item_Money_Master.Item_Money_Master_C");
     constexpr auto interaction_path = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C:SendInteractionToActor");
     constexpr auto ammo_begin_path = STR("/Game/Classes/Items/Ammo_Master_BP.Ammo_Master_BP_C:ReceiveBeginPlay");
     constexpr auto consumable_begin_path = STR("/Game/Classes/Items/Consumable_Master_BP.Consumable_Master_BP_C:ReceiveBeginPlay");
@@ -111,7 +113,7 @@ namespace
         std::int64_t intent{}, last_press{};
         std::uint64_t last_stock_press{};
         Clock::time_point intent_expiry{}, preview_until{};
-        std::int64_t preview_press{};
+        std::int64_t preview_press{}, heard_press{};
         bool visible{}, claimable{true}, simulating{}, preview_fall{}, follows_motion{};
         std::optional<Motion> motion;
         std::optional<std::array<double, 9>> observed_pose;
@@ -302,6 +304,15 @@ namespace
         actor->SetActorHiddenInGame(true);
         lease.preview_press = press;
         lease.preview_until = Clock::now() + std::chrono::milliseconds(1500);
+        if (!lease.resident || lease.host || lease.heard_press == press) return;
+        auto* pawn = static_cast<U::AActor*>(lease.pawn.Get());
+        auto* type = actor->GetClassPrivate();
+        auto* cash = find<U::UClass>(cash_base_path);
+        if (!mutable_actor(pawn) || !type || (cash && type->IsChildOf(cash))) return;
+        const auto origin = pawn->K2_GetActorLocation();
+        if (silverfish::resident_avatar_equipment::play_pickup(static_cast<U::UWorld*>(lease.world.Get()), pawn,
+                RC::to_utf8_string(type->GetPathName()), {origin.X(), origin.Y(), origin.Z()}))
+            lease.heard_press = press;
     }
 
     void conceal(Projection& entry)
@@ -1671,7 +1682,8 @@ namespace silverfish::native_guest_drop_projection
             lease.last_press = ++sequence;
             preview_pickup(*entry, lease.last_press);
         }
-        return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.last_press)};
+        return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.last_press),
+            lease.heard_press == lease.last_press};
     }
 
     bool resident_nearby_pickup_pending()
@@ -1683,15 +1695,21 @@ namespace silverfish::native_guest_drop_projection
     {
         if (!resident_seat_current(seat)) return {};
         const auto now = Clock::now();
-        const Lease* oldest = nullptr;
-        for (const auto& entry : std::span{projections}.first(active_projection_slots))
+        Projection* oldest = nullptr;
+        for (auto& entry : std::span{projections}.first(active_projection_slots))
         {
             const auto& lease = entry.lease;
-            if (lease.intent && (!oldest || lease.intent < oldest->intent) && now < lease.intent_expiry &&
+            if (lease.intent && (!oldest || lease.intent < oldest->lease.intent) && now < lease.intent_expiry &&
                 lease.claimable && lease.visible && resident_scope_matches(lease, seat) &&
-                scope_current(lease) && managed_item(entry, entry.actor.object.Get())) oldest = &lease;
+                scope_current(lease) && managed_item(entry, entry.actor.object.Get())) oldest = &entry;
         }
-        if (oldest) return ResidentPickup{oldest->epoch, oldest->id, static_cast<std::uint64_t>(oldest->intent)};
+        if (oldest)
+        {
+            auto& lease = oldest->lease;
+            if (!seat.host) preview_pickup(*oldest, lease.intent);
+            return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.intent),
+                lease.heard_press == lease.intent};
+        }
         // Keep the fast Interact path behind any existing Nearby intent without a second scan.
         resident_nearby_pending = false;
         return {};
@@ -1704,7 +1722,7 @@ namespace silverfish::native_guest_drop_projection
         {
             auto& lease = entry.lease;
             if (static_cast<std::uint64_t>(lease.intent) != requested || !resident_scope_matches(lease, seat)) continue;
-            preview_pickup(entry, lease.intent);
+            if (seat.host) preview_pickup(entry, lease.intent);
             lease.intent = 0;
             return true;
         }

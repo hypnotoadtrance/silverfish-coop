@@ -182,6 +182,8 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exactly_one_claim_while_command_is_in_flight(self):
         await self.publish()
+        self.host.pickup_audio = drops.native_pickup_audio.PickupAudio()
+        self.host.last_game["pawns"]["guest"] = {"name": GUEST, "location": [1, 2, 3]}
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def claim_command(*args, **kwargs):
@@ -208,6 +210,8 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bridge.command.await_count, 2)
         self.assertEqual(self.scope.view(self.host, "host"), {})
         self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
+        cues = self.host.pickup_audio.frame(self.host.last_game, EPOCH)
+        self.assertEqual(cues["cues"], [[CLAIM, AMMO, [1, 2, 3]]])
 
     async def test_lost_local_reply_keeps_exact_scope_and_retry(self):
         self.bridge.command.side_effect = [LocalCommandReplyUnavailable("reply lost"), {"map": OBSERVATORY, "status": "adopted"}]

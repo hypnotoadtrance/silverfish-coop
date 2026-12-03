@@ -300,6 +300,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
         assert valid_guid(guid) and (not case.stackable or int(shown) == case.quantity), (guid, shown)
         preview_before_host = False
         refusal_preview_ms = None
+        heard_before_host = None
         if case.kind == "rifle":
             refusal_preview_ms = await _refused_preview(fixture, worker, actor, drop_id, identity["visit"])
             assert await _inventory(fixture, case) == before
@@ -309,8 +310,11 @@ async def _claim(shared, identity, fixture, worker, case, before):
             send = worker.gameplay_action
 
             async def hold_claim(action, operation_id, target, **kwargs):
+                nonlocal heard_before_host
                 if (action == native_resident_inventory_drop.CLAIM and
                         target == f"{identity['visit']}@{drop_id}"):
+                    assert operation_id in worker.pickup_playback.seen, "The guest pickup sound still needed the host"
+                    heard_before_host = operation_id
                     reached_wire.set()
                     await release_claim.wait()
                 return await send(action, operation_id, target, **kwargs)
@@ -327,7 +331,8 @@ async def _claim(shared, identity, fixture, worker, case, before):
             assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
                nearby_rounds=int(shown), world_position=local_position, approaches=approaches,
-               preview_before_host=preview_before_host, refusal_preview_ms=refusal_preview_ms)
+               preview_before_host=preview_before_host, refusal_preview_ms=refusal_preview_ms,
+               heard_before_host=heard_before_host)
         claim = await _read(shared, identity, case, "claim")
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8
@@ -474,8 +479,20 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         no_save(engine, checkpoint, revision, before)
         assert await _receipt(host, PUBLISHED, case, owner, dropped) == published
         assert await _receipt(host, CLAIMED, case, owner, dropped) == claim
+        heard_on_host = None
+        if case.kind == "rifle":
+            operation = claim["operation_id"]
+            assert pressed["heard_before_host"] == operation
+
+            def heard():
+                cues = [row for row in worker_events(host.control) if row.get("event") == "native_pickup_sound_played"
+                        and row.get("operation_id") == operation]
+                assert len(cues) <= 1, cues
+                return cues[0] if cues else None
+
+            heard_on_host = await wait_for(heard, "the host's committed rifle pickup sound", timeout=4)
         _write(shared, identity, case, "host-proof", verified=True, birth=born, published=published,
-               nearby=pressed, claim=claim, backpack=final, checkpoint_unchanged=True)
+               nearby=pressed, claim=claim, backpack=final, checkpoint_unchanged=True, heard_on_host=heard_on_host)
 
 
 async def _run(shared, identity, side, run):

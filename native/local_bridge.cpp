@@ -2847,7 +2847,9 @@ namespace
     bool publish_resident_drop_pickup(const world_loot::ResidentPickup& pickup, std::string row)
     {
         row.append(pickup.epoch).append("\t").append(pickup.id).append("\t")
-            .append(std::to_string(pickup.sequence)).push_back('\n');
+            .append(std::to_string(pickup.sequence));
+        if (pickup.heard) row.append(":heard");
+        row.push_back('\n');
         return silverfish::local_bridge::queue_input(std::move(row));
     }
 

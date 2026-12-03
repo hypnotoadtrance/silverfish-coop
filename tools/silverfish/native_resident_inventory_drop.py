@@ -8,7 +8,7 @@ import json
 import re
 import struct
 
-from . import native_guest_drop_record as record, native_inventory_grant, native_loot, native_world_loot, party
+from . import native_guest_drop_record as record, native_inventory_grant, native_loot, native_pickup_audio, native_world_loot, party
 from .authored_loot import valid_item_transform
 from .local_bridge import LocalCommandNotSubmitted
 
@@ -488,6 +488,8 @@ class HostDrops:
         else:
             host.queue_guest_save(character, pawn)
         body = result[native_guest_drop.RESULT]
+        if not reporting:
+            native_pickup_audio.committed(host, pawn, operation, item)
         event = "native_resident_inventory_drop_" + ("published" if reporting else "claimed")
         host.control.event(event, operation_id=operation, **body)
         return reply

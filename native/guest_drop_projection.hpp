@@ -67,6 +67,7 @@ namespace silverfish::native_guest_drop_projection
     {
         std::string epoch, id;
         std::uint64_t sequence{};
+        bool heard{};
     };
 
     struct ResidentOwnedMotion

@@ -1625,14 +1625,14 @@ class Bridge:
                     presses.append((session, visit, scope, area, pawn, press, crate, outcome))
         return presses
 
-    def resident_world_loot_presses(self) -> list[tuple[str, str, str, str, str, str, str, int]]:
+    def resident_world_loot_presses(self) -> list[tuple[str, str, str, str, str, str, str, int, bool]]:
         presses = []
         for raw in self._take_local_inputs(self._local_resident_loot_presses):
             row = self._resident_loot_press(raw, 9)
             if row:
                 _, session, visit, scope, area, pawn, projection, identity, sequence = row
                 if target := native_world_loot.target_parts(f"world-loot:{projection}:{identity}:{sequence}"):
-                    presses.append((session, visit, scope, area, pawn, *target))
+                    presses.append((session, visit, scope, area, pawn, *target, sequence.endswith(":heard")))
         return presses
 
     def resident_transport_requests(self, game):
