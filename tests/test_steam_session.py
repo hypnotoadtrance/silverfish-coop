@@ -629,7 +629,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(guest.transport.lobby, LOBBY)
         self.assertEqual(list(mailbox.iterdir()), [])
 
-    async def test_public_selection_requires_the_same_campaign_and_public_listing(self):
+    async def test_public_selection_requires_the_same_host_and_public_listing(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
         original, replacement = "e" * 64, "f" * 64
@@ -729,7 +729,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(opened.characters, ((character, "Returning Scout"),))
                 self.assertTrue(server.connected(guest_id))
                 self.assertEqual(server.guest_endpoint(guest_id), previous_endpoint)
-                await self.ready(lambda: not server.connected(guest_id), timeout=idle_timeout + 1)
+                # QUIC invalidates the link before the host callback reserves the campaign lease.
+                def disconnect_settled():
+                    member = authority.members.get(guest_id)
+                    return not server.connected(guest_id) and member is not None and member.disconnected_at is not None
+
+                await self.ready(disconnect_settled, timeout=idle_timeout + 1)
                 self.assertEqual(store.status()["revision"], revision)
                 self.assertFalse(authority.stopping)
                 reserved, = store.status()["leases"]
