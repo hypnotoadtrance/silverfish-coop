@@ -4838,21 +4838,34 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
     if not host and identity["map"] == OBSERVATORY and os.environ.get(STOCK_NPC_BARTER_FLAG) == "1":
         assert living["trader_box"] > 0, before
     runtime.write_json(shared / f"{prefix}-dead.json", {**identity, "key": key, "state": died})
+    drag = identity["map"] == CROSSROADS and os.environ.get(STOCK_FLAYER_FLAG) == "1"
     if host:
         await message(shared / "a-stock-npc-corpse-dead.json", match, timeout=8)
-        assert await fixture.action(action, f"{key}|corpse-impulse") == b"stock-npc-corpse-impulsed"
+        verb, expected = ("corpse-grab", b"stock-npc-corpse-grabbed") if drag else (
+            "corpse-impulse", b"stock-npc-corpse-impulsed")
+        received = await fixture.action(action, f"{key}|{verb}")
+        assert received == expected, received
     else:
         moved = await message(shared / "b-stock-npc-corpse-moved.json", match, timeout=12)
-    async with asyncio.timeout(8):
-        while True:
-            after = await stock_corpse_sample(fixture, action, key)
-            horizontal = math.dist(died["body"][:2], after["body"][:2])
-            if horizontal >= 100 and (host or math.dist(after["body"], moved["state"]["body"]) <= 75):
-                break
-            await asyncio.sleep(.15)
-    runtime.write_json(shared / f"{prefix}-moved.json", {**identity, "key": key, "state": after})
-    if host:
-        await message(shared / "a-stock-npc-corpse-moved.json", match, timeout=10)
+    samples = []
+    try:
+        async with asyncio.timeout(8):
+            while True:
+                after = await stock_corpse_sample(fixture, action, key)
+                horizontal = math.dist(died["body"][:2], after["body"][:2])
+                samples.append(after)
+                if horizontal >= 100 and (host or math.dist(after["body"], moved["state"]["body"]) <= 75):
+                    break
+                await asyncio.sleep(.15)
+        runtime.write_json(shared / f"{prefix}-moved.json", {**identity, "key": key, "state": after})
+        if host:
+            await message(shared / "a-stock-npc-corpse-moved.json", match, timeout=10)
+    finally:
+        if drag:
+            runtime.write_json(shared / f"{prefix}-samples.json", {**identity, "key": key, "samples": samples})
+            if host:
+                released = await fixture.action(action, f"{key}|corpse-release")
+                assert released == b"stock-npc-corpse-released", released
     assert after["actor"] == died["actor"] and not after["alive"] and math.dist(after["root"], living["root"]) <= 12
     assert after["capsule"] == 0 and after["trader_box"] in (-1, 0) and not after["trader_menu"], (before, died, after)
     runtime.write_json(shared / f"{prefix}-proof.json", {**identity, "key": key, "verified": True,
@@ -5575,6 +5588,7 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
 
     for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
         path = shared / f"a-stock-scripted-{index}.json"
+        began = time.time()
         source = identity["map"]
         host = {}
         target = None
@@ -5605,6 +5619,13 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             phase = "guest_inventory"
             inventory = await local_inventory(fixture, name)
             assert inventory == identity["inventory"], inventory
+            use_cues = []
+            if kind == "stardust":
+                stardust = "/Game/Classes/Items/Artifacts/Art_DreamDust.Art_DreamDust_C"
+                use_cues = [row for row in worker_events(client.control, since=began)
+                            if row.get("item_class") == stardust and row.get("event") in
+                            {"native_avatar_use_sound_played", "native_avatar_use_visual_played"}]
+                assert len(use_cues) == 2 and len({row["serial"] for row in use_cues}) == 1, use_cues
             phase = "guest_role"
             identity = {**identity, "map": destination, "visit": host["visit"], "pawn": pawn,
                         "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
@@ -5626,7 +5647,7 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             })
             raise
         runtime.write_json(path, {**identity, "source": source, "kind": kind, "verified": True,
-                                  "location": frame["pawns"]["local"]["location"]})
+                                  "location": frame["pawns"]["local"]["location"], "use_cues": use_cues})
         if destination == LAB_E206 and source != destination and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
@@ -5677,6 +5698,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
         old_revision = checkpoint(engine)["revision"]
         assert old_guest and before["save_scope"] == identity["scope"], before
         door_name = None
+        use_effects = None
         if kind == "dream-return":
             guid = active_guid
             await wait_for(lambda: host.last_game.get("native_dream_isolation", {}).get("state") == "ready",
@@ -5741,6 +5763,9 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             assert (arrival["actor"], arrival["placement"]) == (marker, "player_start"), arrival
             _, stack = await native_resident_transport.operate(host, engine.bridge, kind, "inspect", guid)
             assert (stack["state"], stack["quantity"]) == ("present", 1), stack
+            use_effects, = (row for row in worker_events(host.control, since=started)
+                            if row.get("event") == "native_dream_effects_committed" and row.get("guid") == guid)
+            assert use_effects["presentation_ms"] == 1800 and use_effects["after"] > use_effects["before"], use_effects
         elif kind == "dream-return":
             assert native_dream.visit(saved_party) is None
             native_resident_transport.Travel("blue", guid, source, destination, "Bed", streamed_bed).verify_arrival(host.last_game)
@@ -5765,6 +5790,8 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                 "revision": current["revision"], "departure_ready": ready}
         if door_name:
             step["door_departure"] = event
+        if use_effects:
+            step["use_effects"] = use_effects
         runtime.write_json(shared / f"b-stock-scripted-{index}.json", step)
         guest = await message(shared / f"a-stock-scripted-{index}.json", lambda row:
                               (row.get("pid"), row.get("session"), row.get("character"), row.get("kind"),

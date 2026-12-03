@@ -209,7 +209,7 @@ namespace
     }
 
     bool stock_merchant_approach(const Seat& seat, U::AActor* pawn, U::AActor* shop, const FixtureVector& point,
-        bool retry, std::size_t& next)
+        bool retry, std::size_t& next, double floor_trace_height = 300.)
     {
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
         auto* capsule = object_field(pawn, STR("CapsuleComponent"));
@@ -236,7 +236,8 @@ namespace
             const auto& offset = offsets[candidate];
             const auto x = point[0] + offset[0], y = point[1] + offset[1];
             if (retry && std::hypot(x - original.X(), y - original.Y()) < 65.) continue;
-            const auto ground = floor.ground(pawn, seat.pawn.Get(), shop, x, y, point[2] + 300., point[2] - 380.);
+            const auto ground = floor.ground(pawn, seat.pawn.Get(), shop, x, y, point[2] + floor_trace_height,
+                point[2] - 380.);
             if (!ground) continue;
             const auto z = *ground + half_height + 2.;
             if (std::hypot(offset[0], offset[1], z - point[2]) >= reach - 10. ||

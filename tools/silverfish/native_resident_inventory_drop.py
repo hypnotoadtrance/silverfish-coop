@@ -262,6 +262,7 @@ class Action:
 class HostDrops:
     def __init__(self):
         self.pending: dict[str, Action] = {}
+        self.applying = False
         self.replays = OrderedDict()
         self.actors = {}
         self.motion = {}
@@ -335,6 +336,10 @@ class HostDrops:
                 if receipt["request"] != action_key:
                     raise party.RuleError("operation_id_conflict")
                 return receipt["result"]
+        # A checkpoint or the host tick can see the pending intent while the
+        # first caller still owns the native reply and its ledger commit.
+        if self.applying:
+            raise party.RuleError(PENDING)
 
         drops = host.party.get(record.STATE, {})
         stock_birth = kind in _STOCK_BIRTHS
@@ -406,6 +411,7 @@ class HostDrops:
 
         was_pending = operation in self.pending
         self.pending[operation] = action
+        self.applying = True
         try:
             proof = await bridge.command(COMMAND, *arguments, timeout=2, update_status=False)
         except DropRefused:
@@ -417,6 +423,8 @@ class HostDrops:
             raise party.RuleError(PENDING) from error
         except (OSError, RuntimeError, TimeoutError, ValueError) as error:
             raise party.RuleError(PENDING) from error
+        finally:
+            self.applying = False
         if proof.get("map") != area or (host.zone_epoch, host.last_game.get("map")) != (epoch, area):
             raise party.RuleError(PENDING)
 

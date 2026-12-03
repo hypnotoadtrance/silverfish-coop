@@ -329,7 +329,8 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None, ready=
             now, game, epoch = loop.time(), host.last_game, host.zone_epoch
             area = game.get("map")
             current_scope = [area, epoch]
-            if current_scope != scope or host.transitioning:
+            presenting_dream = host.transitioning and getattr(host, "resident_dream_presenting", False)
+            if current_scope != scope:
                 scope, emitted, last_remote = current_scope, 0, {}
             captured_area, captures, frame = _resident_capture(bridge)
             if footsteps is not None:
@@ -338,17 +339,18 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None, ready=
                 footsteps.flush()
             arrivals = tuple(pending)
             pending.clear()
-            if host.transitioning or game.get("state") != "hosting" or not valid_id(epoch):
+            if (host.transitioning and not presenting_dream
+                    or game.get("state") != "hosting" or not valid_id(epoch)):
                 continue
             last_remote = {sender: serial for sender, serial in last_remote.items()
                            if host.authenticated_guest(sender) is not None}
             local_frames, peer_frames, sources = [], [], set()
             if captured_area == area:
                 for cue in captures:
-                    if valid_resident_cue(cue):
+                    if valid_resident_cue(cue) and (not presenting_dream or cue[1] == "consume"):
                         emitted += 1
                         local_frames.append(_resident_packet(area, epoch, [emitted, *cue[1:]]))
-            for received, sender, data in arrivals:
+            for received, sender, data in () if presenting_dream else arrivals:
                 member = host.authenticated_guest(sender)
                 if now - received > _MAX_AGE or member is None:
                     continue

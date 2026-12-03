@@ -1099,19 +1099,59 @@ void equipment::observe_consumable_use(U::UObject* item, U::UFunction* function,
         !(native_interaction_input::is_resident_pawn(pawn, true) ||
           native_interaction_input::is_resident_pawn(pawn, false))) return;
     const auto path = RC::to_utf8_string(type->GetPathName());
-    auto* player = object(pawn, STR("PlayerState"));
-    auto* id = property<U::FIntProperty>(player, STR("PlayerId"));
-    if (!id || !content_paths::item_class(std::string_view{path})) return;
-    const auto number = id->GetPropertyValueInContainer(player);
-    const auto position = actor->K2_GetActorLocation();
-    const Vector point{position.X(), position.Y(), position.Z()};
-    if (number < 0 || !use_coordinates(point, 1e7)) return;
-    const auto cue = std::format("consume|{}|{:.3f}|{:.3f}|{:.3f}|{}",
-        path, point[0], point[1], point[2], number);
-    if (native_guest_primary_input::publish_resident_weapon_cue(map, cue))
+    if (relay_consumable(static_cast<U::AActor*>(pawn), path, use_location(actor), map))
     {
         observed_consumables[next_consumable] = item;
         next_consumable = (next_consumable + 1) % observed_consumables.size();
+    }
+}
+
+int equipment::present_local_consumable(U::UWorld* world, U::AActor* pawn, std::string_view map, std::string_view item)
+{
+    if (!U::IsInGameThreadRaw() || !reflect::live_actor(pawn, world) || map.empty() ||
+        reflect::flag(pawn, STR("Dead")) != false || reflect::flag(pawn, STR("UsingItem")) != false ||
+        !native_interaction_input::is_resident_pawn(pawn, true) || !content_paths::item_class(item)) return 0;
+
+    auto* arrow = object(pawn, STR("Prop_Arrow"));
+    auto* type = resolve_class(item, true);
+    auto* defaults = consumable_defaults(type);
+    if (!defaults || !is_a(arrow, scene_class) || reflect::owner(arrow) != pawn ||
+        RC::to_utf8_string(type->GetPathName()) != item ||
+        !mount_use_prop(local_consumable, world, pawn, arrow, {}, {}, -1, type, defaults, item, 5.)) return 0;
+
+    const auto point = use_location(pawn);
+    local_use_sound = object(defaults, STR("UseSound"));
+    if (use_coordinates(point, 1e7)) play_item_sound(pawn, object(defaults, STR("EquipSound")), point);
+    relay_consumable(pawn, item, point, map);
+    return static_cast<int>(std::ceil((local_consumable.duration + .8) * 1000.));
+}
+
+bool equipment::local_consumable_pending()
+{
+    return local_consumable.duration > 0;
+}
+
+void equipment::advance_local_consumable(U::UWorld* world)
+{
+    auto& use = local_consumable;
+    if (!local_consumable_pending()) return;
+    auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
+    auto* controller = object(pawn, STR("Controller"));
+    const auto elapsed = std::chrono::duration<double>(Clock::now() - use.start).count();
+    if (!world || use.world.Get() != world || !reflect::live_actor(pawn, world) ||
+        object(controller, STR("Pawn")) != pawn ||
+        use.body.Get() != object(pawn, STR("Prop_Arrow")) || reflect::flag(pawn, STR("Dead")) != false ||
+        elapsed >= use.duration + .8 || !position_use(use, elapsed))
+    {
+        stop_use(use);
+        local_use_sound = U::FWeakObjectPtr{};
+        return;
+    }
+    if (auto* sound = local_use_sound.Get(); elapsed >= .3 && sound)
+    {
+        const auto point = use_location(pawn);
+        if (use_coordinates(point, 1e7)) play_item_sound(pawn, sound, point);
+        local_use_sound = U::FWeakObjectPtr{};
     }
 }
 

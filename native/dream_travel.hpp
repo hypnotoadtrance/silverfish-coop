@@ -17,6 +17,7 @@ namespace silverfish::native_dream_travel
     {
         std::string_view status;
         int before{}, after{};
+        int presentation_ms{};
     };
 
     bool is_dream_map(std::string_view map);
@@ -24,5 +25,5 @@ namespace silverfish::native_dream_travel
     std::optional<Route> inspect(const native_host_resume::OrdinaryObservation&, std::string_view kind,
         std::string_view& diagnostic);
     Effects apply(const native_host_resume::OrdinaryObservation&, std::string_view operation,
-        std::string_view kind, std::string_view destination, std::string_view tarot);
+        std::string_view kind, std::string_view destination, std::string_view tarot, bool present);
 }

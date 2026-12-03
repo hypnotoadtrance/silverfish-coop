@@ -480,6 +480,7 @@ class Host:
         self.native_checkpoint_unsafe = False
         self.resident_matrix_mutating = None
         self.resident_dream_uncommitted = None
+        self.resident_dream_presenting = False
         # None means clean. Pending host changes record whether they need typed readback.
         self.pending_host_save: bool | None = None
         self.pending_guest_saves: dict[str, tuple[str, dict]] = {}
@@ -976,6 +977,8 @@ class Host:
             if self.resident_placed_pickups.pending:
                 raise party.RuleError(native_resident_placed_pickup.PENDING)
         if self.last_game.get(resident_drops.CAPABILITY) and self.resident_drops.pending:
+            if proposed_party is not None:
+                raise party.RuleError(resident_drops.PENDING)
             await self.resident_drops.reconcile(self, bridge)
             if self.resident_drops.pending:
                 raise party.RuleError(resident_drops.PENDING)
@@ -2656,7 +2659,11 @@ class Host:
                 raise RuntimeError("The committed Stardust use did not remove exactly one unit")
             source_flushed = False
             if trip["effects"] == "pending":
-                source_flushed = await self.commit_dream_effects(bridge, trip)
+                self.resident_dream_presenting = resident and not recovery
+                try:
+                    source_flushed = await self.commit_dream_effects(bridge, trip, present=not recovery)
+                finally:
+                    self.resident_dream_presenting = False
                 trip = native_dream.visit(self.party)
             if resident:
                 # The source checkpoint now includes both the stock debit and effects receipt.
@@ -2676,12 +2683,12 @@ class Host:
                                guid=trip["guid"], remaining=debit["quantity"], **result)
         return result
 
-    async def commit_dream_effects(self, bridge: Bridge, trip: dict) -> bool:
+    async def commit_dream_effects(self, bridge: Bridge, trip: dict, *, present: bool) -> bool:
         if self.native_profile is None:
             raise RuntimeError("The Stardust effects require an isolated canonical host save")
         pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
         if self.resident_native_host:
-            snapshot, proof = await native_resident_dream.effects(self, bridge, trip)
+            snapshot, proof = await native_resident_dream.effects(self, bridge, trip, present=present)
         else:
             native_zone_lease.renew(bridge)
             snapshot = await bridge.command("native-dream-effects", pawn, trip["kind"], trip["destination"],
@@ -2691,6 +2698,8 @@ class Host:
                 or any(proof.get(key) != trip[key] for key in ("source", "kind", "destination", "tarot"))
                 or not -(2**31) <= proof.get("before", 0) < proof.get("after", 0) < 2**31):
             raise RuntimeError("The host's stock Stardust effects were not verified")
+        # Save and flush while the game thread plays the authored pose.
+        presentation_ends = time.monotonic() + proof.get("presentation_ms", 0) / 1000
         self.last_game = snapshot
         self.last_seen = time.monotonic()
         flushed = proof.get("stock_event") == "Player_Teleport" and self.world_flush_supported
@@ -2700,6 +2709,8 @@ class Host:
         revision = await self.checkpoint_native(bridge, candidate)
         self.party = candidate
         self.control.event("native_dream_effects_committed", id=trip["id"], guid=trip["guid"], revision=revision, **proof)
+        if present and (remaining := presentation_ends - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
         return flushed
 
     async def advance_dream(self, bridge: Bridge, transport, *, wiped: bool = False,

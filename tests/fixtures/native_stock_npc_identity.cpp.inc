@@ -18,6 +18,7 @@ namespace
     constexpr double stock_identity_height = 262144.0;
 
     std::string stock_buckshot_fixture(const Seat&, Role, U::AActor*, std::string_view);
+    std::string stock_npc_corpse_drag(const Seat&, U::AActor*, bool);
 
     bool stock_buckshot_fixture_enabled()
     {
@@ -335,6 +336,9 @@ namespace
             if (request.action == (role == Role::host ? 77 : 76) &&
                 (verb == "corpse-state" || (role == Role::host && verb == "corpse-impulse")))
                 return stock_identity_corpse(seat, world, actor, verb == "corpse-impulse");
+            if (request.action == 77 && role == Role::host && stock_flayer_fixture(world) &&
+                (verb == "corpse-grab" || verb == "corpse-release"))
+                return stock_npc_corpse_drag(seat, actor, verb == "corpse-release");
 
             if (request.action == 77 && role == Role::host && (verb == "health" || verb == "stage-host-survival"))
             {

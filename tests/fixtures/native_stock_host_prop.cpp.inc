@@ -38,7 +38,7 @@ namespace
         return get.output(0);
     }
 
-    bool stock_host_prop_grab(U::UObject* pawn, bool dropping)
+    bool stock_host_prop_grab(U::UObject* pawn, bool dropping, bool pickup_items = true)
     {
         auto* grab = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Grab_Release_Object"));
         auto* drop = field<U::FBoolProperty>(grab, STR("Drop"));
@@ -55,9 +55,123 @@ namespace
         std::array<std::byte, 4> arguments{};
         throwing->SetPropertyValueInContainer(arguments.data(), false);
         drop->SetPropertyValueInContainer(arguments.data(), dropping);
-        pickup->SetPropertyValueInContainer(arguments.data(), !dropping);
+        pickup->SetPropertyValueInContainer(arguments.data(), !dropping && pickup_items);
         pawn->ProcessEvent(grab, arguments.data());
         return true;
+    }
+
+    HostPropWitness stock_corpse_grip;
+
+    std::string stock_npc_corpse_drag(const Seat& seat, U::AActor* actor, bool release)
+    {
+        namespace motion = silverfish::native_stock_prop_motion;
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* controller = seat.controller.Get();
+        auto* camera = object_field(pawn, STR("Camera"));
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        auto* mesh = motion::corpse_mesh(actor, world);
+        if (!mesh || !stock_actor(pawn, world, 3) || !bool_field(pawn, STR("Dead"), false) ||
+            !exact(camera, STR("/Script/Engine.CameraComponent")) || camera->GetOuterPrivate() != pawn ||
+            !exact(handle, host_prop_handle) || handle->GetOuterPrivate() != pawn ||
+            object_field(pawn, STR("Controller")) != controller ||
+            ObjectArray(controller, STR("MenuStack")).size() != 0)
+            return "stock_npc_corpse_grip_unavailable";
+
+        auto& witness = stock_corpse_grip;
+        const auto restore = [&](const HostPropWitness& saved, bool camera_changed) {
+            const bool moved = pawn->K2_TeleportTo(saved.location, saved.facing);
+            if (moved) melee_calls::invoke_empty(pawn, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            const bool controlled = stock_melee_control(controller, saved.control);
+            const bool viewed = !camera_changed || melee_fixture::restore_stock_camera_pose(camera, saved.camera_pose);
+            return moved && controlled && viewed;
+        };
+        if (release)
+        {
+            if (witness.world.Get() != world || witness.holder.Get() != pawn || witness.actor.Get() != actor ||
+                witness.grip.Get() != handle || object_field(pawn, STR("HeldObject")) != actor ||
+                stock_host_prop_gripped(handle) != mesh)
+                return "stock_npc_corpse_grip_lost";
+            if (!stock_host_prop_grab(pawn, true) || object_field(pawn, STR("HeldObject")) ||
+                stock_host_prop_gripped(handle) != static_cast<U::UObject*>(nullptr))
+                return "stock_npc_corpse_release_unverified";
+            return restore(std::exchange(witness, {}), true) ?
+                "stock-npc-corpse-released" : "stock_npc_corpse_release_restore_failed";
+        }
+
+        const auto original = stock_melee_control_rotation(controller);
+        auto* range = field<U::FDoubleProperty>(pawn, STR("InteractionRange"));
+        auto* distance = field<U::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
+        auto* hit_bone = field<U::FNameProperty>(pawn, STR("Hit Bone Name"));
+        const auto reach = range ? range->GetPropertyValueInContainer(pawn) : 0.;
+        if (witness.world.Get() == world || !original || !distance || !hit_bone ||
+            !std::isfinite(reach) || reach <= 0. || reach > 1000. ||
+            object_field(pawn, STR("HeldObject")) || stock_host_prop_gripped(handle) != static_cast<U::UObject*>(nullptr))
+            return "stock_npc_corpse_grip_not_ready";
+
+        int scan{};
+        const auto anchor = motion::corpse_anchor(mesh, -1, scan);
+        if (!anchor) return "stock_npc_corpse_waiting_ragdoll";
+        HostPropWitness saved{world, pawn, actor, handle, pawn->K2_GetActorLocation(), pawn->K2_GetActorRotation(),
+            *original, {}};
+        std::size_t next{};
+        std::string attempts;
+        constexpr double degrees = 180. / std::numbers::pi;
+        for (int attempt = 0; attempt < 8; ++attempt)
+        {
+            // A tall trace can hit a roof or an upper floor instead of the surface under the corpse.
+            if (!stock_merchant_approach(seat, pawn, actor, anchor->position, attempt != 0, next, 85.))
+            {
+                attempts += " no_approach";
+                break;
+            }
+            const auto eye = zone_fixture_vector(camera, host_prop_location);
+            if (!eye)
+            {
+                attempts += " no_camera_origin";
+                break;
+            }
+            const auto& [x, y, z] = anchor->position;
+            const auto dx = x - (*eye)[0], dy = y - (*eye)[1], dz = z - (*eye)[2];
+            const auto yaw = std::atan2(dy, dx) * degrees;
+            const FixtureVector aim{std::atan2(dz, std::hypot(dx, dy)) * degrees, yaw, 0.};
+            auto facing = saved.facing;
+            facing.SetPitch(0.);
+            facing.SetYaw(yaw);
+            facing.SetRoll(0.);
+            if (!pawn->K2_SetActorRotation(facing, false) || !stock_melee_control(controller, aim) ||
+                !melee_fixture::apply_stock_camera_pose(camera, controller,
+                    melee_fixture::StockCameraPose{aim, {}}, saved.camera_pose))
+            {
+                attempts += " no_stock_aim";
+                break;
+            }
+            const bool focused = stock_melee_focus(pawn, actor);
+            const auto hit_distance = distance->GetPropertyValueInContainer(pawn);
+            if (focused && hit_distance > 0. && hit_distance < reach &&
+                motion::corpse_bone_location(mesh, hit_bone->GetPropertyValueInContainer(pawn)) &&
+                stock_host_prop_grab(pawn, false, false) && object_field(pawn, STR("HeldObject")) == actor &&
+                stock_host_prop_gripped(handle) == mesh)
+            {
+                const FixtureVector turn{12., std::remainder(yaw + 75., 360.), 0.};
+                melee_fixture::StockCameraPose previous;
+                if (stock_melee_control(controller, turn) &&
+                    melee_fixture::apply_stock_camera_pose(camera, controller,
+                        melee_fixture::StockCameraPose{turn, {}}, previous))
+                {
+                    witness = saved;
+                    return "stock-npc-corpse-grabbed";
+                }
+                attempts += " carry_view";
+            }
+            attempts += std::format(" focus={}/distance={:.1f}", focused, hit_distance);
+            if (object_field(pawn, STR("HeldObject")) == actor) (void)stock_host_prop_grab(pawn, true);
+            if (!melee_fixture::restore_stock_camera_pose(camera, saved.camera_pose))
+                return "stock_npc_corpse_grip_restore_failed";
+            saved.camera_pose = {};
+        }
+        const bool restored = restore(saved, false);
+        return std::string{restored ? "stock_npc_corpse_grip_unverified" : "stock_npc_corpse_grip_restore_failed"} + attempts;
     }
 
     std::optional<FixtureVector> stock_host_prop_angles(U::UObject* component)

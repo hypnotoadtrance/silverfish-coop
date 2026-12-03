@@ -120,6 +120,8 @@
     };
 
     thread_local std::array<UseProp, 4> consumables;
+    thread_local UseProp local_consumable;
+    thread_local U::FWeakObjectPtr local_use_sound;
     thread_local std::array<U::FWeakObjectPtr, 16> observed_consumables;
     thread_local std::size_t next_consumable{};
 
@@ -185,38 +187,63 @@
             placement.boolean(STR("bSweep"), false) && placement.boolean(STR("bTeleport"), true) && placement.run();
     }
 
-    bool start_use_prop(U::UWorld* world, std::string_view visit, std::int32_t id,
-        U::UClass* type, U::UObject* defaults, std::string_view item)
+    bool mount_use_prop(UseProp& slot, U::UWorld* world, U::AActor* pawn, U::UObject* parent, U::FName socket,
+        std::string_view visit, std::int32_t id, U::UClass* type, U::UObject* defaults, std::string_view item,
+        double maximum_duration)
     {
-        const auto rig = silverfish::resident_avatar_view::components(world, id);
-        if (!rig || reflect::owner(rig->body) != rig->pawn || reflect::flag(rig->pawn, STR("Dead")) != false)
-            return false;
         auto* time = property<U::FNumericProperty>(defaults, STR("UseTime"));
         const auto duration = time && time->IsFloatingPoint()
             ? time->GetFloatingPointPropertyValue(time->ContainerPtrToValuePtr<void>(defaults)) : 0.;
         auto pose = stock_use_pose(defaults);
         auto* authored = consumable_mesh(type, defaults);
         auto* display_mesh = object(authored, STR("StaticMesh"));
-        const auto hand = literal(STR("Weapon_Socket01"));
         if (!pose || !is_a(display_mesh, STR("/Script/Engine.StaticMesh")) ||
-            !std::isfinite(duration) || duration <= 0 || duration > 30 || hand.IsNone()) return false;
-        auto slot = std::ranges::find(consumables, id, &UseProp::player_id);
-        if (slot == consumables.end())
-            slot = std::ranges::find(consumables, -1, &UseProp::player_id);
-        if (slot == consumables.end()) return false;
-        stop_use(*slot);
-        auto* prop = add_component(rig->pawn, rig->body, hand, static_component, true);
+            !std::isfinite(duration) || duration <= 0 || duration > maximum_duration) return false;
+        stop_use(slot);
+        auto* prop = add_component(pawn, parent, socket, static_component, true);
         if (!prop) return false;
-        *slot = {world, rig->pawn, rig->body, prop, std::string{visit}, id, *pose, duration, Clock::now()};
+        slot = {world, pawn, parent, prop, std::string{visit}, id, *pose, duration, Clock::now()};
         const auto refuse = [&] {
-            stop_use(*slot);
+            stop_use(slot);
             return false;
         };
         if (!mesh_asset(prop, authored, false) || !move(prop, Pose{{}, {}, pose->scale})) return refuse();
-        if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot->authored)) return refuse();
-        if (!move(prop, Pose{{}, {}, slot->authored.scale}) || !reflect::set_visible(prop, true)) return refuse();
+        if (item == honey_egg && !scale_honey_egg(prop, display_mesh, slot.authored)) return refuse();
+        if (!move(prop, Pose{{}, {}, slot.authored.scale}) || !reflect::set_visible(prop, true)) return refuse();
+        return true;
+    }
+
+    bool start_use_prop(U::UWorld* world, std::string_view visit, std::int32_t id,
+        U::UClass* type, U::UObject* defaults, std::string_view item)
+    {
+        const auto rig = silverfish::resident_avatar_view::components(world, id);
+        const auto hand = literal(STR("Weapon_Socket01"));
+        if (!rig || hand.IsNone() || reflect::owner(rig->body) != rig->pawn ||
+            reflect::flag(rig->pawn, STR("Dead")) != false) return false;
+        auto slot = std::ranges::find(consumables, id, &UseProp::player_id);
+        if (slot == consumables.end())
+            slot = std::ranges::find(consumables, -1, &UseProp::player_id);
+        if (slot == consumables.end() ||
+            !mount_use_prop(*slot, world, rig->pawn, rig->body, hand, visit, id, type, defaults, item, 30.))
+            return false;
         hide_equipment(*slot);
         return true;
+    }
+
+    Vector use_location(U::AActor* actor)
+    {
+        const auto position = actor->K2_GetActorLocation();
+        return {position.X(), position.Y(), position.Z()};
+    }
+
+    bool relay_consumable(U::AActor* pawn, std::string_view item, const Vector& point, std::string_view map)
+    {
+        auto* player = object(pawn, STR("PlayerState"));
+        auto* id = property<U::FIntProperty>(player, STR("PlayerId"));
+        if (!id || !silverfish::content_paths::item_class(item) || !use_coordinates(point, 1e7)) return false;
+        const auto number = id->GetPropertyValueInContainer(player);
+        return number >= 0 && silverfish::native_guest_primary_input::publish_resident_weapon_cue(map,
+            std::format("consume|{}|{:.3f}|{:.3f}|{:.3f}|{}", item, point[0], point[1], point[2], number));
     }
 
     void retain_consumables(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)

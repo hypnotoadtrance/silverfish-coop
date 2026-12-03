@@ -220,6 +220,30 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.host.stopping)
         self.assertEqual(list(self.scope.view(self.host, "host")), [OPERATION])
 
+    async def test_reconciliation_does_not_resubmit_a_live_stock_claim(self):
+        await self.scope.perform(self.host, self.bridge, "host", drops.ENEMY_REPORT, self.report, OPERATION)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def claim_command(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return {"map": OBSERVATORY, "status": "claimed",
+                    native_inventory_grant.PICKUP: {"guid": GUID, "text": TYPED}}
+
+        self.bridge.command.side_effect = claim_command
+        target = f"{EPOCH}@{OPERATION}"
+        claim = asyncio.create_task(self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM))
+        await asyncio.wait_for(entered.wait(), 1)
+        reconcile = asyncio.create_task(self.scope.reconcile(self.host, self.bridge))
+        await asyncio.sleep(0)
+        release.set()
+        result, _ = await asyncio.gather(claim, reconcile)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM), result)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertNotIn(OPERATION, self.host.party[records.STATE])
+        self.assertFalse(self.scope.pending)
+        self.assertEqual([entry["id"] for entry in self.host.party["receipts"]["host"]], [OPERATION, CLAIM])
+
     async def test_motion_accepts_only_owner_newer_current_visit(self):
         await self.publish(CHARACTER)
         identity = native_world_loot.player_drop_identity(OPERATION)

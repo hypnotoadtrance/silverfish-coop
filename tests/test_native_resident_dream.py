@@ -34,18 +34,24 @@ class ResidentDreamReceipts(unittest.TestCase):
                 dream.parse_reply(wrong, sent)
 
     def test_effects_receipt_binds_operation_and_verified_reputation(self):
-        sent = request("effects", "stardust", TOKEN, EXCHANGE, "-")
-        proof = dream.parse_reply(reply(sent, "applied", TOKEN, EXCHANGE, "-", "-80", "-70"), sent)
-        self.assertEqual((proof["before"], proof["after"], proof["tarot"], proof["stock_event"]),
-                         (-80, -70, "", "Player_Teleport"))
-        for wrong in (reply(sent, "applied", GUID, EXCHANGE, "-", "-80", "-70"),
-                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "-80", "-80"),
-                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "0", "2147483648"),
-                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "1", "2") + "injected\n"):
+        sent = request("effects", "stardust", TOKEN, EXCHANGE, "-", "use")
+        proof = dream.parse_reply(reply(sent, "applied", TOKEN, EXCHANGE, "-", "-80", "-70", "1800"), sent)
+        self.assertEqual((proof["before"], proof["after"], proof["tarot"], proof["stock_event"], proof["presentation_ms"]),
+                         (-80, -70, "", "Player_Teleport", 1800))
+        for wrong in (reply(sent, "applied", GUID, EXCHANGE, "-", "-80", "-70", "1800"),
+                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "-80", "-80", "1800"),
+                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "0", "2147483648", "1800"),
+                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "1", "2", "5801"),
+                      reply(sent, "applied", TOKEN, EXCHANGE, "-", "1", "2", "1800") + "injected\n"):
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
                 dream.parse_reply(wrong, sent)
         with self.assertRaisesRegex(RuntimeError, "mutation_unverified_native_dream_effects"):
             dream.parse_reply(reply(sent, "mutation_unverified_native_dream_effects"), sent)
+        recover = (*sent[:-1], "recover")
+        self.assertEqual(dream.parse_reply(reply(recover, "applied", TOKEN, EXCHANGE, "-", "-80", "-70", "0"),
+                                           recover)["presentation_ms"], 0)
+        with self.assertRaises(RuntimeError):
+            dream.parse_reply(reply(recover, "applied", TOKEN, EXCHANGE, "-", "-80", "-70", "1800"), recover)
 
     def test_travel_arguments_and_markers_follow_the_committed_phase(self):
         original = native_dream.begin(party.load_party(None), GUID, 2, native_dream.STOCK_PAYLOAD, OBSERVATORY,

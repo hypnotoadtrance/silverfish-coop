@@ -218,6 +218,38 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed("peer"))
         local.assert_not_awaited()
 
+    async def test_dream_use_reaches_observers_without_reusing_the_visit_serial(self):
+        stardust = "/Game/Classes/Items/Artifacts/Art_DreamDust.Art_DreamDust_C"
+        transport = Mock()
+        host = SimpleNamespace(stopping=False, transitioning=False, resident_dream_presenting=False,
+                               zone_epoch=self.epoch, last_game={"state": "hosting", "map": self.area},
+                               authenticated_guest=lambda sender: ("guest", "character"))
+        mailbox = SimpleNamespace(local_weapon_cues_available=True, take_local_weapon_cues=Mock(side_effect=[
+            f"{self.area}\n7|dry|1|2|3\n".encode(),
+            f"{self.area}\n8|dry|1|2|3\n".encode(),
+            f"{self.area}\n9|consume|{stardust}|1|2|3|17\n10|dry|1|2|3\n".encode(),
+            f"{self.area}\n11|consume|{stardust}|1|2|3|17\n".encode(),
+        ]))
+
+        async def phases(*, wake):
+            yield None
+            host.transitioning = True
+            yield None
+            host.resident_dream_presenting = True
+            receive = transport.set_weapon_shot_handler.call_args.args[0]
+            receive("peer", json.dumps([self.area, self.epoch, [1, "consume", self.item, 1, 2, 3, 13]]).encode())
+            self.assertFalse(wake.is_set())
+            yield None
+            host.resident_dream_presenting = False
+            yield None
+
+        with patch("tools.silverfish.native_weapon_fire_view.network_ticks", phases):
+            await relay_resident_host(host, SimpleNamespace(local_bridge=mailbox), transport)
+        self.assertEqual([json.loads(frame) for call in transport.send_weapon_shots.call_args_list
+                          for frame in call.args[0]],
+                         [[self.area, self.epoch, [1, "dry", 1, 2, 3]],
+                          [self.area, self.epoch, [2, "consume", stardust, 1, 2, 3, 17]]])
+
     async def test_native_cue_can_retry_before_entering_the_busy_bridge(self):
         pawn = "Player_FP_C CurrentPawn"
         game = {"state": "hosting", "map": self.area, "pawns": {"local": {"name": pawn}}, "save_scope": "2" * 32}

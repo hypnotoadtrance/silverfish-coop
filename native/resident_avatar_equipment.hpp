@@ -25,6 +25,11 @@ namespace silverfish::resident_avatar_equipment
 
     void observe_consumable_use(RC::Unreal::UObject* item, RC::Unreal::UFunction* function,
         RC::Unreal::UObject* pawn, std::string_view map);
+    // Play the stock mesh and audio for an already settled use. Returns the clip length in ms.
+    int present_local_consumable(RC::Unreal::UWorld* world, RC::Unreal::AActor* pawn,
+        std::string_view map, std::string_view item);
+    bool local_consumable_pending();
+    void advance_local_consumable(RC::Unreal::UWorld* world);
 
     enum UseView : unsigned { use_audio = 1, use_visual = 2 };
     unsigned play_consumable(RC::Unreal::UWorld* world, RC::Unreal::UObject* listener,

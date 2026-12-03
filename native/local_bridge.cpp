@@ -6253,7 +6253,7 @@ namespace
     {
         namespace dream = silverfish::native_dream_travel;
         const bool query = fields.size() == 7 && fields[5] == "route";
-        const bool effects = fields.size() == 10 && fields[5] == "effects";
+        const bool effects = fields.size() == 11 && fields[5] == "effects" && (fields[10] == "use" || fields[10] == "recover");
         if (!claim_native_command(ticket, NativeCommand::resident_dream_stock, query || effects)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto host = world && resident_status_sequence(status)
@@ -6271,7 +6271,8 @@ namespace
             }
             else
             {
-                settled = dream::apply(*host, fields[7], fields[6], fields[8], fields[9] == "-" ? "" : fields[9]);
+                settled = dream::apply(*host, fields[7], fields[6], fields[8], fields[9] == "-" ? "" : fields[9],
+                    fields[10] == "use");
                 result = settled.status;
             }
         }
@@ -6283,7 +6284,7 @@ namespace
                 route->return_map, route->return_bed.empty() ? "-" : route->return_bed});
         if (result == "applied")
             append_loot_columns(reply, {fields[7], fields[8], fields[9], std::to_string(settled.before),
-                std::to_string(settled.after)});
+                std::to_string(settled.after), std::to_string(settled.presentation_ms)});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
 
@@ -10944,6 +10945,7 @@ namespace silverfish::local_bridge
         if (game_thread && native_host_resume::ordinary_active())
         {
             if (!native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty())) return false;
+            avatar_equipment::advance_local_consumable(nullptr);
             native_session_exit_input::clear_host();
             native_zone::clear_resident_host();
             clear_resident_stock_interactions();
@@ -11095,7 +11097,10 @@ namespace silverfish::local_bridge
                     namespace props = silverfish::native_stock_prop_motion;
                     if (props::guest_rests_pending())
                         props::settle_guest_after_physics(silverfish::native_title_startup::command_world(engine));
-                }, {false, false, STR("SilverfishCoopNative"), STR("Settle placed guest props after physics")});
+                    if (avatar_equipment::local_consumable_pending())
+                        avatar_equipment::advance_local_consumable(native_host_resume::ordinary_active() ?
+                            silverfish::native_title_startup::command_world(engine) : nullptr);
+                }, {false, false, STR("SilverfishCoopNative"), STR("Settle props and local item presentation after physics")});
     }
 
     void uninstall_native_dispatch()

@@ -7,6 +7,7 @@ import os
 import time
 import traceback
 import uuid
+from unittest.mock import patch
 
 from tools.silverfish import native_guest_drop, native_loot, native_resident_inventory_drop, native_stock_door, native_world_loot, runtime
 from tools.silverfish import native_guest_drop_record as drop_record
@@ -618,8 +619,22 @@ async def claim_recovered_streamed_drop(shared, controller, engine, worker, iden
     replacement = await wait_for(restored, "the same streamed reward restored in the persistent level", timeout=20)
     target = f"{identity['visit']}@{drop['drop_id']}"
     operation = uuid.uuid4().hex
-    result = await worker.resident_drops.perform(worker, engine.bridge, "host",
-                                                  native_resident_inventory_drop.CLAIM, target, operation)
+    native_command = engine.bridge.command
+    submissions = 0
+
+    async def overlap_reconciliation(command, *args, **kwargs):
+        nonlocal submissions
+        if (command == native_resident_inventory_drop.COMMAND and args[:2] == ("claim", "host")
+                and args[3] == drop["drop_id"] and args[6] == operation):
+            submissions += 1
+            if submissions == 1:
+                await worker.resident_drops.reconcile(worker, engine.bridge)
+        return await native_command(command, *args, **kwargs)
+
+    with patch.object(engine.bridge, "command", overlap_reconciliation):
+        result = await worker.resident_drops.perform(worker, engine.bridge, "host",
+                                                      native_resident_inventory_drop.CLAIM, target, operation)
+    assert submissions == 1, submissions
     assert result[native_guest_drop.RESULT]["inventory_guid"] == drop["guid"], result
     assert await worker.resident_drops.perform(worker, engine.bridge, "host", native_resident_inventory_drop.CLAIM,
                                                target, operation) == result
@@ -628,7 +643,7 @@ async def claim_recovered_streamed_drop(shared, controller, engine, worker, iden
     runtime.write_json(shared / "b-streamed-drop-claimed.json", {**identity, **drop, "restored": replacement})
     await message(shared / "a-streamed-drop-retired.json",
                   lambda row: same_visit(row, identity) and row.get("id") == drop["id"], timeout=12)
-    return {**drop, "restored": replacement, "replayed_claim": True}
+    return {**drop, "restored": replacement, "replayed_claim": True, "claim_submissions": submissions}
 
 
 class StreamedPlacedCrateFixture:

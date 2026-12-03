@@ -1,6 +1,7 @@
 #include "dream_travel.hpp"
 
 #include "host_resume.hpp"
+#include "resident_avatar_equipment.hpp"
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "stock_rest.hpp"
@@ -51,12 +52,14 @@ namespace
         Tarot{STR("Tarot_BlackStag"), "Tarot_BlackStag", 4},
         Tarot{STR("Tarot_Rook"), "Tarot_Rook", 1},
     };
-    struct Use { int duration, reputation; };
+    struct Use { int duration, reputation; std::string_view item_class; };
 
     std::optional<Use> item(std::string_view kind)
     {
-        if (kind == "stardust") return Use{90, 10};
-        if (kind == "fruiting-stardust") return Use{180, 20};
+        if (kind == "stardust")
+            return Use{90, 10, "/Game/Classes/Items/Artifacts/Art_DreamDust.Art_DreamDust_C"};
+        if (kind == "fruiting-stardust")
+            return Use{180, 20, "/Game/Classes/Items/Artifacts/Art_FruitingDreamDust.Art_FruitingDreamDust_C"};
         return {};
     }
 
@@ -301,7 +304,7 @@ std::optional<dream::Route> dream::inspect(const native_host_resume::OrdinaryObs
 }
 
 dream::Effects dream::apply(const native_host_resume::OrdinaryObservation& host, std::string_view operation,
-    std::string_view kind, std::string_view destination, std::string_view selected_tarot)
+    std::string_view kind, std::string_view destination, std::string_view selected_tarot, bool present)
 {
     const auto seat = qualified(host);
     const auto use = item(kind);
@@ -312,7 +315,9 @@ dream::Effects dream::apply(const native_host_resume::OrdinaryObservation& host,
     {
         if (receipt->operation != operation || receipt->kind != kind || receipt->destination != destination ||
             receipt->tarot != selected_tarot) return {"native_dream_effect_operation_changed"};
-        return receipt->result;
+        auto result = receipt->result;
+        if (!present) result.presentation_ms = 0;
+        return result;
     }
 
     std::string_view diagnostic;
@@ -347,5 +352,8 @@ dream::Effects dream::apply(const native_host_resume::OrdinaryObservation& host,
     calls.notify(*seat);
     if (!current(*seat) || calls.reputation(seat->instance) != after || !current(*seat)) return uncertain;
     receipt->result = {"applied", before, after};
+    if (present)
+        receipt->result.presentation_ms = silverfish::resident_avatar_equipment::present_local_consumable(
+            seat->world, seat->pawn, host.map, use->item_class);
     return receipt->result;
 }
