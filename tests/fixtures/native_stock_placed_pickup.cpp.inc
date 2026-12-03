@@ -2,6 +2,8 @@
 #include "authored_pickup.hpp"
 #include "guest_drop_projection.hpp"
 #include "interaction_input.hpp"
+#include "stock_quest_journal.hpp"
+#include "zone_exit.hpp"
 #include <tuple>
 #include <Unreal/UObjectHashTables.hpp>
 
@@ -455,6 +457,148 @@ namespace
         return result;
     }
 
+#if defined(SILVERFISH_PRIVATE_STOCK_DOOR) && defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+    constexpr std::string_view quest_pickup_actor =
+        "/Game/Classes/Maps/Maps_SafeZones/CoopQuestSublevel.Shop_Smuggler_P:PersistentLevel.Case_HandOff_01_C_1";
+    constexpr auto quest_pickup_class = STR("/Game/Classes/Items/Key_Items/Case_HandOff_01.Case_HandOff_01_C");
+    DockDoorStream quest_pickup_stream;
+    std::size_t quest_pickup_approach{};
+    bool quest_pickup_journal_created{};
+
+    bool prepare_quest_pickup_journal(U::UObject* save, U::UObject* actor, const U::FName& quest)
+    {
+        auto* table = find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
+        TurninMap active;
+        auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
+        auto* schema = row ? row->GetStruct().Get() : nullptr;
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+        auto* items = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+        auto* item = items ? U::CastField<U::FClassProperty>(items->GetInner()) : nullptr;
+        auto* bandage = find<U::UClass>(fixture_bandage_class);
+        const auto* definition = table && schema && table->GetRowStruct().Get() == schema
+            ? table->FindRowUnchecked(quest) : nullptr;
+        if (!definition || !step || !final || !item || !bandage || active.row(quest)) return false;
+        auto* entry = active.add(quest, row);
+        if (!entry) return false;
+        row->CopyCompleteValue(entry, definition);
+        U::FScriptArrayHelper objectives(items, items->ContainerPtrToValuePtr<void>(entry));
+        const bool authored = objectives.Num() == 1 && item->GetObjectPropertyValue(objectives.GetRawPtr()) == actor->GetClassPrivate();
+        if (authored)
+        {
+            item->SetObjectPropertyValue(objectives.GetRawPtr(objectives.AddValues(1)), bandage);
+            final->SetPropertyValueInContainer(entry, 3);
+            step->SetPropertyValueInContainer(entry, 3);
+            namespace journal = silverfish::native_stock_quest_journal;
+            if (journal::active_item_objective(save, quest, bandage) &&
+                journal::active_item_objective(save, quest, actor->GetClassPrivate())) return true;
+        }
+        (void)active.remove(quest, row);
+        return false;
+    }
+
+    std::string stock_quest_pickup_fixture(const Seat& seat, const ZoneFixtureRequest& request, bool host)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        auto* save = object_field(pawn, STR("Save"));
+        const std::string_view argument = request.pawn;
+        const auto split = argument.find('|');
+        const auto verb = argument.substr(0, split);
+        const auto owner = split == argument.npos ? std::string_view{} : argument.substr(split + 1);
+        const U::FName quest{STR("Clct_HandOff_01"), U::FNAME_Find};
+        if (verb == "quest-load")
+        {
+            if (quest_pickup_stream.current(seat)) return "stock_placed_fixture_quest_already_loaded";
+            auto* stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Smuggler_P"),
+                STR("CoopQuestSublevel"), {host ? 67000. : 69000., 65000., 2000.});
+            if (!stream) return "stock_placed_fixture_quest_load_unavailable";
+            quest_pickup_stream = {seat.world, seat.driver, U::FWeakObjectPtr{stream}};
+            quest_pickup_approach = 0;
+            quest_pickup_journal_created = false;
+            return "stock-placed-quest-load";
+        }
+        if (!quest_pickup_stream.current(seat)) return "stock_placed_fixture_quest_stream_scope";
+        auto* stream = quest_pickup_stream.stream.Get();
+        const auto state = live(stream) ? read_dock_door_stream(stream) : std::nullopt;
+        if (!state) return "stock_placed_fixture_quest_stream_state";
+        if (verb == "quest-hide" || verb == "quest-show" || verb == "quest-unload" || verb == "quest-reload")
+        {
+            const bool show = verb == "quest-show" || verb == "quest-reload";
+            stream_fields::Call visible{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            stream_fields::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
+            if (!visible.set_bool(STR("bInShouldBeVisible"), 0, show) ||
+                !loaded.set_bool(STR("bInShouldBeLoaded"), 0, show)) return "stock_placed_fixture_quest_stream_setter";
+            if (verb == "quest-reload") loaded.invoke(stream);
+            visible.invoke(stream);
+            if (verb == "quest-unload") loaded.invoke(stream);
+            return "stock-placed-" + std::string{verb};
+        }
+        if (verb == "quest-unloaded")
+            return !state->loaded && !state->visible && !state->level ?
+                "stock-placed-quest-unloaded" : "stock_placed_waiting_quest_unload";
+        if (verb == "quest-hidden")
+            return state->loaded && !state->visible ?
+                "stock-placed-quest-hidden" : "stock_placed_waiting_quest_hide";
+        if (verb == "quest-cleanup" && host)
+        {
+            if (!quest_pickup_journal_created) return "stock-placed-quest-cleanup";
+            TurninMap active;
+            auto* row = active.bind<U::FStructProperty>(save, STR("ActiveQuests"));
+            if (!row || (active.row(quest) && !active.remove(quest, row))) return "stock_placed_fixture_quest_cleanup";
+            quest_pickup_journal_created = false;
+            return "stock-placed-quest-cleanup";
+        }
+        auto* actor = silverfish::native_zone::find_streamed_level_actor(world, quest_pickup_actor);
+        if (!actor || !state->visible) return "stock_placed_waiting_quest_actor";
+        auto* id = field<U::FNameProperty>(actor, STR("Quest_ID"));
+        auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
+        if (!exact(actor, quest_pickup_class) || actor->GetLevel() != state->level || !id || quest.IsNone() ||
+            id->GetPropertyValueInContainer(actor) != quest || !mode) return "stock_placed_fixture_quest_identity";
+        if (verb == "quest-author" || (host && verb == "quest-activate"))
+        {
+            mode->SetPropertyValueInContainer(actor, 2);
+            if (verb == "quest-author") return "stock-placed-quest-author";
+            if (!prepare_quest_pickup_journal(save, actor, quest)) return "stock_placed_fixture_quest_journal";
+            quest_pickup_journal_created = true;
+            actor->SetActorHiddenInGame(false);
+            actor->SetActorEnableCollision(true);
+            return "stock-placed-quest-activate";
+        }
+        auto* box = object_field(actor, STR("Box"));
+        const auto source = std::string{stock_merchant_map} + "|" + std::string{quest_pickup_actor};
+        const auto class_path = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
+        if (verb == "quest-stage" && host && !owner.empty())
+        {
+            auto* book = stock_placed_actor(world, RC::to_utf8_string(world->GetPathName()) +
+                ":PersistentLevel" + std::string{stock_placed_book});
+            if (!book || !stock_placed_position_board(actor, book->K2_GetActorLocation()))
+                return "stock_placed_fixture_quest_stage";
+            actor->SetActorHiddenInGame(false);
+            actor->SetActorEnableCollision(true);
+            const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            if (!point) return "stock_placed_fixture_quest_box";
+            const ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
+            const auto result = stock_board_approach(seat, approach, actor, *point,
+                "stock-placed-quest-approach", &quest_pickup_approach);
+            return result.starts_with("stock-placed-quest-approach\t") ? "stock-placed-quest-stage" : result;
+        }
+        if (verb == "quest-view" && !host)
+            return stock_placed_view(save, actor, source, class_path);
+        if (verb == "quest-press" && !host)
+        {
+            const auto qualified = placed_pickup::resident_source(world, box);
+            return qualified && qualified->source == source && qualified->class_path == class_path
+                ? stock_placed_press(seat, *qualified) : "stock_placed_waiting_quest_source";
+        }
+        if (verb != "quest-observe") return "stock_placed_fixture_quest_argument";
+        const auto at = actor->K2_GetActorLocation();
+        return std::format("stock-placed-quest-observed\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}",
+            bool_field(actor, STR("bHidden"), true), actor->GetActorEnableCollision(),
+            mode->GetPropertyValueInContainer(actor), at.X(), at.Y(), at.Z());
+    }
+#endif
+
     std::string stock_placed_pickup_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -467,6 +611,10 @@ namespace
             return "stock_placed_fixture_scope_unavailable";
 
         const auto argument = std::string_view{request.pawn};
+#if defined(SILVERFISH_PRIVATE_STOCK_DOOR) && defined(SILVERFISH_PRIVATE_STOCK_CRATE)
+        if (request.action == 113 && argument.starts_with("quest-"))
+            return stock_quest_pickup_fixture(seat, request, host);
+#endif
         const auto divider = argument.find('|');
         const auto first = argument.substr(0, divider);
         const auto second = divider == argument.npos ? std::string_view{} : argument.substr(divider + 1);

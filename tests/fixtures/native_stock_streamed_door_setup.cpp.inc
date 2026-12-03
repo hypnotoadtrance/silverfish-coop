@@ -42,7 +42,8 @@ namespace
         }
     };
 
-    U::UObject* load_proof_level(U::UObject* world, const U::TCHAR* package_name, const U::TCHAR* instance_name)
+    U::UObject* load_proof_level(U::UObject* world, const U::TCHAR* package_name, const U::TCHAR* instance_name,
+        FixtureVector location = {50000., 50000., 8000.})
     {
         auto* api = find<U::UObject>(STR("/Script/Engine.Default__LevelStreamingDynamic"));
         // Exact Steam UE 5.4 native signature from the stock reflection dump.
@@ -64,7 +65,7 @@ namespace
         *package->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{package_name};
         *instance->ContainerPtrToValuePtr<U::FString>(call.data.data()) = U::FString{instance_name};
         call.copy_at(0, world);
-        call.copy_at(0x18, FixtureVector{50000., 50000., 8000.});
+        call.copy_at(0x18, location);
         call.copy_at(0x30, FixtureVector{});
         call.invoke(api);
         auto* stream = call.output(0x70);

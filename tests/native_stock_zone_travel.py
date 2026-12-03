@@ -6766,10 +6766,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
-        from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup
+        from ._native_stock_placed_pickup_proof_fixture import prove_guest_placed_pickup, prove_guest_streamed_quest
 
         await run_optional(shared, identity, "a", prove_guest_placed_pickup(shared, fixture, client, identity),
                            name="placed-pickup", area=OBSERVATORY, timeout=72)
+        await run_optional(shared, identity, "a", prove_guest_streamed_quest(shared, fixture, client, identity),
+                           name="streamed-quest", area=OBSERVATORY, timeout=110)
     if os.environ.get(STOCK_INVENTORY_DROP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_inventory_drop_proof_fixture import prove_guest_inventory_drop
@@ -7699,11 +7701,14 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="perdition-interlock", area=OBSERVATORY, timeout=90)
     if os.environ.get(STOCK_PLACED_PICKUP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
-        from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup
+        from ._native_stock_placed_pickup_proof_fixture import prove_host_placed_pickup, prove_host_streamed_quest
 
         await run_optional(shared, guest, "b",
                            prove_host_placed_pickup(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                            name="placed-pickup", area=OBSERVATORY, timeout=72)
+        await run_optional(shared, guest, "b",
+                           prove_host_streamed_quest(shared, fixture, engine, host, guest, checkpoint),
+                           name="streamed-quest", area=OBSERVATORY, timeout=110)
     if os.environ.get(STOCK_INVENTORY_DROP_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
         from ._native_stock_inventory_drop_proof_fixture import prove_host_inventory_drop

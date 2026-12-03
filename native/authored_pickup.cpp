@@ -4465,11 +4465,22 @@ namespace silverfish::native_authored_pickup
             : silverfish::native_zone::find_level_actor(world, path);
         if (!live(item))
         {
-            // A guest clear can race the level unloading. A replacement starts without a projection.
-            const auto known = state.sources.find(source);
-            if (!host && !pose && (known == state.sources.end() ||
-                (!live(known->second.actor.Get()) && known->second.class_path == class_path &&
-                    known->second.quest == quest))) return "cleared";
+            if (!host && !pose)
+            {
+                const auto known = state.sources.find(source);
+                if (known == state.sources.end()) return "cleared";
+                auto& entry = known->second;
+                if (entry.class_path != class_path || entry.quest != quest)
+                    return "native_quest_placement_identity_unqualified";
+                // A streamed actor can remain alive after its level unloads. End its lease
+                // so a reused instance is hidden and restored when its level returns.
+                auto* previous = U::Cast<U::AActor>(entry.actor.Get());
+                if (!live(previous) || (source.contains('|') && !silverfish::native_zone::loaded_actor_level(previous, world)))
+                {
+                    entry.expires = {};
+                    return "cleared";
+                }
+            }
             return "native_quest_placement_actor_pending";
         }
         if (RC::to_utf8_string(item->GetPathName()) != path ||

@@ -1,6 +1,7 @@
 """Exercise placed pickup through stock F and the stock Nearby panel in one native pair."""
 
 import asyncio
+import math
 
 from tools.silverfish import native_loose_pickup, native_resident_placed_pickup, runtime
 from tools.silverfish.native_gold import valid_guid
@@ -65,9 +66,9 @@ async def _action(fixture, action, argument, tag, columns, *, timeout=9, approac
         await asyncio.sleep(.075)
 
 
-async def _view(fixture, source, class_path, pawn="local"):
+async def _view(fixture, source, class_path, pawn="local", *, argument=None):
     observed, observed_class, visible, items = await _action(
-        fixture, 113, f"{source}|{pawn}", "stock-placed-view", 5,
+        fixture, 113, argument or f"{source}|{pawn}", "stock-placed-view", 5,
     )
     assert (observed, observed_class) == (source, class_path) and visible in {"0", "1"}, (
         observed, observed_class, visible,
@@ -80,6 +81,150 @@ async def _view(fixture, source, class_path, pawn="local"):
             assert valid_guid(guid) and guid not in rows and str(units) == amount, items
             rows[guid] = units
     return {"visible": visible == "1", "items": rows}
+
+
+QUEST_SOURCE = (f"{OBSERVATORY}|/Game/Classes/Maps/Maps_SafeZones/"
+                "CoopQuestSublevel.Shop_Smuggler_P:PersistentLevel.Case_HandOff_01_C_1")
+QUEST_CLASS = "/Game/Classes/Items/Key_Items/Case_HandOff_01.Case_HandOff_01_C"
+
+
+async def _quest_action(fixture, verb, owner=None):
+    return await _action(fixture, 113, f"quest-{verb}" + (f"|{owner}" if owner else ""),
+                         f"stock-placed-quest-{verb}", 1, timeout=12)
+
+
+async def _quest_position(fixture, *, target=None, hidden=None):
+    deadline = asyncio.get_running_loop().time() + 12
+    while True:
+        hidden_flag, collision, mode, *axes = await _action(
+            fixture, 113, "quest-observe", "stock-placed-quest-observed", 7,
+        )
+        position = list(map(float, axes))
+        matches_pose = target is None or math.dist(position, target) < .05
+        matches_state = hidden is None or (hidden_flag, collision) == (
+            ("true", "false") if hidden else ("false", "true")
+        )
+        if matches_pose and matches_state and (hidden is None or mode == "2"):
+            return position
+        assert asyncio.get_running_loop().time() < deadline, (position, target, hidden_flag, collision, mode)
+        await asyncio.sleep(.12)
+
+
+async def prove_host_streamed_quest(shared, fixture, engine, host, identity, checkpoint):
+    revision = checkpoint(engine)["revision"]
+    files = fingerprint(engine.profile, engine.session_directory)
+    await _quest_action(fixture, "load")
+    try:
+        await _quest_position(fixture)
+        await _read(shared, "a-quest-ready", identity, timeout=20)
+        await _quest_action(fixture, "activate")
+
+        def census():
+            return host.last_game.get(native_loose_pickup.QUEST_SOURCES)
+
+        def row():
+            return (census() or {}).get(QUEST_SOURCE)
+
+        placed = await wait_for(row, "the two-objective stage-three quest pickup", timeout=14)
+        assert (placed["quest"], placed["class_path"]) == ("Clct_HandOff_01", QUEST_CLASS), placed
+        _write(shared, "b-quest-projected", identity, position=placed["transform"]["position"])
+        await _read(shared, "a-quest-unloaded", identity, timeout=20)
+        await _quest_action(fixture, "hide")
+        await _quest_action(fixture, "hidden")
+        await wait_for(lambda: isinstance(rows := census(), dict) and QUEST_SOURCE not in rows,
+                       "the host census withdrawing the streamed pickup", timeout=12)
+        _write(shared, "b-quest-withdrawn", identity)
+        await _read(shared, "a-quest-cleared", identity, timeout=24)
+        await _quest_action(fixture, "show")
+        await _quest_position(fixture)
+        await _quest_action(fixture, "author")
+        for attempt in range(1, APPROACH_ATTEMPTS + 1):
+            await _quest_action(fixture, "stage", identity["pawn"])
+            position = await _quest_position(fixture, hidden=False)
+            await wait_for(lambda: row() and math.dist(row()["transform"]["position"], position) < .05,
+                           "the host staging the exact briefcase", timeout=12)
+            _write(shared, f"b-quest-stage-{attempt}", identity, position=position)
+            pressed = await _read(shared, f"a-quest-press-{attempt}", identity, timeout=18)
+            if pressed["pressed"]:
+                break
+        else:
+            raise ApproachMiss("No safe approach could reach the streamed stock pickup")
+
+        def receipt():
+            events = [event for event in worker_events(host.control)
+                      if event["event"] == "native_resident_placed_pickup_claimed"
+                      and event.get("actor") == QUEST_SOURCE and event.get("epoch") == identity["visit"]]
+            assert len(events) <= 1, events
+            return events[0] if events else None
+
+        claim = await wait_for(receipt, "the single settled streamed quest pickup", timeout=14)
+        assert (claim["owner"], claim["mode"], claim["status"], claim["quest"], claim["class_path"]) == (
+            identity["character"], 2, "claimed", "Clct_HandOff_01", QUEST_CLASS,
+        ), claim
+        await _quest_position(fixture, hidden=True)
+        _write(shared, "b-quest-claimed", identity, guid=claim["guid"])
+        guest = await _read(shared, "a-quest-verified", identity, timeout=18)
+        assert guest["guid"] == claim["guid"] and receipt() == claim
+    finally:
+        await _quest_action(fixture, "cleanup")
+        await _quest_action(fixture, "unload")
+    assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == files
+    _write(shared, "b-stock-streamed-quest-proof", identity, verified=True, guid=claim["guid"], attempts=attempt)
+
+
+async def prove_guest_streamed_quest(shared, fixture, client, identity):
+    files = fingerprint(client.bridge.process.profile)
+    await _quest_action(fixture, "load")
+    try:
+        baseline = await _quest_position(fixture)
+        await _quest_action(fixture, "author")
+        _write(shared, "a-quest-ready", identity)
+        placed = await _read(shared, "b-quest-projected", identity, timeout=20)
+        assert math.dist(baseline, placed["position"]) > 100, (baseline, placed)
+        await _quest_position(fixture, target=placed["position"], hidden=False)
+        view = client.resident_placed_pickup_view
+        assert QUEST_SOURCE in view._quest_placements
+        await _quest_action(fixture, "unload")
+        await _quest_action(fixture, "unloaded")
+        _write(shared, "a-quest-unloaded", identity)
+        await _read(shared, "b-quest-withdrawn", identity, timeout=18)
+        await wait_for(lambda: QUEST_SOURCE not in view._quest_placements,
+                       "the acknowledged clear after the guest level unloaded", timeout=12)
+        await _quest_action(fixture, "reload")
+        await _quest_position(fixture)
+        await _quest_action(fixture, "author")
+        reloaded = await _quest_position(fixture, hidden=True)
+        assert math.dist(reloaded, placed["position"]) > 100, (reloaded, placed)
+        before = await _view(fixture, QUEST_SOURCE, QUEST_CLASS, argument="quest-view")
+        _write(shared, "a-quest-cleared", identity)
+
+        for attempt in range(1, APPROACH_ATTEMPTS + 1):
+            staged = await _read(shared, f"b-quest-stage-{attempt}", identity)
+            await _quest_position(fixture, target=staged["position"], hidden=False)
+            try:
+                pressed = await _action(fixture, 113, "quest-press", "stock-placed-fired", 3,
+                                        timeout=2.5, approach_misses=APPROACH_MISS[111])
+                assert pressed == [QUEST_SOURCE, QUEST_CLASS], pressed
+            except ApproachMiss:
+                _write(shared, f"a-quest-press-{attempt}", identity, pressed=False)
+                continue
+            _write(shared, f"a-quest-press-{attempt}", identity, pressed=True)
+            break
+        else:
+            raise ApproachMiss("The guest never reached the stock streamed pickup input")
+        claim = await _read(shared, "b-quest-claimed", identity, timeout=20)
+        guid = claim["guid"]
+        await wait_for(lambda: any(row["event"] == "native_pickup_inventory_applied" and row.get("guid") == guid
+                                   for row in worker_events(client.control)),
+                       "the quest pickup entering the guest's stock backpack", timeout=12)
+        await _quest_position(fixture, hidden=True)
+        after = await _view(fixture, QUEST_SOURCE, QUEST_CLASS, argument="quest-view")
+        assert not after["visible"] and _delta(before["items"], after["items"], guid, "claimed")["after"] == 1
+        assert _current_guest(client, identity) and fingerprint(client.bridge.process.profile) == files
+        _write(shared, "a-quest-verified", identity, guid=guid)
+    finally:
+        await _quest_action(fixture, "unload")
+    _write(shared, "a-stock-streamed-quest-proof", identity, verified=True, guid=guid, cleared_unloaded=True)
 
 
 async def _retired(fixture, source, class_path, pawn="local", *, settlement=None):
