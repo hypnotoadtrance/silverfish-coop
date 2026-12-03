@@ -712,7 +712,7 @@ class ClientSnapshots:
         """Borrow an acknowledged section for projection without editing the baseline."""
         return self._confirmed.gameplay.get(section) if self._confirmed else fallback
 
-    def read(self, reply: dict) -> dict:
+    def read(self, reply: dict, *, projection_only=()) -> dict:
         revision = reply.get(REVISION)
         scope = _scope(reply)
         if DELTA in reply:
@@ -730,7 +730,10 @@ class ClientSnapshots:
             self._confirmed = _Snapshot(revision, scope, gameplay)
             self.base = revision
             self._read_capabilities(reply, delta=DELTA in reply)
-            # Local optimistic actions can edit the displayed view before the next snapshot.
+            # Local optimistic actions can edit the displayed view. Projection-only
+            # sections stay in the confirmed snapshot and are read via read_only_section.
+            if projection_only:
+                gameplay = {key: value for key, value in gameplay.items() if key not in projection_only}
             displayed = _copy_frame(gameplay)
             # Keep the acknowledged baseline intact when a reply advances only the sample.
             if HEALTH_SEQUENCE in reply:

@@ -943,20 +943,23 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
                 "zone_epoch": EPOCH, "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False,
                 "gameplay": {pickup.FRAME: item_frame, "players": {"sequence": sequence}},
             }, field_updates=gameplay_snapshot.PLACED_PICKUP_LEVEL if snapshots.base else False)
-            return snapshots.read(link._decode_response(link._encode_response(reply, snapshot=True))["result"])
+            decoded = link._decode_response(link._encode_response(reply, snapshot=True))["result"]
+            return snapshots.read(decoded, projection_only=(pickup.FRAME,))
 
         displayed = receive(1)
         first = snapshots.read_only_section(pickup.FRAME)
-        self.assertIsNot(first, displayed[pickup.FRAME])
+        self.assertEqual(first["items"], {SOURCE: CLASS})
+        self.assertNotIn(pickup.FRAME, displayed)
         with patch.object(pickup, "source_map", wraps=pickup.source_map) as validate:
             await view.project(client, first)
             first_count = validate.call_count
             self.assertGreater(first_count, 0)
-            displayed[pickup.FRAME]["items"].clear()
+            displayed["players"]["sequence"] = -1
             for sequence in range(2, 10):
                 displayed = receive(sequence)
                 self.assertIs(snapshots.read_only_section(pickup.FRAME), first)
-                self.assertEqual(displayed[pickup.FRAME]["items"], {SOURCE: CLASS})
+                self.assertNotIn(pickup.FRAME, displayed)
+                self.assertEqual(displayed["players"]["sequence"], sequence)
                 await view.project(client, snapshots.read_only_section(pickup.FRAME))
             self.assertEqual(validate.call_count, first_count)
             self.assertEqual(bridge.command.await_count, 1)
@@ -973,6 +976,9 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             client.last_game["save_scope"] = NEXT_EPOCH
             await view.project(client, second)
             self.assertEqual(bridge.command.await_count, 4)
+
+            snapshots.clear()
+            self.assertIsNone(snapshots.read_only_section(pickup.FRAME))
 
     async def test_unavailable_source_is_retried_without_blocking_other_confirmed_items(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)

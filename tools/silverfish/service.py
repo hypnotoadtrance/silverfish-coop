@@ -8803,7 +8803,8 @@ class Client:
                     return
                 self.snapshot_request = None
                 if reply.get("ok"):
-                    gameplay = self.gameplay_snapshots.read(reply)
+                    gameplay = self.gameplay_snapshots.read(
+                        reply, projection_only=(native_resident_placed_pickup.FRAME,))
                     self.stock_door_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
                     self.stock_switch_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
                     visit = self.host_session, reply["zone_epoch"], reply["zone"]

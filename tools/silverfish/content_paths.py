@@ -1,5 +1,6 @@
 """Validate cooked Blueprint identities carried by the shared item paths."""
 
+from functools import lru_cache
 import re
 
 from .native_map_preflight import valid_campaign_package
@@ -22,6 +23,12 @@ def actor_package(path: object) -> str | None:
 def actor_source_map(source: object) -> str | None:
     if not isinstance(source, str) or len(source) > 568:
         return None
+    return _actor_source_map(str.__str__(source))
+
+
+@lru_cache(maxsize=2048)
+def _actor_source_map(source: str) -> str | None:
+    # An authored source stores its map in the string, including streamed sources.
     parent, separator, path = source.partition("|")
     if not separator:
         path = parent
