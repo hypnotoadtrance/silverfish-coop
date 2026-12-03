@@ -5940,6 +5940,47 @@ async def prove_host_map_package(shared, engine, host, identity, character, chec
     })
 
 
+async def rejoin_unlisted_map(client, arrived):
+    from ._native_selectable_recovery_fixture import drop_guest_datagrams
+
+    transport = client.transport
+    original_link = transport._protocol
+    original_runtime = transport.runtime_id
+    endpoint = client.invite["host"], client.invite["port"]
+    command = client.bridge.command
+    probe = {"attempts": 0}
+
+    async def delayed_lookup(*args, **kwargs):
+        if args != ("native-map-package", UNLISTED_MAP, "register"):
+            return await command(*args, **kwargs)
+        probe["attempts"] += 1
+        if probe["attempts"] == 1:
+            return {"ack": {"message": "map-package:unavailable"}}
+        reply = await command(*args, **kwargs)
+        probe["verdict"] = reply["ack"]["message"]
+        return reply
+
+    with patch.object(client.bridge, "command", side_effect=delayed_lookup):
+        with drop_guest_datagrams(transport, endpoint) as dropped:
+            await wait_for(lambda: original_link.terminated and not transport.connected,
+                           "the existing guest link to time out in the unlisted map", timeout=24)
+            # A fresh guest has never verified this map. Keep the real visit and
+            # character while exercising that part of initial admission again.
+            client.allowed_maps -= {UNLISTED_MAP}
+        released = time.monotonic()
+
+        def resumed():
+            if (transport._protocol is not original_link and transport.game_access and client.gameplay_seen > released
+                    and probe.get("verdict") == "map-package:world"):
+                return arrived()
+            return None
+
+        frame = await wait_for(resumed, "unlisted-map admission after the registry lookup became available", timeout=24)
+    assert dropped["send"] > 0 and transport.runtime_id == original_runtime
+    assert probe["attempts"] >= 2 and UNLISTED_MAP in client.allowed_maps
+    return frame, {**probe, "same_runtime": True}
+
+
 async def prove_guest_unlisted_roundtrip(shared, fixture, client, identity, name, role_frame):
     assert identity["map"] == OBSERVATORY
     before = await local_inventory(fixture, name)
@@ -5973,10 +6014,14 @@ async def prove_guest_unlisted_roundtrip(shared, fixture, client, identity, name
             return frame
 
         frame = await wait_for(arrived, f"the reconnected guest in {destination}", timeout=20)
+        reconnect = {}
+        if index == 1:
+            frame, probe = await rejoin_unlisted_map(client, arrived)
+            reconnect["map_reconnect"] = probe
         assert await local_inventory(fixture, name) == before
         identity = {**source, "map": destination, "visit": notice["visit"], "pawn": frame["pawns"]["local"]["name"],
                     "sequence": role_frame(frame, "guest", client.bridge, area=destination)}
-        runtime.write_json(shared / f"a-unlisted-travel-{index}.json", {**identity, "verified": True})
+        runtime.write_json(shared / f"a-unlisted-travel-{index}.json", {**identity, **reconnect, "verified": True})
     return identity
 
 
@@ -6056,9 +6101,10 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
         if index == 1:
             notice["host_package_retry"] = host_probe
         runtime.write_json(shared / f"b-unlisted-travel-{index}.json", notice)
-        sighting = await message(shared / f"a-unlisted-travel-{index}.json", lambda row: quick_slot_match(notice, row), timeout=24)
+        sighting = await message(shared / f"a-unlisted-travel-{index}.json", lambda row: quick_slot_match(notice, row), timeout=60)
         assert sighting["verified"] and sighting["scope"] == ready["scope"] and sighting["pid"] == ready["pid"]
         await wait_for(bound, "the same character's detached save in the destination", timeout=12)
+        assert checkpoint(engine)["revision"] == current["revision"]
     return bound()
 
 
