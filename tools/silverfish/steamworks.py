@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import sys
 from threading import get_ident
+from time import perf_counter_ns
 
 
 APP_ID = 2941710
@@ -423,7 +424,10 @@ class Steamworks:
 
     @contextmanager
     def measure_receive_queue(self):
-        counters = {"sdk_receive_messages": 0, "sdk_receive_bytes": 0}
+        counters = {
+            "sdk_receive_messages": 0, "sdk_receive_bytes": 0,
+            "sdk_receive_polls": 0, "sdk_receive_empty_polls": 0, "sdk_receive_poll_elapsed_ns": 0,
+        }
         if self._local_network_time is not None:
             counters.update({
                 "sdk_receive_queue_samples": 0, "sdk_receive_queue_total_us": 0,
@@ -440,11 +444,16 @@ class Steamworks:
         """Return the copied datagrams and whether the SDK filled its receive batch."""
         self._require_open()
         batch = _MessageBatch()
+        counters = self._receive_queue
+        started = perf_counter_ns() if counters is not None else 0
         count = self._receive(self._messages, _COOP_CHANNEL, batch, _MAX_DATAGRAMS)
+        if counters is not None:
+            counters["sdk_receive_poll_elapsed_ns"] += perf_counter_ns() - started
+            counters["sdk_receive_polls"] += 1
+            counters["sdk_receive_empty_polls"] += count == 0
         if not 0 < count <= _MAX_DATAGRAMS:
             return [], False
         try:
-            counters = self._receive_queue
             observed = (self._local_network_time(self._net_utils)
                         if counters is not None and self._local_network_time is not None else None)
             received = []

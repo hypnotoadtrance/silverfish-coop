@@ -1,7 +1,7 @@
 import ctypes as C
 import struct
 import unittest
-from unittest.mock import ANY, Mock
+from unittest.mock import ANY, Mock, patch
 
 from tools.silverfish import steamworks
 
@@ -175,15 +175,21 @@ class SteamworksTests(unittest.TestCase):
             return capacity
 
         dll.SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel.side_effect = receive
-        self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
+        with patch.object(steamworks, "perf_counter_ns") as poll_clock:
+            self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
+        poll_clock.assert_not_called()
         self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, steamworks._MAX_DATAGRAMS)
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.assert_not_called()
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.return_value = 100_000
         sdk_bytes = 7 + len(oversized) * (steamworks.MAX_DATAGRAM + 1)
-        with api.measure_receive_queue() as counters:
+        with (api.measure_receive_queue() as counters,
+              patch.object(steamworks, "perf_counter_ns", side_effect=(1000, 1600, 2000, 2300))):
             self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
+            with patch.object(api, "_receive", return_value=0):
+                self.assertEqual(api.receive_datagrams(), ([], False))
             self.assertEqual(counters, {"sdk_receive_messages": steamworks._MAX_DATAGRAMS,
-                                        "sdk_receive_bytes": sdk_bytes,
+                                        "sdk_receive_bytes": sdk_bytes, "sdk_receive_polls": 2,
+                                        "sdk_receive_empty_polls": 1, "sdk_receive_poll_elapsed_ns": 900,
                                         "sdk_receive_queue_samples": 1, "sdk_receive_queue_total_us": 7900,
                                         "sdk_receive_queue_over_5ms": 1, "sdk_receive_queue_over_10ms": 0,
                                         "sdk_receive_queue_over_20ms": 0})
@@ -192,10 +198,12 @@ class SteamworksTests(unittest.TestCase):
         self.assertEqual(dll.SteamAPI_SteamNetworkingMessage_t_Release.call_count, 2 * steamworks._MAX_DATAGRAMS)
 
         api._local_network_time = None
-        with api.measure_receive_queue() as counters:
+        with (api.measure_receive_queue() as counters,
+              patch.object(steamworks, "perf_counter_ns", side_effect=(3000, 3400))):
             self.assertEqual(api.receive_datagrams(), ([(peer, b"abc\x00def")], True))
             self.assertEqual(counters, {"sdk_receive_messages": steamworks._MAX_DATAGRAMS,
-                                        "sdk_receive_bytes": sdk_bytes})
+                                        "sdk_receive_bytes": sdk_bytes, "sdk_receive_polls": 1,
+                                        "sdk_receive_empty_polls": 0, "sdk_receive_poll_elapsed_ns": 400})
         dll.SteamAPI_ISteamNetworkingUtils_GetLocalTimestamp.assert_called_once_with(api._net_utils)
 
     def test_presence_cleanup_does_not_modify_another_connect_key(self):
