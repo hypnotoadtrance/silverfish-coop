@@ -108,7 +108,10 @@ namespace
 
     bool zone_fixture_enabled()
     {
-        static const bool permitted = pause_fixture_enabled() &&
+        static const bool profile_only = enabled(L"SILVERFISH_COOP_HEADLESS") &&
+            enabled(L"SILVERFISH_COOP_TITLE_FIXTURES") && enabled(L"SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE") &&
+            enabled(L"SILVERFISH_COOP_NATIVE_CROSSROADS_TRANSPORT_PROOF");
+        static const bool permitted = (pause_fixture_enabled() || profile_only) &&
             enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF");
         return permitted;
     }
@@ -2581,10 +2584,13 @@ namespace
 
     std::string start_crossroads_frame_fixture(const Seat& seat, const Lease& lease, const ZoneFixtureRequest& request)
     {
+        constexpr std::string_view depot{"/Game/Classes/Maps/Maps_OverWorld/RailYard_P"};
+        const bool depot_walk = request.pawn == "depot-walk";
+        const auto expected_map = depot_walk ? depot : stock_overlaps[1].map;
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
-        if (!world || session::world_package(world) != stock_overlaps[1].map)
+        if (!world || session::world_package(world) != expected_map)
             return "stock_crossroads_frame_sample_wrong_world";
-        bool walk = request.pawn == "walk";
+        bool walk = depot_walk || request.pawn == "walk";
         using TickMode = silverfish::local_bridge::IsolatedTickMode;
         auto mode = TickMode::frame;
         if (request.pawn == "blueprint") mode = TickMode::script_dispatch;
@@ -2992,7 +2998,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= ((action >= 134 && action <= 136) || (action >= 184 && action <= 186)) &&
         stock_scripted_travel_fixture_enabled();
 #endif
-    if (!zone_fixture_enabled() || !action_enabled || !installed.load(std::memory_order_acquire) || !token ||
+    if (!zone_fixture_enabled() || !action_enabled || (!pause_fixture_enabled() && (action < 152 || action > 153)) ||
+        !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) || !pawn ||
         strnlen_s(pawn, 513) > 512)
         return 0;
