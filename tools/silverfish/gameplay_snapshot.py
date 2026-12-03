@@ -26,6 +26,16 @@ try:
 except ImportError:
     _native_roster_members = None
 
+try:
+    from _silverfish_snapshot_compare_v1 import restore_roster as _native_restore_roster
+except ImportError:
+    _native_restore_roster = None
+
+try:
+    from _silverfish_snapshot_compare_v1 import roster_delta as _native_roster_delta
+except ImportError:
+    _native_roster_delta = None
+
 
 BASE = "gameplay_base"
 REVISION = "gameplay_revision"
@@ -74,9 +84,10 @@ _FIELD_PATHS = {
 }
 _ROSTER_SECTIONS = {
     "native_destructible_roster": None,
-    "native_resident_electrodes": "last",
-    "native_mobile_canisters": "first",
-    "native_acid_pools": "first",
+    # False splits at the last colon. True splits at the first.
+    "native_resident_electrodes": False,
+    "native_mobile_canisters": True,
+    "native_acid_pools": True,
 }
 _MAX_ROSTER_ROWS = 512
 _MAX_ROSTER_ROW_LENGTH = 384
@@ -272,7 +283,7 @@ def _apply_fields(gameplay: dict, fields: dict) -> None:
 def _roster_members(rows, section):
     split = _ROSTER_SECTIONS[section]
     if _native_roster_members is not None:
-        return _native_roster_members(rows, None if split is None else split == "first")
+        return _native_roster_members(rows, split)
     if type(rows) is not list or len(rows) > _MAX_ROSTER_ROWS:
         return None
     members = {}
@@ -280,9 +291,9 @@ def _roster_members(rows, section):
     for row in rows:
         if type(row) is not str or not 0 < len(row) <= _MAX_ROSTER_ROW_LENGTH:
             return None
-        if split == "first":
+        if split is True:
             identity, separator, mode = row.partition(":")
-        elif split == "last":
+        elif split is False:
             identity, separator, mode = row.rpartition(":")
         else:
             identity, separator, mode = row, ":", row
@@ -291,6 +302,18 @@ def _roster_members(rows, section):
         previous = identity
         members[identity] = row
     return members
+
+
+def _roster_delta_rows(before, after, section):
+    if _native_roster_delta is not None:
+        delta = _native_roster_delta(before, after, _ROSTER_SECTIONS[section])
+        if delta is not NotImplemented:
+            return delta
+    previous, current = _roster_members(before, section), _roster_members(after, section)
+    if previous is None or current is None:
+        return None
+    updates, removed = _difference(previous, current)
+    return list(updates.values()), removed
 
 
 def _extract_rosters(old, changed, scope):
@@ -303,14 +326,30 @@ def _extract_rosters(old, changed, scope):
                 or (after["epoch"], after["map"]) != scope[:2]
                 or not isinstance(after["actors"], list) or len(after["actors"]) < 8):
             continue
-        previous, current = _roster_members(before["actors"], section), _roster_members(after["actors"], section)
-        if previous is None or current is None:
+        delta = _roster_delta_rows(before["actors"], after["actors"], section)
+        if delta is None:
             continue
-        updates, removed = _difference(previous, current)
-        if 0 < len(updates) + len(removed) <= len(current) // 2:
-            patches[section] = {"changed": list(updates.values()), "removed": removed}
+        updates, removed = delta
+        if 0 < len(updates) + len(removed) <= len(after["actors"]) // 2:
+            patches[section] = {"changed": updates, "removed": removed}
             del changed[section]
     return patches
+
+
+def _restore_roster_rows(previous, changed, removed, section):
+    if _native_restore_roster is not None:
+        rows = _native_restore_roster(previous, changed, removed, _ROSTER_SECTIONS[section])
+        if rows is not NotImplemented:
+            return rows
+    before = _roster_members(previous, section)
+    updates = _roster_members(changed, section)
+    if (before is None or updates is None or type(removed) is not list or len(removed) > _MAX_ROSTER_ROWS
+            or not _valid_patch(before, updates, removed)):
+        return None
+    updated = _apply(before, updates, removed)
+    if len(updated) > _MAX_ROSTER_ROWS:
+        return None
+    return [updated[key] for key in sorted(updated)]
 
 
 def _restore_rosters(base, patches, scope):
@@ -321,16 +360,10 @@ def _restore_rosters(base, patches, scope):
                 or (previous["epoch"], previous["map"]) != scope[:2]
                 or not isinstance(patch, dict) or patch.keys() != {"changed", "removed"}):
             return None
-        before = _roster_members(previous["actors"], section)
-        changed = _roster_members(patch["changed"], section)
-        removed = patch["removed"]
-        if (before is None or changed is None or type(removed) is not list or len(removed) > _MAX_ROSTER_ROWS
-                or not _valid_patch(before, changed, removed)):
+        actors = _restore_roster_rows(previous["actors"], patch["changed"], patch["removed"], section)
+        if actors is None:
             return None
-        updated = _apply(before, changed, removed)
-        if len(updated) > _MAX_ROSTER_ROWS:
-            return None
-        restored[section] = {**previous, "actors": [updated[key] for key in sorted(updated)]}
+        restored[section] = {**previous, "actors": actors}
     return restored
 
 

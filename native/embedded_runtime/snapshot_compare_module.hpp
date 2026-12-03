@@ -2,8 +2,11 @@
 
 #include <Python.h>
 #include <Windows.h>
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <memory>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -25,6 +28,7 @@ namespace silverfish::snapshot_compare
         decltype(&PySet_Size) set_size{};
         decltype(&PyTuple_New) tuple_new{};
         decltype(&PyUnicode_GetLength) text_length{};
+        decltype(&PyUnicode_AsUTF8AndSize) text_bytes{};
         decltype(&PyUnicode_FindChar) text_find{};
         decltype(&PyUnicode_Substring) text_substring{};
         decltype(&PyObject_RichCompareBool) equal{};
@@ -58,7 +62,8 @@ namespace silverfish::snapshot_compare
             load(api.list_append, "PyList_Append") && load(api.list_sort, "PyList_Sort") &&
             load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
-            load(api.text_length, "PyUnicode_GetLength") && load(api.text_find, "PyUnicode_FindChar") &&
+            load(api.text_length, "PyUnicode_GetLength") && load(api.text_bytes, "PyUnicode_AsUTF8AndSize") &&
+            load(api.text_find, "PyUnicode_FindChar") &&
             load(api.text_substring, "PyUnicode_Substring") &&
             load(api.equal, "PyObject_RichCompareBool") && load(api.constant, "Py_GetConstant") &&
             load(api.borrowed_constant, "Py_GetConstantBorrowed") &&
@@ -315,6 +320,9 @@ namespace silverfish::snapshot_compare
         return result;
     }
 
+    // Match the bounded Python wire reader.
+    constexpr Py_ssize_t max_roster_rows = 512, max_roster_row_length = 384;
+
     inline PyObject* roster_members(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
     {
         auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
@@ -325,8 +333,7 @@ namespace silverfish::snapshot_compare
         }
         auto* rows = args[0];
         // The wire limits also bound allocations when validating an incoming patch.
-        constexpr Py_ssize_t max_rows = 512, max_row_length = 384;
-        if (Py_TYPE(rows) != api.list || PyList_GET_SIZE(rows) > max_rows)
+        if (Py_TYPE(rows) != api.list || PyList_GET_SIZE(rows) > max_roster_rows)
             return api.constant(Py_CONSTANT_NONE);
         const bool split = args[1] != none;
         const int direction = args[1] == api.borrowed_constant(Py_CONSTANT_TRUE) ? 1 : -1;
@@ -339,7 +346,7 @@ namespace silverfish::snapshot_compare
             if (Py_TYPE(row) != api.string) return api.constant(Py_CONSTANT_NONE);
             const auto length = api.text_length(row);
             if (length < 0) return nullptr;
-            if (!length || length > max_row_length) return api.constant(Py_CONSTANT_NONE);
+            if (!length || length > max_roster_row_length) return api.constant(Py_CONSTANT_NONE);
             Owned identity;
             if (split)
             {
@@ -366,6 +373,156 @@ namespace silverfish::snapshot_compare
         return result.release();
     }
 
+    struct RosterRow
+    {
+        std::string_view identity;
+        PyObject* value;
+    };
+
+    enum class RosterInput { valid, invalid, fallback, error };
+
+    inline RosterInput ascii_roster_rows(PyObject* values, PyObject* split,
+        std::array<RosterRow, max_roster_rows>& rows, bool removals = false) noexcept
+    {
+        if (Py_TYPE(values) != api.list || PyList_GET_SIZE(values) > max_roster_rows)
+            return RosterInput::invalid;
+        const auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
+        const bool split_identity = !removals && split != none;
+        const bool first_colon = split == api.borrowed_constant(Py_CONSTANT_TRUE);
+        for (Py_ssize_t index = 0; index < PyList_GET_SIZE(values); ++index)
+        {
+            auto* value = PyList_GET_ITEM(values, index);
+            // Keep Unicode comparison and unusual Python objects on the existing path.
+            if (Py_TYPE(value) != api.string || !PyUnicode_IS_ASCII(value)) return RosterInput::fallback;
+            Py_ssize_t length{};
+            const auto* bytes = api.text_bytes(value, &length);
+            if (!bytes) return RosterInput::error;
+            if (!length || length > max_roster_row_length) return RosterInput::invalid;
+            std::string_view identity{bytes, static_cast<std::size_t>(length)};
+            if (split_identity)
+            {
+                const auto colon = first_colon ? identity.find(':') : identity.rfind(':');
+                if (!colon || colon == std::string_view::npos || colon == identity.size() - 1)
+                    return RosterInput::invalid;
+                identity = identity.substr(0, colon);
+            }
+            if (!removals && index && rows[index - 1].identity >= identity) return RosterInput::invalid;
+            rows[index] = {identity, value};
+        }
+        return RosterInput::valid;
+    }
+
+    inline PyObject* restore_roster(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        const auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
+        if (count != 4 || (args[3] != none && Py_TYPE(args[3]) != api.boolean))
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        std::array<RosterRow, max_roster_rows> before, changed, removed;
+        const std::array outputs{&before, &changed, &removed};
+        std::array<Py_ssize_t, 3> sizes{};
+        for (std::size_t index = 0; index < outputs.size(); ++index)
+        {
+            switch (ascii_roster_rows(args[index], args[3], *outputs[index], index == 2))
+            {
+                case RosterInput::valid: sizes[index] = PyList_GET_SIZE(args[index]); break;
+                case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
+                case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
+                case RosterInput::error: return nullptr;
+            }
+        }
+        const auto [before_size, changed_size, removed_size] = sizes;
+        std::sort(removed.begin(), removed.begin() + removed_size, [](const RosterRow& left, const RosterRow& right) {
+            return left.identity < right.identity;
+        });
+        Owned output(api.list_new(0));
+        if (!output) return nullptr;
+        Py_ssize_t old_index{}, change_index{}, remove_index{};
+        // The baseline and changed rows already arrive in identity order. Rebuild
+        // them in one pass and require every removal to hit an unchanged baseline row.
+        while (old_index < before_size || change_index < changed_size)
+        {
+            const bool use_before = change_index == changed_size ||
+                (old_index < before_size && before[old_index].identity < changed[change_index].identity);
+            const auto& row = use_before ? before[old_index++] : changed[change_index++];
+            if (!use_before && old_index < before_size && before[old_index].identity == row.identity) ++old_index;
+            if (remove_index < removed_size && removed[remove_index].identity <= row.identity)
+            {
+                if (!use_before || removed[remove_index].identity != row.identity) return api.constant(Py_CONSTANT_NONE);
+                ++remove_index;
+                continue;
+            }
+            if (PyList_GET_SIZE(output.get()) >= max_roster_rows) return api.constant(Py_CONSTANT_NONE);
+            if (api.list_append(output.get(), row.value) < 0) return nullptr;
+        }
+        return remove_index == removed_size ? output.release() : api.constant(Py_CONSTANT_NONE);
+    }
+
+    inline PyObject* roster_delta(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        const auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
+        if (count != 3 || (args[2] != none && Py_TYPE(args[2]) != api.boolean))
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        std::array<RosterRow, max_roster_rows> before, after;
+        switch (ascii_roster_rows(args[0], args[2], before))
+        {
+            case RosterInput::valid: break;
+            case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
+            case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
+            case RosterInput::error: return nullptr;
+        }
+        switch (ascii_roster_rows(args[1], args[2], after))
+        {
+            case RosterInput::valid: break;
+            case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
+            case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
+            case RosterInput::error: return nullptr;
+        }
+        Owned changed(api.list_new(0)), removed(api.list_new(0));
+        if (!changed || !removed) return nullptr;
+        const auto before_size = PyList_GET_SIZE(args[0]);
+        const auto after_size = PyList_GET_SIZE(args[1]);
+        Py_ssize_t old_index{}, new_index{};
+        while (old_index < before_size || new_index < after_size)
+        {
+            if (new_index == after_size ||
+                (old_index < before_size && before[old_index].identity < after[new_index].identity))
+            {
+                const auto& row = before[old_index++];
+                if (args[2] == none)
+                {
+                    if (api.list_append(removed.get(), row.value) < 0) return nullptr;
+                }
+                else
+                {
+                    Owned identity(api.text_substring(row.value, 0, static_cast<Py_ssize_t>(row.identity.size())));
+                    if (!identity || api.list_append(removed.get(), identity.get()) < 0) return nullptr;
+                }
+            }
+            else
+            {
+                const auto& row = after[new_index++];
+                if (old_index < before_size && before[old_index].identity == row.identity)
+                {
+                    const int equal = api.equal(before[old_index++].value, row.value, Py_EQ);
+                    if (equal < 0) return nullptr;
+                    if (equal) continue;
+                }
+                if (api.list_append(changed.get(), row.value) < 0) return nullptr;
+            }
+        }
+        auto* result = api.tuple_new(2);
+        if (!result) return nullptr;
+        PyTuple_SET_ITEM(result, 0, changed.release());
+        PyTuple_SET_ITEM(result, 1, removed.release());
+        return result;
+    }
+
     inline PyObject* initialize() noexcept
     {
         static PyMethodDef methods[] = {
@@ -374,6 +531,8 @@ namespace silverfish::snapshot_compare
             {"difference", std::bit_cast<PyCFunction>(&difference), METH_FASTCALL, nullptr},
             {"valid_patch", std::bit_cast<PyCFunction>(&valid_patch), METH_FASTCALL, nullptr},
             {"roster_members", std::bit_cast<PyCFunction>(&roster_members), METH_FASTCALL, nullptr},
+            {"restore_roster", std::bit_cast<PyCFunction>(&restore_roster), METH_FASTCALL, nullptr},
+            {"roster_delta", std::bit_cast<PyCFunction>(&roster_delta), METH_FASTCALL, nullptr},
             {nullptr, nullptr, 0, nullptr},
         };
         static PyModuleDef module = {

@@ -7,6 +7,52 @@ from tools.silverfish import gameplay_snapshot as snapshot
 
 @unittest.skipIf(snapshot._native_same_value is None, "requires the native snapshot comparison shim")
 class NativeSnapshotComparisonTests(unittest.TestCase):
+    @unittest.skipIf(snapshot._native_roster_delta is None, "requires the native roster delta")
+    def test_native_roster_delta_preserves_wire_order(self):
+        for section, previous, current, expected in (
+            ("native_destructible_roster", ["a", "c", "d"], ["b", "c", "e"], (["b", "e"], ["a", "d"])),
+            ("native_destructible_roster", ["ö", "🚪"], ["z", "🚪"], (["z"], ["ö"])),
+            ("native_mobile_canisters", ["a:0", "b:0"], ["b:1"], (["b:1"], ["a"])),
+            ("native_mobile_canisters", ["a:0"], ["a:0", "a:1"], None),
+            ("native_resident_electrodes", ["p/map:Level.A:0"], ["p/map:Level.B:1"],
+             (["p/map:Level.B:1"], ["p/map:Level.A"])),
+        ):
+            with self.subTest(section=section, previous=previous, current=current):
+                actual = snapshot._roster_delta_rows(previous, current, section)
+                with patch.object(snapshot, "_native_roster_delta", None), patch.object(snapshot, "_native_roster_members", None):
+                    fallback = snapshot._roster_delta_rows(previous, current, section)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual, fallback)
+
+    @unittest.skipIf(snapshot._native_restore_roster is None, "requires the native roster merge")
+    def test_native_roster_merge_preserves_validation_and_order(self):
+        blockers = "native_destructible_roster"
+        canisters = "native_mobile_canisters"
+        electrodes = "native_resident_electrodes"
+        full = [f"actor{i:03d}" for i in range(512)]
+        cases = (
+            (blockers, ["a", "c", "d"], ["b", "e"], ["d", "a"], ["b", "c", "e"]),
+            (blockers, ["ö", "🚪"], ["z"], ["ö"], ["z", "🚪"]),
+            (blockers, ["a"], [], ["a", "a"], None),
+            (blockers, ["b"], [], ["a"], None),
+            (blockers, ["a", "b"], [], ["z"], None),
+            (blockers, ["b", "a"], [], [], None),
+            (blockers, ["a"], ["b", "b"], [], None),
+            (blockers, full, ["other"], [], None),
+            (blockers, full, ["other"], ["actor000"], full[1:] + ["other"]),
+            (canisters, ["a:0", "b:0"], ["b:1"], ["a"], ["b:1"]),
+            (canisters, ["a:0", "b:0"], ["b:1"], ["b"], None),
+            (canisters, ["a:0"], ["b:"], [], None),
+            (electrodes, ["p/map:Level.A:0"], ["p/map:Level.A:2"], [], ["p/map:Level.A:2"]),
+        )
+        for section, previous, changed, removed, expected in cases:
+            with self.subTest(section=section, before=len(previous), changed=changed, removed=removed):
+                actual = snapshot._restore_roster_rows(previous, changed, removed, section)
+                with patch.object(snapshot, "_native_restore_roster", None), patch.object(snapshot, "_native_roster_members", None):
+                    fallback = snapshot._restore_roster_rows(previous, changed, removed, section)
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual, fallback)
+
     @unittest.skipIf(snapshot._native_roster_members is None, "requires the native roster parser")
     def test_roster_identities_keep_python_order_and_limits(self):
         for section, rows in (

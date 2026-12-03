@@ -1071,6 +1071,16 @@ async def host_warehouse_roster(shared, fixture, engine, worker, identity, check
     # The optional fixture entries represent no actor and never change.
     padding = [f"SFCoopFixturePresent_{index:02d}" for index in range(max(0, 10 - len(stock)))]
     snapshot_for_guest = worker.snapshot_for_guest
+    build_delta = gameplay_snapshot._native_roster_delta
+    assert build_delta is not None, "The embedded roster encoder did not load"
+    native_removal = False
+
+    def observe_delta(before, after, split):
+        nonlocal native_removal
+        delta = build_delta(before, after, split)
+        if delta is not None and delta is not NotImplemented and WAREHOUSE_PLANK in delta[1]:
+            native_removal = True
+        return delta
 
     def padded_snapshot(*args, **kwargs):
         reply = snapshot_for_guest(*args, **kwargs)
@@ -1083,26 +1093,37 @@ async def host_warehouse_roster(shared, fixture, engine, worker, identity, check
     revision = checkpoint(engine)["revision"]
     counter = "snapshot_roster_deltas_encoded"
     sent = worker.relay.statistics()[counter]
-    with patch.object(worker, "snapshot_for_guest", side_effect=padded_snapshot):
+    with (patch.object(worker, "snapshot_for_guest", side_effect=padded_snapshot),
+          patch.object(gameplay_snapshot, "_native_roster_delta", observe_delta)):
         record(shared, "b-stock-warehouse-roster-ready", identity, stock_count=len(stock), padding=padding)
         await witness(shared, "a-stock-warehouse-roster-ready", identity)
         await warehouse_debris(shared, fixture, identity, host=True)
         applied = await witness(shared, "a-stock-warehouse-roster-proof", identity, timeout=12)
         assert applied["verified"] and WAREHOUSE_PLANK in applied["patch"]["removed"], applied
-    assert worker.relay.statistics()[counter] > sent
+    assert native_removal and worker.relay.statistics()[counter] > sent
     assert checkpoint(engine)["revision"] == revision and worker.zone_epoch == visit
     record(shared, "b-stock-warehouse-roster-proof", identity, verified=True, revision=revision,
-           encoded=worker.relay.statistics()[counter] - sent, stock_count=len(stock), padding=len(padding))
+           encoded=worker.relay.statistics()[counter] - sent, stock_count=len(stock), padding=len(padding),
+           native_removal=native_removal)
 
 
 async def guest_warehouse_roster(shared, fixture, client, identity):
     stage = await witness(shared, "b-stock-warehouse-roster-ready", identity, timeout=14)
-    assert gameplay_snapshot._native_roster_members is not None, "The embedded roster parser did not load"
+    restore = gameplay_snapshot._native_restore_roster
+    assert restore is not None, "The embedded roster decoder did not load"
     counter = "snapshot_roster_deltas_decoded"
     decoded = client.transport.statistics()[counter]
     reader = client.gameplay_snapshots
     read = reader.read
     observed = None
+    native_removal = False
+
+    def observe_restore(before, changed, removed, split):
+        nonlocal native_removal
+        rows = restore(before, changed, removed, split)
+        if rows is not None and rows is not NotImplemented and WAREHOUSE_PLANK in removed:
+            native_removal = True
+        return rows
 
     def read_and_observe(reply):
         nonlocal observed
@@ -1119,7 +1140,8 @@ async def guest_warehouse_roster(shared, fixture, client, identity):
         return (reader.roster_updates and roster.get("epoch") == identity["visit"]
                 and WAREHOUSE_PLANK in ids and set(stage["padding"]) <= set(ids))
 
-    with patch.object(reader, "read", side_effect=read_and_observe):
+    with (patch.object(reader, "read", side_effect=read_and_observe),
+          patch.object(gameplay_snapshot, "_native_restore_roster", observe_restore)):
         await wait_for(baseline_ready, "the admitted guest's Warehouse breakable roster", timeout=10)
         record(shared, "a-stock-warehouse-roster-ready", identity)
         await warehouse_debris(shared, fixture, identity)
@@ -1128,10 +1150,10 @@ async def guest_warehouse_roster(shared, fixture, client, identity):
         assert WAREHOUSE_PLANK not in actors and set(stage["padding"]) <= set(actors)
         await wait_for(lambda: client.destructible_playback.applied == (client.stock_interaction_scope(), actors),
                        "the native game bridge acknowledging the reconstructed roster", timeout=10)
-    assert client.transport.statistics()[counter] > decoded
+    assert native_removal and client.transport.statistics()[counter] > decoded
     record(shared, "a-stock-warehouse-roster-proof", identity, verified=True,
            decoded=client.transport.statistics()[counter] - decoded, patch=patch_rows,
-           stock_count=stage["stock_count"], padding=len(stage["padding"]))
+           stock_count=stage["stock_count"], padding=len(stage["padding"]), native_removal=native_removal)
 
 
 async def bottle_impact(shared, fixture, identity, kind, *, host=False):
