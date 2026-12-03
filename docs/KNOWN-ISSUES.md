@@ -97,7 +97,9 @@ On `rc-3aee389`, both isolated Direct IP seats traveled through discovered doors
 
 On `rc-1d3a3bd`, a guest read a stock mission document and a staged variant pointing to a mounted quest table. Both assignments appeared in both journals, and repeating the reads and reports kept one entry for each quest. Retest a found document over Steam, including reading it again after advancing the quest.
 
-On `rc-36c6a35`, the isolated pair verified authored camera prerequisites and flag awards for direct quest steps. Retest a target from an installed content mod over Steam. Targets that only change flags and prerequisites outside the shared campaign flag view still need synchronization. [Release notes](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261203.55412.0-rc.g36c6a35)
+On `rc-74d2108`, an isolated Direct IP pair verified that a target without a linked quest shared its authored flags without changing either journal. Recheck normal camera input and the unlocked content over Steam. Prerequisites outside the shared campaign flag view still need synchronization. [Release notes](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261203.62249.0-rc.g74d2108)
+
+On `rc-36c6a35`, the isolated pair verified authored camera prerequisites and flag awards for direct quest steps. Retest a target from an installed content mod over Steam. That candidate covered targets with direct quest steps. [Release notes](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261203.55412.0-rc.g36c6a35)
 
 On `rc-508504a`, the stock shutter advanced both isolated Direct IP journals for a staged mounted quest table. A mismatched table and a second claim left the objective unchanged. Replaying the original request returned the original receipt. Retest ordinary camera input with an installed content mod. [Release notes](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261203.53804.0-rc.g508504a)
 
