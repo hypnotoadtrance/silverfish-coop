@@ -608,6 +608,43 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIsNone(session._recover_host)
 
+    async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
+        saved = self.directory / "Saved"
+        saved.mkdir()
+        child = Child("join")
+
+        async def start():
+            child.publish("starting")
+            child.started.set()
+            await child.finish.wait()
+            child.publish("stopped", stop_reason="host_unreachable")
+
+        plan = SessionPlan(start, lambda: child.state, lambda _: True,
+                           read_game=lambda: (child.state or {}).get("game"))
+        wire = Mock(lease=4)
+        forms = NativeTitleForms(wire, Mock(), saved)
+        session = TitleSession(self.bridge, {"join": plan}, resident=True, native_forms=forms,
+                               title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+        claim = Claim("join", "a" * 32, "b" * 32, plan)
+        with patch.object(session, "_wait_for_solo_return", new_callable=AsyncMock) as returned:
+            task = asyncio.create_task(session._launch(claim, (1, "title")))
+            await child.started.wait()
+            child.ready()
+            await self.wait(lambda: self.status().get("state") == "ready")
+            child.finish.set()
+            self.assertFalse(await asyncio.wait_for(task, 1))
+            returned.assert_awaited_once_with(1)
+
+        self.assertEqual(session._notice, "reconnect-join")
+        handoff = TitleHandoff(self.directory, in_memory=True)
+        title = self.bridge.snapshot()
+        self.assertTrue(handoff.refresh(title, {"join": plan}, notice=session._notice))
+        self.assertTrue(await forms.offer(handoff.generation, ("join",), title, notice=session._notice))
+        self.assertTrue(forms._show_notice())
+        page = wire.reply.call_args.args[-1]
+        self.assertEqual(page.focus, "join")
+        self.assertIn("Could not reconnect", page.note)
+
     async def test_native_recovery_button_claims_only_the_current_host_offer(self):
         wire = Mock(lease=7)
         forms = NativeTitleForms(wire, Mock(), self.directory)

@@ -4,9 +4,9 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import link, party
+from tools.silverfish import link, native_session_exit, party, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.runtime import MAP
 from tools.silverfish.service import Client, GuestLeave, Host
@@ -16,6 +16,34 @@ SESSION, EPOCH, OPERATION = "a" * 32, "b" * 32, "c" * 32
 
 
 class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
+    def test_unreachable_host_uses_one_grace_window_after_each_real_link_loss(self):
+        transport = SimpleNamespace(address=("127.0.0.1", 31000), connected=False, session_end=None)
+        bridge = SimpleNamespace(resident_guest_native_status=True)
+        client = Client(Mock(), transport, {}, bridge)
+        client.host_session = SESSION
+
+        with patch.object(service.time, "monotonic", return_value=500.) as clock:
+            self.assertFalse(client.check_host_unreachable())
+            self.assertIsNone(client.host_link_lost_at, "Initial attachment uses the title startup deadline")
+            client.game_visit = SESSION, EPOCH, MAP
+            self.assertFalse(client.check_host_unreachable())
+            clock.return_value += service.DEFAULT_RECONNECT_GRACE - 1
+            self.assertFalse(client.check_host_unreachable())
+            transport.connected = True
+            self.assertFalse(client.check_host_unreachable())
+            self.assertIsNone(client.host_link_lost_at)
+            transport.connected = False
+            self.assertFalse(client.check_host_unreachable())
+            self.assertEqual(client.host_link_lost_at, clock.return_value)
+            clock.return_value += service.DEFAULT_RECONNECT_GRACE
+            self.assertTrue(client.check_host_unreachable())
+            self.assertTrue(client.check_host_end())
+
+        self.assertTrue(client.stopping)
+        self.assertEqual(client.session_stop_reason, native_session_exit.HOST_UNREACHABLE)
+        client.control.event.assert_called_once_with(native_session_exit.HOST_UNREACHABLE,
+                                                    disconnected_seconds=service.DEFAULT_RECONNECT_GRACE)
+
     def host(self, store, invitation):
         host = Host.__new__(Host)
         host.store = store
@@ -158,7 +186,7 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
                         {"ok": True, "guest_leave": dict(exact, character_id="other")},
                         {"ok": True, "guest_leave": exact}):
             with self.subTest(initial=initial):
-                transport = SimpleNamespace(game_access=True, session_end=None, address=("127.0.0.1", 51000),
+                transport = SimpleNamespace(connected=True, game_access=True, session_end=None, address=("127.0.0.1", 51000),
                                             request=AsyncMock(side_effect=[initial, {"ok": True, "guest_leave": exact}]))
                 client = Client(Mock(), transport, {"character_id": "scout"}, Mock())
                 client.host_session, client.zone_epoch = SESSION, EPOCH

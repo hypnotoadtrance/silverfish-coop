@@ -592,12 +592,13 @@ class TitleSession:
                 if reason == "creator_cancelled" or (
                         retired and error is None and status["state"] == "stopped"
                         and reason not in {"host_returned_to_title", "native_checkpoint_unsafe",
-                                           native_session_exit.HOST_INTERRUPTED}):
+                                           native_session_exit.HOST_INTERRUPTED, native_session_exit.HOST_UNREACHABLE}):
                     self._last_failure = None
                     self._publish("stopped", attempt=attempt)
                     return False
                 if retired:
-                    self._notice = f"recover-{claim.action}"
+                    self._notice = ("reconnect-join" if claim.action == "join" and
+                                    reason == native_session_exit.HOST_UNREACHABLE else f"recover-{claim.action}")
                     error = "session_failed"
                     if (reason in {"host_returned_to_title", "host_session_failed"} and claim.action == "host"
                             and self._native_forms is not None and plan.recover_host is not None):

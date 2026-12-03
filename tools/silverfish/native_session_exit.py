@@ -9,6 +9,7 @@ from .embedded_engine import owns_session_bridge
 
 ORDERLY_REASONS = ("guest_left", "host_session_ended")
 HOST_INTERRUPTED = "host_session_interrupted"
+HOST_UNREACHABLE = "host_unreachable"
 OFFER_SECONDS = 5
 
 

@@ -19,6 +19,7 @@ DESCRIPTOR_FILE = "title-handoff-session.tsv"
 REQUEST_FILE = "title-handoff-request.tsv"
 ACTIONS = ("host", "join")
 _NOTICES = {f"{kind}-{action}": action for kind in ("recover", "start") for action in ACTIONS}
+_NOTICES["reconnect-join"] = "join"
 LEASE_SECONDS = 10
 TOKEN = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(rb"1\t([0-9a-f]{32})\t([0-9a-f]{32})\t(host|join)\r?\n")

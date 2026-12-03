@@ -7155,6 +7155,7 @@ class Client:
         self.endpoint = f"127.0.0.1:{transport.address[1]}"
         self.auto_delay = auto_delay
         self.next_retry = 0.0
+        self.host_link_lost_at: float | None = None
         self.suspended = False
         self.host_session = None
         self.needs_travel = False
@@ -7347,6 +7348,7 @@ class Client:
         self.zone_epoch = result["zone_epoch"]
         self.expected_zone = result["zone"]
         self.host_session = session
+        self.host_link_lost_at = None
         self.native_return_reservation = None
         self.native_return_retry_allowed = False
         self.next_snapshot = 0.0
@@ -7603,7 +7605,8 @@ class Client:
         return result
 
     def check_host_end(self) -> bool:
-        if self.session_stop_reason in ("host_session_ended", native_session_exit.HOST_INTERRUPTED):
+        if self.session_stop_reason in ("host_session_ended", native_session_exit.HOST_INTERRUPTED,
+                                        native_session_exit.HOST_UNREACHABLE):
             return True
         if self.stopping:
             return False
@@ -7617,6 +7620,22 @@ class Client:
                 self.control.event(self.session_stop_reason, revision=notice[1])
             return True
         return False
+
+    def check_host_unreachable(self) -> bool:
+        if (self.transport.connected or self.suspended or not self.host_session or self.game_visit is None
+                or self.bridge.resident_guest_native_status is not True):
+            self.host_link_lost_at = None
+            return False
+        now = time.monotonic()
+        if self.host_link_lost_at is None:
+            self.host_link_lost_at = now
+        if now - self.host_link_lost_at < DEFAULT_RECONNECT_GRACE:
+            return False
+        self.session_stop_reason = native_session_exit.HOST_UNREACHABLE
+        self.stopping = True
+        with contextlib.suppress(OSError):
+            self.control.event(self.session_stop_reason, disconnected_seconds=round(now - self.host_link_lost_at, 1))
+        return True
 
     async def leave_session(self, operation_id: str | None = None) -> dict:
         """Request an exact detached checkpoint before intentionally stopping this guest."""
@@ -10434,7 +10453,7 @@ class Client:
                 generation = f"{self.host_session}:{self.stack_drop_projection.admission}"
                 self.last_game = self.world_loot.with_resident_readbacks(state, generation, self.zone_epoch)
             await self.service_requests()
-            if self.stopping or self.check_host_end():
+            if self.stopping or self.check_host_end() or self.check_host_unreachable():
                 break
             if self.transport.connected:
                 await self.refresh_gameplay(project=False, wait=False)

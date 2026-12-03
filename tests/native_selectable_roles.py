@@ -10,7 +10,7 @@ import traceback
 import uuid
 from unittest.mock import patch
 
-from tools.silverfish import direct_ip, native_host_save, runtime, service
+from tools.silverfish import direct_ip, native_host_save, native_session_exit, runtime, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import status as control_status
 from tools.silverfish.embedded_engine import EmbeddedEngine, ResidentRole, assert_private_saved_tree
@@ -40,6 +40,7 @@ NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 COLD_RESTART = "cold_guest_restart"
+UNREACHABLE_HOST = "unreachable_host"
 
 
 def context(work):
@@ -316,6 +317,20 @@ async def observe_host(work, engine, host, pause_exit):
         committed = await observe_saved_arrival_on_host(
             shared, engine, host, pause_exit, evidence, character, record, bound,
         )
+    if options.get(UNREACHABLE_HOST) is True:
+        before = checkpoint(engine)
+        marker = {**evidence, "character": character, "revision": before["revision"]}
+        runtime.write_json(shared / "b-host-link-timeout-ready.json", marker)
+        returned = await message(shared / "a-host-link-timeout-returned.json", lambda row: (
+            row.get("session"), row.get("character"), row.get("pid")) ==
+            (evidence["session"], character, joined["pid"]), timeout=75)
+        assert checkpoint(engine)["revision"] == before["revision"] and not host.stopping
+        assert host.control.generation == evidence["session"] and host.last_game["state"] == "hosting"
+        lease = host.store.status()["leases"]
+        assert any(row["character_id"] == character and row["state"] == "reserved" for row in lease), lease
+        runtime.write_json(shared / "b-host-link-timeout-proof.json", {
+            **marker, "guest": returned, "verified": True, "host_stayed_in_world": True,
+        })
     await message(shared / "a-result.json", lambda row: row.get("pid") == joined["pid"], timeout=60)
     final = await host.end_session(engine.bridge, relay)
     assert final["revision"] > committed["revision"]
@@ -334,6 +349,28 @@ async def observe_guest(client, pause_exit):
     identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
                 "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
     options = runtime.read_json(shared / SETTINGS)
+    if options.get(UNREACHABLE_HOST) is True and (shared / "b-host-link-timeout-ready.json").is_file():
+        from ._native_selectable_recovery_fixture import drop_guest_datagrams
+
+        ready = runtime.read_json(shared / "b-host-link-timeout-ready.json")
+        assert (ready["session"], ready["character"]) == (identity["session"], character)
+        transport = client.transport
+        peer = client.invite["host"], client.invite["port"]
+        before = fingerprint(engine.profile)
+        with drop_guest_datagrams(transport, peer) as dropped:
+            await wait_for(lambda: client.host_link_lost_at is not None and not transport.connected,
+                           "a real guest UDP timeout without an authenticated close", timeout=23)
+            assert transport.session_end is None and not client.stopping
+            # The worker and Unreal still take their normal paths after the elapsed grace period.
+            client.host_link_lost_at -= service.DEFAULT_RECONNECT_GRACE
+            await wait_for(lambda: client.stopping and client.session_stop_reason == native_session_exit.HOST_UNREACHABLE,
+                           "the unreachable-host recovery decision", timeout=10)
+            assert transport.session_end is None and dropped["send"] > 0
+        assert fingerprint(engine.profile) == before
+        runtime.write_json(shared / "a-host-link-timeout-observed.json", {
+            **identity, "verified": True, "packets_dropped": dropped["send"], "stock_files_unchanged": True,
+        })
+        return
     if options.get(COLD_RESTART) is True:
         from ._native_selectable_recovery_fixture import cold_guest
 
@@ -454,7 +491,7 @@ async def open_guest_catalogue(join_settings, port):
     return generation, catalogue
 
 
-async def play_guest(join, join_settings, seat, generation, catalogue, character, pid):
+async def play_guest(join, join_settings, seat, generation, catalogue, character, pid, *, stop_reason="guest_left"):
     claim = Claim("join", uuid.uuid4().hex, generation, object(),
                   join_settings=(catalogue.import_id, seat.name, character))
     plan = join.resolve_claim(claim)
@@ -462,7 +499,7 @@ async def play_guest(join, join_settings, seat, generation, catalogue, character
     await plan.start()
     stopped = plan.read_status()
     assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (
-        "stopped", "guest_left", pid, character), stopped
+        "stopped", stop_reason, pid, character), stopped
 
 
 async def prove_unlisted_host_resume(shared, title, mailbox, saved_directory, seat):
@@ -671,6 +708,21 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             assert returned["session"] == guest["session"] and returned["revision"] > guest["revision"], returned
             after_guest = await neutral(returned["sequence"])
             assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
+
+        if options.get(UNREACHABLE_HOST) is True:
+            stage = "unreachable_host"
+            await message(shared / "b-host-link-timeout-ready.json", lambda row: row.get("session") == b["session"])
+            generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
+            assert tuple(catalogue.characters) == ((character, NAME),), catalogue.characters
+            await play_guest(join, join_settings, seat, generation, catalogue, character, pid,
+                             stop_reason=native_session_exit.HOST_UNREACHABLE)
+            observed = await message(shared / "a-host-link-timeout-observed.json", lambda row: row.get("pid") == pid)
+            assert (observed["session"], observed["character"]) == (b["session"], character)
+            after_guest = await neutral(max(after_guest, observed["sequence"]))
+            assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
+            runtime.write_json(shared / "a-host-link-timeout-returned.json", {
+                **observed, "neutral_title_sequence": after_guest,
+            })
 
         stage = "resumed_host"
         second, after_resume = await start_host("a-host-second.json", after_guest)
