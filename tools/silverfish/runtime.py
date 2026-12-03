@@ -5321,7 +5321,8 @@ class Bridge:
             if action == "native-weapon-play-shots":
                 receipt_tag = "weapon-cue-ack"
             elif action in (native_pickup_audio.COMMAND, native_world_loot.RETIRE, native_world_loot.PRESENT_CLAIM,
-                            native_loose_pickup.PRESENT_CLAIM, native_resident_inventory_drop.RELEASE):
+                            native_world_loot.CANCEL_PREVIEW, native_loose_pickup.PRESENT_CLAIM,
+                            native_resident_inventory_drop.RELEASE):
                 receipt_tag = "pickup-presentation-ack"
             if receipt_tag and raw.startswith(receipt_tag + "\t"):
                 receipt = raw[:-1].split("\t", 3) if raw.endswith("\n") and "\n" not in raw[:-1] else []

@@ -9959,6 +9959,9 @@ class Client:
         if self.stock_interaction_scope() != scope:
             return
         started = time.monotonic()
+        loot = native_world_loot.target_parts(target)
+        resident_loot = loot and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+        pickup_metadata = self.resident_world_loot_metadata(scope) if resident_loot else None
         try:
             result = await self.apply_stock_interaction(scope, operation, target)
         except (ValueError, OSError, RuntimeError) as error:
@@ -9969,14 +9972,34 @@ class Client:
                 with contextlib.suppress(OSError, RuntimeError, TimeoutError):
                     await self.bridge.command("native-stock-door-preview-cancel", scope[2], metadata,
                                               str(door_sequence), actor, timeout=.75, update_status=False)
-            if (self.stock_interaction_scope() == scope
+            if (resident_loot and isinstance(error, ValueError) and pickup_metadata and len(loot) == 3
+                    and self.stock_interaction_scope() == scope
+                    and self.resident_world_loot_metadata(scope) == pickup_metadata):
+                await self.reconcile_refused_resident_pickup(scope, loot, pickup_metadata, str(error))
+            elif (not resident_loot and self.stock_interaction_scope() == scope
                     and (target in native_authored_pickup.SOURCES or native_loose_pickup.target_path(target)
-                         or native_world_loot.target_parts(target) or native_guest_drop_projection.target_parts(target))):
+                         or loot or native_guest_drop_projection.target_parts(target))):
                 with contextlib.suppress(OSError, RuntimeError, TimeoutError):
                     await self.bridge.command("native-pickup-cancel-preview", target, timeout=.75, update_status=False)
         else:
             self.control.event("local_interaction", operation_id=operation,
                                elapsed_ms=round((time.monotonic() - started) * 1000, 1), **result)
+
+    async def reconcile_refused_resident_pickup(self, scope, loot, metadata, reason):
+        if reason in (native_loot.CLAIM_ORIGIN_PENDING, resident_drops.PENDING, native_resident_placed_pickup.PENDING):
+            return
+        try:
+            if reason in ("native_loot_already_claimed", "native_drop_already_claimed", "native_placed_pickup_already_claimed"):
+                game = self.last_game
+                projected = await self.world_loot.retire_claim(self.bridge, game, loot, resident=metadata)
+                if self.last_game is game and self.stock_interaction_scope() == scope:
+                    self.last_game = projected
+                return
+            epoch, identity, press = loot
+            await self.bridge.command(native_world_loot.CANCEL_PREVIEW, epoch, identity, scope[2], metadata,
+                                      str(press), timeout=.75, update_status=False)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.control.event("native_world_pickup_reconciliation_deferred", reason=str(error))
 
     async def claim_world_loot(self, scope, operation, loot, action, claim):
         target = claim

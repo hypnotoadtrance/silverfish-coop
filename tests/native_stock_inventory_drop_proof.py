@@ -219,6 +219,46 @@ async def _origin(shared, identity, fixture, worker, case, seed, before):
     await _retired(fixture, actor)
 
 
+async def _refused_preview(fixture, worker, actor, drop_id, visit):
+    resolved = asyncio.Event()
+    pressed = asyncio.Event()
+    send = worker.gameplay_action
+    command = worker.bridge.command
+    expected_item = native_world_loot.player_drop_identity(drop_id)
+    clock = asyncio.get_running_loop().time
+
+    async def refuse(action, operation_id, target, **kwargs):
+        if action == native_resident_inventory_drop.CLAIM and target == f"{visit}@{drop_id}":
+            await pressed.wait()
+            raise ValueError("interaction_refused")
+        return await send(action, operation_id, target, **kwargs)
+
+    async def check_sequence(action, *args, **kwargs):
+        if action != native_world_loot.CANCEL_PREVIEW or args[1] != expected_item:
+            return await command(action, *args, **kwargs)
+        assert await _world(fixture, actor) is None
+        await command(action, *args[:-1], str(int(args[-1]) + 1), **kwargs)
+        assert await _world(fixture, actor) is None, "A different press restored the active pickup preview"
+        receipt = await command(action, *args, **kwargs)
+        resolved.set()
+        return receipt
+
+    started = clock()
+    try:
+        with (patch.object(worker, "gameplay_action", refuse),
+              patch.object(worker.bridge, "command", check_sequence)):
+            assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
+            # The test mailbox holds one result. Read the input result before the reconciliation probes.
+            pressed.set()
+            await asyncio.wait_for(resolved.wait(), 1.2)
+            assert await _world(fixture, actor) is not None
+            elapsed_ms = (clock() - started) * 1000
+            assert elapsed_ms < 1450, "The preview expired instead of being restored by the refusal"
+    finally:
+        pressed.set()
+    return round(elapsed_ms, 1)
+
+
 async def _claim(shared, identity, fixture, worker, case, before):
     published = await _read(shared, identity, case, "published")
     drop_id = published["drop_id"]
@@ -259,7 +299,10 @@ async def _claim(shared, identity, fixture, worker, case, before):
             raise AssertionError(f"Drop {drop_id} ({actor}) absent from Nearby at floor-checked approaches {approaches!r}")
         assert valid_guid(guid) and (not case.stackable or int(shown) == case.quantity), (guid, shown)
         preview_before_host = False
+        refusal_preview_ms = None
         if case.kind == "rifle":
+            refusal_preview_ms = await _refused_preview(fixture, worker, actor, drop_id, identity["visit"])
+            assert await _inventory(fixture, case) == before
             # Keep the exact claim off the wire until the guest has observed the local preview.
             reached_wire = asyncio.Event()
             release_claim = asyncio.Event()
@@ -284,7 +327,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
             assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
                nearby_rounds=int(shown), world_position=local_position, approaches=approaches,
-               preview_before_host=preview_before_host)
+               preview_before_host=preview_before_host, refusal_preview_ms=refusal_preview_ms)
         claim = await _read(shared, identity, case, "claim")
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8

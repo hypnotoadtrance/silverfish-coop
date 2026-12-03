@@ -946,6 +946,38 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.guest_ui.inventory_needs_refresh(client))
         client.world_loot.retire_claim.assert_not_awaited()
 
+    async def test_resident_pickup_refusals_use_exact_preview_or_retire_consumed_item(self):
+        for reason in ("interaction_refused", "native_loot_already_claimed", service.resident_drops.PENDING,
+                       link.LinkError("lost claim reply"), "switched save"):
+            with self.subTest(reason=reason):
+                client, scope = self.confirmed_pickup_client()
+                previous = client.last_game
+                metadata = client.resident_world_loot_metadata(scope)
+                epoch, item = "d" * 32, "f" * 32
+                projected = {**previous, "sequence": 2}
+                client.world_loot.retire_claim.return_value = projected
+
+                async def reject(*args):
+                    if reason == "switched save":
+                        client.last_game = {**previous, "save_scope": "e" * 32}
+                    raise reason if isinstance(reason, Exception) else ValueError(reason)
+
+                client.apply_stock_interaction = AsyncMock(side_effect=reject)
+                await client.finish_stock_interaction(scope, "a" * 32, f"world-loot:{epoch}:{item}:23")
+
+                if reason == "interaction_refused":
+                    client.bridge.command.assert_awaited_once_with(
+                        native_world_loot.CANCEL_PREVIEW, epoch, item, scope[2], metadata, "23",
+                        timeout=.75, update_status=False)
+                else:
+                    client.bridge.command.assert_not_awaited()
+                if reason == "native_loot_already_claimed":
+                    client.world_loot.retire_claim.assert_awaited_once_with(
+                        client.bridge, previous, (epoch, item, 23), resident=metadata)
+                    self.assertIs(client.last_game, projected)
+                else:
+                    client.world_loot.retire_claim.assert_not_awaited()
+
     async def test_confirmed_pickup_missing_inventory_retires_without_rolling_back_preview(self):
         client, scope = self.confirmed_pickup_client()
         owner = client.invite["character_id"]

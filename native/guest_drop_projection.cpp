@@ -1711,6 +1711,22 @@ namespace silverfish::native_guest_drop_projection
         return false;
     }
 
+    bool cancel_resident_pickup_preview(const ResidentSeat& seat, std::string_view epoch, std::string_view id,
+        std::uint64_t press)
+    {
+        if (!resident_seat_current(seat) || !id_valid(epoch) || !id_valid(id) ||
+            press == 0 || press > maximum_sequence) return false;
+        for (auto& entry : std::span{projections}.first(active_projection_slots))
+        {
+            const auto& lease = entry.lease;
+            if (lease.preview_press != static_cast<std::int64_t>(press) || lease.epoch != epoch || lease.id != id ||
+                !resident_scope_matches(lease, seat) || !scope_current(lease)) continue;
+            restore_pickup_preview(entry);
+            break;
+        }
+        return true;
+    }
+
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id)
     {
         if (!resident_seat_current(seat) || !id_valid(epoch) || !id_valid(id)) return false;

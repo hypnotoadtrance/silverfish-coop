@@ -84,6 +84,8 @@ namespace silverfish::native_guest_drop_projection
     bool resident_nearby_pickup_pending();
     std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat);
     bool consume_resident_nearby_pickup(const ResidentSeat& seat, std::uint64_t sequence);
+    bool cancel_resident_pickup_preview(const ResidentSeat& seat, std::string_view epoch, std::string_view id,
+        std::uint64_t sequence);
     bool retire_resident_item(const ResidentSeat& seat, std::string_view epoch, std::string_view id);
     void clear_resident_scope();
     bool qualifies_resident_original(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);

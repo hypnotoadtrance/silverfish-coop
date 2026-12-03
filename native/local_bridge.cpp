@@ -286,7 +286,8 @@ namespace
         resident_placed_claim, resident_placed_view, resident_placed_respawns, resident_drop_escrow,
         resident_transport_stock, resident_rest_travel,
         resident_cube_options, resident_dream_stock,
-        resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim, resident_world_drop_release,
+        resident_world_loot_frame, resident_world_loot_retire, resident_world_loot_claim,
+        resident_world_loot_cancel_preview, resident_world_drop_release,
         host_guest_bind, host_guest_retain, host_guest_capture, host_guest_capture_retained, host_guest_release_retained
     };
     constexpr std::string_view breakables_action = "native-resident-breakables-project";
@@ -491,6 +492,7 @@ namespace
         std::pair{"native-world-loot-frame", NativeCommand::resident_world_loot_frame},
         std::pair{"native-world-loot-retire", NativeCommand::resident_world_loot_retire},
         std::pair{"native-world-loot-present-claim", NativeCommand::resident_world_loot_claim},
+        std::pair{"native-world-loot-cancel-preview", NativeCommand::resident_world_loot_cancel_preview},
         std::pair{"native-resident-placed-pickup-view", NativeCommand::resident_placed_view},
         std::pair{"native-resident-inventory-drop-release", NativeCommand::resident_world_drop_release}
     };
@@ -6571,8 +6573,9 @@ namespace
         const bool frame = action == NativeCommand::resident_world_loot_frame;
         const bool claim = action == NativeCommand::resident_world_loot_claim;
         const bool release = action == NativeCommand::resident_world_drop_release;
+        const bool cancel = action == NativeCommand::resident_world_loot_cancel_preview;
         const bool valid = frame ? fields.size() >= 5 && fields.size() <= 69
-            : claim ? !host_seat && fields.size() == 12 : fields.size() == 6;
+            : claim ? !host_seat && fields.size() == 12 : cancel ? !host_seat && fields.size() == 7 : fields.size() == 6;
         if (!claim_native_command(ticket, action, valid)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = fields[frame ? 2 : 4];
@@ -6636,7 +6639,12 @@ namespace
                     }
                     else if (native_scope_id(fields[3]))
                     {
-                        if (!claim)
+                        if (cancel)
+                        {
+                            const auto press = title_number<std::uint64_t>(fields[6]);
+                            if (press && world_loot::cancel_resident_pickup_preview(seat, epoch, fields[3], *press)) error = {};
+                        }
+                        else if (!claim)
                         {
                             if (world_loot::retire_resident_item(seat, epoch, fields[3])) error = {};
                         }
@@ -6675,7 +6683,8 @@ namespace
         }
         else
             append_loot_columns(output, {"pickup-presentation-ack", fields[0], error.empty() ? "accepted" : "error",
-                error.empty() ? (claim ? std::string_view{body} : release ? "stock drop released" : "stock world loot retired") : error});
+                error.empty() ? (claim ? std::string_view{body} : cancel ? "stock loot preview reconciled" :
+                    release ? "stock drop released" : "stock world loot retired") : error});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
@@ -9831,7 +9840,8 @@ namespace
             else if (action == NativeCommand::resident_placed_respawns)
                 dispatch_placed_respawns(ticket, action, fields, engine);
             else if (action == NativeCommand::resident_world_loot_frame || action == NativeCommand::resident_world_loot_claim ||
-                action == NativeCommand::resident_world_loot_retire || action == NativeCommand::resident_world_drop_release)
+                action == NativeCommand::resident_world_loot_retire || action == NativeCommand::resident_world_loot_cancel_preview ||
+                action == NativeCommand::resident_world_drop_release)
                 dispatch_resident_world_loot(ticket, action, fields, *snapshot, engine, native_owner == ResidentOwner::host);
             else if (action == NativeCommand::resident_transport_stock)
                 dispatch_resident_transport_stock(ticket, fields, *snapshot, engine);
