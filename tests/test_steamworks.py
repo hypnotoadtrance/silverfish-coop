@@ -134,10 +134,9 @@ class SteamworksTests(unittest.TestCase):
         dll = _Dll()
         api = steamworks.Steamworks(dll)
         self.addCleanup(api.close)
-        creating = api.create_lobby()
         joining = api.join_lobby(17)
-        self.assertIsNone(api.take_join_result(creating))
-        self.assertIsNone(api.take_join_result(joining))
+        self.assertIsNone(api.take_lobby_result(99))
+        self.assertIsNone(api.take_lobby_result(joining))
         dll.SteamAPI_ISteamUtils_IsAPICallCompleted.assert_called_once_with(api._utils, joining, ANY)
         dll.SteamAPI_ISteamUtils_GetAPICallResult.assert_not_called()
 
@@ -146,16 +145,31 @@ class SteamworksTests(unittest.TestCase):
         dll.completed.add(joining)
         native_result = dll.SteamAPI_ISteamUtils_GetAPICallResult
         native_result.side_effect = lambda *_: False
-        self.assertIsNone(api.take_join_result(joining))
+        self.assertIsNone(api.take_lobby_result(joining))
         native_result.side_effect = dll.result
-        self.assertEqual(api.take_join_result(joining), (504, entered, joining))
+        self.assertEqual(api.take_lobby_result(joining), (504, entered, joining))
         native_result.assert_called_with(api._utils, joining, ANY, 24, 504, ANY)
-        self.assertIsNone(api.take_join_result(joining))
+        self.assertIsNone(api.take_lobby_result(joining))
 
         dll.callbacks.append((703, struct.pack("<QiI", joining, 504, 24)))
         self.assertEqual(api.poll_callbacks(), [])
         dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
         dll.SteamAPI_ManualDispatch_FreeLastCallback.assert_called_once_with(api._pipe)
+
+    def test_create_result_recovery_uses_the_created_callback_layout(self):
+        dll = _Dll()
+        api = steamworks.Steamworks(dll)
+        self.addCleanup(api.close)
+        creating = api.create_lobby(access="public")
+        created = struct.pack("<i4xQ", 1, 109775240000000001)
+        dll.results[creating] = created
+        dll.completed.add(creating)
+
+        self.assertEqual(api.take_lobby_result(creating), (513, created, creating))
+        dll.SteamAPI_ISteamUtils_GetAPICallResult.assert_called_once_with(api._utils, creating, ANY, 16, 513, ANY)
+        dll.callbacks.append((703, struct.pack("<QiI", creating, 513, 16)))
+        self.assertEqual(api.poll_callbacks(), [])
+        dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
 
     def test_received_data_is_copied_and_each_message_is_released(self):
         dll = _Dll()

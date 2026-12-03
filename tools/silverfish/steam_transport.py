@@ -688,8 +688,8 @@ class SteamTransport:
                     for callback, data, handle in self.api.poll_callbacks():
                         self._callback(callback, data, handle)
                 if maintenance_due:
-                    for handle, call in tuple(self._calls.items()):
-                        if call.callback == _CALLBACK_ENTER and (result := self.api.take_join_result(handle)) is not None:
+                    for handle in tuple(self._calls):
+                        if (result := self.api.take_lobby_result(handle)) is not None:
                             self._callback(*result)
                 packets, full = self.api.receive_datagrams()
                 for peer, packet in packets:

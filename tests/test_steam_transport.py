@@ -52,7 +52,7 @@ class FakeSteam:
         self.callbacks, self.messages = [], []
         self.left, self.accepted, self.closed_channels = [], [], []
         self.discarded_searches = []
-        self.completed_joins = {}
+        self.completed_lobbies = {}
         self.presence = self.invited = None
         self.closed = False
         self.overlay = True
@@ -69,10 +69,8 @@ class FakeSteam:
         self.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", lobby, 0, 0, 1), 26))
         return 26
 
-    def take_join_result(self, handle):
-        if handle in self.completed_joins:
-            return _CALLBACK_ENTER, self.completed_joins.pop(handle), handle
-        return None
+    def take_lobby_result(self, handle):
+        return self.completed_lobbies.pop(handle, None)
 
     def leave_lobby(self, lobby):
         self.left.append(lobby)
@@ -406,7 +404,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(guest._opening)
             platform.members.add(GUEST)
             entered = struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1)
-            api.completed_joins[81] = entered
+            api.completed_lobbies[81] = _CALLBACK_ENTER, entered, 81
             route = await asyncio.wait_for(retry, 2)
             self.assertEqual((route.lobby, route.fingerprint), (LOBBY, FINGERPRINT))
             join.assert_called_once_with(LOBBY)
@@ -432,7 +430,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 await guest.join(LOBBY)
         guest.leave()
         platform.members.add(GUEST)
-        api.completed_joins[81] = struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1)
+        api.completed_lobbies[81] = _CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 81
         async with asyncio.timeout(2):
             while not api.left:
                 await asyncio.sleep(.01)
@@ -440,6 +438,47 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(GUEST, platform.members)
         self.assertEqual((await guest.join(LOBBY)).lobby, LOBBY)
         self.assertIn(GUEST, platform.members)
+
+    async def test_host_publishes_public_lobby_from_completed_create_without_callback(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        guest = await self.start(platform.client(GUEST))
+        with patch.object(api, "create_lobby", return_value=81) as create, patch.object(relay, "_LOBBY_TIMEOUT", .6):
+            platform.members.add(HOST)
+            api.completed_lobbies[81] = _CALLBACK_CREATED, struct.pack("<i4xQ", 1, LOBBY), 81
+            self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="public"), LOBBY)
+            create.assert_called_once_with(access="public")
+
+        row, = await guest.public_lobbies()
+        self.assertEqual(row.lobby, LOBBY)
+        self.assertEqual((await guest.join(row.lobby, public_listing=row)).fingerprint, FINGERPRINT)
+        self.assertTrue(host.show_invites())
+        self.assertEqual(api.left, [])
+
+    async def test_late_create_without_waiter_releases_only_the_abandoned_lobby(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        abandoned_lobby = LOBBY + 1
+        with patch.object(api, "create_lobby", return_value=81), patch.object(relay, "_LOBBY_TIMEOUT", 0):
+            with self.assertRaisesRegex(SteamTransportError, "did not answer the lobby request"):
+                await host.host(9123, fingerprint=FINGERPRINT, access="public")
+
+        platform.members.add(HOST)
+        created = struct.pack("<i4xQ", 1, abandoned_lobby)
+        api.completed_lobbies[81] = _CALLBACK_CREATED, created, 81
+        async with asyncio.timeout(.8):
+            while not api.left:
+                await asyncio.sleep(.01)
+        self.assertEqual(api.left, [abandoned_lobby])
+        self.assertIsNone(api.presence)
+        self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="invite"), LOBBY)
+        host._callback(_CALLBACK_CREATED, created, 81)
+        self.assertEqual(host.lobby, LOBBY)
+        self.assertTrue(host.show_invites())
+        self.assertIsNone(api.presence)
+        self.assertEqual(api.left, [abandoned_lobby])
 
     async def test_timed_out_lobby_search_discards_its_handle_and_can_retry(self):
         api = Platform().client(GUEST)
