@@ -152,8 +152,10 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
             return receipt.actor == actor && receipt.component == component && receipt.reference == reference ?
                 "already-applied" : "stock_photo_operation_conflict";
 
-    PhotoMarker marker{save, std::format("{}|{}|{}", actor, component, reference)};
-    if (marker.spent()) return "stock_photo_target_consumed";
+    DialogueFlagMap flags;
+    if (!flags.bind(save)) return "stock_photo_scope_unavailable";
+    const PhotoMarker marker{std::format("{}|{}|{}", actor, component, reference)};
+    if (marker.spent(flags)) return "stock_photo_target_consumed";
     const auto path = RC::to_wstring(std::format("{}.{}", actor, component));
     auto* target = find<U::UObject>(path.c_str());
     auto* owner = stock_photo_actor(target, host.world);
@@ -161,26 +163,52 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";
     const auto objective = photo_objective(target, save, quests);
-    if (!objective || objective->reference != reference) return "stock_photo_objective_unavailable";
+    if (!objective || !objective->can_advance() || objective->reference != reference)
+        return "stock_photo_objective_unavailable";
+    const auto authored = photo_flags(target);
+    if (!authored || !authored->expected(flags)) return "stock_photo_flags_unavailable";
 
     reflected::Call retire{target, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
     if (objective->once && !retire.object(STR("Object"), 0, STR("/Script/CoreUObject.Object")))
         return "stock_photo_retirement_unavailable";
+    PropertyValue staged{nullptr, {nullptr}};
+    if (!authored->rewards.empty())
+    {
+        staged = flags.stage(authored->rewards, authored->update);
+        if (!staged) return "stock_photo_flags_unavailable";
+    }
+    if (objective->once)
+    {
+        if (!staged) staged = flags.copy();
+        if (!marker.mark(flags, static_cast<U::FScriptMap*>(staged.get())))
+            return "stock_photo_marker_unavailable";
+    }
+
     photo_host.receipts.push_back({std::string{operation}, std::string{actor}, std::string{component},
         std::string{reference}});
-    if (objective->once && !marker.mark(true))
-    {
-        photo_host.receipts.pop_back();
-        return "stock_photo_marker_unavailable";
-    }
     const int next = objective->step + objective->increment;
-    quests.step->SetPropertyValueInContainer(objective->row, next);
-    if (quests.step->GetPropertyValueInContainer(objective->row) != next)
-    {
+    const auto rollback = [&] {
         quests.step->SetPropertyValueInContainer(objective->row, objective->step);
-        if (objective->once) marker.mark(false);
         photo_host.receipts.pop_back();
-        return "stock_photo_step_unavailable";
+    };
+    try
+    {
+        quests.step->SetPropertyValueInContainer(objective->row, next);
+        if (quests.step->GetPropertyValueInContainer(objective->row) != next)
+        {
+            rollback();
+            return "stock_photo_step_unavailable";
+        }
+        if (staged && !flags.commit(staged))
+        {
+            rollback();
+            return "stock_photo_flags_unavailable";
+        }
+    }
+    catch (const std::exception&)
+    {
+        rollback();
+        throw;
     }
     if (photo_host.receipts.size() > photo_receipt_limit) photo_host.receipts.pop_front();
     if (objective->once)

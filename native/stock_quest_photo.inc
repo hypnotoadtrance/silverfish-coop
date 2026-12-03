@@ -12,10 +12,79 @@
     {
         std::string reference;
         U::FName key;
-        int step{}, final{}, increment{};
+        int step{}, final{}, increment{}, required_step{};
         bool once{};
         void* row{};
+
+        bool can_advance() const
+        {
+            return row && step >= 1 && step < final && increment > 0 && increment <= final - step &&
+                (required_step == -1 || required_step == step);
+        }
     };
+
+    std::optional<std::vector<journal::DialogueFlag>> photo_flag_rows(U::UObject* target, const U::TCHAR* name)
+    {
+        NameMap flags;
+        auto* property = field<U::FMapProperty>(target, name);
+        auto* value = property ? U::CastField<U::FIntProperty>(property->GetValueProp()) : nullptr;
+        if (!value || value->GetSize() != sizeof(int) ||
+            !flags.bind(target, name, value, static_cast<int>(journal::dialogue_flag_limit))) return {};
+
+        std::vector<journal::DialogueFlag> rows;
+        const auto* data = flags.data(target);
+        for (int index = 0; index < data->GetMaxIndex(); ++index)
+        {
+            if (!data->IsValidIndex(index)) continue;
+            const auto* entry = data->GetData(index, flags.layout);
+            if (!entry) return {};
+            auto key = RC::to_utf8_string(flags.key->GetPropertyValue(entry).ToString());
+            if (!journal::valid_dialogue_flag(key)) return {};
+            rows.push_back({std::move(key), value->GetPropertyValueInContainer(entry)});
+        }
+        return rows;
+    }
+
+    struct PhotoFlags
+    {
+        std::vector<journal::DialogueFlag> prerequisites, rewards;
+        FlagUpdate update;
+
+        std::optional<std::vector<journal::DialogueFlag>> expected(const DialogueFlagMap& flags) const
+        {
+            for (const auto& requirement : prerequisites)
+            {
+                const U::FName key{RC::to_wstring(requirement.name).c_str(), U::FNAME_Find};
+                if (flags.read(key).value_or(0) < *requirement.points) return {};
+            }
+
+            auto result = rewards;
+            for (auto& reward : result)
+            {
+                const U::FName key{RC::to_wstring(reward.name).c_str(), U::FNAME_Find};
+                const auto prior = flags.read(key);
+                if (update == FlagUpdate::settle && prior.value_or(0) >= *reward.points)
+                    reward.points = prior;
+                if (update == FlagUpdate::add)
+                {
+                    const auto next = static_cast<std::int64_t>(prior.value_or(0)) + *reward.points;
+                    if (!std::in_range<int>(next)) return {};
+                    reward.points = static_cast<int>(next);
+                }
+            }
+            return result;
+        }
+    };
+
+    std::optional<PhotoFlags> photo_flags(U::UObject* component)
+    {
+        auto prerequisites = photo_flag_rows(component, STR("ReqiredFlags"));
+        auto rewards = photo_flag_rows(component, STR("SetFlags"));
+        auto* overwrite = field<U::FBoolProperty>(component, STR("FlagOverwite"));
+        if (!prerequisites || !rewards || !overwrite) return {};
+        return PhotoFlags{std::move(*prerequisites), std::move(*rewards),
+            overwrite->GetPropertyValueInContainer(component) ? FlagUpdate::settle : FlagUpdate::add};
+    }
 
     std::optional<PhotoObjective> photo_objective(U::UObject* component, U::UObject* save, QuestMap& quests)
     {
@@ -30,13 +99,9 @@
         auto* threshold = field<U::FDoubleProperty>(component, STR("SuccessThreshold"));
         auto* kind = field<U::FByteProperty>(quests.type, STR("QuestType_47_1031681D471E9929E30B17985E174BBE"));
         auto* objectives = field<U::FArrayProperty>(quests.type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
-        auto* required_flags = field<U::FMapProperty>(component, STR("ReqiredFlags"));
-        auto* set_flags = field<U::FMapProperty>(component, STR("SetFlags"));
         if (!handle || handle != find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle")) ||
             !name || !source || !required || !increment || !once || !kind || !objectives ||
-            !distance || !threshold || !required_flags || !set_flags ||
-            required_flags->ContainerPtrToValuePtr<U::FScriptMap>(component)->Num() != 0 ||
-            set_flags->ContainerPtrToValuePtr<U::FScriptMap>(component)->Num() != 0)
+            !distance || !threshold)
             return {};
 
         const auto range = distance->GetPropertyValueInContainer(component);
@@ -51,7 +116,7 @@
         auto reference = wire_id(key);
         const auto* recipe = reference.empty() ? nullptr : table->FindRowUnchecked(key);
         auto* row = recipe ? quests.entries.find_value(quests.entries.data(save), key) : nullptr;
-        if (!row || kind->GetPropertyValueInContainer(recipe) != 2 ||
+        if (!recipe || kind->GetPropertyValueInContainer(recipe) != 2 ||
             !quests.track->GetPropertyValueInContainer(recipe).IsNone()) return {};
         auto* stock = stock_table(quests);
         if (table != stock)
@@ -59,22 +124,19 @@
             const auto path = RC::to_utf8_string(table->GetPathName());
             // The campaign stores one active row per quest name. Require the
             // authored definition to match that row before relaying its progress.
-            if (!valid_table_path(path) || (stock && stock->FindRowUnchecked(key)) ||
-                !quests.track->GetPropertyValueInContainer(row).IsNone() ||
-                !quests.bind_display() || !quests.same_display(recipe, row)) return {};
+            if (!valid_table_path(path) || (stock && stock->FindRowUnchecked(key))) return {};
+            if (row && (!quests.track->GetPropertyValueInContainer(row).IsNone() ||
+                !quests.bind_display() || !quests.same_display(recipe, row))) return {};
             reference += '#';
             reference += path;
         }
         const U::FScriptArrayHelper items(objectives, objectives->ContainerPtrToValuePtr<void>(recipe));
         if (items.Num() != 0) return {};
-        const auto step = quests.step->GetPropertyValueInContainer(row);
-        const auto final = quests.final->GetPropertyValueInContainer(row);
-        const auto amount = increment->GetPropertyValueInContainer(component);
-        const auto wanted = required->GetPropertyValueInContainer(component);
-        if (step < 1 || step >= final || amount < 1 || amount > final - step ||
-            final != quests.final->GetPropertyValueInContainer(recipe) || (wanted != -1 && step != wanted))
-            return {};
-        return PhotoObjective{std::move(reference), key, step, final, amount, once->GetPropertyValueInContainer(component), row};
+        const auto final = quests.final->GetPropertyValueInContainer(recipe);
+        if (row && quests.final->GetPropertyValueInContainer(row) != final) return {};
+        return PhotoObjective{std::move(reference), key, row ? quests.step->GetPropertyValueInContainer(row) : 0,
+            final, increment->GetPropertyValueInContainer(component), required->GetPropertyValueInContainer(component),
+            once->GetPropertyValueInContainer(component), row};
     }
 
     bool exact_shutter(U::UFunction* function)
@@ -151,6 +213,7 @@
         int expected{}, final{};
         bool once{};
         std::string body;
+        std::vector<journal::DialogueFlag> expected_flags;
     };
 
     struct DialogueActivation
@@ -259,40 +322,28 @@
 
     struct PhotoMarker
     {
-        NameMap flags;
-        U::FIntProperty* value{};
-        U::FScriptMap* entries{};
-        U::FName key;
         RC::StringType flag;
 
-        PhotoMarker(U::UObject* save, std::string_view source)
+        explicit PhotoMarker(std::string_view source)
             : flag(RC::to_wstring(std::format("SilverfishCoop_Photo_Once_{}", source)))
+        {}
+
+        bool spent(const DialogueFlagMap& flags) const
         {
-            auto* map = field<U::FMapProperty>(save, STR("Flags"));
-            value = map ? U::CastField<U::FIntProperty>(map->GetValueProp()) : nullptr;
-            if (value && value->GetSize() == sizeof(int) && flags.bind(save, STR("Flags"), value, flag_limit))
-            {
-                entries = flags.data(save);
-                key = U::FName(flag.c_str(), U::FNAME_Find);
-            }
+            return flags.read(U::FName{flag.c_str(), U::FNAME_Find}) == 1;
         }
 
-        bool spent() const
-        {
-            const auto* entry = entries && !key.IsNone() ? flags.find_value(entries, key) : nullptr;
-            return entry && value->GetPropertyValue(entry) == 1;
-        }
-
-        bool mark(bool captured)
+        bool mark(const DialogueFlagMap& flags, U::FScriptMap* entries) const
         {
             if (!entries) return false;
-            if (key.IsNone()) key = U::FName(flag.c_str(), U::FNAME_Add);
-            auto* entry = key.IsNone() ? nullptr : flags.find_value(entries, key);
-            if (!entry && !key.IsNone() && entries->GetMaxIndex() < flag_limit)
-                entry = flags.add(entries, key, value);
+            const U::FName key{flag.c_str(), U::FNAME_Add};
+            if (key.IsNone()) return false;
+            auto* entry = flags.flags.find_value(entries, key);
+            if (!entry && entries->GetMaxIndex() < flag_limit)
+                entry = flags.flags.add(entries, key, flags.value);
             if (!entry) return false;
-            value->SetPropertyValue(entry, captured ? 1 : 0);
-            return spent() == captured;
+            flags.value->SetPropertyValue(entry, 1);
+            return flags.value->GetPropertyValue(entry) == 1;
         }
     };
 
@@ -321,14 +372,26 @@
         if (!save || (guest && save != photo_guest.save.Get()) || !quests.bind(save)) return false;
         const auto objective = photo_objective(component, save, quests);
         if (!objective) return false;
-        if (objective->reference == "Photo_BrnzQuarry") repair_quarry_photo(world, component, actor);
         auto path = RC::to_utf8_string(actor->GetPathName());
         auto name = RC::to_utf8_string(component->GetName());
         if (path.size() > 384 || !photo_component_name(name)) return false;
         auto body = std::format("{}|{}|{}", path, name, objective->reference);
-        if (!guest && objective->once && PhotoMarker{save, body}.spent()) return true;
+        DialogueFlagMap flags;
+        if (objective->once && !guest && flags.bind(save) && PhotoMarker{body}.spent(flags)) return true;
+        if (!objective->can_advance()) return false;
+        if (objective->reference == "Photo_BrnzQuarry") repair_quarry_photo(world, component, actor);
+        const auto authored = photo_flags(component);
+        if (!authored) return false;
+        std::vector<journal::DialogueFlag> expected;
+        if (!authored->prerequisites.empty() || !authored->rewards.empty())
+        {
+            if (!flags.live && !flags.bind(save)) return false;
+            auto results = authored->expected(flags);
+            if (!results) return false;
+            expected = std::move(*results);
+        }
         capture = PhotoCapture{component, channel, objective->key, objective->step + objective->increment,
-            objective->final, objective->once, std::move(body)};
+            objective->final, objective->once, std::move(body), std::move(expected)};
         return false;
     }
 
@@ -346,10 +409,20 @@
         const auto* row = quests.entries.find_value(quests.entries.data(save), capture->key);
         if (!row || quests.step->GetPropertyValueInContainer(row) != capture->expected ||
             quests.final->GetPropertyValueInContainer(row) != capture->final) return;
+        DialogueFlagMap flags;
+        if (!capture->expected_flags.empty() && (!flags.bind(save) || !flags.matches(capture->expected_flags))) return;
         if (guest)
             photo_guest.pending.emplace_back(std::format("native-resident-stock-photo\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map, photo_guest.pawn,
                 ++photo_guest.serial, capture->body));
-        else if (capture->once)
-            PhotoMarker{save, capture->body}.mark(true);
+        else if (capture->once || !capture->expected_flags.empty())
+        {
+            if (!flags.live && !flags.bind(save)) return;
+            // A missing flag stays missing when stock overwrites only higher values.
+            std::erase_if(capture->expected_flags, [](const auto& row) { return !row.points; });
+            const auto staged = capture->expected_flags.empty() ? flags.copy() :
+                flags.stage(capture->expected_flags, FlagUpdate::observe);
+            if (staged && (!capture->once || PhotoMarker{capture->body}.mark(flags, static_cast<U::FScriptMap*>(staged.get()))))
+                flags.commit(staged);
+        }
     }
