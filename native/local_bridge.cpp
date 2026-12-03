@@ -6772,8 +6772,9 @@ namespace
                         return old.world.Get() != world || !old.pawn.Get() || !old.save.Get();
                     });
                     const auto prior = std::ranges::find_if(throwable_settlements, [&](const auto& row) {
+                        // A replacement guest process can reuse a sequence on the retained pawn.
                         return row.world.Get() == world && row.pawn.Get() == member->pawn && row.save.Get() == save &&
-                            (row.operation == operation || row.sequence == serial);
+                            row.operation == operation;
                     });
                     if (prior != throwable_settlements.end())
                     {
