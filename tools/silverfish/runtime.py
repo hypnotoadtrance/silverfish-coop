@@ -47,7 +47,7 @@ from . import native_weapon_fire_view
 from . import native_damage_feedback, native_guest_clock, native_storm_ambience, native_weather_view
 from . import native_footsteps, native_voice
 from . import resident_avatar
-from . import native_anomaly_effects
+from . import native_anomaly_effects, native_exit_walls
 from . import native_destructibles
 from . import native_drum_fire
 from .native_guest_creator import valid_profile
@@ -2372,6 +2372,9 @@ class Bridge:
                     data[fields[0]] = True
                 elif fields == ["native-zone-party-guard", "1"]:
                     data["native_zone_party_guard"] = True
+                elif fields[0] == native_exit_walls.KEY and len(fields) == 2 and data.get("state") == "hosting":
+                    if native_exit_walls.valid_shapes(fields[1]):
+                        data[native_exit_walls.KEY] = fields[1]
                 elif fields == ["native-paired-save-capture", "1"] and data.get("state") == "hosting":
                     data["native_paired_save_capture"] = True
                 elif fields == ["native-guest-save-retention", "1"] and data.get("state") == "hosting":
@@ -5102,6 +5105,8 @@ class Bridge:
                 return native_resident_consumable.MAX_CONTAINER_BODY
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.MAX_ROSTER_BYTES
+            if index == 7 and action == native_exit_walls.PROJECT:
+                return native_exit_walls.MAX_PAYLOAD
             if index == 7 and action == native_anomaly_effects.RESIDENT_ACID:
                 return native_anomaly_effects.MAX_ACID_ROSTER_BYTES
             if index == 7 and action == native_anomaly_effects.RESIDENT_FIXED:
@@ -5183,7 +5188,7 @@ class Bridge:
                 raise RuntimeError("Native weapon cues require the in-memory bridge")
             if action == native_destructibles.RESIDENT_COMMAND:
                 raise RuntimeError("Resident destructibles require the in-memory bridge")
-            if action in (native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED,
+            if action in (native_exit_walls.PROJECT, native_anomaly_effects.RESIDENT_ACID, native_anomaly_effects.RESIDENT_FIXED,
                           native_anomaly_effects.RESIDENT_MOBILE_CANISTERS, native_anomaly_effects.RESIDENT_STOCK_EXPLOSION,
                           native_anomaly_effects.RESIDENT_ELECTRODES, native_anomaly_effects.RESIDENT_ANGLER,
                           native_flood_jammer.RESIDENT):
@@ -5377,6 +5382,8 @@ class Bridge:
                 return native_guest_weapon.parse_reload_projection(raw, fields)
             if action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.resident_reply(raw, fields)
+            if action == native_exit_walls.PROJECT:
+                return native_exit_walls.parse_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_ACID:
                 return native_anomaly_effects.acid_resident_reply(raw, fields)
             if action == native_anomaly_effects.RESIDENT_FIXED:

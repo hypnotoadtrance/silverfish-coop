@@ -9,6 +9,11 @@
     constexpr auto wall_rotation_path = STR("/Script/Engine.SceneComponent:K2_GetComponentRotation");
     constexpr auto wall_vector = STR("/Script/CoreUObject.Vector");
     constexpr auto wall_rotator = STR("/Script/CoreUObject.Rotator");
+    constexpr auto projected_wall_lease = std::chrono::milliseconds{2500};
+    constexpr std::size_t max_projected_walls = 12;
+    constexpr double wall_coordinate_limit = 10000000.;
+    constexpr double wall_precision = 100.;
+    using WallRow = std::array<std::int32_t, 9>;
 
     struct ResidentWall
     {
@@ -36,6 +41,10 @@
         Clock::time_point scan_at{}, notice_at{};
         Point scan_position;
         std::vector<ResidentWall> walls;
+        std::string runtime_rows, projected_visit;
+        Clock::time_point projected_expiry{};
+        std::vector<WallRow> projected_rows;
+        std::vector<ResidentWall> projected_walls;
     };
     thread_local ResidentWalls resident_walls;
 
@@ -75,6 +84,7 @@
     void clear_resident_walls()
     {
         for (auto& wall : resident_walls.walls) release_wall(wall);
+        for (auto& wall : resident_walls.projected_walls) release_wall(wall);
         silverfish::stock_alert::remove(resident_walls.popup.Get());
         resident_walls = {};
     }
@@ -160,17 +170,24 @@
         return box;
     }
 
+    bool within_wall_reach(const Point& center, const Point& extent, const Point& at)
+    {
+        const auto offset = at - center;
+        const double reach = std::hypot(extent.x, extent.y, extent.z) + wall_discovery_distance;
+        return offset.dot(offset) <= reach * reach;
+    }
+
     std::optional<ResidentWall> read_resident_wall(Unreal::UWorld* world, Unreal::UObject* source,
-                                                  Unreal::UObject* box, const Point& at)
+                                                  Unreal::UObject* box, std::span<const Point> players)
     {
         if (!box) return {};
         const auto center = wall_transform_part(box, wall_location_path);
         const auto extent = wall_transform_part(box, wall_extent_path);
         if (!center || !extent || std::min({extent->x, extent->y, extent->z}) < 1 ||
             std::max({extent->x, extent->y, extent->z}) > 10000) return {};
-        const auto offset = at - *center;
-        const double reach = std::hypot(extent->x, extent->y, extent->z) + wall_discovery_distance;
-        if (offset.dot(offset) > reach * reach || !active_exit_level(source, world)) return {};
+        if (source->HasAnyFlags(Unreal::RF_WasLoaded)) players = players.first(1);
+        if (!std::ranges::any_of(players, [&](const auto& at) { return within_wall_reach(*center, *extent, at); }) ||
+            !active_exit_level(source, world)) return {};
 
         if (wall_engine::read_bool(box, STR("/Script/Engine.PrimitiveComponent:K2_IsQueryCollisionEnabled")) != true)
             return {};
@@ -190,25 +207,147 @@
         return ResidentWall{source, box, {}, {}, *center, *extent, *turns, {}};
     }
 
+    std::optional<WallRow> wall_row(const ResidentWall& wall)
+    {
+        const auto& center = wall.center;
+        const auto& extent = wall.extent;
+        const auto& rotation = wall.rotation;
+        const std::array values{center.x, center.y, center.z, extent.x, extent.y, extent.z,
+                                rotation.x, rotation.y, rotation.z};
+        if (!std::ranges::all_of(values, [](double value) {
+                return std::isfinite(value) && std::abs(value) <= wall_coordinate_limit;
+            })) return {};
+        WallRow row;
+        std::ranges::transform(values, row.begin(), [](double value) {
+            return static_cast<std::int32_t>(std::lround(value * wall_precision));
+        });
+        return row;
+    }
+
+    ResidentWall wall_from_row(const WallRow& row)
+    {
+        const auto point = [&](std::size_t index) {
+            return Point{row[index] / wall_precision, row[index + 1] / wall_precision, row[index + 2] / wall_precision};
+        };
+        return {{}, {}, {}, {}, point(0), point(3), point(6), {}};
+    }
+
+    bool same_wall_shape(const ResidentWall& first, const ResidentWall& second)
+    {
+        const auto center = first.center - second.center, extent = first.extent - second.extent;
+        const auto rotation = first.rotation - second.rotation;
+        // Stock transforms can round-trip through the attachment graph.
+        return center.dot(center) < .01 && extent.dot(extent) < .01 &&
+            std::abs(std::remainder(rotation.x, 360.)) < .01 &&
+            std::abs(std::remainder(rotation.y, 360.)) < .01 &&
+            std::abs(std::remainder(rotation.z, 360.)) < .01;
+    }
+
+    std::optional<std::vector<WallRow>> parse_projected_walls(std::string_view payload)
+    {
+        if (payload.size() > 1536) return {};
+        std::vector<WallRow> rows;
+        if (payload == "-") return rows;
+        while (!payload.empty() && rows.size() < max_projected_walls)
+        {
+            WallRow row{};
+            const auto split = payload.find('|');
+            auto value = payload.substr(0, split);
+            for (std::size_t i = 0; i < row.size(); ++i)
+            {
+                const auto comma = value.find(',');
+                if ((comma == value.npos) != (i == row.size() - 1)) return {};
+                const auto column = value.substr(0, comma);
+                std::int32_t axis{};
+                const auto result = std::from_chars(column.data(), column.data() + column.size(), axis);
+                const auto limit = i < 3 ? 1000000000 : i < 6 ? 1000000 : 36000;
+                const auto minimum = i >= 3 && i < 6 ? 100 : -limit;
+                if (column.empty() || result.ec != std::errc{} || result.ptr != column.data() + column.size() ||
+                    axis < minimum || axis > limit) return {};
+                row[i] = axis;
+                if (comma != value.npos) value.remove_prefix(comma + 1);
+            }
+            if (!rows.empty() && row <= rows.back()) return {};
+            rows.push_back(row);
+            if (split == payload.npos) return rows;
+            payload.remove_prefix(split + 1);
+        }
+        return {};
+    }
+
+    void publish_runtime_walls()
+    {
+        std::vector<WallRow> rows;
+        for (const auto& wall : resident_walls.walls)
+        {
+            auto* source = wall.source.Get();
+            if (!source || source->HasAnyFlags(Unreal::RF_WasLoaded)) continue;
+            if (auto row = wall_row(wall)) rows.push_back(*row);
+        }
+        std::ranges::sort(rows);
+        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        auto& output = resident_walls.runtime_rows;
+        if (rows.empty() && output.empty()) return;
+        output.clear();
+        for (const auto& row : std::span{rows}.first(std::min(rows.size(), max_projected_walls)))
+        {
+            if (!output.empty()) output.push_back('|');
+            for (std::size_t i = 0; i < row.size(); ++i)
+            {
+                if (i) output.push_back(',');
+                output.append(std::to_string(row[i]));
+            }
+        }
+        if (output.empty()) output = "-";
+    }
+
+    void reconcile_projected_walls(Unreal::UWorld* world, const Point& at)
+    {
+        auto& state = resident_walls;
+        const auto needs_wall = [&](const WallRow& row) {
+            const auto shape = wall_from_row(row);
+            return within_wall_reach(shape.center, shape.extent, at) &&
+                std::ranges::none_of(state.walls, [&](const auto& local) { return same_wall_shape(local, shape); });
+        };
+        std::erase_if(state.projected_walls, [&](auto& wall) {
+            const auto key = wall_row(wall);
+            if (key && std::ranges::binary_search(state.projected_rows, *key) && needs_wall(*key) &&
+                live_actor_for_wall(wall.blocker.Get())) return false;
+            release_wall(wall);
+            return true;
+        });
+        for (const auto& key : state.projected_rows)
+        {
+            if (!needs_wall(key) || std::ranges::any_of(state.projected_walls, [&](const auto& wall) {
+                    return wall_row(wall) == key;
+                })) continue;
+            auto wall = wall_from_row(key);
+            if (auto* blocker = spawn_exit_wall(world, wall, wall.rotation))
+            {
+                wall.blocker = blocker;
+                state.projected_walls.push_back(std::move(wall));
+            }
+        }
+    }
+
     void discover_resident_walls(Unreal::UWorld* world, const Point& at)
     {
+        std::array<Point, max_remote_players + 1> positions{at};
+        std::size_t count = 1;
+        if (scope.host)
+        {
+            for (const auto& peer : scope.roster.players())
+                if (auto* pawn = peer.pawn.Get(); live_object(pawn) && actor_world(pawn) == world)
+                    positions[count++] = actor_position(pawn);
+        }
+        const auto players = std::span{positions}.first(count);
         std::erase_if(resident_walls.walls, [&](auto& wall) {
             auto* source = wall.source.Get();
             auto* box = resident_wall_box(source);
             if (box && box == wall.box.Get() && live_actor_for_wall(wall.blocker.Get()))
             {
-                auto current = read_resident_wall(world, source, box, at);
-                if (current)
-                {
-                    const auto center = current->center - wall.center, extent = current->extent - wall.extent;
-                    const auto rotation = current->rotation - wall.rotation;
-                    // Stock transforms can round-trip through the attachment graph.
-                    if (center.dot(center) < .01 && extent.dot(extent) < .01 &&
-                        std::abs(std::remainder(rotation.x, 360.)) < .01 &&
-                        std::abs(std::remainder(rotation.y, 360.)) < .01 &&
-                        std::abs(std::remainder(rotation.z, 360.)) < .01)
-                        return false;
-                }
+                auto current = read_resident_wall(world, source, box, players);
+                if (current && same_wall_shape(*current, wall)) return false;
             }
             if (scope.approach.actor.Get() == source) scope.approach = {};
             release_wall(wall);
@@ -223,7 +362,7 @@
             if (std::ranges::any_of(resident_walls.walls, [actor](const auto& wall) { return wall.source.Get() == actor; }))
                 continue;
             auto* box = resident_wall_box(actor);
-            auto wall = read_resident_wall(world, actor, box, at);
+            auto wall = read_resident_wall(world, actor, box, players);
             if (!wall) continue;
             const auto x = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));
             const auto y = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetRightVector"));
@@ -236,6 +375,8 @@
                 resident_walls.walls.push_back(std::move(*wall));
             }
         }
+        if (scope.host) publish_runtime_walls();
+        else reconcile_projected_walls(world, at);
     }
 
     void observe_resident_walls(Unreal::UWorld* world, Unreal::UObject* pawn)
@@ -254,6 +395,14 @@
             resident_walls.pawn = pawn;
         }
         const auto now = Clock::now();
+        if (!scope.host && (resident_walls.projected_visit != scope.resident_guest_visit ||
+                            resident_walls.projected_expiry <= now) &&
+            (!resident_walls.projected_rows.empty() || !resident_walls.projected_walls.empty()))
+        {
+            for (auto& wall : resident_walls.projected_walls) release_wall(wall);
+            resident_walls.projected_walls.clear();
+            resident_walls.projected_rows.clear();
+        }
         const auto position = actor_position(pawn);
         if (!position.finite()) return;
         const auto moved = position - resident_walls.scan_position;

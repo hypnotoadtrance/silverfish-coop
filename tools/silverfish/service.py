@@ -63,7 +63,7 @@ from . import native_damage_feedback, native_storm_ambience, native_weather_view
 from . import native_voice
 from . import native_footsteps
 from . import resident_avatar, resident_avatar_motion
-from . import native_anomaly_effects
+from . import native_anomaly_effects, native_exit_walls
 from . import native_destructibles
 from . import native_drum_fire
 from . import native_weapon_fire_view
@@ -2902,6 +2902,9 @@ class Host:
             gameplay[native_downed_markers.KEY] = native_downed_markers.frame(
                 gameplay, positions, self.last_game["map"], self.zone_epoch, character)
         current_world = not self.transitioning and time.monotonic() - self.last_seen < 2
+        if self.resident_native_host and current_world and self.last_game.get("state") == "hosting":
+            if (walls := self.last_game.get(native_exit_walls.KEY)) is not None:
+                gameplay[native_exit_walls.KEY] = {"map": self.last_game["map"], "epoch": self.zone_epoch, "shapes": walls}
         if (character and current_world and self.last_game.get("state") == "hosting"
                 and (cues := self.last_game.get(native_anomaly_effects.KEY))):
             # World effects are available to authenticated guests during visits
@@ -7168,6 +7171,7 @@ class Client:
         self.world_view_projected_at = 0.0
         self.anomaly_playback = native_anomaly_effects.Playback()
         self.acid_pool_playback = native_anomaly_effects.AcidPoolPlayback()
+        self.exit_wall_view = native_exit_walls.Playback()
         self.fixed_explosive_playback = native_anomaly_effects.FixedExplosivePlayback()
         self.drum_fire_playback = native_drum_fire.ResidentPlayback()
         self.mobile_canister_playback = native_anomaly_effects.MobileCanisterPlayback()
@@ -8822,6 +8826,8 @@ class Client:
                 await self.resident_placed_pickup_view.project_quest(self, placement, visit)
             if (placements := self.gameplay.get(native_loose_pickup.QUEST_FRAME)) is not None:
                 await self.resident_placed_pickup_view.project_authored_quests(self, placements, visit)
+            if walls := self.gameplay.get(native_exit_walls.KEY):
+                await self.exit_wall_view.project(self, walls, visit)
             if acid := self.gameplay.get(native_anomaly_effects.ACID_POOLS):
                 await self.acid_pool_playback.project_resident(self, acid, visit)
             if fixed := self.gameplay.get(native_anomaly_effects.FIXED_EXPLOSIVES):

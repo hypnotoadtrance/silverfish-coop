@@ -260,7 +260,7 @@ namespace
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
         resident_breakables_project, resident_acid_project, resident_fixed_project, resident_drum_fire_project,
         resident_mobile_canisters_project, resident_stock_explosion_play, resident_electrodes_project, resident_angler_project,
-        resident_jammer_project,
+        resident_jammer_project, resident_runtime_walls_project,
         resident_prop_host, resident_prop_arm, resident_prop_refuse,
         resident_mindcore_carry, resident_mindcore_guest_lease,
         resident_scientist_progress,
@@ -294,6 +294,7 @@ namespace
     constexpr std::string_view electrodes_action = "native-resident-electrodes-project";
     constexpr std::string_view angler_action = "native-resident-angler-project";
     constexpr std::string_view jammer_action = "native-resident-jammer-project";
+    constexpr std::string_view runtime_walls_action = "native-runtime-exit-walls-project";
     constexpr std::string_view prop_action = "native-prop-carry";
     constexpr std::string_view prop_arm_action = "native-prop-carry-arm-filter";
     constexpr std::string_view prop_refuse_action = "native-prop-carry-refuse";
@@ -646,6 +647,7 @@ namespace
                 if (action == electrodes_action) return NativeCommand::resident_electrodes_project;
                 if (action == angler_action) return NativeCommand::resident_angler_project;
                 if (action == jammer_action) return NativeCommand::resident_jammer_project;
+                if (action == runtime_walls_action) return NativeCommand::resident_runtime_walls_project;
                 if (action == reputation_project_action) return NativeCommand::resident_reputation_project;
                 if (action == party_guest_action) return NativeCommand::resident_party_guest;
                 if (action == party_markers_action) return NativeCommand::resident_party_markers;
@@ -4333,6 +4335,7 @@ namespace
             {
                 frame.append("native-zone-party-guard\t1\n");
                 zone::publish_resident_request();
+                zone::append_runtime_walls(frame);
             }
         }
         else zone::clear_resident_host();
@@ -7757,6 +7760,7 @@ namespace
         const bool electrodes = action == NativeCommand::resident_electrodes_project;
         const bool angler = action == NativeCommand::resident_angler_project;
         const bool jammer = action == NativeCommand::resident_jammer_project;
+        const bool walls = action == NativeCommand::resident_runtime_walls_project;
         auto* world = silverfish::native_title_startup::command_world(engine);
         bool accepted{};
         if (resident_status_sequence(status) && world && session::world_package(world) == fields[2])
@@ -7776,6 +7780,7 @@ namespace
                     else if (electrodes) accepted = hazards::apply_ordinary_electrodes(world, fields[7]);
                     else if (angler) accepted = hazards::apply_ordinary_angler(world, fields[7]);
                     else if (jammer) accepted = silverfish::native_flood_jammer::apply_ordinary_projection(world, fields[7]);
+                    else if (walls) accepted = silverfish::native_zone::apply_runtime_walls(world, fields[4], fields[7]);
                     else if (explosion) accepted = hazards::apply_ordinary_stock_explosion(
                         world, connection->pawns.front().actor, fields[4], fields[7]);
                     else accepted = hazards::apply_ordinary_breakables(world, fields[7]);
@@ -7787,6 +7792,7 @@ namespace
             electrodes ? "native-resident-electrodes-reply" :
             angler ? "native-resident-angler-reply" :
             jammer ? "native-resident-jammer-reply" :
+            walls ? "native-runtime-exit-walls-reply" :
             ground_fire ? "native-resident-drum-fire-reply" :
             canisters ? "native-resident-mobile-canisters-reply" :
             acid ? "native-resident-acid-pools-reply" : fixed ? "native-resident-fixed-explosives-reply"
@@ -9615,7 +9621,7 @@ namespace
                  action == NativeCommand::resident_fixed_project || action == NativeCommand::resident_drum_fire_project ||
                  action == NativeCommand::resident_mobile_canisters_project || action == NativeCommand::resident_stock_explosion_play ||
                  action == NativeCommand::resident_electrodes_project || action == NativeCommand::resident_angler_project ||
-                 action == NativeCommand::resident_jammer_project)
+                 action == NativeCommand::resident_jammer_project || action == NativeCommand::resident_runtime_walls_project)
             dispatch_resident_world_roster(ticket, action, fields, *snapshot, engine);
         else if (resident_weather_command(action))
             dispatch_resident_weather(ticket, action, fields, *snapshot, engine);
@@ -10577,7 +10583,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
         native_action == NativeCommand::resident_acid_project || native_action == NativeCommand::resident_fixed_project ||
         native_action == NativeCommand::resident_drum_fire_project || native_action == NativeCommand::resident_mobile_canisters_project ||
         native_action == NativeCommand::resident_stock_explosion_play || native_action == NativeCommand::resident_electrodes_project ||
-        native_action == NativeCommand::resident_angler_project || native_action == NativeCommand::resident_jammer_project;
+        native_action == NativeCommand::resident_angler_project || native_action == NativeCommand::resident_jammer_project ||
+        native_action == NativeCommand::resident_runtime_walls_project;
     const bool host_carry = native_action == NativeCommand::resident_prop_host;
     const bool mindcore_carry = native_action == NativeCommand::resident_mindcore_carry;
     const bool mindcore_lease = native_action == NativeCommand::resident_mindcore_guest_lease;

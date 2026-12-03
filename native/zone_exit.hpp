@@ -32,6 +32,8 @@ namespace silverfish::native_zone
     // Borrow the exact admitted host roster for the current game-thread call.
     bool configure_resident_host(const session_observation::HostRoster& roster, std::string_view scope);
     bool publish_resident_request();
+    void append_runtime_walls(std::string& frame);
+    bool apply_runtime_walls(RC::Unreal::UWorld* world, std::string_view visit, std::string_view shapes);
     std::optional<ExitRequest> resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     bool release_resident_request(RC::Unreal::UWorld* world, std::string_view scope, std::int64_t ticket);
     void clear_resident_host();

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -2578,6 +2579,30 @@ namespace silverfish::native_zone
         if (!resident_crossing_owner(world, id, ticket)) return false;
         scope.approach = {};
         revoke_crossing();
+        return true;
+    }
+
+    void append_runtime_walls(std::string& frame)
+    {
+        if (scope.host && !scope.resident_id.empty() && resident_walls.world.Get() == scope.world.Get() &&
+            !resident_walls.runtime_rows.empty())
+            frame.append("native-runtime-exit-walls\t").append(resident_walls.runtime_rows).push_back('\n');
+    }
+
+    bool apply_runtime_walls(Unreal::UWorld* world, std::string_view visit, std::string_view shapes)
+    {
+        if (!Unreal::IsInGameThreadRaw() || scope.host || scope.countdown || scope.scripted_dream ||
+            scope.generation != generation.load(std::memory_order_acquire) || visit != scope.resident_guest_visit ||
+            world != resident_walls.world.Get() || scope.local.Get() != resident_walls.pawn.Get() ||
+            !resident_guest_current(scope)) return false;
+        auto rows = parse_projected_walls(shapes);
+        if (!rows) return false;
+        const auto at = actor_position(scope.local.Get());
+        if (!at.finite()) return false;
+        resident_walls.projected_visit = visit;
+        resident_walls.projected_expiry = Clock::now() + projected_wall_lease;
+        resident_walls.projected_rows = std::move(*rows);
+        reconcile_projected_walls(world, at);
         return true;
     }
 

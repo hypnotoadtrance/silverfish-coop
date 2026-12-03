@@ -66,6 +66,7 @@ namespace
     constexpr unsigned disable_stock_wall = 219, pass_disabled_stock_wall = 220, restore_stock_wall = 221;
     constexpr unsigned read_stock_wall_shape = 222;
     constexpr unsigned stage_runtime_exit = 223, read_runtime_exit_wall = 224, cross_runtime_exit = 225, remove_runtime_exit = 226;
+    constexpr unsigned sweep_projected_exit_wall = 227, disable_runtime_exit = 228, enable_runtime_exit = 229;
 
     struct ZoneFixtureRequest
     {
@@ -271,7 +272,8 @@ namespace
         const auto map = session::world_package(world);
         const StockOverlap* route{};
         unsigned step = request.action;
-        const bool runtime_source = step == read_runtime_exit_wall || step == cross_runtime_exit;
+        const bool runtime_source = step == read_runtime_exit_wall || step == cross_runtime_exit ||
+            step == disable_runtime_exit || step == enable_runtime_exit;
         if (step == read_runtime_exit_wall) step = read_stock_wall_shape;
         if (step == cross_runtime_exit) step = 200;
         auto pawn_name = std::string_view{request.pawn};
@@ -305,7 +307,8 @@ namespace
             const auto& peer = roster.roster->guests.front();
             if (peer.state == session::RosterMemberState::ready && peer.pawn_name == pawn_name) remote = peer.pawn;
         }
-        else if (step == dock_wall_guest_attempt && RC::to_utf8_string(local->GetFullName()) == request.pawn)
+        else if ((step == dock_wall_guest_attempt || step == sweep_projected_exit_wall) &&
+                 RC::to_utf8_string(local->GetFullName()) == request.pawn)
         {
             const auto snapshot = session::observe(world, session::Seat::guest, map, false);
             if (snapshot && snapshot->pawns.size() == 2 && snapshot->pawns.front().actor == local)
@@ -338,6 +341,14 @@ namespace
             exit = runtime_exit_fixture.Get();
             if (!exact(exit, stock_exit_type) || exit->HasAnyFlags(U::RF_WasLoaded) ||
                 static_cast<U::AActor*>(exit)->GetWorld() != world) return "zone_fixture_runtime_exit_missing";
+            if (step == disable_runtime_exit || step == enable_runtime_exit)
+            {
+                auto* actor = static_cast<U::AActor*>(exit);
+                const bool enable = step == enable_runtime_exit;
+                actor->SetActorEnableCollision(enable);
+                if (actor->GetActorEnableCollision() != enable) return "zone_fixture_runtime_exit_toggle_failed";
+                return enable ? "stock-runtime-exit-enabled" : "stock-runtime-exit-disabled";
+            }
         }
         auto* tag = field<U::FStrProperty>(exit, STR("Entrance Tag"));
         auto* marker_tag = field<U::FStrProperty>(marker, STR("EntranceTag"));
@@ -414,6 +425,20 @@ namespace
                 return "zone_fixture_wall_party_not_separated";
             force_update(retreating);
             return "stock_wall_party_separated";
+        }
+        if (step == sweep_projected_exit_wall)
+        {
+            const FixtureVector origin{original.X(), original.Y(), original.Z()};
+            const auto lane = std::clamp(zone_fixture_side(origin, *center, tangent), -interior, interior);
+            const auto target = point(std::max(0., depth - 135.), lane, original.GetZ());
+            const auto hit = zone_fixture_sweep(local, target);
+            if (!local->K2_TeleportTo(original, facing)) return "zone_fixture_projected_exit_restore_failed";
+            if (!hit || !exact(*hit, STR("/Script/Engine.TriggerBox")) || (*hit)->HasAnyFlags(U::RF_WasLoaded))
+                return "zone_fixture_projected_exit_no_blocker";
+            const auto shape = zone_fixture_vector(object_field(*hit, STR("RootComponent")),
+                STR("/Script/Engine.BoxComponent:GetScaledBoxExtent"));
+            if (!shape) return "zone_fixture_projected_exit_extent";
+            return std::format("stock-projected-exit-wall\t{:.2f}\t{:.2f}", (*shape)[0], (*shape)[1]);
         }
         if (step == pass_disabled_stock_wall)
         {
@@ -1649,6 +1674,8 @@ namespace
             return reason;
         };
         spawned->SetActorEnableCollision(false);
+        if (reflect::flag(spawned, STR("bReplicates")) != false)
+            return fail("zone_fixture_runtime_exit_must_be_host_only");
         if (!spawned->K2_TeleportTo(at, rotation) || spawned->HasAnyFlags(U::RF_WasLoaded) ||
             !silverfish::native_zone::visible_actor_level(spawned, world))
             return fail("zone_fixture_runtime_exit_transform");
@@ -2873,7 +2900,8 @@ namespace
                 if (lease->role == Role::client && request->action == 1)
                     result = zone_fixture_inventory(native_scene->seat);
                 else if ((lease->role == Role::host && request->action > 1) ||
-                         (lease->role == Role::client && request->action == dock_wall_guest_attempt))
+                         (lease->role == Role::client &&
+                           (request->action == dock_wall_guest_attempt || request->action == sweep_projected_exit_wall)))
                     result = zone_fixture_cross(native_scene->seat, *request, lease->role);
             }
         }
@@ -2894,7 +2922,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 {
     bool action_enabled = action >= 1 && action <= 4;
     action_enabled |= action >= 198 && action <= 200;
-    action_enabled |= action >= disable_stock_wall && action <= remove_runtime_exit;
+    action_enabled |= action >= disable_stock_wall && action <= enable_runtime_exit;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
     action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
     action_enabled |= action >= dock_wall_host_retreat && action <= dock_wall_host_cross &&

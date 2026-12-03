@@ -6127,6 +6127,41 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
     return bound()
 
 
+async def prove_guest_runtime_exit_wall(shared, fixture, client, identity):
+    from tools.silverfish import native_exit_walls
+
+    match = lambda row: quick_slot_match(identity, row)
+    for phase in ("present", "removed", "restored", "expired", "renewed"):
+        staged = await message(shared / f"b-runtime-guest-wall-{phase}.json", match, timeout=45)
+        expected = staged["extent"]
+        raw = b""
+
+        async def observe():
+            nonlocal raw
+            async with asyncio.timeout(8):
+                while True:
+                    frame = client.gameplay.get(native_exit_walls.KEY, {})
+                    if frame.get("epoch") == identity["visit"] and frame.get("shapes") == staged["shapes"]:
+                        raw = await fixture.action(227, identity["pawn"])
+                        if raw.startswith(b"stock-projected-exit-wall\t"):
+                            extent = [float(axis) for axis in raw.split(b"\t")[1:]]
+                            if extent == expected:
+                                return extent
+                    await asyncio.sleep(.08)
+
+        try:
+            if phase == "expired":
+                with patch.object(client.exit_wall_view, "project", return_value=None):
+                    extent = await observe()
+            else:
+                extent = await observe()
+        except TimeoutError as error:
+            raise TimeoutError(f"Guest {phase} wall did not reach {expected!r}: {raw!r}") from error
+        runtime.write_json(shared / f"a-runtime-guest-wall-{phase}.json", {
+            **identity, "extent": extent, "shapes": staged["shapes"], "verified": True,
+        })
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -6265,6 +6300,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_backpack_merge(shared, fixture, client, identity),
                            name="backpack-merge", area=OBSERVATORY)
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("guest_runtime_exit_wall") is True:
+        await prove_guest_runtime_exit_wall(shared, fixture, client, identity)
+
     for index, route in enumerate(ROUTES, 1):
         old = identity
         started = time.time()
@@ -6994,6 +7032,40 @@ async def prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, c
     })
 
 
+async def prove_host_runtime_exit_wall_guest(shared, fixture, host, guest, pawn, extent, stock_extent):
+    from tools.silverfish import native_exit_walls
+
+    async def settle(phase, target):
+        def shape_ready():
+            game = host.last_game
+            shapes = game.get(native_exit_walls.KEY)
+            if phase == "removed":
+                return (shapes,) if shapes == "-" else None
+            if shapes and shapes != "-":
+                return (shapes,)
+            return None
+
+        shapes, = await wait_for(shape_ready, f"the host {phase} runtime exit shape", timeout=8)
+        runtime.write_json(shared / f"b-runtime-guest-wall-{phase}.json", {
+            **guest, "extent": target, "shapes": shapes,
+        })
+        applied = await message(shared / f"a-runtime-guest-wall-{phase}.json",
+                                lambda row: quick_slot_match(guest, row), timeout=12)
+        assert applied["verified"] and applied["extent"] == target and applied["shapes"] == shapes, applied
+
+    await settle("present", extent)
+    try:
+        disabled = await fixture.action(228, pawn)
+        assert disabled == b"stock-runtime-exit-disabled", disabled
+        await settle("removed", stock_extent)
+    finally:
+        enabled = await fixture.action(229, pawn)
+    assert enabled == b"stock-runtime-exit-enabled", enabled
+    await settle("restored", extent)
+    await settle("expired", stock_extent)
+    await settle("renewed", extent)
+
+
 async def travel_host(shared, engine, host, pause_exit, identity, character, pawn, name, checkpoint, bound):
     fixture = StockZoneFixture(host, pause_exit, "host")
     session = identity["session"]
@@ -7250,6 +7322,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 if sweep:
                     actual = await fixture.action(2, pawn)
                     assert actual == b"stock_approach_positioned", (route, actual)
+                if runtime_exit and runtime.read_json(shared / SELECTABLE_SETTINGS).get("guest_runtime_exit_wall") is True:
+                    lifecycle_proof = runtime.read_json(shared / "b-wall-source-lifecycle.json")
+                    await prove_host_runtime_exit_wall_guest(shared, fixture, host, guest, pawn, blocker,
+                                                            lifecycle_proof["original_extent"])
+                    assert checkpoint(engine)["revision"] == revision
                 crossing = 225 if runtime_exit else 200 if sweep else 4
                 async with asyncio.timeout(5):
                     while True:
