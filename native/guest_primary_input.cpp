@@ -2605,14 +2605,20 @@ namespace silverfish::native_guest_primary_input
     bool dispatch_crossroads_spade_fixture(RC::Unreal::UObject* pawn, RC::Unreal::UObject* spade, bool down)
     {
         if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") ||
-            !env("SILVERFISH_COOP_NATIVE_ZONE") || !env("SILVERFISH_COOP_NATIVE_FIXTURES") || !env("SILVERFISH_COOP_HEADLESS") ||
+            !env("SILVERFISH_COOP_NATIVE_ZONE") || !env("SILVERFISH_COOP_HEADLESS") ||
             !live(pawn) || !live(spade) || pawn->GetClassPrivate() != find<U::UClass>(pawn_path) ||
             spade->GetClassPrivate() != find<U::UClass>(STR("/Game/Classes/Equipment/MeleeWep_Spade.MeleeWep_Spade_C")) ||
             object_field(pawn, STR("EquipedItem")) != spade) return false;
         auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
         auto* role = field<U::FByteProperty>(pawn, STR("Role"));
         if (!live(world) || world->GetPathName() != STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P") ||
-            !role || role->GetPropertyValueInContainer(pawn) != 3) return false;
+            !role) return false;
+        const auto local_role = role->GetPropertyValueInContainer(pawn);
+        if (!(local_role == 3 && env("SILVERFISH_COOP_NATIVE_FIXTURES"))
+#ifdef SILVERFISH_PRIVATE_STOCK_DIG
+            && !(local_role == 2 && env("SILVERFISH_COOP_NATIVE_STOCK_DIG_PROOF"))
+#endif
+            ) return false;
         auto* action = find<U::UObject>(action_path);
         auto* type = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));
         if (!live(action) || !type || action->GetClassPrivate() != type) return false;

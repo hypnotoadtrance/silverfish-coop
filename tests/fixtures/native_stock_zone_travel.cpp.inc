@@ -2295,6 +2295,10 @@ namespace
     bool stock_rest_fixture_enabled();
     std::string stock_rest_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_melee_fixture_enabled();
+#ifdef SILVERFISH_PRIVATE_STOCK_DIG
+    bool stock_dig_fixture_enabled();
+    std::string stock_dig_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
+#endif
     void stock_melee_fixture_sample();
     std::string stock_melee_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_host_prop_fixture_enabled();
@@ -2816,6 +2820,10 @@ namespace
                     result = stock_rest_fixture_run(native_scene->seat, *request, lease->role);
                 else if (request->action >= 88 && request->action <= 92 && stock_melee_fixture_enabled())
                     result = stock_melee_fixture_run(native_scene->seat, *request, lease->role);
+#ifdef SILVERFISH_PRIVATE_STOCK_DIG
+                else if (request->action >= 233 && request->action <= 237 && stock_dig_fixture_enabled())
+                    result = stock_dig_fixture_run(native_scene->seat, *request, lease->role);
+#endif
                 else if (((request->action >= 93 && request->action <= 95) ||
                     request->action == stock_host_prop_impulse_action) && stock_host_prop_fixture_enabled())
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
@@ -2968,6 +2976,9 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= ((action >= 84 && action <= 87) ||
         (action >= streamed_rest_first_action && action <= streamed_rest_load_action)) && stock_rest_fixture_enabled();
     action_enabled |= (action >= 88 && action <= 92) && stock_melee_fixture_enabled();
+#ifdef SILVERFISH_PRIVATE_STOCK_DIG
+    action_enabled |= action >= 233 && action <= 237 && stock_dig_fixture_enabled();
+#endif
     action_enabled |= ((action >= 93 && action <= 95) || action == stock_host_prop_impulse_action) &&
         stock_host_prop_fixture_enabled();
     action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);

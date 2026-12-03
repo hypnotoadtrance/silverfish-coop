@@ -88,7 +88,8 @@ namespace
             return item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(item));
         }
 
-        bool seed(U::UObject* pawn, U::UObject* save, U::UClass* pipe, U::FScriptArrayHelper& slots) const
+        bool seed(U::UObject* pawn, U::UObject* save, U::UClass* item, U::FScriptArrayHelper& slots,
+                  const MeleeGuid& item_guid = melee_fixture_guid) const
         {
             auto* slot = slots.GetRawPtr(melee_fixture_slot);
             auto* backpack = field<U::FArrayProperty>(save, STR("PlayerBackpack"));
@@ -98,20 +99,20 @@ namespace
             U::FScriptArrayHelper pack(backpack, backpack->ContainerPtrToValuePtr<void>(save));
             if (pack.Num() < 0 || pack.Num() > 4096) return false;
             for (int index = 0; index < pack.Num(); ++index)
-                if (guid(pack.GetRawPtr(index)) == melee_fixture_guid) return false;
+                if (guid(pack.GetRawPtr(index)) == item_guid) return false;
             const auto count = slots.Num();
             for (int index = 0; index < count; ++index)
-                if (guid(slots.GetRawPtr(index)) == melee_fixture_guid) return false;
+                if (guid(slots.GetRawPtr(index)) == item_guid) return false;
 
-            auto* defaults = pipe->GetClassDefaultObject().Get();
+            auto* defaults = item->GetClassDefaultObject().Get();
             const auto free_value = [row = row](void* value) { row->DestroyAndFreeValue(value); };
             std::unique_ptr<void, decltype(free_value)> staged{row->AllocateAndInitializeValue(), free_value};
-            if (!defaults || defaults->GetClassPrivate() != pipe || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            if (!defaults || defaults->GetClassPrivate() != item || !defaults->HasAnyFlags(U::RF_ClassDefaultObject) ||
                 !staged || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, staged.get()) ||
-                type(staged.get()) != pipe || !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save ||
+                type(staged.get()) != item || !live(pawn) || !live(save) || object_field(pawn, STR("Save")) != save ||
                 slots.Num() != count || slots.GetRawPtr(melee_fixture_slot) != slot ||
                 guid(slot) != MeleeGuid{} || type(slot)) return false;
-            std::memcpy(identity->ContainerPtrToValuePtr<void>(staged.get()), melee_fixture_guid.data(), sizeof(MeleeGuid));
+            std::memcpy(identity->ContainerPtrToValuePtr<void>(staged.get()), item_guid.data(), sizeof(MeleeGuid));
             row->CopyCompleteValue(slot, staged.get());
             return row->Identical(slot, staged.get());
         }

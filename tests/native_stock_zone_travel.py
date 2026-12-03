@@ -55,6 +55,7 @@ OBSERVATORY_GAS_LAMPS = tuple(
     for variant in ("01", "02")
 )
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
+STOCK_DIG_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DIG_PROOF"
 STOCK_HOST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF"
 STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
 STOCK_HOST_PROP_ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
@@ -1480,16 +1481,129 @@ def lose_stock_combat_reply(bridge, action, matches):
             raise LocalCommandReplyUnavailable("private loss after stock combat settlement")
         receipt = await original(name, *args, **options)
         reads.append((args, options["command_id"], receipt))
-        if action == native_resident_combat.CONTACT:
+        conflicts = {
+            native_resident_combat.CONTACT: "native_weapon_contact_operation_conflict",
+            native_resident_combat.DIG: "stock_guest_dig_operation_conflict",
+        }
+        if action in conflicts:
             altered = list(args)
             altered[3] = str(int(altered[3]) + 1)
             conflict = await original(recover, *altered, timeout=2, update_status=False)
-            assert conflict["status"] == "native_weapon_contact_operation_conflict", conflict
+            assert conflict["status"] == conflicts[action], conflict
         return receipt
 
     with patch.object(bridge, "command", new=command):
         yield
     assert len(mutations) == 1 and reads == mutations, (mutations, reads)
+
+
+async def stock_dig_action(fixture, action, owner, expected, waiting):
+    async with asyncio.timeout(10):
+        while True:
+            result = await fixture.action(action, owner)
+            if result != waiting:
+                assert result == expected, result
+                return
+            await asyncio.sleep(.15)
+
+
+async def stock_dig_holes(fixture):
+    tag, shared, preview, *point = (await fixture.action(235)).split(b"\t")
+    assert tag == b"stock-dig-holes" and len(point) in (0, 3), (tag, point)
+    return {"shared": int(shared), "preview": int(preview), "point": list(map(float, point))}
+
+
+async def stock_dig_shared_hole(fixture):
+    async with asyncio.timeout(6):
+        while True:
+            hole = await stock_dig_holes(fixture)
+            assert hole["shared"] <= 1 and hole["preview"] <= 1, hole
+            if hole["shared"] == 1 and hole["preview"] == 0:
+                return hole
+            await asyncio.sleep(.10)
+
+
+async def prove_guest_dig_recovery(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    initial = fingerprint(client.bridge.process.profile)
+    assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
+    ready = await message(shared / "b-stock-dig-seeded.json", match, timeout=16)
+    owner, guid = "local", ready["guid"]
+    await stock_dig_action(fixture, 233, owner, f"stock-dig-staged\t{guid}".encode(), b"stock-dig-waiting-for-spade")
+    try:
+        await message(shared / "b-stock-dig-armed.json", match, timeout=12)
+        relay = client.guest_personal_actions
+
+        send = relay._send
+        reports = []
+
+        async def observe_send(worker, record):
+            if worker is client and isinstance(record, native_resident_combat.DigInput) and record.body.startswith(f"{guid}|"):
+                preview = await stock_dig_holes(fixture)
+                assert preview == {"shared": 0, "preview": 1, "point": []}, preview
+                reports.append(record.body)
+            return await send(worker, record)
+
+        with patch.object(relay, "_send", observe_send):
+            await stock_dig_action(fixture, 236, owner, b"stock-dig-pressed", b"stock-dig-waiting-for-position")
+            applied = await message(shared / "b-stock-dig-applied.json", match, timeout=16)
+        proof = applied["receipt"]
+        assert reports == [proof["contact"]], (reports, proof)
+        guest = await stock_dig_shared_hole(fixture)
+        assert math.dist(guest["point"], applied["hole"]["point"]) < 1, (guest, applied)
+        target = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
+        replay = await client.gameplay_action(native_resident_combat.DIG, proof["operation_id"], target)
+        assert replay[native_resident_combat.DigInput.result_key] == proof and await stock_dig_holes(fixture) == guest
+        assert fingerprint(client.bridge.process.profile) == initial
+        runtime.write_json(shared / "a-stock-dig-replayed.json",
+                           {**identity, "verified": True, "hole": guest, "preview_before_relay": True})
+    finally:
+        await stock_dig_action(fixture, 237, owner, b"stock-dig-restored", b"stock-dig-waiting-for-original-item")
+    runtime.write_json(shared / "a-stock-dig-restored.json", identity)
+
+
+async def prove_host_dig_recovery(shared, fixture, engine, host, identity, character, pawn, checkpoint):
+    match = lambda row: quick_slot_match(identity, row)
+    owner = f"{host.last_game['save_scope']}|{character}|{pawn}"
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    assert await stock_dig_holes(fixture) == {"shared": 0, "preview": 0, "point": []}
+    tag, guid = (await fixture.action(233, owner)).decode().split("\t")
+    assert tag == "stock-dig-staged" and len(guid) == 32 and guid.isascii(), (tag, guid)
+    try:
+        runtime.write_json(shared / "b-stock-dig-seeded.json", {**identity, "guid": guid})
+        await stock_dig_action(fixture, 234, owner, b"stock-dig-held", b"stock-dig-waiting-for-spade")
+
+        def receipt():
+            visit, receipts = host.resident_combat.dig_completed.get(character, (None, {}))
+            if visit is None or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                    identity["session"], identity["visit"], CROSSROADS, pawn):
+                return None
+            for _fingerprint, result in receipts.values():
+                proof = result[native_resident_combat.DigInput.result_key]
+                if proof["contact"].startswith(f"{guid}|"):
+                    return proof
+            return None
+
+        with lose_stock_combat_reply(engine.bridge, native_resident_combat.DIG,
+                                     lambda body: body.startswith(f"{guid}|")):
+            runtime.write_json(shared / "b-stock-dig-armed.json", identity)
+            proof = await wait_for(receipt, "one recovered host shovel settlement", timeout=12)
+        _, contact, _normal, _material = native_resident_combat.parse_body(
+            native_resident_combat.DIG, proof["contact"], proof["sequence"])
+        hole = await stock_dig_shared_hole(fixture)
+        assert math.dist(hole["point"], contact) < 5, (hole, proof)
+        runtime.write_json(shared / "b-stock-dig-applied.json", {**identity, "receipt": proof, "hole": hole})
+        guest = await message(shared / "a-stock-dig-replayed.json", match, timeout=12)
+        assert guest["verified"] and guest["preview_before_relay"] and await stock_dig_holes(fixture) == hole
+        await message(shared / "a-stock-dig-restored.json", match, timeout=10)
+    finally:
+        await stock_dig_action(fixture, 237, owner, b"stock-dig-restored", b"stock-dig-waiting-for-original-item")
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+    runtime.write_json(shared / "b-stock-dig-proof.json", {
+        **identity, "verified": True, "checkpoint_unchanged": True, "reply_recovered": True,
+        "hole": hole, "guest_hole": guest["hole"], "sequence": proof["sequence"], "operation": proof["operation_id"],
+    })
 
 
 async def prove_host_reload(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -6555,6 +6669,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
                 await run_optional(shared, identity, "a", crates.guest_host_trunk(
                     shared, fixture, client, identity), name="host-trunk", area=CROSSROADS, timeout=85)
+        if index == 1 and os.environ.get(STOCK_DIG_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_dig_recovery(shared, fixture, client, identity),
+                               name="dig-recovery", area=CROSSROADS, timeout=60)
         if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
@@ -7616,6 +7735,12 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
                 await run_optional(shared, guest, "b", crates.host_stock_trunk(
                     shared, fixture, engine, host, guest, pawn, checkpoint), name="host-trunk", area=CROSSROADS, timeout=85)
+        if index == 1 and os.environ.get(STOCK_DIG_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_dig_recovery(
+                shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                name="dig-recovery", area=CROSSROADS, timeout=60)
         if index == 1 and os.environ.get(STOCK_POWER_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
 
