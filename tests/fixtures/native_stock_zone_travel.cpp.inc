@@ -65,6 +65,7 @@ namespace
     constexpr unsigned streamed_rest_first_action = 214, streamed_rest_load_action = 218;
     constexpr unsigned disable_stock_wall = 219, pass_disabled_stock_wall = 220, restore_stock_wall = 221;
     constexpr unsigned read_stock_wall_shape = 222;
+    constexpr unsigned stage_runtime_exit = 223, read_runtime_exit_wall = 224, cross_runtime_exit = 225, remove_runtime_exit = 226;
 
     struct ZoneFixtureRequest
     {
@@ -260,12 +261,18 @@ namespace
         return "stock-wall-source-restored";
     }
 
+    U::FWeakObjectPtr runtime_exit_fixture;
+    std::string stage_runtime_exit_fixture(U::UWorld*, U::AActor*, U::AActor*, U::UObject*);
+
     std::string zone_fixture_cross(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const auto map = session::world_package(world);
         const StockOverlap* route{};
         unsigned step = request.action;
+        const bool runtime_source = step == read_runtime_exit_wall || step == cross_runtime_exit;
+        if (step == read_runtime_exit_wall) step = read_stock_wall_shape;
+        if (step == cross_runtime_exit) step = 200;
         auto pawn_name = std::string_view{request.pawn};
         std::string_view disable;
         if (step == disable_stock_wall)
@@ -315,6 +322,22 @@ namespace
         if (!exact(exit, stock_exit_type) || static_cast<U::AActor*>(exit)->GetWorld() != world ||
             !exit->HasAnyFlags(U::RF_WasLoaded) || !live(marker) || static_cast<U::AActor*>(marker)->GetWorld() != world)
             return "zone_fixture_stock_exit_unavailable";
+        if (step == remove_runtime_exit)
+        {
+            auto* spawned = U::Cast<U::AActor>(runtime_exit_fixture.Get());
+            if (!live(spawned) || spawned->GetWorld() != world) return "zone_fixture_runtime_exit_missing";
+            spawned->SetActorEnableCollision(false);
+            spawned->K2_DestroyActor();
+            runtime_exit_fixture.Reset();
+            static_cast<U::AActor*>(exit)->SetActorEnableCollision(true);
+            return "stock-runtime-exit-removed";
+        }
+        if (runtime_source)
+        {
+            exit = runtime_exit_fixture.Get();
+            if (!exact(exit, stock_exit_type) || exit->HasAnyFlags(U::RF_WasLoaded) ||
+                static_cast<U::AActor*>(exit)->GetWorld() != world) return "zone_fixture_runtime_exit_missing";
+        }
         auto* tag = field<U::FStrProperty>(exit, STR("Entrance Tag"));
         auto* marker_tag = field<U::FStrProperty>(marker, STR("EntranceTag"));
         if (!tag || !marker_tag) return "zone_fixture_stock_tag_schema";
@@ -327,6 +350,8 @@ namespace
         if (!exact(box, stock_box_type) || box->GetOuterPrivate() != exit ||
             !live(arrow) || arrow->GetOuterPrivate() != marker)
             return "zone_fixture_stock_components_unavailable";
+        if (step == stage_runtime_exit)
+            return stage_runtime_exit_fixture(world, local, static_cast<U::AActor*>(exit), box);
         if (step == disable_stock_wall || step == restore_stock_wall)
             return wall_fixture_toggle(static_cast<U::AActor*>(exit), box, disable);
         if (step == pass_disabled_stock_wall)
@@ -1592,6 +1617,70 @@ namespace
     bool stock_fixture_publish_guest_pose(const Seat&, U::AActor* pawn);
 #endif
 
+    std::string stage_runtime_exit_fixture(U::UWorld* world, U::AActor* pawn, U::AActor* source, U::UObject* source_box)
+    {
+        namespace reflect = silverfish::weather_reflection;
+        constexpr auto vector = STR("/Script/CoreUObject.Vector");
+        constexpr auto scaled_path = STR("/Script/Engine.BoxComponent:GetScaledBoxExtent");
+        constexpr auto unscaled_path = STR("/Script/Engine.BoxComponent:GetUnscaledBoxExtent");
+        constexpr auto location_path = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        auto* level = field<U::FSoftObjectProperty>(source, STR("NextLevel"));
+        auto* entrance = field<U::FStrProperty>(source, STR("Entrance Tag"));
+        auto* time = field<U::FDoubleProperty>(source, STR("Travel_TimeStep"));
+        const auto extent = zone_fixture_vector(source_box, scaled_path);
+        const auto center = zone_fixture_vector(source_box, location_path);
+        if (live(runtime_exit_fixture.Get()) || !source->GetActorEnableCollision() ||
+            !level || !entrance || !time || !extent || !center)
+            return "zone_fixture_runtime_exit_setup";
+
+        const auto at = source->K2_GetActorLocation();
+        const auto rotation = source->K2_GetActorRotation();
+        auto* spawned = stock_weather_spawn(world, pawn, source->GetClassPrivate(), at, 1, [&](U::AActor* actor) {
+            actor->SetActorEnableCollision(false);
+            auto* target = level->ContainerPtrToValuePtr<void>(actor);
+            level->CopyCompleteValue(target, level->ContainerPtrToValuePtr<void>(source));
+            entrance->SetPropertyValueInContainer(actor, entrance->GetPropertyValueInContainer(source));
+            time->SetPropertyValueInContainer(actor, 7.);
+            return true;
+        });
+        if (!live(spawned)) return "zone_fixture_runtime_exit_spawn";
+        const auto fail = [&](const char* reason) {
+            spawned->SetActorEnableCollision(false);
+            spawned->K2_DestroyActor();
+            return reason;
+        };
+        spawned->SetActorEnableCollision(false);
+        if (!spawned->K2_TeleportTo(at, rotation) || spawned->HasAnyFlags(U::RF_WasLoaded) ||
+            !silverfish::native_zone::visible_actor_level(spawned, world))
+            return fail("zone_fixture_runtime_exit_transform");
+        auto* box = object_field(spawned, STR("Box"));
+        const auto current_center = zone_fixture_vector(box, location_path);
+        const auto scaled = zone_fixture_vector(box, scaled_path);
+        auto unscaled = zone_fixture_vector(box, unscaled_path);
+        if (!current_center || !scaled || !unscaled ||
+            std::min({(*scaled)[0], (*scaled)[1], (*scaled)[2]}) < 1.)
+            return fail("zone_fixture_runtime_exit_extent");
+        for (std::size_t dimension = 0; dimension < 3; ++dimension)
+        {
+            if (std::abs((*current_center)[dimension] - (*center)[dimension]) >= 1.)
+                return fail("zone_fixture_runtime_exit_center");
+            // A different width lets the sweep distinguish this blocker from the placed one.
+            const double target = (*extent)[dimension] + (dimension < 2 ? 60. : 0.);
+            (*unscaled)[dimension] *= target / (*scaled)[dimension];
+        }
+
+        reflect::Call resize{box, STR("/Script/Engine.BoxComponent:SetBoxExtent"), 2, 25};
+        if (!resize.structure(STR("InBoxExtent"), 0, sizeof(FixtureVector), vector) ||
+            !resize.set_bool(STR("bUpdateOverlaps"), sizeof(FixtureVector), false))
+            return fail("zone_fixture_runtime_exit_resize");
+        resize.copy_at(0, *unscaled);
+        resize.invoke(box);
+        source->SetActorEnableCollision(false);
+        spawned->SetActorEnableCollision(true);
+        runtime_exit_fixture = spawned;
+        return "stock-runtime-exit-staged\t" + RC::to_utf8_string(spawned->GetName());
+    }
+
     std::string stock_arrival_marker_fixture(const session::HostRoster& roster)
     {
         constexpr std::string_view tag{"CoopFixtureArrivalMarker"};
@@ -2770,7 +2859,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 {
     bool action_enabled = action >= 1 && action <= 4;
     action_enabled |= action >= 198 && action <= 200;
-    action_enabled |= action >= disable_stock_wall && action <= read_stock_wall_shape;
+    action_enabled |= action >= disable_stock_wall && action <= remove_runtime_exit;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
     action_enabled |= action >= 190 && action <= 196 && stock_dock_combat_fixture_enabled();
     action_enabled |= action >= dock_wall_host_retreat && action <= dock_wall_host_cross &&

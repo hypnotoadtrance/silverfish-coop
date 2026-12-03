@@ -148,11 +148,10 @@
         return nullptr;
     }
 
-    Unreal::UObject* resident_wall_box(Unreal::UObject* source, Unreal::UWorld* world)
+    Unreal::UObject* resident_wall_box(Unreal::UObject* source)
     {
         auto* actor = static_cast<Unreal::AActor*>(source);
-        if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision() ||
-            !actor->HasAnyFlags(Unreal::RF_WasLoaded) || !active_exit_level(actor, world)) return nullptr;
+        if (!live_actor_for_wall(actor) || !actor->GetActorEnableCollision()) return nullptr;
         auto* parent = field<Unreal::FWeakObjectProperty>(actor, STR("ParentComponent"));
         if (parent && parent->GetPropertyValueInContainer(actor).Get()) return nullptr;
         auto* box = wall_engine::object_field(actor, STR("Box"));
@@ -171,7 +170,7 @@
             std::max({extent->x, extent->y, extent->z}) > 10000) return {};
         const auto offset = at - *center;
         const double reach = std::hypot(extent->x, extent->y, extent->z) + wall_discovery_distance;
-        if (offset.dot(offset) > reach * reach) return {};
+        if (offset.dot(offset) > reach * reach || !active_exit_level(source, world)) return {};
 
         if (wall_engine::read_bool(box, STR("/Script/Engine.PrimitiveComponent:K2_IsQueryCollisionEnabled")) != true)
             return {};
@@ -195,7 +194,7 @@
     {
         std::erase_if(resident_walls.walls, [&](auto& wall) {
             auto* source = wall.source.Get();
-            auto* box = resident_wall_box(source, world);
+            auto* box = resident_wall_box(source);
             if (box && box == wall.box.Get() && live_actor_for_wall(wall.blocker.Get()))
             {
                 auto current = read_resident_wall(world, source, box, at);
@@ -223,7 +222,7 @@
         {
             if (std::ranges::any_of(resident_walls.walls, [actor](const auto& wall) { return wall.source.Get() == actor; }))
                 continue;
-            auto* box = resident_wall_box(actor, world);
+            auto* box = resident_wall_box(actor);
             auto wall = read_resident_wall(world, actor, box, at);
             if (!wall) continue;
             const auto x = wall_transform_part(box, STR("/Script/Engine.SceneComponent:GetForwardVector"));

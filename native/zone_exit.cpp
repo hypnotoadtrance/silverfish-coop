@@ -823,7 +823,9 @@ namespace
     const Authored::Route* expanded_route(const Scope& current, Unreal::UObject* actor)
     {
         auto* world = static_cast<Unreal::UWorld*>(current.world.Get());
-        return !current.authored_world.empty() && live_object(actor) && world && in_persistent_level(actor, world)
+        return !current.authored_world.empty() && live_object(actor) && world &&
+            (current.resident_id.empty() || actor->HasAnyFlags(Unreal::RF_WasLoaded)) &&
+            in_persistent_level(actor, world)
             ? Authored::find(current.authored_world, actor->GetName()) : nullptr;
     }
 

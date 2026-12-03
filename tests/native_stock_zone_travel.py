@@ -7158,10 +7158,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     old_driver = None
     legs = []
 
-    def prior_event(route):
+    def prior_event(route, actor):
         matches = [row for row in worker_events(host.control) if
                    row.get("event") == "native_authored_zone_request" and row.get("source") == route.source
-                   and row.get("destination") == route.destination and row.get("actor") == route.actor
+                   and row.get("destination") == route.destination and row.get("actor") == actor
                    and row.get("entrance") == route.entrance]
         assert len(matches) <= 1, matches
         return matches[0] if matches else None
@@ -7202,7 +7202,8 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                      "receipt": wipe_proof["departure"]}
             assert checkpoint(engine)["revision"] > revision
         else:
-            assert prior_event(route) is None
+            actor = route.actor
+            assert prior_event(route, actor) is None
             for step, result in ((2, b"stock_approach_positioned"), (3, b"stock_approach_positioned")):
                 actual = await fixture.action(step, pawn)
                 assert actual == result, (route, step, actual)
@@ -7214,6 +7215,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     shared, fixture, engine, host, guest, pawn, checkpoint, identity["scope"]),
                     name="downed-travel-source", area=OBSERVATORY, timeout=55)
             lifecycle = index == 1 and runtime.read_json(shared / SELECTABLE_SETTINGS).get("stock_wall_lifecycle") is True
+            runtime_exit = lifecycle and runtime.read_json(shared / SELECTABLE_SETTINGS).get("stock_runtime_exit") is True
             sweep = lifecycle or index == 1 and os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF") == "1"
             if sweep:
                 actual = await fixture.action(198, pawn)
@@ -7224,18 +7226,50 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                 assert actual == b"stock_wall_blocked_separated_host", (route, actual)
                 if lifecycle:
                     await prove_stock_exit_wall_lifecycle(shared, fixture, host, engine, pawn, checkpoint)
-                actual = await fixture.action(2, pawn)
-                assert actual == b"stock_approach_positioned", (route, actual)
-            crossing = 200 if sweep else 4
-            async with asyncio.timeout(5):
-                while True:
-                    actual = await fixture.action(crossing, pawn)
-                    if actual != b"zone_fixture_wall_waiting_for_regroup":
-                        break
-                    await asyncio.sleep(.075)
-            assert actual == b"stock_overlap_entered", (route, crossing, actual)
-            event = await wait_for(lambda: prior_event(route), f"the exact stock overlap result on leg {index}", timeout=42)
+            staged, blocker = None, None
+            try:
+                if runtime_exit:
+                    actual = await fixture.action(223, pawn)
+                    prefix = b"stock-runtime-exit-staged\t"
+                    assert actual.startswith(prefix), actual
+                    staged = actor = actual.removeprefix(prefix).decode("ascii")
+                    pending = (b"stock-wall-fixture-waiting-for-resize", b"zone_fixture_wall_separated_pawn_crossed",
+                               b"zone_fixture_wall_no_blocker_hit")
+                    async with asyncio.timeout(5):
+                        while (actual := await fixture.action(224, pawn)) in pending:
+                            await asyncio.sleep(.08)
+                    assert actual.startswith(b"stock-wall-fixture-sized\t"), actual
+                    blocker = [float(value) for value in actual.split(b"\t")[1:]]
+                    assert prior_event(route, actor) is None and checkpoint(engine)["revision"] == revision
+                if sweep:
+                    actual = await fixture.action(2, pawn)
+                    assert actual == b"stock_approach_positioned", (route, actual)
+                crossing = 225 if runtime_exit else 200 if sweep else 4
+                async with asyncio.timeout(5):
+                    while True:
+                        actual = await fixture.action(crossing, pawn)
+                        if actual != b"zone_fixture_wall_waiting_for_regroup":
+                            break
+                        await asyncio.sleep(.075)
+                assert actual == b"stock_overlap_entered", (route, crossing, actual)
+                event = await wait_for(lambda: prior_event(route, actor),
+                                       f"the exact stock overlap result on leg {index}", timeout=42)
+            except Exception as error:
+                if staged and host.native_request_visit()[:2] == (source_guest["visit"], route.source):
+                    try:
+                        removed = await fixture.action(226, pawn)
+                        if removed != b"stock-runtime-exit-removed":
+                            error.add_note(f"Runtime exit fixture cleanup returned {removed!r}")
+                    except Exception as cleanup:
+                        error.add_note(f"Runtime exit fixture cleanup failed: {cleanup}")
+                raise
             assert event.get("kind") == "overlap" and type(event.get("exit_crossing")) is int and event["exit_crossing"] > 0
+            if runtime_exit:
+                assert event["discovered"] and event["travel_time_step"] == 7, event
+                runtime.write_json(shared / "b-runtime-overlap-exit.json", {
+                    "verified": True, "source_visit": source_guest["visit"], "revision": revision,
+                    "actor": staged, "blocker_extent": blocker, "departure": event,
+                })
             result = event["result"]
             assert result["ok"] and result["map"] == route.destination and result["entrance"] == route.entrance, event
             visit = result["travel_epoch"]
