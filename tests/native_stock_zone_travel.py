@@ -4587,6 +4587,8 @@ async def prove_guest_journal_delta(shared, client, identity):
 
 async def prove_host_journal_delta(shared, fixture, host, identity):
     matches = lambda row: quick_slot_match(identity, row)
+    objectives = await fixture.action(72, "mounted-objective-qualification")
+    assert objectives == b"stock-objective-qualification-verified", objectives
     try:
         assert await fixture.action(72, "mounted-journal-delta-seed") == b"stock-journal-delta-seeded"
         runtime.write_json(shared / "b-stock-journal-delta-seeded.json", identity)
@@ -4601,7 +4603,8 @@ async def prove_host_journal_delta(shared, fixture, host, identity):
     finally:
         assert await fixture.action(72, "mounted-journal-delta-clear") == b"stock-journal-delta-cleared"
     runtime.write_json(shared / "b-stock-journal-delta-proof.json", {
-        **identity, "verified": True, "encoded": encoded, "encoded_bytes": encoded_bytes, "row": guest["row"],
+        **identity, "verified": True, "item_objectives_verified": True, "encoded": encoded,
+        "encoded_bytes": encoded_bytes, "row": guest["row"],
     })
 
 

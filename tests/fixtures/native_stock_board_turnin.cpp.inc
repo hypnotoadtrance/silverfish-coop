@@ -1,6 +1,7 @@
 // Included after the stock board fixture in the isolated stock zone translation unit.
 #include "host_guest_save.hpp"
 #include "save_scope.hpp"
+#include "stock_quest_journal.hpp"
 #include "stock_wallet.hpp"
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FText.hpp>
@@ -378,6 +379,42 @@ namespace
         auto* title = field<U::FTextProperty>(schema, STR("DisplayName_2_7285E7CE446EB084E06391BFCE927182"));
         if (!row || !schema || row->GetStruct().Get() != schema || !step || !final || !title)
             return "stock_mounted_journal_schema_unavailable";
+
+        if (role == Role::host && action == "mounted-objective-qualification")
+        {
+            namespace journal = silverfish::native_stock_quest_journal;
+            const U::FName key{STR("SFCoopObjectiveQualificationFixture"), U::FNAME_Add};
+            auto* objectives = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+            auto* objective = objectives ? U::CastField<U::FClassProperty>(objectives->GetInner()) : nullptr;
+            auto* bandage = load_fixture_item_class(fixture_bandage_class,
+                STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
+            auto* peaches = load_fixture_item_class(fixture_food_class,
+                STR("/Game/Classes/Items/Item_CannedPeaches.Item_CannedPeaches"));
+            if (!objective || !bandage || !peaches || active.row(key) ||
+                journal::active_item_objective(save, key, bandage)) return "stock_objective_fixture_setup_unavailable";
+            auto* entry = active.add(key, row);
+            if (!entry) return "stock_objective_fixture_row_unavailable";
+            U::FScriptArrayHelper items(objectives, objectives->ContainerPtrToValuePtr<void>(entry));
+            items.AddValues(2);
+            objective->SetObjectPropertyValue(items.GetRawPtr(0), bandage);
+            objective->SetObjectPropertyValue(items.GetRawPtr(1), peaches);
+            final->SetPropertyValueInContainer(entry, 3);
+            step->SetPropertyValueInContainer(entry, 0);
+            const bool inactive = !journal::active_item_objective(save, key, bandage);
+            step->SetPropertyValueInContainer(entry, 3);
+            const bool first = journal::active_item_objective(save, key, bandage);
+            const bool second = journal::active_item_objective(save, key, peaches);
+            const bool unrelated = !journal::active_item_objective(save, key, objective->GetMetaClass().Get());
+            step->SetPropertyValueInContainer(entry, 4);
+            const bool out_of_range = !journal::active_item_objective(save, key, bandage);
+            step->SetPropertyValueInContainer(entry, -10);
+            const bool completed = !journal::active_item_objective(save, key, peaches);
+            const bool restored = active.remove(key, row) && !journal::active_item_objective(save, key, bandage);
+            if (inactive && first && second && unrelated && out_of_range && completed && restored)
+                return "stock-objective-qualification-verified";
+            return std::format("stock_objective_fixture_unverified {} {} {} {} {} {} {}", inactive, first, second,
+                unrelated, out_of_range, completed, restored);
+        }
 
         auto* table = find<U::UDataTable>(mounted_table_path);
         if (role == Role::host && action.starts_with("mounted-journal-delta-"))
