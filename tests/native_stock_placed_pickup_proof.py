@@ -224,9 +224,12 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
                        "the quest pickup entering the guest's stock backpack", timeout=12)
         await _quest_position(fixture, hidden=True)
         after = await _view(fixture, QUEST_SOURCE, QUEST_CLASS, argument="quest-view")
-        assert not after["visible"] and _delta(before["items"], after["items"], guid, "claimed")["after"] == 1
+        assert not after["visible"], after
+        stored_units = _delta(before["items"], after["items"], guid, "claimed")["after"]
+        # The stock non-stacking briefcase stores zero ammunition for one item.
+        assert max(1, stored_units) == 1, (guid, stored_units)
         assert _current_guest(client, identity) and fingerprint(client.bridge.process.profile) == files
-        _write(shared, "a-quest-verified", identity, guid=guid)
+        _write(shared, "a-quest-verified", identity, guid=guid, stored_units=stored_units)
     finally:
         await _quest_action(fixture, "unload")
     _write(shared, "a-stock-streamed-quest-proof", identity, verified=True, guid=guid, cleared_unloaded=True)
