@@ -739,7 +739,7 @@ namespace
             if (action == "native-guest-weapon-select") return NativeCommand::resident_equipment_select;
             if (action == "native-guest-weapon-reload") return NativeCommand::resident_weapon_reload;
             if (combat_action == "native-resident-dig-contact") return NativeCommand::resident_dig_contact;
-            if (action == "native-resident-throwable") return NativeCommand::resident_throwable;
+            if (combat_action == "native-resident-throwable") return NativeCommand::resident_throwable;
             if (combat_action == "native-resident-weapon-shot") return NativeCommand::resident_weapon_shot;
             if (combat_action == "native-resident-weapon-contact") return NativeCommand::resident_weapon_contact;
             if (combat_action == resident_melee_action) return NativeCommand::resident_melee_contact;
@@ -4069,12 +4069,22 @@ namespace
     };
     thread_local std::deque<ResidentMeleeReceipt> resident_melee_receipts, resident_dig_receipts;
 
+    struct ThrowableSettlement
+    {
+        RC::Unreal::FWeakObjectPtr world, pawn, save;
+        std::string operation, sequence, request;
+        silverfish::native_guest_item::DetachedThrowable reply;
+    };
+
+    thread_local std::deque<ThrowableSettlement> throwable_settlements;
+
     void clear_resident_combat_receipts()
     {
         resident_reload_receipts.clear();
         resident_shot_receipts.clear();
         resident_melee_receipts.clear();
         resident_dig_receipts.clear();
+        throwable_settlements.clear();
     }
 
     void append_resident_equipment(std::string& frame, const silverfish::session_observation::HostRoster& roster)
@@ -6727,15 +6737,6 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
-    struct ThrowableSettlement
-    {
-        RC::Unreal::FWeakObjectPtr world, pawn, save;
-        std::string operation, sequence, request;
-        silverfish::native_guest_item::DetachedThrowable reply;
-    };
-
-    thread_local std::deque<ThrowableSettlement> throwable_settlements;
-
     void dispatch_resident_throwable(std::int64_t ticket, std::span<const std::string_view> fields,
                                      RC::Unreal::UEngine* engine)
     {
@@ -6746,7 +6747,9 @@ namespace
         const auto scope = fields[2], area = fields[3], owner = fields[4], pawn = fields[5];
         const auto serial = fields[6], body = fields[7], operation = fields[8];
         const auto request = split_fixed_fields<5>(body, '|');
-        items::DetachedThrowable result{false, "native_guest_flare_refused_scope"};
+        const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
+        items::DetachedThrowable result{false, recovering ? "native_guest_flare_refused_receipt_missing"
+                                                           : "native_guest_flare_refused_scope"};
         auto* world = silverfish::native_title_startup::command_world(engine);
         if (world && operation.starts_with("op:") && native_scope_id(operation.substr(3)) &&
             unsigned_field(serial).value_or(0) > 0 && request &&
@@ -6763,21 +6766,23 @@ namespace
                 auto* canonical = current->connection->pawns.front().save;
                 auto* save = guests::find_live(roster, canonical, scope, owner, pawn);
                 const auto member = std::ranges::find(roster.guests, pawn, &observation::RosterMember::pawn_name);
-                if (save && member != roster.guests.end() && !party_view::downed(world, member->pawn))
+                if (save && member != roster.guests.end())
                 {
                     std::erase_if(throwable_settlements, [&](const auto& old) {
                         return old.world.Get() != world || !old.pawn.Get() || !old.save.Get();
                     });
                     const auto prior = std::ranges::find_if(throwable_settlements, [&](const auto& row) {
                         return row.world.Get() == world && row.pawn.Get() == member->pawn && row.save.Get() == save &&
-                            row.operation == operation;
+                            (row.operation == operation || row.sequence == serial);
                     });
                     if (prior != throwable_settlements.end())
                     {
-                        if (prior->sequence == serial && prior->request == body) result = prior->reply;
+                        if (prior->operation == operation && prior->sequence == serial && prior->request == body)
+                            result = prior->reply;
                         else result.status = "native_guest_flare_refused_operation";
                     }
-                    else if (guests::retain(roster, canonical, scope, owner, pawn).accepted)
+                    else if (!recovering && !party_view::downed(world, member->pawn) &&
+                             guests::retain(roster, canonical, scope, owner, pawn).accepted)
                     {
                         if (throwable_settlements.size() >= 64) throwable_settlements.pop_front();
                         auto& record = throwable_settlements.emplace_back(ThrowableSettlement{world, member->pawn, save,

@@ -6,7 +6,7 @@ import uuid
 
 from . import native_gold, native_guest_inventory, native_inventory, native_inventory_layout, party
 from .content_paths import item_class_name, named_actor
-from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 
 
 ACTION = "native-guest-flare-throw"
@@ -14,6 +14,8 @@ INPUT = "native-guest-flare-input"
 PROOF = "native_guest_flare_throw"
 INTENT = "native_guest_flare_intent"
 RESIDENT = "native-resident-throwable"
+RECOVER = RESIDENT + "-recover"
+LOCAL_COMMANDS = (RESIDENT, RECOVER)
 RESIDENT_INPUT = RESIDENT.encode("ascii") + b"\t"
 RESIDENT_RESULT = "native_resident_throwable"
 _BODY_LIMIT = 640
@@ -137,9 +139,9 @@ async def perform_resident(host, bridge, guest_id, character, operation, selecti
             or member.get("downed", True) or character in host.party["pending_spawns"]):
         raise party.RuleError("native_guest_flare_refused_owner")
     scope = host.last_game.get("save_scope")
+    arguments = (scope, visit.area, character, visit.pawn, str(sequence), body, f"op:{operation}")
     try:
-        evidence = await combat_command(bridge, (RESIDENT, scope, visit.area, character, visit.pawn,
-                                                 str(sequence), body), operation, timeout=2)
+        evidence = await command_with_receipt(bridge, (RESIDENT, *arguments), (RECOVER, *arguments), timeout=.75)
     except (OSError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
         raise party.RuleError("native_guest_flare_receipt_unavailable") from error
     except (RuntimeError, ValueError) as error:

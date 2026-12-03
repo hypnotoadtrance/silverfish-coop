@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_flare
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -116,17 +117,31 @@ class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
         projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
         evidence = {"status": "accepted", "map": OBSERVATORY, "pawn": pawn, "guid": guid,
                     "before": 2, "after": 1, "class_path": item, "projectile": projectile, "toss": "0"}
-        bridge = SimpleNamespace(local_bridge=object())
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock())
         host = SimpleNamespace(resident_native_host=True, last_game={"save_scope": scope},
                                party={"players": {owner: {"downed": False}}, "pending_spawns": set()},
                                queue_guest_save=Mock())
         visit = SimpleNamespace(area=OBSERVATORY, pawn=pawn)
-        with (patch.object(native_flare.native_guest_inventory.HostSnapshots, "visit", return_value=visit),
-              patch.object(native_flare, "combat_command", new=AsyncMock(return_value=evidence))):
-            result = await native_flare.perform_resident(host, bridge, "guest", owner, operation, request.target)
-        self.assertTrue(request.verifies(result[native_flare.RESIDENT_RESULT], owner, operation))
-        self.assertEqual(result[native_flare.RESIDENT_RESULT]["projectile"], projectile)
-        host.queue_guest_save.assert_called_once_with(owner, pawn)
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply):
+                bridge.command.reset_mock()
+                host.queue_guest_save.reset_mock()
+                bridge.command.side_effect = ([LocalCommandReplyUnavailable("reply lost"), evidence]
+                                              if lost_reply else [evidence])
+                with patch.object(native_flare.native_guest_inventory.HostSnapshots, "visit", return_value=visit):
+                    result = await native_flare.perform_resident(host, bridge, "guest", owner, operation, request.target)
+                self.assertTrue(request.verifies(result[native_flare.RESIDENT_RESULT], owner, operation))
+                self.assertEqual(result[native_flare.RESIDENT_RESULT]["projectile"], projectile)
+                host.queue_guest_save.assert_called_once_with(owner, pawn)
+                apply, *reads = bridge.command.await_args_list
+                self.assertEqual(apply.args, (native_flare.RESIDENT, scope, OBSERVATORY, owner, pawn, "14", body,
+                                              f"op:{operation}"))
+                if lost_reply:
+                    read, = reads
+                    self.assertEqual(read.args, (native_flare.RESIDENT + "-recover", *apply.args[1:]))
+                    self.assertEqual(read.kwargs["command_id"], apply.kwargs["command_id"])
+                else:
+                    self.assertEqual(reads, [])
 
     async def test_committed_retry_reuses_projectile_and_does_not_throw_again(self):
         operation, epoch, guid = "a" * 32, "b" * 32, "C" * 32

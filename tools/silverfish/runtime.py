@@ -5213,7 +5213,7 @@ class Bridge:
                           native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
                           native_board_contract.DIALOGUE_COMMAND,
                           native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
-                          native_flare.RESIDENT,
+                          *native_flare.LOCAL_COMMANDS,
                           native_mindcore_carry.RESIDENT, native_mindcore_carry.RESIDENT_LEASE,
                           native_resident_tape.AUTHORITY, native_resident_tape.PROJECT, native_resident_tape.NOTICE,
                           native_resident_scientist.ACTION,
@@ -5244,7 +5244,7 @@ class Bridge:
                 raw = await self.local_bridge.command(payload, timeout)
             else:
                 raw = await self.local_bridge.command(payload, timeout, timing=timing)
-            if action == native_flare.RESIDENT:
+            if action in native_flare.LOCAL_COMMANDS:
                 return native_flare.parse_resident_reply(raw, fields)
             if action == native_inventory_layout.ACTION:
                 return native_inventory_layout.parse_reply(raw, fields)

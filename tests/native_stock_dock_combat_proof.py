@@ -17,6 +17,7 @@ from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import FIREARMS
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
@@ -161,10 +162,34 @@ async def host_flare(shared, fixture, engine, host, identity, pawn, checkpoint):
     loadout = loadout_sample(await fixture_reply(fixture, 194, f"flare-loadout|{guid}|{pawn}",
                                                  retry=(b"dock_fixture_waiting_",)), shotgun=True)
     assert (loadout["guid"], loadout["rounds"]) == (guid, 2), loadout
-    record(shared, "b-stock-dock-flare-ready", identity, guid=guid)
-    thrown = await witness(shared, "a-stock-dock-flare-thrown", identity, timeout=24)
+    command = engine.bridge.command
+    settlements, reads = [], []
+
+    async def lose_flare_reply(action, *args, **options):
+        if action not in native_flare.LOCAL_COMMANDS or not args[5].startswith(f"{guid}|"):
+            return await command(action, *args, **options)
+        if action == native_flare.RESIDENT and not settlements:
+            before = await command(native_flare.RECOVER, *args, timeout=2, update_status=False)
+            assert before["status"] == "native_guest_flare_refused_receipt_missing", before
+            applied = await command(action, *args, **options)
+            assert applied["status"] == "accepted" and applied["after"] == 1, applied
+            settlements.append((args, options["command_id"], applied))
+            raise LocalCommandReplyUnavailable("Private test lost the reply after the stock flare spawned")
+        receipt = await command(action, *args, **options)
+        if action == native_flare.RECOVER:
+            reads.append((args, options["command_id"], receipt))
+            conflicting = (*args[:4], str(int(args[4]) + 1), *args[5:])
+            refusal = await command(action, *conflicting, timeout=2, update_status=False)
+            assert refusal["status"] == "native_guest_flare_refused_operation", refusal
+        return receipt
+
+    with patch.object(engine.bridge, "command", new=lose_flare_reply):
+        record(shared, "b-stock-dock-flare-ready", identity, guid=guid)
+        thrown = await witness(shared, "a-stock-dock-flare-thrown", identity, timeout=24)
+    assert len(settlements) == 1 and reads == settlements, (settlements, reads)
     outcome = thrown["proof"]
     assert (outcome["after"], outcome["guid"]) == (1, guid), outcome
+    assert outcome["projectile"] == reads[0][2]["projectile"], (outcome, reads)
     position = await dock_flare_world(fixture, outcome["projectile"])
     record(shared, "b-stock-dock-flare-visible", identity, position=position)
     inventory = await engine.bridge.capture_guest_inventory(host.control.generation, host.zone_epoch, DOCK,
@@ -174,7 +199,7 @@ async def host_flare(shared, fixture, engine, host, identity, pawn, checkpoint):
     guest = await witness(shared, "a-stock-dock-flare-visible", identity, timeout=12)
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     record(shared, "b-stock-dock-flare-proof", identity, verified=True, share=outcome["projectile"],
-           host_position=position, guest_position=guest["position"], checkpoint_unchanged=True)
+           host_position=position, guest_position=guest["position"], checkpoint_unchanged=True, reply_recovered=True)
 
 
 async def read_worker(fixture):
