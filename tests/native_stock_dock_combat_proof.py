@@ -1435,9 +1435,9 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
     if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+        # Stage the party outside the encounter before waiting for reload animations.
+        await stage_exit_approach(fixture, current_pawn)
         if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
-            # Stage the party outside the encounter before waiting for reload animations.
-            await stage_exit_approach(fixture, current_pawn)
             await prepare_standing_guest(shared, fixture, worker, current, current["character"],
                                          current_pawn, "dock-reload")
         for family in RELOAD_FAMILIES:

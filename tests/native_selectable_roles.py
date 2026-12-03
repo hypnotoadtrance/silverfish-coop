@@ -27,8 +27,8 @@ from ._native_resident_host_detached_save_fixture import (
     message, stock_pause_exit, wait_for, worker_events, workspace,
 )
 from ._native_stock_zone_travel_fixture import (
-    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, UNLISTED_MAP, local_inventory, quick_slot_proof, quick_slot_row,
-    travel_guest, travel_host,
+    StockZoneFixture, STOCK_MAP_PACKAGE_FLAG, STOCK_ZONE_TRAVEL_FLAG, UNLISTED_MAP, local_inventory,
+    quick_slot_proof, quick_slot_row, travel_guest, travel_host,
 )
 
 
@@ -558,6 +558,9 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     try:
         initial = await neutral()
         options = await message(shared / SETTINGS)
+        if options.get("unlisted_host_resume") is True:
+            assert all(os.environ.get(flag) == "1" for flag in (STOCK_ZONE_TRAVEL_FLAG, STOCK_MAP_PACKAGE_FLAG)), (
+                "Unlisted host resume needs the stock travel route that creates its checkpoint")
         ports = options["ports"]
         assert set(ports) == {"a", "b"} and ports["a"] != ports["b"] and all(type(p) is int and 0 < p <= 65535
                                                                           for p in ports.values())
