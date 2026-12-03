@@ -40,10 +40,11 @@ async def _probe(bridge, package: str) -> bool | None:
     return None
 
 
-async def wait_for_package(bridge, package: str, *, source_current=None, service_source=None) -> bool | None:
+async def wait_for_package(bridge, package: str, *, timeout=None, source_current=None, service_source=None) -> bool | None:
     """Retry inconclusive package probes while the current level remains playable."""
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _VOTE_WINDOW
+    window = _VOTE_WINDOW if timeout is None else min(timeout, _VOTE_WINDOW)
+    deadline = loop.time() + window
     while loop.time() < deadline and (source_current is None or source_current()):
         try:
             async with asyncio.timeout_at(deadline):

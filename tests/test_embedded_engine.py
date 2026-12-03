@@ -85,6 +85,43 @@ class EmbeddedEngineTests(unittest.IsolatedAsyncioTestCase):
         return await embedded.EmbeddedEngine.acquire(self.work, self.campaign, role="host", internal_port=port,
                                                      required_env={"SILVERFISH_COOP_NATIVE_ZONE": "1"})
 
+    async def test_stock_host_waits_for_the_saved_world_before_resuming(self):
+        engine = await self.host()
+        engine.bridge.resident_host_native_status = True
+        engine.bridge.local_bridge = Mock()
+        scope = embedded.native_host_save.SaveScope(engine.profile, "a" * 32)
+        engine._save_scope = scope.id
+        area = "/CommunityPack/Maps/Shelter"
+        slot = embedded.native_host_save.new_slot()
+        path = embedded.native_host_save.slot_path(scope, slot)
+        path.parent.mkdir(parents=True)
+        original = b"GVAS" + bytes(20)
+        path.write_bytes(original)
+        saved = embedded.native_host_save.record(scope, slot, area)
+        resume = call("native-resident-host-resume", scope.id, slot, area, "28016", timeout=18)
+        probe = call("native-map-package", area, "register", timeout=3, skip_if_busy=True)
+
+        engine.bridge.command = AsyncMock(return_value={"ack": {"message": "map-package:missing"}})
+        with self.assertRaisesRegex(RuntimeError, "campaign map is unavailable"):
+            await engine.resume_stock_host(scope, saved)
+        self.assertEqual(engine.bridge.command.await_args_list, [probe])
+        self.assertIsNone(engine.initial_host_world)
+
+        pawn = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_1"
+        frame = {"sequence": 6, "mode": "host", "state": "hosting", "map": area, "save_scope": scope.id,
+                 "server_connection": False, runtime.NATIVE_RESIDENT_HOST_STATUS: True,
+                 "pawns": {"local": {"name": pawn}},
+                 "native_host_save": {"state": "restored", "slot": slot, "map": area, "pawn": pawn}}
+        engine.bridge.frames = [frame]
+        engine.bridge.command = AsyncMock(side_effect=[
+            {"ack": {"message": "map-package:unavailable"}},
+            {"ack": {"message": "map-package:world"}},
+            {"sequence": 5},
+        ])
+        self.assertEqual(await engine.resume_stock_host(scope, saved), frame)
+        self.assertEqual(engine.bridge.command.await_args_list, [probe, probe, resume])
+        self.assertEqual(path.read_bytes(), original)
+
     async def test_native_startup_waits_for_two_samples_and_keeps_command_sequence(self):
         saved = self.campaign / "game-user" / "Saved"
         engine = embedded.EmbeddedEngine(os.getpid(), self.bridge_path(self.campaign), saved, 28016,

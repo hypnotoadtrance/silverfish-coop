@@ -118,6 +118,9 @@ async def exercise(title, progress, work, session_directory, store, control):
 
         async def record_command(action, *args, **kwargs):
             reply = await submit(action, *args, **kwargs)
+            if action == "native-map-package":
+                assert args == (OBSERVATORY, "register") and reply["ack"]["message"] == "map-package:world", reply
+                return reply
             kind = "capture" if action == "native-host-save-capture" else action.removeprefix(PREFIX)
             assert kind != action, action
             commands.append({"action": kind, "scope": reply["save_scope"],

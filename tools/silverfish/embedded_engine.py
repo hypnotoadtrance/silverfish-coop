@@ -12,7 +12,7 @@ import stat
 import threading
 import uuid
 
-from . import native_host_save, native_title_entry, runtime
+from . import native_host_save, native_map_preflight, native_title_entry, runtime
 from .control import NAME
 from .local_bridge import LocalBridge, LocalStatus, NativeTitleStartup, ResidentRole
 from .title_handoff import _isolated_stock_title, _stock_title
@@ -532,6 +532,19 @@ class EmbeddedEngine:
             raise ValueError("The native host resume does not match the active engine lease")
         await asyncio.to_thread(native_host_save.verify_record, scope, saved)
         area, generation = saved["map"], saved["slot"]
+
+        def scope_current():
+            return self._state == "active" and self._save_scope == scope.id and self._initial_host_world is None
+
+        installed = await native_map_preflight.wait_for_package(self.bridge, area, timeout=timeout,
+                                                              source_current=scope_current)
+        if not scope_current():
+            raise RuntimeError("The private host scope changed while checking the campaign map")
+        if installed is None:
+            raise RuntimeError(f"The campaign map lookup did not finish: {area}")
+        if installed is False:
+            raise RuntimeError(f"The requested campaign map is unavailable: {area}")
+
         carry = saved.get("eather_remainder")
         fields = (scope.id, generation, area, str(self.internal_port))
         if carry is not None:
