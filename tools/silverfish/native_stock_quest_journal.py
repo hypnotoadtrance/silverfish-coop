@@ -223,6 +223,8 @@ def _photo_target(body):
     fields = body.split("|")
     if len(fields) != 3 or not actor_package(fields[0]) or not _PHOTO_COMPONENT.fullmatch(fields[1]):
         return None
+    if fields[2] == "!flags":
+        return tuple(fields)
     quest, separator, source = fields[2].partition("#")
     if quest_id(quest) and (not separator or table_object_path(source)):
         return tuple(fields)

@@ -7,6 +7,7 @@
         STR("/Game/Classes/Maps/Maps_OverWorld/Quarry_01_P.Quarry_01_P:PersistentLevel.StaticMeshActor_1147");
     constexpr std::size_t photo_queue_limit = 16;
     constexpr std::size_t photo_receipt_limit = 128;
+    constexpr std::string_view photo_flag_reference = "!flags";
 
     struct PhotoObjective
     {
@@ -15,6 +16,8 @@
         int step{}, final{}, increment{}, required_step{};
         bool once{};
         void* row{};
+
+        bool flag_only() const { return key.IsNone(); }
 
         bool can_advance() const
         {
@@ -109,10 +112,16 @@
         if (!std::isfinite(range) || !std::isfinite(score) || range <= 0 || range > 100000 || score <= 0 || score > 1)
             return {};
         const auto* value = tracked->ContainerPtrToValuePtr<void>(component);
+        const auto key = name->GetPropertyValueInContainer(value);
+        if (key.IsNone())
+        {
+            // The stock shutter awards these flags on each qualifying photo.
+            // Its one-shot destruction is part of applying a quest step.
+            return PhotoObjective{std::string{photo_flag_reference}, key};
+        }
         auto* configured = source->GetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value));
         auto* table = live(configured) ? U::Cast<U::UDataTable>(configured) : nullptr;
         if (!table || table->GetRowStruct().Get() != quests.type) return {};
-        const auto key = name->GetPropertyValueInContainer(value);
         auto reference = wire_id(key);
         const auto* recipe = reference.empty() ? nullptr : table->FindRowUnchecked(key);
         auto* row = recipe ? quests.entries.find_value(quests.entries.data(save), key) : nullptr;
@@ -214,6 +223,7 @@
         bool once{};
         std::string body;
         std::vector<journal::DialogueFlag> expected_flags;
+        bool flag_write_observed{};
     };
 
     struct DialogueActivation
@@ -311,6 +321,7 @@
 
     bool valid_photo_reference(std::string_view reference)
     {
+        if (reference == photo_flag_reference) return true;
         const auto source = reference.find('#');
         return valid_id(reference.substr(0, source)) &&
             (source == reference.npos || valid_table_path(reference.substr(source + 1)));
@@ -378,10 +389,10 @@
         auto body = std::format("{}|{}|{}", path, name, objective->reference);
         DialogueFlagMap flags;
         if (objective->once && !guest && flags.bind(save) && PhotoMarker{body}.spent(flags)) return true;
-        if (!objective->can_advance()) return false;
+        if (!objective->flag_only() && !objective->can_advance()) return false;
         if (objective->reference == "Photo_BrnzQuarry") repair_quarry_photo(world, component, actor);
         const auto authored = photo_flags(component);
-        if (!authored) return false;
+        if (!authored || (objective->flag_only() && authored->rewards.empty())) return false;
         std::vector<journal::DialogueFlag> expected;
         if (!authored->prerequisites.empty() || !authored->rewards.empty())
         {
@@ -395,20 +406,32 @@
         return false;
     }
 
-    void complete_photo(U::UObject* component, U::UFunction* function, int channel, bool ran)
+    void complete_photo(U::UObject* component, U::UFunction* function, int channel, bool ran, bool flag_write)
     {
         const bool guest = !photo_guest.session.empty();
         auto& active = guest ? photo_guest.capture : photo_host.capture;
-        if (!active || active->channel != channel || active->component != component || !exact_shutter(function)) return;
+        if (!active) return;
+        auto* world = U::Cast<U::UWorld>(guest ? photo_guest.world.Get() : photo_host.world.Get());
+        if (active->key.IsNone() && flag_write && ran &&
+            component == object(world, STR("OwningGameInstance")))
+            active->flag_write_observed = true;
+        if (active->channel != channel || active->component != component || !exact_shutter(function)) return;
         auto capture = std::exchange(active, std::nullopt);
         if (!ran) return;
-        auto* world = U::Cast<U::UWorld>(guest ? photo_guest.world.Get() : photo_host.world.Get());
         auto* save = guest ? guest_save(world, photo_guest.visit, photo_guest.map) : current_photo_host_save(world);
-        QuestMap quests;
-        if (!save || (guest && save != photo_guest.save.Get()) || !quests.bind(save)) return;
-        const auto* row = quests.entries.find_value(quests.entries.data(save), capture->key);
-        if (!row || quests.step->GetPropertyValueInContainer(row) != capture->expected ||
-            quests.final->GetPropertyValueInContainer(row) != capture->final) return;
+        if (!save || (guest && save != photo_guest.save.Get())) return;
+        if (capture->key.IsNone())
+        {
+            if (!capture->flag_write_observed) return;
+        }
+        else
+        {
+            QuestMap quests;
+            if (!quests.bind(save)) return;
+            const auto* row = quests.entries.find_value(quests.entries.data(save), capture->key);
+            if (!row || quests.step->GetPropertyValueInContainer(row) != capture->expected ||
+                quests.final->GetPropertyValueInContainer(row) != capture->final) return;
+        }
         DialogueFlagMap flags;
         if (!capture->expected_flags.empty() && (!flags.bind(save) || !flags.matches(capture->expected_flags))) return;
         if (guest)

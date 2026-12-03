@@ -48,7 +48,8 @@ void journal::install_photo_hooks()
             complete_scripted_dialogue(component, function, parameters, channel, ran);
             complete_quest_trigger(component, function, channel, ran);
             complete_scripted_aggression(component, function, parameters, channel, ran);
-            if (photo_guest.capture || photo_host.capture) complete_photo(component, function, channel, ran);
+            if (photo_guest.capture || photo_host.capture)
+                complete_photo(component, function, channel, ran, script_mutation(function) == ScriptMutation::flag);
         }
         catch (const std::exception&)
         {
@@ -163,10 +164,12 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";
     const auto objective = photo_objective(target, save, quests);
-    if (!objective || !objective->can_advance() || objective->reference != reference)
+    if (!objective || objective->reference != reference ||
+        (!objective->flag_only() && !objective->can_advance()))
         return "stock_photo_objective_unavailable";
     const auto authored = photo_flags(target);
-    if (!authored || !authored->expected(flags)) return "stock_photo_flags_unavailable";
+    if (!authored || (objective->flag_only() && authored->rewards.empty()) || !authored->expected(flags))
+        return "stock_photo_flags_unavailable";
 
     reflected::Call retire{target, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
     if (objective->once && !retire.object(STR("Object"), 0, STR("/Script/CoreUObject.Object")))
@@ -188,16 +191,19 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
         std::string{reference}});
     const int next = objective->step + objective->increment;
     const auto rollback = [&] {
-        quests.step->SetPropertyValueInContainer(objective->row, objective->step);
+        if (!objective->flag_only()) quests.step->SetPropertyValueInContainer(objective->row, objective->step);
         photo_host.receipts.pop_back();
     };
     try
     {
-        quests.step->SetPropertyValueInContainer(objective->row, next);
-        if (quests.step->GetPropertyValueInContainer(objective->row) != next)
+        if (!objective->flag_only())
         {
-            rollback();
-            return "stock_photo_step_unavailable";
+            quests.step->SetPropertyValueInContainer(objective->row, next);
+            if (quests.step->GetPropertyValueInContainer(objective->row) != next)
+            {
+                rollback();
+                return "stock_photo_step_unavailable";
+            }
         }
         if (staged && !flags.commit(staged))
         {

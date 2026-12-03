@@ -370,6 +370,22 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reference=other), self.assertRaisesRegex(RuntimeError, "match its request"):
                 journal.parse_photo_reply(wire((*reply[:7], other, *reply[8:])), command)
 
+    def test_flag_only_photo_binds_the_actor_without_a_quest_reference(self):
+        actor, component, _ = PHOTO_SOURCE
+        target = f"{actor}|{component}|!flags"
+        fields = (journal.PHOTO, *PHOTO_SCOPE, "7")
+        self.assertEqual(journal.parse_photo_input("\t".join((*fields, target)).encode("ascii")),
+                         journal.PhotoInput(PHOTO_SCOPE, 7, target))
+        for suffix in ("|Reward", "#/CustomCampaign/Quests/Photography.Photography"):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(journal.parse_photo_input("\t".join((*fields, target + suffix)).encode("ascii")))
+
+        command = (NONCE, journal.PHOTO, PHOTO_MAP, NEXT_VISIT, actor, component, "!flags", *PHOTO_BINDING)
+        reply = (journal.PHOTO + "-reply", "1", NONCE, *command[2:], "applied")
+        self.assertEqual(journal.parse_photo_reply(wire(reply), command), {journal.PHOTO_RESULT: "applied"})
+        with self.assertRaisesRegex(RuntimeError, "match its request"):
+            journal.parse_photo_reply(wire((*reply[:7], PHOTO_SOURCE[2], *reply[8:])), command)
+
     def test_dialogue_input_and_receipt_bind_the_exact_quest_table_and_visit(self):
         activation = "CustomContact|/CustomCampaign/Quests/SharedQuests.SharedQuests|1"
         fields = (journal.DIALOGUE, *PHOTO_SCOPE, "7", activation)
