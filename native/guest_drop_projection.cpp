@@ -1682,14 +1682,16 @@ namespace silverfish::native_guest_drop_projection
     std::optional<ResidentPickup> resident_nearby_pickup(const ResidentSeat& seat)
     {
         if (!resident_seat_current(seat)) return {};
+        const auto now = Clock::now();
+        const Lease* oldest = nullptr;
         for (const auto& entry : std::span{projections}.first(active_projection_slots))
         {
             const auto& lease = entry.lease;
-            if (lease.intent && Clock::now() < lease.intent_expiry && lease.claimable && lease.visible &&
-                resident_scope_matches(lease, seat) && scope_current(lease) &&
-                managed_item(entry, entry.actor.object.Get()))
-                return ResidentPickup{lease.epoch, lease.id, static_cast<std::uint64_t>(lease.intent)};
+            if (lease.intent && (!oldest || lease.intent < oldest->intent) && now < lease.intent_expiry &&
+                lease.claimable && lease.visible && resident_scope_matches(lease, seat) &&
+                scope_current(lease) && managed_item(entry, entry.actor.object.Get())) oldest = &lease;
         }
+        if (oldest) return ResidentPickup{oldest->epoch, oldest->id, static_cast<std::uint64_t>(oldest->intent)};
         // Keep the fast Interact path behind any existing Nearby intent without a second scan.
         resident_nearby_pending = false;
         return {};
@@ -1777,6 +1779,7 @@ namespace silverfish::native_guest_drop_projection
         auto* box = projection.box.Get();
         if (!pawn || pawn != lease.pawn.Get() || !lease.claimable || !lease.visible || !scope_current(lease) ||
             !managed_item(*entry, actor) || sequence >= maximum_sequence || lease.preview_press ||
+            (lease.resident && lease.intent && Clock::now() < lease.intent_expiry) ||
             !(lease.resident ? input::resident_interaction_in_reach(pawn, actor, box) :
                 (near_source(lease, pawn) && input::local_interaction_in_reach(pawn, actor, box)))) return false;
         enqueue_pickup(lease);

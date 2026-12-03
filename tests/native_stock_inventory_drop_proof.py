@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import math
 import uuid
+from unittest.mock import patch
 
 from tools.silverfish import link, native_guest_drop, native_resident_inventory_drop, native_world_loot, runtime
 from tools.silverfish.native_gold import valid_guid
@@ -257,9 +258,33 @@ async def _claim(shared, identity, fixture, worker, case, before):
         else:
             raise AssertionError(f"Drop {drop_id} ({actor}) absent from Nearby at floor-checked approaches {approaches!r}")
         assert valid_guid(guid) and (not case.stackable or int(shown) == case.quantity), (guid, shown)
-        assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
+        preview_before_host = False
+        if case.kind == "rifle":
+            # Keep the exact claim off the wire until the guest has observed the local preview.
+            reached_wire = asyncio.Event()
+            release_claim = asyncio.Event()
+            send = worker.gameplay_action
+
+            async def hold_claim(action, operation_id, target, **kwargs):
+                if (action == native_resident_inventory_drop.CLAIM and
+                        target == f"{identity['visit']}@{drop_id}"):
+                    reached_wire.set()
+                    await release_claim.wait()
+                return await send(action, operation_id, target, **kwargs)
+
+            try:
+                with patch.object(worker, "gameplay_action", hold_claim):
+                    assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
+                    await asyncio.wait_for(reached_wire.wait(), 1.2)
+                    assert await _world(fixture, actor) is None, "The stock pickup still needed the host to hide the item"
+                    preview_before_host = True
+            finally:
+                release_claim.set()
+        else:
+            assert not await _action(fixture, 118, f"pickup|{actor}", "stock-drop-pickup-pressed")
         _write(shared, identity, case, "pressed", drop_id=drop_id, actor=actor, nearby_guid=guid,
-               nearby_rounds=int(shown), world_position=local_position, approaches=approaches)
+               nearby_rounds=int(shown), world_position=local_position, approaches=approaches,
+               preview_before_host=preview_before_host)
         claim = await _read(shared, identity, case, "claim")
         assert claim["drop_id"] == drop_id
         deadline = asyncio.get_running_loop().time() + 8

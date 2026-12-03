@@ -3094,22 +3094,29 @@ namespace
         namespace guest = silverfish::native_guest_join;
         namespace items = silverfish::native_guest_item;
         namespace lockpick = silverfish::native_loot_crate_input;
+        const bool nearby = world_loot::resident_nearby_pickup_pending();
         const auto press = door_input::peek_resident_interaction(resident_early_stock_checked);
-        if (!press) return;
-        resident_early_stock_checked = press->sequence;
-        if (!silverfish::weather_reflection::live(press->component) || press->desired_power || press->revive_player ||
-            press->broker_station || !press->broker_offer.empty() || press->pawn != resident_doors.pawn.Get()) return;
+        if (!nearby && !press) return;
         auto* world = RC::Unreal::Cast<RC::Unreal::UWorld>(resident_doors.world.Get());
         auto* save = resident_doors.save.Get();
-        if (!world || !save) return;
-        const bool placed_pickup = press->placed_loose_pickup;
-        const bool crate = !placed_pickup && loot::is_known_resident_crate_press(world, press->component, true);
-        if (!crate && !placed_pickup && !world_loot::owns_actor(press->component->GetOuterPrivate())) return;
-        if ((!crate && (personal_use::resident_inventory_drop_pending() || world_loot::resident_nearby_pickup_pending())) ||
+        auto* local_pawn = resident_doors.pawn.Get();
+        if (!world || !save || !silverfish::weather_reflection::live(local_pawn)) return;
+        bool placed_pickup = false;
+        bool crate = false;
+        if (!nearby)
+        {
+            resident_early_stock_checked = press->sequence;
+            if (!silverfish::weather_reflection::live(press->component) || press->desired_power || press->revive_player ||
+                press->broker_station || !press->broker_offer.empty() || press->pawn != local_pawn) return;
+            placed_pickup = press->placed_loose_pickup;
+            crate = !placed_pickup && loot::is_known_resident_crate_press(world, press->component, true);
+            if (!crate && !placed_pickup && !world_loot::owns_actor(press->component->GetOuterPrivate())) return;
+        }
+        if ((!crate && personal_use::resident_inventory_drop_pending()) ||
             world != silverfish::native_title_startup::command_world(engine) ||
-            party_view::downed(world, static_cast<RC::Unreal::AActor*>(press->pawn)) ||
+            party_view::downed(world, static_cast<RC::Unreal::AActor*>(local_pawn)) ||
             !items::inventory_bootstrap_ready(save) || items::resident_throwable_pending() ||
-            lockpick::peek_resident_lockpick(press->pawn) ||
+            lockpick::peek_resident_lockpick(local_pawn) ||
             std::ranges::any_of(resident_crate_rolls, [](const ResidentCrateRoll& roll) { return !roll.sent; })) return;
         const auto observation = guest::observe_ordinary(world, std::nullopt);
         if (!observation || observation->phase != observation::Phase::connected || !observation->connection) return;
@@ -3118,7 +3125,15 @@ namespace
         if (!visit || visit->save != save || connection.world != world ||
             connection.driver != resident_doors.driver.Get()) return;
         const auto& pawn = connection.pawns.front();
-        if (pawn.actor != press->pawn) return;
+        if (pawn.actor != local_pawn) return;
+        const world_loot::ResidentSeat projection{world, local_pawn, save,
+            visit->session, visit->visit, visit->map, visit->scope};
+        if (nearby)
+        {
+            publish_resident_drop_nearby(projection,
+                resident_input_prefix("native-resident-world-loot-press", *visit, pawn.name));
+            return;
+        }
         const door::Seat seat{world, connection.driver, connection.server_connection, connection.controller, pawn.actor, save};
         if (crate)
         {
@@ -3133,8 +3148,6 @@ namespace
                 resident_input_prefix("native-resident-placed-pickup-guest", *visit, pawn.name), true);
         else
         {
-            const world_loot::ResidentSeat projection{world, seat.pawn, save,
-                visit->session, visit->visit, visit->map, visit->scope};
             if (const auto pickup = world_loot::resident_pickup(projection, *press))
                 published = publish_resident_drop_pickup(*pickup,
                     resident_input_prefix("native-resident-world-loot-press", *visit, pawn.name)
