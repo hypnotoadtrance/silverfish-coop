@@ -26,7 +26,8 @@ namespace
 
     bool stock_melee_fixture_enabled()
     {
-        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF");
+        return zone_fixture_enabled() && (enabled(L"SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF") ||
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"));
     }
 
     struct MeleeFixtureWitness

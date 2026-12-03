@@ -7,6 +7,7 @@
 #include "session_observation.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <Unreal/FFrame.hpp>
@@ -187,9 +188,8 @@ namespace
         const auto package = level.substr(0, dot);
         const auto export_name = level.substr(dot + 1);
         const auto asset_name = package.substr(package.rfind('/') + 1);
-        if (!package.starts_with("/Game/") || package.size() + 1 + asset_name.size() > 180 ||
-            export_name.empty() || !std::ranges::all_of(export_name, word) ||
-            !std::ranges::all_of(package, [&](unsigned char c) { return word(c) || c == '/'; })) return {};
+        if (!silverfish::world_path::package(package) || export_name.empty() ||
+            !std::ranges::all_of(export_name, word)) return {};
         const bool streamed = actor->GetLevel() != object_field(world, STR("PersistentLevel"));
         if (streamed) return package != scope->map ? std::optional{"stream:" + path} : std::nullopt;
         return package == scope->map && export_name == asset_name ?

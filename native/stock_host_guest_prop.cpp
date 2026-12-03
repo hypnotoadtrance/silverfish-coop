@@ -12,6 +12,7 @@
 #include "save_scope.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -109,12 +110,6 @@ namespace
     bool wire_text(std::string_view value, std::size_t limit)
     {
         return !value.empty() && value.size() <= limit && value.find_first_of("\r\n\t") == value.npos;
-    }
-
-    bool path_text(std::string_view value, std::size_t limit)
-    {
-        return value.size() <= limit && value.starts_with("/Game/") &&
-            value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/-.:") == value.npos;
     }
 
     double distance(const Vector& a, const Vector& b)
@@ -635,7 +630,8 @@ namespace silverfish::native_stock_host_guest_prop
         {
             if (!path.empty() || !request.bone.empty() || request.runtime > 65535) return {refused};
         }
-        else if (!request.bone.empty() || !path_text(path, 320) || !path.contains(":PersistentLevel.")) return {refused};
+        else if (!request.bone.empty() || path.size() > 320 || !path.contains(":PersistentLevel.") ||
+            !world_path::package(path.substr(0, path.find('.')))) return {refused};
         const auto now = Clock::now();
         if (auto* existing = lease_slot(scope.lease))
         {

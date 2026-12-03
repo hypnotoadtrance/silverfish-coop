@@ -987,10 +987,8 @@ namespace
         if (identity.starts_with(player_identity_prefix))
             return melee::player_contact_target(identity, world);
         if (auto* target = silverfish::native_guest_item::shared_npc_target(identity, world)) return target;
-        if (!identity.starts_with("/Game/") || !identity.contains(":PersistentLevel.")) return nullptr;
-        const auto path = RC::to_generic_string(identity);
-        auto* target = find<U::UObject>(path.c_str());
-        return live(target) && target->GetPathName() == path &&
+        auto* target = silverfish::native_zone::find_level_actor(world, identity);
+        return target &&
             (placed_destructible(target, world) || placed_physics_prop(target, world)) ? target : nullptr;
     }
 

@@ -85,7 +85,7 @@ class ResidentDropTests(unittest.TestCase):
         result = self.assemble("private.zip", include_loader=True, native_only=True,
                                native_proof=("SELECTABLE_ROLE", "STOCK_INVENTORY", "STOCK_ZONE_TRAVEL", "STOCK_EXIT_WALL",
                                              "STOCK_MUSHROOM", "STOCK_LOCKPICK", "STOCK_JAMMER", "STOCK_GUEST_CLOCK",
-                                             "STOCK_SCRIPTED_TRAVEL",
+                                             "STOCK_SCRIPTED_TRAVEL", "STOCK_MELEE",
                                              "CROSSROADS_TRANSPORT"))
         with ZipFile(result["file"]) as archive:
             archive.extractall(game)
@@ -124,7 +124,7 @@ class ResidentDropTests(unittest.TestCase):
                      "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF",
                      "NATIVE_STOCK_ZONE_TRAVEL_PROOF", "NATIVE_STOCK_EXIT_WALL_PROOF", "NATIVE_STOCK_MUSHROOM_PROOF",
                      "NATIVE_STOCK_LOCKPICK_PROOF", "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_GUEST_CLOCK_PROOF",
-                     "NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF",
+                     "NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF", "NATIVE_STOCK_MELEE_PROOF",
                      "NATIVE_CROSSROADS_TRANSPORT_PROOF"):
             self.assertEqual(configured["features"]["SILVERFISH_COOP_" + name], "1")
         self.assertEqual(configured["features"]["SILVERFISH_COOP_NATIVE_EXPANDED_ZONES"], "1")
