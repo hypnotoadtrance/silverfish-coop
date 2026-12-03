@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from itertools import accumulate
 import time
 
-from . import interaction_timing
+from . import interaction_timing, windows_adapters
 from .control import resident_status
 from .link import measure_quic_packet_mix
 from .local_bridge import FRAME_INTERVAL_UPPER_US, SteamFrameTiming
@@ -103,10 +103,13 @@ class _Traffic:
     peak_send_interval: dict | None = None
     peak_receive_interval: dict | None = None
     peak_sdk_receive_interval: dict | None = None
+    peak_adapter_receive_bps: int | None = None
+    peak_adapter_receive_interval: dict | None = None
     frame_timing: dict[str, int | list[int]] = field(default_factory=dict)
     slowest_frame_interval: dict | None = None
 
-    def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix, frame_timing):
+    def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix,
+            frame_timing, adapter_activity):
         sent, send_bytes, received, receive_bytes = counters
         self.seconds += seconds
         self.samples += 1
@@ -126,7 +129,12 @@ class _Traffic:
         receive_peak = seconds >= SAMPLE_SECONDS and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps)
         sdk_receive_peak = (seconds >= SAMPLE_SECONDS and sdk_receive_bytes > 0
                             and (self.peak_sdk_receive_bps is None or sdk_receive_bps > self.peak_sdk_receive_bps))
-        if send_peak or receive_peak or sdk_receive_peak or frame_peak:
+        adapter_receive_bps = (round(adapter_activity["busiest_receive_bytes"] * 8 / seconds)
+                               if adapter_activity else None)
+        adapter_peak = (seconds >= SAMPLE_SECONDS and adapter_receive_bps is not None
+                        and (self.peak_adapter_receive_bps is None
+                             or adapter_receive_bps > self.peak_adapter_receive_bps))
+        if send_peak or receive_peak or sdk_receive_peak or frame_peak or adapter_peak:
             interval = {"seconds": round(seconds, 3), "started_unix_ms": window_ms[0], "ended_unix_ms": window_ms[1],
                         "map": group[0], "lobby_members": group[1],
                         "sent_bytes": send_bytes, "received_bytes": receive_bytes, "heartbeat_rtt_us": rtt or None,
@@ -135,6 +143,8 @@ class _Traffic:
                 interval["quic_packet_mix"] = packet_mix
             if frame_timing:
                 interval["frame_timing"] = frame_timing
+            if adapter_activity:
+                interval["adapter_activity"] = adapter_activity
             if send_peak:
                 self.peak_send_bps = send_bps
                 self.peak_send_interval = interval
@@ -146,6 +156,9 @@ class _Traffic:
                 self.peak_sdk_receive_interval = interval
             if frame_peak:
                 self.slowest_frame_interval = interval
+            if adapter_peak:
+                self.peak_adapter_receive_bps = adapter_receive_bps
+                self.peak_adapter_receive_interval = interval
         for key, amount in (frame_timing or {}).items():
             if key == "interval_counts":
                 totals = self.frame_timing.setdefault(key, [0] * (len(FRAME_INTERVAL_UPPER_US) + 1))
@@ -176,6 +189,9 @@ class _Traffic:
         if self.peak_sdk_receive_interval is None:
             del totals["peak_sdk_receive_bps"]
             del totals["peak_sdk_receive_interval"]
+        if self.peak_adapter_receive_interval is None:
+            del totals["peak_adapter_receive_bps"]
+            del totals["peak_adapter_receive_interval"]
         if not self.quic_packet_mix:
             del totals["quic_packet_mix"]
         if not self.frame_timing:
@@ -203,6 +219,22 @@ class _Traffic:
         }
 
 
+def _adapter_activity(before, after):
+    if before is None or after is None:
+        return {}
+    deltas = []
+    for interface in before.keys() & after.keys():
+        old_sent, old_received = before[interface]
+        sent, received = after[interface]
+        if sent >= old_sent and received >= old_received:
+            deltas.append((sent - old_sent, received - old_received))
+    if not deltas:
+        return {}
+    sent, received = zip(*deltas, strict=True)
+    return {"sampled_interfaces": len(deltas), "sent_bytes": sum(sent), "received_bytes": sum(received),
+            "busiest_receive_bytes": max(received)}
+
+
 class _Report:
     def __init__(self):
         self.total = _Traffic()
@@ -210,7 +242,8 @@ class _Report:
         self.previous = None
         self.epoch_offset = time.time() - time.monotonic()
 
-    def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None):
+    def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None,
+               adapter_counters=None):
         packets, lobby_members = counters[:4], counters[4]
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
@@ -221,10 +254,12 @@ class _Report:
         observation = frame.get("generation"), frame.get("zone_epoch")
         peers = peers or {}
         packet_mix = packet_mix or {}
-        previous, self.previous = self.previous, (now, packets, group, observation, transport, pressure, peers, packet_mix)
+        previous, self.previous = self.previous, (now, packets, group, observation, transport, pressure, peers,
+                                                  packet_mix, adapter_counters)
         if not previous or now <= previous[0]:
             return
-        last_time, last_packets, last_group, last_observation, last_transport, last_pressure, last_peers, last_mix = previous
+        (last_time, last_packets, last_group, last_observation, last_transport, last_pressure, last_peers,
+         last_mix, last_adapters) = previous
         elapsed = now - last_time
         delta = tuple(after - before for after, before in zip(packets, last_packets, strict=True))
         steam_activity = {key: after - before for key, before in last_pressure.items()
@@ -257,10 +292,11 @@ class _Report:
         if group not in self.groups:
             self.groups[group] = _Traffic()
         window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
+        adapters = _adapter_activity(last_adapters, adapter_counters)
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
-                               peer_activity, mix_activity, frame_timing)
+                               peer_activity, mix_activity, frame_timing, adapters)
         self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
-                       frame_timing)
+                       frame_timing, adapters)
 
     def result(self, role, version):
         report = {
@@ -288,20 +324,23 @@ async def capture(work, run, transport, role):
     with suppress(OSError, ValueError, RuntimeError):
         frames = SteamFrameTiming.start(content_root(work) / SHIPPING)
 
-    def sample():
+    async def sample():
+        adapters = None
+        with suppress(OSError, ValueError, RuntimeError):
+            adapters = await asyncio.to_thread(windows_adapters.byte_counters)
         report.sample(time.monotonic(), resident_status(run) or {}, transport.traffic_counters(),
                       transport.pressure_counters(), transport.peer_traffic_counters(), packet_mix=packet_mix(),
-                      frame_timing=frames.take() if frames else None)
+                      frame_timing=frames.take() if frames else None, adapter_counters=adapters)
 
     async def watch():
         while True:
             await asyncio.sleep(SAMPLE_SECONDS)
-            sample()
+            await sample()
 
     try:
         with (transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix,
               interaction_timing.capture() as interactions):
-            sample()
+            await sample()
             watcher = asyncio.create_task(watch())
             try:
                 yield
@@ -309,7 +348,7 @@ async def capture(work, run, transport, role):
                 watcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await watcher
-                sample()
+                await sample()
     finally:
         if frames is not None:
             frames.close()

@@ -134,6 +134,44 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                          {"sdk_receive_messages": 1_000, "sdk_receive_bytes": 1_000_000})
         self.assertEqual(totals["steam_activity"]["sdk_receive_bytes"], 1_090_000)
 
+    def test_network_report_aligns_adapter_peak_with_steam_and_frame_samples(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        report.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_bytes": 0},
+                      adapter_counters={48192: (1000, 10_000), 67429: (7000, 20_000), 84620: (2, 2)})
+        report.sample(11, frame, (0, 0, 80, 85_000, 4), {"sdk_receive_bytes": 90_000},
+                      adapter_counters={48192: (4000, 60_000), 67429: (7100, 28_000), 84620: (7, 7)})
+        report.sample(12, frame, (0, 0, 140, 125_000, 4), {"sdk_receive_bytes": 140_000},
+                      adapter_counters={48192: (9000, 1_060_000), 67429: (100, 110), 30538: (200, 5_000_000)},
+                      frame_timing={"frames": 70, "longest": {"interval_us": 25_000}})
+        totals = report.result("host", VERSION)["overall"]
+        self.assertEqual(totals["peak_receive_bps"], 680_000)
+        self.assertEqual(totals["peak_adapter_receive_bps"], 8_000_000)
+        window = totals["peak_adapter_receive_interval"]
+        self.assertEqual(window["adapter_activity"], {
+            "sampled_interfaces": 1, "received_bytes": 1_000_000, "sent_bytes": 5000,
+            "busiest_receive_bytes": 1_000_000,
+        })
+        self.assertEqual(window["received_bytes"], 40_000)
+        self.assertEqual(window["steam_activity"]["sdk_receive_bytes"], 50_000)
+        self.assertEqual(window["frame_timing"]["longest"]["interval_us"], 25_000)
+        self.assertEqual(totals["peak_receive_interval"]["adapter_activity"]["sampled_interfaces"], 3)
+        self.assertEqual(totals["peak_adapter_receive_interval"], totals["slowest_frame_interval"])
+
+    def test_missing_adapter_read_does_not_bridge_a_gap_or_drop_the_steam_report(self):
+        report = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        report.sample(10, frame, (0, 0, 0, 0, 2), {}, adapter_counters={1: (100, 100)})
+        report.sample(11, frame, (0, 0, 1, 300, 2), {})
+        report.sample(12, frame, (0, 0, 2, 600, 2), {}, adapter_counters={1: (100, 2_000_000)})
+        overall = report.result("guest", VERSION)["overall"]
+        self.assertNotIn("peak_adapter_receive_interval", overall)
+        self.assertEqual(overall["received_bytes"], 600)
+        report.sample(13, frame, (0, 0, 3, 900, 2), {}, adapter_counters={1: (100, 2_000_100)})
+        self.assertEqual(report.result("guest", VERSION)["overall"]["peak_adapter_receive_bps"], 800)
+
     def test_network_report_keeps_heartbeat_timer_and_snapshot_deltas(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
