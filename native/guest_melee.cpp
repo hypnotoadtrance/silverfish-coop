@@ -2715,7 +2715,8 @@ bool silverfish::native_guest_melee::ordinary_weapon(RC::Unreal::UObject* weapon
 U::UObject* melee::fixture_first_combo_contact(U::UObject* pawn, U::UObject* weapon)
 {
     if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
-        !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") || !live(pawn) || !ordinary_weapon(weapon) ||
+        (!env("SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF") && !env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF")) ||
+        !live(pawn) || !ordinary_weapon(weapon) ||
         object(pawn, STR("EquipedItem")) != weapon || object(weapon, STR("User")) != pawn ||
         object(weapon, STR("Player_Ref")) != pawn) return nullptr;
 
