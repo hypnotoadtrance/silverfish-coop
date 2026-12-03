@@ -6001,10 +6001,33 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
     })
     await message(shared / "a-unlisted-travel-retry.json", lambda row: quick_slot_match(ready, row), timeout=12)
 
+    command = engine.bridge.command
+    host_probe = {"unavailable_replies": 0}
+
+    async def wait_for_host_registry(*args, **kwargs):
+        if args == ("native-map-package", UNLISTED_MAP, "register"):
+            assert kwargs.get("skip_if_busy") is True, kwargs
+            assert host.native_request_visit() == source, host_probe
+            requests = host.relay.statistics()["snapshot_requests_received"]
+            baseline = host_probe.setdefault("requests_at_first_probe", requests)
+            if requests - baseline < 2:
+                host_probe["unavailable_replies"] += 1
+                return {"ack": {"message": "map-package:unavailable"}}
+            host_probe["requests_during_retry"] = requests - baseline
+            result = await command(*args, **kwargs)
+            host_probe["verdict"] = result.get("ack", {}).get("message")
+            return result
+        return await command(*args, **kwargs)
+
     for index, (verb, destination) in enumerate((("shop", UNLISTED_MAP), ("return", OBSERVATORY)), 1):
         source_visit, source_map, scope, _ = host.native_request_visit()
         revision = checkpoint(engine)["revision"]
-        departure = await open_door(verb, destination)
+        if index == 1:
+            with patch.object(engine.bridge, "command", side_effect=wait_for_host_registry):
+                departure = await open_door(verb, destination)
+            assert host_probe["unavailable_replies"] > 0 and host_probe["verdict"] == "map-package:world", host_probe
+        else:
+            departure = await open_door(verb, destination)
         assert departure["source"] == source_map and departure["result"]["ok"], departure
         visit, area, current_scope, _ = host.native_request_visit()
         assert (area, current_scope) == (destination, scope) and visit != source_visit
@@ -6019,6 +6042,8 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
         notice = {"session": host.control.generation, "source": source_map, "source_visit": source_visit,
                   "map": destination, "visit": visit, "departure": departure, "arrival": arrival,
                   "revision": current["revision"]}
+        if index == 1:
+            notice["host_package_retry"] = host_probe
         runtime.write_json(shared / f"b-unlisted-travel-{index}.json", notice)
         sighting = await message(shared / f"a-unlisted-travel-{index}.json", lambda row: quick_slot_match(notice, row), timeout=24)
         assert sighting["verified"] and sighting["scope"] == ready["scope"] and sighting["pid"] == ready["pid"]

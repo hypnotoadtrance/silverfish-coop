@@ -46,16 +46,27 @@ async def register(bridge, package: str) -> bool:
     return await _probe(bridge, package) is True
 
 
-async def check_guest_package(bridge, package: str) -> bool | None:
-    """Leave the game command lane free for stock interactions while waiting to vote."""
-    try:
-        async with asyncio.timeout(_VOTE_WINDOW):
-            while (verdict := await _probe(bridge, package, skip_if_busy=True)) is None:
-                await asyncio.sleep(.1)
+async def wait_for_package(bridge, package: str, *, source_current=None, service_source=None) -> bool | None:
+    """Retry inconclusive package probes while the current level remains playable."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _VOTE_WINDOW
+    while loop.time() < deadline and (source_current is None or source_current()):
+        try:
+            async with asyncio.timeout_at(deadline):
+                verdict = await _probe(bridge, package, skip_if_busy=True)
+        except TimeoutError:
+            return None
+        if verdict is not None:
             return verdict
-    except TimeoutError:
-        # A command that never reached the game supplies no package verdict.
-        return None
+        if source_current is not None and not source_current():
+            return None
+        # Let any source interaction finish without cancelling its receipt.
+        if service_source is not None:
+            await service_source()
+        remaining = deadline - loop.time()
+        if remaining > 0:
+            await asyncio.sleep(min(.1, remaining))
+    return None
 
 
 def challenge(value: object) -> tuple[str, str] | None:

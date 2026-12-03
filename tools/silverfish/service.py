@@ -2026,10 +2026,14 @@ class Host:
             if self.resident_native_host and not transitioning:
                 await self.service_guest_native_batch(bridge)
 
-        if not await native_map_preflight.register(bridge, destination):
-            return {"ok": False, "error": "destination_package_unavailable"}
+        installed = await native_map_preflight.wait_for_package(
+            bridge, destination, source_current=source_current, service_source=service_source)
         if not source_current():
             return {"ok": False, "error": "travel_source_changed"}
+        if installed is False:
+            return {"ok": False, "error": "destination_package_unavailable"}
+        if installed is None:
+            return {"ok": False, "error": "destination_package_unconfirmed"}
         preflight = native_map_preflight.Preflight(destination, self.zone_epoch, set(roles.values()) - {"host"})
         self.map_preflight = preflight
         try:
@@ -8535,7 +8539,7 @@ class Client:
             if previous[:3] == (visit, nonce, package):
                 return
             previous[-1].cancel()
-        pending = asyncio.create_task(native_map_preflight.check_guest_package(self.bridge, package))
+        pending = asyncio.create_task(native_map_preflight.wait_for_package(self.bridge, package))
         self.map_package_check = visit, nonce, package, pending
         pending.add_done_callback(lambda _: self.bridge.wake_guest_update())
 

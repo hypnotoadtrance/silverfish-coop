@@ -554,14 +554,16 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         route = replace(next(route for route in AUTHORED_ROUTES if route.kind == "overlap"), discovered=True)
         host = self.host(route.source, route.destination)
         host.last_game = self.frame(route.source, 1, 500, guarded=True)
-        bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}))
+        bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}),
+                      snapshot=Mock(return_value=None))
         self.assertEqual(await host.travel_authored(bridge, None, route),
                          {"ok": False, "error": "exit_crossing_unavailable"})
         bridge.command.assert_not_awaited()
         invalid = replace(route, destination="/CustomCampaign/Maps/Arena")
         self.assertEqual(await host.travel_authored(bridge, None, invalid, exit_crossing=17),
                          {"ok": False, "error": "destination_package_unavailable"})
-        bridge.command.assert_awaited_once_with("native-map-package", invalid.destination, "register", timeout=3)
+        bridge.command.assert_awaited_once_with("native-map-package", invalid.destination, "register",
+                                               timeout=3, skip_if_busy=True)
         host.checkpoint_native.assert_not_awaited()
 
     async def test_unlisted_world_requires_every_guest_and_matches_current_visit(self):
@@ -645,6 +647,57 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome, {"ok": False, "error": "guest_destination_package_unconfirmed", "characters": ["scout"]})
         self.assertNotIn(destination, host.allowed_maps)
         self.assertIsNone(host.map_preflight)
+
+    async def test_host_map_probe_retries_without_interrupting_source_actions(self):
+        host = self.host(SOURCE, SOURCE)
+        host.last_game[NATIVE_RESIDENT_HOST_STATUS] = True
+        host.roles.return_value = {"host": "host"}
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        host.service_guest_native_batch = AsyncMock()
+        attempts = 0
+
+        async def probe(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return {"ack": {"message": "map-package:unavailable"}}
+            host.service_guest_native_batch.assert_awaited_once_with(bridge)
+            self.assertIsNone(host.map_preflight)
+            self.assertNotIn(destination, host.allowed_maps)
+            return {"ack": {"message": "map-package:world"}}
+
+        bridge = Mock(command=AsyncMock(side_effect=probe), snapshot=Mock(return_value=None))
+        self.assertIsNone(await host.qualify_discovered_destination(bridge, destination, host.roles()))
+        self.assertEqual(attempts, 2)
+        self.assertIn(destination, host.allowed_maps)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_unconfirmed_host_map_probe_refuses_travel_without_a_checkpoint(self):
+        host = self.host(SOURCE, SOURCE)
+        destination = "/ShelterPack/Maps/ServiceRoom"
+        bridge = Mock(command=AsyncMock(return_value={"ack": {"message": "map-package:unavailable"}}),
+                      snapshot=Mock(return_value=None))
+        with patch.object(native_map_preflight, "_VOTE_WINDOW", .02):
+            outcome = await host.qualify_discovered_destination(bridge, destination, host.roles())
+        self.assertEqual(outcome, {"ok": False, "error": "destination_package_unconfirmed"})
+        self.assertNotIn(destination, host.allowed_maps)
+        self.assertIsNone(host.map_preflight)
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_host_map_probe_stops_after_the_source_visit_changes(self):
+        host = self.host(SOURCE, SOURCE)
+        destination = "/ShelterPack/Maps/ServiceRoom"
+
+        async def probe(*args, **kwargs):
+            host.zone_epoch = "new-visit"
+            return {"ack": {"message": "map-package:unavailable"}}
+
+        bridge = Mock(command=AsyncMock(side_effect=probe), snapshot=Mock(return_value=None))
+        outcome = await host.qualify_discovered_destination(bridge, destination, host.roles())
+        self.assertEqual(outcome, {"ok": False, "error": "travel_source_changed"})
+        self.assertIsNone(host.map_preflight)
+        self.assertNotIn(destination, host.allowed_maps)
+        bridge.command.assert_awaited_once()
 
     async def test_mounted_map_wait_keeps_current_guest_actions_running(self):
         host = self.host(SOURCE, SOURCE)
