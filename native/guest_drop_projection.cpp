@@ -1581,7 +1581,12 @@ namespace silverfish::native_guest_drop_projection
                 return entry.lease.resident && entry.lease.id == item.id;
             });
             if (slot == slots.end())
+            {
                 slot = std::ranges::find_if(slots, [](const Projection& entry) { return !mutable_actor(entry.actor.object.Get()); });
+                // The engine can finish retiring the stock actor after its lease was removed.
+                // Reuse the storage only after clearing that actor's original-binding metadata.
+                if (slot != slots.end()) clear(*slot);
+            }
             if (slot == slots.end())
             {
                 result.error = "stock_drop_projection_slot_unqualified";

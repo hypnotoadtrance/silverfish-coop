@@ -1119,11 +1119,28 @@ namespace
             const auto half = result->GetPropertyValueInContainer(height.data.data());
             return std::isfinite(half) && half >= 20.f && half <= 150.f ? std::optional{half} : std::nullopt;
         };
+        if (stage)
+        {
+            // The worker can patrol behind a partition. Start this exact fight on the open aisle
+            // used by the successful stock retaliation check.
+            constexpr double x = 2130., y = -5091., z = 1190.;
+            const auto height = capsule_height(worker);
+            const auto ground = floor.ground(worker, pawn, peer, x, y, z + 100., z - 175.);
+            if (!height || !ground) return "dock_fixture_worker_lane_unavailable";
+            const auto rotation = worker->K2_GetActorRotation();
+            if (!worker->K2_TeleportTo({x, y, *ground + *height + 3.}, rotation))
+                return "dock_fixture_worker_lane_blocked";
+            const auto staged = worker->K2_GetActorLocation();
+            if (std::hypot(staged.X() - x, staged.Y() - y) > 25.)
+                return "dock_fixture_worker_lane_displaced";
+            silverfish::weather_reflection::invoke_empty(worker, STR("/Script/Engine.Actor:ForceNetUpdate"));
+        }
+        const auto worker_point = worker->K2_GetActorLocation();
         const auto half_height = capsule_height(peer);
         if (!half_height) return "dock_fixture_capsule_unavailable";
         const auto half = *half_height;
         const auto host_point = pawn->K2_GetActorLocation();
-        if (std::hypot(host_point.X() - location.X(), host_point.Y() - location.Y()) < 1500.)
+        if (std::hypot(host_point.X() - worker_point.X(), host_point.Y() - worker_point.Y()) < 1500.)
         {
             if (!stage) return "dock_fixture_host_too_close";
             const auto host_height = capsule_height(pawn);
@@ -1133,11 +1150,11 @@ namespace
             for (unsigned index = 0; index < 12; ++index)
             {
                 const auto angle = static_cast<double>(index) * std::numbers::pi / 6.;
-                const auto x = location.X() + 1900. * std::cos(angle), y = location.Y() + 1900. * std::sin(angle);
-                const auto z = floor.ground(pawn, peer, worker, x, y, location.Z() + 350., location.Z() - 400.);
+                const auto x = worker_point.X() + 1900. * std::cos(angle), y = worker_point.Y() + 1900. * std::sin(angle);
+                const auto z = floor.ground(pawn, peer, worker, x, y, worker_point.Z() + 350., worker_point.Z() - 400.);
                 if (!z || !pawn->K2_TeleportTo({x, y, *z + *host_height + 3.}, rotation)) continue;
                 const auto actual = pawn->K2_GetActorLocation();
-                if (std::hypot(actual.X() - location.X(), actual.Y() - location.Y()) >= 1500.)
+                if (std::hypot(actual.X() - worker_point.X(), actual.Y() - worker_point.Y()) >= 1500.)
                 {
                     positioned = true;
                     break;
@@ -1151,8 +1168,8 @@ namespace
         for (unsigned index = 0; index < 12; ++index)
         {
             const auto angle = static_cast<double>(index) * std::numbers::pi / 6.;
-            const auto x = location.X() + 350. * std::cos(angle), y = location.Y() + 350. * std::sin(angle);
-            const auto z = floor.ground(peer, pawn, worker, x, y, location.Z() + 100., location.Z() - 175.);
+            const auto x = worker_point.X() + 350. * std::cos(angle), y = worker_point.Y() + 350. * std::sin(angle);
+            const auto z = floor.ground(peer, pawn, worker, x, y, worker_point.Z() + 100., worker_point.Z() - 175.);
             if (!z || (!stage && std::hypot(x - old.X(), y - old.Y()) < 100.) ||
                 !peer->K2_TeleportTo({x, y, *z + half + 3.}, rotation)) continue;
             const auto actual = peer->K2_GetActorLocation();
