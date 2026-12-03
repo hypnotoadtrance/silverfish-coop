@@ -7235,9 +7235,15 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     staged = actor = actual.removeprefix(prefix).decode("ascii")
                     pending = (b"stock-wall-fixture-waiting-for-resize", b"zone_fixture_wall_separated_pawn_crossed",
                                b"zone_fixture_wall_no_blocker_hit")
-                    async with asyncio.timeout(5):
-                        while (actual := await fixture.action(224, pawn)) in pending:
-                            await asyncio.sleep(.08)
+                    try:
+                        async with asyncio.timeout(5):
+                            while True:
+                                actual = await fixture.action(224, pawn)
+                                if actual not in pending and not actual.startswith(b"zone_fixture_wall_hit_wrong_actor:"):
+                                    break
+                                await asyncio.sleep(.08)
+                    except TimeoutError as error:
+                        raise TimeoutError(f"Runtime exit blocker did not settle after {actual!r}") from error
                     assert actual.startswith(b"stock-wall-fixture-sized\t"), actual
                     blocker = [float(value) for value in actual.split(b"\t")[1:]]
                     assert prior_event(route, actor) is None and checkpoint(engine)["revision"] == revision

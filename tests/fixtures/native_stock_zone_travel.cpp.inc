@@ -112,12 +112,13 @@ namespace
         return permitted;
     }
 
-    std::optional<FixtureVector> zone_fixture_vector(U::UObject* component, const U::TCHAR* path)
+    std::optional<FixtureVector> zone_fixture_vector(U::UObject* component, const U::TCHAR* path,
+        const U::TCHAR* type = STR("/Script/CoreUObject.Vector"))
     {
         auto* function = find<U::UFunction>(path);
         auto* output = function ? U::CastField<U::FStructProperty>(function->GetReturnProperty()) : nullptr;
         if (!live(component) || !output || output->GetOffset_Internal() ||
-            output->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+            output->GetStruct().Get() != find<U::UScriptStruct>(type) ||
             function->GetNumParms() != 1 || function->GetParmsSize() != sizeof(FixtureVector) ||
             !function->HasAnyFunctionFlags(U::FUNC_Native)) return {};
         FixtureVector point{};
@@ -1624,23 +1625,21 @@ namespace
         constexpr auto scaled_path = STR("/Script/Engine.BoxComponent:GetScaledBoxExtent");
         constexpr auto unscaled_path = STR("/Script/Engine.BoxComponent:GetUnscaledBoxExtent");
         constexpr auto location_path = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
+        constexpr auto rotation_path = STR("/Script/Engine.SceneComponent:K2_GetComponentRotation");
         auto* level = field<U::FSoftObjectProperty>(source, STR("NextLevel"));
         auto* entrance = field<U::FStrProperty>(source, STR("Entrance Tag"));
         auto* time = field<U::FDoubleProperty>(source, STR("Travel_TimeStep"));
         const auto extent = zone_fixture_vector(source_box, scaled_path);
         const auto center = zone_fixture_vector(source_box, location_path);
+        const auto facing = zone_fixture_vector(source_box, rotation_path, STR("/Script/CoreUObject.Rotator"));
         if (live(runtime_exit_fixture.Get()) || !source->GetActorEnableCollision() ||
-            !level || !entrance || !time || !extent || !center)
+            !level || !entrance || !time || !extent || !center || !facing)
             return "zone_fixture_runtime_exit_setup";
 
         const auto at = source->K2_GetActorLocation();
         const auto rotation = source->K2_GetActorRotation();
         auto* spawned = stock_weather_spawn(world, pawn, source->GetClassPrivate(), at, 1, [&](U::AActor* actor) {
             actor->SetActorEnableCollision(false);
-            auto* target = level->ContainerPtrToValuePtr<void>(actor);
-            level->CopyCompleteValue(target, level->ContainerPtrToValuePtr<void>(source));
-            entrance->SetPropertyValueInContainer(actor, entrance->GetPropertyValueInContainer(source));
-            time->SetPropertyValueInContainer(actor, 7.);
             return true;
         });
         if (!live(spawned)) return "zone_fixture_runtime_exit_spawn";
@@ -1653,7 +1652,43 @@ namespace
         if (!spawned->K2_TeleportTo(at, rotation) || spawned->HasAnyFlags(U::RF_WasLoaded) ||
             !silverfish::native_zone::visible_actor_level(spawned, world))
             return fail("zone_fixture_runtime_exit_transform");
+        auto* target = level->ContainerPtrToValuePtr<void>(spawned);
+        level->CopyCompleteValue(target, level->ContainerPtrToValuePtr<void>(source));
+        entrance->SetPropertyValueInContainer(spawned, entrance->GetPropertyValueInContainer(source));
+        time->SetPropertyValueInContainer(spawned, 7.);
+
         auto* box = object_field(spawned, STR("Box"));
+        reflect::Call pose{box, STR("/Script/Engine.SceneComponent:K2_SetWorldRotation"), 4, 0x119};
+        auto* hit = pose.structure(STR("SweepHitResult"), 0x20, 0xf8, STR("/Script/Engine.HitResult"));
+        if (!pose.structure(STR("NewRotation"), 0, sizeof(FixtureVector), STR("/Script/CoreUObject.Rotator")) ||
+            !pose.set_bool(STR("bSweep"), 0x18, false) || !pose.set_bool(STR("bTeleport"), 0x118, true) ||
+            !hit || !hit->HasAnyPropertyFlags(U::CPF_OutParm)) return fail("zone_fixture_runtime_exit_box_pose");
+        pose.copy_at(0, *facing);
+        hit->InitializeValue_InContainer(pose.data.data());
+        pose.invoke(box);
+        hit->DestroyValue_InContainer(pose.data.data());
+
+        reflect::Call query{source_box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        reflect::Call box_collision{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        reflect::Call read_pawn{source_box, STR("/Script/Engine.PrimitiveComponent:GetCollisionResponseToChannel"), 2, 2};
+        reflect::Call set_pawn{box, STR("/Script/Engine.PrimitiveComponent:SetCollisionResponseToChannel"), 2, 2};
+        reflect::Call overlaps{box, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1, 1};
+        auto* mode = query.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true);
+        auto* response = read_pawn.param<U::FByteProperty>(STR("ReturnValue"), 1, 1, true);
+        if (!mode || !box_collision.param<U::FByteProperty>(STR("NewType"), 0, 1) || !response ||
+            !read_pawn.param<U::FByteProperty>(STR("Channel"), 0, 1) || !set_pawn.param<U::FByteProperty>(STR("Channel"), 0, 1) ||
+            !set_pawn.param<U::FByteProperty>(STR("NewResponse"), 1, 1) ||
+            !overlaps.set_bool(STR("bInGenerateOverlapEvents"), 0, true)) return fail("zone_fixture_runtime_exit_box_collision");
+        query.invoke(source_box);
+        constexpr std::uint8_t pawn_channel = 2;
+        read_pawn.copy_at(0, pawn_channel);
+        read_pawn.invoke(source_box);
+        box_collision.copy_at(0, mode->GetPropertyValueInContainer(query.data.data()));
+        set_pawn.copy_at(0, pawn_channel);
+        set_pawn.copy_at(1, response->GetPropertyValueInContainer(read_pawn.data.data()));
+        box_collision.invoke(box);
+        set_pawn.invoke(box);
+        overlaps.invoke(box);
         const auto current_center = zone_fixture_vector(box, location_path);
         const auto scaled = zone_fixture_vector(box, scaled_path);
         auto unscaled = zone_fixture_vector(box, unscaled_path);
