@@ -1658,8 +1658,15 @@ namespace
         return std::hypot(first[0] - second[0], first[1] - second[1], first[2] - second[2]);
     }
 
+    double recovery_rotation_distance(const Vector& first, const Vector& second)
+    {
+        return std::hypot(std::remainder(first[0] - second[0], 360.),
+            std::remainder(first[1] - second[1], 360.), std::remainder(first[2] - second[2], 360.));
+    }
+
     std::optional<rest::RecoveryAnchor> recovery_anchor(Unreal::UWorld* world, std::string_view map, std::string_view placement,
-        std::string_view id, rest::RecoveryRules rules, silverfish::native_host_travel::StockMarker* target = nullptr)
+        std::string_view id, rest::RecoveryRules rules, silverfish::native_host_travel::StockMarker* target = nullptr,
+        std::string_view guest_start = {})
     {
         if (!is_live(world) || session::world_package(world) != map) return {};
         rest::RecoveryAnchor anchor{std::string{map}, std::string{id}, {}, std::string{placement}, {}, {}, rules};
@@ -1674,11 +1681,22 @@ namespace
         else if (placement == "fallback_start")
         {
             const auto marker_id = RC::to_wstring(id);
-            if (const auto name = rest_start_name(marker_id))
-                marker = persistent_recovery_start(world, *name);
-            else if (streamed_bed_path(marker_id, RC::to_wstring(map)))
-                marker = persistent_recovery_start(world);
-            else return {};
+            const auto name = rest_start_name(marker_id);
+            if (!name && !streamed_bed_path(marker_id, RC::to_wstring(map))) return {};
+            if (guest_start.empty())
+                marker = persistent_recovery_start(world, name.value_or(RC::StringViewType{}));
+            else
+            {
+                // Resolve the host's exact persistent actor locally. Player Starts
+                // in the guest world do not need the listen server's actor role.
+                const auto separator = guest_start.find(' ');
+                if (separator == std::string_view::npos) return {};
+                const auto path = RC::to_wstring(guest_start.substr(separator + 1));
+                auto* start = find<Unreal::UClass>(STR("/Script/Engine.PlayerStart"));
+                marker = find<Unreal::UObject>(path.c_str());
+                if (!start || !persistent_actor(marker, world) || !marker->IsA(start) ||
+                    (name && marker->GetName() != *name)) return {};
+            }
         }
         else
         {
@@ -2207,11 +2225,16 @@ namespace
         if (travel && (travel->destination != expected.map || travel->bed != expected.bed ||
             travel->rules != expected.rules || travel->default_start != (expected.placement == "player_start")))
             return {Outcome::refused, "party_recovery_plan_changed", {}};
-        const auto local = recovery_anchor(target.world, expected.map, expected.placement, expected.bed, expected.rules);
-        if (!local || local->actor != expected.actor || recovery_distance(local->position, expected.position) > 2. ||
-            recovery_distance(local->rotation, expected.rotation) > 2. ||
-            recovery_distance(local->position, placement.position) > recovery_radius)
+        const std::string_view guest_start = target.seat == party::Seat::guest && expected.placement == "fallback_start"
+            ? std::string_view{expected.actor} : std::string_view{};
+        const auto local = recovery_anchor(target.world, expected.map, expected.placement, expected.bed, expected.rules,
+            nullptr, guest_start);
+        if (!local) return {Outcome::refused, "party_recovery_local_marker_unavailable", {}};
+        if (local->actor != expected.actor || recovery_distance(local->position, expected.position) > 2. ||
+            recovery_rotation_distance(local->rotation, expected.rotation) > 2.)
             return {Outcome::refused, "party_recovery_local_marker_changed", {}};
+        if (recovery_distance(local->position, placement.position) > recovery_radius)
+            return {Outcome::refused, "party_recovery_local_position_outside_marker", {}};
         auto seat = prepare_recovery_seat(target.world, target.pawn, target.controller, target.save, placement.character);
         if (!seat || seat->result.health != placement.health || (travel && seat->result.pawn != placement.pawn))
             return {Outcome::refused, "party_recovery_local_vitals_changed", {}};
