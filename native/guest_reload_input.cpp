@@ -3,6 +3,7 @@
 #include "guest_join.hpp"
 #include "guest_primary_input.hpp"
 #include "local_bridge.hpp"
+#include "session_observation.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -206,10 +207,8 @@ namespace
     {
         auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
         if (!live(world)) return;
-        auto area = RC::to_utf8_string(world->GetPathName());
-        const auto separator = area.find('.');
-        if (!area.starts_with("/Game/Classes/Maps/") || separator == std::string::npos) return;
-        area.resize(separator);
+        const auto area = silverfish::session_observation::world_package(world);
+        if (area.empty()) return;
         const auto captured = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
         std::string record = "native-guest-reload-intent\t" + area + '\t' + RC::to_utf8_string(pawn->GetFullName()) +

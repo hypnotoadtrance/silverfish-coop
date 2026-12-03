@@ -10,6 +10,7 @@
 #include "stock_rest.hpp"
 #include "title_surface.hpp"
 #include "world_path.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -441,6 +442,8 @@ save::TitleResult join::authorize_recovery_arrival(U::UWorld* world, const Recov
             ? save::TitleResult{true, false, "guest_wipe_arrival_authorized"}
             : refused("guest_wipe_arrival_already_authorized");
     }
+    if (!silverfish::native_zone::cooked_campaign_world(route.destination))
+        return refused("guest_wipe_destination_package_unavailable");
     guest->recovery = RecoveryArrival{std::string{visit.source_visit}, std::string{visit.destination_visit},
         std::string{visit.wipe}, std::string{visit.character}, route, world, seat->save, {}};
     return {true, true, "guest_wipe_arrival_authorized"};

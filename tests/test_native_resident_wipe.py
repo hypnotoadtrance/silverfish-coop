@@ -329,6 +329,38 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(candidate["players"][NEAR]["downed"])
         self.assertIsNone(candidate["wipe"])
 
+    async def test_previously_admitted_custom_destination_still_checks_current_wipe_party(self):
+        host = PartyHost()
+        host.recipients = {NEAR: host.recipients[NEAR]}
+        host.resident_party = recovery.HostRecovery()
+        host.resident_party.casualties = {"host": recovery.Casualty(HOST_PAWN, "1", "downed"),
+                                          NEAR: recovery.Casualty(NEAR_PAWN, "2", "downed")}
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+        destination = "/CustomMap/Worlds/RestStop"
+        host.allowed_maps = {AREA, destination}
+        host.qualify_discovered_destination = AsyncMock(side_effect=[
+            {"ok": False, "error": "guest_destination_package_unavailable", "characters": [NEAR]},
+            None,
+        ])
+        rules = wipe.Rules(1, False, False)
+        bed = f"/CustomMap/Worlds/{'Interior' * 8}/Interior.Interior:PersistentLevel.{'RestBed' * 9}"
+        route = wipe.TravelRoute.parse([destination, bed, "0", "1", "0", "0", "1"], rules)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[route, route, {HOST_ITEM: "selectable"}]))
+        worker = wipe.HostWipe()
+
+        await worker.advance(host, bridge)
+        host.qualify_discovered_destination.assert_awaited_once_with(bridge, destination, host.roles())
+        self.assertIsNone(worker.draft)
+        self.assertIsNone(worker.travel)
+        self.assertIsNone(worker.view(host, NEAR))
+        self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list], ["inspect"])
+
+        worker.retry_at = 0
+        await worker.advance(host, bridge)
+        self.assertEqual(host.qualify_discovered_destination.await_count, 2)
+        self.assertEqual(worker.travel.route, route)
+        self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list], ["inspect", "inspect", "capture"])
+
     async def test_destination_notice_requires_placement_from_exact_committed_guest_save(self):
         host = PartyHost()
         host.last_game["map"] = DESTINATION

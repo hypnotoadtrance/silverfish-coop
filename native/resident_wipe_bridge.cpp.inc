@@ -305,8 +305,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     {
         const auto bit = [](std::string_view text) { return text == "1" || text == "0"; };
         const auto slots = unsigned_field(values[6]);
-        if (!values[0].starts_with("/Game/") || values[0] == source || values[0].size() > 300 ||
-            values[1].size() > 160 || !bit(values[2]) || !bit(values[3]) || !bit(values[4]) ||
+        if (!silverfish::world_path::package(values[0]) || values[0] == source ||
+            values[1].size() > 256 || !bit(values[2]) || !bit(values[3]) || !bit(values[4]) ||
             !bit(values[5]) || !slots || *slots > 10 || (values[1] == "-") != (values[2] == "1"))
             return {};
         return wipe_rest::RecoveryRoute{std::string(source), std::string(values[0]),

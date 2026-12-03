@@ -9,7 +9,9 @@ import uuid
 from math import cos, pi, radians, sin
 
 from . import native_blue, native_dream, native_inventory_wipe, native_map_preflight, native_resident_party, party
+from .authored_routes import MAPS as EXPANDED_MAPS
 from .native_gold import valid_guid
+from .travel import AUTHORED_MAPS
 
 
 HOST = "native-resident-wipe-host"
@@ -516,7 +518,8 @@ class HostWipe:
             if isinstance(inspected, TravelRoute):
                 if inspected.destination == visit[0]:
                     raise party.RuleError("native_wipe_invalid_travel_route")
-                if inspected.destination not in host.allowed_maps:
+                if (inspected.destination not in AUTHORED_MAPS | EXPANDED_MAPS
+                        or inspected.destination not in host.allowed_maps):
                     refusal = await host.qualify_discovered_destination(bridge, inspected.destination, host.roles())
                     if refusal:
                         raise party.RuleError(refusal["error"])
