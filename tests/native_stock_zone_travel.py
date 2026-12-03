@@ -5971,6 +5971,10 @@ async def prove_host_stock_mine(shared, fixture, host, identity):
 
 
 async def prove_guest_stock_mine(shared, fixture, client, identity):
+    from tools.silverfish.embedded_engine import _current_startup
+
+    rendered = all(arg.casefold() != "-nullrhi" for arg in _current_startup(()).argv[1:])
+    render_mode = "rendered" if rendered else "nullrhi"
     match = lambda row: quick_slot_match(identity, row)
     ready = await message(shared / "b-stock-placed-mine-ready.json", match, timeout=12)
     target = ready["mine"]
@@ -6022,12 +6026,17 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
             expected = await message(shared / "b-stock-placed-mine-cue.json", match, timeout=12)
             assert expected["mine"] == target
             serial = expected["cue"][0]
-            await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
-                           "the guest's exact stock mine presentation acknowledgment", timeout=8)
+            await wait_for(lambda: observed_frames.get(serial) == {
+                "cue": expected["cue"], "visit_matches": True, "scope_matches": True, "current": True,
+            }, "the guest's exact mine cue in the current save and visit", timeout=8)
+            if rendered:
+                await wait_for(lambda: playback.lease == (visit, identity["scope"]) and playback.played.count(serial) == 1,
+                               "the guest's exact stock mine presentation acknowledgment", timeout=8)
             await wait_for(lambda: mine_projections, "the guest's snapshot without the mine", timeout=6)
     finally:
         runtime.write_json(shared / "a-stock-placed-mine-playback.json", {
-            **identity, "frames": observed_frames, "commands": commands, "played": list(playback.played),
+            **identity, "render_mode": render_mode, "frames": observed_frames, "commands": commands,
+            "played": list(playback.played),
         })
     async with asyncio.timeout(8):
         while (retired := stock_mine_sample(await stock_mine_action(fixture, 185, target)))["state"] != "retired":
@@ -6036,7 +6045,8 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
     applied_at, notice_at = mine_projections[0]
     assert notice_at is not None and applied_at >= notice_at, (mine_projections, notices)
     runtime.write_json(shared / "a-stock-placed-mine-proof.json", {
-        **identity, "verified": True, **retired, "cue": expected["cue"], "playback_acknowledged": True,
+        **identity, "verified": True, **retired, "cue": expected["cue"], "render_mode": render_mode,
+        "playback_acknowledged": rendered,
         "notice_to_projection_ms": round((applied_at - notice_at) / 1_000_000, 2),
     })
 
