@@ -1094,7 +1094,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.ROSTER_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.HEALTH_SEQUENCE_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1375,7 +1375,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.ROSTER_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.HEALTH_SEQUENCE_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1599,6 +1599,102 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         changed_visit, _ = exchange("guest", reader.base, snapshot.ROSTER_LEVEL)
         self.assertNotIn(snapshot.DELTA, changed_visit)
         self.assertEqual(reader.read(changed_visit), gameplay)
+
+    async def test_health_sample_advances_without_retiring_the_last_acknowledged_gameplay(self):
+        snapshot = gameplay_snapshot
+        section = "native_guest_health"
+        epoch = "a" * 32
+        health = {"map": OBSERVATORY, "epoch": epoch, "owner": "character", "sequence": 5,
+                  "health": 40, "maximum": 100, "regen": 80, "food": 90}
+        world = {"opened": False}
+        gameplay = {section: health, "host_world": world}
+        host = snapshot.HostSnapshots()
+        sent, received = [], []
+
+        def encode(base, level, peer="peer"):
+            reply = host.encode(peer, "character", base, {"ok": True, "zone_epoch": epoch, "zone": OBSERVATORY,
+                                "viewer_role": "guest", "travel_in_progress": False, "gameplay": gameplay.copy()},
+                                field_updates=level)
+            return service.link._decode_response(service.link._encode_response(reply, snapshot=True))["result"]
+
+        async def request(payload, *, timeout):
+            sent.append(payload)
+            received.append(encode(payload.get(snapshot.BASE, ""), payload.get(snapshot.FIELD_UPDATES)))
+            return received[-1]
+
+        client = self.guest(AsyncMock(side_effect=request))
+
+        async def refresh():
+            client.next_snapshot = 0
+            await client.refresh_gameplay(project=False)
+
+        await refresh()
+        base = client.gameplay_snapshots.base
+        client.guest_personal_actions.health_after = 10
+        health["sequence"] = 10
+        await refresh()
+        self.assertEqual(sent[-1][snapshot.FIELD_UPDATES], snapshot.HEALTH_SEQUENCE_LEVEL)
+        self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 10)
+        self.assertEqual(received[-1][snapshot.DELTA], {"changed": {}, "removed": []})
+        self.assertEqual(client.gameplay_snapshots.base, base)
+        self.assertFalse(client.guest_personal_actions.can_project_health(client.gameplay[section]))
+
+        health["sequence"] = 11
+        world["opened"] = True
+        abandoned = encode(base, snapshot.HEALTH_SEQUENCE_LEVEL)
+        health["sequence"] = 12
+        client.gameplay[section]["health"] = 0
+        await refresh()
+        self.assertNotEqual(received[-1][snapshot.REVISION], abandoned[snapshot.REVISION])
+        self.assertEqual(received[-1][snapshot.BASE], base)
+        self.assertEqual(received[-1][snapshot.HEALTH_SEQUENCE], 12)
+        self.assertTrue(client.gameplay["host_world"]["opened"])
+        self.assertEqual(client.gameplay[section], health)
+        self.assertTrue(client.guest_personal_actions.can_project_health(client.gameplay[section]))
+
+        health.update(sequence=13, health=52)
+        await refresh()
+        self.assertNotIn(snapshot.HEALTH_SEQUENCE, received[-1])
+        self.assertEqual(client.gameplay[section], health)
+
+        legacy = snapshot.ClientSnapshots()
+        baseline = encode("", False, "older")
+        del baseline[snapshot.HEALTH_SEQUENCE_UPDATES]
+        legacy.read(baseline)
+        health["sequence"] = 14
+        reply = encode(legacy.base, snapshot.ROSTER_LEVEL, "older")
+        self.assertNotIn(snapshot.HEALTH_SEQUENCE, reply)
+        self.assertEqual(legacy.read(reply)[section], health)
+
+        epoch = "b" * 32
+        health.update(epoch=epoch, sequence=1)
+        await refresh()
+        self.assertNotIn(snapshot.DELTA, received[-1])
+        self.assertEqual(client.gameplay[section], health)
+
+    def test_snapshot_rejects_conflicting_unnegotiated_and_malformed_health_samples(self):
+        snapshot = gameplay_snapshot
+        section = "native_guest_health"
+        host = snapshot.HostSnapshots()
+        health = {"sequence": 1, "health": 40}
+        full = host.encode("guest", "character", "", {"gameplay": {section: health}})
+        cases = (
+            (True, True, {"changed": {}, "removed": []}),
+            (False, 2, {"changed": {}, "removed": []}),
+            (True, 2, {"changed": {section: {"sequence": 3}}, "removed": []}),
+            (True, 2, {"changed": {}, "removed": [section]}),
+            (True, 2, {"changed": {}, "removed": [], snapshot.FIELD_CHANGES: {
+                section: {"changed": {"sequence": 3}, "removed": []},
+            }}),
+        )
+        for capable, sequence, delta in cases:
+            with self.subTest(negotiated=capable, sequence=sequence, delta=delta):
+                reader = snapshot.ClientSnapshots()
+                reader.read({**full, snapshot.HEALTH_SEQUENCE_UPDATES: capable})
+                with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+                    reader.read({snapshot.BASE: reader.base, snapshot.REVISION: reader.base,
+                                 snapshot.HEALTH_SEQUENCE: sequence, snapshot.DELTA: delta})
+                self.assertIsNone(reader.base)
 
     def test_snapshot_rejects_actor_row_changes_that_overlap_a_section_replacement(self):
         section = native_loot.STATE_KEY

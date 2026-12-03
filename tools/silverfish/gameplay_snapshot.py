@@ -53,11 +53,15 @@ JOURNAL_ROW_UPDATES = "gameplay_journal_row_updates"
 JOURNAL_ROW_LEVEL = 4
 ROSTER_UPDATES = "gameplay_roster_updates"
 ROSTER_LEVEL = 5
+HEALTH_SEQUENCE_UPDATES = "gameplay_health_sequence_updates"
+HEALTH_SEQUENCE_LEVEL = 6
+HEALTH_SEQUENCE = "health_seq"
 JOURNAL_ROW_CHANGES = "native_stock_quest_journal_rows"
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
 ROSTER_CHANGES = "rosters"
 WORLD_SECTION = "host_world"
+_HEALTH_SECTION = "native_guest_health"
 _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
 _TOKEN = re.compile(r"[0-9a-f]{32}")
@@ -77,7 +81,7 @@ _SEQUENCED_TABLES = {"native_stock_doors", "native_stock_switches"}
 _SCENE_FIELD = "native_scene"
 _JOURNAL_FIELD = "native_stock_quest_journal"
 _FIELD_PATHS = {
-    "native_guest_health": ("native_guest_health", None),
+    _HEALTH_SECTION: (_HEALTH_SECTION, None),
     "native_world_view": (WORLD_SECTION, "native_world_view"),
     _SCENE_FIELD: (WORLD_SECTION, _SCENE_FIELD),
     JOURNAL_ROW_CHANGES: (WORLD_SECTION, _JOURNAL_FIELD),
@@ -185,6 +189,16 @@ def _row_patch(section, before, after):
 
 def _sequence(value):
     return type(value) is int and 0 <= value < 2**53
+
+
+def _health_sequence_only(old, current):
+    if (type(old) is not dict or type(current) is not dict
+            or not _sequence(old.get("sequence")) or not _sequence(current.get("sequence"))):
+        return None
+    changed, removed = _difference(old, current)
+    if not removed and changed.keys() == {"sequence"}:
+        return changed["sequence"]
+    return None
 
 
 def _valid_patch(previous: dict, changed, removed) -> bool:
@@ -384,7 +398,8 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        roster_updates = valid_base and type(field_updates) is int and field_updates == ROSTER_LEVEL
+        health_sequence_updates = valid_base and type(field_updates) is int and field_updates == HEALTH_SEQUENCE_LEVEL
+        roster_updates = health_sequence_updates or valid_base and type(field_updates) is int and field_updates == ROSTER_LEVEL
         journal_updates = roster_updates or valid_base and type(field_updates) is int and field_updates == JOURNAL_ROW_LEVEL
         compact = journal_updates or valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
         if not compact:
@@ -404,10 +419,17 @@ class HostSnapshots:
         if previous:
             old = previous.gameplay
             changed, removed = _difference(old, current)
+            health_sequence = None
+            if health_sequence_updates and _HEALTH_SECTION in changed:
+                health_sequence = _health_sequence_only(old.get(_HEALTH_SECTION), changed[_HEALTH_SECTION])
+                if health_sequence is not None:
+                    del changed[_HEALTH_SECTION]
             if not changed and not removed:
                 # Refresh the envelope without creating a second baseline for the same gameplay.
                 reply[BASE] = reply[REVISION] = previous.revision
                 reply[DELTA] = {"changed": changed, "removed": removed}
+                if health_sequence is not None:
+                    reply[HEALTH_SEQUENCE] = health_sequence
                 del reply["gameplay"]
                 self._peers.move_to_end(key)
                 return reply
@@ -438,6 +460,8 @@ class HostSnapshots:
                     cached.update(_copy_frame({section: current[section] for section in rosters}))
                 reply[BASE] = previous.revision
                 reply[DELTA] = {"changed": changed, "removed": removed}
+                if health_sequence is not None:
+                    reply[HEALTH_SEQUENCE] = health_sequence
                 if rows:
                     reply[DELTA][ROW_CHANGES] = rows
                 if fields:
@@ -454,6 +478,7 @@ class HostSnapshots:
             reply[COMPACT_DELTAS] = True
             reply[JOURNAL_ROW_UPDATES] = True
             reply[ROSTER_UPDATES] = True
+            reply[HEALTH_SEQUENCE_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -487,6 +512,7 @@ class ClientSnapshots:
         self.compact_deltas = False
         self.journal_row_updates = False
         self.roster_updates = False
+        self.health_sequence_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -506,6 +532,7 @@ class ClientSnapshots:
         )
         self.journal_row_updates = self.compact_deltas and reply.get(JOURNAL_ROW_UPDATES) is True
         self.roster_updates = self.journal_row_updates and reply.get(ROSTER_UPDATES) is True
+        self.health_sequence_updates = self.roster_updates and reply.get(HEALTH_SEQUENCE_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -520,6 +547,12 @@ class ClientSnapshots:
         if (not _valid_patch(base, changed, removed) or not isinstance(sections, dict)
                 or not isinstance(fields, dict) or not isinstance(rosters, dict)):
             return None
+        if HEALTH_SEQUENCE in reply:
+            health = base.get(_HEALTH_SECTION)
+            if (not self.health_sequence_updates or not _sequence(reply[HEALTH_SEQUENCE])
+                    or type(health) is not dict or not _sequence(health.get("sequence"))
+                    or _HEALTH_SECTION in changed or _HEALTH_SECTION in removed or _HEALTH_SECTION in fields):
+                return None
         if sections and (not self.row_updates or not sections.keys() <= _TABLES.keys() & base.keys()
                          or WORLD_SECTION in sections and not self.world_updates
                          or _PLACEMENT_SECTION in sections and not self.placement_updates
@@ -577,7 +610,7 @@ class ClientSnapshots:
                 raise RuntimeError("The gameplay snapshot delta has no matching baseline")
         else:
             gameplay = reply.get("gameplay")
-            if not isinstance(gameplay, dict):
+            if not isinstance(gameplay, dict) or HEALTH_SEQUENCE in reply:
                 self.clear()
                 raise RuntimeError("The gameplay snapshot is unavailable")
 
@@ -586,7 +619,11 @@ class ClientSnapshots:
             self.base = revision
             self._read_capabilities(reply, delta=DELTA in reply)
             # Local optimistic actions can edit the displayed view before the next snapshot.
-            return _copy_frame(gameplay)
+            displayed = _copy_frame(gameplay)
+            # Keep the acknowledged baseline intact when a reply advances only the sample.
+            if HEALTH_SEQUENCE in reply:
+                displayed[_HEALTH_SECTION]["sequence"] = reply[HEALTH_SEQUENCE]
+            return displayed
         self.clear()
         if revision == "":
             self.base = ""
