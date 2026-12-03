@@ -516,6 +516,17 @@ namespace
         return instance.Get() == actor;
     }
 
+    bool reveal_quest_pickup(U::UWorld* world, U::AActor* actor)
+    {
+        auto* book = stock_placed_actor(world, RC::to_utf8_string(world->GetPathName()) +
+            ":PersistentLevel" + std::string{stock_placed_book});
+        // The stock case can stay at its hidden parking position when a fixture opens at a later quest step.
+        if (!book || !stock_placed_position_board(actor, book->K2_GetActorLocation())) return false;
+        actor->SetActorHiddenInGame(false);
+        actor->SetActorEnableCollision(true);
+        return true;
+    }
+
     std::string stock_quest_pickup_fixture(const Seat& seat, const ZoneFixtureRequest& request, bool host)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -582,21 +593,14 @@ namespace
             if (!prepare_quest_pickup_journal(save, actor, quest)) return "stock_placed_fixture_quest_journal";
             quest_pickup_journal_created = true;
             if (!notify_quest_pickup(actor, pawn)) return "stock_placed_fixture_quest_ping";
-            actor->SetActorHiddenInGame(false);
-            actor->SetActorEnableCollision(true);
-            return "stock-placed-quest-activate";
+            return reveal_quest_pickup(world, actor) ? "stock-placed-quest-activate" : "stock_placed_fixture_quest_reveal";
         }
         auto* box = object_field(actor, STR("Box"));
         const auto source = std::string{stock_merchant_map} + "|" + std::string{quest_pickup_actor};
         const auto class_path = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
         if (verb == "quest-stage" && host && !owner.empty())
         {
-            auto* book = stock_placed_actor(world, RC::to_utf8_string(world->GetPathName()) +
-                ":PersistentLevel" + std::string{stock_placed_book});
-            if (!book || !stock_placed_position_board(actor, book->K2_GetActorLocation()))
-                return "stock_placed_fixture_quest_stage";
-            actor->SetActorHiddenInGame(false);
-            actor->SetActorEnableCollision(true);
+            if (!reveal_quest_pickup(world, actor)) return "stock_placed_fixture_quest_stage";
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) return "stock_placed_fixture_quest_box";
             const ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
