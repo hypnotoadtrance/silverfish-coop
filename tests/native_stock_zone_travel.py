@@ -2132,8 +2132,34 @@ async def prove_host_bandage(shared, fixture, engine, host, identity, character,
     target = quick_slot_arguments(host, character, pawn, guid)
     assert await fixture.action(201, target) == b"stock_bandage_seeded"
     health, regen = await read_bandage_vitals(fixture, target)
-    runtime.write_json(shared / "b-stock-bandage-seed.json", {**identity, "guid": guid, "health": health})
-    used = await message(shared / "a-stock-bandage-used.json", match, timeout=20)
+    original = engine.bridge.command
+    settled = recovered = None
+    request = None
+
+    async def lose_reply(action, *args, **options):
+        nonlocal request, settled, recovered
+        if action not in native_resident_consumable.LOCAL_COMMANDS or not args[2].startswith(guid + "|"):
+            return await original(action, *args, **options)
+        if action == native_resident_consumable.ACTION:
+            assert request is None, "The Bandage command was submitted again"
+            request = (args, options["command_id"])
+            missing = await original(native_resident_consumable.RECOVER, *args, timeout=2, update_status=False)
+            assert missing["status"] == "native_personal_consumable_reply_unavailable", missing
+            settled = await original(action, *args, **options)
+            assert settled["status"] == "applied", settled
+            raise LocalCommandReplyUnavailable("private lost reply after the stock Bandage settlement")
+        assert request == (args, options["command_id"])
+        recovered = await original(action, *args, **options)
+        return recovered
+
+    with patch.object(engine.bridge, "command", new=lose_reply):
+        runtime.write_json(shared / "b-stock-bandage-seed.json", {**identity, "guid": guid, "health": health})
+        used = await message(shared / "a-stock-bandage-used.json", match, timeout=20)
+    assert settled and request and recovered == settled, (settled, recovered)
+    owner_pawn, owner, body, operation = request[0]
+    wrong_body = await original(native_resident_consumable.RECOVER, owner_pawn, owner, body + "0", operation,
+                                timeout=2, update_status=False)
+    assert wrong_body["status"] == "native_personal_consumable_operation_conflict", wrong_body
     assert used["guid"] == guid and used["regen_after"] > used["regen_before"], used
     after_health, after_regen = await read_bandage_vitals(fixture, target)
     assert after_regen > regen and after_health >= health, (used, after_health, after_regen)

@@ -7,11 +7,15 @@ import time
 
 from . import native_guest_consumable, native_guest_inventory, native_inventory, native_inventory_layout, party
 from .content_paths import item_class_name, named_actor
-from .local_bridge import RESIDENT_ITEM_USE_INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
+from .local_bridge import (
+    RESIDENT_ITEM_USE_INPUT_LIMIT, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt,
+)
 from .native_gold import valid_guid
 
 
 ACTION = "native-resident-personal-consumable"
+RECOVER = ACTION + "-recover"
+LOCAL_COMMANDS = (ACTION, RECOVER)
 INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_personal_consumable"
@@ -23,10 +27,6 @@ _STATUS_SEQUENCE = re.compile(r"0|[1-9][0-9]{0,15}")
 _REFUSAL = re.compile(r"(?:native_personal_consumable_|mutation_unverified_)[a-z0-9_]{1,96}")
 _QUANTITY = re.compile(r"-1|0|[1-9][0-9]{0,9}")
 _HEX_ROW = re.compile(r"(?:[0-9A-F]{2}){1,1800}")
-
-
-class ConsumableReceiptError(RuntimeError):
-    """A claimed local command did not return the exact verified receipt."""
 
 
 class ConsumableInput(native_inventory_layout.PersonalInput):
@@ -124,14 +124,14 @@ def parse_input(record: bytes) -> ConsumableInput | None:
 def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     row = raw[:-1].split("\t") if len(raw) <= 1024 and raw.endswith("\n") and raw.isascii() else ()
     if len(row) != 9 or len(fields) != 6:
-        raise ConsumableReceiptError("The native personal consumable receipt was malformed")
+        raise LocalCommandReplyUnavailable("The native personal consumable receipt was malformed")
     tag, version, nonce, area, pawn, character, operation, status, raw_sequence = row
     if ((tag, version, nonce, pawn, character, operation) != (REPLY, "1", fields[0], fields[2], fields[3], fields[5])
             or len(pawn) > 512 or not _STATUS_SEQUENCE.fullmatch(raw_sequence)
             or not (0 <= (sequence := int(raw_sequence)) < 2**53)
             or status in native_inventory_layout.ACCEPTED and (not sequence or not named_actor(area, pawn, "Player_FP_C"))
             or status not in native_inventory_layout.ACCEPTED and not _REFUSAL.fullmatch(status)):
-        raise ConsumableReceiptError("The native personal consumable receipt did not match the request")
+        raise LocalCommandReplyUnavailable("The native personal consumable receipt did not match the request")
     return {"map": area, "pawn": pawn, "character": character, "status": status, "health_after": sequence}
 
 
@@ -185,26 +185,15 @@ class HostConsumables:
                 or lookup_visit(host, guest_id, character, session, epoch) != visit):
             raise party.RuleError("native_personal_consumable_host_unavailable")
 
-        async def read_settlement():
-            receipt = await combat_command(bridge, (ACTION, visit.pawn, character, body), operation, timeout=3)
-            if (receipt.get("status") in native_inventory_layout.ACCEPTED
-                    and (receipt.get("map"), receipt.get("pawn"), receipt.get("character")) != (
-                        visit.area, visit.pawn, character)):
-                raise ConsumableReceiptError("The native personal consumable receipt did not match the admitted guest")
-            return receipt
-
+        arguments = (visit.pawn, character, body, f"op:{operation}")
         try:
-            try:
-                receipt = await read_settlement()
-            except ConsumableReceiptError as error:
-                host.control.event("native_personal_consumable_receipt_retry", character_id=character,
-                                   operation_id=operation, reason=str(error))
-                receipt = await read_settlement()
-        except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            receipt = await command_with_receipt(bridge, (ACTION, *arguments), (RECOVER, *arguments), timeout=.75)
+        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
             raise party.RuleError("native_personal_consumable_reply_unavailable") from error
-        except ConsumableReceiptError as error:
-            self.quarantine(host, visit, operation, str(error))
-            raise party.RuleError("native_personal_consumable_verification_required") from error
+        if (lookup_visit(host, guest_id, character, session, epoch) != visit
+                or receipt.get("status") in native_inventory_layout.ACCEPTED
+                and (receipt["map"], receipt["pawn"], receipt["character"]) != (visit.area, visit.pawn, character)):
+            raise party.RuleError("native_personal_consumable_host_unavailable")
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):

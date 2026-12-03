@@ -5107,7 +5107,7 @@ class Bridge:
                     return native_stock_quest_journal.MAX_NOTE_REPORT
                 if index == 6 and action == native_resident_combat.RELOAD:
                     return native_resident_combat.MAX_RELOAD_BODY
-            if index == 4 and action == native_resident_consumable.ACTION and self.local_bridge is not None:
+            if index == 4 and action in native_resident_consumable.LOCAL_COMMANDS and self.local_bridge is not None:
                 return native_resident_consumable.MAX_CONTAINER_BODY
             if index == 7 and action == native_destructibles.RESIDENT_COMMAND:
                 return native_destructibles.MAX_ROSTER_BYTES
@@ -5209,7 +5209,7 @@ class Bridge:
                 raise RuntimeError("Native bone bags require the resident in-memory bridge")
             if action in (native_resident_wipe.HOST, native_resident_wipe.GUEST, native_resident_wipe.TRAVEL):
                 raise RuntimeError("Native party wipe requires the resident in-memory bridge")
-            if action in (native_inventory_layout.ACTION, native_resident_consumable.ACTION, native_resident_passives.ACTION,
+            if action in (native_inventory_layout.ACTION, *native_resident_consumable.LOCAL_COMMANDS, native_resident_passives.ACTION,
                           native_stock_quest_journal.PHOTO, native_stock_quest_journal.DIALOGUE,
                           native_board_contract.DIALOGUE_COMMAND,
                           native_voice.RESIDENT_PLAY, native_pickup_audio.RESIDENT_CASH,
@@ -5276,7 +5276,7 @@ class Bridge:
                 return native_resident_placed_pickup.parse_reply(raw, fields)
             if action == native_resident_placed_pickup.RESPAWNS:
                 return native_resident_placed_pickup.parse_respawns(raw, fields)
-            if action == native_resident_consumable.ACTION:
+            if action in native_resident_consumable.LOCAL_COMMANDS:
                 return native_resident_consumable.parse_reply(raw, fields)
             if action == native_resident_passives.ACTION:
                 return native_resident_passives.parse_reply(raw, fields)

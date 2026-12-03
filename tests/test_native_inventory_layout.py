@@ -540,9 +540,9 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(args, [PAWN, OWNER])
                 return (f"native-guest-save-retention-reply\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\taccepted\t"
                         "retained exact co-op guest inventory\n")
-            self.assertEqual((action, args), (consumable.ACTION, [PAWN, OWNER, event.body, f'op:{request["operation_id"]}']))
-            settlement_commands.append(args)
-            if len(settlement_commands) == 1:
+            self.assertEqual(args, [PAWN, OWNER, event.body, f'op:{request["operation_id"]}'])
+            settlement_commands.append((action, nonce))
+            if action == consumable.ACTION:
                 return f"{consumable.REPLY}\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\t{args[-1]}\tapplied\n"
             return f"{consumable.REPLY}\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\t{args[-1]}\tapplied\t24\n"
 
@@ -564,7 +564,9 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         stale = dict(request, target=event.target.replace(VISIT, "3" * 32))
         self.assertEqual(await dispatch(stale), {"ok": False, "error": "native_personal_consumable_host_unavailable"})
         self.assertEqual(bridge.local_bridge.command.await_count, 3)
-        self.assertEqual(settlement_commands[0], settlement_commands[1])
+        mutation, recovery = settlement_commands
+        self.assertEqual(mutation[0], consumable.ACTION)
+        self.assertEqual(recovery, (consumable.RECOVER, mutation[1]))
         self.assertEqual(host.party["players"][OWNER]["native_inventory"], {SECOND: {}})
         host.native_pickup.forget_committed_row.assert_called_once_with(OWNER, FIRST)
         host.queue_guest_save.assert_called_once()

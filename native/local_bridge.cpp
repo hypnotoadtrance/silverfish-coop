@@ -167,6 +167,7 @@ namespace
     constexpr std::size_t resident_container_body_limit = 31'600;
     constexpr std::string_view resident_cooked_meal_action = "native-resident-cooked-meal";
     constexpr std::string_view resident_personal_consumable_action = "native-resident-personal-consumable";
+    constexpr std::string_view resident_personal_consumable_recover = "native-resident-personal-consumable-recover";
     constexpr std::string_view resident_passive_tick_action = "native-resident-passive-tick";
     constexpr std::string_view resident_personal_consumable_input = "native-resident-personal-consumable\t";
     constexpr std::string_view resident_melee_action = "native-resident-melee-contact";
@@ -711,7 +712,8 @@ namespace
                     merchant_mutation(action)) return NativeCommand::resident_merchant;
                 if (action == resident_cooked_meal_action) return NativeCommand::resident_cooked_meal;
                 if (action == resident_passive_tick_action) return NativeCommand::resident_passive_tick;
-                if (action == resident_personal_consumable_action && id_end + 1 + payload.size() <= resident_item_use_limit)
+                if ((action == resident_personal_consumable_action || action == resident_personal_consumable_recover) &&
+                    id_end + 1 + payload.size() <= resident_item_use_limit)
                     return NativeCommand::resident_personal_consumable;
                 if (action == "native-resident-weapon-reload-result" &&
                     id_end + 1 + payload.size() <= silverfish::native_guest_item::resident_reload_body_limit + 1024)
@@ -4029,8 +4031,9 @@ namespace
     struct ResidentConsumableReceipt
     {
         RC::Unreal::FWeakObjectPtr world, pawn, save;
-        std::string operation, body, outcome;
+        std::string scope, operation, body, outcome;
         std::int64_t sequence{};
+        NativeCommand action;
     };
     thread_local std::deque<ResidentConsumableReceipt> resident_consumable_receipts;
 
@@ -6945,6 +6948,7 @@ namespace
         if (!claim_native_command(ticket, action, fields.size() == 6)) return;
         const bool is_meal = action == NativeCommand::resident_cooked_meal;
         const bool passive = action == NativeCommand::resident_passive_tick;
+        const bool recovering = fields[1] == resident_personal_consumable_recover;
         auto sequence = resident_status_sequence(status);
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto area = session::world_package(world);
@@ -6952,7 +6956,8 @@ namespace
         const bool container = body.starts_with("kit|");
         const bool mail = body.starts_with("mail|");
         std::string outcome = passive ? "native_passive_tick_owner" :
-            is_meal ? "guest_cooked_meal_refused_scope" : "native_personal_consumable_scope";
+            is_meal ? "guest_cooked_meal_refused_scope" :
+            recovering ? "native_personal_consumable_reply_unavailable" : "native_personal_consumable_scope";
         if (world && sequence && fields[2].size() <= 512 && body.size() <= (container ? resident_container_body_limit : 768) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
@@ -6968,15 +6973,15 @@ namespace
                 {
                     const auto receipt = std::ranges::find_if(resident_consumable_receipts, [&](const auto& entry) {
                         return entry.world.Get() == world && entry.pawn.Get() == member->pawn &&
-                            entry.save.Get() == save && entry.operation == operation;
+                            entry.save.Get() == save && entry.scope == observed->scope && entry.operation == operation;
                     });
                     if (receipt != resident_consumable_receipts.end())
                     {
-                        outcome = receipt->body == body ? receipt->outcome :
+                        outcome = receipt->action == action && receipt->body == body ? receipt->outcome :
                             passive ? "native_passive_tick_conflict" : "native_personal_consumable_operation_conflict";
                         sequence = receipt->sequence;
                     }
-                    else
+                    else if (!recovering)
                     {
                         if (is_meal)
                         {
@@ -6997,8 +7002,8 @@ namespace
                         if (outcome == "applied" || outcome.starts_with("cooked meal ") || outcome.starts_with("mutation_unverified_"))
                         {
                             if (resident_consumable_receipts.size() >= 64) resident_consumable_receipts.pop_front();
-                            resident_consumable_receipts.push_back({world, member->pawn, save,
-                                std::string{operation}, std::string{body}, outcome, sequence});
+                            resident_consumable_receipts.push_back({world, member->pawn, save, std::string{observed->scope},
+                                std::string{operation}, std::string{body}, outcome, sequence, action});
                         }
                     }
                 }
