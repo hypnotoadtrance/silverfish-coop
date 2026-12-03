@@ -125,7 +125,11 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
         def row():
             return (census() or {}).get(QUEST_SOURCE)
 
-        placed = await wait_for(row, "the two-objective stage-three quest pickup", timeout=14)
+        try:
+            placed = await wait_for(row, "the two-objective stage-three quest pickup", timeout=14)
+        except AssertionError as error:
+            error.add_note(f"Host quest census {census()!r}")
+            raise
         assert (placed["quest"], placed["class_path"]) == ("Clct_HandOff_01", QUEST_CLASS), placed
         _write(shared, "b-quest-projected", identity, position=placed["transform"]["position"])
         await _read(shared, "a-quest-unloaded", identity, timeout=20)

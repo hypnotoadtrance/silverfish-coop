@@ -497,6 +497,25 @@ namespace
         return false;
     }
 
+    bool notify_quest_pickup(U::AActor* actor, U::AActor* pawn)
+    {
+        auto* ping = actor->GetFunctionByNameInChain(U::FName{STR("Send_GlobalPing_ToActor"), U::FNAME_Find});
+        auto* key = field<U::FStrProperty>(ping, STR("Ping_ID"));
+        auto* sender = field<U::FObjectProperty>(ping, STR("SendingActor"));
+        if (!key || !sender || !pawn->IsA(sender->GetPropertyClass().Get()) || ping->GetNumParms() != 2 ||
+            ping->GetParmsSize() != 24 || ping->GetReturnProperty() || key->GetOffset_Internal() != 0 ||
+            key->GetSize() != sizeof(U::FString) || sender->GetOffset_Internal() != 16 ||
+            !key->HasAnyPropertyFlags(U::CPF_Parm) || !sender->HasAnyPropertyFlags(U::CPF_Parm)) return false;
+        alignas(8) std::array<std::byte, 24> arguments{};
+        key->InitializeValue_InContainer(arguments.data());
+        key->SetPropertyValueInContainer(arguments.data(), U::FString{STR("Ping_NewQuest")});
+        sender->SetObjectPropertyValue(sender->ContainerPtrToValuePtr<void>(arguments.data()), pawn);
+        const U::FWeakObjectPtr instance{actor};
+        actor->ProcessEvent(ping, arguments.data());
+        key->DestroyValue_InContainer(arguments.data());
+        return instance.Get() == actor;
+    }
+
     std::string stock_quest_pickup_fixture(const Seat& seat, const ZoneFixtureRequest& request, bool host)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -558,9 +577,11 @@ namespace
         if (verb == "quest-author" || (host && verb == "quest-activate"))
         {
             mode->SetPropertyValueInContainer(actor, 2);
-            if (verb == "quest-author") return "stock-placed-quest-author";
+            if (verb == "quest-author")
+                return notify_quest_pickup(actor, pawn) ? "stock-placed-quest-author" : "stock_placed_fixture_quest_ping";
             if (!prepare_quest_pickup_journal(save, actor, quest)) return "stock_placed_fixture_quest_journal";
             quest_pickup_journal_created = true;
+            if (!notify_quest_pickup(actor, pawn)) return "stock_placed_fixture_quest_ping";
             actor->SetActorHiddenInGame(false);
             actor->SetActorEnableCollision(true);
             return "stock-placed-quest-activate";
