@@ -687,7 +687,8 @@ namespace
                 if (action == "native-resident-mindcore-carry") return NativeCommand::resident_mindcore_carry;
                 if (action == "native-resident-tape-authority") return NativeCommand::resident_tape_authority;
                 if (action == "native-resident-package-handoff") return NativeCommand::resident_package_handoff;
-                if (action == "native-resident-sealed-package") return NativeCommand::resident_sealed_package;
+                if (action == "native-resident-sealed-package" || action == "native-resident-sealed-package-recover")
+                    return NativeCommand::resident_sealed_package;
                 if (action == "native-resident-ladder") return NativeCommand::resident_ladder_apply;
                 if (action == board_contract_action) return NativeCommand::resident_board_contract;
                 if (action == broker_station_action) return NativeCommand::resident_broker_station;
@@ -7092,14 +7093,16 @@ namespace
         namespace save = silverfish::native_save_scope;
         if (!claim_native_command(ticket, NativeCommand::resident_sealed_package, fields.size() == 10)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
-        items::SealedResult result{"guest_missing_contact_package_refused_scope"};
+        const bool recovering = fields[1] == "native-resident-sealed-package-recover";
+        items::SealedResult result{recovering ? "guest_missing_contact_package_refused_receipt_unavailable"
+                                             : "guest_missing_contact_package_refused_scope"};
         struct Receipt
         {
             RC::Unreal::FWeakObjectPtr world, pawn, save;
             std::string scope, operation, guid, count, confirmed;
             items::SealedResult result;
         };
-        static thread_local Receipt last;
+        static thread_local std::deque<Receipt> receipts;
         const auto count = title_number<int>(fields[8]);
         if (world && resident_status_sequence(status) && native_scope_id(fields[2]) && native_scope_id(fields[6]) &&
             save::selected_id() == fields[2] && count && (fields[9] == "0" || fields[9] == "1"))
@@ -7126,18 +7129,26 @@ namespace
                 }
                 if (pawn && recipient && (fields[5] == "host" || recipient != local.save))
                 {
-                    if (last.world.Get() == world && last.pawn.Get() == pawn && last.save.Get() == recipient &&
-                        last.scope == fields[2] && last.operation == fields[6])
+                    std::erase_if(receipts, [&](const Receipt& row) {
+                        return row.world.Get() != world || row.scope != fields[2] || !row.pawn.Get() || !row.save.Get();
+                    });
+                    const auto matching = std::ranges::find_if(receipts, [&](const Receipt& row) {
+                        return row.pawn.Get() == pawn && row.save.Get() == recipient && row.operation == fields[6];
+                    });
+                    if (matching != receipts.end())
                     {
-                        result = last.guid == fields[7] && last.count == fields[8] && last.confirmed == fields[9] ?
-                            last.result : items::SealedResult{"guest_missing_contact_package_refused_operation_conflict"};
+                        result = matching->guid == fields[7] && matching->count == fields[8] && matching->confirmed == fields[9] ?
+                            matching->result : items::SealedResult{"guest_missing_contact_package_refused_operation_conflict"};
                     }
-                    else
+                    else if (!recovering)
                     {
                         result = items::open_resident_sealed_package(pawn, recipient, local.save, fields[7], *count, fields[9] == "1");
                         if (result.status == "used" || result.status.starts_with("mutation_unverified_"))
-                            last = {world, pawn, recipient, std::string{fields[2]}, std::string{fields[6]},
-                                std::string{fields[7]}, std::string{fields[8]}, std::string{fields[9]}, result};
+                        {
+                            if (receipts.size() >= 32) receipts.pop_front();
+                            receipts.push_back({world, pawn, recipient, std::string{fields[2]}, std::string{fields[6]},
+                                std::string{fields[7]}, std::string{fields[8]}, std::string{fields[9]}, result});
+                        }
                     }
                 }
             }

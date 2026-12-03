@@ -798,6 +798,7 @@ namespace
         case 137: case 138: return STR("/Game/Classes/Items/HyperRandom_GearBag_Starter.HyperRandom_GearBag_Starter_C");
         case 139: case 140: return STR("/Game/Classes/Items/Package_Mail.Package_Mail_C");
         case 141: case 142: return STR("/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C");
+        case 231: case 232: return STR("/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C");
         default: return nullptr;
         }
     }

@@ -3,14 +3,17 @@
 import re
 import time
 import uuid
+from collections import OrderedDict
 
 from . import native_finite_shop, native_guest_inventory, native_host_dig_live, native_inventory
 from . import native_inventory_layout, native_rewards, native_shop_view, party
 from .content_paths import named_actor
+from .local_bridge import LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 
 
 ACTION = "native-resident-sealed-package"
+RECOVER = ACTION + "-recover"
 INPUT = ACTION.encode("ascii") + b"\t"
 HOST_INPUT = ACTION.encode("ascii") + b"-host\t"
 RESULT = "native_resident_sealed_package"
@@ -104,24 +107,28 @@ def parse_reply(raw, request):
     rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= 70_000 and raw.endswith("\n") else []
     if (len(request) != 10 or not rows or len(rows[0]) != 12 or
             tuple(rows[0][:-1]) != (ACTION + "-reply", "1", request[0], *request[2:])):
-        raise RuntimeError("The sealed package receipt did not match the exact request")
+        raise LocalCommandReplyUnavailable("The sealed package receipt did not match the exact request")
     status = rows[0][-1]
     if status != "used":
         if len(rows) != 1 or not _REFUSAL.fullmatch(status):
-            raise RuntimeError("Invalid sealed package refusal")
+            raise LocalCommandReplyUnavailable("Invalid sealed package refusal")
         return {"status": status}
     if (not 3 <= len(rows) <= 18 or len(rows[1]) != 4 or rows[1][:2] != ["failure", "-7"]
             or not all(_INTEGER.fullmatch(value) and -2**31 <= int(value) < 2**31 for value in rows[1][2:])
             or any(len(row) != 3 for row in rows[2:])):
-        raise RuntimeError("Invalid sealed package failure or contents")
+        raise LocalCommandReplyUnavailable("Invalid sealed package failure or contents")
     items = ({"guid": guid, "class_path": item_class, "text": text} for guid, item_class, text in rows[2:])
-    return {"status": status, "step": -7, "wallet": int(rows[1][2]), "reputation": int(rows[1][3]),
-            "awards": _awards(list(items), request[7])}
+    try:
+        awards = _awards(list(items), request[7])
+    except ValueError as error:
+        raise LocalCommandReplyUnavailable("Invalid sealed package contents") from error
+    return {"status": status, "step": -7, "wallet": int(rows[1][2]), "reputation": int(rows[1][3]), "awards": awards}
 
 
 class HostPackages:
     def __init__(self):
-        self.last = None
+        self.receipts = OrderedDict()
+        self.receipt_visit = None
         self.host_input = None
         self.next_try = 0.
 
@@ -144,23 +151,33 @@ class HostPackages:
     async def _resolve(self, host, bridge, scope, character, pawn, operation, body):
         guid, count, confirmed = _fields(body)
         save, area, _ = scope
-        key = host.control.generation, host.zone_epoch, save, area, pawn, character, operation
-        if self.last and self.last[0] == key:
-            if self.last[1] != body:
+        visit = host.control.generation, host.zone_epoch, save, area
+        if visit != self.receipt_visit:
+            self.receipt_visit = visit
+            self.receipts.clear()
+        key = pawn, character, operation
+        if settled := self.receipts.get(key):
+            if settled[0] != body:
                 raise party.RuleError("guest_missing_contact_package_refused_operation_conflict")
-            return self.last[2]
+            return settled[1]
         if not native_host_dig_live.may_open_package(host.party, guid, character):
             raise party.RuleError("guest_missing_contact_package_refused_custody")
         try:
-            receipt = await bridge.command(ACTION, save, area, pawn, character, operation, guid, count, confirmed,
-                                           timeout=.85, update_status=False, skip_if_busy=True)
+            args = save, area, pawn, character, operation, guid, count, confirmed
+            receipt = await command_with_receipt(bridge, (ACTION, *args), (RECOVER, *args), timeout=.85)
         except (OSError, RuntimeError, ValueError) as error:
             raise party.RuleError("native_sealed_package_reply_unavailable") from error
+        if receipt["status"] == "guest_missing_contact_package_refused_receipt_unavailable":
+            raise party.RuleError("native_sealed_package_reply_unavailable")
         if receipt["status"] != "used":
             if receipt["status"].startswith("mutation_unverified_"):
                 host.control.event("native_sealed_package_unverified", reason=receipt["status"], character_id=character)
             raise party.RuleError(receipt["status"])
 
+        if self.receipt_visit == visit and (settled := self.receipts.get(key)):
+            if settled[0] != body:
+                raise party.RuleError("guest_missing_contact_package_refused_operation_conflict")
+            return settled[1]
         actor = host.party["players"][character]
         actor.get("native_inventory", {}).pop(guid, None)
         if character != "host":
@@ -177,7 +194,10 @@ class HostPackages:
             "step": -7, "consumed_package": guid, "wallet": receipt["wallet"], "reputation": {"8": receipt["reputation"]},
             "recipients": recipients, "xp": 1}
         host.pending_host_save = True
-        self.last = key, body, receipt
+        if self.receipt_visit == visit:
+            self.receipts[key] = body, receipt
+            if len(self.receipts) > 32:
+                self.receipts.popitem(last=False)
         return receipt
 
     async def guest(self, host, bridge, guest_id, character, operation, target):

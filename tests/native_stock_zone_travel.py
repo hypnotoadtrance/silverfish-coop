@@ -19,7 +19,7 @@ from tools.silverfish import (
     native_finite_shop, native_flood_jammer, native_guest_weapon,
     native_guest_clock, native_host_save, native_inventory,
     native_footsteps, native_loot, native_mushrooms, native_resident_combat, native_resident_consumable,
-    native_resident_transport,
+    native_resident_transport, native_sealed_package,
     native_stock_quest_journal, native_stock_switch, native_storm_ambience,
     native_weather_view, native_world_loot, resident_avatar, runtime, steam_cloud,
 )
@@ -27,7 +27,9 @@ from tools.silverfish.authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_M
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
 from tools.silverfish.guest_weapon_profiles import NINE_MM_AP, NINE_MM_BALL
-from tools.silverfish.local_bridge import FRAME_INTERVAL_UPPER_US, LocalCommandNotSubmitted, _loaded_bridge_library
+from tools.silverfish.local_bridge import (
+    FRAME_INTERVAL_UPPER_US, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, _loaded_bridge_library,
+)
 from tools.silverfish.travel import AUTHORED_MAPS, CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
@@ -2229,12 +2231,13 @@ STOCK_PACKAGES = (
     (137, "/Game/Classes/Items/HyperRandom_GearBag_Starter.HyperRandom_GearBag_Starter_C"),
     (139, "/Game/Classes/Items/Package_Mail.Package_Mail_C"),
     (141, "/Game/Classes/Items/Package_Mail_Small.Package_Mail_Small_C"),
+    (231, native_sealed_package.CLASS),
 )
 
 
 async def prove_guest_packages(shared, fixture, client, identity):
     before = fingerprint(client.bridge.process.profile)
-    for seed_action, _ in STOCK_PACKAGES:
+    for seed_action, item_class in STOCK_PACKAGES:
         seed = await message(shared / f"b-stock-package-{seed_action}.json",
                              lambda row: quick_slot_match(identity, row), timeout=14)
         guid = seed["guid"]
@@ -2242,12 +2245,12 @@ async def prove_guest_packages(shared, fixture, client, identity):
         await reopen_stock_inventory(fixture, guid)
         seen = {row.get("operation_id") for row in worker_events(client.control)}
         assert await fixture.action(seed_action + 1, guid) == b"stock-package-use\t" + guid.encode("ascii")
+        event = "native_sealed_package" if item_class == native_sealed_package.CLASS else "native_container_item_use"
         outcome = await wait_for(lambda: next((row for row in worker_events(client.control)
-                                                if row.get("event") in ("native_container_item_use_relayed",
-                                                                        "native_container_item_use_rejected")
+                                                if row.get("event") in (f"{event}_relayed", f"{event}_rejected")
                                                 and row.get("operation_id") not in seen), None),
                                  "the stock package settlement", timeout=13)
-        assert outcome["event"] == "native_container_item_use_relayed", outcome
+        assert outcome["event"] == f"{event}_relayed", outcome
         if (await fixture.action(20)).startswith(b"stock-inventory\topen\t"):
             assert await fixture.action(19) == b"stock_inventory_tab_invoked"
         assert fingerprint(client.bridge.process.profile) == before
@@ -2261,6 +2264,57 @@ def package_save_fingerprint(engine):
             if not path.startswith(cloud)}
 
 
+async def prove_sealed_package_receipt(shared, engine, host, identity, member, character, pawn, scope, guid, seed_action):
+    save = host.last_game["save_scope"]
+    read = engine.bridge.capture_guest_inventory
+    before = await read(*scope)
+    missing = await engine.bridge.command(native_sealed_package.RECOVER, save, OBSERVATORY, pawn, character,
+        uuid.uuid4().hex, guid, "1", "0", timeout=4, update_status=False)
+    assert missing["status"] == "guest_missing_contact_package_refused_receipt_unavailable", missing
+    assert await read(*scope) == before
+    xp = {seat: state.get("quest_xp", 0) for seat, state in host.party["players"].items()}
+    original = engine.bridge.command
+    applied, recovered, requests = [], [], []
+
+    async def lose_reply(action, *args, **options):
+        outcome = await original(action, *args, **options)
+        if action == native_sealed_package.ACTION and args[5] == guid:
+            assert not applied and outcome["status"] == "used", outcome
+            requests.append((args, options["command_id"]))
+            applied.append(outcome)
+            raise LocalCommandReplyUnavailable("private lost reply after the farmhouse package opened")
+        if action == native_sealed_package.RECOVER and args[5] == guid:
+            assert requests == [(args, options["command_id"])]
+            recovered.append(outcome)
+        return outcome
+
+    with patch.object(engine.bridge, "command", new=lose_reply):
+        runtime.write_json(shared / f"b-stock-package-{seed_action}.json", {**identity, "guid": guid})
+        guest = await message(shared / f"a-stock-package-{seed_action}.json",
+                              lambda row: quick_slot_match(identity, row), timeout=28)
+    assert len(applied) == 1 and recovered == applied, (applied, recovered)
+    _, _, _, _, operation, _, count, confirmed = requests[0][0]
+    assert guest["guid"] == guid and guest["outcome"]["operation_id"] == operation
+    assert confirmed == "0" and host.party["native_quests"][native_sealed_package.QUEST]["step"] == -7
+    assert all(host.party["players"][seat]["quest_xp"] == old + 1 for seat, old in xp.items())
+    payload = await read(*scope)
+    rows = {parts[3].decode("ascii"): parts[4].decode("ascii") for line in payload.splitlines()
+            if (parts := line.split(b"\t", 5))[:2] == [b"item", b"backpack"]}
+    assert guid not in rows and {item["class_path"].split(".")[-1] for item in applied[0]["awards"]} == {
+        "Art_BrusselsSprout_C", "Art_DreamDust_C",
+    }
+    for item in applied[0]["awards"]:
+        assert rows[item["guid"]] == item["class_path"]
+    sequence = guest["outcome"]["sequence"]
+    target = f"{identity['session']}@{identity['visit']}@{sequence}@{guid}|{count}|{confirmed}"
+    replay = await host.resident_sealed_packages.guest(host, engine.bridge, member.guest_id, character, operation, target)
+    assert replay[native_sealed_package.RESULT]["awards"] == applied[0]["awards"]
+    assert all(host.party["players"][seat]["quest_xp"] == old + 1 for seat, old in xp.items())
+    assert await read(*scope) == payload
+    return {"debit": guid, "operation_id": operation, "replay_unchanged": True, "read_only_recovery": True,
+            "awards": applied[0]["awards"]}
+
+
 async def prove_host_packages(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     before = package_save_fingerprint(engine)
     revision = checkpoint(engine)["revision"]
@@ -2271,6 +2325,11 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
     for seed_action, item_class in STOCK_PACKAGES:
         guid = uuid.uuid4().hex.upper()
         assert await fixture.action(seed_action, quick_slot_arguments(host, character, pawn, guid)) == b"stock_package_seeded"
+        if item_class == native_sealed_package.CLASS:
+            evidence[item_class] = await prove_sealed_package_receipt(
+                shared, engine, host, identity, member, character, pawn, scope, guid, seed_action)
+            assert checkpoint(engine)["revision"] == revision and package_save_fingerprint(engine) == before
+            continue
         if seed_action == 137:
             original = await read(*scope)
             refused = await engine.bridge.command(native_resident_consumable.ACTION, pawn, character,

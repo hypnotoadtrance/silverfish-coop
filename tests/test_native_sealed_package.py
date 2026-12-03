@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_sealed_package as sealed, party
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import BLACK_MARKET
 
 
@@ -73,6 +74,46 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(party.RuleError, "owner_unavailable"):
                 await self.packages.guest(self.host, self.bridge, "guest", CHARACTER, OPERATION, target)
         self.bridge.command.assert_not_awaited()
+
+    async def test_lost_reply_reads_exact_native_receipt_and_settles_once(self):
+        self.bridge.local_bridge = object()
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), self.receipt]
+        scope = SAVE, BLACK_MARKET, HOST
+        result = await self.packages._resolve(self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY)
+        self.assertEqual(result, self.receipt)
+        apply, recover = self.bridge.command.await_args_list
+        self.assertEqual((apply.args[0], recover.args[0]), (sealed.ACTION, sealed.RECOVER))
+        self.assertEqual(apply.args[1:], recover.args[1:])
+        self.assertEqual(apply.kwargs["command_id"], recover.kwargs["command_id"])
+        self.assertEqual(await self.packages._resolve(
+            self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY), self.receipt)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.host.party["players"][CHARACTER]["quest_xp"], 1)
+        self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_missing_native_receipt_keeps_open_retryable(self):
+        self.bridge.local_bridge = object()
+        self.bridge.command.side_effect = [
+            TimeoutError(), {"status": "guest_missing_contact_package_refused_receipt_unavailable"}, self.receipt,
+        ]
+        scope = SAVE, BLACK_MARKET, HOST
+        with self.assertRaisesRegex(party.RuleError, "native_sealed_package_reply_unavailable"):
+            await self.packages._resolve(self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY)
+        self.assertNotIn(sealed.QUEST, self.host.party.get("native_quests", {}))
+        self.assertEqual(await self.packages._resolve(
+            self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY), self.receipt)
+        self.assertEqual([call.args[0] for call in self.bridge.command.await_args_list],
+                         [sealed.ACTION, sealed.RECOVER, sealed.ACTION])
+
+    async def test_intervening_open_keeps_receipt_and_rejects_changed_replay(self):
+        scope = SAVE, BLACK_MARKET, HOST
+        await self.packages._resolve(self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY)
+        await self.packages._resolve(self.host, self.bridge, scope, "host", HOST, "e" * 32, f"{'C' * 32}|1|0")
+        self.assertEqual(await self.packages._resolve(
+            self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, BODY), self.receipt)
+        with self.assertRaisesRegex(party.RuleError, "operation_conflict"):
+            await self.packages._resolve(self.host, self.bridge, scope, CHARACTER, GUEST, OPERATION, f"{SOURCE}|1|1")
+        self.assertEqual(self.bridge.command.await_count, 2)
 
     async def test_guest_projection_uses_only_committed_source_and_typed_contents(self):
         scope = (SESSION, VISIT, SAVE, BLACK_MARKET, GUEST)

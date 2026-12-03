@@ -5218,7 +5218,7 @@ class Bridge:
                           native_resident_tape.AUTHORITY, native_resident_tape.PROJECT, native_resident_tape.NOTICE,
                           native_resident_scientist.ACTION,
                           native_package_handoff_journal.RESIDENT,
-                          native_sealed_package.ACTION,
+                          native_sealed_package.ACTION, native_sealed_package.RECOVER,
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
@@ -5305,7 +5305,7 @@ class Bridge:
                 return native_resident_scientist.parse_reply(raw, fields)
             if action == native_package_handoff_journal.RESIDENT:
                 return native_package_handoff_journal.parse_reply(raw, fields)
-            if action == native_sealed_package.ACTION:
+            if action in (native_sealed_package.ACTION, native_sealed_package.RECOVER):
                 return native_sealed_package.parse_reply(raw, fields)
             if action in {native_voice.COMMAND, native_voice.RESIDENT_PLAY, native_anomaly_effects.PLAY_CUES,
                           native_pickup_audio.RESIDENT_CASH,
