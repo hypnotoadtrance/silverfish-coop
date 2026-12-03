@@ -125,18 +125,24 @@ class HostLooks:
         if row == previous[2]:
             return identity[1]
 
-    def rows(self, host, *, host_look, exclude=None):
+    def source_rows(self, host):
+        """Current authored looks keyed by guest character, with None for the host."""
         scope, members = self._current(host)
         if scope is None:
-            return ()
-        rows = []
-        if host_look and (local := local_row(host.last_game)) is not None:
-            rows.append(local)
+            return {}
+        rows = {}
+        if (local := local_row(host.last_game)) is not None:
+            rows[None] = local
         for character, (owner, _, row) in tuple(self.guests.items()):
             if owner != self._owner(host, character, members.get(character)):
                 del self.guests[character]
-            elif character != exclude:
-                rows.append(row)
+            else:
+                rows[character] = row
+        return rows
+
+    def rows(self, host, *, host_look, exclude=None):
+        sources = self.source_rows(host)
+        rows = [row for seat, row in sources.items() if (host_look if seat is None else seat != exclude)]
         ids = Counter(decode_row(row)[0] for row in rows)
         return tuple(sorted(row for row in rows if ids[decode_row(row)[0]] == 1))[:LIMIT]
 

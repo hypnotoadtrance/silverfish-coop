@@ -498,6 +498,7 @@ class Host:
         self.stock_doors = native_stock_door.Interactions()
         self.gameplay_change_scope = None
         self.gameplay_change_state = None
+        self.gameplay_change_avatar_rows = {}
         self.gameplay_change_receipts: dict[str, tuple[tuple, int | None]] = {}
         self.gameplay_change_quest_sources = frozenset()
         self.prepared_guest_leaves: dict[str, GuestLeave] = {}
@@ -6360,13 +6361,13 @@ class Host:
         if self.resident_native_host:
             self.voice_audio.observed(game, epoch, resident=True)
         voice_revision = self.voice_audio.revision if self.resident_native_host else 0
-        avatar_rows = self.avatar_looks.rows(self, host_look=True) if self.resident_native_host else ()
+        avatar_rows = self.avatar_looks.source_rows(self) if self.resident_native_host else {}
         wipe_state = self.resident_wipe.signature() if game.get(native_resident_wipe.CAPABILITY) else None
         state = (door_flags, switch_flags, self.party.get(native_loot.STATE_KEY, {}), journal, wipe_state,
                  game.get("native_wallet"), game.get(native_wallet.DEBT_STATUS), game.get(native_stock_reputation.STATUS),
                  self.world_loot.moving_ids(*scope), self.party.get(native_loose_pickup.STATE, {}),
                  game.get(native_loose_pickup.RESPAWN_HIDDEN, ()), self.gameplay_change_quest_sources, visible_drops,
-                 voice_revision, avatar_rows, game.get(native_mushrooms.KEY),
+                 voice_revision, game.get(native_mushrooms.KEY),
                  game.get(native_flood_jammer.RESIDENT_STATE) == "hidden")
         earned = self.resident_quest_rewards.earned if self.resident_native_host else {}
         receipts = {
@@ -6375,23 +6376,31 @@ class Host:
             for character in self.guest_wallet_receipts.keys() | self.guest_pickup_revisions.keys() | earned.keys()
         }
         shared_changed = state != self.gameplay_change_state
-        if scope == self.gameplay_change_scope and (shared_changed or receipts != self.gameplay_change_receipts):
+        if scope == self.gameplay_change_scope and (
+                shared_changed or receipts != self.gameplay_change_receipts or avatar_rows != self.gameplay_change_avatar_rows):
             # Guests still fetch the authorized snapshot. A lost notice only delays that fetch.
             if shared_changed:
                 transport.send_gameplay_change(epoch)
             else:
-                previous = self.gameplay_change_receipts
-                changed_characters = {character for character in receipts.keys() | previous.keys()
-                                      if receipts.get(character) != previous.get(character)}
+                previous_receipts = self.gameplay_change_receipts
+                changed_receipts = {character for character in receipts.keys() | previous_receipts.keys()
+                                    if receipts.get(character) != previous_receipts.get(character)}
+                previous_looks = self.gameplay_change_avatar_rows
+                changed_looks = {seat for seat in avatar_rows.keys() | previous_looks.keys()
+                                 if avatar_rows.get(seat) != previous_looks.get(seat)}
 
-                def owns_receipt(guest_id: str) -> bool:
-                    identity = self.authenticated_guest(guest_id)
-                    return identity is not None and identity[1] in changed_characters
+                def affected_guest(guest_id: str) -> bool:
+                    if (identity := self.authenticated_guest(guest_id)) is None:
+                        return False
+                    character = identity[1]
+                    # The viewer's own appearance is absent from their snapshot.
+                    return character in changed_receipts or bool(changed_looks - {character})
 
-                transport.send_gameplay_change(epoch, allowed=owns_receipt)
+                transport.send_gameplay_change(epoch, allowed=affected_guest)
             if interaction_timing.active.get() is not None:
                 self.control.event("host_gameplay_change_notice", zone_epoch=epoch)
         self.gameplay_change_scope, self.gameplay_change_state = scope, state
+        self.gameplay_change_avatar_rows = avatar_rows
         self.gameplay_change_receipts = receipts
 
     def publish_host_status(self, transport, bridge):

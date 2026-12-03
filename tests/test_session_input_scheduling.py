@@ -3813,6 +3813,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host = service.Host.__new__(service.Host)
         host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
         host.gameplay_change_scope = host.gameplay_change_state = None
+        host.gameplay_change_avatar_rows = {}
         host.game_link_connected = Mock(return_value=True)
         host.zone_epoch = "a" * 32
         host.stock_doors = native_stock_door.Interactions()
@@ -3847,6 +3848,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host = service.Host.__new__(service.Host)
         host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
         host.gameplay_change_scope = host.gameplay_change_state = None
+        host.gameplay_change_avatar_rows = {}
         host.game_link_connected = Mock(return_value=True)
         identities = {"peer1": ("guest", "first"), "peer2": ("guest2", "second"),
                       "peer3": ("guest3", "third")}
@@ -3890,6 +3892,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host = service.Host.__new__(service.Host)
         host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
         host.gameplay_change_scope = host.gameplay_change_state = None
+        host.gameplay_change_avatar_rows = {}
         host.game_link_connected = Mock(return_value=True)
         host.zone_epoch = "a" * 32
         host.stock_doors = native_stock_door.Interactions()

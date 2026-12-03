@@ -121,6 +121,70 @@ class ResidentAvatarRowsTests(unittest.TestCase):
         host.last_game["map"], host.zone_epoch = OTHER_MAP, OTHER_VISIT
         self.assertIsNone(host.avatar_looks.frame(host, None))
 
+    def test_appearance_changes_wake_only_guests_whose_snapshot_changes(self):
+        guests = ("guest1", "guest2", "guest3")
+        pawns = {character: PAWN_PREFIX + str(player) for player, character in enumerate(guests, 2)}
+        players = {HOST_PAWN: 1, **{pawn: player for player, pawn in enumerate(pawns.values(), 2)}}
+        members = {character: {"pawn": pawn, "connected": True} for character, pawn in pawns.items()}
+        look = {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, HOST_PAWN), "row": look_row(1, 1)}
+        host = SimpleNamespace(
+            stopping=False, transitioning=False, native_checkpoint_unsafe=False, zone_epoch=VISIT,
+            resident_native_host=True, last_game={"state": "hosting", "map": OBSERVATORY,
+                "save_scope": SAVE, "pawns": {"local": {"name": HOST_PAWN}},
+                native_footsteps.PLAYER_ROWS: players, avatar.LOCAL: look},
+            native_recipients=lambda: members, guest_lease_ids=lambda: {character: character for character in guests},
+            authenticated_guest=lambda peer: ("guest", peer) if peer in guests else None,
+            game_link_connected=Mock(return_value=True), avatar_looks=avatar.HostLooks(),
+            gameplay_change_scope=None, gameplay_change_state=None, gameplay_change_receipts={},
+            gameplay_change_avatar_rows={}, gameplay_change_quest_sources=frozenset(), party={},
+            stock_doors=service.native_stock_door.Interactions(), world_loot=service.native_world_loot.Projection(),
+            guest_wallet_receipts={}, guest_pickup_revisions={}, resident_quest_rewards=SimpleNamespace(earned={}),
+            voice_audio=service.native_voice.VoiceQueue(), stock_quest_journal=service.native_stock_quest_journal.HostView(),
+        )
+        transport = Mock(spec=service.link.HostLink)
+
+        def current_views():
+            return {guest: host.avatar_looks.frame(host, guest) for guest in guests}
+
+        def check_notices(previous, extra=()):
+            expected = {guest for guest, frame in current_views().items() if frame != previous[guest]} | set(extra)
+            service.Host.publish_gameplay_change(host, transport)
+            if not expected:
+                transport.send_gameplay_change.assert_not_called()
+            else:
+                transport.send_gameplay_change.assert_called_once()
+                interested = transport.send_gameplay_change.call_args.kwargs["allowed"]
+                self.assertEqual({guest for guest in guests if interested(guest)}, expected)
+                self.assertFalse(interested("unknown"))
+            transport.reset_mock()
+
+        for guest in guests:
+            host.avatar_looks.receive(host, guest, look_row(players[pawns[guest]], 1))
+        check_notices(current_views())
+
+        previous = current_views()
+        row = look_row(2, 2).removesuffix("0,0,0") + "6,0,0"
+        self.assertEqual(host.avatar_looks.receive(host, "guest1", row), 2)
+        self.assertEqual(current_views()["guest1"], previous["guest1"])
+        check_notices(previous)
+        check_notices(current_views())
+
+        previous = current_views()
+        host.avatar_looks.receive(host, "guest1", look_row(2, 3))
+        host.guest_pickup_revisions["guest1"] = 1
+        check_notices(previous, extra=("guest1",))
+
+        previous = current_views()
+        look["row"] = look_row(1, 2)
+        check_notices(previous)
+
+        previous = current_views()
+        members["guest2"]["connected"] = False
+        check_notices(previous)
+        host.zone_epoch = OTHER_VISIT
+        service.Host.publish_gameplay_change(host, transport)
+        transport.send_gameplay_change.assert_not_called()
+
 
 class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_avatar_projection_stages_typed_roster_for_the_exact_listener_and_visit(self):
