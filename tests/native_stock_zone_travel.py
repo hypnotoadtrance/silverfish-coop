@@ -8,6 +8,7 @@ from hashlib import sha256
 import math
 import os
 import re
+from shutil import copyfile
 import sys
 import time
 import uuid
@@ -30,7 +31,7 @@ from tools.silverfish.local_bridge import FRAME_INTERVAL_UPPER_US, LocalCommandN
 from tools.silverfish.travel import AUTHORED_MAPS, CISTERN, CROSSROADS, EXCHANGE, LAB_E206, LAKE, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import (
-    STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
+    SELECTABLE_SETTINGS, STARTER_BAG, character_state, fingerprint, message, wait_for, worker_events,
 )
 
 
@@ -6093,6 +6094,14 @@ async def prove_host_unlisted_roundtrip(shared, fixture, engine, host, character
         if destination == UNLISTED_MAP:
             assert arrival["placement"].startswith("stock-spawn:"), arrival
             assert arrival["actor"] == host.last_game["pawns"]["local"]["name"], arrival
+            if runtime.read_json(shared / SELECTABLE_SETTINGS).get("unlisted_host_resume") is True:
+                record = current["world"]["native_host_save"]
+                assert record["map"] == destination
+                generation = native_host_save.slot_path(host.native_profile, record["slot"])
+                copyfile(generation, shared / "b-unlisted-host-generation.sav")
+                runtime.write_json(shared / "b-unlisted-host-generation.json", {
+                    "checkpoint_revision": current["revision"], "record": record,
+                })
         else:
             assert arrival["placement"] == "arrow", arrival
         notice = {"session": host.control.generation, "source": source_map, "source_visit": source_visit,

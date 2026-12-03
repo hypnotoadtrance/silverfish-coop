@@ -4,14 +4,16 @@ import asyncio
 import math
 import os
 from pathlib import Path
+from shutil import copyfile
 import time
 import traceback
 import uuid
+from unittest.mock import patch
 
 from tools.silverfish import direct_ip, native_host_save, runtime, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import status as control_status
-from tools.silverfish.embedded_engine import EmbeddedEngine, assert_private_saved_tree
+from tools.silverfish.embedded_engine import EmbeddedEngine, ResidentRole, assert_private_saved_tree
 from tools.silverfish.title_form_model import GuestCharacter, Selection
 from tools.silverfish.title_handoff import Claim, _isolated_stock_title
 from tools.silverfish.title_session import TitleSession
@@ -25,7 +27,8 @@ from ._native_resident_host_detached_save_fixture import (
     message, stock_pause_exit, wait_for, worker_events, workspace,
 )
 from ._native_stock_zone_travel_fixture import (
-    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, local_inventory, quick_slot_proof, quick_slot_row, travel_guest, travel_host,
+    StockZoneFixture, STOCK_ZONE_TRAVEL_FLAG, UNLISTED_MAP, local_inventory, quick_slot_proof, quick_slot_row,
+    travel_guest, travel_host,
 )
 
 
@@ -462,6 +465,54 @@ async def play_guest(join, join_settings, seat, generation, catalogue, character
         "stopped", "guest_left", pid, character), stopped
 
 
+async def prove_unlisted_host_resume(shared, title, mailbox, saved_directory, seat):
+    witness = runtime.read_json(shared / "b-unlisted-host-generation.json")
+    record = witness["record"]
+    assert record["map"] == UNLISTED_MAP
+    scope = native_host_save.SaveScope(title.profile, uuid.uuid4().hex)
+    copied = native_host_save.slot_path(scope, record["slot"])
+    copied.parent.mkdir(parents=True)
+    copyfile(shared / "b-unlisted-host-generation.sav", copied)
+    port = runtime.spare_udp_port()
+    engine = EmbeddedEngine(title.pid, mailbox, saved_directory, port, session_directory=seat,
+                            resident_role=ResidentRole.HOST)
+    await engine.observe_title()
+    engine.attach_local_bridge()
+    await engine.select_save_scope(scope)
+    command = engine.bridge.command
+    lookup, mutations = [], []
+
+    async def delay_once(action, *args, **options):
+        if action == "native-map-package":
+            assert args == (UNLISTED_MAP, "register") and options["skip_if_busy"]
+            assert not owns_udp_port(title.pid, port) and not mutations
+            if not lookup:
+                lookup.append("map-package:unavailable")
+                return {"ack": {"message": lookup[-1]}}
+            receipt = await command(action, *args, **options)
+            lookup.append(receipt["ack"]["message"])
+            return receipt
+        if action == "native-resident-host-resume":
+            assert lookup[-1] == "map-package:world"
+            mutations.append(args)
+        return await command(action, *args, **options)
+
+    try:
+        with patch.object(engine.bridge, "command", side_effect=delay_once):
+            world = await engine.resume_stock_host(scope, record)
+        assert len(mutations) == 1 and world["native_host_save"]["slot"] == record["slot"]
+        assert world["map"] == UNLISTED_MAP and role_frame(world, "host", engine.bridge, area=UNLISTED_MAP)
+        await asyncio.to_thread(verify_loopback_socket, title.pid, port)
+    finally:
+        neutral = await engine.release()
+    assert not await asyncio.to_thread(owns_udp_port, title.pid, port)
+    native_host_save.verify_record(scope, record)
+    runtime.write_json(shared / "b-unlisted-host-resume.json", {
+        **witness, "pid": title.pid, "scope": scope.id, "lookup": lookup, "resume_commands": len(mutations),
+        "host_sequence": world["sequence"], "title_sequence": neutral["sequence"], "verified": True,
+    })
+
+
 async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     """Take real resident plans while the observer never acquires the command lane."""
     shared, replica = context(work)
@@ -533,6 +584,10 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         if replica == "b":
             stage = "persistent_host"
             pair, returned = await start_host("b-host-ready.json", initial)
+            if options.get("unlisted_host_resume") is True:
+                stage = "resume_unlisted_host"
+                await prove_unlisted_host_resume(shared, title, mailbox, saved, seat)
+                returned = await neutral(returned)
             assert stock_files(title) == original and not await asyncio.to_thread(owns_udp_port, pid, ports["b"])
             runtime.write_json(shared / "b-result.json", {
                 "pid": pid, "initial": initial, "returned": returned, "host": pair, "solo_save_unchanged": True,
