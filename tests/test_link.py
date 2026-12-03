@@ -463,6 +463,17 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["relay_queue_evicted_frames"], before["relay_queue_evicted_frames"])
         self.assertEqual(after["relay_queue_expired_frames"], before["relay_queue_expired_frames"])
 
+        protocol.forward_game_packet(b"first queued packet")
+        scheduled = protocol._transmit_task
+        self.assertIsNotNone(scheduled)
+        protocol.transmit()
+        self.assertTrue(scheduled.cancelled())
+        protocol.forward_game_packet(b"packet queued after immediate send")
+        self.assertIsNotNone(protocol._transmit_task)
+        self.assertIsNot(protocol._transmit_task, scheduled)
+        self.assertEqual((await self.host_inbox.next())[0], b"first queued packet")
+        self.assertEqual((await self.host_inbox.next())[0], b"packet queued after immediate send")
+
     async def test_relay_statistics_count_overflow_and_expiry(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol

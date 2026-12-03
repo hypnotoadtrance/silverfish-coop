@@ -1397,6 +1397,12 @@ class _LinkProtocol(QuicConnectionProtocol):
         self._next_game_expiry = min(self._game_enqueued) + _GAME_QUEUE_AGE if fresh else None
 
     def transmit(self) -> None:
+        # A receive callback, interaction, or heartbeat can flush the queue
+        # before its next-turn callback runs. Retire that callback when taking
+        # over the send, leaving any new work to schedule its own flush.
+        if self._transmit_task is not None:
+            self._transmit_task.cancel()
+            self._transmit_task = None
         now = self._loop.time()
         self._expire_game_queue(now)
         pending = self._quic._datagrams_pending
