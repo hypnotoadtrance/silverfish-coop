@@ -88,9 +88,8 @@ QUEST_SOURCE = (f"{OBSERVATORY}|/Game/Classes/Maps/Maps_SafeZones/"
 QUEST_CLASS = "/Game/Classes/Items/Key_Items/Case_HandOff_01.Case_HandOff_01_C"
 
 
-async def _quest_action(fixture, verb, owner=None):
-    return await _action(fixture, 113, f"quest-{verb}" + (f"|{owner}" if owner else ""),
-                         f"stock-placed-quest-{verb}", 1, timeout=12)
+async def _quest_action(fixture, verb):
+    return await _action(fixture, 113, f"quest-{verb}", f"stock-placed-quest-{verb}", 1, timeout=12)
 
 
 async def _quest_position(fixture, *, target=None, hidden=None):
@@ -143,7 +142,7 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
         await _quest_position(fixture)
         await _quest_action(fixture, "author")
         for attempt in range(1, APPROACH_ATTEMPTS + 1):
-            await _quest_action(fixture, "stage", identity["pawn"])
+            await _quest_action(fixture, "stage")
             position = await _quest_position(fixture, hidden=False)
             await wait_for(lambda: row() and math.dist(row()["transform"]["position"], position) < .05,
                            "the host staging the exact briefcase", timeout=12)
@@ -205,6 +204,8 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
         for attempt in range(1, APPROACH_ATTEMPTS + 1):
             staged = await _read(shared, f"b-quest-stage-{attempt}", identity)
             await _quest_position(fixture, target=staged["position"], hidden=False)
+            assert _current_guest(client, identity)
+            await _quest_action(fixture, "approach")
             try:
                 pressed = await _action(fixture, 113, "quest-press", "stock-placed-fired", 3,
                                         timeout=2.5, approach_misses=APPROACH_MISS[111])

@@ -536,10 +536,7 @@ namespace
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         auto* save = object_field(pawn, STR("Save"));
-        const std::string_view argument = request.pawn;
-        const auto split = argument.find('|');
-        const auto verb = argument.substr(0, split);
-        const auto owner = split == argument.npos ? std::string_view{} : argument.substr(split + 1);
+        const std::string_view verb = request.pawn;
         const U::FName quest{STR("Clct_HandOff_01"), U::FNAME_Find};
         if (verb == "quest-load")
         {
@@ -604,15 +601,18 @@ namespace
         auto* box = object_field(actor, STR("Box"));
         const auto source = std::string{stock_merchant_map} + "|" + std::string{quest_pickup_actor};
         const auto class_path = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
-        if (verb == "quest-stage" && host && !owner.empty())
+        if (verb == "quest-stage" && host)
         {
-            if (!reveal_quest_pickup(world, actor)) return "stock_placed_fixture_quest_stage";
+            return reveal_quest_pickup(world, actor) ? "stock-placed-quest-stage" : "stock_placed_fixture_quest_stage";
+        }
+        if (verb == "quest-approach" && !host)
+        {
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) return "stock_placed_fixture_quest_box";
-            const ZoneFixtureRequest approach{request.token, std::string{owner}, request.action, request.serial};
+            const ZoneFixtureRequest approach{request.token, "local", request.action, request.serial};
             const auto result = stock_board_approach(seat, approach, actor, *point,
                 "stock-placed-quest-approach", &quest_pickup_approach);
-            return result.starts_with("stock-placed-quest-approach\t") ? "stock-placed-quest-stage" : result;
+            return result.starts_with("stock-placed-quest-approach\t") ? "stock-placed-quest-approach" : result;
         }
         if (verb == "quest-view" && !host)
             return stock_placed_view(save, actor, source, class_path);
