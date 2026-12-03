@@ -7637,6 +7637,28 @@ class Client:
             self.control.event(self.session_stop_reason, disconnected_seconds=round(now - self.host_link_lost_at, 1))
         return True
 
+    def reconnect_pause_scope(self) -> tuple[str, ...] | None:
+        game = self.last_game
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        character = self.invite.get("character_id", "")
+        if (self.stopping or self.transport.connected or self.bridge.resident_guest_native_status is not True
+                or self.needs_travel or self.server_transitioning or not self.host_session or not self.zone_epoch
+                or not pawn or game.get("state") != "connected" or game.get("mode") != "client"
+                or game.get("map") != self.expected_zone or game.get("server_connection") is not True
+                or not character or game.get("save_scope") != character.replace("-", "")
+                or self.game_visit != (self.host_session, self.zone_epoch, game.get("map"))):
+            return None
+        return self.control.generation, self.host_session, self.zone_epoch, pawn
+
+    async def leave_reconnecting(self, operation_id: str) -> dict:
+        if self.transport.connected:
+            return await self.leave_session(operation_id)
+        if self.check_host_end() or self.reconnect_pause_scope() is None:
+            raise party.RuleError("native_session_leave_unavailable")
+        self.session_stop_reason = native_session_exit.GUEST_LEFT_OFFLINE
+        self.stopping = True
+        return {"offline": True}
+
     async def leave_session(self, operation_id: str | None = None) -> dict:
         """Request an exact detached checkpoint before intentionally stopping this guest."""
         scope = self.stock_interaction_scope()
@@ -10460,6 +10482,8 @@ class Client:
             else:
                 self.update_map_package_check(None)
                 await self.cancel_gameplay_snapshot()
+                if pause_exit is not None:
+                    await pause_exit.poll(self.reconnect_pause_scope(), self.leave_reconnecting)
             if self.stopping:
                 break
             repair_needed = (not self.transport.connected or self.needs_travel
@@ -10505,7 +10529,7 @@ class Client:
                     self.last_game = await self.weapon_shot_playback.sync(
                         self.bridge, self.control, self.last_game, shots, self.zone_epoch)
             await native_guest_weapon.service_fire_modes(self, active)
-            if pause_exit is not None:
+            if pause_exit is not None and self.transport.connected:
                 pawn = self.last_game.get("pawns", {}).get("local", {}).get("name")
                 can_leave = (active and self.transport.game_access and self.host_session and self.zone_epoch
                              and pawn and self.expected_zone == self.last_game.get("map")

@@ -44,6 +44,33 @@ class OrderlySessionTests(unittest.IsolatedAsyncioTestCase):
         client.control.event.assert_called_once_with(native_session_exit.HOST_UNREACHABLE,
                                                     disconnected_seconds=service.DEFAULT_RECONNECT_GRACE)
 
+    async def test_guest_can_leave_a_qualified_pause_scene_after_link_loss(self):
+        transport = SimpleNamespace(address=("127.0.0.1", 31000), connected=False, session_end=None,
+                                    request=AsyncMock())
+        bridge = SimpleNamespace(resident_guest_native_status=True)
+        character = "12121212-1212-1212-1212-121212121212"
+        client = Client(Mock(generation="d" * 32), transport, {"character_id": character}, bridge)
+        client.host_session, client.zone_epoch, client.expected_zone = client.game_visit = SESSION, EPOCH, MAP
+        pawn = "local guest pawn"
+        client.last_game = {"state": "connected", "mode": "client", "map": MAP, "server_connection": True,
+                            "save_scope": "1" * 32, "pawns": {"local": {"name": pawn}}}
+        with self.assertRaisesRegex(party.RuleError, "native_session_leave_unavailable"):
+            await client.leave_reconnecting(OPERATION)
+        self.assertFalse(client.stopping)
+        client.last_game["save_scope"] = character.replace("-", "")
+        self.assertEqual(client.reconnect_pause_scope(), ("d" * 32, SESSION, EPOCH, pawn))
+
+        transport.connected = True
+        client.leave_session = AsyncMock(return_value={"revision": 17})
+        self.assertEqual(await client.leave_reconnecting(OPERATION), {"revision": 17})
+        client.leave_session.assert_awaited_once_with(OPERATION)
+
+        transport.connected = False
+        self.assertEqual(await client.leave_reconnecting(OPERATION), {"offline": True})
+        self.assertTrue(client.stopping)
+        self.assertEqual(client.session_stop_reason, native_session_exit.GUEST_LEFT_OFFLINE)
+        transport.request.assert_not_awaited()
+
     def host(self, store, invitation):
         host = Host.__new__(Host)
         host.store = store

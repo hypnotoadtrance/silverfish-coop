@@ -170,7 +170,7 @@ Use the guest's `stop` action to close that guest instance. Use the host's `chec
 
 ## Leave through the stock Pause menu
 
-In a connected co-op guest session, use **Quit to Menu** and confirm. The host saves that character before the guest returns to a fresh co-op title. The host keeps playing.
+In a connected co-op guest session, use **Quit to Menu** and confirm. The host saves that character before the guest returns to a fresh co-op title. The host keeps playing. If the connection drops while the Pause menu is still available, **Quit to Menu** ends the local session and returns to title. Rejoining then uses the state available on the host.
 
 To end the shared session as host, use **Save and Quit** when the stock game enables it. If that button is disabled, choose **Quit to Menu** and confirm. Either action saves the host and connected guest characters before returning everyone to the co-op title.
 

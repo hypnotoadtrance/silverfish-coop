@@ -361,14 +361,21 @@ async def observe_guest(client, pause_exit):
             await wait_for(lambda: client.host_link_lost_at is not None and not transport.connected,
                            "a real guest UDP timeout without an authenticated close", timeout=23)
             assert transport.session_end is None and not client.stopping
-            # The worker and Unreal still take their normal paths after the elapsed grace period.
-            client.host_link_lost_at -= service.DEFAULT_RECONNECT_GRACE
-            await wait_for(lambda: client.stopping and client.session_stop_reason == native_session_exit.HOST_UNREACHABLE,
-                           "the unreachable-host recovery decision", timeout=10)
+            if options.get("offline_pause_exit") is True:
+                current = lambda: fingerprint(engine.profile)
+                receipt, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", before, current, role="guest")
+                assert receipt == {"offline": True} and client.session_stop_reason == native_session_exit.GUEST_LEFT_OFFLINE
+            else:
+                # The worker and Unreal still take their normal paths after the elapsed grace period.
+                client.host_link_lost_at -= service.DEFAULT_RECONNECT_GRACE
+                await wait_for(lambda: client.stopping and client.session_stop_reason == native_session_exit.HOST_UNREACHABLE,
+                               "the unreachable-host recovery decision", timeout=10)
+                pause = None
             assert transport.session_end is None and dropped["send"] > 0
         assert fingerprint(engine.profile) == before
         runtime.write_json(shared / "a-host-link-timeout-observed.json", {
             **identity, "verified": True, "packets_dropped": dropped["send"], "stock_files_unchanged": True,
+            "pause": pause, "stop_reason": client.session_stop_reason,
         })
         return
     if options.get(COLD_RESTART) is True:
@@ -714,8 +721,9 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             await message(shared / "b-host-link-timeout-ready.json", lambda row: row.get("session") == b["session"])
             generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
             assert tuple(catalogue.characters) == ((character, NAME),), catalogue.characters
-            await play_guest(join, join_settings, seat, generation, catalogue, character, pid,
-                             stop_reason=native_session_exit.HOST_UNREACHABLE)
+            stop_reason = (native_session_exit.GUEST_LEFT_OFFLINE if options.get("offline_pause_exit") is True
+                           else native_session_exit.HOST_UNREACHABLE)
+            await play_guest(join, join_settings, seat, generation, catalogue, character, pid, stop_reason=stop_reason)
             observed = await message(shared / "a-host-link-timeout-observed.json", lambda row: row.get("pid") == pid)
             assert (observed["session"], observed["character"]) == (b["session"], character)
             after_guest = await neutral(max(after_guest, observed["sequence"]))
