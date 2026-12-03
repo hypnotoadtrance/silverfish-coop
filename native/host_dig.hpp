@@ -8,7 +8,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; }
+namespace RC::Unreal { class UObject; class UClass; }
 namespace silverfish::session_observation { struct Snapshot; }
 namespace silverfish::native_host_resume { struct OrdinaryObservation; }
 
@@ -17,6 +17,7 @@ namespace silverfish::native_host_dig
     void install_hooks();
     void uninstall_hooks();
     void clear_scope();
+    bool stock_spade_class(RC::Unreal::UClass* type);
     enum class GuestContactState { waiting, missed, found };
 
     struct GuestContact

@@ -573,7 +573,8 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         epoch = "a" * 32
         game = {"state": "connected", "map": "Crossroads",
                 "native_world_view": {"mode": "applied", "map": "Crossroads", "epoch": epoch}}
-        first, second = "/Game/Crossroads:Siren_1", "/Game/Crossroads:Siren_2"
+        first = "/Game/Maps/CrossRoads_P.CrossRoads_P:PersistentLevel.AlarmSiren_BP_C_1"
+        second = "/WeatherMod/Maps/RidgeWeather.Weather:PersistentLevel.AlarmSiren_BP_C_2"
         warnings = [[1, first, 1, 20], [2, second, 3, 20], [3, first, 2, 20]]
         bridge = Mock(command=AsyncMock(side_effect=[
             TimeoutError("no receipt"),
@@ -598,7 +599,8 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_compact_siren_reply_checks_visit_and_keeps_the_current_snapshot(self):
         epoch, nonce = "a" * 32, "b" * 32
-        area, pawn, source = "Crossroads", "local guest pawn", "/Game/Crossroads:Siren_1"
+        area, pawn = "Crossroads", "local guest pawn"
+        source = "/WeatherMod/Maps/Ridge.Ridge:PersistentLevel.AlarmSiren_BP_C_1"
         request = (nonce, SIREN_PLAY, epoch, "3", source, "2", "10")
         raw = f"{SIREN_REPLY}\t1\t{nonce}\t{area}\t{pawn}\t{epoch}\t3\taccepted\tstock weather siren played\n"
         result = Bridge._local_siren_reply(raw, request)

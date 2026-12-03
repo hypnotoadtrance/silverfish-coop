@@ -390,9 +390,11 @@ namespace
         // Stock held-actor references are not replicated. An authenticated
         // server authorization can cover an otherwise empty local proxy.
         if (!current.seat.mirrored) return !observed && !current.seat.host && held == nullptr;
-        auto* item = current.item == &melee ? (live(held) ? held->GetClassPrivate() : nullptr)
-                                            : find<U::UClass>(current.item->path);
-        if (!live(held) || held != current.seat.held.Get() || !item || held->GetClassPrivate() != item ||
+        if (!live(held) || held != current.seat.held.Get()) return false;
+        auto* item = held->GetClassPrivate();
+        const bool matches_class = current.item == &melee || (current.item == &spade ?
+            silverfish::native_host_dig::stock_spade_class(item) : item == find<U::UClass>(current.item->path));
+        if (!item || !matches_class ||
             object_field(held, STR("Owner")) != pawn || object_field(held, STR("Instigator")) != pawn ||
             static_cast<U::AActor*>(held)->GetWorld() != current.seat.world.Get()) return false;
         if (current.item->kind == "camera")
@@ -2607,7 +2609,7 @@ namespace silverfish::native_guest_primary_input
         if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_NATIVE_GUEST_SAVE") ||
             !env("SILVERFISH_COOP_NATIVE_ZONE") || !env("SILVERFISH_COOP_HEADLESS") ||
             !live(pawn) || !live(spade) || pawn->GetClassPrivate() != find<U::UClass>(pawn_path) ||
-            spade->GetClassPrivate() != find<U::UClass>(STR("/Game/Classes/Equipment/MeleeWep_Spade.MeleeWep_Spade_C")) ||
+            !silverfish::native_host_dig::stock_spade_class(spade->GetClassPrivate()) ||
             object_field(pawn, STR("EquipedItem")) != spade) return false;
         auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
         auto* role = field<U::FByteProperty>(pawn, STR("Role"));

@@ -859,11 +859,7 @@ namespace
         if (cue == siren_sounds.end()) return;
         const auto index = static_cast<std::size_t>(cue - siren_sounds.begin()) + 1;
         auto source = RC::to_utf8_string(actor->GetPathName());
-        if (source.size() > 384 || !source.starts_with("/Game/") ||
-            !std::ranges::all_of(source, [](char value) {
-                return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
-                    (value >= '0' && value <= '9') || value == '_' || value == '/' || value == '.' || value == ':';
-            })) return;
+        if (!actor->HasAnyFlags(U::RF_WasLoaded) || zone::find_level_actor(world, source) != actor) return;
         auto previous = std::ranges::find(resident.sirens, source, &Siren::source);
         if (previous != resident.sirens.end() && previous->cue == index && now < previous->reset) return;
         if (previous == resident.sirens.end()) previous = std::ranges::min_element(resident.sirens, {}, &Siren::until);

@@ -60,7 +60,6 @@ namespace
     constexpr auto item_struct_path = STR("/Game/Classes/Libraries/Structs/InventoryItem_Struct.InventoryItem_Struct");
     constexpr auto guid_struct_path = STR("/Script/CoreUObject.Guid");
     constexpr auto payload_struct_path = STR("/Script/StructUtils.InstancedStruct");
-    constexpr auto spade_path = STR("/Game/Classes/Equipment/MeleeWep_Spade.MeleeWep_Spade_C");
     constexpr auto sealed_package_path = STR("/Game/Classes/Items/Key_Items/Package_Item_FarmHouse.Package_Item_FarmHouse_C");
     constexpr std::array guid_names{STR("A"), STR("B"), STR("C"), STR("D")};
     constexpr int max_inventory = 4096;
@@ -1882,14 +1881,13 @@ namespace silverfish::loot_escrow
         return false;
     }
 
-    bool stock_spade_guid(Unreal::UObject* save, std::string& guid)
+    bool selected_tool_guid(Unreal::UObject* save, Unreal::UClass* type, std::string& guid)
     {
         Inventory inventory;
         if (!Unreal::IsInGameThreadRaw() || !live(save) || save->GetClassPrivate() != inventory.save_class ||
             !inventory.bind()) return false;
         auto* selected = field<Unreal::FIntProperty>(save, STR("PlayerEquipIndex"));
-        auto* type = find<Unreal::UClass>(spade_path);
-        if (!selected || !type) return false;
+        if (!selected || !live(type) || !type->IsChildOf(inventory.item_base)) return false;
         const auto index = selected->GetPropertyValueInContainer(save);
         Unreal::FScriptArrayHelper rows(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(save));
         if (index < 0 || index >= rows.Num() || rows.Num() > max_inventory) return false;

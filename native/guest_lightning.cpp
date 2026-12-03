@@ -8,6 +8,7 @@
 #include "stock_explosion_cue.hpp"
 #include "title_startup.hpp"
 #include "weather_reflection.hpp"
+#include "zone_exit.hpp"
 
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
 #include <LuaType/LuaAActor.hpp>
@@ -634,15 +635,6 @@ namespace
             tick_hook != H::ERROR_ID && travel_hook != H::ERROR_ID;
     }
 
-    bool valid_siren_path(std::string_view path)
-    {
-        return path.starts_with("/Game/") && path.size() <= 384 &&
-            std::ranges::all_of(path, [](char c) {
-                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                       (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '.' || c == ':';
-            });
-    }
-
     bool call_siren(U::AActor* actor, U::UObject* sound, double remaining)
     {
         auto* function = actor->GetClassPrivate()->GetFunctionByNameInChain(U::FName{STR("StormSiren"), U::FNAME_Find});
@@ -678,10 +670,9 @@ namespace
             clear_sirens(nullptr);
             sirens = {world, std::string{visit}, {}};
         }
-        const auto path = RC::to_wstring(source);
-        auto* actor = find<U::AActor>(path.c_str());
+        auto* actor = silverfish::native_zone::find_level_actor(world, source);
         auto* audio = siren_audio(actor, world);
-        if (!audio || actor->GetPathName() != path) return "guest_weather_siren_actor_unavailable";
+        if (!audio || !actor->HasAnyFlags(U::RF_WasLoaded)) return "guest_weather_siren_actor_unavailable";
         auto matching = std::ranges::find_if(sirens.sources, [actor](const auto& entry) { return entry.actor.Get() == actor; });
         if (matching != sirens.sources.end() && serial <= matching->serial) return siren_duplicate;
         if (matching == sirens.sources.end())
@@ -1047,7 +1038,7 @@ light::Playback light::play_ordinary(U::UWorld* world, std::string_view visit, s
 const char* light::play_siren_ordinary(U::UWorld* world, std::string_view visit, std::string_view map,
     std::uint64_t serial, std::string_view source, int cue, double remaining)
 {
-    if (!cue_ready() || !world || serial == 0 || serial >= (std::uint64_t{1} << 53) || !valid_siren_path(source) ||
+    if (!cue_ready() || !world || serial == 0 || serial >= (std::uint64_t{1} << 53) ||
         cue < 1 || cue > static_cast<int>(siren_assets.size()) || !std::isfinite(remaining) ||
         remaining < 0.2 || remaining > 120.0)
         return siren_scope_unavailable;

@@ -90,7 +90,7 @@ namespace silverfish::loot_escrow
     bool calculate_stock_stack(RC::Unreal::UObject* pawn, RC::Unreal::FStructProperty* row,
                                const void* previous, void* calculated, int difference);
     bool backpack_has_class(RC::Unreal::UObject* save, RC::Unreal::UClass* item_class);
-    bool stock_spade_guid(RC::Unreal::UObject* save, std::string& guid);
+    bool selected_tool_guid(RC::Unreal::UObject* save, RC::Unreal::UClass* type, std::string& guid);
     bool sealed_package_guid(RC::Unreal::UObject* save, std::string& guid);
     bool capture_sealed_package(RC::Unreal::UObject* pawn, RC::Unreal::UObject* package, std::uintptr_t scratch,
                                 std::string& guid);

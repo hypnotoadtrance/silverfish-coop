@@ -164,6 +164,20 @@ namespace
         return live(value) && value->GetClassPrivate() == find<U::UClass>(type);
     }
 
+    U::UFunction* stock_primary(U::UClass* type)
+    {
+        auto* base = find<U::UClass>(spade_class);
+        if (!live(type) || !base || !type->IsChildOf(base)) return nullptr;
+        auto* primary = find<U::UFunction>(spade_primary);
+        auto* graph = find<U::UFunction>(spade_graph);
+        if (!live(primary) || !live(graph) || primary->GetOuterPrivate() != base || graph->GetOuterPrivate() != base ||
+            primary->GetNumParms() != 0 || primary->GetParmsSize() != 0 || primary->GetReturnProperty() ||
+            primary->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            type->GetFunctionByNameInChain(primary->GetFName()) != primary ||
+            type->GetFunctionByNameInChain(graph->GetFName()) != graph) return nullptr;
+        return primary;
+    }
+
     bool authority(U::UObject* actor)
     {
         auto* role = field<U::FByteProperty>(actor, STR("Role"));
@@ -229,7 +243,7 @@ namespace
             return unavailable("stock_live_dig_native_save_unqualified");
         if ((standing && !boolean(pawn, STR("Dead"), false)) || !boolean(controller, STR("Loading"), false))
             return unavailable("stock_live_dig_native_host_not_ready");
-        if (require_spade && (!exact(spade, spade_class) || !authority(spade) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+        if (require_spade && (!authority(spade) || !stock_primary(spade->GetClassPrivate()) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
             object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
             object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
             !boolean(spade, STR("HeldByPlayer"), true))) return unavailable("stock_live_dig_native_spade_unqualified");
@@ -503,14 +517,14 @@ namespace
             !role || role->GetPropertyValueInContainer(pawn) != 2 || !live(controller) ||
             object(pawn, STR("Controller")) != controller || object(controller, STR("Pawn")) != pawn ||
             object(pawn, STR("Save")) != save ||
-            !exact(spade, spade_class) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+            !live(spade) || !stock_primary(spade->GetClassPrivate()) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
             object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
             object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
             !boolean(spade, STR("HeldByPlayer"), true) || !boolean(pawn, STR("Dead"), false)) return;
         const auto now = Clock::now();
         if (local_guest_dig.frame || (owner.pending && now < local_guest_dig.expires)) return;
         std::string guid;
-        if (!loot_escrow::stock_spade_guid(save, guid)) return;
+        if (!loot_escrow::selected_tool_guid(save, spade->GetClassPrivate(), guid)) return;
         owner.guid = std::move(guid);
         owner.pending = ++resident_dig_sequence;
         local_guest_dig = {world, pawn, spade, owner.pending, now + std::chrono::milliseconds(1200)};
@@ -623,7 +637,8 @@ namespace
             "entry={}/{} code={}:{},{},{},{},{} result={} phys={} shape={} captured={}",
             ready(), guest_connection(live(pawn) ? pawn->GetWorld() : nullptr) != nullptr,
             role ? static_cast<int>(role->GetPropertyValueInContainer(pawn)) : -1,
-            exact(spade, spade_class), object(spade, STR("Player_Ref")) == pawn, object(spade, STR("User")) == pawn,
+            live(spade) && stock_primary(spade->GetClassPrivate()), object(spade, STR("Player_Ref")) == pawn,
+            object(spade, STR("User")) == pawn,
             boolean(spade, STR("HeldByPlayer"), true), graph != nullptr, graph ? graph->GetNumParms() : 0,
             graph ? graph->GetParmsSize() : 0, entry != nullptr, entry ? entry->GetOffset_Internal() : -1, size,
             ops[0], ops[1], ops[2], ops[3], ops[4], hit && hit->GetStruct().Get() == hit_type,
@@ -643,7 +658,8 @@ namespace
     {
         static const U::FName graph_name{STR("ExecuteUbergraph_MeleeWep_Spade")};
         return frame.Node() && frame.Node()->GetFName() == graph_name && frame.Object() == receiver &&
-            U::IsInGameThreadRaw() && exact(receiver, spade_class) && frame.Node() == find<U::UFunction>(spade_graph);
+            U::IsInGameThreadRaw() && live(receiver) && frame.Node() == find<U::UFunction>(spade_graph) &&
+            stock_primary(receiver->GetClassPrivate());
     }
 
     void aim_guest_dig_frame(Iteration& call, U::UObject* receiver, U::FFrame& frame, void*)
@@ -736,16 +752,13 @@ namespace
 
         auto* spade = object(pawn, STR("EquipedItem"));
         std::string guid;
-        if (!exact(spade, spade_class) || !authority(spade) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+        auto* primary = live(spade) ? stock_primary(spade->GetClassPrivate()) : nullptr;
+        if (!primary || !authority(spade) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
             object(spade, STR("Owner")) != pawn || object(spade, STR("Instigator")) != pawn ||
             object(spade, STR("Player_Ref")) != pawn || object(spade, STR("User")) != pawn ||
-            !boolean(spade, STR("HeldByPlayer"), true) || !loot_escrow::stock_spade_guid(save, guid) || guid != expected)
+            !boolean(spade, STR("HeldByPlayer"), true) ||
+            !loot_escrow::selected_tool_guid(save, spade->GetClassPrivate(), guid) || guid != expected)
             return {false, "stock_guest_dig_equipment_changed"};
-
-        auto* primary = find<U::UFunction>(spade_primary);
-        if (!primary || primary->GetOuterPrivate() != spade->GetClassPrivate() || primary->GetNumParms() != 0 ||
-            primary->GetParmsSize() != 0 || primary->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
-            return {false, "stock_guest_dig_primary_unavailable"};
         const auto now = Clock::now();
         auto found = std::ranges::find_if(guest_digs, [spade](const auto& attempt) { return attempt.spade.Get() == spade; });
         if (found == guest_digs.end())
@@ -960,7 +973,8 @@ namespace
         stock_wallet::Wallet flags;
         std::string now_spade, owned;
         if (live_serial >= (std::int64_t{1} << 53) - 1 || !flags.bind(ctx.instance) ||
-            flags.flag_value(ctx.instance, buried_flag).second || !loot_escrow::stock_spade_guid(dig_save, now_spade) ||
+            flags.flag_value(ctx.instance, buried_flag).second ||
+            !loot_escrow::selected_tool_guid(dig_save, caller->Object()->GetClassPrivate(), now_spade) ||
             (!host_contact && now_spade != expected_spade) ||
             !loot_escrow::sealed_package_guid(ctx.save, owned) || !owned.empty())
         {
@@ -2064,18 +2078,21 @@ namespace silverfish::native_host_dig
         return GuestContactState::found;
     }
 
+    bool stock_spade_class(U::UClass* type)
+    {
+        return U::IsInGameThreadRaw() && stock_primary(type);
+    }
+
     bool present_guest_input(U::UObject* pawn, U::UObject* spade, std::uint64_t sequence)
     {
-        if (!ready() || !ordinary || !exact(pawn, pawn_class) || !exact(spade, spade_class) ||
+        if (!ready() || !ordinary || !exact(pawn, pawn_class) || !live(spade) ||
             object(pawn, STR("EquipedItem")) != spade || object(spade, STR("Player_Ref")) != pawn ||
             object(spade, STR("User")) != pawn || !boolean(spade, STR("HeldByPlayer"), true)) return false;
+        auto* primary = stock_primary(spade->GetClassPrivate());
         auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
         auto* role = field<U::FByteProperty>(pawn, STR("Role"));
-        if (!guest_connection(world) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
+        if (!primary || !guest_connection(world) || static_cast<U::AActor*>(spade)->GetWorld() != world ||
             !role || role->GetPropertyValueInContainer(pawn) != 2) return false;
-        auto* primary = find<U::UFunction>(spade_primary);
-        if (!primary || primary->GetOuterPrivate() != spade->GetClassPrivate() || primary->GetNumParms() != 0 ||
-            primary->GetParmsSize() != 0 || primary->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return false;
         if (!StockDigContact{}.bind(find<U::UFunction>(spade_graph))) return false;
         const auto now = Clock::now();
         if (local_guest_dig.frame || (local_guest_dig.spade.Get() == spade && !local_guest_dig.contact &&

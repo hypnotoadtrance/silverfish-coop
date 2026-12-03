@@ -1,4 +1,5 @@
 #include "world_scene.hpp"
+#include "content_paths.hpp"
 
 #include "host_resume.hpp"
 #include "interaction_input.hpp"
@@ -204,14 +205,8 @@ namespace
     {
         if (!object) return "-";
         if (!live(object) || !U::Cast<U::UClass>(object)) return {};
-        const auto path = RC::to_string(object->GetPathName());
-        if (path.size() > 256 || !path.starts_with("/Game/")) return {};
-        const auto separator = path.find('.');
-        if (separator == path.npos || separator <= 6 || separator + 1 == path.size()) return {};
-        const std::string_view view{path};
-        if (!std::ranges::all_of(view.substr(6, separator - 6), [](char c) { return ascii_token(c) || c == '/'; }) ||
-            !std::ranges::all_of(view.substr(separator + 1), ascii_token)) return {};
-        return path;
+        auto path = RC::to_utf8_string(object->GetPathName());
+        return silverfish::content_paths::item_class(std::string_view{path}) ? std::optional{std::move(path)} : std::nullopt;
     }
 
     void text_field(std::string& rows, std::string_view value)

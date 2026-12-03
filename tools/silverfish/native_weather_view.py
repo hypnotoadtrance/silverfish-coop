@@ -2,7 +2,6 @@
 
 from collections import deque
 import math
-import re
 import time
 
 from .authored_world_view import WORLD_VIEW_ACTORS
@@ -32,7 +31,6 @@ ALREADY_OBSERVED = "native_world_snapshot_already_observed"
 DAY_UNAVAILABLE = "native_world_day_cycle_unavailable"
 RAIN_FIELDS = ("rain_intensity", "rain_x", "rain_y", "rain_z")
 MAX_SIRENS = 4
-_SOURCE = re.compile(r"/Game/[A-Za-z0-9_/.:]{1,378}")
 
 
 def valid_day_actor(area, actor):
@@ -57,7 +55,7 @@ def valid_siren(cue):
         return False
     serial, source, sound, duration = cue
     return (type(serial) is int and 0 < serial < 2**53
-            and isinstance(source, str) and _SOURCE.fullmatch(source) is not None
+            and actor_package(source) is not None
             and type(sound) is int and 1 <= sound <= 4
             and type(duration) in (int, float) and math.isfinite(duration))
 
