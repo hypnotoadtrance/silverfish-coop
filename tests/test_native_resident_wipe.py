@@ -329,6 +329,58 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(candidate["players"][NEAR]["downed"])
         self.assertIsNone(candidate["wipe"])
 
+    async def test_destination_notice_requires_placement_from_exact_committed_guest_save(self):
+        host = PartyHost()
+        host.last_game["map"] = DESTINATION
+        host.zone_epoch = DESTINATION_VISIT
+        worker = wipe.HostWipe()
+        rules = wipe.Rules(1, False, False)
+        worker.draft = wipe.Draft(IDENTIFIER, (AREA, SAVE, HOST_VISIT), EPOCH, {
+            "host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2"),
+        }, rules)
+        anchor = ANCHOR.copy()
+        route = wipe.TravelRoute(DESTINATION, anchor[3], False, True, 1, rules)
+        committed = {"slot": "SFCoop_" + SAVE, "map": AREA, "sha256": "1" * 64}
+        worker.travel = wipe.WipeTravel(route, DESTINATION_VISIT, vitals={NEAR: 100},
+                                          anchor=anchor, generations={NEAR: committed})
+        pawn = NEAR_PAWN.replace(AREA, DESTINATION)
+        position = POSITIONS[NEAR][1]
+        bridge = SimpleNamespace(command=AsyncMock(return_value=position))
+
+        self.assertIsNone(worker.view(host, NEAR))
+        with self.assertRaisesRegex(party.RuleError, "arrival_visit_changed"):
+            await worker.place_returning_guest(host, bridge, NEAR, pawn, {**committed, "sha256": "2" * 64})
+        bridge.command.assert_not_awaited()
+        self.assertIsNone(worker.view(host, NEAR))
+
+        await worker.place_returning_guest(host, bridge, NEAR, pawn, committed.copy())
+        bridge.command.assert_awaited_once()
+        self.assertEqual(worker.view(host, NEAR)["arrival"], [EPOCH, AREA, anchor, position])
+
+    async def test_committed_recovery_waits_through_grace_and_keeps_any_new_wipe(self):
+        host = PartyHost()
+        host.last_game["map"] = DESTINATION
+        host.zone_epoch = DESTINATION_VISIT
+        worker = wipe.HostWipe()
+        rules = wipe.Rules(1, False, False)
+        worker.draft = wipe.Draft(IDENTIFIER, (AREA, SAVE, HOST_VISIT), EPOCH, {
+            "host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2"),
+        }, rules)
+        route = wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, rules)
+        worker.travel = wipe.WipeTravel(route, DESTINATION_VISIT, anchor=ANCHOR)
+        # roles() retains an entered character during reconnect grace even without a pawn.
+        host.roles = Mock(return_value={"host": "host", "guest": NEAR})
+        host.recipients.clear()
+        await worker.advance(host, None)
+        self.assertIsNotNone(worker.draft)
+
+        host.roles.return_value = {"host": "host"}
+        new_wipe = {"id": OPERATION, "roster": ["host"]}
+        host.party["wipe"] = new_wipe
+        await worker.advance(host, None)
+        self.assertIsNone(worker.draft)
+        self.assertIs(host.party["wipe"], new_wipe)
+
 
 class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_preserve_accepts_a_different_keep_all_inventory(self):
@@ -475,6 +527,40 @@ class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(worker.arrived)
         self.assertEqual([entry.args[0] for entry in client.gameplay_action.await_args_list],
                          [wipe.PREPARED, wipe.DEPARTED, wipe.ARRIVED])
+
+    async def test_restarted_guest_resumes_a_verified_destination_without_source_state(self):
+        pawn = LOCAL_GUEST_PAWN.replace(AREA, DESTINATION)
+        position = POSITIONS[NEAR][1]
+        anchor = ANCHOR.copy()
+        anchor[1] = anchor[1].replace(AREA + ".Observitory_P:", DESTINATION + ".CrossRoads_P:")
+        frame = {"session": SESSION, "epoch": DESTINATION_VISIT, "map": DESTINATION, "id": IDENTIFIER,
+                 "arrival": [EPOCH, AREA, anchor, position]}
+        client = SimpleNamespace(
+            stock_interaction_scope=lambda: (SESSION, DESTINATION_VISIT, DESTINATION, pawn),
+            last_game={"save_scope": SAVE}, gameplay={wipe.FRAME: frame}, gameplay_seen=wipe.time.monotonic(),
+            invite={"character_id": NEAR}, bridge=SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock()),
+            gameplay_action=AsyncMock(return_value={"wipe_id": IDENTIFIER, "action": wipe.ARRIVED}), control=Mock(),
+        )
+        worker = wipe.GuestWipe()
+        self.assertIsNone(worker.travel_origin)
+
+        frame["arrival"][0] = DESTINATION_VISIT
+        await worker.sync(client)
+        client.bridge.command.assert_not_awaited()
+        client.gameplay_action.assert_not_awaited()
+
+        frame["arrival"][0] = EPOCH
+        for _ in range(2):
+            worker.retry_at = 0
+            await worker.sync(client)
+        client.bridge.command.assert_awaited_once_with(
+            wipe.GUEST, SESSION, DESTINATION_VISIT, DESTINATION, SAVE, pawn, IDENTIFIER, "resume-arrival",
+            "|".join((EPOCH, AREA, *anchor[1:], NEAR, *position)), timeout=1.5, update_status=False,
+        )
+        client.gameplay_action.assert_awaited_once_with(
+            wipe.ARRIVED, unittest.mock.ANY, f"{DESTINATION_VISIT}@{IDENTIFIER}@-",
+        )
+        self.assertTrue(worker.arrived)
 
 
 class WipeReceiptTests(unittest.TestCase):

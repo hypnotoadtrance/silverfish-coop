@@ -8,7 +8,7 @@ import time
 import uuid
 from math import cos, pi, radians, sin
 
-from . import native_blue, native_dream, native_inventory_wipe, native_resident_party, party
+from . import native_blue, native_dream, native_inventory_wipe, native_map_preflight, native_resident_party, party
 from .native_gold import valid_guid
 
 
@@ -81,7 +81,7 @@ def parse_reply(raw, request):
         return parse_partition(lines[1:], request)
     if verb == "depart" and outcome == "prepared":
         return parse_departure(lines[1:])
-    if verb in ("arrive", "place") and outcome == "placed" and len(lines) == 2:
+    if verb in ("arrive", "resume-arrival", "place") and outcome == "placed" and len(lines) == 2:
         values = lines[1].split("\t")
         if valid_position(values):
             return values
@@ -467,8 +467,12 @@ class HostWipe:
 
     async def advance(self, host, bridge, transport=None):
         if self.travel and self.travel.anchor is not None:
-            if self.arrived == self.draft.members.keys() - {"host"} and host.zone_epoch == self.travel.epoch:
-                host.party["wipe"] = None
+            # Departure and the destination checkpoint already settled this wipe.
+            # An expired guest can rejoin from that checkpoint without holding the arrival barrier.
+            active = set(host.roles().values())
+            expected = (self.draft.members.keys() & active) - {"host"}
+            if (host.zone_epoch == self.travel.epoch and host.last_game.get("map") == self.travel.route.destination
+                    and not host.transitioning and expected <= self.arrived):
                 host.control.event("native_resident_wipe_recovered", wipe_id=self.draft.identifier,
                                    map=self.travel.route.destination, confirmed=len(self.draft.members), travelled=True)
                 self.reset()
@@ -772,14 +776,17 @@ class GuestWipe:
             return False
         scope = client.stock_interaction_scope()
         arrival = frame["arrival"]
-        if (not self.travel_origin or not scope or time.monotonic() - client.gameplay_seen >= 3
+        if (not scope or time.monotonic() - client.gameplay_seen >= 3
                 or not isinstance(arrival, list) or len(arrival) != 4):
             return True
         previous, origin, anchor, position = arrival
         session, epoch, area, pawn = scope
         save, identifier = client.last_game.get("save_scope"), frame.get("id")
         expected = (session, previous, origin, save, identifier, epoch, area)
-        if (expected != self.travel_origin or (session, epoch, area) != (frame.get("session"), frame.get("epoch"), frame.get("map"))
+        if ((self.travel_origin is not None and expected != self.travel_origin)
+                or (session, epoch, area) != (frame.get("session"), frame.get("epoch"), frame.get("map"))
+                or not all(map(native_resident_party.token, (previous, save, identifier))) or previous == epoch
+                or not native_map_preflight.valid_campaign_package(origin) or origin == area
                 or not valid_anchor(anchor) or not valid_position(position)):
             return True
         key = (*scope, save, identifier)
@@ -790,7 +797,10 @@ class GuestWipe:
         try:
             if not self.recovered:
                 owner = client.invite["character_id"]
-                await self.command(client, key, "arrive", "|".join((previous, origin, *anchor[1:], owner, *position)))
+                # The host sends a destination receipt after rebinding and placing
+                # the exact committed guest generation, even after a client restart.
+                verb = "arrive" if self.travel_origin is not None else "resume-arrival"
+                await self.command(client, key, verb, "|".join((previous, origin, *anchor[1:], owner, *position)))
                 self.recovered = True
             if not self.arrived:
                 await self._send(client, key, ARRIVED, "arrived", ())

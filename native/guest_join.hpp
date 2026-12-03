@@ -87,7 +87,7 @@ namespace silverfish::native_guest_join
         const RecoveryVisit&, const native_stock_rest::RecoveryRoute&);
     native_stock_rest::RecoveryResult apply_recovery_arrival(RC::Unreal::UWorld* destination,
         const RecoveryVisit&, std::string_view local_pawn, const native_stock_rest::RecoveryAnchor&,
-        const native_stock_rest::RecoveryPlacement&);
+        const native_stock_rest::RecoveryPlacement&, const native_stock_rest::RecoveryRoute* committed_route = nullptr);
 
     native_save_scope::TitleResult begin(const native_title_entry::Input& title, std::string_view id,
         const native_save_scope::GuestStart& start, std::uint16_t port);

@@ -456,10 +456,13 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (!arrival) return wipe_error("native_wipe_arrival_arguments");
         const auto& [anchor, placement] = *arrival;
         wipe_rest::RecoveryResult result;
-        if (verb == "arrive" && target.seat == party_view::Seat::guest)
+        if ((verb == "arrive" || verb == "resume-arrival") && target.seat == party_view::Seat::guest)
         {
             const guest::RecoveryVisit visit{target.scope, session, (*fields)[0], target.visit, identifier, owner};
-            result = guest::apply_recovery_arrival(target.world, visit, placement.pawn, anchor, placement);
+            const wipe_rest::RecoveryRoute route{std::string((*fields)[1]), anchor.map, anchor.bed,
+                anchor.placement == "player_start", anchor.rules};
+            result = guest::apply_recovery_arrival(target.world, visit, placement.pawn, anchor, placement,
+                verb == "resume-arrival" ? &route : nullptr);
         }
         else if (verb == "place" && target.seat == party_view::Seat::host_guest)
         {
@@ -487,7 +490,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     WipeReply project_resident_wipe(const party_view::Target& target, std::string_view wipe,
         std::string_view owner, std::string_view verb, std::string_view argument, std::string_view session)
     {
-        if (verb == "arrive" || verb == "place")
+        if (verb == "arrive" || verb == "resume-arrival" || verb == "place")
             return arrive_resident_wipe(target, wipe, owner, verb, argument, session);
         const bool binding_start = verb == "capture" || verb == "inspect";
         if (resident_wipe && !resident_wipe->matches(target, wipe))

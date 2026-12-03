@@ -447,29 +447,36 @@ save::TitleResult join::authorize_recovery_arrival(U::UWorld* world, const Recov
 }
 
 rest::RecoveryResult join::apply_recovery_arrival(U::UWorld* world, const RecoveryVisit& visit,
-    std::string_view local_pawn, const rest::RecoveryAnchor& anchor, const rest::RecoveryPlacement& placement)
+    std::string_view local_pawn, const rest::RecoveryAnchor& anchor, const rest::RecoveryPlacement& placement,
+    const rest::RecoveryRoute* committed_route)
 {
     if (!U::IsInGameThreadRaw() || !recovery_scope(visit) ||
         !ordinary_visit_matches(world, visit.session, visit.destination_visit, anchor.map, visit.scope) ||
-        !guest->recovery || !guest->recovery->matches(visit) || guest->recovery->route.destination != anchor.map ||
-        guest->recovery->source.Get() == world || placement.character != visit.character || placement.pawn.size() > 512)
+        placement.character != visit.character || placement.pawn.size() > 512)
+        return {rest::Outcome::refused, "guest_wipe_arrival_scope_unavailable", {}};
+
+    const bool restore = committed_route && !guest->recovery;
+    if (!restore && (!guest->recovery || !guest->recovery->matches(visit) ||
+        guest->recovery->route.destination != anchor.map || guest->recovery->source.Get() == world ||
+        (committed_route && guest->recovery->route != *committed_route)))
         return {rest::Outcome::refused, "guest_wipe_arrival_scope_unavailable", {}};
 
     const auto seat = clock_seat(world, visit.destination_visit, anchor.map);
-    if (!seat || !seat->pawn || !seat->save || seat->save != guest->recovery->save.Get() ||
+    if (!seat || !seat->pawn || !seat->save || (!restore && seat->save != guest->recovery->save.Get()) ||
         local_pawn != RC::to_utf8_string(seat->pawn->GetFullName()))
         return {rest::Outcome::refused, "guest_wipe_arrival_save_or_pawn_changed", {}};
-    const auto still_bound = [&] {
-        if (!ordinary_visit_matches(world, visit.session, visit.destination_visit, anchor.map, visit.scope) ||
-            !guest->recovery || !guest->recovery->matches(visit) || guest->recovery->save.Get() != seat->save) return false;
+    const auto same_seat = [&] {
+        if (!ordinary_visit_matches(world, visit.session, visit.destination_visit, anchor.map, visit.scope)) return false;
         const auto current = clock_seat(world, visit.destination_visit, anchor.map);
         return current && current->pawn == seat->pawn && current->save == seat->save &&
             current->controller == seat->controller && current->connection == seat->connection;
     };
-    const auto& arrival = *guest->recovery;
-    if (arrival.receipt)
+    const auto same_recovery = [&] {
+        return guest->recovery && guest->recovery->matches(visit) && guest->recovery->save.Get() == seat->save;
+    };
+    if (guest->recovery && guest->recovery->receipt)
     {
-        const auto& receipt = *arrival.receipt;
+        const auto& receipt = *guest->recovery->receipt;
         if (receipt.pawn.Get() != seat->pawn || receipt.anchor != anchor || !same_placement(receipt.requested, placement))
             return {rest::Outcome::refused, "guest_wipe_arrival_receipt_changed", {}};
         if (receipt.applied) return {rest::Outcome::applied, {}, {*receipt.applied}};
@@ -477,22 +484,25 @@ rest::RecoveryResult join::apply_recovery_arrival(U::UWorld* world, const Recove
 
     const party::Target target{world, seat->driver, seat->connection, seat->pawn, seat->controller,
         seat->save, nullptr, visit.scope, visit.destination_visit, anchor.map, party::Seat::guest};
-    const rest::RecoveryRoute route = arrival.route;
+    const rest::RecoveryRoute route = restore ? *committed_route : guest->recovery->route;
     rest::RecoveryPlacement local = placement;
     local.pawn = local_pawn;
-    if (!arrival.receipt)
+    if (!guest->recovery || !guest->recovery->receipt)
     {
         const auto preflight = rest::recover_arrived_local(target, route, anchor, local, true);
         if (preflight.outcome != rest::Outcome::inspected) return preflight;
-        if (!still_bound() || guest->recovery->receipt)
+        if (!same_seat() || (restore ? guest->recovery.has_value() : !same_recovery() || guest->recovery->receipt))
             return {rest::Outcome::refused, "guest_wipe_arrival_scope_changed", {}};
+        if (restore)
+            guest->recovery = RecoveryArrival{std::string{visit.source_visit}, std::string{visit.destination_visit},
+                std::string{visit.wipe}, std::string{visit.character}, route, {}, seat->save, {}};
         guest->recovery->receipt = RecoveryReceipt{seat->pawn, anchor, placement, {}};
     }
     auto result = rest::recover_arrived_local(target, route, anchor, local);
     if (result.outcome != rest::Outcome::applied) return result;
     // Stock teleport may re-enter engine hooks. Verify the route and private
     // owner again before publishing an applied receipt.
-    if (!still_bound() || !guest->recovery->receipt || guest->recovery->receipt->pawn.Get() != seat->pawn ||
+    if (!same_seat() || !same_recovery() || !guest->recovery->receipt || guest->recovery->receipt->pawn.Get() != seat->pawn ||
         result.placements.size() != 1)
         return {rest::Outcome::unverified, "guest_wipe_arrival_readback_unavailable", {}};
     guest->recovery->receipt->applied = result.placements.front();
