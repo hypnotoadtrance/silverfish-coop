@@ -159,6 +159,42 @@ class Inbox(asyncio.DatagramProtocol):
 
 
 class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
+    def test_receive_filter_counters_are_opt_in_and_exclude_local_delivery_failures(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        transport = SteamTransport(api, build=BUILD, version=VERSION)
+        transport.lobby, transport._host, transport._owner = LOBBY, ("127.0.0.1", 9123), HOST
+        transport._members.update((HOST, GUEST))
+        accepted = _HEADER.pack(_MAGIC, LOBBY, 1) + b"current lobby"
+        filters = {
+            "size": (GUEST, accepted[:_HEADER.size]),
+            "peer": (OUTSIDER, accepted),
+            "header": (GUEST, _HEADER.pack(_MAGIC, LOBBY, 0) + b"old header"),
+            "lobby": (GUEST, _HEADER.pack(_MAGIC, LOBBY + 1, 1) + b"previous lobby"),
+        }
+
+        for peer, packet in filters.values():
+            transport._receive(peer, packet)
+        self.assertFalse(any(key.startswith("receive_filtered") for key in transport.pressure_counters()))
+
+        with transport.measure_peer_traffic(), patch.object(
+                transport, "_forward_incoming", side_effect=(True, False)) as forward:
+            for peer, packet in filters.values():
+                transport._receive(peer, packet)
+            transport._receive(GUEST, accepted)
+            transport._receive(GUEST, accepted)
+            self.assertEqual(forward.call_count, 2)
+            pressure = transport.pressure_counters()
+            for reason, (_, packet) in filters.items():
+                self.assertEqual(pressure[f"receive_filtered_{reason}_messages"], 1)
+                self.assertEqual(pressure[f"receive_filtered_{reason}_bytes"], len(packet))
+            self.assertEqual(pressure["receive_unforwarded_messages"], 1)
+            self.assertEqual(pressure["receive_unforwarded_bytes"], len(accepted))
+            self.assertEqual(transport.traffic_counters()[2:4], (2, 2 * len(accepted)))
+            self.assertEqual(transport.peer_traffic_counters(), {"1": (0, 0, 2, 2 * len(accepted))})
+
+        self.assertFalse(any(key.startswith("receive_filtered") for key in transport.pressure_counters()))
+
     async def test_full_sdk_batches_drain_promptly_with_callback_and_timer_budget(self):
         platform = Platform()
         api = platform.client(HOST)

@@ -38,6 +38,7 @@ _PUBLIC_LIMIT = 12
 _MAX_PEER_FLOWS = 16
 _MAX_OPENING_PACKETS = 8
 _MAX_MEASURED_PEERS = 16
+_RECEIVE_FILTER_REASONS = ("size", "peer", "header", "lobby")
 _FLOW_IDLE = 45.0
 _LOBBY_TIMEOUT = 12.0
 _SEARCH_TIMEOUT = 21.0  # Steam gives RequestLobbyList up to 20 seconds.
@@ -178,6 +179,7 @@ class SteamTransport:
         self.received_messages = self.received_bytes = 0
         self._peer_traffic: dict[int, _PeerTraffic] | None = None
         self._sdk_receive_queue: dict[str, int] = {}
+        self._receive_filters: dict[str, int] | None = None
         self._pressure = {
             "send_rejected_messages": 0, "send_rejected_bytes": 0,
             "full_receive_batches": 0, "receive_drain_budget_hits": 0,
@@ -191,7 +193,7 @@ class SteamTransport:
 
     def pressure_counters(self) -> dict[str, int]:
         """Cumulative SDK rejections, poll pressure, and local delivery losses."""
-        return self._pressure | self._sdk_receive_queue
+        return self._pressure | self._sdk_receive_queue | (self._receive_filters or {})
 
     @contextmanager
     def measure_peer_traffic(self):
@@ -199,11 +201,14 @@ class SteamTransport:
         with (measure_queue() if measure_queue else nullcontext({})) as counters:
             self._sdk_receive_queue = counters
             self._peer_traffic = {}
+            self._receive_filters = {f"receive_filtered_{reason}_{unit}": 0
+                                     for reason in _RECEIVE_FILTER_REASONS for unit in ("messages", "bytes")}
             try:
                 yield
             finally:
                 self._sdk_receive_queue = {}
                 self._peer_traffic = None
+                self._receive_filters = None
 
     def _peer_totals(self, peer: int) -> _PeerTraffic:
         peers = self._peer_traffic
@@ -517,17 +522,26 @@ class SteamTransport:
         self._send(owner, token, payload)
 
     def _receive(self, peer: int, packet: bytes) -> None:
-        if not _HEADER.size < len(packet) <= _HEADER.size + _MAX_PACKET or not self._allowed(peer):
+        size = len(packet)
+        if not _HEADER.size < size <= _HEADER.size + _MAX_PACKET:
+            self._record_receive_filter("size", size)
+            return
+        if not self._allowed(peer):
+            self._record_receive_filter("peer", size)
             return
         magic, lobby, token = _HEADER.unpack_from(packet)
-        if magic != _MAGIC or lobby != self.lobby or token == 0:
+        if magic != _MAGIC or token == 0:
+            self._record_receive_filter("header", size)
+            return
+        if lobby != self.lobby:
+            self._record_receive_filter("lobby", size)
             return
         self.received_messages += 1
-        self.received_bytes += len(packet)
+        self.received_bytes += size
         if self._peer_traffic is not None:
             totals = self._peer_totals(peer)
             totals.received_messages += 1
-            totals.received_bytes += len(packet)
+            totals.received_bytes += size
         payload = packet[_HEADER.size:]
         try:
             if self._forward_incoming(peer, token, payload):
@@ -535,6 +549,11 @@ class SteamTransport:
         except OSError:
             pass
         self._drop_incoming(payload)
+
+    def _record_receive_filter(self, reason: str, size: int) -> None:
+        if self._receive_filters is not None:
+            self._receive_filters[f"receive_filtered_{reason}_messages"] += 1
+            self._receive_filters[f"receive_filtered_{reason}_bytes"] += size
 
     def _drop_incoming(self, payload: bytes) -> None:
         self._pressure["receive_unforwarded_messages"] += 1

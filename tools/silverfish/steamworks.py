@@ -427,6 +427,7 @@ class Steamworks:
     def measure_receive_queue(self):
         counters = {
             "sdk_receive_messages": 0, "sdk_receive_bytes": 0,
+            "sdk_receive_filtered_messages": 0, "sdk_receive_filtered_bytes": 0,
             "sdk_receive_polls": 0, "sdk_receive_empty_polls": 0, "sdk_receive_poll_elapsed_ns": 0,
         }
         if self._local_network_time is not None:
@@ -462,11 +463,12 @@ class Steamworks:
                 if not message:
                     continue
                 frame = message.contents
-                if counters is not None and frame.size > 0:
+                size = frame.size
+                if counters is not None and size > 0:
                     counters["sdk_receive_messages"] += 1
-                    counters["sdk_receive_bytes"] += frame.size
-                if frame.data and 0 < frame.size <= MAX_DATAGRAM and (peer := self._get_peer(C.byref(frame.peer))):
-                    received.append((peer, C.string_at(frame.data, frame.size)))
+                    counters["sdk_receive_bytes"] += size
+                if frame.data and 0 < size <= MAX_DATAGRAM and (peer := self._get_peer(C.byref(frame.peer))):
+                    received.append((peer, C.string_at(frame.data, size)))
                     if observed is not None and 0 < frame.received_at_us <= observed:
                         age_us = observed - frame.received_at_us
                         counters["sdk_receive_queue_samples"] += 1
@@ -474,6 +476,9 @@ class Steamworks:
                         counters["sdk_receive_queue_over_5ms"] += age_us > 5_000
                         counters["sdk_receive_queue_over_10ms"] += age_us > 10_000
                         counters["sdk_receive_queue_over_20ms"] += age_us > 20_000
+                elif counters is not None and size > 0:
+                    counters["sdk_receive_filtered_messages"] += 1
+                    counters["sdk_receive_filtered_bytes"] += size
             return received, count == _MAX_DATAGRAMS
         finally:
             for message in batch[:count]:

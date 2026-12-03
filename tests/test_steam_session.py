@@ -120,14 +120,19 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         report = steam_network_report._Report()
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit"}
+        filters = {"sdk_receive_filtered_bytes": 0, "receive_filtered_lobby_bytes": 0,
+                   "receive_filtered_peer_bytes": 0}
         report.sample(10, frame, (0, 0, 0, 0, 4),
-                      {"sdk_receive_messages": 0, "sdk_receive_bytes": 0, "sdk_receive_polls": 0,
+                      {**filters, "sdk_receive_messages": 0, "sdk_receive_bytes": 0, "sdk_receive_polls": 0,
                        "sdk_receive_empty_polls": 0, "sdk_receive_poll_elapsed_ns": 0})
         report.sample(11, frame, (0, 0, 80, 85_000, 4),
-                      {"sdk_receive_messages": 85, "sdk_receive_bytes": 90_000, "sdk_receive_polls": 500,
+                      {**filters, "sdk_receive_messages": 85, "sdk_receive_bytes": 90_000, "sdk_receive_polls": 500,
+                       "sdk_receive_filtered_bytes": 5_000,
                        "sdk_receive_empty_polls": 450, "sdk_receive_poll_elapsed_ns": 5_000_000})
         report.sample(12, frame, (0, 0, 140, 125_000, 4),
                       {"sdk_receive_messages": 1_085, "sdk_receive_bytes": 1_090_000, "sdk_receive_polls": 960,
+                       "sdk_receive_filtered_bytes": 25_000, "receive_filtered_lobby_bytes": 900_000,
+                       "receive_filtered_peer_bytes": 40_000,
                        "sdk_receive_empty_polls": 750, "sdk_receive_poll_elapsed_ns": 15_000_000})
         totals = report.result("host", VERSION)["overall"]
         self.assertEqual(totals["peak_receive_bps"], 680_000)
@@ -137,6 +142,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                          (OBSERVATORY, 4, 40_000))
         self.assertEqual(sdk_peak["steam_activity"],
                          {"sdk_receive_messages": 1_000, "sdk_receive_bytes": 1_000_000,
+                          "sdk_receive_filtered_bytes": 20_000, "receive_filtered_lobby_bytes": 900_000,
+                          "receive_filtered_peer_bytes": 40_000,
                           "sdk_receive_polls": 460, "sdk_receive_empty_polls": 300,
                           "sdk_receive_poll_elapsed_ns": 10_000_000})
         self.assertEqual(totals["steam_activity"]["sdk_receive_bytes"], 1_090_000)
