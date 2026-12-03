@@ -1,4 +1,5 @@
 #include "guest_consumable.hpp"
+#include "content_paths.hpp"
 #include "enemy_loot.hpp"
 #include "guest_join.hpp"
 #include "guest_meal_profiles.hpp"
@@ -1046,6 +1047,29 @@ namespace
         return 10;
     }
 
+    Unreal::UFunction* stock_mail_effects(Unreal::UClass* type)
+    {
+        if (!live(type)) return nullptr;
+        const auto path = type->GetPathName();
+        if (!silverfish::content_paths::item_class(std::basic_string_view{path.data(), path.size()}, 512))
+            return nullptr;
+        const Unreal::FName apply{STR("ApplyItemEffects"), Unreal::FNAME_Find};
+        auto* effects = type->GetFunctionByNameInChain(apply);
+        if (!effects || effects->GetNumParms() || effects->GetParmsSize() ||
+            effects->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return nullptr;
+        auto* base = Unreal::Cast<Unreal::UClass>(effects->GetOuterPrivate());
+        if (!live(base)) return nullptr;
+        const auto owner_path = base->GetPathName();
+        if (owner_path != mail_path && owner_path != small_mail_path) return nullptr;
+        if (type == base) return effects;
+        if (!type->IsChildOf(base)) return nullptr;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        if (!exact(defaults, type) || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            !read_bool(defaults, STR("AddToInventory"), false) || !read_bool(defaults, STR("Stacks"), false))
+            return nullptr;
+        return effects;
+    }
+
     Unreal::UObject* stock_container_defaults(Unreal::UClass* type, bool starter = false)
     {
         auto* base = find<Unreal::UClass>(stock_container_path);
@@ -1161,8 +1185,10 @@ namespace
         }
         const auto bag_path = type ? type->GetPathName() : RC::StringType{};
         auto* container_defaults = container ? stock_container_defaults(type) : nullptr;
+        auto* mail_effects = mail ? stock_mail_effects(type) : nullptr;
         const bool supported = container ? container_defaults != nullptr :
-            sealed ? bag_path == missing_contact_path : mail ? bag_path == mail_path || bag_path == small_mail_path :
+            sealed ? bag_path == missing_contact_path :
+            mail ? mail_effects && (!expected_type.empty() || bag_path == mail_path || bag_path == small_mail_path) :
             bag_path == starter_bag_path || bag_path == hyper_bag_path;
         if (selected == -1 || !supported || (!expected_type.empty() && bag_path != expected_type) ||
             !type->IsChildOf(row.item_base) || (!scope.local_host && rows_contain(host, source)) ||
@@ -1300,8 +1326,8 @@ namespace
         bool bag_ready{};
         auto* bag = container ? nullptr : spawn(type, bag_ready);
         if (!container && !bag_ready) return refused_bag(bag);
-        Unreal::UFunction* effects{};
-        if (mail || sealed)
+        auto* effects = mail_effects;
+        if (sealed)
         {
             effects = type->GetFunctionByNameInChain(Unreal::FName{STR("ApplyItemEffects"), Unreal::FNAME_Find});
             if (!effects || effects->GetOuterPrivate() != type || effects->GetNumParms() || effects->GetParmsSize() ||
@@ -1317,6 +1343,9 @@ namespace
         }
         if (mail)
         {
+            if (mail_effects->GetOuterPrivate() != type &&
+                (!read_bool(bag, STR("AddToInventory"), false) || !read_bool(bag, STR("Stacks"), false)))
+                return refused_bag(bag);
             auto* lifespan = find<Unreal::UFunction>(STR("/Script/Engine.Actor:SetLifeSpan"));
             auto* seconds = field<Unreal::FFloatProperty>(lifespan, STR("InLifespan"));
             if (!lifespan || !seconds ||
@@ -2247,8 +2276,8 @@ std::string silverfish::native_guest_consumable::apply_detached_mail_use(
     if (!Unreal::IsInGameThreadRaw() || !pawn || !guest || !host || guest == host ||
         !split_exact(body, '|', fields) || fields[0] != "mail" || fields[4] != "-" || !parse_guid(fields[1], guid) ||
         !parse_number(fields[3], count) || count < -1 || count > 1) return "native_personal_consumable_mail_payload";
+    if (!silverfish::content_paths::item_class(fields[2], 512)) return "native_personal_consumable_mail_class";
     const auto item = RC::to_wstring(fields[2]);
-    if (item != mail_path && item != small_mail_path) return "native_personal_consumable_mail_class";
     Scope scope;
     if (!scope.bind_exact(pawn, address(guest), address(host))) return "native_personal_consumable_mail_scope";
     const auto opened = open_stock_package(scope, guid, Package::mail, item, count);
@@ -2357,7 +2386,7 @@ bool silverfish::native_guest_consumable::qualifies_mail_package(Unreal::UClass*
 {
     if (!live(type)) return false;
     const auto path = type->GetPathName();
-    return path == mail_path || path == small_mail_path;
+    return path == mail_path || path == small_mail_path || stock_mail_effects(type) != nullptr;
 }
 
 bool silverfish::native_guest_consumable::qualifies_missing_contact_package(Unreal::UClass* type)

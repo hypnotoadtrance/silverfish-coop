@@ -73,7 +73,8 @@ def parse_container(body: str) -> tuple[str, str, int, tuple[str, ...]]:
     if before > 1:
         raise ValueError("Invalid stock container source count")
     if kind == "mail":
-        if item_class not in native_guest_consumable.MAIL_CLASSES or output != "-":
+        # The game thread qualifies the exact inventory class and its inherited stock function.
+        if output != "-":
             raise ValueError("Invalid shared mail package result")
         return source, item_class, before, ()
     rows = output.split(";")

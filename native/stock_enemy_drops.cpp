@@ -382,8 +382,10 @@ namespace
     void record_mail_prop(U::UObject* receiver, U::FFrame& frame, const U::TCHAR* graph_path)
     {
         auto* graph = find<U::UFunction>(graph_path);
-        if (!graph || !live(receiver) || frame.Object() != receiver || frame.Node() != graph ||
-            receiver->GetClassPrivate() != graph->GetOuterPrivate()) return;
+        auto* owner = graph ? U::Cast<U::UClass>(graph->GetOuterPrivate()) : nullptr;
+        if (!owner || !live(receiver) || frame.Object() != receiver || frame.Node() != graph ||
+            !receiver->IsA(owner) ||
+            !silverfish::native_guest_consumable::qualifies_mail_package(receiver->GetClassPrivate())) return;
         auto* package = static_cast<U::AActor*>(receiver);
         auto* world = source_world(package);
         auto* prop = find<U::UClass>(prop_path);

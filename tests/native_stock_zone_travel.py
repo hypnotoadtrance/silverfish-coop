@@ -2271,6 +2271,12 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
     for seed_action, item_class in STOCK_PACKAGES:
         guid = uuid.uuid4().hex.upper()
         assert await fixture.action(seed_action, quick_slot_arguments(host, character, pawn, guid)) == b"stock_package_seeded"
+        if seed_action == 137:
+            original = await read(*scope)
+            refused = await engine.bridge.command(native_resident_consumable.ACTION, pawn, character,
+                f"mail|{guid}|{item_class}|0|-", f"op:{uuid.uuid4().hex}", timeout=4, update_status=False)
+            assert refused["status"] == "native_personal_consumable_guest_mail_package_refused_exact_bag", refused
+            assert await read(*scope) == original
         runtime.write_json(shared / f"b-stock-package-{seed_action}.json", {**identity, "guid": guid})
         guest = await message(shared / f"a-stock-package-{seed_action}.json",
                               lambda row: quick_slot_match(identity, row), timeout=28)
@@ -2307,6 +2313,8 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         assert not changed, (item_class, "changed save or campaign files", changed)
         evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True,
                                 "merged_stacks": len(merged)}
+        if seed_action == 137:
+            evidence[item_class]["mail_action_refused"] = True
     runtime.write_json(shared / "b-stock-packages-proof.json", {**identity, "verified": True, "packages": evidence})
 
 

@@ -322,14 +322,17 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                 consumable.parse_container(malformed)
 
     def test_full_starter_and_mail_records_preserve_stock_source_and_result_shape(self):
+        mounted_mail = "/CoopPack/Items/WrappedParcel.WrappedParcel_C"
         cases = ((STARTER, (FIRST, STARTER_CLASS, 0, ())), (MAIL, (THIRD, MAIL_CLASS, 0, ())),
-                 (MAIL.replace(MAIL_CLASS, SMALL_MAIL_CLASS), (THIRD, SMALL_MAIL_CLASS, 0, ())))
+                 (MAIL.replace(MAIL_CLASS, SMALL_MAIL_CLASS), (THIRD, SMALL_MAIL_CLASS, 0, ())),
+                 (MAIL.replace(MAIL_CLASS, mounted_mail), (THIRD, mounted_mail, 0, ())))
         for body, parsed in cases:
             with self.subTest(source=parsed[1]):
                 frame = "\t".join((consumable.ACTION, *SCOPE, "3", body)).encode("ascii")
                 self.assertEqual(consumable.parse_container(body), parsed)
                 self.assertEqual(consumable.parse_input(frame), consumable.ContainerInput(SCOPE, 3, body))
-        for invalid in (MAIL.replace(MAIL_CLASS, KIT_CLASS), MAIL.replace("|0|-", "|1|" + KIT_ROW),
+        for invalid in (MAIL.replace(MAIL_CLASS, mounted_mail.replace(".WrappedParcel_C", ".OtherItem_C")),
+                        MAIL.replace("|0|-", "|1|" + KIT_ROW),
                         MAIL.replace("|0|-", "|2|-"), MAIL + ";", STARTER + ";" + KIT_ROW):
             with self.subTest(size=len(invalid)), self.assertRaises(ValueError):
                 consumable.parse_container(invalid)
