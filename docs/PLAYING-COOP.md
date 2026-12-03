@@ -96,6 +96,8 @@ The `quic_packet_mix` section counts QUIC packets and bytes in both directions f
 
 The `peak_sdk_receive_interval` records the busiest sampled interval at the SDK receive boundary. Compare its `steam_activity.sdk_receive_bytes` with `received_bytes` in the same interval to see how many bytes passed the tunnel's checks. `receive_unforwarded_bytes` counts bytes that passed those checks whose local route could not receive them. The SDK count covers data drained from the co-op channel during the interval, including messages discarded before validation. It excludes Steam relay headers and other adapter traffic.
 
+The `peak_adapter_receive_interval` keeps the busiest hardware adapter's receive window alongside the Steam SDK, accepted co-op, QUIC, and game-thread measurements. `adapter_activity` gives the combined bytes from hardware interfaces that had valid readings at both ends of the window, plus the busiest interface's receive bytes. Adapter totals include relay overhead and other programs' traffic. Compare `busiest_receive_bytes`, `steam_activity.sdk_receive_bytes`, and `received_bytes` in that same interval. The report includes aggregate counts only. [Windows interface counters](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_if_row2)
+
 The host's `snapshot_journal_deltas_encoded` and guest's `snapshot_journal_deltas_decoded` count snapshot replies carrying a journal patch. The host's `snapshot_journal_delta_encoded_bytes` measures those entire encoded replies, including any other gameplay changes they carried.
 
 ### Steam Cloud backups
