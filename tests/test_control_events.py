@@ -7,11 +7,46 @@ import tempfile
 import unittest
 
 from tools.silverfish.__main__ import _events
-from tools.silverfish.control import Control, current_status, status, submit
+from tools.silverfish.control import Control, current_status, report_fault, status, submit
 from tools.silverfish.runtime import read_json, write_json
 
 
 class ControlEventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_session_fault_keeps_inner_code_location_without_saving_during_play(self):
+        async def fail_from_extension():
+            raise RuntimeError("private session arguments")
+
+        async def nested_worker():
+            async with asyncio.TaskGroup() as group:
+                group.create_task(fail_from_extension())
+
+        with tempfile.TemporaryDirectory() as folder:
+            run = Path(folder)
+            with Control(run, resident=True) as control:
+                control.status(active=True, role="host", state="hosting")
+                before = (run / "status.json").read_bytes()
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        group.create_task(nested_worker())
+                except ExceptionGroup as error:
+                    report_fault(control, "host_stopping", error, outcome="failed", reason="host_session_failed")
+                for _ in range(65):
+                    control.event("gameplay")
+                self.assertEqual((run / "status.json").read_bytes(), before)
+                control.status(active=False, role="host", state="failed")
+
+            saved = read_json(run / "status.json")
+            self.assertTrue(all(item["event"] == "gameplay" for item in saved["recent_events"]))
+            diagnostic, = saved["recent_faults"]
+            self.assertEqual(diagnostic["error_type"], "ExceptionGroup")
+            self.assertFalse(diagnostic["faults_truncated"])
+            first, = diagnostic["faults"]
+            self.assertEqual((first["type"], first["source"], first["function"]),
+                             ("RuntimeError", Path(__file__).name, "fail_from_extension"))
+            self.assertGreater(first["line"], 0)
+            self.assertNotIn("private session arguments", (run / "status.json").read_text())
+            self.assertFalse((run / "events.jsonl").exists())
+
     async def test_resident_gameplay_events_wait_in_memory_until_requested(self):
         with tempfile.TemporaryDirectory() as folder:
             run = Path(folder)

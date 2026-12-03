@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import suppress
+from itertools import islice
 import json
 import msvcrt
 import os
@@ -16,7 +18,9 @@ from .runtime import read_json, write_json
 
 NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 _RECENT_EVENTS = 64
+_RECENT_FAULTS = 8
 _EVENT_BYTES = 8_192
+_MAX_FAULTS = 8
 _resident_snapshots: dict[Path, dict] = {}
 
 
@@ -30,6 +34,50 @@ def select_run(work: Path, kind: str, name: str) -> Path:
     return directory
 
 
+def report_fault(control, event: str, error: BaseException, **fields) -> None:
+    """Record exception types and code locations without exception arguments or paths."""
+    pending = deque([error])
+    faults = []
+    truncated = False
+    for _ in range(_MAX_FAULTS * 2):
+        if not pending:
+            break
+        current = pending.popleft()
+        if isinstance(current, BaseExceptionGroup):
+            children = current.exceptions
+            slots = _MAX_FAULTS - len(faults) - len(pending)
+            pending.extend(islice(children, slots))
+            truncated |= len(children) > slots
+            continue
+        fault = {"type": type(current).__name__[:80]}
+        if trace := current.__traceback__:
+            while trace.tb_next is not None:
+                trace = trace.tb_next
+            code = trace.tb_frame.f_code
+            fault.update(source=os.path.basename(code.co_filename)[:96], function=code.co_name[:80], line=trace.tb_lineno)
+        faults.append(fault)
+    with suppress(OSError):
+        control.event(event, **fields, retain_fault=True, error_type=type(error).__name__[:80], faults=faults,
+                      faults_truncated=truncated or bool(pending))
+
+
+def start_background_worker(control, role: str, name: str, job) -> asyncio.Task:
+    def observe(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            report_fault(control, f"{role}_worker_failed", error, worker=name)
+
+    task = asyncio.create_task(job, name=name)
+    task.add_done_callback(observe)
+    return task
+
+
+async def stop_background_workers(tasks) -> None:
+    workers = [task for task in tasks if task is not None]
+    for task in workers:
+        task.cancel()
+    await asyncio.gather(*workers, return_exceptions=True)
+
+
 class Control:
     def __init__(self, run: Path, *, resident: bool = False):
         self.run = run.absolute()
@@ -40,6 +88,7 @@ class Control:
         self._resident = resident
         self._published_phase = None
         self._recent_events: deque[str] | None = deque(maxlen=_RECENT_EVENTS) if resident else None
+        self._recent_faults = deque(maxlen=_RECENT_FAULTS) if resident else None
         run.mkdir(parents=True, exist_ok=True)
         self._lock = (run / "control.lock").open("a+b")
         try:
@@ -75,6 +124,8 @@ class Control:
             fields.update(event_source="memory", status_source="memory")
             if fields.get("active") is False:
                 fields["recent_events"] = self._event_tail(_RECENT_EVENTS)
+                if self._recent_faults:
+                    fields["recent_faults"] = [json.loads(line) for line in self._recent_faults]
         frame = {
             "schema": 1, "generation": self.generation,
             "pid": os.getpid(), "started_unix": self.started, "updated_unix": time.time(),
@@ -89,7 +140,7 @@ class Control:
         write_json(self.run / "status.json", frame)
         self._published_phase = phase
 
-    def event(self, event: str, **fields) -> None:
+    def event(self, event: str, *, retain_fault=False, **fields) -> None:
         base = {
             "schema": 1, "time_unix": time.time(), "generation": self.generation,
             "event": event,
@@ -99,6 +150,8 @@ class Control:
             if len(encoded) > _EVENT_BYTES:
                 encoded = json.dumps({**base, "details_omitted": True}, ensure_ascii=True)
             self._recent_events.append(encoded)
+            if retain_fault:
+                self._recent_faults.append(encoded)
             return
         with (self.run / "events.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(encoded + "\n")

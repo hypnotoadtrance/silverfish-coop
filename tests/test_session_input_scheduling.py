@@ -74,8 +74,6 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         worker_failed, stream_done, session_continued = (asyncio.Event() for _ in range(3))
         client.run_stock_interactions = AsyncMock()
         client.run_weapon_cues = AsyncMock()
-        diagnostic = ("guest_worker_failed", {"worker": "world-loot", "error_type": "RuntimeError",
-                                              "reason": "world loot projection stopped"})
 
         async def fail_world_loot():
             worker_failed.set()
@@ -90,7 +88,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         async def finish_session(*, pause_exit):
             await worker_failed.wait()
             await asyncio.sleep(0)
-            client.control.event.assert_called_once_with(diagnostic[0], **diagnostic[1])
+            client.control.event.assert_called_once_with(
+                "guest_worker_failed", worker="world-loot", retain_fault=True, error_type="RuntimeError", faults_truncated=False,
+                faults=[{"type": "RuntimeError", "source": Path(__file__).name, "function": "fail_world_loot", "line": ANY}])
             session_continued.set()
             client.session_stop_reason = "guest_left"
 
@@ -3358,6 +3358,48 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.run_resident_host.assert_awaited_once()
         self.assertFalse(entered)
         self.assertIsNone(host.prop_carry_bridge)
+
+    async def test_failed_host_update_worker_does_not_change_the_pause_exit(self):
+        host = service.Host.__new__(service.Host)
+        host.last_game = {service.NATIVE_RESIDENT_HOST_STATUS: True}
+        host.control = Mock()
+        host.native_loot_input = False
+        host.mindcore_carry = None
+        host.stock_doors = Mock()
+        bridge = SimpleNamespace(local_bridge=None)
+        transport = Mock(spec=service.link.HostLink)
+        pause = Mock()
+        failed, cues_finished = asyncio.Event(), asyncio.Event()
+
+        async def fail_updates(_transport):
+            failed.set()
+            raise RuntimeError("background update rejected")
+
+        async def relay_cues(*_args, **_kwargs):
+            try:
+                await asyncio.Future()
+            finally:
+                cues_finished.set()
+
+        async def play_and_quit(*_args, **_kwargs):
+            await failed.wait()
+            await asyncio.sleep(0)
+            host.control.event.assert_called_once_with(
+                "host_worker_failed", worker="world-updates", retain_fault=True, error_type="RuntimeError", faults_truncated=False,
+                faults=[{"type": "RuntimeError", "source": Path(__file__).name, "function": "fail_updates", "line": ANY}])
+            host.session_stop_reason = "host_session_ended"
+
+        host.relay_gameplay_changes = fail_updates
+        host.run_resident_host = play_and_quit
+        with (patch.object(service.native_footsteps, "enabled", return_value=False),
+              patch.object(service.resident_avatar_motion, "enabled", return_value=False),
+              patch.object(service.native_weapon_fire_view, "relay_resident_host", relay_cues)):
+            await asyncio.wait_for(host.run(bridge, transport, pause_exit=pause), 1)
+
+        self.assertTrue(cues_finished.is_set())
+        self.assertEqual(host.session_stop_reason, "host_session_ended")
+        transport.set_drop_pose_handler.assert_called_with(None)
+        pause.close.assert_called_once_with()
 
     async def test_bridge_idle_wait_wakes_for_a_host_request_without_local_input(self):
         with TemporaryDirectory() as temporary:

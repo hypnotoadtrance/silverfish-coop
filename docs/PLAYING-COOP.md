@@ -166,6 +166,8 @@ In the resident trial, use **Load Game** to reopen the same save and have the gu
 
 The invitation fingerprint covers the game build, co-op runtime, and mod release. A legacy Lua stage also includes its scripts. After both PCs update to the same mod revision, the host can run `action --campaign expedition refresh-invite --target GUEST_ID` to refresh the existing invitation. The guest and selected character IDs stay the same.
 
+After an unexpected return to title, open the role's `run/status.json` inside the co-op workspace. For a bug report, copy `recent_faults` along with your mod build and what you were doing. Those entries record worker names, exception types, and code locations. The host uses `campaigns/<campaign>/run`, and guests use `clients/<profile>/run`.
+
 Use the guest's `stop` action to close that guest instance. Use the host's `checkpoint` and `stop` actions for a saved shutdown.
 
 ## Leave through the stock Pause menu

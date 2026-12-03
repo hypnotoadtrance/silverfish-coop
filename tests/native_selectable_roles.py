@@ -41,6 +41,7 @@ FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
+HOST_WORKER_FAILURE = "host_worker_failure"
 
 
 def context(work):
@@ -208,6 +209,22 @@ async def verify_saved_arrival_on_guest(shared, client, pause_exit, identity):
         runtime.write_json(shared / "a-saved-guest-sidearm.json", {**identity, "stock_slot": restored})
 
 
+async def run_host_update_fixture(work, controller, relay, transport):
+    shared, replica = context(work)
+    if replica != "b" or runtime.read_json(shared / SETTINGS).get(HOST_WORKER_FAILURE) is not True:
+        await relay(transport)
+        return
+
+    async def fail_after_guest_gameplay():
+        await message(shared / "b-host-worker-trigger.json", lambda row: row.get("session") == controller.control.generation,
+                      timeout=420)
+        raise RuntimeError("private background fault test")
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(fail_after_guest_gameplay())
+        await relay(transport)
+
+
 async def observe_host(work, engine, host, pause_exit):
     shared, replica = context(work)
     frame = host.last_game
@@ -299,6 +316,27 @@ async def observe_host(work, engine, host, pause_exit):
             guest_pawn = await recover_host(shared, engine, host, evidence, character, bound, checkpoint, role_frame)
         current = checkpoint(engine)
         pawn = host.last_game["pawns"]["local"]["name"]
+    if options.get(HOST_WORKER_FAILURE) is True:
+        before_fault = checkpoint(engine)["revision"]
+        fault_scope = {"session": evidence["session"], "visit": host.zone_epoch, "character": character}
+        runtime.write_json(shared / "b-host-worker-trigger.json", fault_scope)
+
+        def log_entry():
+            return next((row for row in worker_events(host.control)
+                         if (row.get("event"), row.get("worker")) == ("host_worker_failed", "world-updates")), None)
+
+        diagnostic = await wait_for(log_entry, "the host worker failure diagnostic")
+        assert diagnostic["error_type"] == "ExceptionGroup" and not diagnostic["faults_truncated"], diagnostic
+        leaf, = diagnostic["faults"]
+        assert (leaf["type"], leaf["function"]) == ("RuntimeError", "fail_after_guest_gameplay"), diagnostic
+        assert not host.stopping and host.last_game["remote_clients"] == 1 and bound() == guest_pawn
+        runtime.write_json(shared / "b-host-worker-continued.json", {**fault_scope, "faults": diagnostic["faults"]})
+        confirmed = await message(shared / "a-host-worker-snapshot.json",
+                                  lambda row: all(row.get(key) == value for key, value in fault_scope.items()))
+        assert not host.stopping and checkpoint(engine)["revision"] == before_fault and confirmed["verified"]
+        runtime.write_json(shared / "b-host-worker-proof.json", {
+            **fault_scope, "verified": True, "faults": diagnostic["faults"], "revision": before_fault,
+        })
     quit_receipt = await message(shared / "a-guest-quit.json", lambda row: row.get("session") == evidence["session"])
     assert (quit_receipt["character"], quit_receipt["visit"]) == (character, host.zone_epoch)
     await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the stock Guest Quit retirement")
@@ -444,6 +482,13 @@ async def observe_guest(client, pause_exit):
         position = pawn_position(client.last_game, "local", identity["pawn"])
         assert position is not None, client.last_game.get("pawns")
         runtime.write_json(shared / "a-saved-guest-before-quit.json", {**launch_state, "position": position})
+    if options.get(HOST_WORKER_FAILURE) is True:
+        await message(shared / "b-host-worker-continued.json", lambda row: row.get("session") == identity["session"])
+        snapshot = await client.transport.request({"action": "snapshot"}, timeout=5)
+        assert (snapshot.get("ok"), snapshot.get("zone"), snapshot.get("zone_epoch")) == (
+            True, client.last_game["map"], identity["visit"]), snapshot
+        assert client.last_game["state"] == "connected" and not client.stopping
+        runtime.write_json(shared / "a-host-worker-snapshot.json", {**identity, "verified": True})
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"] is True, departure

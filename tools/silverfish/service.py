@@ -33,7 +33,7 @@ from . import native_resident_sewer
 from .authored_routes import AUTHORED_ROUTES, MAPS as EXPANDED_MAPS, AuthoredRoute
 from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
-from .control import Control
+from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
                            GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
@@ -5579,13 +5579,19 @@ class Host:
                            if pose_link and native_footsteps.enabled(bridge) else None)
             if footstep_io is not None:
                 transport.set_footstep_handler(footstep_io.receive)
-            world_updates = asyncio.create_task(self.relay_gameplay_changes(transport)) if pose_link else None
-            avatar_motion = (asyncio.create_task(resident_avatar_motion.relay(self, bridge, transport))
-                             if pose_link and resident_avatar_motion.enabled(bridge) else None)
             presentation_ready = asyncio.Event() if pose_link else None
-            weapon_cues = (asyncio.create_task(native_weapon_fire_view.relay_resident_host(
-                self, bridge, transport, footsteps=footstep_io, ready=presentation_ready))
-                           if pose_link else None)
+            workers = []
+            if pose_link:
+                # A failed cue or early-update stream must not change the host's
+                # checkpoint outcome. The main loop still settles gameplay.
+                workers.append(start_background_worker(self.control, "host", "world-updates",
+                                                       self.relay_gameplay_changes(transport)))
+                workers.append(start_background_worker(self.control, "host", "weapon-cue-capture",
+                    native_weapon_fire_view.relay_resident_host(self, bridge, transport, footsteps=footstep_io,
+                                                               ready=presentation_ready)))
+                if resident_avatar_motion.enabled(bridge):
+                    workers.append(start_background_worker(self.control, "host", "avatar-pose",
+                                                           resident_avatar_motion.relay(self, bridge, transport)))
             try:
                 mailbox = bridge.local_bridge
                 request_subscribers = (self.native_request_ready,) if self.native_loot_input else ()
@@ -5605,13 +5611,7 @@ class Host:
                 if footstep_io is not None:
                     transport.set_footstep_handler(None)
                 self.stock_doors.close()
-                for task in (world_updates, weapon_cues, avatar_motion):
-                    if task is not None:
-                        task.cancel()
-                for task in (world_updates, weapon_cues, avatar_motion):
-                    if task is not None:
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await task
+                await stop_background_workers(workers)
                 if pause_exit is not None:
                     pause_exit.close()
             return
@@ -6981,7 +6981,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
             stop_reason = "host_cancelled" if result == "stopped" else "host_session_failed"
             reason = controller.session_stop_reason if controller else None
-            control.event("host_stopping", outcome=result, error_type=type(error).__name__, reason=reason or stop_reason)
+            report_fault(control, "host_stopping", error, outcome=result, reason=reason or stop_reason)
             raise
         finally:
             try:
@@ -7003,7 +7003,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             except (Exception, asyncio.CancelledError) as error:
                 result = "failed"
                 cleanup_failed = True
-                control.event("host_cleanup_failed", error_type=type(error).__name__, reason=str(error)[:200])
+                report_fault(control, "host_cleanup_failed", error, reason="host_cleanup_failed")
                 raise
             finally:
                 reason = controller.session_stop_reason if controller else None
@@ -10390,21 +10390,8 @@ class Client:
                       and self.bridge.local_bridge.has_pause_exit else None)
         workers = []
 
-        def report_failure(task):
-            if not task.cancelled() and (error := task.exception()) is not None:
-                with contextlib.suppress(OSError):
-                    self.control.event("guest_worker_failed", worker=task.get_name(),
-                                       error_type=type(error).__name__, reason=str(error)[:200])
-
         def start_worker(name, job):
-            task = asyncio.create_task(job, name=name)
-            task.add_done_callback(report_failure)
-            workers.append(task)
-
-        async def stop_workers():
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+            workers.append(start_background_worker(self.control, "guest", name, job))
 
         # Stop all game-facing tasks before releasing their views. Each release
         # still runs if an earlier observer or inventory cleanup raises.
@@ -10423,7 +10410,7 @@ class Client:
             cleanup.push_async_callback(self.cancel_stock_inventory)
             cleanup.push_async_callback(self.cancel_gameplay_snapshot)
             cleanup.callback(self.update_map_package_check, None)
-            cleanup.push_async_callback(stop_workers)
+            cleanup.push_async_callback(stop_background_workers, workers)
             cleanup.callback(self._cancel_gameplay_change_wakeup)
 
             transport = self.transport
@@ -10849,7 +10836,9 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                 await client.run()
         except (Exception, asyncio.CancelledError) as error:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
-            control.event("client_stopping", outcome=result, error_type=type(error).__name__, reason=str(error)[:200])
+            reason = client.session_stop_reason if client else None
+            report_fault(control, "client_stopping", error, outcome=result,
+                         reason=reason or ("client_cancelled" if result == "stopped" else "client_session_failed"))
             raise
         finally:
             reason = client.session_stop_reason if client else None
@@ -10863,7 +10852,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
             except (Exception, asyncio.CancelledError) as error:
                 result = "failed"
                 cleanup_failed = True
-                control.event("client_cleanup_failed", error_type=type(error).__name__, reason=str(error)[:200])
+                report_fault(control, "client_cleanup_failed", error, reason="client_cleanup_failed")
                 raise
             finally:
                 control.status(active=False, role="client", state=result, character_id=invite["character_id"],
