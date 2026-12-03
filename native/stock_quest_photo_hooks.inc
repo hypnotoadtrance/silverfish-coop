@@ -139,9 +139,9 @@ std::uint64_t journal::observe_host_photo(const census::Snapshot& host)
 }
 
 std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64_t visit, std::string_view operation,
-    std::string_view actor, std::string_view component, std::string_view quest)
+    std::string_view actor, std::string_view component, std::string_view reference)
 {
-    if (!U::IsInGameThreadRaw() || operation.size() != 32 || !valid_id(quest) || !photo_component_name(component) ||
+    if (!U::IsInGameThreadRaw() || operation.size() != 32 || !valid_photo_reference(reference) || !photo_component_name(component) ||
         actor.empty() || actor.front() != '/' || actor.size() > 384)
         return "stock_photo_invalid_target";
     auto* save = host_save(host);
@@ -149,10 +149,10 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
         return "stock_photo_scope_unavailable";
     for (const auto& receipt : photo_host.receipts)
         if (receipt.operation == operation)
-            return receipt.actor == actor && receipt.component == component && receipt.quest == quest ?
+            return receipt.actor == actor && receipt.component == component && receipt.reference == reference ?
                 "already-applied" : "stock_photo_operation_conflict";
 
-    PhotoMarker marker{save, std::format("{}|{}|{}", actor, component, quest)};
+    PhotoMarker marker{save, std::format("{}|{}|{}", actor, component, reference)};
     if (marker.spent()) return "stock_photo_target_consumed";
     const auto path = RC::to_wstring(std::format("{}.{}", actor, component));
     auto* target = find<U::UObject>(path.c_str());
@@ -161,12 +161,13 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";
     const auto objective = photo_objective(target, save, quests);
-    if (!objective || objective->id != quest) return "stock_photo_objective_unavailable";
+    if (!objective || objective->reference != reference) return "stock_photo_objective_unavailable";
 
     reflected::Call retire{target, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
     if (objective->once && !retire.object(STR("Object"), 0, STR("/Script/CoreUObject.Object")))
         return "stock_photo_retirement_unavailable";
-    photo_host.receipts.push_back({std::string{operation}, std::string{actor}, std::string{component}, std::string{quest}});
+    photo_host.receipts.push_back({std::string{operation}, std::string{actor}, std::string{component},
+        std::string{reference}});
     if (objective->once && !marker.mark(true))
     {
         photo_host.receipts.pop_back();

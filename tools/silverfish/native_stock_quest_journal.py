@@ -35,7 +35,7 @@ PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
 PHOTO_RESULT = "native_resident_stock_photo"
 PHOTO_VISIT = "native_stock_photo_visit"
-_PHOTO_BODY_LIMIT = 578
+_PHOTO_BODY_LIMIT = 578 + 1 + TABLE_OBJECT_PATH_LIMIT
 _PHOTO_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,95}")
 _PHOTO_REFUSAL = re.compile(r"stock_photo_[a-z_]{1,48}")
 DIALOGUE = "native-resident-stock-dialogue"
@@ -221,8 +221,10 @@ def _photo_target(body):
     if not isinstance(body, str) or not 0 < len(body) <= _PHOTO_BODY_LIMIT:
         return None
     fields = body.split("|")
-    if (len(fields) == 3 and actor_package(fields[0]) and _PHOTO_COMPONENT.fullmatch(fields[1])
-            and quest_id(fields[2])):
+    if len(fields) != 3 or not actor_package(fields[0]) or not _PHOTO_COMPONENT.fullmatch(fields[1]):
+        return None
+    quest, separator, source = fields[2].partition("#")
+    if quest_id(quest) and (not separator or table_object_path(source)):
         return tuple(fields)
     return None
 

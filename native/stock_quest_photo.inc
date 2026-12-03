@@ -10,14 +10,14 @@
 
     struct PhotoObjective
     {
-        std::string id;
+        std::string reference;
         U::FName key;
         int step{}, final{}, increment{};
         bool once{};
         void* row{};
     };
 
-    std::optional<PhotoObjective> photo_objective(U::UObject* component, U::UObject* save, const QuestMap& quests)
+    std::optional<PhotoObjective> photo_objective(U::UObject* component, U::UObject* save, QuestMap& quests)
     {
         auto* tracked = field<U::FStructProperty>(component, STR("TrackedQuest"));
         auto* handle = tracked ? tracked->GetStruct().Get() : nullptr;
@@ -43,15 +43,28 @@
         const auto score = threshold->GetPropertyValueInContainer(component);
         if (!std::isfinite(range) || !std::isfinite(score) || range <= 0 || range > 100000 || score <= 0 || score > 1)
             return {};
-        auto* table = stock_table(quests);
         const auto* value = tracked->ContainerPtrToValuePtr<void>(component);
-        if (!table || source->GetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value)) != table) return {};
+        auto* configured = source->GetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(value));
+        auto* table = live(configured) ? U::Cast<U::UDataTable>(configured) : nullptr;
+        if (!table || table->GetRowStruct().Get() != quests.type) return {};
         const auto key = name->GetPropertyValueInContainer(value);
-        auto id = wire_id(key);
-        const auto* recipe = id.empty() ? nullptr : table->FindRowUnchecked(key);
+        auto reference = wire_id(key);
+        const auto* recipe = reference.empty() ? nullptr : table->FindRowUnchecked(key);
         auto* row = recipe ? quests.entries.find_value(quests.entries.data(save), key) : nullptr;
         if (!row || kind->GetPropertyValueInContainer(recipe) != 2 ||
             !quests.track->GetPropertyValueInContainer(recipe).IsNone()) return {};
+        auto* stock = stock_table(quests);
+        if (table != stock)
+        {
+            const auto path = RC::to_utf8_string(table->GetPathName());
+            // The campaign stores one active row per quest name. Require the
+            // authored definition to match that row before relaying its progress.
+            if (!valid_table_path(path) || (stock && stock->FindRowUnchecked(key)) ||
+                !quests.track->GetPropertyValueInContainer(row).IsNone() ||
+                !quests.bind_display() || !quests.same_display(recipe, row)) return {};
+            reference += '#';
+            reference += path;
+        }
         const U::FScriptArrayHelper items(objectives, objectives->ContainerPtrToValuePtr<void>(recipe));
         if (items.Num() != 0) return {};
         const auto step = quests.step->GetPropertyValueInContainer(row);
@@ -61,15 +74,25 @@
         if (step < 1 || step >= final || amount < 1 || amount > final - step ||
             final != quests.final->GetPropertyValueInContainer(recipe) || (wanted != -1 && step != wanted))
             return {};
-        return PhotoObjective{std::move(id), key, step, final, amount, once->GetPropertyValueInContainer(component), row};
+        return PhotoObjective{std::move(reference), key, step, final, amount, once->GetPropertyValueInContainer(component), row};
+    }
+
+    bool exact_shutter(U::UFunction* function)
+    {
+        static const U::FName shutter(STR("TakePhoto"), U::FNAME_Add);
+        return function && function->GetFName() == shutter && function == find<U::UFunction>(photo_fn);
     }
 
     U::AActor* stock_photo_actor(U::UObject* component, U::UWorld* world)
     {
-        if (!exact(component, photo_class)) return nullptr;
+        auto* type = find<U::UClass>(photo_class);
+        if (!live(component) || !type || !component->IsA(type) ||
+            !exact_shutter(component->GetClassPrivate()->GetFunctionByNameInChain(U::FName{STR("TakePhoto")})))
+            return nullptr;
         auto* actor = U::Cast<U::AActor>(reflected::owner(component));
         auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-        return live(actor) && actor->HasAnyFlags(U::RF_WasLoaded) && actor->GetWorld() == world &&
+        return live(actor) && actor->HasAnyFlags(U::RF_WasLoaded) &&
+            silverfish::native_zone::visible_actor_level(actor, world) &&
             destroying && !destroying->GetPropertyValueInContainer(actor) &&
             component->GetOuterPrivate() == actor ? actor : nullptr;
     }
@@ -195,7 +218,7 @@
 
     struct PhotoReceipt
     {
-        std::string operation, actor, component, quest;
+        std::string operation, actor, component, reference;
     };
 
     struct PhotoHost
@@ -223,15 +246,16 @@
         return valid_id(name) && name.find('.') == name.npos;
     }
 
+    bool valid_photo_reference(std::string_view reference)
+    {
+        const auto source = reference.find('#');
+        return valid_id(reference.substr(0, source)) &&
+            (source == reference.npos || valid_table_path(reference.substr(source + 1)));
+    }
+
     std::array<photo_hook::GlobalCallbackId, 6> photo_hooks{
         photo_hook::ERROR_ID, photo_hook::ERROR_ID, photo_hook::ERROR_ID,
         photo_hook::ERROR_ID, photo_hook::ERROR_ID, photo_hook::ERROR_ID};
-
-    bool exact_shutter(U::UFunction* function)
-    {
-        static const U::FName shutter(STR("TakePhoto"), U::FNAME_Add);
-        return function && function->GetFName() == shutter && function == find<U::UFunction>(photo_fn);
-    }
 
     struct PhotoMarker
     {
@@ -297,11 +321,11 @@
         if (!save || (guest && save != photo_guest.save.Get()) || !quests.bind(save)) return false;
         const auto objective = photo_objective(component, save, quests);
         if (!objective) return false;
-        if (objective->id == "Photo_BrnzQuarry") repair_quarry_photo(world, component, actor);
+        if (objective->reference == "Photo_BrnzQuarry") repair_quarry_photo(world, component, actor);
         auto path = RC::to_utf8_string(actor->GetPathName());
         auto name = RC::to_utf8_string(component->GetName());
         if (path.size() > 384 || !photo_component_name(name)) return false;
-        auto body = std::format("{}|{}|{}", path, name, objective->id);
+        auto body = std::format("{}|{}|{}", path, name, objective->reference);
         if (!guest && objective->once && PhotoMarker{save, body}.spent()) return true;
         capture = PhotoCapture{component, channel, objective->key, objective->step + objective->increment,
             objective->final, objective->once, std::move(body)};

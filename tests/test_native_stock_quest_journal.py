@@ -348,6 +348,28 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "unknown outcome"):
             journal.parse_photo_reply(wire((*reply[:-1], "accepted")), fields)
 
+    def test_photo_input_and_receipt_bind_the_authored_table(self):
+        actor, component, _ = PHOTO_SOURCE
+        quest = "MountedCameraQuest"
+        table = "/CustomCampaign/Quests/Photography.Photography"
+        reference = f"{quest}#{table}"
+        target = f"{actor}|{component}|{reference}"
+        fields = (journal.PHOTO, *PHOTO_SCOPE, "7")
+        self.assertEqual(journal.parse_photo_input(wire((*fields, target)).removesuffix("\n").encode("ascii")),
+                         journal.PhotoInput(PHOTO_SCOPE, 7, target))
+        for invalid in (f"{quest}#", f"{quest}#{table}#extra", f"{quest}#Photography.Photography",
+                        f"{quest}#{table}.Other", f"{quest}#/{'x' * 181}/Photo.Photo"):
+            with self.subTest(reference=invalid):
+                wrong = "\t".join((*fields, f"{actor}|{component}|{invalid}")).encode("ascii")
+                self.assertIsNone(journal.parse_photo_input(wrong))
+
+        command = (NONCE, journal.PHOTO, PHOTO_MAP, NEXT_VISIT, actor, component, reference, *PHOTO_BINDING)
+        reply = (journal.PHOTO + "-reply", "1", NONCE, *command[2:], "applied")
+        self.assertEqual(journal.parse_photo_reply(wire(reply), command), {journal.PHOTO_RESULT: "applied"})
+        for other in (quest, reference.replace(".Photography", ".OtherTable")):
+            with self.subTest(reference=other), self.assertRaisesRegex(RuntimeError, "match its request"):
+                journal.parse_photo_reply(wire((*reply[:7], other, *reply[8:])), command)
+
     def test_dialogue_input_and_receipt_bind_the_exact_quest_table_and_visit(self):
         activation = "CustomContact|/CustomCampaign/Quests/SharedQuests.SharedQuests|1"
         fields = (journal.DIALOGUE, *PHOTO_SCOPE, "7", activation)
