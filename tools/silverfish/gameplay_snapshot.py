@@ -21,6 +21,11 @@ try:
 except ImportError:
     _native_valid_patch = None
 
+try:
+    from _silverfish_snapshot_compare_v1 import roster_members as _native_roster_members
+except ImportError:
+    _native_roster_members = None
+
 
 BASE = "gameplay_base"
 REVISION = "gameplay_revision"
@@ -36,9 +41,12 @@ COMPACT_DELTAS = "gameplay_compact_deltas"
 COMPACT_DELTA_LEVEL = 3
 JOURNAL_ROW_UPDATES = "gameplay_journal_row_updates"
 JOURNAL_ROW_LEVEL = 4
+ROSTER_UPDATES = "gameplay_roster_updates"
+ROSTER_LEVEL = 5
 JOURNAL_ROW_CHANGES = "native_stock_quest_journal_rows"
 ROW_CHANGES = "rows"
 FIELD_CHANGES = "fields"
+ROSTER_CHANGES = "rosters"
 WORLD_SECTION = "host_world"
 _PLACEMENT_SECTION = "native_authored_quest_placements"
 _DROP_SECTION = "native_guest_stack_drops"
@@ -64,6 +72,14 @@ _FIELD_PATHS = {
     _SCENE_FIELD: (WORLD_SECTION, _SCENE_FIELD),
     JOURNAL_ROW_CHANGES: (WORLD_SECTION, _JOURNAL_FIELD),
 }
+_ROSTER_SECTIONS = {
+    "native_destructible_roster": None,
+    "native_resident_electrodes": "last",
+    "native_mobile_canisters": "first",
+    "native_acid_pools": "first",
+}
+_MAX_ROSTER_ROWS = 512
+_MAX_ROSTER_ROW_LENGTH = 384
 
 
 def _revision(value: object) -> bool:
@@ -253,6 +269,71 @@ def _apply_fields(gameplay: dict, fields: dict) -> None:
         gameplay[section] = updated if field is None else {**previous, field: updated}
 
 
+def _roster_members(rows, section):
+    split = _ROSTER_SECTIONS[section]
+    if _native_roster_members is not None:
+        return _native_roster_members(rows, None if split is None else split == "first")
+    if type(rows) is not list or len(rows) > _MAX_ROSTER_ROWS:
+        return None
+    members = {}
+    previous = ""
+    for row in rows:
+        if type(row) is not str or not 0 < len(row) <= _MAX_ROSTER_ROW_LENGTH:
+            return None
+        if split == "first":
+            identity, separator, mode = row.partition(":")
+        elif split == "last":
+            identity, separator, mode = row.rpartition(":")
+        else:
+            identity, separator, mode = row, ":", row
+        if not separator or not mode or identity <= previous:
+            return None
+        previous = identity
+        members[identity] = row
+    return members
+
+
+def _extract_rosters(old, changed, scope):
+    patches = {}
+    for section in sorted(changed.keys() & old.keys() & _ROSTER_SECTIONS.keys()):
+        before, after = old[section], changed[section]
+        if (not isinstance(before, dict) or not isinstance(after, dict)
+                or before.keys() != after.keys() or after.keys() != {"map", "epoch", "actors"}
+                or (before["epoch"], before["map"]) != scope[:2]
+                or (after["epoch"], after["map"]) != scope[:2]
+                or not isinstance(after["actors"], list) or len(after["actors"]) < 8):
+            continue
+        previous, current = _roster_members(before["actors"], section), _roster_members(after["actors"], section)
+        if previous is None or current is None:
+            continue
+        updates, removed = _difference(previous, current)
+        if 0 < len(updates) + len(removed) <= len(current) // 2:
+            patches[section] = {"changed": list(updates.values()), "removed": removed}
+            del changed[section]
+    return patches
+
+
+def _restore_rosters(base, patches, scope):
+    restored = {}
+    for section, patch in patches.items():
+        previous = base[section]
+        if (not isinstance(previous, dict) or previous.keys() != {"map", "epoch", "actors"}
+                or (previous["epoch"], previous["map"]) != scope[:2]
+                or not isinstance(patch, dict) or patch.keys() != {"changed", "removed"}):
+            return None
+        before = _roster_members(previous["actors"], section)
+        changed = _roster_members(patch["changed"], section)
+        removed = patch["removed"]
+        if (before is None or changed is None or type(removed) is not list or len(removed) > _MAX_ROSTER_ROWS
+                or not _valid_patch(before, changed, removed)):
+            return None
+        updated = _apply(before, changed, removed)
+        if len(updated) > _MAX_ROSTER_ROWS:
+            return None
+        restored[section] = {**previous, "actors": [updated[key] for key in sorted(updated)]}
+    return restored
+
+
 @dataclass(frozen=True)
 class _Snapshot:
     revision: str
@@ -270,7 +351,8 @@ class HostSnapshots:
                row_updates=False, world_updates=False, placement_updates=False, drop_updates=False,
                field_updates=False) -> dict:
         valid_base = base == "" or _revision(base)
-        journal_updates = valid_base and type(field_updates) is int and field_updates == JOURNAL_ROW_LEVEL
+        roster_updates = valid_base and type(field_updates) is int and field_updates == ROSTER_LEVEL
+        journal_updates = roster_updates or valid_base and type(field_updates) is int and field_updates == JOURNAL_ROW_LEVEL
         compact = journal_updates or valid_base and type(field_updates) is int and field_updates == COMPACT_DELTA_LEVEL
         if not compact:
             reply.update(dict.fromkeys(_DELTA_CAPABILITIES, True))
@@ -312,18 +394,23 @@ class HostSnapshots:
             fields = {}
             if row_updates and world_updates and (field_updates is True or scene_updates):
                 fields = _extract_fields(old, changed, rows, scene_updates=scene_updates, journal_updates=journal_updates)
-            if rows or fields or len(changed) + len(removed) < len(current):
+            rosters = _extract_rosters(old, changed, scope) if roster_updates else {}
+            if rows or fields or rosters or len(changed) + len(removed) < len(current):
                 cached = _apply(old, _copy_frame(changed) if changed else changed, removed)
                 if rows:
                     _apply_rows(cached, _copy_frame(rows))
                 if fields:
                     _apply_fields(cached, _copy_frame(fields))
+                if rosters:
+                    cached.update(_copy_frame({section: current[section] for section in rosters}))
                 reply[BASE] = previous.revision
                 reply[DELTA] = {"changed": changed, "removed": removed}
                 if rows:
                     reply[DELTA][ROW_CHANGES] = rows
                 if fields:
                     reply[DELTA][FIELD_CHANGES] = fields
+                if rosters:
+                    reply[DELTA][ROSTER_CHANGES] = rosters
                 del reply["gameplay"]
         if "gameplay" in reply:
             # Extended field support is anchored to a full baseline. The legacy
@@ -333,6 +420,7 @@ class HostSnapshots:
             reply[SCENE_FIELD_UPDATES] = True
             reply[COMPACT_DELTAS] = True
             reply[JOURNAL_ROW_UPDATES] = True
+            reply[ROSTER_UPDATES] = True
         # Adjacent revisions share a random prefix so compressed deltas can
         # reuse the base token's bytes without changing the wire format.
         if self._revision_serial == 0xFFFFFFFF:
@@ -365,6 +453,7 @@ class ClientSnapshots:
         self.scene_field_updates = False
         self.compact_deltas = False
         self.journal_row_updates = False
+        self.roster_updates = False
 
     def _read_capabilities(self, reply, *, delta=False):
         if delta and self.compact_deltas and not any(key in reply for key in _DELTA_CAPABILITIES):
@@ -383,6 +472,7 @@ class ClientSnapshots:
             and reply.get(COMPACT_DELTAS) is True
         )
         self.journal_row_updates = self.compact_deltas and reply.get(JOURNAL_ROW_UPDATES) is True
+        self.roster_updates = self.journal_row_updates and reply.get(ROSTER_UPDATES) is True
 
     def _delta(self, reply, scope, revision):
         previous = self._confirmed
@@ -393,7 +483,9 @@ class ClientSnapshots:
         base = previous.gameplay
         changed, removed, sections = patch.get("changed"), patch.get("removed"), patch.get(ROW_CHANGES, {})
         fields = patch.get(FIELD_CHANGES, {})
-        if not _valid_patch(base, changed, removed) or not isinstance(sections, dict) or not isinstance(fields, dict):
+        rosters = patch.get(ROSTER_CHANGES, {})
+        if (not _valid_patch(base, changed, removed) or not isinstance(sections, dict)
+                or not isinstance(fields, dict) or not isinstance(rosters, dict)):
             return None
         if sections and (not self.row_updates or not sections.keys() <= _TABLES.keys() & base.keys()
                          or WORLD_SECTION in sections and not self.world_updates
@@ -428,11 +520,18 @@ class ClientSnapshots:
                         or not _valid_patch(table, metadata.get("changed"), metadata.get("removed"))
                         or "rows" in metadata["changed"] or "rows" in metadata["removed"]):
                     return None
-        if not changed and not removed and not sections and not fields:
+        restored = {}
+        if rosters:
+            if (not self.roster_updates or not rosters.keys() <= _ROSTER_SECTIONS.keys() & base.keys()
+                    or rosters.keys() & (changed.keys() | set(removed))
+                    or (restored := _restore_rosters(base, rosters, scope)) is None):
+                return None
+        if not changed and not removed and not sections and not fields and not restored:
             return base
         gameplay = _apply(base, changed, removed)
         _apply_rows(gameplay, sections)
         _apply_fields(gameplay, fields)
+        gameplay.update(restored)
         return gameplay
 
     def read(self, reply: dict) -> dict:

@@ -44,6 +44,7 @@ from .udp_socket import ignore_peer_resets
 from .gameplay_snapshot import FIELD_CHANGES as GAMEPLAY_FIELD_CHANGES
 from .gameplay_snapshot import JOURNAL_ROW_CHANGES as GAMEPLAY_JOURNAL_ROWS
 from .gameplay_snapshot import REVISION as GAMEPLAY_REVISION
+from .gameplay_snapshot import ROSTER_CHANGES as GAMEPLAY_ROSTERS
 from .gameplay_snapshot import ROW_CHANGES as GAMEPLAY_ROW_CHANGES
 from .gameplay_snapshot import WORLD_SECTION as GAMEPLAY_WORLD
 from .udp_ownership import verify_loopback_socket
@@ -670,6 +671,9 @@ class _TransportStatistics:
     snapshot_journal_deltas_encoded: int = 0
     snapshot_journal_deltas_decoded: int = 0
     snapshot_journal_delta_encoded_bytes: int = 0
+    snapshot_roster_deltas_encoded: int = 0
+    snapshot_roster_deltas_decoded: int = 0
+    snapshot_roster_delta_encoded_bytes: int = 0
     snapshot_rows_changed: int = 0
     snapshot_plaintext_bytes: int = 0
     snapshot_encoded_bytes: int = 0
@@ -724,6 +728,7 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
     delta = result.get(GAMEPLAY_DELTA) if snapshot else None
     rows = delta.get(GAMEPLAY_ROW_CHANGES) if isinstance(delta, dict) else None
     fields = delta.get(GAMEPLAY_FIELD_CHANGES) if isinstance(delta, dict) else None
+    rosters = delta.get(GAMEPLAY_ROSTERS) if isinstance(delta, dict) else None
     # Small deltas repeat world keys, paths and revision IDs across changed sections.
     # Keep the existing codec and use compression only when the result is smaller.
     minimum = _COMPRESS_DELTA_MINIMUM if isinstance(delta, dict) else _COMPRESS_SNAPSHOT_MINIMUM
@@ -759,6 +764,9 @@ def _encode_response(result: Action, *, snapshot: bool, snapshot_limit: int = _M
         if isinstance(fields, dict) and GAMEPLAY_JOURNAL_ROWS in fields:
             stats.snapshot_journal_deltas_encoded += 1
             stats.snapshot_journal_delta_encoded_bytes += len(frame)
+        if rosters:
+            stats.snapshot_roster_deltas_encoded += 1
+            stats.snapshot_roster_delta_encoded_bytes += len(frame)
         stats.snapshot_responses_compressed += len(frame) < plaintext_size
         stats.snapshot_plaintext_bytes += plaintext_size
         stats.snapshot_encoded_bytes += len(frame)
@@ -2410,6 +2418,8 @@ class _ClientProtocol(_LinkProtocol):
                     fields = delta.get(GAMEPLAY_FIELD_CHANGES) if isinstance(delta, dict) else None
                     if isinstance(fields, dict) and GAMEPLAY_JOURNAL_ROWS in fields:
                         self._stats.snapshot_journal_deltas_decoded += 1
+                    if isinstance(delta, dict) and delta.get(GAMEPLAY_ROSTERS):
+                        self._stats.snapshot_roster_deltas_decoded += 1
                     self._stats.snapshot_decode_total_ns += elapsed
                     self._stats.snapshot_decode_max_ns = max(self._stats.snapshot_decode_max_ns, elapsed)
                 action.response.set_result(result)

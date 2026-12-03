@@ -5,6 +5,7 @@
 #include <bit>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 namespace silverfish::snapshot_compare
 {
@@ -23,6 +24,9 @@ namespace silverfish::snapshot_compare
         decltype(&PySet_New) set_new{};
         decltype(&PySet_Size) set_size{};
         decltype(&PyTuple_New) tuple_new{};
+        decltype(&PyUnicode_GetLength) text_length{};
+        decltype(&PyUnicode_FindChar) text_find{};
+        decltype(&PyUnicode_Substring) text_substring{};
         decltype(&PyObject_RichCompareBool) equal{};
         decltype(&Py_GetConstant) constant{};
         decltype(&Py_GetConstantBorrowed) borrowed_constant{};
@@ -54,6 +58,8 @@ namespace silverfish::snapshot_compare
             load(api.list_append, "PyList_Append") && load(api.list_sort, "PyList_Sort") &&
             load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
+            load(api.text_length, "PyUnicode_GetLength") && load(api.text_find, "PyUnicode_FindChar") &&
+            load(api.text_substring, "PyUnicode_Substring") &&
             load(api.equal, "PyObject_RichCompareBool") && load(api.constant, "Py_GetConstant") &&
             load(api.borrowed_constant, "Py_GetConstantBorrowed") &&
             load(api.bad_argument, "PyErr_BadArgument") && load(api.module_create, "PyModule_Create2") &&
@@ -309,6 +315,57 @@ namespace silverfish::snapshot_compare
         return result;
     }
 
+    inline PyObject* roster_members(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
+        if (count != 2 || (args[1] != none && Py_TYPE(args[1]) != api.boolean))
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        auto* rows = args[0];
+        // The wire limits also bound allocations when validating an incoming patch.
+        constexpr Py_ssize_t max_rows = 512, max_row_length = 384;
+        if (Py_TYPE(rows) != api.list || PyList_GET_SIZE(rows) > max_rows)
+            return api.constant(Py_CONSTANT_NONE);
+        const bool split = args[1] != none;
+        const int direction = args[1] == api.borrowed_constant(Py_CONSTANT_TRUE) ? 1 : -1;
+        Owned result(api.dict_new());
+        if (!result) return nullptr;
+        Owned previous;
+        for (Py_ssize_t index = 0; index < PyList_GET_SIZE(rows); ++index)
+        {
+            auto* row = PyList_GET_ITEM(rows, index);
+            if (Py_TYPE(row) != api.string) return api.constant(Py_CONSTANT_NONE);
+            const auto length = api.text_length(row);
+            if (length < 0) return nullptr;
+            if (!length || length > max_row_length) return api.constant(Py_CONSTANT_NONE);
+            Owned identity;
+            if (split)
+            {
+                const auto colon = api.text_find(row, ':', 0, length, direction);
+                if (colon < -1) return nullptr;
+                if (colon <= 0 || colon == length - 1) return api.constant(Py_CONSTANT_NONE);
+                identity.reset(api.text_substring(row, 0, colon));
+                if (!identity) return nullptr;
+            }
+            else
+            {
+                api.retain(row);
+                identity.reset(row);
+            }
+            if (previous)
+            {
+                const int ordered = api.equal(previous.get(), identity.get(), Py_LT);
+                if (ordered < 0) return nullptr;
+                if (!ordered) return api.constant(Py_CONSTANT_NONE);
+            }
+            if (api.dict_set(result.get(), identity.get(), row) < 0) return nullptr;
+            previous = std::move(identity);
+        }
+        return result.release();
+    }
+
     inline PyObject* initialize() noexcept
     {
         static PyMethodDef methods[] = {
@@ -316,6 +373,7 @@ namespace silverfish::snapshot_compare
             {"copy_frame", &copy_frame, METH_O, nullptr},
             {"difference", std::bit_cast<PyCFunction>(&difference), METH_FASTCALL, nullptr},
             {"valid_patch", std::bit_cast<PyCFunction>(&valid_patch), METH_FASTCALL, nullptr},
+            {"roster_members", std::bit_cast<PyCFunction>(&roster_members), METH_FASTCALL, nullptr},
             {nullptr, nullptr, 0, nullptr},
         };
         static PyModuleDef module = {

@@ -7,6 +7,32 @@ from tools.silverfish import gameplay_snapshot as snapshot
 
 @unittest.skipIf(snapshot._native_same_value is None, "requires the native snapshot comparison shim")
 class NativeSnapshotComparisonTests(unittest.TestCase):
+    @unittest.skipIf(snapshot._native_roster_members is None, "requires the native roster parser")
+    def test_roster_identities_keep_python_order_and_limits(self):
+        for section, rows in (
+            ("native_destructible_roster", ["Corpse_1", "Corpse_10"]),
+            ("native_destructible_roster", ["ö", "🚪"]),
+            ("native_destructible_roster", ["x" * 384]),
+            ("native_destructible_roster", ["x" * 385]),
+            ("native_destructible_roster", [f"actor{i:03d}" for i in range(513)]),
+            ("native_resident_electrodes", ["p/map:Level.Electrode_1:0", "p/map:Level.Electrode_10:1"]),
+            ("native_mobile_canisters", ["Canister_1:1", "Canister_10:2"]),
+            ("native_mobile_canisters", ["Canister_1:1", "Canister_1:2"]),
+            ("native_mobile_canisters", ["Canister_2:1", "Canister_1:2"]),
+            ("native_mobile_canisters", ["Canister_1:"]),
+            ("native_acid_pools", ["Pool_1:a:0,0,5", "Pool_10:f:4,1,0"]),
+            ("native_acid_pools", [None]),
+            ("native_acid_pools", ("Pool_1:a",)),
+            ("native_acid_pools", []),
+        ):
+            with self.subTest(section=section, rows=len(rows)):
+                actual = snapshot._roster_members(rows, section)
+                with patch.object(snapshot, "_native_roster_members", None):
+                    expected = snapshot._roster_members(rows, section)
+                self.assertEqual(actual, expected)
+                if actual is not None:
+                    self.assertEqual(list(actual.values()), rows)
+
     @unittest.skipIf(snapshot._native_valid_patch is None, "requires the native snapshot patch validator")
     def test_patch_validation_keeps_python_acceptance_and_fallback(self):
         class Text(str):

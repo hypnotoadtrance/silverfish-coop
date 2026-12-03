@@ -1056,7 +1056,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         world["native_scene"]["game_seconds"] = 9
         del world["native_weather_ambience"]
         await refresh()
-        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.JOURNAL_ROW_LEVEL)
+        self.assertEqual(requests[-1][gameplay_snapshot.FIELD_UPDATES], gameplay_snapshot.ROSTER_LEVEL)
         self.assertNotIn(gameplay_snapshot.ROW_UPDATES, requests[-1])
         self.assertNotIn(gameplay_snapshot.WORLD_UPDATES, requests[-1])
         patch = replies[-1][gameplay_snapshot.DELTA]
@@ -1337,7 +1337,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay["native_guest_health"]["health"] = 0
         client.next_snapshot = 0
         await client.refresh_gameplay(project=False)
-        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.JOURNAL_ROW_LEVEL)
+        self.assertEqual(requests[-1][snapshot.FIELD_UPDATES], snapshot.ROSTER_LEVEL)
         result = replies[-1]
         delta = result[snapshot.DELTA]
         self.assertEqual(delta[snapshot.FIELD_CHANGES], {
@@ -1496,6 +1496,71 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         contaminated[snapshot.DELTA][snapshot.FIELD_CHANGES][field]["journal"]["changed"]["rows"] = {}
         with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
             invalid.read(contaminated)
+
+    def test_sparse_actor_rosters_recover_lost_updates_and_preserve_scoped_order(self):
+        snapshot = gameplay_snapshot
+        area = OBSERVATORY
+        visit = "a" * 32
+        sections = {
+            "native_destructible_roster": [f"WoodBarricade_BP_C_{i:03d}" for i in range(120)],
+            "native_resident_electrodes": [f"p{area}.Observitory_P:PersistentLevel.Electrode_BP_C_{i}:0"
+                                           for i in sorted(range(90), key=str)],
+            "native_mobile_canisters": [f"Anomaly_Canister_BP_C_{i}:0" for i in sorted(range(90), key=str)],
+            "native_acid_pools": [f"AcidPool_BP_C_{i}:a" for i in sorted(range(48), key=str)],
+        }
+        gameplay = {"players": {}, **{name: {"map": area, "epoch": visit, "actors": rows}
+                                      for name, rows in sections.items()}}
+        host = snapshot.HostSnapshots()
+        reader, old = snapshot.ClientSnapshots(), snapshot.ClientSnapshots()
+
+        def exchange(peer, base, capability):
+            reply = host.encode(peer, peer, base, {"ok": True, "zone_epoch": visit, "zone": area, "viewer_role": "guest",
+                                                   "travel_in_progress": False, "gameplay": gameplay.copy()},
+                                field_updates=capability)
+            wire = service.link._encode_response(reply, snapshot=True)
+            return service.link._decode_response(wire)["result"], len(wire)
+
+        first, _ = exchange("guest", "", False)
+        reader.read(first)
+        older_full, _ = exchange("older", "", False)
+        del older_full[snapshot.ROSTER_UPDATES]
+        old.read(older_full)
+        self.assertTrue(reader.roster_updates)
+        self.assertFalse(old.roster_updates)
+        sections["native_destructible_roster"].pop(3)
+        lost, _ = exchange("guest", reader.base, snapshot.ROSTER_LEVEL)
+        for name, rows in sections.items():
+            if name != "native_destructible_roster":
+                rows[7] = rows[7][:-1] + ("f" if name == "native_acid_pools" else "1")
+        sections["native_destructible_roster"].append("WoodBarricade_BP_C_240")
+        reply, size = exchange("guest", reader.base, snapshot.ROSTER_LEVEL)
+        legacy, legacy_size = exchange("older", old.base, snapshot.JOURNAL_ROW_LEVEL)
+        self.assertEqual(lost[snapshot.BASE], reply[snapshot.BASE])
+        self.assertEqual(set(reply[snapshot.DELTA][snapshot.ROSTER_CHANGES]), sections.keys())
+        self.assertNotIn(snapshot.ROSTER_CHANGES, legacy[snapshot.DELTA])
+        displayed = reader.read(reply)
+        self.assertEqual(displayed, gameplay)
+        self.assertEqual(old.read(legacy), gameplay)
+        self.assertLess(size, legacy_size)
+        # A display-side edit leaves the baseline for the next reply intact.
+        displayed["native_acid_pools"]["actors"].clear()
+        after_edit, _ = exchange("guest", reader.base, snapshot.ROSTER_LEVEL)
+        self.assertEqual(reader.read(after_edit), gameplay)
+
+        bad = snapshot.ClientSnapshots()
+        bad.read(first)
+        corrupted = deepcopy(reply)
+        section = "native_mobile_canisters"
+        corrupted[snapshot.DELTA][snapshot.ROSTER_CHANGES][section]["removed"] = ["wrong_actor"]
+        with self.assertRaisesRegex(RuntimeError, "no matching baseline"):
+            bad.read(corrupted)
+        self.assertIsNone(bad.base)
+        visit = "b" * 32
+        for name in sections:
+            gameplay[name]["epoch"] = visit
+        changed_visit, _ = exchange("guest", reader.base, snapshot.ROSTER_LEVEL)
+        self.assertNotIn(snapshot.DELTA, changed_visit)
+        self.assertEqual(reader.read(changed_visit), gameplay)
 
     def test_snapshot_rejects_actor_row_changes_that_overlap_a_section_replacement(self):
         section = native_loot.STATE_KEY
