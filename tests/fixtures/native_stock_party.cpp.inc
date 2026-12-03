@@ -25,6 +25,8 @@ namespace
     constexpr std::string_view stock_party_map = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
     constexpr std::string_view stock_party_crossroads = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P";
     constexpr std::string_view stock_party_dock = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P";
+    constexpr std::string_view stock_party_cistern = "/Game/Classes/Maps/Maps_Dungeons/Cistern_P";
+    constexpr std::string_view stock_party_lab = "/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P";
     constexpr std::string_view stock_party_observatory_bed = "SavePoint_BP_C_3-Observitory_P-";
     constexpr std::string_view stock_party_streamed_bed = "/Game/Classes/Maps/Maps_SafeZones/"
         "CoopRestSublevel.Shop_ScavBar_P:PersistentLevel.SavePoint_BP_C_1";
@@ -33,7 +35,8 @@ namespace
 
     bool stock_party_fixture_enabled()
     {
-        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF");
+        return zone_fixture_enabled() && (enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"));
     }
 
     bool stock_party_wipe_travel_fixture_enabled()
@@ -1008,7 +1011,12 @@ namespace
             (request.action == 101 || request.action == 102 || (request.action >= 104 && request.action <= 108));
         const bool dock_recovery = area == stock_party_dock && (posture || revive) &&
             enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
-        if (!stock_party_fixture_enabled() || (area != stock_party_map && !travel && !fall && !dock_recovery) ||
+        const bool scripted_recovery = (area == stock_party_cistern || area == stock_party_lab) &&
+            request.action >= 101 && request.action <= 103 &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF");
+        const bool party_proof = enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") &&
+            (area == stock_party_map || travel || fall || dock_recovery);
+        if (!stock_party_fixture_enabled() || (!party_proof && !scripted_recovery) ||
             !exact(local, stock_party_pawn) || !stock_actor(local, world, host ? 3 : 2) ||
             !exact(canonical, stock_party_save) || object_field(local, STR("Save")) != canonical)
             return "stock_party_fixture_scope_unavailable";
@@ -1110,6 +1118,8 @@ namespace
 
         if (request.action == 101 && host && pawn == local)
         {
+            if (scripted_recovery && party_fixture::downed(world, local))
+                return "stock-party-host-already-downed";
             const auto roster = session::observe_host_roster(world, area, controller, local);
             auto* health = field<U::FDoubleProperty>(canonical, STR("PlayerHealth"));
             if (!roster.roster || !health || ObjectArray(controller, STR("MenuStack")).size() != 0)
@@ -1199,10 +1209,13 @@ namespace
 
         if (regroup)
         {
-            if (party_fixture::downed(world, local) || !party_fixture::downed(world, pawn))
-                return "stock_party_regroup_requires_standing_host_and_downed_guest";
+            const bool host_downed = party_fixture::downed(world, local);
+            const bool guest_downed = party_fixture::downed(world, pawn);
+            if (scripted_recovery ? !host_downed || guest_downed : host_downed || !guest_downed)
+                return "stock_party_regroup_wrong_casualty";
             const auto distance = stock_party_distance(local, pawn);
-            if (dock_recovery && distance >= 65. && distance <= 225.)
+            if (distance >= 65. && ((dock_recovery && distance <= 225.) ||
+                                    (scripted_recovery && distance <= 185.)))
                 return "stock-party-regrouped\t" + name;
             const auto origin = pawn->K2_GetActorLocation();
             const auto facing = pawn->K2_GetActorRotation();

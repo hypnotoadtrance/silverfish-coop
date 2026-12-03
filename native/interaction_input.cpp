@@ -4205,9 +4205,17 @@ namespace
 namespace silverfish::native_interaction_input
 {
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+    static bool resident_revive_fixture_enabled()
+    {
+        return env_flag("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+            ((resident.map == "/Game/Classes/Maps/Maps_Dungeons/Cistern_P" ||
+              resident.map == "/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P") &&
+             env_flag("SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"));
+    }
+
     std::string_view probe_resident_revive_fixture(Unreal::UObject* pawn, Unreal::UObject* target)
     {
-        if (!available() || !env_flag("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+        if (!available() || !resident_revive_fixture_enabled() ||
             !pawn || pawn != resident.binding.pawn.Get() || !live_scope(resident.binding)) return "scope-unavailable";
         std::string_view reason;
         auto* match = resident_revive_peer(pawn, nullptr, &reason);
@@ -4217,7 +4225,7 @@ namespace silverfish::native_interaction_input
     bool inject_resident_revive_fixture(Unreal::UObject* pawn, bool pressed)
     {
         const auto& binding = resident.binding;
-        if (!available() || !env_flag("SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF") ||
+        if (!available() || !resident_revive_fixture_enabled() ||
             !env_flag("SILVERFISH_COOP_TITLE_FIXTURES") ||
             !pawn || pawn != binding.pawn.Get() || !live_scope(binding)) return false;
         auto* subsystem = lean_player_subsystem(binding);

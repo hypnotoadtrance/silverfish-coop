@@ -6020,6 +6020,54 @@ async def prove_guest_stock_mine(shared, fixture, client, identity):
     })
 
 
+async def prove_guest_scripted_revive(shared, fixture, client, identity, *, case="cistern"):
+    from ._native_stock_party_proof_fixture import _await_marker, _host_casualty_player, _read, _revive_hold
+
+    await _read(shared, f"b-stock-{case}-downed", identity, timeout=24)
+    player, = await wait_for(lambda: _host_casualty_player(client), "the downed host's replicated player ID")
+    target = f"player|{player}"
+    await _await_marker(fixture, target, True)
+    await _revive_hold(fixture, 103, target)
+    recovered = await _read(shared, f"b-stock-{case}-revived", identity)
+    await _await_marker(fixture, target, False)
+    runtime.write_json(shared / f"a-stock-{case}-revived.json", {
+        **identity, "verified": True, "operation_id": recovered["revive"]["operation_id"],
+    })
+
+
+async def prove_host_scripted_revive(shared, fixture, engine, host, identity, pawn, checkpoint, since, *, case="cistern"):
+    from ._native_stock_party_proof_fixture import _action, _await_posture, _down, _posture, _read, _ready_for_party_trial
+
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    local = await _posture(fixture, "local")
+    if case == "cistern":
+        hit, = await _action(fixture, 101, "local")
+        assert hit in ("stock-party-host-fatal", "stock-party-host-already-downed"), (local, hit)
+    else:
+        hit = "stock-party-host-already-downed"
+
+    def casualty(effect, start):
+        return next((row for row in reversed(worker_events(host.control, since=start)) if
+                     (row.get("event"), row.get("effect"), row.get("target")) == ("gameplay_action", effect, "host")), None)
+
+    downed = await wait_for(lambda: casualty("downed", since), "the host casualty during scripted travel")
+    assert downed["health"] == 0, downed
+    await _await_posture(fixture, "local", lambda row: _down(row, local))
+    regrouped = await _action(fixture, 103, f"regroup|{pawn}")
+    assert regrouped == ["stock-party-regrouped", pawn], regrouped
+    runtime.write_json(shared / f"b-stock-{case}-downed.json", {**identity, "casualty": downed})
+    revive = await wait_for(lambda: casualty("revive", downed["time_unix"]), "the guest's stock revive", timeout=20)
+    assert revive["health"] > 0
+    standing = await _await_posture(fixture, "local", lambda row: _ready_for_party_trial(row, local["name"]))
+    runtime.write_json(shared / f"b-stock-{case}-revived.json", {
+        **identity, "verified": True, "native_hit": hit, "standing": standing, "revive": revive,
+    })
+    confirmed = await _read(shared, f"a-stock-{case}-revived", identity)
+    assert confirmed["verified"] is True and confirmed["operation_id"] == revive["operation_id"], confirmed
+    assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+
+
 async def scripted_stock_guest(shared, fixture, client, identity, name, role_frame):
     def matches(row):
         return (row.get("session"), row.get("character")) == (identity["session"], identity["character"])
@@ -6032,7 +6080,22 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
         target = None
         phase = "host_arrival"
         try:
-            host = await message(shared / f"b-stock-scripted-{index}.json", matches, timeout=55)
+            arrival = shared / f"b-stock-scripted-{index}.json"
+            if source in (LAB_E206, CISTERN):
+                case = f"scripted-{index}-revive"
+                request = shared / f"b-stock-{case}-downed.json"
+
+                def pending():
+                    for path in (arrival, request):
+                        if path.is_file() and (row := runtime.read_json(path)) and matches(row):
+                            return path, row
+                    return None
+
+                signal, row = await wait_for(pending, f"the host arrival or revive request for {kind}", timeout=55)
+                if signal == request:
+                    assert quick_slot_match(identity, row), row
+                    await prove_guest_scripted_revive(shared, fixture, client, identity, case=case)
+            host = await message(arrival, matches, timeout=55)
             assert (host["kind"], host["map"], host["source"]) == (kind, destination, source), host
             assert (host["visit"] == identity["visit"]) == (source == destination), host
             target = _scripted_location(host)
@@ -6092,6 +6155,11 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             await crates.run_optional(shared, identity, "a", crates.guest(
                 shared, fixture, client, identity, crate=crates.LAB_CABINET, name="lab-cabinet"),
                 name="lab-cabinet", area=LAB_E206)
+        if source == LAB_E206 and destination == CISTERN:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_scripted_revive(shared, fixture, client, identity),
+                               name="cistern-revive", area=CISTERN, timeout=44)
         if destination == LAKE:
             from ._native_stock_door_live_fixture import run_optional
 
@@ -6103,17 +6171,24 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
 async def scripted_stock_host(shared, fixture, engine, host, identity, guest, character, checkpoint, bound):
     async def stock(action, argument, expected):
         reply = b""
-        try:
-            async with asyncio.timeout(12):
-                while True:
-                    reply = await fixture.action(action, argument)
-                    if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting",
-                                     b"stock_drop_waiting_inventory_view", b"stock_drop_waiting_inventory_input"):
-                        assert reply == expected, (action, argument, reply)
-                        return
-                    await asyncio.sleep(.08)
-        except TimeoutError as error:
-            raise TimeoutError(f"Stock travel action {action} in {host.last_game.get('map')} returned {reply!r}") from error
+        while True:
+            try:
+                async with asyncio.timeout(12):
+                    while not host.party["players"]["host"]["downed"]:
+                        reply = await fixture.action(action, argument)
+                        if reply not in (b"zone_fixture_pause_lease_unavailable", b"stock_scripted_fixture_card_waiting",
+                                         b"stock_scripted_fixture_inventory_waiting",
+                                         b"stock_drop_waiting_inventory_view", b"stock_drop_waiting_inventory_input"):
+                            assert reply == expected, (action, argument, reply)
+                            return
+                        await asyncio.sleep(.08)
+            except TimeoutError as error:
+                raise TimeoutError(f"Stock travel action {action} in {host.last_game.get('map')} returned {reply!r}") from error
+            case = f"scripted-{index}-revive"
+            if source not in (LAB_E206, CISTERN) or (shared / f"b-stock-{case}-downed.json").exists():
+                raise AssertionError(f"The host was downed in {source} before stock travel action {action}")
+            await prove_host_scripted_revive(
+                shared, fixture, engine, host, guest, bound(), checkpoint, arrival_started, case=case)
 
     events = []
     streamed_rest_path = shared / "b-stock-streamed-rest-proof.json"
@@ -6128,6 +6203,7 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
         assert staged.startswith(b"stock-scripted-regroup\t"), staged
         await wait_for(lambda: host.travel_refusal(OBSERVATORY, roles, staying=True) is None,
                        "the exact party to regroup after the Observatory combat checks", timeout=12)
+    arrival_started = time.time()
     for index, (kind, destination) in enumerate(SCRIPTED_LEGS, 1):
         before = host.last_game
         started = time.time()
@@ -6256,12 +6332,19 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
                        (identity["session"], step["visit"], destination, "hosting", identity["scope"], pawn),
                        "the exact host guest binding after the scripted arrival", timeout=6)
         events.append(step)
+        arrival_started = started
         if destination == LAB_E206 and source != destination and os.environ.get(STOCK_CRATE_FLAG) == "1":
             from . import _native_stock_crate_live_fixture as crates
 
             await crates.run_optional(shared, guest, "b", crates.host(
                 shared, fixture, engine, host, guest, character, pawn, checkpoint, crate=crates.LAB_CABINET,
                 name="lab-cabinet"), name="lab-cabinet", area=LAB_E206)
+        if source == LAB_E206 and destination == CISTERN:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_scripted_revive(
+                shared, fixture, engine, host, guest, pawn, checkpoint, started),
+                name="cistern-revive", area=CISTERN, timeout=44)
         if destination == LAKE:
             from ._native_stock_door_live_fixture import run_optional
 

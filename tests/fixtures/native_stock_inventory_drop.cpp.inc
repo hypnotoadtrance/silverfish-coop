@@ -564,7 +564,7 @@ namespace
             silverfish::stock_door_fixture::press_stock_inventory_tab(pawn) != "stock_inventory_tab_invoked")
             return "stock_scripted_fixture_menu_unavailable";
         MerchantMenu menu;
-        if (!stock_drop_menu(seat, menu)) return "stock_scripted_fixture_card_waiting";
+        if (!stock_drop_menu(seat, menu)) return "stock_scripted_fixture_inventory_waiting";
         auto* card = stock_drop_card(menu, menu.backpack, items, *guid, type, units > 1 ? units : -1);
         if (!card) return "stock_scripted_fixture_card_waiting";
         return stock_drop_context(menu, card, STR("ActionUse")) ? "stock-scripted-travel-use-pressed"
