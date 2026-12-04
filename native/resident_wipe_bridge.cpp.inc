@@ -499,7 +499,10 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     {
         if (verb == "arrive" || verb == "resume-arrival" || verb == "place")
             return arrive_resident_wipe(target, wipe, owner, verb, argument, session);
-        const bool binding_start = verb == "capture" || verb == "inspect";
+        const bool rebind = verb == "rebind";
+        if (rebind && (target.seat != party_view::Seat::host_guest || argument != "-"))
+            return wipe_error("native_wipe_rebind_owner_unavailable");
+        const bool binding_start = verb == "capture" || verb == "inspect" || rebind;
         if (resident_wipe && !resident_wipe->matches(target, wipe))
         {
             if (resident_wipe->world.Get() == target.world && resident_wipe->scope == target.scope &&
@@ -544,6 +547,25 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             }
             return {"applied", "-", {}};
         }
+        if (rebind)
+        {
+            auto& draft = *resident_wipe;
+            if (draft.inventory_committed || std::ranges::any_of(draft.seats,
+                [](const auto& member) { return bool(member.plan); }))
+                return wipe_error("native_wipe_roster_locked");
+            const auto visit = unsigned_field(target.visit);
+            if (!visit || *visit <= 0 || *visit >= (1ll << 53)) return wipe_error("native_wipe_rebind_visit");
+            const auto carried = death::carry_resident_casualty(target.world, target.pawn, target.save, *visit, owner);
+            if (!carried) return wipe_error("native_wipe_rebind_casualty_unavailable");
+            const auto error = apply_resident_party(target, *visit, *carried, party_view::State::downed, 0.);
+            if (!error.empty()) return wipe_error(error);
+            if (!death::restore_carried_resident_health(target.world, target.pawn, target.save, *visit, *carried))
+                return wipe_error("native_wipe_rebind_health_unverified");
+            std::erase_if(draft.seats, [&](const auto& member) {
+                return member.owner == owner && (member.pawn.Get() != target.pawn || member.save.Get() != target.save);
+            });
+            return {"rebound", "-", std::to_string(*carried) + '\n'};
+        }
         if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
         if (verb == "depart") return depart_resident_wipe(target, owner, session, argument);
         if (verb == "inspect" && argument == "-") return inspect_resident_wipe(target);
@@ -551,7 +573,12 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         auto& seats = resident_wipe->seats;
         auto seat = std::ranges::find(seats, owner, &ResidentWipeSeat::owner);
         if (seat != seats.end() && (seat->pawn.Get() != target.pawn || seat->save.Get() != target.save))
-            return wipe_error("native_wipe_owner_changed");
+        {
+            if (target.seat != party_view::Seat::guest || verb != "capture" || argument != "-" || seat->plan ||
+                !wipe_chooser::clear_chooser()) return wipe_error("native_wipe_owner_changed");
+            seats.erase(seat);
+            seat = seats.end();
+        }
         if (verb == "capture" && argument == "-")
         {
             if (seat == seats.end())

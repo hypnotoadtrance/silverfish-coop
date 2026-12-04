@@ -278,6 +278,60 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(host.party["wipe"])
         self.assertEqual(verbs().count("close"), 1)
 
+    async def test_replacement_pawn_can_continue_the_same_unprepared_wipe(self):
+        visit = (AREA, SAVE, HOST_VISIT)
+        for same_inventory in (True, False):
+            with self.subTest(same_inventory=same_inventory):
+                host = PartyHost()
+                host.roles = Mock(return_value={"host": "host", "guest": NEAR})
+                host.recipients[NEAR]["connected"] = False
+                host.resident_party = recovery.HostRecovery()
+                host.resident_party.visit = visit
+                host.resident_party.casualties = {"host": recovery.Casualty(HOST_PAWN, "1", "downed"),
+                                                  NEAR: recovery.Casualty(NEAR_PAWN, "2", "downed")}
+                for owner in ("host", NEAR):
+                    host.party["players"][owner].update(downed=True, health=0)
+                host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+                worker = wipe.HostWipe()
+                draft = worker.draft = wipe.Draft(
+                    IDENTIFIER, visit, EPOCH, {"host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2")},
+                    wipe.Rules(1, False, False))
+                draft.capture("host", {HOST_ITEM: "selectable"})
+                draft.capture(NEAR, {GUEST_ITEM: "selectable"})
+                worker.shown = True
+                draft.confirm(NEAR, OPERATION, (GUEST_ITEM,))
+                current_item = GUEST_ITEM if same_inventory else LOCKED
+                bridge = SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(
+                    side_effect=[("7", (HOST_ITEM,)), True, "12", {current_item: "selectable"}]))
+
+                await worker.advance(host, bridge)
+                self.assertEqual(draft.choices["host"][1], (HOST_ITEM,))
+                self.assertFalse(draft.planning)
+                self.assertTrue(host.party["players"][NEAR]["downed"])
+                self.assertTrue(worker.accepts_replacement(NEAR))
+
+                host.recipients[NEAR].update(connected=True, pawn=LOCAL_GUEST_PAWN)
+                choose = f"{EPOCH}@{IDENTIFIER}@{current_item}"
+                with self.assertRaisesRegex(party.RuleError, "native_wipe_scope_unavailable"):
+                    worker.action(host, NEAR, wipe.CHOOSE, OPERATION, choose)
+                worker.retry_at = 0
+                await worker.advance(host, bridge)
+                self.assertIs(worker.draft, draft)
+                self.assertEqual(draft.members[NEAR], wipe.Binding(LOCAL_GUEST_PAWN, "12"))
+                self.assertEqual(draft.manifests[NEAR], {current_item: "selectable"})
+                self.assertEqual(bridge.command.await_args_list[-2:], [
+                    call(wipe.HOST, *visit, NEAR, LOCAL_GUEST_PAWN, IDENTIFIER, verb, "-", timeout=1.5,
+                         update_status=False) for verb in ("rebind", "capture")
+                ])
+                self.assertEqual(draft.confirmed, same_inventory)
+                self.assertEqual(worker.view(host, NEAR)["confirmed"], [GUEST_ITEM] if same_inventory else None)
+                worker.action(host, NEAR, wipe.CHOOSE, OPERATION, choose)
+                self.assertTrue(draft.confirmed)
+                self.assertFalse(draft.can_commit)
+                self.assertEqual(draft.choices["host"][1], (HOST_ITEM,))
+                draft.planning = True
+                self.assertFalse(worker.accepts_replacement(NEAR))
+
     async def test_settled_same_map_wipe_waits_only_for_guests_with_an_active_lease(self):
         for acknowledged in (False, True):
             with self.subTest(acknowledged=acknowledged):

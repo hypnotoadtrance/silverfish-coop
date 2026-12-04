@@ -101,6 +101,9 @@ def parse_reply(raw, request):
         row = lines[1].split("\t")
         if len(row) == 2 and native_resident_party.serial(row[0]):
             return row[0], selected_guids(row[1])
+    if verb == "rebind" and request[1] == HOST and outcome == "rebound" and len(lines) == 2:
+        if native_resident_party.serial(lines[1]):
+            return lines[1]
     if verb in ("recover", "retire") and request[1] == HOST and outcome == "recovered":
         return parse_recovery(lines[1:])
     if verb in ("show", "ack", "retire", "close", "recover") and outcome == "applied" and len(lines) == 1:
@@ -302,14 +305,29 @@ class Draft:
         self.prepared.discard(owner)
         self.bags.pop(self.bag_id(owner), None)
 
-    def capture(self, actor, manifest):
-        if actor not in self.members:
-            raise party.RuleError("native_wipe_actor_unavailable")
+    @staticmethod
+    def checked_manifest(manifest):
         if (any(not valid_guid(guid) or policy not in POLICIES for guid, policy in manifest.items())
                 or sum(policy == "locked" for policy in manifest.values()) > 1):
             raise party.RuleError("native_wipe_ambiguous_manifest")
-        if self.manifests.setdefault(actor, MappingProxyType(dict(manifest))) != manifest:
+        return MappingProxyType(dict(manifest))
+
+    def capture(self, actor, manifest):
+        if actor not in self.members:
+            raise party.RuleError("native_wipe_actor_unavailable")
+        if self.manifests.setdefault(actor, self.checked_manifest(manifest)) != manifest:
             raise party.RuleError("native_wipe_inventory_changed")
+
+    def rebind(self, owner, binding, manifest):
+        if owner == "host" or owner not in self.members or self.planning:
+            raise party.RuleError("native_wipe_roster_locked")
+        manifest = self.checked_manifest(manifest)
+        if binding.pawn in (member.pawn for actor, member in self.members.items() if actor != owner):
+            raise party.RuleError("native_wipe_invalid_roster")
+        if self.manifests.get(owner) != manifest:
+            self.choices.pop(owner, None)
+        self.manifests[owner] = manifest
+        self.members = MappingProxyType({**self.members, owner: binding})
 
     @property
     def ready(self):
@@ -417,6 +435,10 @@ class HostWipe:
             return None
         return (self.draft.identifier, len(self.draft.members), self.draft.ready, len(self.draft.choices), self.recovery is not None,
                 len(self.draft.plans), self.draft.can_commit, tuple(self.travel.placements) if self.travel else ())
+
+    def accepts_replacement(self, owner):
+        return (owner != "host" and self.recovery is None
+                and (self.draft is None or owner in self.draft.members and not self.draft.planning))
 
     def view(self, host, owner):
         draft = self.draft
@@ -545,8 +567,18 @@ class HostWipe:
                     self._forget_wipe_member(game_wipe, owner)
         members = {}
         for owner in game_wipe["roster"]:
-            injury = owners.get(owner)
-            if not injury or injury.applied != "downed" or injury.pawn != pawns.get(owner):
+            injury, pawn = owners.get(owner), pawns.get(owner)
+            changed_pawn = (not injury or injury.pawn != pawn
+                            or draft is not None and owner in draft.members and draft.members[owner].pawn != pawn)
+            if changed_pawn or injury.applied != "downed":
+                if (changed_pawn and self.accepts_replacement(owner) and native_resident_party.body(pawn)
+                        and host.party["players"].get(owner, {}).get("downed") is True):
+                    await self._rebind_guest(host, bridge, visit, identifier, owner, pawn)
+                elif (owner != "host" and draft and self.shown and not draft.planning
+                      and (local := owners.get("host")) and local.applied == "downed"
+                      and pawns.get("host") == local.pawn == draft.members["host"].pawn
+                      and ("host" not in draft.choices or self.ack_pending)):
+                    await self._poll_host(host, bridge, draft, local.pawn)
                 return
             members[owner] = Binding(injury.pawn, injury.serial)
         host_pawn = members["host"].pawn
@@ -598,6 +630,23 @@ class HostWipe:
                 await self._recover(host, bridge, draft, host_pawn)
             elif self.travel.confirmed == draft.members.keys() - {"host"}:
                 await self._depart(host, bridge, transport, draft, host_pawn)
+
+    async def _rebind_guest(self, host, bridge, visit, identifier, owner, pawn):
+        draft, epoch = self.draft, host.zone_epoch
+        sequence = await self.command(bridge, visit, owner, pawn, identifier, "rebind")
+        if not native_resident_party.serial(sequence):
+            raise party.RuleError("native_wipe_rebind_unverified")
+        manifest = await self.command(bridge, visit, owner, pawn, identifier, "capture") if draft else None
+        game_wipe = host.party["wipe"]
+        current = native_resident_party.HostRecovery
+        if (current.current(host) != visit or host.zone_epoch != epoch or self.draft is not draft
+                or not game_wipe or game_wipe["id"] != identifier or owner not in game_wipe["roster"]
+                or current.pawns(host).get(owner) != pawn):
+            return
+        if draft:
+            draft.rebind(owner, Binding(pawn, sequence), manifest)
+        host.resident_party.casualties[owner] = native_resident_party.Casualty(pawn, sequence, applied="downed")
+        host.control.event("native_resident_wipe_guest_rebound", wipe_id=identifier, character_id=owner)
 
     @staticmethod
     def _forget_wipe_member(game_wipe, owner):

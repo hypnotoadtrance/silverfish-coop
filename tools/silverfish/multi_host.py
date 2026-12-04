@@ -473,8 +473,10 @@ class MultiHost(Host):
 
     async def _release_replaced_game_route(self, transport: link.HostLink, member: PartyMember) -> None:
         if (not self.resident_native_host or self.stopping or self.native_checkpoint_unsafe
-                or self._return_block_reason() or self.party["wipe"] is not None
+                or self._return_block_reason()
                 or not member.runtime_id or member.disconnected_at is None or member.binding is None):
+            return
+        if self.party["wipe"] is not None and not self.resident_wipe.accepts_replacement(member.character_id):
             return
         pending = self.guest_runtime_replacements.get(member.guest_id)
         retained = self.pending_guest_saves.get(member.character_id)
