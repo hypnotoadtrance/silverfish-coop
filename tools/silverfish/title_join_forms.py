@@ -208,7 +208,7 @@ class JoinForms:
             if self._steam_route_closed():
                 return await self._recover_closed_lobby()
             reason = str(error)
-            if reason in {"catalog_unavailable", "catalog_invalid"}:
+            if reason in {"catalog_unavailable", "catalog_invalid", "guest_already_connected"}:
                 self._retry_creation = (attempt, character)
                 return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
                                             focus="retry-create")

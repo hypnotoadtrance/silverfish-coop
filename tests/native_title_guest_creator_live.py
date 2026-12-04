@@ -90,13 +90,12 @@ class _AuthenticatedCatalogue:
             assert valid_profile(profile) and re.fullmatch(r"kit[0-4]", profile.split("|", 1)[0]), profile
             self.attempt = operation
             self.model = {"appearance": appearance, "profile": profile}
-            return {"ok": True, "character": {"character_id": CREATED, "name": name}}
+            character = {"character_id": CREATED, "name": name}
+            return {"ok": True, "character": character,
+                    "characters": [{"character_id": EXISTING, "name": "Prior Character"}, character]}
         assert operation is None and appearance is None and profile is None
         self.reads += 1
-        characters = [{"character_id": EXISTING, "name": "Prior Character"}]
-        if self.attempt is not None:
-            characters.append({"character_id": CREATED, "name": NEW_NAME})
-        return {"ok": True, "characters": characters}
+        return {"ok": True, "characters": [{"character_id": EXISTING, "name": "Prior Character"}]}
 
 
 def _workspace(engine):
@@ -278,14 +277,14 @@ async def verify(engine, progress):
             await editor_action(captured, "finish", "stock_finish_invoked")
             await wait_menu("join-catalogue", keys=("character-" + CREATED, "character-" + EXISTING),
                             after=seq, previous_lease=lease)
-            assert remote.attempt == captured and remote.connects == steam.opened == 1 and remote.reads == 2
+            assert remote.attempt == captured and remote.connects == steam.opened == remote.reads == 1
             assert not steam.cancelled and hashes() == baseline, "The successful trip left a transient save or dropped the lobby"
 
             progress["step"] = "join"
             await click("character-" + CREATED, "join-confirm", keys=("confirm",))
             await click("confirm", "multiplayer-recovery", keys=("join",))
             assert claims == [{"character": CREATED, "same_authenticated_route": True}]
-            assert remote.attempt == captured and remote.connects == steam.opened == 1 and remote.reads == 2
+            assert remote.attempt == captured and remote.connects == steam.opened == remote.reads == 1
             assert_private_saved_tree(engine.profile)
             assert hashes() == baseline
             forbidden = ("title-handoff-session.tsv", "title-handoff-request.tsv",

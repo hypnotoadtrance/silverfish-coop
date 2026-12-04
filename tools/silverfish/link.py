@@ -563,7 +563,7 @@ def _encode_action(message: Action, limit: int = _MAX_ACTION_BODY) -> bytes:
     if not isinstance(message, dict):
         raise LinkError("application message must be an object")
     try:
-        data = json.dumps(message, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        data = json.dumps(message, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
         raise LinkError("invalid application message") from None
     if len(data) > limit:

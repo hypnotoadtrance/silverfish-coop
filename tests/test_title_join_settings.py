@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4, uuid5
 
+from tools.silverfish import link
 from tools.silverfish.title_join_settings import MAX_CHARACTERS, MAX_IMPORTS, TitleJoinSettings
 
 
@@ -114,23 +115,24 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
         photos.assert_awaited_once_with({account})
         self.assertTrue(settings.resolve(GEN, identity, CHARACTER).is_file())
 
-    async def test_create_retries_one_host_operation_when_roster_refresh_is_lost(self):
+    async def test_create_retries_one_host_operation_when_the_receipt_is_lost(self):
         names = {CHARACTER: ROW["name"]}
-        operations, lose_next_roster = [], False
+        operations = []
+        catalogue_reads = 0
 
         async def catalog(_, invitation, name, operation):
-            nonlocal lose_next_roster
+            nonlocal catalogue_reads
             self.assertEqual(invitation.read_bytes(), self.invitation())
             if name is not None:
                 self.assertEqual((name, operation), ("New Scout", CREATE))
                 created = str(uuid5(GUEST, operation))
                 names[created] = name
                 operations.append(operation)
-                lose_next_roster = len(operations) == 1
-                return {"ok": True, "character": {"character_id": created, "name": name}}
-            if lose_next_roster:
-                lose_next_roster = False
-                raise TimeoutError(SECRET)
+                if len(operations) == 1:
+                    raise TimeoutError(SECRET)
+                return {"ok": True, "character": {"character_id": created, "name": name},
+                        "characters": [{"character_id": key, "name": value} for key, value in names.items()]}
+            catalogue_reads += 1
             return {"ok": True, "characters": [{"character_id": key, "name": value} for key, value in names.items()]}
 
         settings, _ = self.make(catalog)
@@ -157,6 +159,7 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
         settings.poll(GEN)
         self.assertEqual((await self.reply(settings))[0][3:5], ["error", "operation_conflict"])
         self.assertEqual(operations, [CREATE, CREATE])
+        self.assertEqual(catalogue_reads, 1)
 
     async def test_rotating_generation_cancels_work_and_discards_late_reply_and_stale_input(self):
         started, late, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -203,7 +206,9 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_catalog_remains_selectable_without_creating_a_row_it_cannot_display(self):
         rows = [ROW, *({"character_id": str(uuid4()), "name": "🦉" * 64} for _ in range(MAX_CHARACTERS - 1))]
-        settings, catalog = self.make(AsyncMock(return_value={"ok": True, "characters": rows}))
+        reply = link._decode_action(link._encode_action({"ok": True, "characters": rows}))
+        self.assertEqual(reply["characters"], rows)
+        settings, catalog = self.make(AsyncMock(return_value=reply))
         self.write_import(settings, self.invitation())
         offered, visible = await self.reply(settings)
         self.assertEqual(len(visible), MAX_CHARACTERS)

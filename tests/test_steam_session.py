@@ -24,6 +24,7 @@ from tools.silverfish.steam_transport import (
     _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _HOST_NAME, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
+from tools.silverfish.title_form_model import GuestCharacter
 from tools.silverfish.title_join_forms import JoinForms
 from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
@@ -727,6 +728,84 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((catalogue.name, catalogue.fields), ("join-catalogue", ()))
                 self.assertEqual(guest.transport.lobby, LOBBY)
         self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_two_steam_guests_create_characters_without_reopening_the_catalogue(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        campaign = self.directory / "campaign"
+        store = self.enterContext(CampaignStore(campaign))
+        control = self.enterContext(Control(self.directory / "host-run", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
+                                          steam_profile=host.transport.peer_profile)
+        created = set()
+        all_creating = asyncio.Event()
+        arrivals = set()
+
+        def admit(request):
+            if request.get("catalog") and request["guest_id"] in created:
+                return {"accepted": False, "reason": "guest_already_connected"}
+            return authority.admit(request)
+
+        async def handle(guest_id, request):
+            if request["action"] == "create-character":
+                arrivals.add(guest_id)
+                if len(arrivals) == 2:
+                    all_creating.set()
+                await asyncio.wait_for(all_creating.wait(), 5)
+                reply = await authority.guest_request(guest_id, request)
+                if reply["ok"]:
+                    created.add(guest_id)
+                return reply
+            return authority.guest_request(guest_id, request)
+
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, admit, authority.disconnected,
+                                       on_request=handle, max_game_guests=2, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        generation = "a" * 32
+        attempt = "b" * 32
+        appearance = "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3"
+        profile = "kit0|-|1.0000|-|-|-||-"
+
+        async def join_and_create(account, name):
+            api, seat, directory = await self.start(account, native_title=True)
+            settings = TitleJoinSettings(self.directory, directory, direct_profile=directory,
+                                         endpoint_fingerprint=seat.fingerprint_for, native_title=True, timeout=9)
+            self.addAsyncCleanup(settings.close)
+            forms = JoinForms(settings, lambda: generation, steam=seat.title_join)
+            self.addAsyncCleanup(forms.close)
+            api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+            await self.ready(seat.title_join.poll_invite)
+            catalogue = await forms.open("steam-invite")
+            self.assertEqual(catalogue.name, "join-catalogue")
+            await forms.handle("new-character", {})
+            page = await forms.resume_creator(generation, attempt, GuestCharacter(name, appearance, profile))
+            self.assertEqual(page.name, "join-catalogue")
+            self.assertIn(name, {choice.label for choice in page.choices}, page.note)
+            key, = (choice.key for choice in page.choices if choice.label == name)
+            await forms.handle(key, {})
+            selected = await forms.handle("confirm", {})
+            draft_id, _, character = selected.join_settings
+            connection = settings.resolve(generation, draft_id, character)
+            return connection.details["guest_id"], character
+
+        async with host.playing(role="host"):
+            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+            with patch.object(service, "staged_build", return_value=BUILD):
+                first, second = await asyncio.gather(
+                    join_and_create(GUEST, "Mara"), join_and_create(GUEST + 1, "Émile"),
+                )
+        self.assertNotEqual(first[1], second[1])
+        self.assertEqual(created, {first[0], second[0]})
+        persisted = CampaignStore.read_existing(campaign)
+        for account, name, (guest_id, character) in ((GUEST, "Mara", first), (GUEST + 1, "Émile", second)):
+            self.assertEqual(persisted["guests"][guest_id]["steam_account"], str(account))
+            self.assertEqual(persisted["characters"][character]["name"], name)
+            self.assertEqual(persisted["characters"][character]["guest_id"], guest_id)
+            self.assertEqual(persisted["characters"][character]["state"],
+                             {"creator_appearance": appearance, "creator_profile": profile})
 
     async def test_public_selection_requires_the_same_host_and_public_listing(self):
         _, host, _ = await self.start(HOST, native_title=True)

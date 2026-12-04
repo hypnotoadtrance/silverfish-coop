@@ -421,7 +421,8 @@ class TitleJoinSettings:
                 created = _character(reply.get("character"))
                 if created[1] != name:
                     raise _DraftError("catalog_invalid")
-            reply = await request(None, None, "invite_refused")
+            else:
+                reply = await request(None, None, "invite_refused")
             characters = _roster(reply.get("characters"))
             if created is not None and created not in characters:
                 raise _DraftError("catalog_invalid")

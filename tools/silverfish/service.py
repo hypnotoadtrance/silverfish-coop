@@ -3318,7 +3318,7 @@ class Host:
                                                          appearance=request.get("appearance"), profile=request.get("profile"))
         except CampaignError as error:
             return {"ok": False, "error": str(error)}
-        return {"ok": True, "character": created}
+        return {**self.store.linked_character_catalog_reply(guest_id), "character": created}
 
     async def guest_party_action(self, guest_id: str, character: str, epoch: str, request: dict) -> dict:
         await self.store.wait_for_checkpoint()
