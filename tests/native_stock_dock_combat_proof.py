@@ -1286,6 +1286,7 @@ async def guest_reload_family(shared, fixture, client, identity, family):
     expected = reload_family_seed(await action("seed"), family)
     assert expected == staged["source"], (expected, staged)
     assert await action("hold") == b"stock-dock-reload-family-selected"
+    gas_reference = None
     try:
         assert await action("read", retry=(b"dock_reload_family_waiting_",)) == (
             f"stock-dock-reload-family-held\t{expected['magazine']}".encode("ascii"))
@@ -1415,13 +1416,12 @@ async def guest_reload_family(shared, fixture, client, identity, family):
             record(shared, f"a-{prefix}-payload-handoff", identity, reference=reference, replay=True)
             if kind == "gas":
                 await wait_gas_phase(fixture, b"active", 12)
-                await wait_gas_phase(fixture, b"inactive", 105)
-                await wait_gas_phase(fixture, b"retired", 20)
-                record(shared, f"a-{prefix}-cloud-retired", identity, reference=reference)
-            await witness(shared, f"b-{prefix}-payload-retired", identity, timeout=18)
-            gone = await fixture_reply(fixture, 194, f"payload-gone|{kind}",
-                                       retry=(b"dock_payload_fixture_waiting_retirement",))
-            assert gone == b"stock-dock-payload-gone", gone
+                gas_reference = reference
+            else:
+                await witness(shared, f"b-{prefix}-payload-retired", identity, timeout=18)
+                gone = await fixture_reply(fixture, 194, f"payload-gone|{kind}",
+                                           retry=(b"dock_payload_fixture_waiting_retirement",))
+                assert gone == b"stock-dock-payload-gone", gone
     finally:
         retry_restore = (b"dock_reload_family_waiting_restore",)
         assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
@@ -1429,6 +1429,13 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
         record(shared, f"a-{prefix}-restored", identity)
         await witness(shared, f"b-{prefix}-cleared", identity)
+    if gas_reference:
+        await wait_gas_phase(fixture, b"inactive", 105)
+        await wait_gas_phase(fixture, b"retired", 20)
+        record(shared, f"a-{prefix}-cloud-retired", identity, reference=gas_reference)
+        await witness(shared, f"b-{prefix}-payload-retired", identity, timeout=18)
+        gone = await fixture_reply(fixture, 194, "payload-gone|gas", retry=(b"dock_payload_fixture_waiting_retirement",))
+        assert gone == b"stock-dock-payload-gone", gone
     assert fingerprint(client.bridge.process.profile) == baseline
 
 
@@ -1457,13 +1464,14 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
     anchor = await fixture_reply(fixture, 194, f"payload-gas-anchor|gas|{reference}")
     tag, point = anchor.decode("ascii").split("\t")
     assert tag == "stock-dock-gas-anchor", anchor
-    stage = await fixture_reply(fixture, 194, f"blast-stage-close|{point}|{pawn}")
+    stage = await fixture_reply(fixture, 194, f"blast-stage-gas|{point}|{pawn}")
     assert stage == b"stock-dock-blast-staged", stage
     exposed = False
     try:
-        initial = await fixture_reply(fixture, 194, "blast-result")
-        tag, npc_before, _, _, _, _ = initial.split(b"\t")
-        assert tag == b"stock-dock-blast-result" and float(npc_before) > 0, initial
+        initial = await fixture_reply(fixture, 194, "blast-ready",
+                                      retry=(b"dock_blast_fixture_waiting_prop_rest", b"dock_blast_fixture_npc_not_healthy"))
+        tag, npc_before = initial.split(b"\t")
+        assert tag == b"stock-dock-blast-ready" and float(npc_before) > 0, initial
         await rule(False)
         exposure = await fixture_reply(fixture, 194, f"payload-expose|gas|{reference}")
         exposed = exposure == b"stock-dock-gas-exposed"
@@ -1487,6 +1495,8 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
         restored = await fixture_reply(fixture, 194, "payload-restore|gas")
         assert restored == b"stock-dock-gas-restored", restored
         exposed = False
+        entered = await fixture_reply(fixture, 194, f"blast-enter-gas|{point}")
+        assert entered == b"stock-dock-gas-worker-entered", entered
         async with asyncio.timeout(8):
             while True:
                 worker_outcome = await fixture_reply(fixture, 194, "blast-result")
@@ -1514,6 +1524,17 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
 
     async def action(verb, *, retry=()):
         return await fixture_reply(fixture, 194, f"reload-family-{verb}|{family}|{guid}|{pawn}", retry=retry)
+
+    cleared_rows = False
+
+    async def clear_rows():
+        nonlocal cleared_rows
+        if cleared_rows:
+            return
+        await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
+        assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
+        cleared_rows = True
+        record(shared, f"b-{prefix}-cleared", identity)
 
     async def blast(verb, argument="", *, retry=()):
         return await fixture_reply(fixture, 194, verb + ("|" + argument if argument else ""), retry=retry)
@@ -1633,6 +1654,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                     handoff = await witness(shared, f"a-{prefix}-payload-handoff", identity)
                     assert handoff["reference"] == reference and handoff["replay"], handoff
                     if kind == "gas":
+                        await clear_rows()
                         await wait_gas_phase(fixture, b"active", 12)
                         damage_error = None
                         try:
@@ -1660,9 +1682,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
             assert await blast("blast-clear") == b"stock-dock-blast-cleared"
         # The guest restores the held slot even when the blast check fails.
         # Wait for that before clearing the host's detached fixture rows.
-        await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
-        assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
-        record(shared, f"b-{prefix}-cleared", identity)
+        await clear_rows()
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     assert worker.zone_epoch == identity["visit"]
 

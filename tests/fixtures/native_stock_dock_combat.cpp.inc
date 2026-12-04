@@ -940,7 +940,7 @@ namespace
             witness = {world};
             return "stock-dock-blast-cleared";
         }
-        if (verb == "blast-stage" || verb == "blast-stage-close")
+        if (verb == "blast-stage" || verb == "blast-stage-close" || verb == "blast-stage-gas")
         {
             const auto separator = argument.find('|');
             if (separator == argument.npos || witness.worker.Get() || witness.toolbox.Get())
@@ -955,7 +955,7 @@ namespace
             if (!impact || !stock_actor(guest, world, 3) || !source || source->GetWorld() != world ||
                 !toolbox_type || !floor.qualified()) return "dock_blast_fixture_stage_unavailable";
             const auto& point = *impact;
-            const double worker_distance = verb == "blast-stage-close" ? 115 : 190;
+            const double worker_distance = verb == "blast-stage-gas" ? 770 : verb == "blast-stage-close" ? 115 : 190;
             const double prop_distance = verb == "blast-stage-close" ? 105 : 130;
 
             constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
@@ -1007,6 +1007,26 @@ namespace
         auto* health = field<U::FDoubleProperty>(worker, STR("Health"));
         if (!stock_actor(worker, world, 3) || !stock_actor(prop, world, 3) || !health ||
             !stock_actor(U::Cast<U::AActor>(witness.shooter.Get()), world, 3)) return "dock_blast_fixture_no_targets";
+        if (verb == "blast-enter-gas")
+        {
+            const auto center = melee_player_point(argument);
+            CrateFixtureFloor floor;
+            auto* capsule = object_field(worker, STR("CapsuleComponent"));
+            reflection::Call height{capsule,
+                STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, sizeof(float)};
+            auto* half = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+            if (!center || !half || !floor.qualified()) return "dock_blast_fixture_invalid_gas_entry";
+            height.invoke(capsule);
+            const auto capsule_half = half->GetPropertyValueInContainer(height.data.data());
+            const auto [cx, cy, cz] = *center;
+            for (const auto y : {cy + 130., cy - 130.})
+            {
+                const auto ground = floor.ground(local, worker, nullptr, cx, y, cz + 150., cz - 220.);
+                if (ground && worker->K2_TeleportTo({cx, y, *ground + capsule_half + 3.}, worker->K2_GetActorRotation()))
+                    return "stock-dock-gas-worker-entered";
+            }
+            return "dock_blast_fixture_gas_entry_no_floor";
+        }
         auto* mesh = object_field(prop, STR("PropMesh"));
         const auto position = zone_fixture_vector(mesh, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
         const auto velocity = stock_melee_velocity(mesh);
