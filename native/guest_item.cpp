@@ -4080,7 +4080,7 @@ namespace
         return true;
     }
 
-    bool inventory_integer(std::string_view text, int& value)
+    bool inventory_integer(std::string_view text, auto& value)
     {
         const auto* end = text.data() + text.size();
         const auto parsed = std::from_chars(text.data(), end, value);
@@ -6572,7 +6572,7 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
     rows.append(std::format("quest-xp\t1\t{}\t{}\n", xp->balance, xp->earned));
     const auto timed = silverfish::native_guest_consumable::capture_timed_effects(context.save, context.stock);
     if (!timed) return {{}, "guest_inventory_bootstrap_timed_effects_capture"};
-    rows.append("timed-effects\t1\t").append(*timed).push_back('\n');
+    rows.append("timed-effects\t2\t").append(*timed).push_back('\n');
     auto* base = inventory.item_class->GetMetaClass().Get();
     const auto append = [&](std::size_t store, int index, const void* row) {
         const auto guid = inventory.identity(row);
@@ -6913,10 +6913,12 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         xp = initial;
     }
     Unreal::FMapProperty* timed{};
-    std::array<std::string_view, 3> timed_record{};
+    std::array<std::string_view, 4> timed_record{};
+    std::int64_t timed_clock{};
     if (body.starts_with("timed-effects\t"))
     {
-        if (!character || !inventory_fields(line(), timed_record) || timed_record[1] != "1" ||
+        if (!character || !inventory_fields(line(), timed_record) || timed_record[1] != "2" ||
+            !inventory_integer(timed_record[2], timed_clock) || timed_clock < 0 ||
             !(timed = field<Unreal::FMapProperty>(context.save, STR("PlayerTempEffects"))))
             return "guest_inventory_bootstrap_timed_effects_schema";
     }
@@ -7006,7 +7008,7 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
     if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
     if (character && !import_bootstrap_character(context.save, character, staged[character_store].get(), character_record[2]))
         return "guest_inventory_bootstrap_character_text";
-    if (timed && !silverfish::native_guest_consumable::stage_timed_effects(context.save, timed_record[2], staged[timed_store].get()))
+    if (timed && !silverfish::native_guest_consumable::stage_timed_effects(context.save, timed_record[3], staged[timed_store].get()))
         return "guest_inventory_bootstrap_timed_effects_text";
     if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
         saved.Get() != context.save || pawn_ref.Get() != context.pawn || object(context.controller, STR("Pawn")) != context.pawn ||
@@ -7060,6 +7062,7 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
         return result;
     }
     bootstrapped_inventory = {saved, character != nullptr};
+    if (timed) silverfish::native_guest_consumable::bind_timed_effect_clock(context.save, visit.visit, timed_clock);
     return {};
 }
 

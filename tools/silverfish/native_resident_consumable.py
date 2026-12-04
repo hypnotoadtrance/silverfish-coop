@@ -99,6 +99,11 @@ def parse_container(body: str) -> tuple[str, str, int, tuple[str, ...]]:
 
 
 def _timed_effects(text: str) -> None:
+    origin, tagged, changes = text.partition("@")
+    if tagged:
+        if not _EFFECT_TICKS.fullmatch(origin) or not 0 <= int(origin) < 2**63:
+            raise ValueError("Invalid timed effect clock")
+        text = changes
     effects = text.split(";")
     if not 1 <= len(effects) <= 12:
         raise ValueError("Invalid timed effect count")

@@ -1,5 +1,6 @@
 #include "guest_world_view.hpp"
 
+#include "guest_consumable.hpp"
 #include "guest_join.hpp"
 #include "guest_lightning.hpp"
 #include "guest_storm_ambience.hpp"
@@ -778,6 +779,8 @@ namespace
             frame.sequence <= receipt.sequence) return reject("native_world_snapshot_already_observed", pawn);
         const auto ticks = game_ticks(seat->save);
         if (!ticks) return reject("native_world_clock_unavailable", pawn);
+        silverfish::native_guest_consumable::project_timed_effect_clock(seat->save, frame.visit,
+            static_cast<std::int64_t>(frame.sample.seconds * 10'000'000.));
         auto* instance = object_field(world, STR("OwningGameInstance"));
         if (lease && !same_scope(*lease, world, *seat, frame.profile, frame.visit) && !release())
             return reject("native_world_projection_restore_unverified", pawn);

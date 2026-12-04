@@ -4226,7 +4226,8 @@ namespace
         if (!deadlines.empty())
         {
             // Each save has its own stock clock. Keep absolute deadlines only within that save.
-            const auto remaining = silverfish::native_guest_consumable::remaining_timed_effects(resident_use.save.Get(), deadlines);
+            const auto remaining = silverfish::native_guest_consumable::remaining_timed_effects(
+                resident_use.save.Get(), resident_use.visit, deadlines);
             if (!remaining) return {};
             payload.append("|").append(*remaining);
         }

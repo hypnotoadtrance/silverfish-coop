@@ -9,6 +9,7 @@
 #include "loot_escrow.hpp"
 #include "native_death.hpp"
 #include "stock_quest_journal.hpp"
+#include "transport_items.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -763,6 +764,18 @@ namespace
         std::int64_t expires;
     };
 
+    struct GuestTimedEffectClock
+    {
+        Unreal::FWeakObjectPtr save;
+        std::string visit;
+        std::int64_t host_ticks{}, local_ticks{}, unmatched_local{};
+
+        bool current(Unreal::UObject* expected, std::string_view epoch) const
+        {
+            return expected && save.Get() == expected && !visit.empty() && visit == epoch;
+        }
+    } guest_timed_clock;
+
     std::optional<std::int64_t> stock_time(Unreal::UObject* save)
     {
         auto* time = field<Unreal::FStructProperty>(save, STR("GameTime"));
@@ -924,12 +937,13 @@ namespace
         Vitals delta;
         std::int64_t fatigue{}, intox{}, sickness{};
         std::vector<TimedEffect> timed;
+        std::optional<std::int64_t> timed_at;
     };
 
     PersonalOutcome apply_personal_use(const Scope& scope, const Guid& guid, const PersonalUse& use, bool resident)
     {
         const auto refuse = [](std::string_view reason) { return PersonalOutcome{reason}; };
-        const auto& [path, observed_count, delta, fatigue_change, intox_change, sickness_change, timed_changes] = use;
+        const auto& [path, observed_count, delta, fatigue_change, intox_change, sickness_change, timed_changes, timed_at] = use;
         if (!path.starts_with('/') || !path.ends_with("_C") || path.size() > 512 ||
             observed_count < 1 || observed_count > INT32_MAX || !delta.finite() ||
             fatigue_change < -100 || fatigue_change > 100 || intox_change < -100 || intox_change > 100)
@@ -1032,9 +1046,10 @@ namespace
             stock_effects_before = copy_value(effects.map, stock_effects);
             if (!guest_effects_before || !guest_effects_after || !stock_effects_before)
                 return refuse("timed_effect_snapshot");
+            const auto origin = std::min(*now, timed_at.value_or(*now));
             for (const auto& effect : timed_changes)
             {
-                const auto deadline = rebase_timed_effect(effect, *now);
+                const auto deadline = rebase_timed_effect(effect, origin);
                 if (!deadline || !effects.write(static_cast<Unreal::FScriptMap*>(guest_effects_after.get()), *deadline, *now))
                     return refuse("timed_effect_preparation");
             }
@@ -1221,7 +1236,15 @@ namespace
         const auto extension = body.find_last_of('|');
         if (extension != body.npos && std::ranges::count(body, '|') == 4)
         {
-            if (!parse_timed_effects(body.substr(extension + 1), use.timed, max_timed_effect_changes)) return false;
+            auto timed = body.substr(extension + 1);
+            if (const auto separator = timed.find('@'); separator != timed.npos)
+            {
+                std::int64_t origin{};
+                if (!parse_number(timed.substr(0, separator), origin) || origin < 0) return false;
+                use.timed_at = origin;
+                timed.remove_prefix(separator + 1);
+            }
+            if (!parse_timed_effects(timed, use.timed, max_timed_effect_changes)) return false;
             body = body.substr(0, extension);
         }
         std::array<std::string_view, 4> fields;
@@ -2521,7 +2544,7 @@ std::optional<std::string> silverfish::native_guest_consumable::observed_timed_e
 }
 
 std::optional<std::string> silverfish::native_guest_consumable::remaining_timed_effects(
-    Unreal::UObject* save, std::string_view changes)
+    Unreal::UObject* save, std::string_view visit, std::string_view changes)
 {
     if (changes.empty()) return std::string{};
     const auto now = stock_time(save);
@@ -2529,7 +2552,16 @@ std::optional<std::string> silverfish::native_guest_consumable::remaining_timed_
     if (!now || !parse_timed_effects(changes, values, max_timed_effect_changes)) return {};
     for (auto& effect : values)
         effect.expires = effect.expires < *now ? remove_timed_effect : effect.expires - *now;
-    return encode_timed_effects(values);
+    auto encoded = encode_timed_effects(values);
+    if (encoded && guest_timed_clock.current(save, visit))
+    {
+        const auto local_elapsed = guest_timed_clock.unmatched_local +
+            std::max<std::int64_t>(0, *now - guest_timed_clock.local_ticks);
+        const auto available = std::numeric_limits<std::int64_t>::max() - guest_timed_clock.host_ticks;
+        const auto origin = guest_timed_clock.host_ticks + std::min(local_elapsed, available);
+        return std::format("{}@{}", origin, *encoded);
+    }
+    return encoded;
 }
 
 std::optional<std::string> silverfish::native_guest_consumable::capture_timed_effects(
@@ -2538,14 +2570,13 @@ std::optional<std::string> silverfish::native_guest_consumable::capture_timed_ef
     TimedEffects effects;
     if (!live(save) || !effects.bind(save)) return {};
     auto current = effects.read(effects.data(save));
-    if (!current) return {};
-    if (current->empty()) return std::string{"-"};
     const auto now = stock_time(clock_save);
-    if (!now) return {};
+    if (!current || !now) return {};
     std::erase_if(*current, [now](const auto& effect) { return effect.expires < *now; });
-    if (current->empty()) return std::string{"-"};
+    if (current->empty()) return std::format("{}\t-", *now);
     for (auto& effect : *current) effect.expires -= *now;
-    return encode_timed_effects(*current);
+    const auto encoded = encode_timed_effects(*current);
+    return encoded ? std::optional{std::format("{}\t{}", *now, *encoded)} : std::nullopt;
 }
 
 bool silverfish::native_guest_consumable::stage_timed_effects(
@@ -2565,6 +2596,63 @@ bool silverfish::native_guest_consumable::stage_timed_effects(
         if (effect.expires < 0 || !deadline || !effects.write(map, *deadline, *now)) return false;
     }
     return static_cast<std::size_t>(map->Num()) == values.size();
+}
+
+void silverfish::native_guest_consumable::bind_timed_effect_clock(
+    Unreal::UObject* save, std::string_view visit, std::int64_t host_ticks)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(save) || visit.empty() || host_ticks < 0) return;
+    if (const auto local = stock_time(save))
+        guest_timed_clock = {save, std::string{visit}, host_ticks, *local};
+}
+
+void silverfish::native_guest_consumable::project_timed_effect_clock(
+    Unreal::UObject* save, std::string_view visit, std::int64_t host_ticks)
+{
+    auto& clock = guest_timed_clock;
+    if (!Unreal::IsInGameThreadRaw() || !save || clock.save.Get() != save || visit.empty() ||
+        host_ticks < clock.host_ticks ||
+        silverfish::native_transport::resident_consumable_waiting()) return;
+    // A verified new visit can retain the same stock save and its running effects.
+    if (clock.visit != visit) clock.visit = visit;
+    if (host_ticks == clock.host_ticks) return;
+    const auto local = stock_time(save);
+    if (!local || *local < clock.local_ticks) return;
+    const auto host_elapsed = host_ticks - clock.host_ticks;
+    const auto local_elapsed = clock.unmatched_local + (*local - clock.local_ticks);
+    const auto missing = host_elapsed - local_elapsed;
+    if (missing > 0)
+    {
+        TimedEffects effects;
+        if (!effects.bind(save)) return;
+        auto* live_rows = effects.data(save);
+        if (live_rows->Num())
+        {
+            const auto original = effects.read(live_rows);
+            if (!original) return;
+            const auto staged = copy_value(effects.map, live_rows);
+            if (!staged) return;
+            auto* rows = static_cast<Unreal::FScriptMap*>(staged.get());
+            for (auto effect : *original)
+            {
+                // The local save clock can stay frozen while the shared day advances.
+                const auto remaining = effect.expires < *local ? 0 : effect.expires - *local;
+                effect.expires = remaining <= missing ? remove_timed_effect : effect.expires - missing;
+                if (!effects.write(rows, effect, *local)) return;
+            }
+            const auto previous = copy_value(effects.map, live_rows);
+            if (!previous) return;
+            effects.map->CopyCompleteValue(live_rows, rows);
+            if (!effects.map->Identical(live_rows, rows))
+            {
+                effects.map->CopyCompleteValue(live_rows, previous.get());
+                return;
+            }
+        }
+    }
+    clock.host_ticks = host_ticks;
+    clock.local_ticks = *local;
+    clock.unmatched_local = std::max<std::int64_t>(0, -missing);
 }
 
 void silverfish::native_guest_consumable::expire_detached_timed_effects(

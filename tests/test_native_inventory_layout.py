@@ -354,9 +354,12 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         cold = "Cold".encode().hex().upper()
         self.assertEqual(consumable.parse_body(f"{MEAL}|{hunger}:1764000000000;{cold}:-1"),
                          consumable.parse_body(MEAL))
+        self.assertEqual(consumable.parse_body(f"{MEAL}|1150000000000@{hunger}:36000000000;{cold}:-1"),
+                         consumable.parse_body(MEAL))
         for effects in ("", f"{hunger}:-2", f"{hunger}:9223372036854775808", f"{hunger}:+1",
                         f"{hunger}:1;{hunger.lower()}:2", f"{hunger}:1;{hunger}:2",
-                        f"{hunger}:1;", "00:1", "FF:1", "4E6F6E65:1"):
+                        f"{hunger}:1;", "00:1", "FF:1", "4E6F6E65:1", f"-1@{hunger}:1",
+                        f"9223372036854775808@{hunger}:1", f"01@{hunger}:1", f"20@30@{hunger}:1"):
             with self.subTest(effects=effects), self.assertRaises(ValueError):
                 consumable.parse_body(f"{MEAL}|{effects}")
 

@@ -1,4 +1,5 @@
 #include "guest_clock.hpp"
+#include "guest_consumable.hpp"
 #include "guest_join.hpp"
 #include "world_path.hpp"
 
@@ -664,6 +665,7 @@ std::string_view silverfish::native_guest_clock::apply_ordinary(U::UWorld* world
     if (same_visit && sequence <= scope.sequence) return "guest_clock_frame_stale_or_wrong_epoch";
     if (same_visit && scope.seat.world.Get() == world && scope.seat.visible_world() && scope.seat.current())
     {
+        silverfish::native_guest_consumable::project_timed_effect_clock(scope.seat.save.Get(), epoch, milliseconds * ticks_per_ms);
         arm(sequence, milliseconds);
         return {};
     }
@@ -683,6 +685,7 @@ std::string_view silverfish::native_guest_clock::apply_ordinary(U::UWorld* world
     next.map = map;
     next.ordinary = true;
     scope = std::move(next);
+    silverfish::native_guest_consumable::project_timed_effect_clock(scope.seat.save.Get(), epoch, milliseconds * ticks_per_ms);
     arm(sequence, milliseconds);
     return {};
 }
