@@ -10,6 +10,11 @@ import sys
 from threading import get_ident
 from time import perf_counter_ns
 
+try:
+    import _silverfish_steam_messages_v1 as _native_messages
+except ImportError:
+    _native_messages = None
+
 
 APP_ID = 2941710
 LOBBY_CREATED = 513
@@ -93,6 +98,7 @@ class Steamworks:
         self._join_presence: bytes | None = None
         self._closed = True
         self._receive_queue: dict[str, int] | None = None
+        self._native_channel = None
         pointer, integer, number64, boolean, char = C.c_void_p, C.c_int32, C.c_uint64, C.c_bool, C.c_char_p
         identity = C.POINTER(_Identity)
 
@@ -187,6 +193,8 @@ class Steamworks:
             self._net_utils = get_net_utils()
             if not all((self._apps, self._friends, self._matchmaking, self._messages, self._net_utils)):
                 raise SteamError("The required Steamworks interfaces are unavailable")
+            if _native_messages is not None and isinstance(dll, C.CDLL):
+                self._native_channel = _native_messages.open_channel(dll._handle, self._messages, self._net_utils)
             dispatch_init()
             relay_init(self._net_utils)
         except BaseException:
@@ -422,6 +430,8 @@ class Steamworks:
         self._require_open()
         if not 0 < len(data) <= MAX_DATAGRAM:
             return False
+        if self._native_channel is not None:
+            return _native_messages.send(self._native_channel, _steam_id(peer), data)
         payload = C.create_string_buffer(data, len(data))
         flags = _SEND_UNRELIABLE_NO_NAGLE | _SEND_AUTO_RESTART_BROKEN_SESSION
         return self._send(self._messages, C.byref(self._identity(peer)), payload, len(data), flags, _COOP_CHANNEL) == _RESULT_OK
@@ -448,8 +458,10 @@ class Steamworks:
     def receive_datagrams(self) -> tuple[list[tuple[int, bytes]], bool]:
         """Return the copied datagrams and whether the SDK filled its receive batch."""
         self._require_open()
-        batch = _MessageBatch()
         counters = self._receive_queue
+        if self._native_channel is not None:
+            return _native_messages.receive(self._native_channel, counters)
+        batch = _MessageBatch()
         started = perf_counter_ns() if counters is not None else 0
         count = self._receive(self._messages, _COOP_CHANNEL, batch, _MAX_DATAGRAMS)
         if counters is not None:
@@ -498,4 +510,5 @@ class Steamworks:
         finally:
             self._closed = True
             self._pending.clear()
+            self._native_channel = None
             self._shutdown()

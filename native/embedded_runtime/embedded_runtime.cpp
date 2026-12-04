@@ -5,6 +5,7 @@
 #include <Python.h>
 #include "game_datagram_module.hpp"
 #include "snapshot_compare_module.hpp"
+#include "steam_message_module.hpp"
 
 #include <algorithm>
 #include <array>
@@ -676,6 +677,9 @@ namespace
         namespace snapshot = silverfish::snapshot_compare;
         if (!snapshot::bind(module) || append_builtin(snapshot::module_name, &snapshot::initialize))
             return L"python_snapshot_module_unavailable";
+        namespace steam = silverfish::steam_message;
+        if (!steam::bind(module) || append_builtin(steam::module_name, &steam::initialize))
+            return L"python_steam_messages_module_unavailable";
         PyConfig config;
         PyConfig_InitIsolatedConfig(&config);
         config.use_environment = 0;
