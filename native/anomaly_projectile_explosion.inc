@@ -55,6 +55,21 @@
         return nullptr;
     }
 
+    bool deferred_projectile_child_local(U::FObjectProperty* property, U::UClass* actor_type)
+    {
+        if (!property || !actor_type || property->GetArrayDim() != 1 ||
+            property->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm)) return false;
+        auto* declared = property->GetPropertyClass().Get();
+        if (!declared || !declared->IsChildOf(actor_type)) return false;
+
+        constexpr std::wstring_view name = STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue");
+        const auto local = property->GetFName().ToString();
+        if (local == name) return true;
+        if (!local.starts_with(name) || local.size() <= name.size() + 1 || local[name.size()] != '_') return false;
+        return std::ranges::all_of(std::wstring_view{local}.substr(name.size() + 1),
+            [](auto digit) { return digit >= '0' && digit <= '9'; });
+    }
+
     void begin_projectile_payload(Iteration& call, U::UObject* context, U::FFrame& frame)
     {
         static const U::FName payload_graph{STR("ExecuteUbergraph_BP_ExlposivePayload")};
@@ -79,11 +94,18 @@
         }
         else
         {
-            // Direct projectile graphs use the same deferred actor locals.
-            // Tick and hit graphs without a spawn do not need a scope.
-            if (!firearm_projectile_type(type) ||
-                !reflected::field<U::FObjectProperty>(function, STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue")))
-                return;
+            // A generated graph can have several deferred spawn results, including
+            // numbered locals whose declared class is the spawned Blueprint class.
+            if (!firearm_projectile_type(type)) return;
+            auto* actor_type = reflected::find<U::UClass>(STR("/Script/Engine.Actor"));
+            bool spawns_child = false;
+            for (U::TFieldIterator<U::FProperty> member(function); member; ++member)
+                if (deferred_projectile_child_local(U::CastField<U::FObjectProperty>(*member), actor_type))
+                {
+                    spawns_child = true;
+                    break;
+                }
+            if (!spawns_child) return;
             source = static_cast<U::AActor*>(context);
         }
         auto* world = source->GetWorld();
@@ -106,7 +128,6 @@
     {
         // A graph can spawn more than one child. Bind the exact deferred actor
         // as it enters BeginPlay, while the spawning graph is still active.
-        constexpr std::wstring_view deferred = STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue");
         for (const auto& graph : projectile_payload_graphs)
         {
             if (!graph.frame || graph.world.Get() != world) continue;
@@ -118,13 +139,10 @@
             for (U::TFieldIterator<U::FProperty> member(graph.frame->Node()); member; ++member)
             {
                 auto* spawned = U::CastField<U::FObjectProperty>(*member);
-                if (!spawned || spawned->GetPropertyClass().Get() != actor_type ||
-                    spawned->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm) ||
-                    spawned->GetObjectPropertyValue(spawned->ContainerPtrToValuePtr<void>(locals)) != child)
-                    continue;
-                const auto name = spawned->GetFName().ToString();
-                if (name == deferred || (name.starts_with(deferred) && name.size() > deferred.size() &&
-                    name[deferred.size()] == '_')) return source;
+                if (deferred_projectile_child_local(spawned, actor_type) &&
+                    child->IsA(spawned->GetPropertyClass().Get()) &&
+                    spawned->GetObjectPropertyValue(spawned->ContainerPtrToValuePtr<void>(locals)) == child)
+                    return source;
             }
         }
         return nullptr;
