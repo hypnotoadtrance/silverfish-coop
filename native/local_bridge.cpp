@@ -2373,21 +2373,21 @@ namespace
     };
     thread_local ResidentHostReputation resident_host_reputation;
 
-    void append_resident_host_reputation(std::string& frame, RC::Unreal::UWorld* world,
-                                         RC::Unreal::UObject* save, BridgeClock::time_point now)
+    void append_resident_host_reputation(std::string& frame, const observation::HostRoster& roster,
+        RC::Unreal::UObject* save, std::string_view scope, BridgeClock::time_point now)
     {
+        auto* world = roster.world;
         auto& publication = resident_host_reputation;
         if (publication.world.Get() != world || publication.save.Get() != save)
             publication = {world, save, {}, {}};
         if (now >= publication.next_refresh)
         {
             publication.next_refresh = now + std::chrono::milliseconds{250};
-            publication.row.clear();
+            std::string row;
             const auto flags = reputation::read_flags(save);
             const auto bonuses = flags ? reputation::read_bonuses(world, save) : std::nullopt;
             if (flags && bonuses)
             {
-                auto& row = publication.row;
                 row = "native-resident-reputation\t";
                 if (flags->empty()) row.push_back('-');
                 for (const auto& flag : *flags)
@@ -2404,6 +2404,9 @@ namespace
                 }
                 row.push_back('\n');
             }
+            silverfish::native_host_guest_save::refresh_disguises(roster, save, scope,
+                !row.empty() && row != publication.row);
+            publication.row = std::move(row);
         }
         frame.append(publication.row);
     }
@@ -4467,7 +4470,7 @@ namespace
                     }
                     if (connection.clients)
                     {
-                        append_resident_host_reputation(frame, connection.world, save, now);
+                        if (observation->roster) append_resident_host_reputation(frame, *observation->roster, save, scope, now);
                         silverfish::campaign_npc::observe_resident_identities(connection, session::Seat::host, scope);
                     }
                     else silverfish::campaign_npc::clear_resident_identities();

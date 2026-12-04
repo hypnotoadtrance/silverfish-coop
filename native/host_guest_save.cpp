@@ -2,6 +2,7 @@
 #include "stock_guest_profile.hpp"
 #include "host_resume.hpp"
 #include "stock_board_contract.hpp"
+#include "stock_reputation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +41,7 @@ namespace
         U::FWeakObjectPtr world, pawn, controller, connection, detached;
         std::optional<Frame> frame;
         bool bound{}, retained{}, rebound{}, downed{};
+        bool disguise_pending{};
     };
 
     struct Campaign
@@ -386,6 +388,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     prior->bound = true;
     prior->downed = downed;
     if (!request.generation.empty()) campaign->generation_owners.try_emplace(std::string{request.generation}, character);
+    prior->disguise_pending = !silverfish::stock_reputation::refresh_disguise(roster.world, pawn, detached, stock);
     return {detached, {}, rebound, !prior->loaded_slot.empty(), summary->backpack, summary->equipment, true};
 }
 
@@ -530,6 +533,21 @@ std::vector<guest::LiveGuest> guest::live_guests(const session::HostRoster& rost
             result.push_back({U::Cast<U::AActor>(entry.pawn.Get()), entry.controller.Get(), entry.connection.Get(),
                 entry.detached.Get(), entry.character, entry.pawn_name});
     return result;
+}
+
+void guest::refresh_disguises(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,
+                              bool approval_changed)
+{
+    auto* instance = exact_host(roster, stock, scope);
+    if (!instance || !exact_campaign(instance, stock, scope)) return;
+    for (auto& entry : campaign->guests)
+    {
+        if (!entry.bound) continue;
+        if (approval_changed) entry.disguise_pending = true;
+        if (!entry.disguise_pending || !binding_live(entry, roster)) continue;
+        entry.disguise_pending = !silverfish::stock_reputation::refresh_disguise(
+            roster.world, entry.pawn.Get(), entry.detached.Get(), stock);
+    }
 }
 
 std::string guest::status_rows(const session::HostRoster& roster, U::UObject* stock, std::string_view scope)

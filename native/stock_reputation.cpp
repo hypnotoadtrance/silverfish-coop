@@ -11,6 +11,7 @@
 #include <exception>
 #include <memory>
 
+#include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
@@ -501,6 +502,27 @@ std::optional<reputation::Bonuses> reputation::read_bonuses(U::UWorld* world, U:
         return canonical_instance(world, save) == instance ? std::optional{std::move(result)} : std::nullopt;
     }
     catch (const std::exception&) { return {}; }
+}
+
+bool reputation::refresh_disguise(U::UWorld* world, U::UObject* pawn, U::UObject* personal_save,
+                                  U::UObject* canonical_save)
+{
+    if (!U::IsInGameThreadRaw() || !live(world) || !exact(pawn, player_class) || !qualified(personal_save) ||
+        static_cast<U::AActor*>(pawn)->GetWorld() != world || object(pawn, STR("Save")) != personal_save)
+        return false;
+    auto* instance = canonical_instance(world, canonical_save);
+    auto* configure = exact_script(pawn, disguise_method, 0, 0);
+    if (!instance || !configure || object(pawn, STR("As Game Instance FP")) != instance) return false;
+    const U::FWeakObjectPtr owner{pawn}, live_save{personal_save}, live_canonical{canonical_save}, current_world{world};
+    try
+    {
+        // The stock graph reads the pawn's own gear and the GameInstance's shared approval.
+        pawn->ProcessEvent(configure, nullptr);
+        return owner.Get() == pawn && live_save.Get() == personal_save && live_canonical.Get() == canonical_save &&
+            current_world.Get() == world && object(pawn, STR("Save")) == personal_save &&
+            canonical_instance(world, canonical_save) == instance;
+    }
+    catch (const std::exception&) { return false; }
 }
 
 reputation::ApplyResult reputation::apply_guest(U::UWorld* world, U::UObject* pawn, U::UObject* save,

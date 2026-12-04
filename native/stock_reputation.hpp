@@ -46,6 +46,8 @@ namespace silverfish::stock_reputation
     ApplyResult apply_flags(RC::Unreal::UObject* save, std::span<const Flag> complete);
 
     std::optional<Bonuses> read_bonuses(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical_save);
+    bool refresh_disguise(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* personal_save,
+                          RC::Unreal::UObject* canonical_save);
     ApplyResult apply_guest(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
                             std::string_view session, std::string_view visit, std::string_view map, std::string_view scope,
                             std::span<const Flag> flags, std::span<const Bonus> bonuses);
