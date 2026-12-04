@@ -66,7 +66,7 @@ Captured in-game from [build rc-9ce343b](https://github.com/hypnotoadtrance/silv
 
 ## Limitations and known issues
 
-See the [Known Issues backlog](docs/KNOWN-ISSUES.md) for reported bugs, current work, and cases that need a two-PC retest.
+See the [Known Issues backlog](docs/KNOWN-ISSUES.md) for open reports and the [Steam retest route](docs/KNOWN-ISSUES.md#current-playtest-checks) for checks to group in one campaign.
 
 - **Campaign coverage.** Co-op is still in development. Some quests and dialogue triggers, faction updates, inventory actions, NPC behaviors, map exits, and scripted events lack complete multiplayer coverage.
 - **Visual and physical state.** Muted tests have covered guest-carried physics props, red flares, boar ragdoll dragging, and selected enemies and anomalies. Coverage varies by actor, weapon, item, and map. Release notes list the checks for each ZIP.
