@@ -1,0 +1,104 @@
+diff --git a/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp b/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp
+index 2951ec6b..f966016e 100644
+--- a/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp
++++ b/deps/first/Unreal/include/Unreal/Hooks/Internal/DetourInstance.hpp
+@@ -447,44 +447,65 @@ namespace RC::Unreal::Hook::Internal
+                     // Set the current callback data that's used for metadata access in the passed in CallbackData
+                     SetCurrentCallbackInfo(IterationData, CallbackInfo.get());
+
+-                    CallbackInfo->Callback(IterationData, Args...);
++                    if constexpr (DetourTarget == EDetourTarget::LoadMap)
++                    {
++                        // A failed observer must leave later travel checks and cleanup eligible.
++                        try
++                        {
++                            CallbackInfo->Callback(IterationData, Args...);
++                        }
++                        catch (const std::exception& ex)
++                        {
++                            RetireFailedCallback(IterationData, ex.what());
++                            continue;
++                        }
++                        catch (...)
++                        {
++                            RetireFailedCallback(IterationData, nullptr);
++                            continue;
++                        }
++                    }
++                    else
++                    {
++                        CallbackInfo->Callback(IterationData, Args...);
++                    }
+
+                     CallbackInfo->EndExecution();
+                 }
+             }
+             catch(const std::exception& ex)
+             {
+-                auto* CurrentCallback = GetCurrentCallbackInfo(IterationData);
+-                if (CurrentCallback && CurrentCallback->Invalidate())
+-                {
+-                    bDirty.store(true, std::memory_order_release);
+-                }
+-                if (CurrentCallback)
+-                {
+-                    CurrentCallback->EndExecution();
+-                }
+-                Output::send<LogLevel::Error>(STR("[{}.{}.{}] Hook threw exception: \"{}\", removing hook!\n"),
+-                                                CurrentCallback ? CurrentCallback->OwnerModName : STR("Unknown"),
+-                                                DetourName,
+-                                                CurrentCallback ? CurrentCallback->HookName : STR("Unknown"),
+-                                                ensure_str(ex.what()));
++                RetireFailedCallback(IterationData, ex.what());
+             }
+             catch(...)
+             {
+-                auto* CurrentCallback = GetCurrentCallbackInfo(IterationData);
++                RetireFailedCallback(IterationData, nullptr);
++            }
++        }
+
+-                if (CurrentCallback && CurrentCallback->Invalidate())
+-                {
+-                    bDirty.store(true, std::memory_order_release);
+-                }
+-                if (CurrentCallback)
+-                {
+-                    CurrentCallback->EndExecution();
+-                }
++        void RetireFailedCallback(TCallbackIterationData<InHookReturnType>& IterationData, const char* Message)
++        {
++            auto* CurrentCallback = GetCurrentCallbackInfo(IterationData);
++            if (CurrentCallback && CurrentCallback->Invalidate())
++            {
++                bDirty.store(true, std::memory_order_release);
++            }
++            if (CurrentCallback)
++            {
++                CurrentCallback->EndExecution();
++                SetCurrentCallbackInfo(IterationData, nullptr);
++            }
++            const auto Owner = CurrentCallback ? CurrentCallback->OwnerModName : STR("Unknown");
++            const auto Name = CurrentCallback ? CurrentCallback->HookName : STR("Unknown");
++            if (Message)
++            {
++                Output::send<LogLevel::Error>(STR("[{}.{}.{}] Hook threw exception: \"{}\", removing hook!\n"),
++                                             Owner, DetourName, Name, ensure_str(Message));
++            }
++            else
++            {
+                 Output::send<LogLevel::Error>(STR("[{}.{}.{}] Hook threw non-standard exception, removing hook!\n"),
+-                                                CurrentCallback ? CurrentCallback->OwnerModName : STR("Unknown"),
+-                                                DetourName,
+-                                                CurrentCallback ? CurrentCallback->HookName : STR("Unknown"));
++                                             Owner, DetourName, Name);
+             }
+         }
+
+@@ -528,4 +549,4 @@ namespace RC::Unreal::Hook::Internal
+     };
+ }
+
+-#pragma pop_macro("ensure")
+\ No newline at end of file
++#pragma pop_macro("ensure")
