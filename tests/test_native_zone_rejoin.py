@@ -26,7 +26,7 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
             host_session=self.visit[0], zone_epoch=self.visit[1], expected_zone=self.visit[2],
             invite={"character_id": "cccccccc-cccc-cccc-cccc-cccccccccccc", "native_zones": True},
             stopping=False, suspended=False, server_transitioning=False, needs_travel=True, game_visit=None,
-            native_return_reservation=None, native_return_retry_allowed=False,
+            native_return_reservation=None, native_return_retry_allowed=False, pending_game_join=None,
             guest_inventory_bootstrap=SimpleNamespace(hydrated=None), initial_entry_retry=self.retry,
             transport=SimpleNamespace(game_access=True, connected=False),
             bridge=SimpleNamespace(snapshot=Mock(), wait_for=AsyncMock()), control=SimpleNamespace(event=Mock()),
@@ -130,7 +130,7 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         self.client = SimpleNamespace(
             host_session="session", zone_epoch="city-epoch", expected_zone=CITY, needs_travel=True,
             stopping=False, suspended=False, server_transitioning=False, native_return_reservation=None,
-            gameplay_seen=1, last_game=self.joining, session_stop_reason=None,
+            pending_game_join=None, gameplay_seen=1, last_game=self.joining, session_stop_reason=None,
             transport=SimpleNamespace(game_access=True, game_packets_sent=0, game_packets_received=0,
                                       game_local_datagrams=0, session_end=None),
             bridge=SimpleNamespace(snapshot=Mock(return_value=self.joining),
@@ -465,7 +465,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         for resumed in (True, False):
             with self.subTest(resumed=resumed):
                 game = {"state": "connected", "map": CITY, "mode": "client", "save_scope": scope,
-                        "sequence": 10}
+                        "sequence": 10, "server_connection": True, NATIVE_RESIDENT_GUEST_STATUS: True}
 
                 async def command(action, *_):
                     if action == "native-resident-guest-return":
@@ -501,7 +501,9 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 client = Client(SimpleNamespace(event=Mock()), transport, invite, bridge,
                                 allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = client.game_visit = visit
-                client.last_game, client.needs_travel = dict(game), False
+                client.last_game, client.needs_travel = dict(game), not resumed
+                if not resumed:
+                    client.pending_game_join = visit, game["sequence"] - 1
 
                 self.assertEqual(await client.recover(), response)
 
@@ -513,6 +515,57 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 self.assertEqual(client.game_visit, visit)
                 self.assertFalse(client.needs_travel)
                 self.assertEqual(client.last_game["sequence"], 10 if resumed else 14)
+
+    async def test_late_stock_connection_finishes_the_original_join_without_returning_to_title(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, CITY
+        character = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        joining = {"state": "joining", "mode": "client", "map": MENU, "save_scope": scope,
+                   "server_connection": False, "sequence": 41, NATIVE_RESIDENT_GUEST_STATUS: True}
+        connected = dict(joining, state="connected", map=CITY, sequence=42, server_connection=True)
+
+        for ready_at_timeout in (True, False):
+            with self.subTest(ready_at_timeout=ready_at_timeout):
+                game = joining
+
+                async def wait_for(condition, *, timeout):
+                    nonlocal game
+                    self.assertFalse(condition(joining))
+                    if ready_at_timeout:
+                        game = connected
+                    raise TimeoutError
+
+                command = AsyncMock(return_value=joining)
+                bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True,
+                                         resident_guest_native_status=True, process=SimpleNamespace(poll=lambda: None),
+                                         snapshot=lambda: game, command=command, wait_for=AsyncMock(side_effect=wait_for))
+                transport = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=False,
+                                            session_end=None, reset_game_endpoint=Mock(), game_packets_sent=2,
+                                            game_packets_received=1, game_local_datagrams=2,
+                                            request=AsyncMock(return_value={"ok": False}))
+                client = Client(SimpleNamespace(event=Mock()), transport,
+                                {"character_id": character, "native_zones": True},
+                                bridge, allowed_maps=frozenset({CITY}))
+                client.host_session, client.zone_epoch, client.expected_zone = visit
+                if ready_at_timeout:
+                    await client.open_game_link()
+                else:
+                    with self.assertRaises(TimeoutError):
+                        await client.open_game_link()
+                    for stale in (
+                        dict(connected, sequence=joining["sequence"]),
+                        dict(connected, save_scope="d" * 32),
+                        dict(connected, server_connection=False),
+                    ):
+                        self.assertFalse(client._finish_pending_game_join(visit, stale))
+                    self.assertFalse(client._finish_pending_game_join((session, "e" * 32, CITY), connected))
+                    game = connected
+                    await client.reconcile_game()
+
+                command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000")
+                self.assertEqual(client.game_visit, visit)
+                self.assertEqual(client.last_game, connected)
+                self.assertFalse(client.needs_travel)
 
     async def test_active_join_follows_a_new_visit_and_ignores_the_old_connection(self):
         session, epoch, successor = "a" * 32, "b" * 32, "c" * 32
@@ -758,7 +811,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         host.returning_guests = ["peer"]
         host.party = {"wipe": None, "pending_spawns": {}}
         host.enrollment = SimpleNamespace(pending=SimpleNamespace(guest_id="other", id=4))
-        host.return_waiting, host.return_census_floor = 7, None
+        host.return_waiting, host.handshake_census_floor = 7, None
         query = {"action": "snapshot", "zone_epoch": host.zone_epoch, WORLD_START: True}
 
         blocked = host.guest_request("peer", query)
@@ -773,7 +826,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                           allowed["native_return_retry_allowed"]), ("guest2", 7, True))
         self.assertIn(WORLD_START, allowed)
 
-        host.return_census_floor = host.last_game["sequence"] = 10
+        host.handshake_census_floor = host.last_game["sequence"] = 10
         waiting = host.guest_request("peer", query)
         self.assertTrue(waiting["travel_in_progress"])
         self.assertNotIn(WORLD_START, waiting)

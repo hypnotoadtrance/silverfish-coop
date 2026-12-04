@@ -7246,6 +7246,7 @@ class Client:
         self.empty_zone_retry = native_zone_rejoin.EmptyZoneRetry()
         self.initial_entry_retry = native_zone_rejoin.InitialEntryRetry()
         self.game_visit: tuple[str, str, str] | None = None
+        self.pending_game_join: tuple[tuple[str, str, str], int] | None = None
         self.last_reload_intent = 0
         self.tube_reload = None
         self.native_reload_projection_sequence = 0
@@ -7339,6 +7340,8 @@ class Client:
         if not isinstance(session, str) or len(session) != 32:
             await self.transport.disconnect()
             raise RuntimeError("Host did not return a valid session ID")
+        if result.get("resumed") is not True:
+            self.pending_game_join = None
         if self.host_session and self.host_session != session:
             await self.clear_zone_loading()
             self.zone_fade_from = None
@@ -7435,6 +7438,7 @@ class Client:
             if not native_mindcore_carry.token(self.host_session) or not native_mindcore_carry.token(self.zone_epoch):
                 raise RuntimeError("The native client requires an authenticated host and zone")
             arguments = visit
+        self.pending_game_join = None
         if renew_endpoint:
             await self.transport.renew_game_endpoint()
             self.endpoint = f"127.0.0.1:{self.transport.address[1]}"
@@ -7446,7 +7450,8 @@ class Client:
             return
         if not native_zone_rejoin.preserves_private_scope(self, self.bridge.snapshot()):
             raise RuntimeError("The private guest save scope changed before native rejoin")
-        if arguments and getattr(self.bridge, "resident_guest_lifecycle", False):
+        resident_join = arguments and getattr(self.bridge, "resident_guest_lifecycle", False)
+        if resident_join:
             scope = self.invite["character_id"].replace("-", "")
             loopback_port = self.endpoint.removeprefix("127.0.0.1:")
             started = await self.bridge.command("native-resident-guest-join", scope, *arguments, loopback_port, *world_start)
@@ -7454,8 +7459,11 @@ class Client:
             started = await self.bridge.command("join", self.endpoint, *arguments, *world_start)
         if not native_zone_rejoin.may_join(self, visit):
             return
+        sequence = started.get("sequence")
+        if resident_join and type(sequence) is int:
+            self.pending_game_join = visit, sequence
         self.last_game = started
-        await self.wait_game_link(timeout, visit=visit, after_sequence=started.get("sequence"))
+        await self.wait_game_link(timeout, visit=visit, after_sequence=sequence)
 
     async def wait_game_link(self, timeout: float, *, visit=None, after_sequence=None) -> None:
         visit = visit or (self.host_session, self.zone_epoch, self.expected_zone)
@@ -7488,7 +7496,10 @@ class Client:
         except TimeoutError:
             if not native_zone_rejoin.may_join(self, visit):
                 return
-            self.last_game = self.bridge.snapshot() or self.last_game
+            snapshot = self.bridge.snapshot()
+            if self.pending_game_join and self._finish_pending_game_join(visit, snapshot):
+                return
+            self.last_game = snapshot or self.last_game
             self.control.event("native_game_join_timeout", zone_epoch=self.zone_epoch,
                                phase=self.last_game.get("state"), map=self.last_game.get("map"),
                                diagnostic=self.last_game.get("diagnostic"),
@@ -7501,7 +7512,23 @@ class Client:
                 with contextlib.suppress(asyncio.CancelledError):
                     await watcher
 
+    def _finish_pending_game_join(self, visit, snapshot: dict | None) -> bool:
+        # A newer native frame can settle an accepted join after the wait ended.
+        # Require the same visit and private save before skipping another stock load.
+        pending = self.pending_game_join
+        if (pending is None or pending[0] != visit or not snapshot
+                or (snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) != ("client", "connected", visit[2])
+                or snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is not True or snapshot.get("server_connection") is not True
+                or snapshot.get("save_scope") != self.invite["character_id"].replace("-", "")
+                or type(snapshot.get("sequence")) is not int or snapshot["sequence"] <= pending[1]
+                or self.bridge.process.poll() is not None):
+            return False
+        self._complete_game_link(snapshot)
+        self.control.event("native_guest_late_join_completed", zone_epoch=visit[1], map=visit[2])
+        return True
+
     def _complete_game_link(self, connected: dict) -> None:
+        self.pending_game_join = None
         self.last_game = connected
         self.world_view_cursor = None
         self.world_view_projected_at = 0.0
@@ -7512,6 +7539,7 @@ class Client:
         self.empty_zone_retry.clear()
 
     async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> None:
+        self.pending_game_join = None
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
@@ -7547,6 +7575,8 @@ class Client:
             return
         return_visit = self.host_session, self.zone_epoch, self.expected_zone
         if not native_zone_rejoin.may_join(self, return_visit):
+            return
+        if self.pending_game_join and self._finish_pending_game_join(return_visit, state):
             return
         self.empty_zone_retry.note_title_ejection(self, state)
         previous = self.game_visit
@@ -7606,7 +7636,10 @@ class Client:
             current = native_zone_rejoin.reserved_return_frame(self, return_visit)
             if current is None:
                 return
-            if current.get("state") == "connected" and current.get("map") == return_visit[2]:
+            if self.pending_game_join:
+                if self._finish_pending_game_join(return_visit, current):
+                    return
+            elif current.get("state") == "connected" and current.get("map") == return_visit[2]:
                 self._complete_game_link(current)
                 return
             if self.native_return_reservation != reservation or not self.native_return_retry_allowed:
