@@ -7334,6 +7334,7 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
             runtime.write_json(shared / "a-stock-melee-before-relay.json", {
                 **identity, **local_motion, "report": record.body,
             })
+            await message(shared / "b-stock-melee-stowed.json", match, timeout=10)
         return await send(worker, record)
 
     async def stage():
@@ -7457,6 +7458,11 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
                     break
             else:
                 raise AssertionError(f"Guest could not reach the toolbox with a stock sweep: {attempt!r}")
+            predicted = await message(shared / "a-stock-melee-before-relay.json", match, timeout=10)
+            assert predicted["report"].startswith(f"{guid}|{target};"), predicted
+            stowed = await _stock_melee_fixture(fixture, 91, f"{owner}|stow", "stock-melee-host-stowed", 8)
+            assert stowed == [guid, target] and not (await readback())[3], stowed
+            runtime.write_json(shared / "b-stock-melee-stowed.json", {**identity, "guid": guid})
             operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
             contact = await wait_for(lambda: outcome(operation), "the host's melee receipt for the guest's action", timeout=10)
         runtime.write_json(shared / "b-stock-melee-receipt.json", {**identity, "contact": contact})
@@ -7486,6 +7492,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         runtime.write_json(shared / "b-stock-melee-proof.json", {
             **identity, "verified": True, "target": target, "guid": guid, "before": before, "after": after,
             "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact, "avatar_clip": cue["clip"],
+            "stowed_before_relay": True,
             "prior_checkpoint_mirror": mirror,
             "read_only_recovery": True,
         })

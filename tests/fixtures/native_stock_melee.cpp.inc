@@ -265,6 +265,8 @@ namespace
         auto* pawn = local;
         auto* save = canonical;
         auto owner = std::string_view{request.pawn};
+        const bool stow = host && request.action == 91 && owner.ends_with("|stow");
+        if (stow) owner.remove_suffix(std::string_view{"|stow"}.size());
         std::string player_target;
         std::optional<FixtureVector> player_point;
         if (host)
@@ -505,6 +507,26 @@ namespace
         if (host)
         {
             if (witness.health <= 0.) return "stock_melee_fixture_host_motion_unavailable";
+            if (stow)
+            {
+                auto* held = object_field(pawn, STR("EquipedItem"));
+                if (held_matches())
+                {
+                    if (witness.old_held.empty())
+                    {
+                        if (!stock_melee_retire_fixture_actor(pawn, world, held))
+                            return "stock_melee_fixture_host_stow_unverified";
+                        layout.selected->SetPropertyValueInContainer(save, witness.selected);
+                    }
+                    else if (!stock_melee_select(pawn, witness.selected))
+                        return "stock_melee_fixture_host_stow_selection_unavailable";
+                }
+                if (held_matches()) return "stock_melee_waiting_host_stow";
+                if (!exact_slot() || layout.selected->GetPropertyValueInContainer(save) != witness.selected ||
+                    melee_items::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) != witness.old_held)
+                    return "stock_melee_fixture_host_stow_outcome_unverified";
+                return std::format("stock-melee-host-stowed\t{}\t{}", melee_fixture_guid_text, label);
+            }
             if (player)
             {
                 const double amount = regen->GetPropertyValueInContainer(canonical);

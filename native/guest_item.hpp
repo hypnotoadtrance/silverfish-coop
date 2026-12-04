@@ -261,6 +261,7 @@ namespace silverfish::native_guest_item
     RC::Unreal::UObject* shared_npc_target(std::string_view identity, RC::Unreal::UWorld* world);
     RC::Unreal::UObject* shared_npc_reference(std::string_view identity, RC::Unreal::UWorld* world);
     std::string local_equipped_identity(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
+    RC::Unreal::UClass* carried_item_class(RC::Unreal::UObject* save, std::string_view guid);
     ShotView capture_shot_view(RC::Unreal::UObject* pawn, RC::Unreal::UObject* held, RC::Unreal::UObject* barrel = nullptr);
     bool take_ammo_supported(RC::Unreal::UObject* item_class, int rounds);
     struct TakeAmmoResult

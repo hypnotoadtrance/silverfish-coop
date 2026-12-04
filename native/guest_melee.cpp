@@ -49,6 +49,7 @@ namespace
     namespace cqc = silverfish::enemy_loot_profiles;
     namespace melee = silverfish::native_guest_melee;
     namespace guest_join = silverfish::native_guest_join;
+    namespace guest_item = silverfish::native_guest_item;
     namespace prop_motion = silverfish::native_stock_prop_motion;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = H::TCallbackIterationData<void>;
@@ -851,12 +852,21 @@ namespace
     std::int64_t serial{};
     std::array callbacks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
 
+    struct DeferredNpcContact
+    {
+        U::FWeakObjectPtr target;
+        Clock::time_point expires;
+        std::string guid;
+        GuestMeleeContact contact;
+    };
+
     struct ResidentContactScope
     {
         U::FWeakObjectPtr world, pawn, save, controller;
         std::string session, visit, map, owner;
         std::vector<PipeFence> fences;
         std::deque<melee::ResidentContact> pending;
+        std::deque<DeferredNpcContact> awaiting_npcs;
 
         bool current() const
         {
@@ -875,6 +885,44 @@ namespace
     thread_local ResidentContactScope resident_contacts;
     thread_local std::uint64_t resident_contact_sequence{};
     constexpr auto max_resident_contact_sequence = (std::uint64_t{1} << 53) - 1;
+    constexpr std::size_t resident_contact_limit = 32;
+    constexpr auto npc_reference_timeout = std::chrono::seconds{3};
+
+    bool resident_contact_room()
+    {
+        return resident_contacts.pending.size() < resident_contact_limit &&
+            resident_contact_sequence < max_resident_contact_sequence;
+    }
+
+    void resolve_deferred_npc_contacts(U::UWorld* world)
+    {
+        auto& awaiting = resident_contacts.awaiting_npcs;
+        const auto now = Clock::now();
+        for (auto it = awaiting.begin(); it != awaiting.end();)
+        {
+            auto* target = U::Cast<U::AActor>(it->target.Get());
+            if (now >= it->expires || !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
+            {
+                it = awaiting.erase(it);
+                continue;
+            }
+            if (resident_contact_room())
+            {
+                auto identity = guest_item::shared_contact_identity(target);
+                if (!identity.empty())
+                {
+                    // Assign the sequence when queued for relay so earlier unresolved
+                    // contacts cannot arrive behind a greater accepted sequence.
+                    it->contact.identity = std::move(identity);
+                    resident_contacts.pending.push_back({++resident_contact_sequence,
+                        std::move(it->guid), std::move(it->contact)});
+                    it = awaiting.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+    }
 
     void remember_reported_seat(U::UObject* pawn, U::UWorld* world)
     {
@@ -1608,7 +1656,7 @@ namespace
                 local, resident, resident ? &prop_hit : nullptr) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
-        U::FWeakObjectPtr hit_actor, hit_body;
+        U::FWeakObjectPtr hit_actor, hit_body, unresolved_npc;
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
@@ -1619,9 +1667,19 @@ namespace
             }
             identity = selected->runtime_reference ? std::format("runtime:{}", selected->runtime_reference)
                                                    : melee::player_contact_identity(receiver);
-            if (identity.empty()) identity = silverfish::native_guest_item::shared_contact_identity(receiver);
+            if (identity.empty()) identity = guest_item::shared_contact_identity(receiver);
+            if (resident && (identity.empty() || std::ranges::any_of(resident_contacts.awaiting_npcs,
+                    [receiver](const auto& entry) { return entry.target.Get() == receiver; })) &&
+                silverfish::campaign_npc::is_spawned_stock_npc(receiver))
+            {
+                auto* actor = U::Cast<U::AActor>(receiver);
+                auto* role = field<U::FByteProperty>(actor, STR("Role"));
+                if (role && role->GetPropertyValueInContainer(actor) == 1 &&
+                    silverfish::campaign_npc::is_actor_in_visible_world(actor, U::Cast<U::UWorld>(resident_contacts.world.Get())))
+                    unresolved_npc = actor;
+            }
             if (identity.empty()) status = "contact_identity_unavailable";
-            if (local && !identity.empty())
+            if (local && (!identity.empty() || unresolved_npc.Get()))
                 contact = guest_stock_damage(pawn, weapon, frame, *selected, identity, resident);
             // The reflected component is only valid in this call.
             selected->first = nullptr;
@@ -1630,8 +1688,14 @@ namespace
         {
             if (resident)
             {
-                if (resident_contacts.current() && resident_contacts.pending.size() < 32 &&
-                    resident_contact_sequence < max_resident_contact_sequence)
+                if (!resident_contacts.current()) return;
+                if (unresolved_npc.Get())
+                {
+                    if (resident_contacts.awaiting_npcs.size() < resident_contact_limit)
+                        resident_contacts.awaiting_npcs.push_back({unresolved_npc, Clock::now() + npc_reference_timeout,
+                            std::string{resident_guid}, std::move(*contact)});
+                }
+                else if (!contact->identity.empty() && resident_contact_room())
                 {
                     resident_contacts.pending.push_back({++resident_contact_sequence, std::string{resident_guid}, *contact});
                     // Predict only the local presentation of the same reported body.
@@ -2480,7 +2544,7 @@ namespace
     }
 
     melee::MeleeContactResult apply_contact(U::UObject* pawn, U::UObject* save, U::UObject* canonical,
-                                           const GuestMeleeContact& report)
+                                           const GuestMeleeContact& report, std::string_view weapon_guid = {})
     {
         if (!live(pawn) || !save || !canonical || object(pawn, STR("Save")) != save)
             return {"reported_contact_guest"};
@@ -2533,7 +2597,8 @@ namespace
         breacher->SetPropertyValueInContainer(storage, report.breach);
         const U::FWeakObjectPtr lifetime{target};
         const auto before = target_health(target, player);
-        reported_melee_effect(pawn, report, hit, impact);
+        if (weapon_guid.empty() || guest_item::local_equipped_identity(pawn, object(pawn, STR("EquipedItem"))) == weapon_guid)
+            reported_melee_effect(pawn, report, hit, impact);
         if (lifetime.Get() != target) return {"reported_contact_target"};
         target->ProcessEvent(call, storage);
         auto* remaining = lifetime.Get();
@@ -2710,19 +2775,27 @@ U::UObject* silverfish::native_guest_melee::player_contact_target(std::string_vi
     return match;
 }
 
-bool silverfish::native_guest_melee::ordinary_weapon(RC::Unreal::UObject* weapon)
+namespace
 {
-    if (!live(weapon)) return false;
-    auto* master = find<U::UClass>(master_path);
-    auto* type = weapon->GetClassPrivate();
-    if (!master || !type || type == master || !type->IsChildOf(master)) return false;
-    const auto name = type->GetPathName();
-    if (!silverfish::content_paths::item_class(std::wstring_view{name})) return false;
-    for (auto* tool_path : {crowbar_path, spade_path})
-        if (auto* tool = find<U::UClass>(tool_path); tool && type->IsChildOf(tool)) return false;
-    return !weapon->GetPropertyByNameInChain(STR("InputIntercept")) &&
-        local_function(weapon, master, STR("Use_Item_Primary"), 2) &&
-        local_function(weapon, master, STR("Contact"), 1);
+    bool ordinary_weapon_definition(U::UObject* weapon)
+    {
+        if (!weapon) return false;
+        auto* master = find<U::UClass>(master_path);
+        auto* type = weapon->GetClassPrivate();
+        if (!master || !type || type == master || !type->IsChildOf(master)) return false;
+        const auto name = type->GetPathName();
+        if (!silverfish::content_paths::item_class(std::wstring_view{name})) return false;
+        for (auto* tool_path : {crowbar_path, spade_path})
+            if (auto* tool = find<U::UClass>(tool_path); tool && type->IsChildOf(tool)) return false;
+        return !weapon->GetPropertyByNameInChain(STR("InputIntercept")) &&
+            local_function(weapon, master, STR("Use_Item_Primary"), 2) &&
+            local_function(weapon, master, STR("Contact"), 1);
+    }
+}
+
+bool melee::ordinary_weapon(U::UObject* weapon)
+{
+    return live(weapon) && ordinary_weapon_definition(weapon);
 }
 
 U::UObject* melee::fixture_first_combo_contact(U::UObject* pawn, U::UObject* weapon)
@@ -2809,6 +2882,7 @@ std::optional<melee::ResidentContact> melee::observe_ordinary_contact(const sess
         retire_ordinary_contacts();
         return {};
     }
+    if (!current.awaiting_npcs.empty()) resolve_deferred_npc_contacts(snapshot.world);
     if (current.pending.empty() || prop_motion::guest_impacts_pending()) return {};
     return current.pending.front();
 }
@@ -2833,14 +2907,12 @@ melee::MeleeContactResult melee::apply_ordinary_contact(U::UObject* pawn, U::UOb
         !silverfish::native_guest_regen::qualifies_detached_guest(pawn, detached, canonical))
         return {"reported_contact_guest"};
     if (const auto error = reported_contact_error(contact); !error.empty()) return {error};
-    auto* held = object(pawn, STR("EquipedItem"));
-    Guid expected{};
-    if (!guid_from(guid, expected) || !ordinary_weapon(held) || object(held, STR("User")) != pawn ||
-        object(held, STR("Player_Ref")) != pawn || silverfish::native_guest_item::local_equipped_identity(pawn, held) != guid)
-        return {"reported_contact_held_item"};
     try
     {
-        const auto result = apply_contact(pawn, detached, canonical, contact);
+        auto* weapon_class = guest_item::carried_item_class(detached, guid);
+        if (!weapon_class || !ordinary_weapon_definition(weapon_class->GetClassDefaultObject().Get()))
+            return {"reported_contact_carried_item"};
+        const auto result = apply_contact(pawn, detached, canonical, contact, guid);
         if (result.applied && (!std::isfinite(result.before) || !std::isfinite(result.after) || !std::isfinite(result.damage)))
             return {"mutation_unverified_guest_melee_contact_readback"};
         return result;

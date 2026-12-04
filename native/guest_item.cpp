@@ -8340,6 +8340,17 @@ std::string silverfish::native_guest_item::local_equipped_identity(Unreal::UObje
     return guid != Guid{} ? std::format("{:08X}{:08X}{:08X}{:08X}", guid[0], guid[1], guid[2], guid[3]) : std::string{};
 }
 
+Unreal::UClass* silverfish::native_guest_item::carried_item_class(Unreal::UObject* save, std::string_view guid)
+{
+    Context context;
+    context.save = save;
+    if (!Unreal::IsInGameThreadRaw() || !live(save) || save->GetClassPrivate() != find<Unreal::UClass>(save_path) ||
+        !parse_guid(guid, context.guid)) return nullptr;
+    Inventory inventory;
+    if (!locate(context, inventory).empty() || !inventory.item) return nullptr;
+    return Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item));
+}
+
 bool silverfish::native_guest_item::bind_stock_npc_contact_reference(Unreal::UObject* candidate)
 {
     if (!Unreal::IsInGameThreadRaw() || !live(candidate) ||
