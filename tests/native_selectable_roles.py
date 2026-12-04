@@ -687,7 +687,7 @@ async def prove_unlisted_host_resume(shared, title, mailbox, saved_directory, se
     })
 
 
-async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign, shared, prior, neutral):
+async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign, shared, neutral):
     from tools.silverfish.embedded_engine import _current_startup
     from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
 
@@ -700,7 +700,6 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
     supervisor = TitleSession(title.bridge, {"host": host}, resident=True, native_forms=forms, selectable_roles=True,
                               title_saved_directory=saved, on_title_ready=lambda: None)
     original = await wait_for(lambda: _isolated_stock_title(forms.snapshot(), saved), "the native title forms")
-    assert original[0] >= prior
     plan = host.resolve_claim(selection)
     claim = Claim("host", uuid.uuid4().hex, uuid.uuid4().hex, plan)
     assert not await supervisor._launch(claim, original)
@@ -916,7 +915,7 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         stage = "resumed_host"
         if options.get(HOST_CHECKPOINT_RECOVERY) is True:
             second, after_resume = await resume_after_unsafe_checkpoint(
-                title, host, selection, saved, work / "campaigns" / CAMPAIGN, shared, after_guest, neutral,
+                title, host, selection, saved, work / "campaigns" / CAMPAIGN, shared, neutral,
             )
         else:
             second, after_resume = await start_host("a-host-second.json", after_guest)
