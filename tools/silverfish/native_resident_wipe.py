@@ -635,8 +635,11 @@ class HostWipe:
     async def _finish(self, host, bridge):
         draft = self.draft
         casualties = host.resident_party.casualties
-        if (self.arrived != draft.members.keys() - {"host"}
-                or any(owner not in casualties or casualties[owner].applied != "standing" for owner in draft.members)):
+        # Recovery has already applied every confirmed partition. The active roster
+        # includes disconnected guests during grace and drops them on expiry.
+        active = draft.members.keys() & set(host.roles().values())
+        if (not (active - {"host"}) <= self.arrived
+                or any(owner not in casualties or casualties[owner].applied != "standing" for owner in active)):
             return
         await self.command(bridge, draft.visit, "host", draft.members["host"].pawn, draft.identifier, "close")
         host.party["wipe"] = None

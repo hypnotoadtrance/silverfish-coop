@@ -9,7 +9,8 @@ from tools.silverfish.travel import EXCHANGE, OBSERVATORY
 from tools.silverfish.service import Host
 
 from tests.test_native_resident_party import (
-    AREA, BRIDGE, EPOCH, HOST_PAWN, HOST_VISIT, LOCAL_GUEST_PAWN, NEAR, NEAR_PAWN, OPERATION, SAVE, SESSION,
+    AREA, BRIDGE, EPOCH, FAR, FAR_PAWN, HOST_PAWN, HOST_VISIT, LOCAL_GUEST_PAWN, NEAR, NEAR_PAWN,
+    OPERATION, SAVE, SESSION,
     PartyHost,
 )
 
@@ -277,6 +278,51 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(host.party["wipe"])
         self.assertEqual(verbs().count("close"), 1)
 
+    async def test_settled_same_map_wipe_waits_only_for_guests_with_an_active_lease(self):
+        for acknowledged in (False, True):
+            with self.subTest(acknowledged=acknowledged):
+                host = PartyHost()
+                host.roles = Mock(return_value={"host": "host", "guest1": NEAR, "guest2": FAR})
+                host.recipients.pop(NEAR)
+                visit = (AREA, SAVE, HOST_VISIT)
+                host.resident_party = recovery.HostRecovery()
+                host.resident_party.visit = visit
+                host.resident_party.casualties = {
+                    "host": recovery.Casualty(HOST_PAWN, "1", "standing"),
+                    FAR: recovery.Casualty(FAR_PAWN, "3", "standing"),
+                }
+                host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR, FAR]}
+                worker = wipe.HostWipe()
+                worker.draft = wipe.Draft(IDENTIFIER, visit, EPOCH, {
+                    "host": wipe.Binding(HOST_PAWN, "1"),
+                    NEAR: wipe.Binding(NEAR_PAWN, "2"),
+                    FAR: wipe.Binding(FAR_PAWN, "3"),
+                }, wipe.Rules(1, False, False))
+                worker.recovery = ANCHOR, {**POSITIONS, FAR: (FAR_PAWN, ["228", "2", "3", "100"])}
+                worker.arrived.add(FAR)
+                if acknowledged:
+                    worker.arrived.add(NEAR)
+                bridge = SimpleNamespace(command=AsyncMock())
+                players = {owner: player.copy() for owner, player in host.party["players"].items()}
+
+                await worker.advance(host, bridge)
+                bridge.command.assert_not_awaited()
+                self.assertIsNotNone(host.party["wipe"])
+
+                host.roles.return_value = {"host": "host", "guest2": FAR}
+                worker.arrived.remove(FAR)
+                worker.retry_at = 0
+                await worker.advance(host, bridge)
+                bridge.command.assert_not_awaited()
+
+                worker.arrived.add(FAR)
+                worker.retry_at = 0
+                await worker.advance(host, bridge)
+                bridge.command.assert_awaited_once_with(
+                    wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "close", "-", timeout=1.5, update_status=False)
+                self.assertIsNone(host.party["wipe"])
+                self.assertIsNone(worker.draft)
+                self.assertEqual(host.party["players"], players)
 
 
     async def test_cross_map_waits_for_guest_source_settlement_before_travel(self):
