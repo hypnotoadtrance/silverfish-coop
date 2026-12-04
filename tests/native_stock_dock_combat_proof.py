@@ -1,7 +1,6 @@
 """Exercise the same authored Dock worker and its real stock loot in a two-seat native run."""
 
 import asyncio
-from contextlib import asynccontextmanager
 from dataclasses import replace
 import math
 import os
@@ -24,7 +23,9 @@ from tools.silverfish.guest_weapon_profiles import (
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
-from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
+from ._native_resident_host_detached_save_fixture import (
+    SELECTABLE_SETTINGS, character_state, fingerprint, message, wait_for, worker_events,
+)
 from ._native_stock_door_live_fixture import run_optional
 
 
@@ -1729,18 +1730,26 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
     assert initial and max(initial) > 0, initial
     started = time.monotonic()
     record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, lights=initial)
-    # The stock launcher prop starts its fade after 180 game seconds.
-    await asyncio.sleep(165)
-    faded = None
-    async with asyncio.timeout(52):
-        while (lights := await phase()) is not None:
-            if all(level <= .95 * start for level, start in zip(lights, initial, strict=True)) and faded is None:
-                faded = {"seconds": time.monotonic() - started, "lights": lights}
-                record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, **faded)
-            await asyncio.sleep(.2)
+    peaks, last_seen, fade_seconds, gone = initial, 0., None, False
+    while (elapsed := time.monotonic() - started) < 217:
+        lights = await phase()
+        if lights is None:
+            gone = True
+            break
+        last_seen = elapsed
+        peaks = tuple(max(peak, level) for peak, level in zip(peaks, lights, strict=True))
+        if fade_seconds is None and all(level <= .95 * peak for level, peak in zip(lights, peaks, strict=True)):
+            fade_seconds = elapsed
+            record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, seconds=elapsed, lights=lights)
+        # Sample the early part for premature retirement, then sample more
+        # often around stock's 180 game-second fade.
+        await asyncio.sleep(2 if elapsed < 145 else .15)
     record(shared, f"{side}-stock-dock-launcher-flare-expired", identity,
-           seconds=time.monotonic() - started, fade_seen=faded is not None)
-    assert faded is not None, "The stock flare disappeared before this seat observed its lights fade"
+           seconds=time.monotonic() - started, fade_seen=fade_seconds is not None,
+           last_seen=last_seen, gone=gone)
+    peer = "a" if side == "b" else "b"
+    await witness(shared, f"{peer}-stock-dock-launcher-flare-expired", identity, timeout=15)
+    assert gone and fade_seconds is not None, ("Incomplete stock flare fade", last_seen, fade_seconds)
 
 
 async def read_launcher_payload(fixture, kind):
@@ -1750,18 +1759,18 @@ async def read_launcher_payload(fixture, kind):
     return {"reference": int(reference), "position": tuple(map(float, position))}
 
 
-@asynccontextmanager
-async def spent_launcher_gas(fixture):
+async def stage_spent_launcher_gas(fixture):
     raw = await fixture_reply(fixture, 194, "payload-launch|gas")
     assert raw == b"stock-dock-payload-launched", raw
-    try:
-        await wait_gas_phase(fixture, b"active", 12)
-        await wait_gas_phase(fixture, b"inactive", 105)
-        await wait_gas_phase(fixture, b"retired", 20)
-        yield await read_launcher_payload(fixture, "gas")
-    finally:
-        cleared = await fixture_reply(fixture, 194, "payload-clear|gas")
-        assert cleared == b"stock-dock-payload-cleared", cleared
+    await wait_gas_phase(fixture, b"active", 12)
+    await wait_gas_phase(fixture, b"inactive", 105)
+    await wait_gas_phase(fixture, b"retired", 20)
+    return await read_launcher_payload(fixture, "gas")
+
+
+async def clear_spent_launcher_gas(fixture):
+    cleared = await fixture_reply(fixture, 194, "payload-clear|gas")
+    assert cleared == b"stock-dock-payload-cleared", cleared
 
 
 async def verify_spent_launcher_gas(fixture, host):
@@ -1771,7 +1780,7 @@ async def verify_spent_launcher_gas(fixture, host):
     return guest
 
 
-async def launcher_payload(shared, fixture, identity, kind, *, host=False):
+async def launcher_payload(shared, fixture, identity, kind, *, host=False, observe_lifetime=False):
     prefix = f"stock-dock-launcher-payload-{kind}"
 
     async def action(verb, **kwargs):
@@ -1785,7 +1794,7 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False):
             replica = await witness(shared, f"a-{prefix}-replica", identity)
             last = await read_launcher_payload(fixture, kind)
             assert min(math.dist(replica["position"], pose["position"]) for pose in (first, last)) < 200, (replica, first, last)
-            if kind == "flare":
+            if observe_lifetime:
                 await observe_launcher_flare_lifetime(action, shared, identity, "b")
         finally:
             assert await action("clear") == b"stock-dock-payload-cleared"
@@ -1796,7 +1805,7 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False):
         remote = await read_launcher_payload(fixture, kind)
         assert 0 < remote["reference"] <= 65535, remote
         record(shared, f"a-{prefix}-replica", identity, **remote)
-        if kind == "flare":
+        if observe_lifetime:
             await observe_launcher_flare_lifetime(action, shared, identity, "a")
         await witness(shared, f"b-{prefix}-cleared", identity)
         assert await action("gone", retry=(b"dock_payload_fixture_waiting_retirement",)) == b"stock-dock-payload-gone"
@@ -1832,9 +1841,11 @@ async def guest(shared, fixture, client, identity, role_frame):
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
+        natural_flare = runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_flare_lifetime") is True
         for kind in ("flare", "gas"):
-            await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind),
-                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if kind == "flare" else 32)
+            observe = natural_flare and kind == "flare"
+            await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind, observe_lifetime=observe),
+                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if observe else 32)
     returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
     if os.environ.get(DEBRIS_FLAG) == "1":
         def current_roster():
@@ -1889,9 +1900,12 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
             await run_optional(shared, current, "b", host_reload_family(shared, fixture, engine, worker,
                                                                        current, current_pawn, checkpoint, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
+        natural_flare = runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_flare_lifetime") is True
         for kind in ("flare", "gas"):
-            await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True),
-                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if kind == "flare" else 32)
+            observe = natural_flare and kind == "flare"
+            await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True,
+                               observe_lifetime=observe), name=f"dock-launcher-payload-{kind}", area=DOCK,
+                               timeout=232 if observe else 32)
     returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                              ROUTES[1], checkpoint, bound, "return")
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
