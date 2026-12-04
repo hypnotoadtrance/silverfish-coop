@@ -415,6 +415,8 @@ namespace silverfish::stock_power_fixture
 
     std::string read(const power::Seat& seat, std::string_view name)
     {
+        const bool sample_media = name.starts_with("sample-media@");
+        if (sample_media) name.remove_prefix(13);
         const bool frame_lamp = name.starts_with("frame-lamp@");
         const bool sample_lamp = name.starts_with("sample-lamp@");
         if (frame_lamp) name.remove_prefix(11);
@@ -476,6 +478,7 @@ namespace silverfish::stock_power_fixture
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
+        if (sample_media) return "stock-media-file\t" + state->media;
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (name == warehouse_latch)
         {

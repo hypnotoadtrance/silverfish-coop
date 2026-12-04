@@ -15,6 +15,7 @@ namespace silverfish::native_stock_power
     {
         bool powered{};
         LampCondition lamp{};
+        std::string media{};
         bool operator==(const State&) const = default;
     };
 
@@ -57,9 +58,11 @@ namespace silverfish::native_stock_power
     // A resolved persistent actor has no streamed occurrence. An unavailable target has no value.
     std::optional<RC::Unreal::UObject*> projection_target(const Seat& seat, std::string_view actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
+    bool media_filename(std::string_view filename);
     Result dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
                     RC::Unreal::UObject* guest_save, std::string_view actor, bool desired);
-    std::string_view apply(const Seat& seat, std::string_view actor, State state, bool play_motion);
+    std::string_view apply(const Seat& seat, std::string_view actor, const State& state, bool play_motion,
+                           std::uint64_t version);
     void maintain_guest(const Seat& seat);
     bool retire_presentation(const Seat& seat, std::string_view actor);
     void clear_scope();

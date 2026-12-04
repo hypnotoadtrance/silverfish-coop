@@ -8,6 +8,43 @@ from tools.silverfish.travel import OBSERVATORY
 
 
 class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_powered_media_projects_a_changed_filename_without_toggling_power(self):
+        area = OBSERVATORY
+        actor = f"Prop_Radio01_C {area}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        session, epoch, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        filename = "Sourire d’Avril.wav"
+
+        def line(clip, version, power=1):
+            return f"{switches.TAG}\t{area}\t{actor}\t{power}\t0\t0\t0\t-\t-\tmedia={clip}\tv={version}"
+
+        old = switches.parse(line("Old Song.wav", 4).split("\t"), "hosting", area)
+        new = switches.parse(line(filename, 5).split("\t"), "hosting", area)
+        for invalid in ("../Radio.wav", "file://Radio.wav", "Radio|Track.wav", "clip.exe", "\ud800.wav"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                switches.parse(line(invalid, 5).split("\t"), "hosting", area)
+        with self.assertRaises(ValueError):
+            switches.parse(line(filename, 5, power=0).split("\t"), "hosting", area)
+
+        fields = (nonce, switches.RESIDENT_PROJECT, area, "@".join((session, epoch, save, pawn)), "-",
+                  f"{actor}|1|media={filename}|5")
+        raw = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t7\t{pawn}\taccepted\t-\n"
+               + line(filename, 5) + "\n")
+        reply = switches.parse_resident_reply(raw, fields)
+        with self.assertRaisesRegex(RuntimeError, "verify the requested state"):
+            switches.parse_resident_reply(raw.replace(filename, "Different.wav"), fields)
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 6,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True,
+                switches.KEY: {actor: old}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn), bridge=bridge)
+        frame = {"map": area, "epoch": epoch, "switches": {actor: new}}
+        view = switches.GuestView()
+        client.last_game = await view.project_resident(client, frame)
+        self.assertEqual(client.last_game[switches.KEY], {actor: new})
+        self.assertIs(await view.project_resident(client, frame), client.last_game)
+        bridge.command.assert_awaited_once_with(*fields[1:], timeout=2, update_status=False)
+
     async def test_late_guest_gets_broken_streamed_light_after_host_leaves_the_room(self):
         host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
                             "build", None, "127.0.0.1", 0, False, None,

@@ -2752,6 +2752,11 @@ namespace
         frame.append(state.powered ? "\t1" : "\t0").append("\t0\t0\t0\t-\t-");
         if (const auto lamp = lamp_condition(state.lamp); lamp != "-")
             frame.append("\t").append(lamp);
+        else if (!state.media.empty())
+        {
+            frame.append("\tmedia=");
+            append_status_field(frame, state.media);
+        }
         if (version)
             frame.append("\tv=").append(std::to_string(version));
         frame.push_back('\n');
@@ -7809,6 +7814,8 @@ namespace
     {
         if (powered != "0" && powered != "1") return {};
         if (condition == "-") return power::State{powered == "1"};
+        if (powered == "1" && condition.starts_with("media=") && power::media_filename(condition.substr(6)))
+            return power::State{true, power::LampCondition::none, std::string{condition.substr(6)}};
         if (condition == "intact") return power::State{powered == "1", power::LampCondition::intact};
         if (powered == "0" && condition == "broken") return power::State{false, power::LampCondition::broken};
         if (powered == "0" && condition == "removed") return power::State{false, power::LampCondition::removed};
@@ -7887,7 +7894,7 @@ namespace
                                 cache->pending = 0;
                             if (cache->pending || cache->version > static_cast<std::uint64_t>(*version)) continue;
                             // A first observation or a reloaded occurrence restores the door silently.
-                            if (!power::apply(seat, cache->actor, *expected, cache->state.has_value()).empty()) continue;
+                            if (!power::apply(seat, cache->actor, *expected, cache->state.has_value(), *version).empty()) continue;
                             cache->state = expected;
                             cache->version = *version;
                             append_power_state(rows, area, cache->actor, *expected, cache->version);

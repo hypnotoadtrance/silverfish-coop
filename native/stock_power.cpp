@@ -17,6 +17,7 @@
 #include <Helpers/String.hpp>
 #include <Unreal/AActor.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
+#include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
@@ -284,6 +285,89 @@ namespace
         const auto lamp = !device.broken ? Lamp::none :
             device.broken->GetPropertyValueInContainer(receiver) ? Lamp::broken : Lamp::intact;
         return {lamp != Lamp::broken && device.power->GetPropertyValueInContainer(receiver), lamp};
+    }
+
+    constexpr auto media_type = STR("/Script/MediaAssets.MediaPlayer");
+    constexpr std::string_view radio_directory = "Music/Radio/", television_directory = "Movies/TV_Clips/";
+
+    std::string_view media_directory(const Device& device)
+    {
+        if (device.profile->kind == Kind::radio) return radio_directory;
+        if (device.profile->kind == Kind::television && !live(object(device.actor, STR("MediaOverride"))))
+            return television_directory;
+        return {};
+    }
+
+    U::UObject* media_player(const Device& device, std::string_view directory)
+    {
+        auto* player = object(device.actor, directory == radio_directory ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
+        if (!reflected::exact(player, media_type)) return nullptr;
+        if (directory == radio_directory)
+            return player->GetOuterPrivate() == device.actor ? player : nullptr;
+        return player == find(STR("/Game/Assets/Videos/TV_MediaPlayer.TV_MediaPlayer")) ? player : nullptr;
+    }
+
+    bool media_matches_directory(std::string_view filename, std::string_view directory)
+    {
+        if (!Power::media_filename(filename)) return false;
+        const auto extension = filename.substr(filename.rfind('.'));
+        return directory == radio_directory ? extension == ".wav" :
+            directory == television_directory && (extension == ".mov" || extension == ".mp4");
+    }
+
+    std::string playing_file(U::UObject* player, std::string_view directory)
+    {
+        reflected::Call get{player, STR("/Script/MediaAssets.MediaPlayer:GetUrl"), 1, sizeof(U::FString)};
+        if (!get.param<U::FStrProperty>(STR("ReturnValue"), 0, sizeof(U::FString), true)) return {};
+        U::FString url;
+        player->ProcessEvent(get.target, &url);
+        if (url.Len() <= 0 || url.Len() > 2048) return {};
+        auto text = RC::to_utf8_string(std::wstring_view{*url, static_cast<std::size_t>(url.Len())});
+        std::ranges::replace(text, '\\', '/');
+        const auto marker = std::string{"/Content/"}.append(directory);
+        const auto offset = text.rfind(marker);
+        if (!text.starts_with("file://") || offset == std::string::npos) return {};
+        const auto file = std::string_view{text}.substr(offset + marker.size());
+        return media_matches_directory(file, directory) ? std::string{file} : std::string{};
+    }
+
+    bool open_media_file(U::UObject* player, std::string_view directory, std::string_view filename)
+    {
+        if (!live(player) || !media_matches_directory(filename, directory)) return false;
+        auto* paths = find(STR("/Script/Engine.Default__BlueprintPathsLibrary"));
+        reflected::Call content{paths, STR("/Script/Engine.BlueprintPathsLibrary:ProjectContentDir"), 1, sizeof(U::FString), true};
+        if (!content.param<U::FStrProperty>(STR("ReturnValue"), 0, sizeof(U::FString), true)) return false;
+        U::FString root;
+        paths->ProcessEvent(content.target, &root);
+        if (root.Len() <= 0 || root.Len() > 1024) return false;
+        std::wstring path{*root, static_cast<std::size_t>(root.Len())};
+        if (!path.ends_with(L'/') && !path.ends_with(L'\\')) path.push_back(L'/');
+        path.append(RC::to_wstring(directory)).append(RC::to_wstring(filename));
+
+        struct Open { U::FString path; std::uint8_t result{}; };
+        constexpr auto result_offset = offsetof(Open, result);
+        reflected::Call exists{paths, STR("/Script/Engine.BlueprintPathsLibrary:FileExists"), 2, result_offset + 1, true};
+        auto* found = exists.param<U::FBoolProperty>(STR("ReturnValue"), result_offset, 1, true);
+        if (!found || !exists.param<U::FStrProperty>(STR("InPath"), 0, sizeof(U::FString))) return false;
+        Open args{U::FString{path}};
+        paths->ProcessEvent(exists.target, &args);
+        if (!found->GetPropertyValueInContainer(&args)) return false;
+
+        reflected::Call open{player, STR("/Script/MediaAssets.MediaPlayer:OpenFile"), 2, result_offset + 1};
+        auto* result = open.param<U::FBoolProperty>(STR("ReturnValue"), result_offset, 1, true);
+        if (!result || !open.param<U::FStrProperty>(STR("FilePath"), 0, sizeof(U::FString))) return false;
+        args.result = 0;
+        player->ProcessEvent(open.target, &args);
+        return result->GetPropertyValueInContainer(&args);
+    }
+
+    Power::State observed_state(const Device& device)
+    {
+        auto observed = state(device);
+        const auto directory = media_directory(device);
+        if (observed.powered && !directory.empty())
+            if (auto* player = media_player(device, directory)) observed.media = playing_file(player, directory);
+        return observed;
     }
 
     bool token(std::string_view text)
@@ -645,12 +729,22 @@ namespace
         door::Outcome destination;
         double deadline{};
     };
+    struct GuestMedia
+    {
+        std::string actor, filename;
+        U::FWeakObjectPtr source, level, player;
+        Clock::time_point check_at;
+        std::uint64_t version{};
+        unsigned attempts{};
+    };
     struct GuestView
     {
         U::FWeakObjectPtr world, pawn, save;
         std::vector<GuestMirror> entries;
         std::vector<GuestAlarm> alarms;
         std::vector<GarageAudio> garages;
+        std::vector<GuestMedia> media;
+        Clock::time_point media_check_at;
     };
     thread_local GuestView guest;
 
@@ -795,6 +889,63 @@ namespace
             guest.world = seat.world;
             guest.pawn = seat.pawn;
             guest.save = seat.save;
+        }
+    }
+
+    void project_media(const Power::Seat& seat, const Device& device, std::string_view actor,
+                       const Power::State& expected, std::uint64_t version)
+    {
+        adopt_guest(seat);
+        auto& entries = guest.media;
+        const auto previous = std::ranges::find(entries, actor, &GuestMedia::actor);
+        const auto directory = media_directory(device);
+        auto* player = expected.powered && media_matches_directory(expected.media, directory)
+            ? media_player(device, directory) : nullptr;
+        if (!player)
+        {
+            if (previous != entries.end()) entries.erase(previous);
+            return;
+        }
+        if (previous != entries.end() && previous->source.Get() == device.actor &&
+            previous->player.Get() == player && previous->filename == expected.media)
+        {
+            previous->version = version;
+            return;
+        }
+        // The stock TV fires its channel change after a brief static effect.
+        const auto delay = device.profile->kind == Kind::television ? 750 : 0;
+        GuestMedia update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(), player,
+            Clock::now() + std::chrono::milliseconds{delay}, version};
+        if (previous != entries.end()) *previous = std::move(update);
+        else if (entries.size() < max_actors) entries.push_back(std::move(update));
+    }
+
+    void maintain_media(const Power::Seat& seat)
+    {
+        const auto now = Clock::now();
+        if (guest.media_check_at > now) return;
+        guest.media_check_at = now + std::chrono::milliseconds{250};
+        const auto active = [&](const GuestMedia& entry) {
+            const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
+            auto* actor = entry.source.Get();
+            return live(actor) && live(entry.player.Get()) && visible_level(entry.level.Get(), seat.world) &&
+                flag(actor, directory == radio_directory ? STR("Powered") : STR("Power")) &&
+                (directory == radio_directory || !live(object(actor, STR("MediaOverride"))));
+        };
+        std::erase_if(guest.media, [&](const auto& entry) { return !active(entry); });
+        for (auto& entry : guest.media)
+        {
+            if (entry.check_at > now) continue;
+            entry.check_at = now + std::chrono::seconds{1};
+            const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
+            auto* player = entry.player.Get();
+            if (directory == television_directory && std::ranges::any_of(guest.media, [&](const auto& newer) {
+                return newer.player.Get() == player && (newer.version > entry.version ||
+                    (newer.version == entry.version && newer.actor < entry.actor));
+            })) continue;
+            if (playing_file(player, directory) == entry.filename) entry.attempts = 0;
+            else if (entry.attempts < 2)
+                entry.attempts = open_media_file(player, directory, entry.filename) ? entry.attempts + 1 : 2;
         }
     }
 
@@ -1025,6 +1176,27 @@ namespace
 
 namespace silverfish::native_stock_power
 {
+    bool media_filename(std::string_view filename)
+    {
+        if (filename.empty() || filename.size() > 128 || filename.front() == '.' || filename.front() == ' ' ||
+            filename.find_first_of("\\/:*?\"<>|") != std::string_view::npos ||
+            std::ranges::any_of(filename, [](unsigned char value) { return value < 32 || value == 127; }))
+            return false;
+        const auto extension = filename.rfind('.');
+        if (extension == std::string_view::npos) return false;
+        const auto suffix = filename.substr(extension);
+        if (suffix != ".wav" && suffix != ".mov" && suffix != ".mp4") return false;
+        const auto stem = filename.substr(0, filename.find('.'));
+        std::string device{stem.substr(0, stem.find_last_not_of(' ') + 1)};
+        std::ranges::transform(device, device.begin(), [](char c) {
+            return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        });
+        return device != "CON" && device != "PRN" && device != "AUX" && device != "NUL" &&
+            device != "CONIN$" && device != "CONOUT$" &&
+            !(device.starts_with("COM") && device.size() == 4) &&
+            !(device.starts_with("LPT") && device.size() == 4);
+    }
+
     void record_destroyed_lamp(U::AActor* actor)
     {
         if (!U::IsInGameThreadRaw() || !host.world.Get() || !live(host.pawn.Get()) || !live(host.save.Get()) ||
@@ -1189,7 +1361,7 @@ namespace silverfish::native_stock_power
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
-                    const auto settled = state(*device);
+                    const auto settled = observed_state(*device);
                     if (!entry.profile->linked_light() || settled.lamp == Lamp::broken ||
                         !flag(actor, STR("Flickering"))) current = settled;
                     // Most containers never sound an alarm during a visit.
@@ -1241,7 +1413,7 @@ namespace silverfish::native_stock_power
         }
         const auto device = locate(seat, actor, reason);
         if (!device) return {};
-        const auto current = state(*device);
+        const auto current = observed_state(*device);
         if (seat.server && matches(seat, guest))
         {
             const auto mirror = std::ranges::find_if(guest.entries,
@@ -1284,14 +1456,15 @@ namespace silverfish::native_stock_power
             auto* level = device->actor->GetLevel();
             auto existing = std::ranges::find(host.entries, actor, &Enrollment::name);
             // The interaction receipt can publish a device before its next discovery pass.
-            Enrollment observed{device->actor, level, device->profile, std::string{actor}, state(*device)};
+            Enrollment observed{device->actor, level, device->profile, std::string{actor}, observed_state(*device)};
             if (existing != host.entries.end()) *existing = std::move(observed);
             else if (host.entries.size() < max_actors) host.entries.push_back(std::move(observed));
         }
-        return {state(*device), {}};
+        return {observed_state(*device), {}};
     }
 
-    std::string_view apply(const Seat& seat, std::string_view actor, State expected, bool play_motion)
+    std::string_view apply(const Seat& seat, std::string_view actor, const State& expected, bool play_motion,
+                           std::uint64_t version)
     {
         if (!seat.server || !native_stock_door::qualified_seat(seat)) return "stock_switch_scope_unavailable";
         if (actor == terminal::lab_terminal_actor)
@@ -1304,12 +1477,18 @@ namespace silverfish::native_stock_power
         if (device && device->profile->kind == Kind::scripted_door)
             return expected.lamp == Lamp::none && project_scripted_door(seat, *device, expected.powered, play_motion)
                 ? std::string_view{} : "stock_switch_door_motion_unverified";
-        return device ? project(seat, *device, expected, false) : "stock_switch_unavailable";
+        if (!device) return "stock_switch_unavailable";
+        const auto result = project(seat, *device, expected, false);
+        if (result.empty() && (device->profile->kind == Kind::radio || device->profile->kind == Kind::television))
+            project_media(seat, *device, actor, expected, version);
+        return result;
     }
 
     void maintain_guest(const Seat& seat)
     {
-        if (guest.garages.empty() || !seat.server || !matches(seat, guest)) return;
+        if (!seat.server || !matches(seat, guest)) return;
+        if (!guest.media.empty()) maintain_media(seat);
+        if (guest.garages.empty()) return;
         const auto now = game_seconds(seat.world);
         std::erase_if(guest.garages, [&](const auto& motion) {
             const auto visible = visible_level(motion.level.Get(), seat.world);
@@ -1324,6 +1503,7 @@ namespace silverfish::native_stock_power
     bool retire_presentation(const Seat& seat, std::string_view actor)
     {
         if (!U::IsInGameThreadRaw() || !seat.server || !matches(seat, guest)) return true;
+        std::erase_if(guest.media, [&](const auto& entry) { return entry.actor == actor; });
         const auto motion = std::ranges::find(guest.garages, actor, &GarageAudio::actor);
         if (motion != guest.garages.end())
         {

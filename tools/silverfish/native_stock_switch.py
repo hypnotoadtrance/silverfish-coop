@@ -34,6 +34,11 @@ _TERMINAL_LAMP_STATES = {"broken", "removed"}
 _MAX_POWER_ROWS = 240
 
 
+def media_filename(filename):
+    return (isinstance(filename, str) and filename.isprintable() and len(filename.encode("utf-8")) <= 128
+            and bool(re.fullmatch(r'[^. \\/:*?"<>|][^\\/:*?"<>|]*\.(wav|mov|mp4)', filename)))
+
+
 def actor_package(actor):
     match = _ACTOR.fullmatch(actor) if isinstance(actor, str) and len(actor) <= 384 else None
     if match and valid_campaign_package(match[1]):
@@ -112,6 +117,8 @@ def parse(fields, phase, area):
         kind, _, extra = fields[9].partition("=")
         if kind == "door" and not lights and fields[7] == "-" and actor_package(extra):
             state["door"] = extra
+        elif kind == "media" and state["powered"] and not lights and fields[7] == "-" and media_filename(extra):
+            state["media"] = extra
         elif fields[9] in _LAMP_STATES:
             state["lamp"] = fields[9]
         else:
@@ -270,10 +277,15 @@ class GuestView:
                 condition = state.get("lamp", "-")
                 if condition != "-" and condition not in _LAMP_STATES:
                     continue
+                if "media" in state:
+                    if condition != "-" or not state["powered"] or not media_filename(state["media"]):
+                        continue
+                    condition = "media=" + state["media"]
                 row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
-            if size + len(row) + 1 > 1536:
+            row_size = len(row.encode("utf-8")) + 1
+            if size + row_size > 1536:
                 break
-            size += len(row) + 1
+            size += row_size
             args.append(row)
             if exact_actor is None:
                 self.project_cursor = start + index + 1
@@ -331,7 +343,8 @@ def parse_resident_reply(raw, fields):
         if row[0] != TAG:
             raise RuntimeError("The native power receipt returned an unexpected device")
         state = parse(row, phase, area)
-        if state["powered"] is not (power == "1") or condition is not None and state.get("lamp", "-") != condition:
+        applied = "media=" + state["media"] if "media" in state else state.get("lamp", "-")
+        if state["powered"] is not (power == "1") or condition is not None and applied != condition:
             raise RuntimeError("The native power receipt did not verify the requested state")
         observed[row[2]] = state
     if host and observed.keys() != requested.keys():

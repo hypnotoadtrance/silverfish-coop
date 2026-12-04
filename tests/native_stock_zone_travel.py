@@ -2131,6 +2131,21 @@ async def await_stock_power(fixture, name, desired, client=None):
                            f"received host state {expected!r}, last projected state {cached!r}") from error
 
 
+async def await_stock_media(fixture, actor, expected=None):
+    async def selected():
+        raw = await fixture.action(28, "sample-media@" + actor)
+        status, _, filename = raw.decode("utf8").partition("\t")
+        if status == "stock-media-file" and (filename == expected if expected is not None else filename):
+            return filename
+        return None
+
+    # The stock media player opens the local file asynchronously.
+    async with asyncio.timeout(12):
+        while not (filename := await selected()):
+            await asyncio.sleep(.1)
+    return filename
+
+
 WAREHOUSE_LATCH = f"DoorLatch_BP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.DoorLatch_BP_C_2"
 
 
@@ -2149,8 +2164,18 @@ async def prove_guest_power(shared, fixture, client, identity, *, label="power")
     runtime.write_json(shared / f"a-stock-{label}-pressed.json", {
         **identity, "actor": actor, "state": updated, "native_guest_state": published, "host_state": host_state,
     })
+    if test.get("verify_media") and updated:
+        selection = await message(shared / f"b-stock-{label}-media-selected.json",
+                                  lambda row: quick_slot_match(identity, row), timeout=16)
+        matched = await await_stock_media(fixture, actor, selection["media"])
+        runtime.write_json(shared / f"a-stock-{label}-media-matched.json", {**identity, "media": matched})
     await message(shared / f"b-stock-{label}-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
     await await_stock_power(fixture, actor, test["state"], client)
+    if test.get("verify_media") and test["state"]:
+        selection = await message(shared / f"b-stock-{label}-media-selected.json",
+                                  lambda row: quick_slot_match(identity, row), timeout=16)
+        matched = await await_stock_media(fixture, actor, selection["media"])
+        runtime.write_json(shared / f"a-stock-{label}-media-matched.json", {**identity, "media": matched})
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / f"a-stock-{label}-applied.json", {**identity, "actor": actor})
 
@@ -2164,14 +2189,28 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint, 
     stock = await fixture.action(28, actor)
     assert stock in (b"power\t0\tnone", b"power\t1\tnone"), stock
     state = stock.split(b"\t")[1] == b"1"
-    runtime.write_json(shared / f"b-stock-{label}-placed.json", {**identity, "actor": actor, "state": state})
+    verify_media = label == "power"
+    runtime.write_json(shared / f"b-stock-{label}-placed.json",
+                       {**identity, "actor": actor, "state": state, "verify_media": verify_media})
     changed = await message(shared / f"a-stock-{label}-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
     assert changed["actor"] == actor and changed["state"] is not state, changed
     await await_stock_power(fixture, actor, changed["state"])
+    if verify_media and changed["state"]:
+        selection = await await_stock_media(fixture, actor)
+        runtime.write_json(shared / f"b-stock-{label}-media-selected.json", {**identity, "media": selection})
+        matched = await message(shared / f"a-stock-{label}-media-matched.json",
+                                lambda row: quick_slot_match(identity, row), timeout=18)
+        assert matched["media"] == selection, matched
     press = await fixture.action(27, actor)
     assert press == b"stock_interact_pressed", press
     await await_stock_power(fixture, actor, state)
     runtime.write_json(shared / f"b-stock-{label}-restored.json", {**identity, "actor": actor})
+    if verify_media and state:
+        selection = await await_stock_media(fixture, actor)
+        runtime.write_json(shared / f"b-stock-{label}-media-selected.json", {**identity, "media": selection})
+        matched = await message(shared / f"a-stock-{label}-media-matched.json",
+                                lambda row: quick_slot_match(identity, row), timeout=18)
+        assert matched["media"] == selection, matched
     applied = await message(shared / f"a-stock-{label}-applied.json", lambda row: quick_slot_match(identity, row), timeout=12)
     assert applied["actor"] == actor
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
