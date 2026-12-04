@@ -665,6 +665,46 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(candidate["players"][NEAR]["downed"])
         self.assertIsNone(candidate["wipe"])
 
+    async def test_cross_map_expiry_before_source_settlement_retires_only_the_missing_guest(self):
+        host = PartyHost()
+        host.recipients.clear()
+        host.resident_party = recovery.HostRecovery()
+        host.resident_party.casualties["host"] = recovery.Casualty(HOST_PAWN, "1", "downed")
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+        host.travel_refusal = Mock(return_value=None)
+        host.switch_zone = AsyncMock(return_value={"ok": True})
+        visit = (AREA, SAVE, HOST_VISIT)
+        worker = wipe.HostWipe()
+        rules = wipe.Rules(1, True, False)
+        worker.travel = travel = wipe.WipeTravel(wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, rules))
+        worker.draft = draft = wipe.Draft(IDENTIFIER, visit, EPOCH, {
+            "host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2"),
+        }, rules)
+        draft.capture("host", {HOST_ITEM: "selectable"})
+        draft.capture(NEAR, {GUEST_ITEM: "selectable"})
+        draft.confirm("host", OPERATION, (HOST_ITEM,))
+        draft.confirm(NEAR, SESSION, ())
+        draft.record_partition("host", wipe.PreparedPartition((HOST_ITEM,), (), ()))
+        bag = draft.bag_id(NEAR)
+        draft.record_partition(NEAR, wipe.PreparedPartition((), (GUEST_ITEM,), (), (bag, (1, 2, 3))))
+        draft.prepare("host", (HOST_ITEM,))
+        draft.prepare(NEAR, ())
+        draft.planning = draft.committing = worker.shown = True
+        travel.confirmed.add(NEAR)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[True, {"host": 100}]))
+
+        await worker.advance(host, bridge)
+
+        self.assertEqual(draft.choices, {"host": (OPERATION, (HOST_ITEM,))})
+        self.assertEqual(draft.prepared, {"host"})
+        self.assertEqual(draft.bags, {})
+        self.assertEqual(travel.confirmed, set())
+        self.assertEqual(travel.vitals, {"host": 100})
+        self.assertEqual(host.party["wipe"]["roster"], ["host"])
+        self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list], ["retire", "depart"])
+        host.switch_zone.assert_awaited_once_with(bridge, None, DESTINATION, None, {"host": "host"},
+                                                  recheck_party=True, wipe_travel=travel)
+
     async def test_previously_admitted_custom_destination_still_checks_current_wipe_party(self):
         host = PartyHost()
         host.recipients = {NEAR: host.recipients[NEAR]}
