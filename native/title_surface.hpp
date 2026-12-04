@@ -14,6 +14,7 @@ namespace silverfish::native_title_surface
     struct Choice
     {
         std::string_view key, label;
+        std::string_view avatar{};
     };
 
     struct Field
@@ -76,6 +77,7 @@ namespace silverfish::native_title_surface
         bool press_fixture(const native_title_entry::Input& input, std::string_view key);
         bool set_field_fixture(const native_title_entry::Input& input, std::string_view key, std::string_view value);
         bool navigation_fixture(const native_title_entry::Input& input) const;
+        bool avatar_fixture(const native_title_entry::Input& input, std::string_view key) const;
         bool activate_stock_quit(const native_title_entry::Input& input);
 
     private:

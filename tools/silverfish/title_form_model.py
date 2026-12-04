@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 class Choice:
     key: str
     label: str
+    avatar: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)

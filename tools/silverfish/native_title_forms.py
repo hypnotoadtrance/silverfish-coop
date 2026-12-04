@@ -20,6 +20,8 @@ _PAGE_LIMIT = 140 * 1024
 _CREATOR_LIMIT = 8192
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,48}")
 _TOKEN = re.compile(r"[0-9a-f]{32}")
+_AVATAR_PREFIX = "89504e470d0a1a0a0000000d494844520000002000000020"
+_AVATAR_HEX = re.compile(r"[0-9a-f]+")
 _CHOICES = {"host": 1, "join": 2}
 _MULTIPLAYER = (
     Choice("host", "Host Game"),
@@ -80,6 +82,9 @@ def _encode(page):
         raise ValueError("A title form contains invalid control keys")
     rows = [("page", page.name, _line(page.heading, 160), _line(page.note, 300), page.focus)]
     rows.extend(("choice", item.key, _line(item.label, 120)) for item in page.choices)
+    rows.extend(("avatar", item.key, image) for item in page.choices
+                if isinstance(image := item.avatar, str) and len(_AVATAR_PREFIX) < len(image) <= 8500
+                and len(image) % 2 == 0 and image.startswith(_AVATAR_PREFIX) and _AVATAR_HEX.fullmatch(image))
     rows.extend(("field", item.key, _line(item.label, 120),
                  "" if item.password else _line(item.value, 32 * 1024),
                  str(int(item.password))) for item in page.fields)

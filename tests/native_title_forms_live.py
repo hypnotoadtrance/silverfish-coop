@@ -6,6 +6,7 @@ import os
 from tools.silverfish import native_title_entry, runtime
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
 from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
+from tools.silverfish.steam_session import _avatar_hex
 from tools.silverfish.steam_transport import PublicLobby, SteamRoute
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
@@ -19,6 +20,8 @@ CAMPAIGN = "29b8bc6c-8130-4746-bb33-5169c586abb0"
 DRAFT = "74e90140f83e451b8c877688740c8a23"
 STEAM_DRAFT = "f9a8352efd6a4b9cab86c753a7092371"
 FINGERPRINT = "a" * 64
+STEAM_ACCOUNT = "76561198000000002"
+AVATAR = _avatar_hex(bytes((72, 152, 218, 255)) * 1024)
 
 
 class Catalog:
@@ -43,7 +46,7 @@ class Catalog:
         else:
             assert password == ""
         draft = STEAM_DRAFT if fingerprint else DRAFT
-        return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", None)
+        return NativeJoinCatalog(draft, ((CHARACTER, "Guest Example"),), "Fixture Steam User", AVATAR if fingerprint else "")
 
 
 class Steam:
@@ -108,7 +111,7 @@ async def verify(engine, progress):
         assert entry == campaigns[0]
         if action == "characters":
             assert character is None
-            return [] if deleted else [(CHARACTER, "Guest Example", "Fixture Steam User", "")]
+            return [] if deleted else [(CHARACTER, "Guest Example", "Fixture Steam User", STEAM_ACCOUNT)]
         assert action == "delete-character" and character == CHARACTER
         deleted.append((action, character))
 
@@ -133,7 +136,12 @@ async def verify(engine, progress):
 
     dummy = SessionPlan(never_start, lambda: {}, lambda _: False, resolve_claim=resolve)
     defaults = HostDefaults("FixtureCampaign", "127.0.0.1", 7777)
-    host = HostForms(defaults, lambda: tuple(campaigns), manage)
+
+    async def profile_avatars(accounts):
+        assert accounts == {STEAM_ACCOUNT}
+        return {STEAM_ACCOUNT: AVATAR}
+
+    host = HostForms(defaults, lambda: tuple(campaigns), manage, profile_avatars=profile_avatars)
     catalogue = Catalog()
     steam = Steam()
     wire = NativeTitleFormWire.connect(boot.image)
@@ -181,6 +189,7 @@ async def verify(engine, progress):
         await click("manage", "host-manage", keys=("save-" + CAMPAIGN + "-0",))
         await click("save-" + CAMPAIGN + "-0", "host-save")
         await click("characters", "host-characters", keys=("character-" + CHARACTER,))
+        await controls.input("avatar", "character-" + CHARACTER)
         await click("character-" + CHARACTER, "host-character")
         confirmation = await click("delete-character", "host-confirm", focus="back")
         first = next(key for key in confirmation["actions"] if key != "back")
@@ -221,6 +230,7 @@ async def verify(engine, progress):
         await click("lobby-12", "join-steam-public", keys=("lobby-11",))
         assert steam.route is None
         await click("lobby-11", "join-catalogue", keys=("character-" + CHARACTER,))
+        await controls.input("avatar", "character-" + CHARACTER)
         await click("character-" + CHARACTER, "join-confirm")
         steam.public_available = False
         await click("back", "join-steam-public", keys=("lobby-12", "lobby-14"), focus="lobby-12")
@@ -252,7 +262,8 @@ async def verify(engine, progress):
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
             "mock_public_and_invite": True, "native_failure_notices": True, "stock_widget_focus": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
-            "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True}
+            "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,
+            "manage_character_avatar": True, "join_character_avatar": True}
 
 
 async def run_fixture(engine):

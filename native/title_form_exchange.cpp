@@ -103,23 +103,25 @@ namespace
         return text;
     }
 
-    struct FixtureFields { std::string_view key, value; bool set_field{}; };
+    using FixtureAction = forms::FixtureCommand::Action;
+    struct FixtureFields { std::string_view key, value; FixtureAction action; };
 
     std::optional<FixtureFields> decode_fixture(std::string_view packet)
     {
         if (!packet.ends_with('\n')) return {};
         const auto entry = line(packet);
         if (!packet.empty()) return {};
-        if (entry.starts_with("click\t"))
+        if (entry.starts_with("click\t") || entry.starts_with("avatar\t"))
         {
             std::array<std::string_view, 2> columns;
-            if (fixed_columns(entry, columns) && key_valid(columns[1])) return FixtureFields{columns[1], {}, false};
+            if (fixed_columns(entry, columns) && key_valid(columns[1]))
+                return FixtureFields{columns[1], {}, columns[0] == "avatar" ? FixtureAction::avatar : FixtureAction::click};
         }
         else if (entry.starts_with("set\t"))
         {
             std::array<std::string_view, 3> columns;
             if (fixed_columns(entry, columns) && key_valid(columns[1]) && line_valid(columns[2], value_limit))
-                return FixtureFields{columns[1], columns[2], true};
+                return FixtureFields{columns[1], columns[2], FixtureAction::set};
         }
         return {};
     }
@@ -155,6 +157,14 @@ namespace
                     return {};
                 page.choices.push_back({std::string{columns[1]}, std::string{columns[2]}});
                 used_keys.push_back(columns[1]);
+            }
+            else if (entry.starts_with("avatar\t"))
+            {
+                std::array<std::string_view, 3> columns;
+                if (!fixed_columns(entry, columns)) return {};
+                const auto row = std::ranges::find(page.choices, columns[1], &forms::Choice::key);
+                if (row == page.choices.end() || !row->avatar.empty() || !line_valid(columns[2], 8500)) return {};
+                row->avatar = columns[2];
             }
             else if (entry.starts_with("field\t"))
             {
@@ -271,7 +281,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishTitleFormFixtureSubmitV
     if (lease != expected || pending_fixture || running_fixture) return 0;
     const auto serial = ++next_fixture_serial;
     pending_fixture.emplace(forms::FixtureCommand{expected, serial, std::string{fields->key},
-        std::string{fields->value}, fields->set_field});
+        std::string{fields->value}, fields->action});
     return serial;
 }
 

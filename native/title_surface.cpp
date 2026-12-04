@@ -48,6 +48,8 @@ namespace
     constexpr auto vertical_class = STR("/Script/UMG.VerticalBox");
     constexpr auto vertical_slot = STR("/Script/UMG.VerticalBoxSlot");
     constexpr auto text_class = STR("/Script/UMG.TextBlock");
+    constexpr auto image_class = STR("/Script/UMG.Image");
+    constexpr auto texture_class = STR("/Script/Engine.Texture2D");
     constexpr auto editable_class = STR("/Script/UMG.EditableTextBox");
     constexpr auto inner_button_class = STR("/Script/UMG.Button");
     constexpr auto widget_class = STR("/Script/UMG.Widget");
@@ -71,6 +73,7 @@ namespace
 
     enum class Visibility : std::uint8_t { visible, collapsed, hidden, hit_test_invisible, self_hit_test_invisible };
     constexpr double content_width = 318, padding = 20, row_height = 40, row_gap = 8;
+    constexpr double avatar_size = 30, avatar_column = avatar_size + row_gap;
     constexpr double field_caption_height = 24, field_row_height = field_caption_height + row_height + row_gap;
     constexpr std::size_t max_rows = 16;
     constexpr std::size_t max_field_bytes = 32768;
@@ -392,10 +395,78 @@ namespace
         }
     };
 
+    U::UObject* import_profile_avatar(U::UObject* world, std::string_view hex)
+    {
+        constexpr std::string_view header = "89504e470d0a1a0a0000000d494844520000002000000020";
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        if (hex.size() <= header.size() || hex.size() > 8500 || hex.size() % 2 || !hex.starts_with(header) ||
+            !std::ranges::all_of(hex, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+            return nullptr;
+        auto* library = find(STR("/Script/Engine.Default__KismetRenderingLibrary"));
+        auto* function = find<U::UFunction>(STR("/Script/Engine.KismetRenderingLibrary:ImportBufferAsTexture2D"));
+        constexpr auto buffer_offset = sizeof(void*);
+        constexpr auto return_offset = buffer_offset + sizeof(U::FScriptArray);
+        constexpr auto size = return_offset + sizeof(void*);
+        auto* context = input<U::FObjectProperty>(function, STR("WorldContextObject"), 0, sizeof(void*));
+        auto* buffer = input<U::FArrayProperty>(function, STR("Buffer"), buffer_offset, sizeof(U::FScriptArray));
+        auto* element = buffer ? U::CastField<U::FByteProperty>(buffer->GetInner()) : nullptr;
+        auto* result = output<U::FObjectProperty>(function, return_offset, sizeof(void*));
+        if (!live(world) || !library || !library->HasAnyFlags(U::RF_ClassDefaultObject) ||
+            !function_shape(function, 3, size, size) || function->GetOuterPrivate() != library->GetClassPrivate() ||
+            !function->HasAnyFunctionFlags(U::FUNC_Static) || !context ||
+            context->GetPropertyClass().Get() != find<U::UClass>(object_class) ||
+            !element || element->GetSize() != 1 || !result || result->GetPropertyClass().Get() != find<U::UClass>(texture_class))
+            return nullptr;
+
+        alignas(std::max_align_t) std::array<std::byte, size> arguments{};
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(arguments.data()), world);
+        buffer->InitializeValue_InContainer(arguments.data());
+        auto* raw = buffer->ContainerPtrToValuePtr<void>(arguments.data());
+        U::FScriptArrayHelper bytes{buffer, raw};
+        bytes.AddValues(static_cast<int>(hex.size() / 2));
+        for (int index = 0; index < bytes.Num(); ++index)
+            *bytes.GetRawPtr(index) = static_cast<std::uint8_t>(digit(hex[2 * index]) * 16 + digit(hex[2 * index + 1]));
+        library->ProcessEvent(function, arguments.data());
+        auto* texture = result->GetObjectPropertyValue(result->ContainerPtrToValuePtr<void>(arguments.data()));
+        buffer->DestroyValue(raw);
+        return exact(texture, texture_class) ? texture : nullptr;
+    }
+
+    struct AvatarWidget
+    {
+        U::FWeakObjectPtr image, texture;
+    };
+
+    AvatarWidget mount_avatar(U::UObject* world, U::UObject* tree, U::UObject* canvas, std::string_view hex, double y)
+    {
+        if (hex.empty()) return {};
+        auto* image = construct_child(tree, image_class);
+        if (!exact(image, image_class) || !show(image, Visibility::hit_test_invisible)) return {};
+        auto* function = native_function(image, STR("/Script/UMG.Image:SetBrushFromTexture"));
+        struct Args { U::UObject* texture; std::uint8_t match_size{}; };
+        auto* texture_property = input<U::FObjectProperty>(function, STR("Texture"), offsetof(Args, texture), sizeof(void*));
+        auto* match = input<U::FBoolProperty>(function, STR("bMatchSize"), offsetof(Args, match_size), 1);
+        if (!function_shape(function, 2, offsetof(Args, match_size) + 1, sizeof(Args)) ||
+            function->GetReturnProperty() || !texture_property ||
+            texture_property->GetPropertyClass().Get() != find<U::UClass>(texture_class) || !match) return {};
+        auto* texture = import_profile_avatar(world, hex);
+        if (!texture) return {};
+        Args args{texture};
+        match->SetPropertyValueInContainer(&args, false);
+        image->ProcessEvent(function, &args);
+        if (!place(attach(canvas, image), {padding, y + (row_height - avatar_size) / 2}, {avatar_size, avatar_size}, 1))
+        {
+            if (parent(image) == canvas) no_args(image, STR("/Script/UMG.Widget:RemoveFromParent"));
+            return {};
+        }
+        return {image, texture};
+    }
+
     struct Button
     {
         std::string key;
         U::FWeakObjectPtr widget, inner, panel;
+        AvatarWidget avatar{};
 
         bool attached(U::UObject* controller) const
         {
@@ -437,7 +508,7 @@ namespace
     }
 
     std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference* reference,
-        const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure)
+        const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure, double inset = 0.0)
     {
         auto* widget = create_widget(controller, find<U::UClass>(button_class), failure);
         if (!widget) return {};
@@ -461,7 +532,8 @@ namespace
             if (parent(widget) == panel) no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
             return {};
         };
-        if (!slot || (y && !place(slot, {padding, *y}, {content_width, row_height}, 1))) return reject("button_slot");
+        if (!slot || (y && !place(slot, {padding + inset, *y}, {content_width - inset, row_height}, 1)))
+            return reject("button_slot");
         if (reference && !copy_style(inner, reference->inner, STR("WidgetStyle"), STR("/Script/UMG.Button:SetStyle"), STR("InStyle"),
                 STR("/Script/SlateCore.ButtonStyle"))) return reject("button_style");
         if (reference && (!copy_style(inner, reference->inner, STR("BackgroundColor"), STR("/Script/UMG.Button:SetBackgroundColor"),
@@ -916,8 +988,11 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     next->buttons.reserve(page.choices.size());
     for (const auto& choice : page.choices)
     {
-        auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure);
+        const auto avatar = mount_avatar(input.world, tree, canvas, choice.avatar, y);
+        auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure,
+                                   avatar.image.Get() ? avatar_column : 0.0);
         if (!button) return fail(failure);
+        button->avatar = avatar;
         next->buttons.push_back(std::move(*button));
         y += row_height + row_gap;
     }
@@ -1007,6 +1082,22 @@ bool surface::Surface::focus(const title::Input& input, std::string_view key)
         return set_focus(active->qualified_field(*edit), input.controller);
     const auto button = std::ranges::find(active->buttons, key, &Button::key);
     return button != active->buttons.end() && button->enabled(input.controller) && set_focus(button->inner.Get(), input.controller);
+}
+
+bool surface::Surface::avatar_fixture(const title::Input& input, std::string_view key) const
+{
+    if (!mounted(input)) return false;
+    const auto button = std::ranges::find(active->buttons, key, &Button::key);
+    if (button == active->buttons.end()) return false;
+    auto* image = button->avatar.image.Get();
+    auto* texture = button->avatar.texture.Get();
+    if (!exact(image, image_class) || !exact(texture, texture_class) || parent(image) != button->panel.Get() ||
+        visibility(image) != Visibility::hit_test_invisible) return false;
+    auto* brush = field<U::FStructProperty>(image, STR("Brush"));
+    if (!struct_type(brush, STR("/Script/SlateCore.SlateBrush"))) return false;
+    auto* resource = field<U::FObjectProperty>(brush->GetStruct().Get(), STR("ResourceObject"));
+    auto* value = brush->ContainerPtrToValuePtr<void>(image);
+    return resource && resource->GetObjectPropertyValue(resource->ContainerPtrToValuePtr<void>(value)) == texture;
 }
 
 std::optional<std::string> surface::Surface::focused(const title::Input& input) const

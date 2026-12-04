@@ -12,7 +12,7 @@ namespace silverfish::native_title_forms
 {
     using Values = std::vector<std::pair<std::string, std::string>>;
 
-    struct Choice { std::string key, label; };
+    struct Choice { std::string key, label, avatar; };
     struct Field { std::string key, label, value; bool password{}; };
 
     struct Page
@@ -31,9 +31,10 @@ namespace silverfish::native_title_forms
 
     struct FixtureCommand
     {
+        enum class Action { click, set, avatar };
         std::uint64_t lease, serial;
         std::string key, value;
-        bool set_field{};
+        Action action{};
     };
 
     bool enabled();

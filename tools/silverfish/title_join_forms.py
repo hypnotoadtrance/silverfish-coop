@@ -158,10 +158,10 @@ class JoinForms:
         return self._show("join-steam-retry", "Join via Steam", (Choice("connect", "Try again"), _BACK),
                           note=note, focus="connect")
 
-    def _paged(self, items, key, label):
+    def _paged(self, items, key, label, *, avatar=""):
         page, offset = self._index, self._index * _PAGE_SIZE
         choices = [
-            Choice(key(item), _bounded_text(label(item), _CHOICE_LABEL_BYTES))
+            Choice(key(item), _bounded_text(label(item), _CHOICE_LABEL_BYTES), avatar)
             for item in items[offset:offset + _PAGE_SIZE]
         ]
         if page:
@@ -173,7 +173,8 @@ class JoinForms:
     def _catalogue_page(self, note="", focus=""):
         catalogue = self._catalogue
         rows = catalogue.characters
-        choices = self._paged(rows, lambda row: "character-" + row[0], lambda row: row[1])
+        choices = self._paged(rows, lambda row: "character-" + row[0], lambda row: row[1],
+                              avatar=catalogue.creator_image or "")
         if self._retry_creation is not None:
             choices.append(Choice("retry-create", "Retry Character Creation"))
         if len(rows) < MAX_CHARACTERS:

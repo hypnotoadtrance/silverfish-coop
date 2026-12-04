@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 import re
 
-from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError
+from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError, valid_steam_account
 from .control import NAME
 from .direct_ip import _password_bytes
 from .title_form_model import Choice, Field, Page, Selection
@@ -58,6 +58,7 @@ class _Character:
     id: str
     name: str
     creator: str
+    account: str
 
 
 @dataclass(frozen=True)
@@ -75,8 +76,7 @@ class HostForms:
         self._scan = scan
         self._manage = manage
         self._steam_available = steam_available
-        # Native forms currently carry text and inputs. The avatar reader is
-        # shared by the legacy title until the native surface can show images.
+        self._profile_avatars = profile_avatars
         self._lock = asyncio.Lock()
         self._confirmation_serial = 0
         self._reset()
@@ -197,9 +197,17 @@ class HostForms:
         return self._show("host-save", _clip(_campaign_label(entry), 40), choices,
                           note=note or _campaign_summary(entry), focus=focus)
 
-    def _character_list(self, note=""):
+    async def _character_list(self, note=""):
         self._character_page, visible, navigation = self._window(self._characters, self._character_page)
-        choices = [Choice("character-" + character.id, f"{_clip(character.name, 56)} · {_clip(character.creator, 56)}")
+        avatars = {}
+        accounts = {character.account for character in visible if valid_steam_account(character.account)}
+        if accounts and self._profile_avatars is not None:
+            try:
+                avatars = await self._profile_avatars(accounts)
+            except (OSError, RuntimeError, ValueError):
+                pass
+        choices = [Choice("character-" + character.id, f"{_clip(character.name, 56)} · {_clip(character.creator, 56)}",
+                          avatars.get(character.account, ""))
                    for character in visible]
         if not self._characters:
             note = (note + " " if note else "") + "No guest characters in this save."
@@ -225,7 +233,7 @@ class HostForms:
     async def _read_characters(self, note="", *, refresh=True):
         try:
             rows = await asyncio.to_thread(self._manage, self._selected, "characters", None)
-            self._characters = tuple(_Character(key, name, creator) for key, name, creator, _account in rows)
+            self._characters = tuple(_Character(*row) for row in rows)
         except StoreBusyError:
             return self._save(_BUSY, focus="characters")
         except CampaignRevisionChanged:
@@ -240,7 +248,7 @@ class HostForms:
             return await self._read_characters(note, refresh=False)
         except (OSError, CampaignError, ValueError, RuntimeError):
             return self._save(_SAVE_ERROR, focus="characters")
-        return self._character_list(note)
+        return await self._character_list(note)
 
     async def _delete(self, confirmation):
         action = "delete-character" if confirmation.character else "delete-save"
@@ -398,12 +406,12 @@ class HostForms:
                         return self._save(focus="characters")
                     if key in {"previous", "next"}:
                         self._character_page += 1 if key == "next" else -1
-                        return self._character_list()
+                        return await self._character_list()
                     token = key.removeprefix("character-")
                     self._character = next(character for character in self._characters if character.id == token)
                     return self._character_page_view()
                 case "host-character":
-                    return self._character_list() if key == "back" else self._confirm(character=self._character)
+                    return await self._character_list() if key == "back" else self._confirm(character=self._character)
                 case "host-confirm":
                     confirmation, self._confirmation = self._confirmation, None
                     if key == "back":

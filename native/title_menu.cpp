@@ -229,7 +229,7 @@ namespace
         std::vector<surface::Field> fields;
         choices.reserve(model.choices.size());
         fields.reserve(model.fields.size());
-        for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label});
+        for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label, choice.avatar});
         for (const auto& field : model.fields) fields.push_back({field.key, field.label, field.value, field.password});
         rendering = true;
         const bool mounted = view.render(input, {model.heading, model.note, choices, model.focus, fields});
@@ -371,9 +371,11 @@ void menu::tick(U::UEngine* engine)
                 const auto stock = title::observe(input);
                 if (stock && stock->ready() && stock->menu == stock_menu.Get())
                 {
+                    using Action = forms::FixtureCommand::Action;
+                    const bool set = fixture->action == Action::set;
                     const std::array<std::string_view, 3> args{
-                        fixture->set_field ? "set" : "click", fixture->key, fixture->value};
-                    try { accepted = fixture_command(std::span{args}.first(fixture->set_field ? 3 : 2), input); }
+                        set ? "set" : fixture->action == Action::avatar ? "avatar" : "click", fixture->key, fixture->value};
+                    try { accepted = fixture_command(std::span{args}.first(set ? 3 : 2), input); }
                     catch (const std::exception&) {} // Reject the fixture if a reflected title control fails.
                 }
             }
@@ -453,6 +455,7 @@ bool menu::fixture_command(std::span<const std::string_view> args, const title::
     if (args.size() == 3 && args[0] == "set" && page == Page::form)
         return view.set_field_fixture(input, args[1], args[2]);
     if (args.size() != 2 || args[1] == "quit") return false;
+    if (args[0] == "avatar" && page == Page::form) return view.avatar_fixture(input, args[1]);
     if (args[0] == "focus") return view.focus(input, args[1]);
     return args[0] == "click" && press(args[1]);
 }
