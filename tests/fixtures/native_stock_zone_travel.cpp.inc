@@ -814,7 +814,7 @@ namespace
         return stock_inventory_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF");
     }
 
-    std::string stock_context_use(const Seat& seat, U::UObject* screen, std::string_view identity, unsigned action)
+    std::string stock_inventory_use(const Seat& seat, U::UObject* screen, std::string_view identity, unsigned action)
     {
         using Guid = std::array<std::uint32_t, 4>;
         const bool blueprint = action == 31, kit = action == 33, bandage = action == use_bandage;
@@ -863,21 +863,24 @@ namespace
             for (int i = 0; i < items.Num(); ++i) found += matches(items.GetRawPtr(i));
             return found;
         };
-        U::UObject* card{};
-        ObjectArray cards(backpack, STR("Cards"));
-        if (count() != 1 || cards.size() < 1 || cards.size() > 4096) return "stock_personal_use_card_unavailable";
-        for (int i = 0; i < cards.size(); ++i)
-        {
-            auto* candidate = cards.at(i);
-            if (!exact(candidate, STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C")) ||
-                object_field(candidate, STR("InventoryWidget")) != backpack ||
-                object_field(candidate, STR("ItemManager")) != manager) continue;
-            auto* value = field<U::FStructProperty>(candidate, STR("Item"));
-            if (!value || value->GetStruct().Get() != item || !matches(value->ContainerPtrToValuePtr<void>(candidate)))
-                continue;
-            if (card) return "stock_personal_use_card_unavailable";
-            card = candidate;
-        }
+        const auto find_card = [&]() -> U::UObject* {
+            ObjectArray cards(backpack, STR("Cards"));
+            if (count() != 1 || cards.size() < 1 || cards.size() > 4096) return nullptr;
+            U::UObject* card{};
+            for (int i = 0; i < cards.size(); ++i)
+            {
+                auto* candidate = cards.at(i);
+                if (!exact(candidate, STR("/Game/Classes/GUI/New/Components/ItemCard.ItemCard_C")) ||
+                    object_field(candidate, STR("InventoryWidget")) != backpack ||
+                    object_field(candidate, STR("ItemManager")) != manager) continue;
+                auto* value = field<U::FStructProperty>(candidate, STR("Item"));
+                if (!value || value->GetStruct().Get() != item ||
+                    !matches(value->ContainerPtrToValuePtr<void>(candidate))) continue;
+                if (card) return nullptr;
+                card = candidate;
+            }
+            return card;
+        };
         const auto script = [manager](const U::TCHAR* name, int parameters, int size) -> U::UFunction* {
             auto* function = manager->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
             return function && function->GetOuterPrivate() == manager->GetClassPrivate() &&
@@ -885,28 +888,66 @@ namespace
                 !function->GetReturnProperty() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)
                 ? function : nullptr;
         };
-        auto* open = script(STR("OpenContextMenu"), 1, sizeof(void*));
-        auto* use = script(STR("ActionUse"), 0, 0);
-        if (!card || !open || !use) return "stock_personal_use_wrappers_unavailable";
-        U::FObjectProperty* argument{};
-        for (auto* property : U::TFieldRange<U::FProperty>(open, U::EFieldIterationFlags::None))
-            if (property->HasAnyPropertyFlags(U::CPF_Parm)) argument = U::CastField<U::FObjectProperty>(property);
-        if (!argument || argument->GetOffset_Internal() != 0 || argument->GetArrayDim() != 1 ||
-            argument->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
-            !argument->GetPropertyClass().Get() || !card->IsA(argument->GetPropertyClass().Get()))
-            return "stock_personal_use_wrappers_unavailable";
-        manager->ProcessEvent(open, &card);
-        if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
         const auto before = vital->GetPropertyValueInContainer(save);
-        if (blueprint || kit || package)
+        if (action == 24)
         {
-            auto* read = menu->GetFunctionByNameInChain(U::FName{
-                STR("BndEvt__ItemContextMenu_Button_Use_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature"), U::FNAME_Find});
-            if (!read || read->GetOuterPrivate() != menu->GetClassPrivate() || read->GetNumParms() || read->GetParmsSize())
-                return "stock_blueprint_read_button_unavailable";
-            menu->ProcessEvent(read, nullptr);
+            auto* begin = script(STR("InitiateItemTake"), 0, 0);
+            auto* take = script(STR("FinalTakeItem"), 0, 0);
+            auto* restore = script(STR("ReturnItem"), 0, 0);
+            auto* insert = script(STR("InsertItem"), 2, 16);
+            if (!insert) insert = script(STR("InsertItem"), 2, 12);
+            auto* avatar = object_field(screen, STR("PlayerCard"));
+            auto* destination = field<U::FObjectProperty>(insert, STR("InventoryWidget"));
+            auto* index = field<U::FIntProperty>(insert, STR("Index"));
+            auto* hover = field<U::FObjectProperty>(manager, STR("HoveredCard"));
+            auto* held = field<U::FStructProperty>(manager, STR("HeldItem"));
+            if (!begin || !take || !restore || !live(avatar) || !destination || !index || !hover ||
+                !held || held->GetStruct().Get() != item || destination->GetOffset_Internal() != 0 ||
+                !destination->GetPropertyClass().Get() || !avatar->IsA(destination->GetPropertyClass().Get()) ||
+                index->GetOffset_Internal() != sizeof(void*)) return "stock_personal_use_drag_wrappers_unavailable";
+            const auto drag = [&] {
+                auto* card = find_card();
+                if (!card || !current()) return false;
+                hover->SetObjectPropertyValue(hover->ContainerPtrToValuePtr<void>(manager), card);
+                manager->ProcessEvent(begin, nullptr);
+                if (!current()) return false;
+                manager->ProcessEvent(take, nullptr);
+                return current() && bool_field(manager, STR("HoldingItem"), true) &&
+                    matches(held->ContainerPtrToValuePtr<void>(manager));
+            };
+            if (!drag()) return "stock_personal_use_drag_unavailable";
+            manager->ProcessEvent(restore, nullptr);
+            if (!current() || !bool_field(manager, STR("HoldingItem"), false) || count() != 1 ||
+                vital->GetPropertyValueInContainer(save) != before) return "stock_personal_use_cancel_changed_item";
+            if (!drag()) return "stock_personal_use_drag_unavailable";
+            struct { U::UObject* panel; std::int32_t index; } put{avatar, -1};
+            manager->ProcessEvent(insert, &put);
         }
-        else manager->ProcessEvent(use, nullptr);
+        else
+        {
+            auto* card = find_card();
+            auto* open = script(STR("OpenContextMenu"), 1, sizeof(void*));
+            auto* use = script(STR("ActionUse"), 0, 0);
+            if (!card || !open || !use) return "stock_personal_use_wrappers_unavailable";
+            U::FObjectProperty* argument{};
+            for (auto* property : U::TFieldRange<U::FProperty>(open, U::EFieldIterationFlags::None))
+                if (property->HasAnyPropertyFlags(U::CPF_Parm)) argument = U::CastField<U::FObjectProperty>(property);
+            if (!argument || argument->GetOffset_Internal() != 0 || argument->GetArrayDim() != 1 ||
+                argument->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm) ||
+                !argument->GetPropertyClass().Get() || !card->IsA(argument->GetPropertyClass().Get()))
+                return "stock_personal_use_wrappers_unavailable";
+            manager->ProcessEvent(open, &card);
+            if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
+            if (blueprint || kit || package)
+            {
+                auto* read = menu->GetFunctionByNameInChain(U::FName{
+                    STR("BndEvt__ItemContextMenu_Button_Use_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature"), U::FNAME_Find});
+                if (!read || read->GetOuterPrivate() != menu->GetClassPrivate() || read->GetNumParms() || read->GetParmsSize())
+                    return "stock_blueprint_read_button_unavailable";
+                menu->ProcessEvent(read, nullptr);
+            }
+            else manager->ProcessEvent(use, nullptr);
+        }
         // The stock action may close its menus before the invocation returns.
         if (!same_owner()) return "stock_personal_use_owner_changed";
         if (kit) return std::format("stock-ammo-kit-use\t{}", identity);
@@ -958,7 +999,7 @@ namespace
         {
             if (!inventory) return "stock_inventory_fixture_menu_unqualified";
             return request.action == 21 ? stock_inventory_drag(seat, inventory->screen, request.pawn)
-                : stock_context_use(seat, inventory->screen, request.pawn, request.action);
+                : stock_inventory_use(seat, inventory->screen, request.pawn, request.action);
         }
         if (request.action == 20)
         {

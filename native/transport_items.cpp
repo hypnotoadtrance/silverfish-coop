@@ -4111,8 +4111,8 @@ namespace
         const bool mail = !blueprint && !packet && silverfish::native_guest_consumable::qualifies_mail_package(type);
         if (!blueprint && resident_use.pending.size() + resident_use.packets.size() >= max_pending_resident_uses)
             return;
-        if (!blueprint && !packet && !mail && (taking || inserting || quick_use ||
-            !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type))) return;
+        if (!blueprint && !packet && !mail &&
+            !silverfish::native_guest_consumable::qualifies_resident_personal_consumable(type)) return;
         if (menu_use || taking || quick_use)
         {
             auto* menu = menu_use ? object_field(context, STR("ItemContextMenu")) : nullptr;
@@ -4147,9 +4147,11 @@ namespace
             return;
         }
         const auto drag = resident_use.drag;
-        const bool held = (packet || mail) && !menu_use && !quick_use && drag.manager.Get() == context &&
+        const bool from_cursor = !menu_use && !quick_use;
+        const bool held = from_cursor && drag.manager.Get() == context &&
             drag.item_class.Get() == type && drag.guid == guid && drag.count == raw;
-        if (row->ammo ? row->ammo != raw : !held) return;
+        if (from_cursor ? !held : !row->ammo) return;
+        if (row->ammo && *row->ammo != raw) return;
         auto path = RC::to_utf8_string(type->GetPathName());
         if (!resident_use_class_path(path) ||
             stock_use_is_quest_objective(save, field<Unreal::FMapProperty>(save, STR("ActiveQuests")), type) != false) return;
@@ -4163,11 +4165,13 @@ namespace
         attempt.type = type;
         attempt.guid = guid;
         attempt.path = std::move(path);
-        attempt.pack_size = row->pack_size;
+        // FinalTakeItem may already have moved the source row to the cursor.
+        // Compare the stock result to the backpack including that source row.
+        attempt.pack_size = row->pack_size + (row->ammo ? 0 : 1);
         if (!attempt.effects) return;
         if (packet || mail)
         {
-            if (raw < -1 || raw > 1 || (!menu_use && !quick_use && !held)) return;
+            if (raw < -1 || raw > 1) return;
             attempt.packet = packet;
             attempt.mail = mail;
             attempt.packet_raw_count = raw;
@@ -4254,6 +4258,7 @@ namespace
             return;
         }
         const int expected = consumed.count - 1;
+        resident_use.drag = {};
         const auto expected_ammo = expected > 0 ? std::optional<int>{expected} : std::nullopt;
         if (!remaining || remaining->pack_size != consumed.pack_size - (expected == 0 ? 1 : 0) ||
             remaining->ammo != expected_ammo) return;
