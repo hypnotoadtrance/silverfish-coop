@@ -112,6 +112,8 @@ Within one visit the host keeps the last observed breakable roster for each stre
 
 Streamed power devices keep their confirmed broken or removed lamp state for the current visit, even after the host unloads their room. Live power rows take priority within the snapshot limit. Newly observed intact lamps replace retained damage. An unloaded, active alarm still loses its live presentation. [Power state](../tools/silverfish/native_stock_switch.py)
 
+Timed pickups in streamed rooms retain their last known availability while the host cannot observe the room. The stock level load and accepted pickup update the same exact actor occurrence. Guests who still have the room loaded see the retained state until the host can observe it again. [Placed pickup state](../native/authored_pickup.cpp)
+
 1. Give both workers the same test interface for network timing, action receipts, reconnects, and checkpoint revisions. Compare their outputs on captured inputs offline and reuse the stock actions and copied campaigns in the grouped runner.
 2. Port bounded codecs and transport components in stages. Use a native QUIC library and preserve Direct IP, Steam lobby behavior, public build checks, and the frame-independent 20 Hz heartbeat. Compare queue delays and traffic with the current worker under matching loads.
 3. Port session and campaign coordination with one active worker per session. Keep stock interactions on the acting player, preserve exact shared receipts and existing campaign data, and commit saves at the current boundaries. Verify loss and reconnect, travel, rest, Save and Quit, and singleplayer save isolation before removing the interpreter from the player ZIP. Group the isolated checks and confirm the Steam routes with two accounts.
