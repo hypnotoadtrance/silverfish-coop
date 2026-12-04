@@ -1718,23 +1718,22 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
         raw = await action("phase")
         if raw == b"stock-dock-payload-gone":
             return None
-        tag, fading, *values = raw.split(b"\t")
-        assert tag == b"stock-dock-flare-phase" and fading in (b"true", b"false") and len(values) == 2, raw
+        tag, *values = raw.split(b"\t")
+        assert tag == b"stock-dock-flare-phase" and len(values) == 2, raw
         lights = tuple(map(float, values))
         assert all(math.isfinite(level) and level >= 0 for level in lights), lights
-        return fading == b"true", lights
+        return lights
 
     initial = await phase()
-    assert initial and not initial[0] and max(initial[1]) > 0, initial
+    assert initial and max(initial) > 0, initial
     started = time.monotonic()
-    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, lights=initial[1])
+    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, lights=initial)
     # The stock launcher prop starts its fade after 180 game seconds.
     await asyncio.sleep(165)
     faded = None
     async with asyncio.timeout(52):
-        while (sample := await phase()) is not None:
-            fading, lights = sample
-            if fading and max(lights) < .95 * max(initial[1]) and faded is None:
+        while (lights := await phase()) is not None:
+            if all(level <= .95 * start for level, start in zip(lights, initial, strict=True)) and faded is None:
                 faded = {"seconds": time.monotonic() - started, "lights": lights}
                 record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, **faded)
             await asyncio.sleep(.2)
