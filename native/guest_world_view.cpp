@@ -96,7 +96,7 @@ namespace
 
         host::Profile profile() const
         {
-            if (const auto* known = host::profile(map)) return *known;
+            if (const auto* known = host::profile(map); known && known->day == day) return *known;
             return {map, {}, day, {}, {}, {}};
         }
 

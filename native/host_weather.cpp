@@ -918,9 +918,8 @@ const weather::Profile* weather::profile(std::string_view area)
 
 std::optional<weather::Profile> weather::profile_for_actor(std::string_view area, std::string_view day)
 {
-    if (const auto* known = profile(area))
-        return known->day == day ? std::optional{*known} : std::nullopt;
     if (!world_path::package(area) || !day.starts_with(day_prefix) || day.size() > day_prefix.size() + 384) return {};
+    if (const auto* known = profile(area); known && known->day == day) return *known;
     const auto path = day.substr(day_prefix.size());
     const auto dot = path.find('.');
     constexpr std::string_view level{":PersistentLevel."};
@@ -1055,9 +1054,15 @@ void weather::append_resident(std::string& frame, const session_observation::Sna
         }
         auto* instance = object_field(host.world, STR("OwningGameInstance"));
         const auto* known = profile(host.map);
-        const auto day = known ? std::string{} : discover_day(host.world, instance);
-        const auto selected = known ? std::optional{*known} : profile_for_actor(host.map, day);
-        const auto targets = selected ? resolve_targets(host.world, instance, *selected) : std::nullopt;
+        std::string discovered_day;
+        auto selected = known ? std::optional{*known} : std::nullopt;
+        auto targets = selected ? resolve_targets(host.world, instance, *selected) : std::nullopt;
+        if (!targets)
+        {
+            discovered_day = discover_day(host.world, instance);
+            selected = profile_for_actor(host.map, discovered_day);
+            if (selected) targets = resolve_targets(host.world, instance, *selected);
+        }
         if (targets && sample_serial < max_serial)
         {
             if (const auto observed = read_view(host.world, local.save, *selected, *targets))

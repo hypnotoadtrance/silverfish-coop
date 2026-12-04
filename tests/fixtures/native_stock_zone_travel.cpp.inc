@@ -2422,7 +2422,9 @@ namespace
             return "stock_weather_fixture_scope_unavailable";
         if (action == 39) return stock_weather_siren_probe(seat);
         if (action == 40) return stock_weather_bolt_probe(seat);
-        const auto* profile = weather::profile(map);
+        constexpr std::string_view day_actor = "DayCycle_SunControler_BP_C "
+            "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P:PersistentLevel.DayCycle_SunControler_BP_C_1";
+        const auto profile = weather::profile_for_actor(map, day_actor);
         const auto targets = profile ? weather::resolve_targets(world, seat.instance.Get(), *profile) : std::nullopt;
         auto* save = object_field(seat.pawn.Get(), STR("Save"));
         const auto sample = targets ? weather::read_view(world, save, *profile, *targets) : std::nullopt;

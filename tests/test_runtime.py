@@ -1399,7 +1399,12 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
                                      (native_world_loot.PRESENT_CLAIM, epoch, identity), (local_view, epoch, "1")])
 
     async def test_mounted_weather_waits_for_the_visible_local_day_controller(self):
-        area, epoch = "/WeatherMod/Maps/Ridge", uuid.uuid4().hex
+        for area in ("/WeatherMod/Maps/Ridge", "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"):
+            with self.subTest(area=area):
+                await self.check_discovered_weather(area)
+
+    async def check_discovered_weather(self, area):
+        epoch = uuid.uuid4().hex
         actor = "DayCycle_SunControler_BP_C /WeatherMod/Maps/RidgeWeather.Weather:PersistentLevel.DayCycle_0"
         source = dict(map=area, actor=actor, mode="sample", sequence=14, game_seconds=1000, pitch=20, yaw=40, roll=0,
                       sun_x=0, sun_y=0, sun_z=1, sun_intensity=5, sun_visible=True)
@@ -1428,6 +1433,13 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         await client.project_world_view()
         self.assertEqual(client.last_game["native_world_view"], proof)
         self.assertEqual(command.await_count, 2)
+        if authored := service.WORLD_VIEW_ACTORS.get(area):
+            source.update(actor=authored, sequence=16)
+            command.side_effect = RuntimeError(weather.DAY_UNAVAILABLE)
+            await client.project_world_view()
+            await client.project_world_view()
+            self.assertEqual(command.await_count, 3)
+            self.assertEqual(command.await_args.args[:5], (weather.LOCAL_APPLY, epoch, "16", area, authored))
 
     async def test_repeated_world_sample_after_missing_reply_allows_the_next_sample_and_a_new_binding(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

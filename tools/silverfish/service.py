@@ -9104,7 +9104,7 @@ class Client:
             return
         expected_actor = frame.get("actor")
         native_apply = self.last_game.get(native_weather_view.LOCAL_CAPABILITY) is True
-        discovered = area not in WORLD_VIEW_ACTORS
+        discovered = expected_actor != WORLD_VIEW_ACTORS.get(area)
         if (not native_weather_view.valid_day_actor(area, expected_actor)
                 or (discovered and not native_apply)):
             return
@@ -9153,7 +9153,7 @@ class Client:
             # The next projection pass can use the latest host sample.
             return
         except RuntimeError as error:
-            unavailable = discovered and str(error) == native_weather_view.DAY_UNAVAILABLE
+            unavailable = native_apply and str(error) == native_weather_view.DAY_UNAVAILABLE
             if str(error) != native_weather_view.ALREADY_OBSERVED and not unavailable:
                 raise
             if self.stock_interaction_scope() == scope:

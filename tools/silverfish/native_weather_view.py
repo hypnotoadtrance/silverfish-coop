@@ -4,7 +4,6 @@ from collections import deque
 import math
 import time
 
-from .authored_world_view import WORLD_VIEW_ACTORS
 from .content_paths import actor_package
 from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
@@ -36,8 +35,6 @@ MAX_SIRENS = 4
 def valid_day_actor(area, actor):
     if not valid_campaign_package(area) or not isinstance(actor, str):
         return False
-    if authored := WORLD_VIEW_ACTORS.get(area):
-        return actor == authored
     actor_class, _, path = actor.partition(" ")
     return (actor_class == "DayCycle_SunControler_BP_C" and actor_package(path) is not None
             and "-" not in path)
