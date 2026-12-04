@@ -5,6 +5,7 @@ import time
 
 from . import native_guest_inventory, native_inventory_layout, party
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, quest_id, table_object_path
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted
 
 
 CAPTURE = "native-stock-quest-journal-capture"
@@ -556,7 +557,11 @@ class GuestView:
                                                     catalog_body=(payload + "\n").encode("ascii"))
             else:
                 reply = await client.bridge.command(PROJECT, visit, area, payload, timeout=1)
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
+            # An uncertain command may already have replaced the journal. Even
+            # the last confirmed host frame must be reapplied if it returns.
+            if not isinstance(error, (LocalCommandNotSubmitted, LocalCommandInvalidPayload)):
+                self.applied = None
             self.retry_at = time.monotonic() + 1
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return

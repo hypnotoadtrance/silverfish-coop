@@ -345,6 +345,29 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "inspected item rewards"):
             board._receipt("guest", before, invalid)
 
+    async def test_prepared_bounty_cannot_settle_after_the_guest_disconnects(self):
+        host = self.host()
+        guest = {"pawn": PAWN, "connected": True}
+        host.native_recipients = lambda: {"guest": guest}
+        quest, reward = "WorkshopReward", "/FrontierPack/Items/Waterskin.Waterskin_C"
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(quest, "turnin", "inspect", 2, -10, cash=500, xp=1, rewards=reward),
+            result(quest, "turnin", "apply", 2, -10, cash=500, xp=1, rewards=reward),
+        ]))
+
+        async def retain(*args):
+            guest["connected"] = False
+            return True
+
+        with patch.object(board.native_inventory, "retain_guest_save", side_effect=retain):
+            with self.assertRaisesRegex(party.RuleError, "native_board_interactor_unavailable"):
+                await board.perform(host, bridge, "guest", "turnin", quest, visit=VISIT)
+
+        self.assertEqual([request.args[2] for request in bridge.command.await_args_list], ["inspect"])
+        self.assertFalse(host.transitioning or host.stopping or host.native_checkpoint_unsafe)
+        self.assertEqual(host.party.get("native_quests", {}), {})
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_multiple_objectives_bind_every_debit_and_pay_once(self):
         armor = "Clct_Armor_Simmi"
         helmet, split = "34" * 16, "23" * 16

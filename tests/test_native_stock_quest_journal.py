@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
 from tools.silverfish import native_board_contract as board, native_stock_quest_journal as journal, party, runtime
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 
@@ -233,6 +234,39 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await view.refresh(client)
         self.assertEqual(command.await_count, 3)
         self.assertEqual(command.await_args_list[0], command.await_args_list[2])
+
+    async def test_guest_reapplies_previous_frame_only_if_the_failed_projection_may_have_applied(self):
+        first = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [1, 3]}}
+        second = dict(first, rows={"Jmr_CrossRoads": [2, 3]})
+        for failure in (LocalCommandReplyUnavailable, LocalCommandNotSubmitted):
+            with self.subTest(failure=failure):
+                world = {journal.KEY: first}
+                applied = None
+
+                async def project(action, visit, area, payload, *, timeout):
+                    nonlocal applied
+                    if payload == "Jmr_CrossRoads|2|3":
+                        if failure is LocalCommandReplyUnavailable:
+                            applied = payload
+                        raise failure("projection did not return a receipt")
+                    applied = payload
+                    return {journal.KEY: first}
+
+                command = AsyncMock(side_effect=project)
+                client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
+                                         gameplay_seen=10., gameplay={"host_world": world},
+                                         bridge=SimpleNamespace(command=command), control=Mock())
+                view = journal.GuestView()
+                with patch.object(journal.time, "monotonic", return_value=10.1) as clock:
+                    await view.refresh(client)
+                    world[journal.KEY] = second
+                    await view.refresh(client)
+                    world[journal.KEY] = first
+                    clock.return_value = 11.2
+                    await view.refresh(client)
+
+                self.assertEqual(applied, "Jmr_CrossRoads|1|3")
+                self.assertEqual(command.await_count, 3 if failure is LocalCommandReplyUnavailable else 2)
 
     async def test_bridge_dispatches_journal_catalog_in_memory(self):
         body = b"Jmr_CrossRoads|1|3\n"

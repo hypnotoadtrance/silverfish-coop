@@ -566,11 +566,17 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     require_visit(host, visit)
     area, pawn, board = scope(host, actor, board)
     turning_in = verb == "turnin"
+
+    def require_current_interactor():
+        require_visit(host, visit)
+        if actor != "host" and native_loot._scope(host, actor) != pawn:
+            raise party.RuleError("native_board_interactor_unavailable")
+
     host.transitioning = True
     try:
         before = inspected if inspected is not None else await _command(
             host, bridge, verb, "inspect", area, pawn, board, quest, command=command)
-        require_visit(host, visit)
+        require_current_interactor()
         if before["state"] == "already":
             present = _present(before)
             # The live journal can reopen a contract through another stock source.
@@ -592,8 +598,8 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
         if turning_in and (before["guid"] != "-" or before["item_rewards"]) and actor != "host":
             if not await native_inventory.retain_guest_save(host, bridge, actor, pawn):
                 raise party.RuleError("native_board_objective_retention_unavailable")
+            require_current_interactor()
 
-        require_visit(host, visit)
         host.native_checkpoint_unsafe = True
         result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before), command=command)
         if result["state"] == "already":
