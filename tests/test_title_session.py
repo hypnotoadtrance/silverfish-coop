@@ -663,6 +663,62 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertIsNone(session._recover_host)
 
+    async def test_failed_host_recovery_can_retry_after_proven_cleanup(self):
+        saved = self.directory / "Saved"
+        saved.mkdir()
+        for cleanup_failed in (False, True):
+            with self.subTest(cleanup_failed=cleanup_failed):
+                failed, resumed = Child("host"), Child("host")
+
+                async def fail_start():
+                    failed.publish("starting")
+                    await asyncio.sleep(.01)
+                    failed.publish("failed", stop_reason="host_session_failed", cleanup_failed=cleanup_failed)
+                    raise OSError("Could not open the recovered host listener")
+
+                first = SessionPlan(fail_start, lambda: failed.state, lambda _: True)
+                second = SessionPlan(resumed.start, lambda: resumed.state, lambda _: True,
+                                     read_game=lambda: resumed.state.get("game"))
+                wire = Mock(lease=7)
+                forms = NativeTitleForms(wire, Mock(), self.directory)
+                forms.snapshot = self.bridge.snapshot
+                session = TitleSession(self.bridge, {"host": first}, resident=True, native_forms=forms,
+                                       title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+                recover = session._recover_host = Mock(side_effect=[first, second])
+                claim = Claim("host", "a" * 32, "b" * 32, first, recover_host=True)
+
+                with patch.object(session, "_wait_for_solo_return", new_callable=AsyncMock):
+                    unsafe = await session._launch(claim, (1, "title"))
+                    self.assertEqual(unsafe, cleanup_failed)
+                    if cleanup_failed:
+                        self.assertIsNone(session._recover_host)
+                        continue
+
+                    self.assertIs(session._recover_host, recover)
+                    handoff = TitleHandoff(self.directory, in_memory=True)
+                    title = self.bridge.snapshot()
+                    self.assertTrue(handoff.refresh(title, {"host": first}))
+                    self.assertTrue(await forms.offer(handoff.generation, ("host",), title,
+                                                      notice=session._notice, can_resume_host=True))
+                    self.assertTrue(forms._show_notice())
+                    page = wire.reply.call_args.args[-1]
+                    self.assertEqual(page.focus, "resume-host")
+                    self.assertIn("Could not resume", page.note)
+                    await forms._handle(Action(13, page.name, "resume-host", {}), handoff)
+                    self.assertIsNone(handoff.poll(self.bridge.snapshot()))
+                    retry = handoff.poll(self.bridge.snapshot())
+                    self.assertTrue(retry.recover_host)
+                    task = asyncio.create_task(session._launch(retry, (1, "title")))
+                    try:
+                        await resumed.started.wait()
+                        resumed.ready()
+                        await self.wait(lambda: self.status().get("state") == "ready")
+                    finally:
+                        resumed.finish.set()
+                        self.assertFalse(await asyncio.wait_for(task, 1))
+                    self.assertEqual(recover.call_count, 2)
+                    self.assertIsNone(session._recover_host)
+
     async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
         saved = self.directory / "Saved"
         saved.mkdir()

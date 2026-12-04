@@ -31,6 +31,7 @@ _MULTIPLAYER = (
 )
 _NOTICE_TEXT = {
     "recover-host": "Session ended unexpectedly. Load your campaign to resume from the last save.",
+    "retry-recover-host": "Could not resume the campaign. Try Resume Last Save again.",
     "recover-join": "The session ended unexpectedly. Rejoin after the host resumes the campaign.",
     "reconnect-join": "Could not reconnect to the host. Rejoin when the session is available.",
     "steam-closed-join": "The Steam lobby closed before the game could start. Rejoin when the host is ready.",
@@ -280,7 +281,7 @@ class NativeTitleForms:
             return self._lease == lease and self._generation == generation
         self._generation, self._lease, self._actions = generation, lease, tuple(actions)
         self._notice = notice
-        self._can_resume_host = can_resume_host and notice == "recover-host" and "host" in actions
+        self._can_resume_host = can_resume_host and notice in ("recover-host", "retry-recover-host") and "host" in actions
         bits = sum(_CHOICES[action] for action in actions)
         if self._steam is not None and "join" in actions:
             bits |= 4

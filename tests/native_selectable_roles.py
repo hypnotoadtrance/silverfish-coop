@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 from shutil import copyfile
+import socket
 import time
 import traceback
 import uuid
@@ -819,8 +820,21 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
     controls = Actor(title, forms, supervisor, None, boot, evidence)
     task = asyncio.create_task(supervisor.run())
     try:
-        _, _, page = await controls.page("multiplayer-recovery", keys=("resume-host",))
+        page_revision, _, page = await controls.page("multiplayer-recovery", keys=("resume-host",))
         assert page["focus"] == "resume-host", page
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unavailable:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                unavailable.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            unavailable.bind(("127.0.0.1", fault["port"]))
+            await controls.input("click", "resume-host")
+            await wait_for(lambda: supervisor._notice == "retry-recover-host", "the refused recovery launch", timeout=30)
+            failed = plan.read_status()
+            assert (failed["state"], failed["stop_reason"], failed["cleanup_failed"]) == (
+                "failed", native_session_exit.HOST_SESSION_FAILED, False), failed
+            assert failed["campaign"]["revision"] == revision
+            assert {path: list(value) for path, value in fingerprint(title.profile, campaign).items()} == fault["fingerprint"]
+            _, _, retry = await controls.page("multiplayer-recovery", keys=("resume-host",), after=page_revision)
+            assert retry["focus"] == "resume-host", retry
         await controls.input("click", "resume-host")
         resumed = await message(shared / "a-host-second.json", lambda row: row.get("pid") == title.pid, timeout=45)
         assert (resumed["scope"], resumed["port"], resumed["revision_before"], resumed["restored"]) == (
@@ -833,6 +847,7 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
     runtime.write_json(shared / "a-host-unsafe-recovery-proof.json", {
         **evidence, "verified": True, "pid": title.pid, "scope": fault["scope"], "revision": revision,
         "port": fault["port"], "interrupted": fault["session"], "resumed": resumed["session"], "title_sequence": returned,
+        "failed_resume_retried": True,
     })
     return resumed, after
 

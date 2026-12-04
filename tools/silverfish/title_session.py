@@ -620,7 +620,11 @@ class TitleSession:
         if self._resident and not unsafe and not retired and error != "start_cancelled":
             self._notice = f"start-{claim.action}"
             if self._native_forms is not None:
-                if error == "steam_lobby_closed":
+                if claim.recover_host and cleanup_proven:
+                    # Retry only after the failed launch released its native save scope.
+                    self._recover_host = recover_host
+                    self._notice = "retry-recover-host"
+                elif error == "steam_lobby_closed":
                     self._notice = "steam-closed-join"
                 elif admission_reason is not None:
                     self._notice = f"refusal-{admission_reason}-join"
