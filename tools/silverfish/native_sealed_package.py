@@ -3,12 +3,13 @@
 import re
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
 
 from . import native_finite_shop, native_guest_inventory, native_host_dig_live, native_inventory
 from . import native_inventory_layout, native_rewards, native_shop_view, party
 from .content_paths import named_actor
-from .local_bridge import LocalCommandReplyUnavailable, command_with_receipt
+from .local_bridge import INPUT_CAPACITY, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 
 
@@ -50,11 +51,13 @@ def _awards(values, source):
     return rows
 
 
+@dataclass(frozen=True)
 class SealedInput(native_inventory_layout.PersonalInput):
     action = ACTION
     result_key = RESULT
     body_key = "package"
     affects_quest_journal = True
+    _confirmed_awards: list[tuple[str, str, str]] = field(default_factory=list, init=False, compare=False, repr=False)
 
     def verifies(self, proof, character, operation):
         if not super().verifies(proof, character, operation) or proof.get("step") != -7:
@@ -69,11 +72,17 @@ class SealedInput(native_inventory_layout.PersonalInput):
         session, visit, save, area, pawn = self.scope
         guid, count, _ = _fields(self.body)
         common = (session, visit, area, save, pawn)
-        for item in proof["awards"]:
+        awards = [(item["guid"], item["class_path"], item["text"]) for item in proof["awards"]]
+        confirmed = len(self._confirmed_awards)
+        if awards[:confirmed] != self._confirmed_awards:
+            raise ValueError("The sealed package's confirmed awards changed during retry")
+        for award in awards[confirmed:]:
             if native_inventory_layout.GuestPersonalActions.current_scope(client) != self.scope:
                 return
-            await client.bridge.command(native_shop_view.PROJECT_ITEM, *common, "receive", item["guid"],
-                item["class_path"], "1", "0", item["text"], timeout=1.0, update_status=False, skip_if_busy=True)
+            identity, item_class, text = award
+            await client.bridge.command(native_shop_view.PROJECT_ITEM, *common, "receive", identity,
+                item_class, "1", "0", text, timeout=1.0, update_status=False, skip_if_busy=True)
+            self._confirmed_awards.append(award)
         if native_inventory_layout.GuestPersonalActions.current_scope(client) == self.scope:
             await client.bridge.command(native_shop_view.PROJECT_ITEM, *common, "remove", guid, CLASS,
                 "1", count, timeout=1.0, update_status=False, skip_if_busy=True)
@@ -129,12 +138,13 @@ class HostPackages:
     def __init__(self):
         self.receipts = OrderedDict()
         self.receipt_visit = None
-        self.host_input = None
+        self.host_inputs = deque()
+        self.host_visit = None
         self.next_try = 0.
 
     @property
     def pending(self):
-        return self.host_input is not None
+        return bool(self.host_inputs)
 
     @staticmethod
     def _current(host):
@@ -224,24 +234,23 @@ class HostPackages:
             "awards": receipt["awards"]}}
 
     async def poll_host(self, host, bridge):
+        game = host.last_game
+        visit = (host.control.generation, host.zone_epoch, game.get("save_scope"), game.get("map"),
+                 game.get("pawns", {}).get("local", {}).get("name"))
+        if visit != self.host_visit:
+            self.host_inputs.clear()
+            self.next_try = 0.
+            self.host_visit = visit
         scope = self._current(host)
         if not scope:
-            if self.host_input and self.host_input[1][:3] != (
-                    host.last_game.get("save_scope"), host.last_game.get("map"),
-                    host.last_game.get("pawns", {}).get("local", {}).get("name")):
-                self.host_input = None
             return
-        if self.host_input and self.host_input[0] != host.zone_epoch:
-            self.host_input = None
-        if not self.host_input:
-            for row in bridge.resident_sealed_host_inputs():
-                if row[:3] == scope:
-                    self.host_input = host.zone_epoch, row
-                    break
-        if not self.host_input or time.monotonic() < self.next_try:
+        room = INPUT_CAPACITY - len(self.host_inputs)
+        if room:
+            self.host_inputs.extend(row for row in bridge.resident_sealed_host_inputs(limit=room) if row[:3] == scope)
+        if not self.host_inputs or time.monotonic() < self.next_try:
             return
-        _, (_, _, pawn, sequence, body) = self.host_input
-        operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{host.control.generation}:{host.zone_epoch}:{pawn}:seal:{sequence}").hex
+        _, _, pawn, sequence, body = self.host_inputs[0]
+        operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{visit[0]}:{visit[1]}:{pawn}:seal:{sequence}").hex
         try:
             await self._resolve(host, bridge, scope, "host", pawn, operation, body)
         except party.RuleError as error:
@@ -249,4 +258,5 @@ class HostPackages:
                 self.next_try = time.monotonic() + .5
                 return
             host.control.event("native_sealed_package_refused", reason=str(error), character_id="host")
-        self.host_input = None
+        self.host_inputs.popleft()
+        self.next_try = 0.

@@ -158,6 +158,8 @@ Permanent buried rewards carry their original stock pickup flag through the same
 
 Mail packages with inherited stock opening behavior use the same shared settlement as the stock large and small packages. The host qualifies the exact item in the opener's inventory, runs the stock effects, and shares the resulting world drops. The class must retain the stock world-drop and nonstacking settings. [Package qualification and use](../native/guest_consumable.cpp) · [World drop capture](../native/stock_enemy_drops.cpp)
 
+The Missing Contact package also changes the shared journal. The host keeps stock confirmations in order for the current visit while recovering an earlier request. The guest tracks which of the confirmed contents have reached their backpack and resumes at the next item after an interrupted local update. [Sealed package settlement](../tools/silverfish/native_sealed_package.py)
+
 The native drop ledger bounds active player drops per map. If the campaign ledger fills, the next verified adoption replaces a completed entry and keeps the recent operation receipts. Unclaimed escrows remain available when the party returns to their maps. The ledger change commits at the next normal save boundary.
 
 The host binds an original stock reward by its item GUID. After the engine reclaims both the streamed level and its original actor, the host restores the pending item at its last shared pose. It uses the existing escrow and claim record. A completed claim queues retirement of the matching stock actor even if its display has yet to bind. [Original reward lifecycle](../native/stock_enemy_drops.cpp) · [Drop projection](../native/guest_drop_projection.cpp)

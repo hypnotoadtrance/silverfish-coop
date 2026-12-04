@@ -1590,8 +1590,8 @@ class Bridge:
     def resident_personal_input_pending(self) -> bool:
         return bool(self._local_personal_inventory_records)
 
-    def resident_sealed_host_inputs(self):
-        return [row for raw in self._take_local_inputs(self._local_resident_sealed_host)
+    def resident_sealed_host_inputs(self, *, limit: int | None = None):
+        return [row for raw in self._take_local_inputs(self._local_resident_sealed_host, limit=limit)
                 if (row := native_sealed_package.parse_host_input(raw)) is not None]
 
     @staticmethod

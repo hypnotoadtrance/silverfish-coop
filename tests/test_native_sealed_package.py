@@ -1,10 +1,11 @@
 import time
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_sealed_package as sealed, party
-from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
+from tools.silverfish import native_sealed_package as sealed, party, runtime
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import BLACK_MARKET
 
 
@@ -30,7 +31,7 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
             checkpoint_native=AsyncMock(), native_pickup=SimpleNamespace(forget_committed_row=Mock()))
         self.receipt = {"status": "used", "step": -7, "wallet": -15, "reputation": -180, "awards": [ITEM]}
         self.bridge = SimpleNamespace(command=AsyncMock(return_value=self.receipt),
-            resident_sealed_host_inputs=lambda: [(SAVE, BLACK_MARKET, HOST, 1, BODY)])
+            resident_sealed_host_inputs=Mock(side_effect=[[(SAVE, BLACK_MARKET, HOST, 1, BODY)], [], [], []]))
 
     def test_exact_confirmed_input_and_native_receipt(self):
         guest_row = sealed.INPUT + "\t".join((SESSION, VISIT, SAVE, BLACK_MARKET, GUEST, "1", BODY)).encode()
@@ -65,6 +66,48 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.party["players"][CHARACTER][sealed.native_rewards.PENDING], 1)
         self.assertTrue(self.host.pending_host_save)
         self.host.checkpoint_native.assert_not_called()
+
+    def test_limited_host_reads_keep_the_remaining_confirmations_in_order(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        for sequence in (1, 2):
+            bridge._local_resident_sealed_host.append(
+                sealed.HOST_INPUT + "\t".join((SAVE, BLACK_MARKET, HOST, str(sequence), BODY)).encode())
+        self.assertEqual(bridge.resident_sealed_host_inputs(limit=1), [(SAVE, BLACK_MARKET, HOST, 1, BODY)])
+        self.assertEqual(bridge.resident_sealed_host_inputs(limit=1), [(SAVE, BLACK_MARKET, HOST, 2, BODY)])
+
+    async def test_host_keeps_the_confirmed_open_behind_an_earlier_unconfirmed_input(self):
+        waiting = (SAVE, BLACK_MARKET, HOST, 1, f"{SOURCE}|-1|0")
+        confirmed = (SAVE, BLACK_MARKET, HOST, 2, BODY)
+        self.bridge.resident_sealed_host_inputs.side_effect = [[waiting, confirmed], [], []]
+        self.bridge.command.side_effect = [TimeoutError(),
+            {"status": "guest_missing_contact_package_refused_quest_confirmation"}, self.receipt]
+        await self.packages.poll_host(self.host, self.bridge)
+        self.assertTrue(self.packages.pending)
+        self.packages.next_try = 0
+        await self.packages.poll_host(self.host, self.bridge)
+        self.assertTrue(self.packages.pending)
+        await self.packages.poll_host(self.host, self.bridge)
+
+        first, retry, opened = self.bridge.command.await_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual((first.args[-1], opened.args[-1]), ("0", "1"))
+        self.assertNotEqual(first.args[5], opened.args[5])
+        self.assertFalse(self.packages.pending)
+        self.assertEqual(self.host.party["players"][CHARACTER]["quest_xp"], 1)
+        self.host.checkpoint_native.assert_not_called()
+
+    async def test_host_retires_queued_confirmations_when_the_visit_changes(self):
+        self.bridge.resident_sealed_host_inputs.side_effect = [
+            [(SAVE, BLACK_MARKET, HOST, index, BODY) for index in (1, 2)], [],
+        ]
+        self.bridge.command.side_effect = TimeoutError()
+        await self.packages.poll_host(self.host, self.bridge)
+        self.assertTrue(self.packages.pending)
+
+        self.host.zone_epoch = "e" * 32
+        await self.packages.poll_host(self.host, self.bridge)
+        self.assertFalse(self.packages.pending)
+        self.bridge.command.assert_awaited_once()
 
     async def test_guest_seat_change_during_retention_cannot_open_the_package(self):
         target = f"{SESSION}@{VISIT}@1@{BODY}"
@@ -127,3 +170,30 @@ class SealedPackageTests(unittest.IsolatedAsyncioTestCase):
             (sealed.native_shop_view.PROJECT_ITEM, SESSION, VISIT, BLACK_MARKET, SAVE, GUEST, "remove",
                 SOURCE, sealed.CLASS, "1", "-1"),
         ])
+
+    async def test_guest_retries_only_awards_that_havent_been_confirmed_locally(self):
+        scope = (SESSION, VISIT, SAVE, BLACK_MARKET, GUEST)
+        record = sealed.SealedInput(scope, 1, BODY)
+        next_item = dict(ITEM, guid="C" * 32, text="(Stock=2)")
+        proof = dict(self.receipt, awards=[ITEM, next_item])
+        client = SimpleNamespace(bridge=self.bridge)
+        missed = True
+
+        async def project(*args, **kwargs):
+            nonlocal missed
+            guid = args[7]
+            if guid == next_item["guid"] and missed:
+                missed = False
+                raise LocalCommandNotSubmitted("game missed the second award")
+            return {"guid": guid}
+
+        self.bridge.command.side_effect = project
+        with patch.object(sealed.native_inventory_layout.GuestPersonalActions, "current_scope", return_value=scope):
+            with self.assertRaises(LocalCommandNotSubmitted):
+                await record.project(client, proof)
+            with self.assertRaisesRegex(ValueError, "confirmed awards changed"):
+                await record.project(client, dict(proof, awards=[dict(ITEM, text="(Changed=1)"), next_item]))
+            await record.project(client, proof)
+        received = [(call.args[6], call.args[7]) for call in self.bridge.command.await_args_list]
+        self.assertEqual(received, [("receive", AWARD), ("receive", next_item["guid"]),
+                                    ("receive", next_item["guid"]), ("remove", SOURCE)])
