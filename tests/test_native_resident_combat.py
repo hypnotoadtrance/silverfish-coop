@@ -325,7 +325,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             combat.parse_body(combat.CONTACT, PLAYER_CONTACT + "|-|5,-1", 2)
 
-    async def test_pellet_batch_replies_replay_and_reject_any_out_of_visit_target(self):
+    async def test_contact_replays_and_defers_live_level_membership_to_native(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
                                guest_lease_ids=lambda: {OWNER: "peer"})
@@ -335,18 +335,26 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
             patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
-            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, return_value={
-                "map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dk",
-            }) as dispatch,
+            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, side_effect=(
+                {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dk"},
+                {"status": "native_weapon_contact_target"},
+                {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dx"},
+            )) as dispatch,
         ):
-            target = f"{SESSION}@{EPOCH}@2@{PELLETS}"
+            streamed = PELLETS.replace("Tut_Dock_P", "Tut_Dock_Interior")
+            target = f"{SESSION}@{EPOCH}@2@{streamed}"
             result = await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dk")
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT), result)
-            with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):
-                other_map = PELLETS.replace("Tut_Dock_P", "CrossRoads_P")
-                await state.apply(host, bridge, "peer", OWNER, OP, f"{SESSION}@{EPOCH}@3@{other_map}", combat.CONTACT)
             dispatch.assert_awaited_once()
+
+            foreign = CONTACT.replace("Tut_Dock_P", "CrossRoads_P")
+            with self.assertRaisesRegex(combat.party.RuleError, "^native_weapon_contact_target$"):
+                await state.apply(host, bridge, "peer", OWNER, OP, f"{SESSION}@{EPOCH}@3@{foreign}", combat.CONTACT)
+            mixed = PELLETS.replace("Tut_Dock_P", "CrossRoads_P")
+            result = await state.apply(host, bridge, "peer", OWNER, OP, f"{SESSION}@{EPOCH}@4@{mixed}", combat.CONTACT)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dx")
+            self.assertEqual([call.args[1][-2] for call in dispatch.await_args_list], [streamed, foreign, mixed])
 
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
@@ -397,7 +405,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 await state.apply(host, bridge, "peer", OWNER, "7" * 32, dig.replace("@1@", "@2@"), combat.DIG)
             with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 await state.apply(host, bridge, "peer", OWNER, OP, contact, combat.CONTACT)
-            with self.assertRaisesRegex(combat.party.RuleError, "target_scope"):
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
                 foreign = contact.replace("Tut_Dock_P", "CrossRoads_P")
                 await state.apply(host, bridge, "peer", OWNER, next_op, foreign, combat.CONTACT)
             player_hit = f"{SESSION}@{EPOCH}@3@{PLAYER_CONTACT}"

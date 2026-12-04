@@ -330,7 +330,7 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_invalid_report")
         session, epoch, sequence, body = parts
         try:
-            report = parse_body(action, body, sequence)
+            parse_body(action, body, sequence)
         except ValueError as error:
             raise party.RuleError("native_weapon_shot_invalid_report") from error
         lookup = native_guest_inventory.HostSnapshots.visit
@@ -340,14 +340,8 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
         if self.quarantined.get(character) == visit:
             raise party.RuleError("native_weapon_shot_verification_required")
-        if action == CONTACT and report[2] not in (_DETONATION, _PROP):
-            geometry = report[2]
-            actors = [row[1] for row in geometry] if isinstance(geometry, tuple) else [geometry]
-            # Native settlement resolves the shared references against this visit's exact live actors.
-            for actor in actors:
-                if (not actor.startswith(("npc:", "runtime:")) and not native_guest_melee.player_identity(actor)
-                        and actor_source_map(actor) != visit.area):
-                    raise party.RuleError("native_weapon_contact_target_scope")
+        # Authored targets can belong to a streamed sublevel. Native settlement
+        # verifies the exact actor and its visible level against this visit's live world.
         player = host.party["players"].get(character)
         if (player is None or character in host.party["pending_spawns"]
                 or action == DIG and player.get("downed") is not False):

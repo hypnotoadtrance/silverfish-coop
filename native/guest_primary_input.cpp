@@ -1504,16 +1504,22 @@ namespace
         double before, after;
     };
 
+    struct UnresolvedImpactTarget
+    {
+        U::FWeakObjectPtr actor;
+        std::optional<U::FWeakObjectPtr> prop_body;
+    };
+
     struct ResidentImpact
     {
         std::string actor;
-        U::FWeakObjectPtr unresolved_npc;
+        std::optional<UnresolvedImpactTarget> unresolved;
         ShotVector point, velocity;
         std::string bone;
         std::optional<FatalNpcOutcome> fatal;
     };
 
-    struct DeferredNpcImpact
+    struct DeferredImpact
     {
         std::uint64_t capture, shot;
         Guid guid;
@@ -1613,14 +1619,14 @@ namespace
         std::optional<StockShot> active;
         std::optional<StockImpactCall> contact;
         std::deque<PendingImpact> impacts;
-        std::deque<DeferredNpcImpact> awaiting_npc;
+        std::deque<DeferredImpact> awaiting_target;
         std::deque<ProjectileProp> props;
         std::deque<ShotRecord> records;
         std::optional<FixtureImpactWitness> fixture_impact;
         std::pair<std::uint64_t, std::string> fixture_flight;
         U::FWeakObjectPtr fixture_defeat_target;
         Clock::time_point fixture_defeat_expires{};
-        U::FWeakObjectPtr fixture_deferred_npc;
+        U::FWeakObjectPtr fixture_deferred_target;
         Clock::time_point fixture_reference_ready{};
     };
 
@@ -1688,13 +1694,13 @@ namespace
     {
         if (impact.actor.empty())
         {
-            if (!impact.unresolved_npc.Get() || resident_shots.awaiting_npc.size() >= resident_pending_projectile_limit ||
+            auto* target = impact.unresolved ? impact.unresolved->actor.Get() : nullptr;
+            if (!target || resident_shots.awaiting_target.size() >= resident_pending_projectile_limit ||
                 resident_shot_sequence == max_sequence) return 0;
             const auto now = Clock::now();
-            if (impact.unresolved_npc.Get() == resident_shots.fixture_deferred_npc.Get() &&
-                now < resident_shots.fixture_reference_ready)
+            if (target == resident_shots.fixture_deferred_target.Get() && now < resident_shots.fixture_reference_ready)
                 resident_shots.fixture_reference_ready = now + std::chrono::milliseconds{250};
-            resident_shots.awaiting_npc.push_back({++resident_shot_sequence, shot, guid, impact, ordinal,
+            resident_shots.awaiting_target.push_back({++resident_shot_sequence, shot, guid, impact, ordinal,
                 now + flight_window});
             return resident_shot_sequence;
         }
@@ -1713,24 +1719,38 @@ namespace
         return resident_shot_sequence;
     }
 
-    void resolve_deferred_npc_impacts(U::UWorld* world, Clock::time_point now)
+    void resolve_deferred_impacts(U::UWorld* world, Clock::time_point now)
     {
-        for (auto it = resident_shots.awaiting_npc.begin(); it != resident_shots.awaiting_npc.end();)
+        for (auto it = resident_shots.awaiting_target.begin(); it != resident_shots.awaiting_target.end();)
         {
-            auto* npc = U::Cast<U::AActor>(it->impact.unresolved_npc.Get());
-            if (now >= it->expires || !silverfish::campaign_npc::is_actor_in_visible_world(npc, world))
+            const auto& pending = *it->impact.unresolved;
+            auto* target = U::Cast<U::AActor>(pending.actor.Get());
+            if (now >= it->expires || !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
             {
-                it = resident_shots.awaiting_npc.erase(it);
+                it = resident_shots.awaiting_target.erase(it);
                 continue;
             }
-            if (npc != resident_shots.fixture_deferred_npc.Get() || now >= resident_shots.fixture_reference_ready)
+            if (target != resident_shots.fixture_deferred_target.Get() || now >= resident_shots.fixture_reference_ready)
             {
-                it->impact.actor = silverfish::native_guest_item::shared_contact_identity(npc);
+                namespace items = silverfish::native_guest_item;
+                if (!pending.prop_body)
+                    it->impact.actor = items::shared_contact_identity(target);
+                else
+                {
+                    auto identity = items::projectile_world_identity(
+                        world, target, pending.prop_body->Get(), resident_shots.seat.server.Get());
+                    if (!identity)
+                    {
+                        it = resident_shots.awaiting_target.erase(it);
+                        continue;
+                    }
+                    it->impact.actor = std::move(*identity);
+                }
                 // Allocate the report sequence when it enters the FIFO. The shot ID
                 // still identifies the already-spent round and the exact pellet.
                 if (!it->impact.actor.empty() && queue_resident_impact(it->shot, it->guid, it->impact, it->ordinal))
                 {
-                    it = resident_shots.awaiting_npc.erase(it);
+                    it = resident_shots.awaiting_target.erase(it);
                     continue;
                 }
             }
@@ -2159,26 +2179,35 @@ namespace
         namespace items = silverfish::native_guest_item;
         auto actor = silverfish::native_guest_melee::player_contact_identity(target);
         const bool player = !actor.empty();
-        U::FWeakObjectPtr unresolved_npc;
+        std::optional<UnresolvedImpactTarget> unresolved;
         std::string bone;
-        if (!player) actor = items::projectile_world_identity(world, target, component, resident_shots.seat.server.Get());
-        const bool world_contact = !player && !actor.empty();
-        if (!player && !world_contact)
+        auto world_identity = player ? std::nullopt
+            : items::projectile_world_identity(world, target, component, resident_shots.seat.server.Get());
+        const auto must_wait_for_reference = [target] {
+            return std::ranges::any_of(resident_shots.awaiting_target,
+                [target](const auto& entry) { return entry.impact.unresolved->actor.Get() == target; }) ||
+                (resident_shots.fixture_deferred_target.Get() == target && Clock::now() < resident_shots.fixture_reference_ready);
+        };
+        if (world_identity)
+        {
+            if (world_identity->empty() || (world_identity->starts_with("runtime:") && must_wait_for_reference()))
+                unresolved = UnresolvedImpactTarget{U::FWeakObjectPtr{target}, U::FWeakObjectPtr{component}};
+            else
+                actor = std::move(*world_identity);
+        }
+        else if (!player)
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const bool spawned = silverfish::campaign_npc::is_spawned_stock_npc(target);
             if (!alive || !alive->GetPropertyValueInContainer(target) ||
                 (!placed_enemy(target) && !spawned)) return {};
             actor = items::shared_contact_identity(target);
-            if (spawned && (actor.empty() || std::ranges::any_of(resident_shots.awaiting_npc,
-                    [target](const auto& entry) { return entry.impact.unresolved_npc.Get() == target; }) ||
-                    (resident_shots.fixture_deferred_npc.Get() == target &&
-                        Clock::now() < resident_shots.fixture_reference_ready)))
+            if (spawned && (actor.empty() || must_wait_for_reference()))
             {
                 auto* role = field<U::FByteProperty>(target, STR("Role"));
                 if (!role || role->GetPropertyValueInContainer(target) != 1) return {};
                 actor.clear();
-                unresolved_npc = target;
+                unresolved = UnresolvedImpactTarget{U::FWeakObjectPtr{target}, {}};
             }
             if (items::resident_projectile_mesh(target) == component)
             {
@@ -2195,9 +2224,9 @@ namespace
             STR("/Script/Engine.Vector_NetQuantize"));
         const auto velocity = read_stock_vector(field<U::FStructProperty>(projectile, STR("Velocity")), projectile,
             STR("/Script/CoreUObject.Vector"));
-        if ((actor.empty() && !unresolved_npc.Get()) || !point || !velocity ||
+        if ((actor.empty() && !unresolved) || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        if (!player && !world_contact && !resident_shots.contact)
+        if (!player && !world_identity && !resident_shots.contact)
         {
             auto* character = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
             auto* role = field<U::FByteProperty>(target, STR("Role"));
@@ -2215,11 +2244,11 @@ namespace
                     npc = LocalNpcContact{target, before};
             }
         }
-        return ResidentImpact{std::move(actor), unresolved_npc, *point, *velocity, std::move(bone), {}};
+        return ResidentImpact{std::move(actor), std::move(unresolved), *point, *velocity, std::move(bone), {}};
     }
 
     void log_fixture_impact(std::uint64_t sequence, U::UFunction* function, const void* arguments,
-        bool reportable, bool deferred)
+        const std::optional<ResidentImpact>& impact)
     {
         auto& witness = resident_shots.fixture_impact;
         if (!witness || witness->sequence != sequence || witness->saw_impact) return;
@@ -2235,13 +2264,16 @@ namespace
         const auto location = component_field ? read_stock_vector(field<U::FStructProperty>(type, STR("ImpactPoint")),
             hit->ContainerPtrToValuePtr<void>(arguments), STR("/Script/Engine.Vector_NetQuantize")).value_or(ShotVector{}) : ShotVector{};
         auto& [flight_sequence, flight] = resident_shots.fixture_flight;
+        const bool reportable = impact.has_value();
         if (flight_sequence == sequence)
         {
             flight.append(std::format("|impact={}|component={}|point={:.2f},{:.2f},{:.2f}|reportable={}",
                 live(actor) ? RC::to_utf8_string(actor->GetPathName()) : "-",
                 live(component) ? RC::to_utf8_string(component->GetName()) : "-",
                 location[0], location[1], location[2], reportable));
-            if (deferred) flight.append("|awaiting-npc-reference");
+            if (impact && impact->unresolved)
+                flight.append(impact->unresolved->prop_body
+                    ? "|awaiting-prop-reference" : "|awaiting-npc-reference");
         }
         RC::Output::send<RC::LogLevel::Warning>(
             STR("[SilverfishCoopNative] Stock projectile fixture shot={} impact_actor={} component={} point=({},{},{}) reportable={}\n"),
@@ -2270,8 +2302,7 @@ namespace
             {
                 if (birth->impact) return;
                 birth->impact = read_resident_impact(projectile, function, arguments, npc);
-                log_fixture_impact(resident_shot_sequence + 1, function, arguments,
-                    birth->impact.has_value(), birth->impact && birth->impact->actor.empty());
+                log_fixture_impact(resident_shot_sequence + 1, function, arguments, birth->impact);
                 if (birth->impact)
                     shot->impact_order[shot->impact_count++] = static_cast<int>(birth - shot->projectiles.begin());
                 if (npc) contact = StockImpactCall{projectile, function, frame, source, 0, *npc};
@@ -2285,7 +2316,7 @@ namespace
         });
         if (shot == impacts.end()) return;
         const auto impact = read_resident_impact(projectile, function, arguments, npc);
-        log_fixture_impact(shot->shot, function, arguments, impact.has_value(), impact && impact->actor.empty());
+        log_fixture_impact(shot->shot, function, arguments, impact);
         if (impact)
         {
             const auto report = queue_resident_impact(shot->shot, shot->guid, *impact, shot->ordinal);
@@ -2329,8 +2360,8 @@ namespace
                 append_fatal_npc_outcome(record->body, sample.has_bone, outcome);
             else
             {
-                const auto deferred = std::ranges::find(resident_shots.awaiting_npc, sample.report, &DeferredNpcImpact::capture);
-                if (deferred != resident_shots.awaiting_npc.end()) deferred->impact.fatal = outcome;
+                const auto deferred = std::ranges::find(resident_shots.awaiting_target, sample.report, &DeferredImpact::capture);
+                if (deferred != resident_shots.awaiting_target.end()) deferred->impact.fatal = outcome;
             }
         }
         else if (auto& active = resident_shots.active; active)
@@ -2859,7 +2890,7 @@ namespace silverfish::native_guest_primary_input
         // Geometry is already queued if a stock impact never reaches its matching post callback.
         current.contact.reset();
         const auto now = Clock::now();
-        if (!current.awaiting_npc.empty()) resolve_deferred_npc_impacts(snapshot.world, now);
+        if (!current.awaiting_target.empty()) resolve_deferred_impacts(snapshot.world, now);
         update_projectile_props(snapshot.world, now);
         if (auto& witness = current.fixture_impact; witness && (witness->saw_impact || now >= witness->expires))
         {
@@ -2975,7 +3006,7 @@ namespace silverfish::native_guest_primary_input
             !native_guest_item::shared_contact_identity(target).starts_with("npc:")) return false;
         resident_shots.fixture_defeat_target = target;
         resident_shots.fixture_defeat_expires = Clock::now() + flight_window;
-        resident_shots.fixture_deferred_npc = target;
+        resident_shots.fixture_deferred_target = target;
         resident_shots.fixture_reference_ready = resident_shots.fixture_defeat_expires;
         return true;
     }

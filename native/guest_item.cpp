@@ -1831,10 +1831,8 @@ namespace
         }
         else
         {
-            const auto path = RC::to_generic_string(identity);
-            auto* candidate = find<Unreal::UObject>(path.c_str());
-            if (live(candidate) && candidate->GetPathName() == path &&
-                !silverfish::campaign_npc::is_spawned_stock_npc(candidate)) target = candidate;
+            auto* candidate = silverfish::native_zone::find_level_actor(world, identity);
+            if (candidate && !silverfish::campaign_npc::is_spawned_stock_npc(candidate)) target = candidate;
         }
         return authority(target) && available_projectile_target(target, world) &&
             field<Unreal::FBoolProperty>(target, STR("Alive")) ? target : nullptr;
@@ -8439,19 +8437,23 @@ Unreal::UObject* silverfish::native_guest_item::shared_npc_reference(std::string
     return resolve_npc_reference(identity, world);
 }
 
-std::string silverfish::native_guest_item::projectile_world_identity(Unreal::UWorld* world, Unreal::UObject* target,
+std::optional<std::string> silverfish::native_guest_item::projectile_world_identity(Unreal::UWorld* world, Unreal::UObject* target,
     Unreal::UObject* component, Unreal::UObject* server)
 {
     if (!Unreal::IsInGameThreadRaw() || !live(target) || !live(component) || component->GetOuterPrivate() != target)
         return {};
     namespace props = silverfish::native_stock_prop_motion;
-    if (auto* body = props::projectile_body(world, target, false); body && body == component)
+    if (!target->HasAnyFlags(Unreal::RF_WasLoaded))
     {
-        if (target->HasAnyFlags(Unreal::RF_WasLoaded)) return shared_contact_identity(target);
+        if (props::projectile_body(world, target, false) != component) return {};
         const auto reference = props::guest_runtime_reference(world, server, target);
         return reference ? std::format("runtime:{}", reference) : std::string{};
     }
-    return placed_destructible_damage(target, world) ? shared_contact_identity(target) : std::string{};
+    if (props::projectile_body(world, target, false) != component && !placed_destructible_damage(target, world))
+        return {};
+    auto identity = shared_contact_identity(target);
+    if (identity.empty()) return {};
+    return identity;
 }
 
 bool silverfish::native_guest_item::is_authored_destructible_contact(Unreal::UObject* target, Unreal::UWorld* world)
