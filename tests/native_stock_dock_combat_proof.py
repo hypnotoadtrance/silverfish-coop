@@ -12,7 +12,7 @@ import uuid
 from tools.silverfish import (
     gameplay_snapshot, native_anomaly_effects, native_damage_feedback, native_destructibles, native_flare, native_guest_drop_record,
     native_guest_ui, native_host_save,
-    native_resident_combat, native_world_loot, runtime,
+    native_resident_combat, native_wallet, native_world_loot, runtime,
 )
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
@@ -332,6 +332,47 @@ async def host_equipped_grenade(shared, fixture, engine, worker, identity, pawn,
     assert checkpoint(engine)["revision"] == revision
     record(shared, f"b-{prefix}-settled", identity, verified=True, projectile=host_reply["projectile"],
            fuse_ms=host_reply["fuse_ms"], checkpoint_unchanged=True)
+
+
+async def dock_wallet_debt(shared, fixture, identity, *, client=None, checkpoint=None):
+    async def stock_wallet():
+        raw = await fixture_reply(fixture, 194, "wallet-debt-read")
+        tag, cash, debt = raw.split(b"\t")
+        assert tag == b"stock-dock-wallet", raw
+        return int(cash), int(debt)
+
+    if client is None:
+        before = await stock_wallet()
+        saved = checkpoint()
+        record(shared, "b-stock-dock-debt-initial", identity, wallet=before)
+        await witness(shared, "a-stock-dock-debt-reconciled", identity)
+        assert await stock_wallet() == before, "The private debt edit reached the host"
+        raw = await fixture_reply(fixture, 194, "wallet-debt-edit")
+        assert raw == f"stock-dock-debt-edit\t{before[1]}\t{before[1] - 15003}".encode(), raw
+        updated = before[0], before[1] - 15003
+        assert await stock_wallet() == updated
+        record(shared, "b-stock-dock-debt-updated", identity, wallet=updated)
+        await witness(shared, "a-stock-dock-debt-updated", identity)
+        assert checkpoint() == saved
+        record(shared, "b-stock-dock-debt-proof", identity, original=before, final=updated, checkpoint_unchanged=True)
+        return
+
+    initial = await witness(shared, "b-stock-dock-debt-initial", identity)
+    cash, debt = initial["wallet"]
+
+    async def sees(expected):
+        async with asyncio.timeout(8):
+            while (client.gameplay.get(native_wallet.DEBT) != expected[1] or await stock_wallet() != expected):
+                await asyncio.sleep(.075)
+
+    await sees((cash, debt))
+    raw = await fixture_reply(fixture, 194, "wallet-debt-edit")
+    assert raw == f"stock-dock-debt-edit\t{debt}\t{debt - 737}".encode(), raw
+    await sees((cash, debt))
+    record(shared, "a-stock-dock-debt-reconciled", identity, edited=debt - 737, restored=debt)
+    updated = await witness(shared, "b-stock-dock-debt-updated", identity)
+    await sees(tuple(updated["wallet"]))
+    record(shared, "a-stock-dock-debt-updated", identity, wallet=updated["wallet"])
 
 
 async def read_worker(fixture):
@@ -2049,7 +2090,11 @@ async def guest(shared, fixture, client, identity, role_frame):
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
-    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("equipped_guest_grenades") is True:
+    settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
+    if settings.get("stock_wallet_debt") is True:
+        await run_optional(shared, current, "a", dock_wallet_debt(shared, fixture, current, client=client),
+                           name="dock-wallet-debt", area=DOCK, timeout=33)
+    if settings.get("equipped_guest_grenades") is True:
         for kind in ("flashbang", "grenadehe"):
             await run_optional(shared, current, "a", guest_equipped_grenade(shared, fixture, client, current, kind),
                                name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
@@ -2112,7 +2157,11 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     fight = host_shotgun if shotgun else host_fight
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
-    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("equipped_guest_grenades") is True:
+    settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
+    if settings.get("stock_wallet_debt") is True:
+        await run_optional(shared, current, "b", dock_wallet_debt(shared, fixture, current,
+                           checkpoint=lambda: checkpoint(engine)["revision"]), name="dock-wallet-debt", area=DOCK, timeout=33)
+    if settings.get("equipped_guest_grenades") is True:
         await stage_exit_approach(fixture, current_pawn)
         for kind in ("flashbang", "grenadehe"):
             await run_optional(shared, current, "b", host_equipped_grenade(

@@ -183,6 +183,7 @@ namespace silverfish::resident_wallet
             detail::Token session, scope, stream;
             Counters local, acknowledged;
             int balance{};
+            std::optional<int> debt;
 
             bool observe(int current)
             {
@@ -230,6 +231,10 @@ namespace silverfish::resident_wallet
             if (tracked)
             {
                 if (!guest.observe(result.cash)) return {};
+                // Debt is shared campaign state. A local stock action can change
+                // the guest flag without causing the host's wallet frame to change.
+                if (guest.debt && flags.read(detail::debt_name()) != guest.debt)
+                    (void)detail::write_flags(flags, cash, result.cash, guest.debt);
                 if (guest.local.sequence > guest.acknowledged.sequence)
                     result.pending = GuestChange{guest.session.view(), guest.stream.view(), guest.local.sequence, guest.local.total};
             }
@@ -262,6 +267,7 @@ namespace silverfish::resident_wallet
             guest.local = local;
             guest.acknowledged = acknowledged;
             guest.balance = projected;
+            if (debt || !same_stream) guest.debt = debt;
             return {};
         }
 

@@ -2,6 +2,7 @@
 #include "campaign_npc.hpp"
 #include "guest_reload_input.hpp"
 #include "guest_weapon_registry.hpp"
+#include "resident_wallet.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "../tests/fixtures/native_stock_damage_witness.hpp"
@@ -1428,6 +1429,20 @@ namespace
             !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
             object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
             return "dock_fixture_wrong_seat";
+        if (request.action == 194 && (verb == "wallet-debt-read" || verb == "wallet-debt-edit"))
+        {
+            namespace wallet = silverfish::resident_wallet;
+            const auto balance = wallet::Wallet::read_balances(save);
+            if (!balance) return "dock_fixture_wallet_missing";
+            if (verb == "wallet-debt-read")
+                return std::format("stock-dock-wallet\t{}\t{}", balance->cash, balance->debt);
+            const int delta = host ? -15003 : -737;
+            wallet::detail::Flags flags;
+            if (balance->debt < -delta || !flags.bind(save) ||
+                !flags.write(wallet::detail::debt_name(), balance->debt + delta))
+                return "dock_fixture_debt_edit_unavailable";
+            return std::format("stock-dock-debt-edit\t{}\t{}", balance->debt, balance->debt + delta);
+        }
         if (request.action == 194 && host && verb == "throwable-blast")
             return dock_throwable_blast_fixture(world, pawn, argument);
         if (request.action == 194 && host && verb.starts_with("blast-"))
