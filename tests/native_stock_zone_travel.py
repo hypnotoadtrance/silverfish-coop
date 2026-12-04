@@ -4935,6 +4935,8 @@ async def prove_guest_simmi(shared, fixture, client, identity):
                     f"{quest}|{native_board_contract.COMPLETE}|2|{MOUNTED_JOURNAL_TABLE}")
             followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|2|{MOUNTED_JOURNAL_TABLE}"
             await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
+            if ready["stock_id_followup"]:
+                await verify_guest_quest_row(client, RUNTIME_JOURNAL_QUEST, ready["stock_id_followup"])
             started = {
                 MOUNTED_DIALOGUE_START: f"{MOUNTED_DIALOGUE_START}|1|2|{MOUNTED_JOURNAL_TABLE}",
                 STOCK_DIALOGUE_START: f"{STOCK_DIALOGUE_START}|1|2",
@@ -5020,11 +5022,17 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         runtime.write_json(shared / "a-stock-simmi-turnin-proof.json", {
             **identity, "verified": True, "speaker": speaker, "completions": completed,
             "followup": followup, "rewards": paid["rewards"], "replayed": True, "lost_receipt_recovered": True,
+            "stock_id_followup": ready["stock_id_followup"],
             "activations": started, "operations": [row["sequence"] for row in (*results, *activation_receipts)],
             "campaign_flag": {DIALOGUE_FLAG: 7}, "faction_reputation": {DIALOGUE_REPUTATION: paid["reputation"]},
             "merged_narrative": page, "note_replayed": True, "scripted_flag": {SCRIPTED_DIALOGUE_FLAG: 1},
         })
         await message(shared / "b-stock-simmi-dialogue-retired.json", match, timeout=12)
+        if ready["stock_id_followup"]:
+            await wait_for(lambda: client.stock_quest_journal.applied is not None and
+                           all(not entry.startswith(SIMMI_QUEST + "|")
+                               for entry in client.stock_quest_journal.applied.split(",")),
+                           "the mounted follow-up retirement before the ordinary Simmi offer", timeout=8)
         await fixture.action(73)
         interaction = await interact()
         responses = []
@@ -5115,7 +5123,12 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
         tag, final, cash, xp = (await fixture.action(72, action)).decode("ascii").split("\t")
         assert tag == "stock-mounted-journal-finished" and final == "2"
         rewards[quest] = [int(cash), int(xp)]
-    runtime.write_json(shared / "b-stock-simmi-turnin-ready.json", {**identity, "rewards": rewards})
+    settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
+    stock_id_followup = None if settings.get("mounted_voucher_turnin") else (
+        f"{RUNTIME_JOURNAL_QUEST}|1|2|{MOUNTED_JOURNAL_TABLE}")
+    runtime.write_json(shared / "b-stock-simmi-turnin-ready.json", {
+        **identity, "rewards": rewards, "stock_id_followup": stock_id_followup,
+    })
 
     def turnins():
         rows = [row for row in worker_events(host.control, since=start)
@@ -5152,6 +5165,8 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
         frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
         return frame and all(frame["rows"].get(quest) == [native_board_contract.COMPLETE, 2] for quest in offers) and (
             frame["rows"].get(MOUNTED_JOURNAL_FOLLOWUP) == [1, 2]
+            and (not stock_id_followup or (frame["rows"].get(RUNTIME_JOURNAL_QUEST) == [1, 2]
+                 and frame.get("templates", {}).get(RUNTIME_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE))
             and frame["rows"].get(MOUNTED_DIALOGUE_START) == [1, 2]
             and frame["rows"].get(STOCK_DIALOGUE_START) == [1, 2]
             and frame.get("flags", {}).get(DIALOGUE_FLAG) == 7
@@ -5164,6 +5179,8 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     for action in ("mounted-retire", "mounted-retire-child", "mounted-retire-companion",
                    "mounted-retire-dialogue-start", "mounted-retire-dialogue-stock"):
         assert await fixture.action(72, action) == b"stock-mounted-journal-absent"
+    if stock_id_followup:
+        assert await fixture.action(72, "mounted-retire-stock-id-child") == b"stock-mounted-journal-absent"
     runtime.write_json(shared / "b-stock-simmi-dialogue-retired.json", identity)
 
     def accepted():
