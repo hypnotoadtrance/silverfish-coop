@@ -10,7 +10,7 @@ import traceback
 import uuid
 from unittest.mock import patch
 
-from tools.silverfish import direct_ip, native_host_save, native_session_exit, runtime, service
+from tools.silverfish import direct_ip, native_anomaly_effects, native_host_save, native_session_exit, runtime, service
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import status as control_status
 from tools.silverfish.embedded_engine import EmbeddedEngine, ResidentRole, assert_private_saved_tree
@@ -238,15 +238,22 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
                 name="active-launcher-effects", area=OBSERVATORY, timeout=232)
         if acid:
             async def verify_acid_return():
-                observed = await message(shared / "a-stock-acid-rejoin-residue.json", matches, timeout=18)
                 stage = attempt[EXTINGUISHED_ACID]
-                assert observed["verified"] and observed["name"] == stage["name"], observed
+                name = stage["name"]
+
+                def extinguished_row():
+                    return next((row for row in host.last_game.get(native_anomaly_effects.ACID_POOLS, ())
+                                 if row.startswith(f"{name}:e:")), None)
+
+                roster = await wait_for(extinguished_row, "the host's extinguished pool roster after rejoin", timeout=12)
+                observed = await message(shared / "a-stock-acid-rejoin-residue.json", matches, timeout=18)
+                assert observed["verified"] and observed["name"] == name, observed
                 assert checkpoint(engine)["revision"] == acid_revision
                 assert bound() == returning and host.control.generation == attempt["session"]
                 await clear_acid()
-                await wait_for(lambda: not any(row.startswith(stage["name"] + ":")
-                               for row in host.last_game.get("native_acid_pools", ())), "the host pool retirement")
-                runtime.write_json(shared / "b-stock-acid-rejoin-retired.json", {**attempt, "verified": True})
+                await wait_for(lambda: not any(row.startswith(name + ":")
+                               for row in host.last_game.get(native_anomaly_effects.ACID_POOLS, ())), "the host pool retirement")
+                runtime.write_json(shared / "b-stock-acid-rejoin-retired.json", {**attempt, "verified": True, "roster": roster})
                 await message(shared / "a-stock-acid-rejoin-retired.json", matches, timeout=16)
 
             await run_optional(shared, attempt, "b", verify_acid_return(),

@@ -1477,14 +1477,17 @@ async def stage_extinguished_acid(fixture, host):
     name, point = fields
     assert name.startswith("spawned_AcidPool_BP_C"), raw
 
-    def extinguished():
-        return next((row for row in host.last_game.get(native_anomaly_effects.ACID_POOLS, ())
-                     if row.startswith(f"{name}:e:")), None)
-
-    roster = await wait_for(extinguished, "an extinguished stock pool while the guest is at title", timeout=12)
-    state = await acid_pool_rejoin_state(fixture, point)
-    assert state and state["extinguished"] and not state["hidden"] and not state["damage_active"], state
-    return {"name": name, "point": point, "roster": roster, "host_state": state}
+    # The host only publishes world rosters while a guest has a game connection.
+    # Verify the source phase in the game before allowing the guest to rejoin.
+    state = None
+    try:
+        async with asyncio.timeout(12):
+            while not (state := await acid_pool_rejoin_state(fixture, point)) or not state["extinguished"]:
+                await asyncio.sleep(.1)
+    except TimeoutError as error:
+        raise AssertionError(f"The stock host pool stayed out of its extinguished phase: {state!r}") from error
+    assert not state["hidden"] and not state["damage_active"], state
+    return {"name": name, "point": point, "host_state": state}
 
 
 async def observe_rejoined_acid(shared, fixture, identity, stage):
