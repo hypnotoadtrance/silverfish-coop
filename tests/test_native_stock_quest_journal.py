@@ -194,6 +194,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         templates = {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests" for name in rows}
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": rows, "templates": templates}
         client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
+                                 last_game={"save_scope": NONCE},
                                  gameplay_seen=10., gameplay={"host_world": {journal.KEY: frame}},
                                  bridge=Mock(command=AsyncMock(side_effect=[{journal.KEY: {"partial": True}}, {}])),
                                  control=Mock())
@@ -221,7 +222,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         world = {journal.KEY: previous}
         command = AsyncMock(side_effect=[{}, {journal.KEY: {"partial": True}}, {}])
         client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
-                                 gameplay_seen=10., gameplay={"host_world": world},
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10., gameplay={"host_world": world},
                                  bridge=Mock(command=command), control=Mock())
         view = journal.GuestView()
         with patch.object(journal.time, "monotonic", return_value=10.1):
@@ -254,7 +255,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
 
                 command = AsyncMock(side_effect=project)
                 client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
-                                         gameplay_seen=10., gameplay={"host_world": world},
+                                         last_game={"save_scope": NONCE}, gameplay_seen=10., gameplay={"host_world": world},
                                          bridge=SimpleNamespace(command=command), control=Mock())
                 view = journal.GuestView()
                 with patch.object(journal.time, "monotonic", return_value=10.1) as clock:
@@ -267,6 +268,35 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
 
                 self.assertEqual(applied, "Jmr_CrossRoads|1|3")
                 self.assertEqual(command.await_count, 3 if failure is LocalCommandReplyUnavailable else 2)
+
+    async def test_guest_applies_the_same_journal_to_a_replacement_save(self):
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [-10, 2]}}
+        for first_reply in (None, LocalCommandReplyUnavailable("old save lost its reply")):
+            with self.subTest(first_reply=first_reply):
+                scope = NONCE, VISIT, OBSERVATORY, PHOTO_PAWN
+                save, replacement = "b" * 32, "c" * 32
+                views = []
+
+                async def project(*args, **options):
+                    views.append((client.last_game["save_scope"], args[3]))
+                    if len(views) == 1:
+                        client.last_game["save_scope"] = replacement
+                        if first_reply:
+                            raise first_reply
+                    return {journal.KEY: frame}
+
+                client = SimpleNamespace(stock_interaction_scope=lambda: scope, last_game={"save_scope": save},
+                                         gameplay_seen=10., gameplay={"host_world": {journal.KEY: frame}},
+                                         bridge=SimpleNamespace(command=project), control=Mock())
+                view = journal.GuestView()
+                with patch.object(journal.time, "monotonic", return_value=10.1):
+                    await view.refresh(client)
+                    self.assertIsNone(view.applied)
+                    await view.refresh(client)
+                    await view.refresh(client)
+                self.assertEqual(view.applied, "Jmr_CrossRoads|-10|2")
+                self.assertEqual(views, [(save, view.applied), (replacement, view.applied)])
+                client.control.event.assert_not_called()
 
     async def test_bridge_dispatches_journal_catalog_in_memory(self):
         body = b"Jmr_CrossRoads|1|3\n"
@@ -289,7 +319,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_applies_once_per_current_visit_and_ignores_stale_host_frame(self):
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {"Jmr_CrossRoads": [1, 3]}}
         scope = Mock(return_value=(NONCE, VISIT, OBSERVATORY, "a" * 32))
-        client = SimpleNamespace(stock_interaction_scope=scope, gameplay_seen=10.,
+        client = SimpleNamespace(stock_interaction_scope=scope, last_game={"save_scope": NONCE}, gameplay_seen=10.,
                                  gameplay={"host_world": {journal.KEY: frame}},
                                  bridge=Mock(command=AsyncMock()), control=Mock())
         view = journal.GuestView()
@@ -398,7 +428,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         view = journal.GuestView()
         frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}, "note_revision": 1}
         scope = Mock(return_value=(SESSION, VISIT, OBSERVATORY, "a" * 32))
-        client = SimpleNamespace(stock_interaction_scope=scope, gameplay_seen=10.,
+        client = SimpleNamespace(stock_interaction_scope=scope, last_game={"save_scope": NONCE}, gameplay_seen=10.,
                                  gameplay={"host_world": {journal.KEY: frame}},
                                  bridge=Mock(command=AsyncMock()), control=Mock())
         with patch.object(journal.time, "monotonic", return_value=10.1):

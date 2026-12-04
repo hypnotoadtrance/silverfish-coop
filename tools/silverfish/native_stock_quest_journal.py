@@ -501,13 +501,18 @@ class GuestView:
             self.note_scope, self.note_revision = scope, 0
         self.note_revision = max(self.note_revision, revision)
 
+    @staticmethod
+    def _binding(client):
+        return client.stock_interaction_scope(), client.last_game.get("save_scope")
+
     async def refresh(self, client):
-        scope = client.stock_interaction_scope()
+        binding = self._binding(client)
+        scope, _ = binding
         if scope is None or time.monotonic() - client.gameplay_seen >= 2:
             return
         _, visit, area, _ = scope
-        if self.scope != scope:
-            self.scope, self.applied, self.retry_at = scope, None, 0.
+        if self.scope != binding:
+            self.scope, self.applied, self.retry_at = binding, None, 0.
         frame = client.gameplay.get("host_world", {}).get(KEY)
         if not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, visit):
             return
@@ -558,6 +563,8 @@ class GuestView:
             else:
                 reply = await client.bridge.command(PROJECT, visit, area, payload, timeout=1)
         except (OSError, RuntimeError, ValueError) as error:
+            if self.scope != binding or self._binding(client) != binding:
+                return
             # An uncertain command may already have replaced the journal. Even
             # the last confirmed host frame must be reapplied if it returns.
             if not isinstance(error, (LocalCommandNotSubmitted, LocalCommandInvalidPayload)):
@@ -565,7 +572,7 @@ class GuestView:
             self.retry_at = time.monotonic() + 1
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
-        if client.stock_interaction_scope() == scope:
+        if self.scope == binding and self._binding(client) == binding:
             report = reply.get(KEY) if isinstance(reply, dict) else None
             if isinstance(report, dict) and report.get("partial") is True:
                 # A partial readback may already have changed the guest's journal.

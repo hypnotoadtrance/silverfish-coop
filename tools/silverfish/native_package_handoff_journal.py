@@ -421,14 +421,15 @@ class ResidentJournal:
 class GuestDelivery:
     def __init__(self):
         self.applied = None
-        self.next_try = 0.
+        self.retry = None
 
     def acknowledge(self, client):
         if self.applied is None:
             return None
-        scope, operation = self.applied
+        scope, save, operation = self.applied
         frame = client.gameplay.get(FRAME)
-        if (client.stock_interaction_scope() == scope and isinstance(frame, dict) and frame.get("operation") == operation):
+        if (client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == save
+                and isinstance(frame, dict) and frame.get("operation") == operation):
             return [scope[-1], operation]
         return None
 
@@ -442,9 +443,11 @@ class GuestDelivery:
             return
         session, epoch, area, pawn = scope
         operation, item = frame.get("operation"), frame.get("item")
+        delivery = scope, save, operation
         if (tuple(frame.get(key) for key in ("session", "epoch", "map", "pawn", "character")) !=
                 (session, epoch, area, pawn, client.invite.get("character_id")) or not _token(operation)
-                or not isinstance(item, dict) or self.applied == (scope, operation) or time.monotonic() < self.next_try):
+                or not isinstance(item, dict) or self.applied == delivery
+                or (self.retry and self.retry[0] == delivery and time.monotonic() < self.retry[1])):
             return
         try:
             row = _package(item.get("guid"), item.get("class_path"), item.get("text"))
@@ -452,10 +455,10 @@ class GuestDelivery:
                                         row["guid"], row["class_path"], "1", "0", row["text"],
                                         timeout=.75, update_status=False, skip_if_busy=True)
         except (OSError, RuntimeError, ValueError):
-            self.next_try = time.monotonic() + .5
+            self.retry = delivery, time.monotonic() + .5
             return
         if client.stock_interaction_scope() == scope and client.last_game.get("save_scope") == save:
-            self.applied = scope, operation
+            self.applied = delivery
 
 
 async def fixture(host, bridge, operation):
