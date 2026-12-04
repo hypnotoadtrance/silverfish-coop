@@ -68,6 +68,7 @@ class _Departure:
     assignment: Assignment
     sequence: int
     map: str
+    driver: str
 
 
 def _text(value: object, *, limit: int = 512) -> bool:
@@ -175,7 +176,12 @@ class RosterEnrollment:
                 expected = self._driver_retired
                 changed = self._abort("driver_changed")
                 self._assignments.clear()
-                self._departures.clear()
+                # A checked departure retired the old driver and its admitted
+                # seats. Carry their proof only into a clean destination roster.
+                self._departures = {
+                    guest: _Departure(departed.assignment, current.sequence, current.map, current.driver)
+                    for guest, departed in self._departures.items()
+                } if expected and not current.connections else {}
                 self._driver_retired = False
                 self._latest = current
                 if not expected:
@@ -336,11 +342,11 @@ class RosterEnrollment:
         if self._identity_present(binding, current):
             return False
         del self._assignments[binding.guest_id]
-        self._departures[binding.guest_id] = _Departure(binding, current.sequence, current.map)
+        self._departures[binding.guest_id] = _Departure(binding, current.sequence, current.map, current.driver)
         return True
 
     def departure_current(self, guest_id: str, character_id: str, game: dict | None) -> bool:
-        """Require a qualified current census on the same driver as the departed pawn."""
+        """Require a qualified current census matching the departure or its checked destination."""
         departure = self._departures.get(guest_id)
         if not departure or self._driver_retired or self._pending or guest_id in self._assignments:
             return False
@@ -350,19 +356,24 @@ class RosterEnrollment:
             return False
         binding = departure.assignment
         if (current != self._latest or current.sequence < departure.sequence
-                or (current.driver, current.map, character_id) != (binding.driver, departure.map, binding.character_id)):
+                or (current.driver, current.map, character_id) != (departure.driver, departure.map, binding.character_id)):
             return False
         known, problem = self._baseline(current)
-        return not problem and current.connections.keys() == known and not self._identity_present(binding, current)
+        return (not problem and current.connections.keys() == known
+                and (binding.driver != current.driver or not self._identity_present(binding, current)))
 
     def clear_departure(self, guest_id: str) -> None:
         self._departures.pop(guest_id, None)
 
     def begin_travel(self) -> EnrollmentResult:
         """Clear native assignments and refuse the outgoing driver until a new one appears."""
+        if self._latest is not None and not self._driver_retired:
+            self._departures = {
+                guest: _Departure(binding, self._latest.sequence, self._latest.map, self._latest.driver)
+                for guest, binding in self._assignments.items()
+            }
         self._driver_retired = self._latest is not None
         self._assignments.clear()
-        self._departures.clear()
         if self._pending:
             return self._abort("driver_retired")
         return EnrollmentResult("idle", "driver_retired")

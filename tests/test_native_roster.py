@@ -212,6 +212,22 @@ class RosterEnrollmentTests(unittest.TestCase):
                                              snapshot(3, connection(3), driver="d2", map_name=OBSERVATORY)).reason,
                          "unassigned_connections")
 
+    def test_travel_retirement_requires_an_expected_new_driver_and_clean_arrival(self):
+        for expected, clean in ((True, True), (False, True), (True, False)):
+            with self.subTest(expected=expected, clean=clean):
+                self.roster = RosterEnrollment()
+                original = self.enroll_first()
+                if expected:
+                    self.roster.begin_travel()
+                # A stale source frame is never a reason to rotate the route.
+                self.assertFalse(self.roster.departure_current("first", "char-1", snapshot(3)))
+                census = snapshot(4, *(() if clean else (self.second,)), driver="d2", map_name=OBSERVATORY)
+                self.assertFalse(self.roster.departure_current("first", "char-1", census))
+                self.roster.observe(census)
+                self.assertIs(self.roster.departure_current("first", "char-1", census), expected and clean)
+                self.assertFalse(self.roster.departure_current("first", "other-character", census))
+                self.assertEqual(original.driver, "d1")
+
     def test_rejects_client_census_and_keeps_pending_during_missing_observation(self):
         client = dict(snapshot(1), mode="client", state="connected", server_connection=True)
         self.assertEqual(self.roster.reserve("first", "char-1", client).reason, "census_unavailable")
