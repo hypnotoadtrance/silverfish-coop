@@ -30,22 +30,22 @@ class MultiHost(Host):
         self.return_retried: set[str] = set()
         self.return_retry_request: tuple[int, int, asyncio.Future] | None = None
 
-    def _return_blocked(self) -> bool:
+    def _return_block_reason(self) -> str | None:
         # The new listener can open before the durable wipe and host respawn are complete.
         if self.transitioning or self.returning_guests and (
             self.party["wipe"] is not None or "host" in self.party["pending_spawns"]
         ):
-            return True
-        if self.handshake_census_floor is not None:
-            return self.last_game.get("sequence", 0) <= self.handshake_census_floor
-        return False
+            return "travel_in_progress"
+        if self.handshake_census_floor is not None and self.last_game.get("sequence", 0) <= self.handshake_census_floor:
+            return ENROLLMENT_PENDING
+        return None
 
     def _update_native_relay(self) -> None:
         if self.relay is None:
             return
         allowed = set(self.enrollment.assignments)
         pending = self.enrollment.pending
-        if pending and not self._return_blocked():
+        if pending and not self._return_block_reason():
             allowed.add(pending.guest_id)
             if self.native_handshake is None or self.native_handshake[0] != pending.id:
                 self.native_handshake = (pending.id, time.monotonic() + NATIVE_HANDSHAKE_TIMEOUT)
@@ -58,9 +58,8 @@ class MultiHost(Host):
             return super().admit(request)
         if self.stopping or self.last_game.get("state") != "hosting":
             return {"accepted": False, "reason": "host_unavailable"}
-        if self._return_blocked():
-            waiting_for_census = not self.transitioning and not self.returning_guests
-            return {"accepted": False, "reason": ENROLLMENT_PENDING if waiting_for_census else "travel_in_progress"}
+        if reason := self._return_block_reason():
+            return {"accepted": False, "reason": reason}
         if request["protocol_version"] != PROTOCOL or request["game_build"] != self.game_build:
             return {"accepted": False, "reason": "incompatible_game_or_protocol"}
         if reason := self.restart_admission_refusal(request, capacity=self.members.max_guests):
@@ -129,7 +128,7 @@ class MultiHost(Host):
             # The native connection consumes its reservation before save attachment completes.
             # Keep that guest's join open while the host is attaching the exact pawn.
             attaching = member is not None and member.disconnected_at is None and member.binding is not None
-            result["travel_in_progress"] = self._return_blocked() or not (owns_reservation or attaching)
+            result["travel_in_progress"] = bool(self._return_block_reason()) or not (owns_reservation or attaching)
             if owns_reservation and not result["travel_in_progress"]:
                 result["native_return_reservation"] = pending.id
                 result["native_return_retry_allowed"] = self.return_waiting == pending.id
@@ -145,7 +144,7 @@ class MultiHost(Host):
         if (set(request) != {"action", "zone_epoch", "reservation"} or request["zone_epoch"] != self.zone_epoch
                 or type(request["reservation"]) is not int or not pending or pending.guest_id != guest_id
                 or pending.id != request["reservation"] or not self.authenticated_guest(guest_id)
-                or self.return_waiting != pending.id or self._return_blocked() or self.return_retry_request):
+                or self.return_waiting != pending.id or self._return_block_reason() or self.return_retry_request):
             return {"ok": False, "error": "native_return_retry_unavailable"}
         future = asyncio.get_running_loop().create_future()
         queued = (pending.id, self.last_game["sequence"], future)
@@ -247,7 +246,7 @@ class MultiHost(Host):
     def _reserve_next_return(self) -> None:
         self.returning_guests = [identifier for identifier in self.returning_guests
                                 if (member := self.members.get(identifier)) is not None and not member.ready]
-        if not self.enrollment.pending and not self._return_blocked():
+        if not self.enrollment.pending and not self._return_block_reason():
             self.handshake_census_floor = None
             for identifier in self.returning_guests:
                 member = self.members.get(identifier)
@@ -267,10 +266,10 @@ class MultiHost(Host):
                 or deadline is None or deadline[0] != reservation.id or now < deadline[1]
                 or now - self.last_seen > POSITION_MAX_AGE):
             return
+        if result.reason not in ("awaiting_new_connection", "awaiting_new_pawn"):
+            return
         identifier = reservation.guest_id
         returning = identifier in self.returning_guests
-        if result.reason != "awaiting_new_connection" and (returning or result.reason != "awaiting_new_pawn"):
-            return
         member = self.members.get(identifier)
         if member is None:
             return
@@ -294,7 +293,7 @@ class MultiHost(Host):
         self.return_waiting = None
         if (result.state == "pending" and result.reason == "awaiting_new_connection" and reservation
                 and reservation.guest_id in self.returning_guests and reservation.guest_id not in self.return_retried
-                and not self._return_blocked() and not self.stopping
+                and not self._return_block_reason() and not self.stopping
                 and time.monotonic() - self.last_seen <= POSITION_MAX_AGE):
             self.return_waiting = reservation.id
         queued = self.return_retry_request
@@ -461,7 +460,7 @@ class MultiHost(Host):
 
     async def _release_replaced_game_route(self, transport: link.HostLink, member: PartyMember) -> None:
         if (not self.resident_native_host or self.stopping or self.native_checkpoint_unsafe
-                or self._return_blocked() or self.party["wipe"] is not None
+                or self._return_block_reason() or self.party["wipe"] is not None
                 or not member.runtime_id or member.disconnected_at is None or member.binding is None):
             return
         pending = self.guest_runtime_replacements.get(member.guest_id)
