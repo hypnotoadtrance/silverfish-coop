@@ -616,6 +616,38 @@ class EmbeddedServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-2][0], "leave")
         self.assertEqual(self.events[-1][0], "native-save-scope-release")
 
+    async def test_unconfirmed_live_mutation_preserves_the_checkpoint_used_for_recovery(self):
+        self.simulate_boot(self.campaign, host=True)
+        transport = self.transport(self.quic_port)
+        checkpoint_files = tuple(self.campaign / "save" / name for name in ("campaign.json", "campaign.previous.json"))
+        saved_guest = {"map": OBSERVATORY, "health": 75}
+        expected = {}
+
+        async def stop_after_uncertain_mutation(controller, *_args, **_kwargs):
+            invite = controller.store.issue_invitation("Recovery test", "Scout")
+            character = invite["character_id"]
+            revision = controller.store.checkpoint({"map": OBSERVATORY}, {}, unleased_states={character: saved_guest})
+            expected.update(character=character, revision=revision, files=[path.read_bytes() for path in checkpoint_files])
+            controller.last_game = dict(controller.last_game, pawns={"guest": {"health": 1}})
+            controller.native_checkpoint_unsafe = controller.stopping = True
+
+        with (patch.object(service, "verify_loopback_socket"),
+              patch.object(service.link, "start_host", return_value=transport),
+              patch.object(service.Host, "run", autospec=True, side_effect=stop_after_uncertain_mutation),
+              patch.object(service.Host, "checkpoint_native", new_callable=AsyncMock) as capture):
+            await self.host()
+        capture.assert_not_awaited()
+        status = runtime.read_json(self.campaign / "run" / "status.json")
+        self.assertEqual((status["state"], status["stop_reason"], status["cleanup_failed"]),
+                         ("stopped", "native_checkpoint_unsafe", False))
+        transport.announce_session_end.assert_awaited_once_with(
+            status["generation"], expected["revision"], recovery=True)
+        checkpoint = service.CampaignStore.read_existing(self.campaign / "save")
+        self.assertEqual(checkpoint["revision"], expected["revision"])
+        self.assertEqual(checkpoint["characters"][expected["character"]]["state"], saved_guest)
+        self.assertEqual([path.read_bytes() for path in checkpoint_files], expected["files"])
+        self.assertIsNone(self.bridge.save_scope)
+
     async def test_host_does_not_report_clean_stop_when_udp_closure_cannot_be_read(self):
         self.simulate_boot(self.campaign, host=True)
         transport = self.transport(self.quic_port)

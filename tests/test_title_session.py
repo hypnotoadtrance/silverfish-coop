@@ -559,23 +559,27 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         identity = str(uuid.uuid4())
         saved = self.directory / "Saved"
         saved.mkdir()
-        for reason, revision, cleanup_failed, recoverable in (
-            ("host_session_failed", 5, False, True),
-            ("host_returned_to_title", 5, False, True),
-            ("host_session_failed", 0, False, False),
-            ("host_session_failed", 5, True, False),
-            ("native_checkpoint_unsafe", 5, False, False),
+        for reason, state, revision, cleanup_failed, recoverable in (
+            ("host_session_failed", "failed", 5, False, True),
+            ("host_returned_to_title", "failed", 5, False, True),
+            ("host_session_failed", "failed", 0, False, False),
+            ("host_session_failed", "failed", 5, True, False),
+            ("native_checkpoint_unsafe", "failed", 5, False, True),
+            ("native_checkpoint_unsafe", "stopped", 5, False, True),
+            ("native_checkpoint_unsafe", "stopped", 0, False, False),
+            ("native_checkpoint_unsafe", "failed", 5, True, False),
         ):
-            with self.subTest(reason=reason, revision=revision, cleanup_failed=cleanup_failed):
+            with self.subTest(reason=reason, state=state, revision=revision, cleanup_failed=cleanup_failed):
                 child = Child("host")
 
                 async def start():
                     child.publish("starting")
                     child.started.set()
                     await child.finish.wait()
-                    child.publish("failed", stop_reason=reason, cleanup_failed=cleanup_failed,
+                    child.publish(state, stop_reason=reason, cleanup_failed=cleanup_failed,
                                   campaign={"campaign_id": identity, "revision": revision})
-                    raise RuntimeError(reason)
+                    if state == "failed":
+                        raise RuntimeError(reason)
 
                 recovered = Mock()
                 recover = Mock(return_value=recovered)

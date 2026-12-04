@@ -11,6 +11,11 @@ GUEST_LEFT_OFFLINE = "guest_left_offline"
 ORDERLY_REASONS = ("guest_left", GUEST_LEFT_OFFLINE, "host_session_ended")
 HOST_INTERRUPTED = "host_session_interrupted"
 HOST_UNREACHABLE = "host_unreachable"
+HOST_RETURNED_TO_TITLE = "host_returned_to_title"
+HOST_SESSION_FAILED = "host_session_failed"
+HOST_CHECKPOINT_UNSAFE = "native_checkpoint_unsafe"
+HOST_RECOVERY_REASONS = frozenset((HOST_RETURNED_TO_TITLE, HOST_SESSION_FAILED, HOST_CHECKPOINT_UNSAFE))
+RECOVERY_REASONS = HOST_RECOVERY_REASONS | {HOST_INTERRUPTED, HOST_UNREACHABLE}
 OFFER_SECONDS = 5
 
 

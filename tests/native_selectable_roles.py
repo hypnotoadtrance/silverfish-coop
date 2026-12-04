@@ -44,6 +44,7 @@ ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
 COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
+HOST_CHECKPOINT_RECOVERY = "host_checkpoint_recovery"
 
 
 def context(work):
@@ -288,6 +289,15 @@ async def observe_host(work, engine, host, pause_exit):
     if replica == "a":
         label = "second" if (shared / "a-host-first.json").is_file() else "first"
         current = lambda: fingerprint(engine.profile, engine.session_directory)
+        fault = shared / "a-host-unsafe-checkpoint.json"
+        if (label == "second" and runtime.read_json(shared / SETTINGS).get(HOST_CHECKPOINT_RECOVERY) is True
+                and not fault.exists()):
+            from tools.silverfish.title_session import STATUS_FILE
+
+            await message(engine.bridge.directory / STATUS_FILE, lambda row: row.get("state") == "ready")
+            runtime.write_json(fault, {**evidence, "fingerprint": {path: list(value) for path, value in current().items()}})
+            host.native_checkpoint_unsafe = host.stopping = True
+            return
         final, pause = await stock_pause_exit(host, pause_exit, "save_and_quit", current(), current)
         committed = checkpoint(engine)
         assert committed["revision"] == final["revision"] > before["revision"], final
@@ -677,6 +687,54 @@ async def prove_unlisted_host_resume(shared, title, mailbox, saved_directory, se
     })
 
 
+async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign, shared, prior, neutral):
+    from tools.silverfish.embedded_engine import _current_startup
+    from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
+
+    from ._native_title_live_pair_actor_fixture import Actor
+
+    boot = _current_startup(())
+    wire = NativeTitleFormWire.connect(boot.image)
+    assert wire is not None
+    forms = NativeTitleForms(wire, title.read_native_title, saved)
+    supervisor = TitleSession(title.bridge, {"host": host}, resident=True, native_forms=forms, selectable_roles=True,
+                              title_saved_directory=saved, on_title_ready=lambda: None)
+    original = await wait_for(lambda: _isolated_stock_title(forms.snapshot(), saved), "the native title forms")
+    assert original[0] >= prior
+    plan = host.resolve_claim(selection)
+    claim = Claim("host", uuid.uuid4().hex, uuid.uuid4().hex, plan)
+    assert not await supervisor._launch(claim, original)
+    stopped = plan.read_status()
+    assert (stopped["state"], stopped["stop_reason"], stopped["cleanup_failed"]) == (
+        "stopped", native_session_exit.HOST_CHECKPOINT_UNSAFE, False), stopped
+    fault = await message(shared / "a-host-unsafe-checkpoint.json", lambda row: row.get("pid") == title.pid)
+    revision = fault["revision_before"]
+    assert stopped["campaign"]["revision"] == revision
+    assert {path: list(value) for path, value in fingerprint(title.profile, campaign).items()} == fault["fingerprint"]
+    assert not await asyncio.to_thread(owns_udp_port, title.pid, fault["port"])
+    returned = await neutral(fault["sequence"])
+    evidence = {"pages": [], "title_inputs": []}
+    controls = Actor(title, forms, supervisor, None, boot, evidence)
+    task = asyncio.create_task(supervisor.run())
+    try:
+        _, _, page = await controls.page("multiplayer-recovery", keys=("resume-host",))
+        assert page["focus"] == "resume-host", page
+        await controls.input("click", "resume-host")
+        resumed = await message(shared / "a-host-second.json", lambda row: row.get("pid") == title.pid, timeout=45)
+        assert (resumed["scope"], resumed["port"], resumed["revision_before"], resumed["restored"]) == (
+            fault["scope"], fault["port"], revision, fault["restored"]), resumed
+        assert resumed["session"] != fault["session"] and resumed["sequence"] > returned
+        after = await neutral(resumed["sequence"])
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    runtime.write_json(shared / "a-host-unsafe-recovery-proof.json", {
+        **evidence, "verified": True, "pid": title.pid, "scope": fault["scope"], "revision": revision,
+        "port": fault["port"], "interrupted": fault["session"], "resumed": resumed["session"], "title_sequence": returned,
+    })
+    return resumed, after
+
+
 async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     """Take real resident plans while the observer never acquires the command lane."""
     shared, replica = context(work)
@@ -856,7 +914,12 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
             })
 
         stage = "resumed_host"
-        second, after_resume = await start_host("a-host-second.json", after_guest)
+        if options.get(HOST_CHECKPOINT_RECOVERY) is True:
+            second, after_resume = await resume_after_unsafe_checkpoint(
+                title, host, selection, saved, work / "campaigns" / CAMPAIGN, shared, after_guest, neutral,
+            )
+        else:
+            second, after_resume = await start_host("a-host-second.json", after_guest)
         assert second["scope"] == first["scope"] and second["session"] != first["session"]
         assert second["restored"] == first["checkpoint"] and second["revision_before"] == first["revision"]
         assert stock_files(title) == original and not await asyncio.to_thread(owns_udp_port, pid, ports["a"])

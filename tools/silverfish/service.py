@@ -4143,7 +4143,7 @@ class Host:
         if (state.get("map") == MENU and (state.get("mode"), state.get("state")) in {
                 ("host", "opening"), ("idle", "ready")}
                 and state.get("server_connection") is False and state.get("remote_clients") == 0):
-            self.session_stop_reason = "host_returned_to_title"
+            self.session_stop_reason = native_session_exit.HOST_RETURNED_TO_TITLE
             self.stopping = True
             raise RuntimeError("The active co-op host returned to the title")
         self.last_game = self.world_loot.with_resident_readbacks(state, self.control.generation, self.zone_epoch)
@@ -6996,7 +6996,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
                 await controller.run(bridge, transport, pause_exit=pause_exit)
         except (Exception, asyncio.CancelledError) as error:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
-            stop_reason = "host_cancelled" if result == "stopped" else "host_session_failed"
+            stop_reason = "host_cancelled" if result == "stopped" else native_session_exit.HOST_SESSION_FAILED
             reason = controller.session_stop_reason if controller else None
             report_fault(control, "host_stopping", error, outcome=result, reason=reason or stop_reason)
             raise
@@ -7025,7 +7025,7 @@ async def host_game(work: Path, directory: Path, bind: str, port: int, headless:
             finally:
                 reason = controller.session_stop_reason if controller else None
                 if not reason and controller and controller.native_checkpoint_unsafe:
-                    reason = "native_checkpoint_unsafe"
+                    reason = native_session_exit.HOST_CHECKPOINT_UNSAFE
                 control.status(active=False, role="host", state=result, campaign=store.status(),
                                stop_reason=reason or stop_reason, cleanup_failed=cleanup_failed)
 

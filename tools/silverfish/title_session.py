@@ -593,8 +593,7 @@ class TitleSession:
                 reason = status.get("stop_reason")
                 if reason == "creator_cancelled" or (
                         retired and error is None and status["state"] == "stopped"
-                        and reason not in {"host_returned_to_title", "native_checkpoint_unsafe",
-                                           native_session_exit.HOST_INTERRUPTED, native_session_exit.HOST_UNREACHABLE}):
+                        and reason not in native_session_exit.RECOVERY_REASONS):
                     self._last_failure = None
                     self._publish("stopped", attempt=attempt)
                     return False
@@ -602,8 +601,10 @@ class TitleSession:
                     self._notice = ("reconnect-join" if claim.action == "join" and
                                     reason == native_session_exit.HOST_UNREACHABLE else f"recover-{claim.action}")
                     error = "session_failed"
-                    if (reason in {"host_returned_to_title", "host_session_failed"} and claim.action == "host"
+                    if (reason in native_session_exit.HOST_RECOVERY_REASONS and claim.action == "host"
                             and self._native_forms is not None and plan.recover_host is not None):
+                        # The recovery plan revalidates the committed checkpoint after
+                        # the game proves the previous host role was released.
                         campaign = status.get("campaign")
                         if isinstance(campaign, dict):
                             identity, revision = campaign.get("campaign_id"), campaign.get("revision")
