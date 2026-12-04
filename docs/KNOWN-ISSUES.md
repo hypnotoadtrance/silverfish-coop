@@ -96,7 +96,7 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 On `rc-def42df`, an isolated Direct IP guest saw the title and cash reward for a staged mounted quest on the stock bounty board before its table loaded. The guest accepted the quest without the table and read the authored journal row after it loaded. The journal also cleared a staged preview when the host withdrew it. Retest acceptance, progress, and payout over Steam with matching content installed. [Integration proof](NATIVE-INTEGRATION.md#private-package-without-lua)
 
-Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
+Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. On `rc-240f2c2`, a worker regression showed an unchanged streamed quest pickup becoming visible after the guest's local copy qualified. Retest entering a quest room after the host, then leaving and returning after collecting it. Keep the same content mods installed on each PC.
 
 On `rc-4386b99`, the native worker discovered the unlisted PDW900 and .338 Pistol through their stock behavior and ammo definitions. Both completed a local R reload and a shot with matching ammo counts in isolated Direct IP. Check the same sequence with an installed stock-compatible content weapon over Steam. [Firearm verification](NATIVE-INTEGRATION.md#private-package-without-lua)
 
