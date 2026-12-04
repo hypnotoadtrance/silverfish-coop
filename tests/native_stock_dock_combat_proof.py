@@ -980,6 +980,7 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
     driver = host.last_game["native_roster"]["driver"]
     start = host.control.generation, host.zone_epoch
     sweep = os.environ.get(EXIT_WALL_FLAG) == "1"
+    record(shared, f"b-stock-dock-{label}-approach-started", identity, destination=route.destination)
     try:
         await stage_exit_approach(fixture, pawn)
     except (AssertionError, RuntimeError, TimeoutError) as error:
@@ -990,6 +991,7 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
                    source_visit=identity["visit"], skipped=True, error=repr(error))
             return None
         raise
+    record(shared, f"b-stock-dock-{label}-approach-ready", identity, destination=route.destination)
     if sweep:
         outcome = f"b-stock-dock-{label}-exit-wall-outcome"
         try:
@@ -1001,6 +1003,7 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
     crossed = await fixture_reply(fixture, 210 if sweep else 192, pawn,
                                   retry=(b"zone_fixture_wall_waiting_for_regroup",))
     assert crossed == b"stock_overlap_entered", (route, crossed)
+    record(shared, f"b-stock-dock-{label}-overlap-entered", identity, destination=route.destination)
 
     def departure():
         return next((row for row in worker_events(host.control) if
