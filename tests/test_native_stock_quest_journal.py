@@ -162,6 +162,32 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "too much runtime display data"):
             journal.parse_reply(captured(*over_limit), (NONCE, journal.CAPTURE, OBSERVATORY))
 
+    def test_mounted_row_keeps_its_identity_when_using_the_display_fallback(self):
+        table = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        fallback = "~2;Hidden Contact;Guide;-;1;Reach the hideout.;0;0"
+        mounted = (journal.ROW, "CustomContact", "2", "4", table + fallback)
+        records = (*QUESTS, mounted)
+        host = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        self.assertEqual(host["templates"]["CustomContact"], table)
+        self.assertEqual(host["fallbacks"]["CustomContact"], fallback)
+        payload = journal._encode(host["rows"], host["templates"], fallbacks=host["fallbacks"])
+        self.assertIn(f"CustomContact|2|4|{table}{fallback}", payload)
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, payload)
+        for status in ("partial", "applied"):
+            with self.subTest(status=status):
+                report = journal.parse_reply(projected(*records, status=status), fields)[journal.KEY]
+                self.assertEqual(report["rows"], host["rows"])
+                self.assertEqual(report["fallbacks"], host["fallbacks"])
+                self.assertIs(report.get("partial", False), status == "partial")
+        with self.assertRaisesRegex(RuntimeError, "partial readback"):
+            journal.parse_reply(projected(*QUESTS, (*mounted[:-1], table), status="partial"), fields)
+
+    def test_table_backed_fallbacks_share_the_runtime_display_budget(self):
+        table = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        records = tuple((journal.ROW, f"MountedQuest{i}", "1", "2", table + "~" + "A" * 2900) for i in range(6))
+        with self.assertRaisesRegex(RuntimeError, "too much runtime display data"):
+            journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))
+
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
         templates = {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests" for name in rows}

@@ -283,6 +283,13 @@ namespace
         return !asset.empty() && std::ranges::all_of(asset, [](char byte) { return alnum(byte) || byte == '_'; });
     }
 
+    std::pair<std::string_view, std::string_view> journal_source(std::string_view source)
+    {
+        const auto text = source.find('~');
+        if (text == source.npos) return {source, {}};
+        return {source.substr(0, text), source.substr(text)};
+    }
+
     U::UDataTable* mounted_table(const QuestMap& quests, std::string_view path)
     {
         auto* table = find<U::UDataTable>(RC::to_wstring(path).c_str());
@@ -395,7 +402,8 @@ namespace
             tracker = source;
             source = {};
         }
-        if ((!source.empty() && (source.starts_with('~') ? source.size() > journal::runtime_row_limit : !valid_table_path(source))) ||
+        const auto [path, display] = journal_source(source);
+        if ((!path.empty() && !valid_table_path(path)) || display.size() > journal::runtime_row_limit ||
             (source.empty() && tracker.empty() && table_start != text.npos)) return {};
         if (!tracker.empty())
         {
@@ -477,15 +485,18 @@ namespace
                 if (!mounted)
                     mounted = *display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
                 source = mounted_source(quests, *mounted, key, data);
-                if (source.empty())
+                if (*display_bound && runtime_bytes < journal::runtime_body_limit)
                 {
-                    if (!*display_bound || runtime_bytes >= journal::runtime_body_limit) continue;
-                    source = capture_runtime_offer(quests, data);
-                    if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes)
-                        source = capture_runtime_display(quests, data);
-                    if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes) continue;
-                    runtime_bytes += source.size();
+                    auto text = capture_runtime_offer(quests, data);
+                    if (text.empty() || text.size() > journal::runtime_body_limit - runtime_bytes)
+                        text = capture_runtime_display(quests, data);
+                    if (text.size() <= journal::runtime_body_limit - runtime_bytes)
+                    {
+                        runtime_bytes += text.size();
+                        source.append(text);
+                    }
                 }
+                if (source.empty()) continue;
             }
             std::string tracker;
             const auto flag = quests.track->GetPropertyValueInContainer(data);
@@ -610,6 +621,7 @@ namespace
         received.reserve(rows.size());
         std::size_t runtime_bytes{};
         std::size_t quest_count{};
+        bool used_fallback{};
         std::vector<journal::DialogueFlag> flags;
         std::vector<std::string> notes;
         std::size_t note_bytes{};
@@ -637,38 +649,41 @@ namespace
                 return {"native_quest_journal_invalid_payload"};
             received.push_back(value->id);
 
-            if (value->source.starts_with("~"))
+            const auto [path, display_source] = journal_source(value->source);
+            runtime_bytes += display_source.size();
+            if (runtime_bytes > journal::runtime_body_limit) return {"native_quest_journal_invalid_payload"};
+            if (display_source.empty() || !path.empty())
             {
-                runtime_bytes += value->source.size();
-                if (runtime_bytes > journal::runtime_body_limit)
-                    return {"native_quest_journal_invalid_payload"};
+                auto* source = path.empty() ? table : mounted_table(quests, path);
+                const auto key = known_name(value->id);
+                const auto* definition = source && key ? source->FindRowUnchecked(*key) : nullptr;
+                if (definition && quests.valid_details(definition))
+                {
+                    requested.push_back({std::move(*value), *key, definition, {}});
+                    continue;
+                }
+                if (path.empty()) return {"native_quest_journal_invalid_payload"};
+            }
+            if (!display_source.empty())
+            {
                 const auto wide = RC::to_wstring(value->id);
                 const U::FName key{wide.c_str(), U::FNAME_Add};
                 if (wire_id(key) != value->id || !runtime_text_layout(quests)) continue;
                 PropertyValue definition{quests.row->AllocateAndInitializeValue(), {quests.row}};
                 if (!definition) continue;
-                if (value->source.find('^') != std::string::npos)
+                if (display_source.find('^') != std::string_view::npos)
                 {
-                    if (!write_runtime_offer(quests, definition.get(), value->source, false)) continue;
+                    if (!write_runtime_offer(quests, definition.get(), display_source, false)) continue;
                 }
                 else
                 {
-                    const auto display = decode_runtime_display(value->source);
+                    const auto display = decode_runtime_display(display_source);
                     if (!display) return {"native_quest_journal_invalid_payload"};
                     if (!write_runtime_display(quests, definition.get(), *display)) continue;
                 }
+                used_fallback |= !path.empty();
                 requested.push_back({std::move(*value), key, definition.get(), std::move(definition)});
-                continue;
             }
-            auto* source = value->source.empty() ? table : mounted_table(quests, value->source);
-            const auto key = known_name(value->id);
-            const auto* definition = source && key ? source->FindRowUnchecked(*key) : nullptr;
-            if (!definition || !quests.valid_details(definition))
-            {
-                if (!value->source.empty()) continue;
-                return {"native_quest_journal_invalid_payload"};
-            }
-            requested.push_back({std::move(*value), *key, definition, {}});
         }
         std::ranges::sort(requested, {}, [](const RequestRow& row) -> const auto& { return row.row.id; });
 
@@ -769,7 +784,7 @@ namespace
         if (staged_pages && (guest_save(world, visit, map) != save || !pages.apply(staged_pages)))
             return {"native_quest_journal_note_readback_mismatch"};
         last = std::move(next);
-        return {last.rows.size() == quest_count ? "applied" : "partial",
+        return {!used_fallback && last.rows.size() == quest_count ? "applied" : "partial",
             last.rows.size() + last.flags.size() + last.notes.size()};
     }
 }

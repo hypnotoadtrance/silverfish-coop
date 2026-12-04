@@ -3394,8 +3394,16 @@ async def open_stock_board(fixture, client, identity, *, after=0):
     return menu, interaction.decode("utf-8")
 
 
+def applied_journal_rows(client):
+    for entry in (client.stock_quest_journal.applied or "").split(","):
+        fields = entry.split("|", 4)
+        if len(fields) >= 4 and fields[3].startswith("/"):
+            fields[3] = fields[3].partition("~")[0]
+        yield "|".join(fields)
+
+
 async def verify_guest_quest_row(client, quest, expected):
-    row = await wait_for(lambda: next((entry for entry in (client.stock_quest_journal.applied or "").split(",")
+    row = await wait_for(lambda: next((entry for entry in applied_journal_rows(client)
                                       if entry.startswith(quest + "|") and entry == expected), None),
                          f"the quest row {expected} verified in the guest stock save", timeout=12)
     return row
@@ -4222,22 +4230,25 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     def current_frame():
         frame = client.gameplay.get("host_world", {}).get(journal.KEY, {})
         return frame if frame.get("epoch") == visit and frame.get("templates", {}).get(
-            MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE else None
+            MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE and MOUNTED_JOURNAL_QUEST in frame.get("fallbacks", {}) else None
 
     frame = await wait_for(current_frame, "the host reporting the mounted journal template", timeout=10)
-    payload = journal._encode(frame["rows"], frame["templates"])
+    payload = journal._encode(frame["rows"], frame["templates"], frame.get("displays"), frame.get("flags"),
+                              frame.get("notes", ()), frame.get("trackers"), fallbacks=frame["fallbacks"])
     receipts = await client.bridge.command(journal.PROJECT, visit, OBSERVATORY, "body", timeout=3,
                                            catalog_body=(payload + "\n").encode("ascii"))
     partial = receipts[journal.KEY]
     assert partial.get("partial") is True and partial["rows"].get(stock) == frame["rows"][stock], partial
-    assert MOUNTED_JOURNAL_QUEST not in partial["rows"], partial
-    assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
+    step, final = seeded["steps"]
+    expected_view = f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
+    assert partial["rows"].get(MOUNTED_JOURNAL_QUEST) == [step, final], partial
+    assert partial["fallbacks"].get(MOUNTED_JOURNAL_QUEST) == frame["fallbacks"][MOUNTED_JOURNAL_QUEST], partial
+    assert await fixture.action(74, "mounted-view") == expected_view
     mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
     assert await fixture.action(74, mount) == b"stock-mounted-journal-mounted"
-    step, final = seeded["steps"]
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
-    assert await fixture.action(74, "mounted-view") == f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
+    assert await fixture.action(74, "mounted-view") == expected_view
     runtime.write_json(shared / "a-mounted-journal-projected.json", {**identity, "row": expected})
     await message(shared / "b-mounted-journal-retired.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
@@ -4245,7 +4256,8 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
                    "guest journal retirement", timeout=10)
     assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
     runtime.write_json(shared / "a-mounted-journal-proof.json", {
-        **identity, "verified": True, "row": expected, "stock_projected_without_template": True, "retired": True,
+        **identity, "verified": True, "row": expected, "stock_projected_without_template": True,
+        "mounted_fallback_visible": True, "retired": True,
     })
     await message(shared / "b-mounted-board-enabled.json", match, timeout=10)
     menu, _ = await open_stock_board(fixture, client, identity, after=prior_menu)
@@ -4826,7 +4838,7 @@ async def prove_guest_journal_delta(shared, client, identity):
     matches = lambda row: quick_slot_match(identity, row)
     await message(shared / "b-stock-journal-delta-seeded.json", matches, timeout=14)
     entries = {f"{quest}|1|2|{MOUNTED_JOURNAL_TABLE}" for quest in JOURNAL_DELTA_ROWS}
-    await wait_for(lambda: entries <= set((client.stock_quest_journal.applied or "").split(",")),
+    await wait_for(lambda: entries <= set(applied_journal_rows(client)),
                    "the full journal baseline in the guest stock save", timeout=14)
     assert client.gameplay_snapshots.journal_row_updates
     counter = "snapshot_journal_deltas_decoded"
@@ -4834,7 +4846,7 @@ async def prove_guest_journal_delta(shared, client, identity):
     runtime.write_json(shared / "a-stock-journal-delta-ready.json", identity)
     first = JOURNAL_DELTA_ROWS[0]
     journal_row = await verify_guest_quest_row(client, first, f"{first}|2|2|{MOUNTED_JOURNAL_TABLE}")
-    assert entries - {f"{first}|1|2|{MOUNTED_JOURNAL_TABLE}"} <= set(client.stock_quest_journal.applied.split(","))
+    assert entries - {f"{first}|1|2|{MOUNTED_JOURNAL_TABLE}"} <= set(applied_journal_rows(client))
     count = client.transport.statistics()[counter] - before
     assert count > 0, count
     runtime.write_json(shared / "a-stock-journal-delta-proof.json",
