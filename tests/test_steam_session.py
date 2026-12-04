@@ -20,7 +20,7 @@ from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
-    _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
+    _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _HOST_NAME, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_join_forms import JoinForms
@@ -562,6 +562,42 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(title.poll_invite())
         self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
+
+    async def test_native_title_explains_build_mismatches_before_requesting_a_catalogue(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        settings = Mock(spec=TitleJoinSettings)
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        key = f"lobby-{LOBBY}"
+        host_version = "v20261204.85235.0-rc.gc129a3f"
+
+        self.platform.metadata[_HOST_NAME] = "\U0001f642" * 26
+        self.platform.metadata[_BUILD_KEY] = f"{host_version}:{'2' * 64}"
+        browse = await forms.open("steam-public")
+        label = browse.choices[0].label
+        self.assertTrue(label.endswith(f" · {host_version} · incompatible"))
+        self.assertLessEqual(len(label.encode("utf-8")), 120)
+        with patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as enter:
+            rejected = await forms.handle(key, {})
+            enter.assert_not_called()
+        self.assertEqual((rejected.name, rejected.focus), ("join-steam-public", key))
+        self.assertIn(f"The host is running {host_version}. You're running {VERSION}.", rejected.note)
+
+        self.platform.metadata[_BUILD_KEY] = f"{VERSION}:{BUILD}"
+        await forms.handle("refresh", {})
+        self.platform.metadata[_BUILD_KEY] = f"{VERSION}:{'2' * 64}"
+        changed = await forms.handle(key, {})
+        self.assertEqual(changed.focus, key)
+        self.assertIn(f"Both copies show {VERSION}, but their builds differ.", changed.note)
+
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(guest.title_join.poll_invite)
+        invite = await forms.open("steam-invite")
+        self.assertEqual((invite.name, invite.note), ("join-steam-unavailable", changed.note))
+        settings.connect_native.assert_not_awaited()
+        self.assertIsNone(guest.transport.lobby)
 
     async def test_native_public_open_lobby_reaches_catalogue_and_transfers_exact_route(self):
         _, host, _ = await self.start(HOST, native_title=True)

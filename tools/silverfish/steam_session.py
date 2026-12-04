@@ -80,6 +80,10 @@ class _TitleSteamJoin:
         self._public_expires = 0.0
         self._invite: tuple[int, float] | None = None
 
+    @property
+    def version(self) -> str:
+        return self._session.transport.version
+
     def _available(self) -> bool:
         session = self._session
         return not session._role and not session.pump.done() and session.transport.lobby is None

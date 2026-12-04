@@ -13,6 +13,9 @@ from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSet
 class TitleSteamJoin(Protocol):
     """The resident Steam worker owns discovered lobbies and admitted routes."""
 
+    @property
+    def version(self) -> str: ...
+
     async def public_lobbies(self) -> tuple[PublicLobby, ...]: ...
     async def open_lobby(self, lobby: int) -> SteamRoute: ...
     async def take_invite(self) -> SteamRoute | None: ...
@@ -21,6 +24,7 @@ class TitleSteamJoin(Protocol):
 
 
 _PAGE_SIZE = 7
+_CHOICE_LABEL_BYTES = 120
 _LOBBY_LIFETIME = 60.0
 _BACK = Choice("back", "Back")
 _PASSWORD_FAILURES = {
@@ -85,9 +89,9 @@ class JoinForms:
             return await self._search()
         try:
             self._route = await self._steam.take_invite()
-        except SteamBuildMismatch:
+        except SteamBuildMismatch as error:
             return self._show("join-steam-unavailable", "Join via Steam", (_BACK,),
-                              note="The lobby is running an incompatible build.", focus="back")
+                              note=self._incompatible_lobby(error.host_version), focus="back")
         except (OSError, RuntimeError, ValueError):
             self._route = None
         if self._route is None:
@@ -156,7 +160,10 @@ class JoinForms:
 
     def _paged(self, items, key, label):
         page, offset = self._index, self._index * _PAGE_SIZE
-        choices = [Choice(key(item), _bounded_text(label(item), 120)) for item in items[offset:offset + _PAGE_SIZE]]
+        choices = [
+            Choice(key(item), _bounded_text(label(item), _CHOICE_LABEL_BYTES))
+            for item in items[offset:offset + _PAGE_SIZE]
+        ]
         if page:
             choices.append(Choice("previous", "Previous page"))
         if offset + _PAGE_SIZE < len(items):
@@ -212,8 +219,8 @@ class JoinForms:
     def _lobby_page(self, note="", *, focus=""):
         def label(row):
             version = row.version or "version unknown"
-            suffix = "" if row.compatible else " · incompatible"
-            return f"{row.host_name} · {version}{suffix}"
+            suffix = f" · {version}" if row.compatible else f" · {version} · incompatible"
+            return _bounded_text(row.host_name, _CHOICE_LABEL_BYTES - len(suffix.encode("utf-8"))) + suffix
 
         choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", label)
         return self._show("join-steam-public", "Public Steam Lobbies",
@@ -235,6 +242,13 @@ class JoinForms:
                 return self._lobby_page(note, focus=f"lobby-{row.lobby}")
         return self._lobby_page(note or ("" if self._lobbies else "No public lobbies found."))
 
+    def _incompatible_lobby(self, host_version: str | None) -> str:
+        version = self._steam.version
+        if host_version == version:
+            return f"Both copies show {version}, but their builds differ. Install the same release on both PCs."
+        host = f"The host is running {host_version}." if host_version else "The host's version is unavailable."
+        return f"{host} You're running {version}. Install the same release on both PCs."
+
     async def _open_lobby(self, key):
         row = next(row for row in self._lobbies if key == f"lobby-{row.lobby}")
         if time.monotonic() >= self._lobbies_expires:
@@ -246,11 +260,11 @@ class JoinForms:
                 return self._lobby_page("This lobby changed. Select it again to join.", focus=key)
             row = current
         if not row.compatible:
-            return self._lobby_page("The lobby is running an incompatible build.")
+            return self._lobby_page(self._incompatible_lobby(row.version), focus=key)
         try:
             self._route = await self._steam.open_lobby(row.lobby)
-        except SteamBuildMismatch:
-            return await self._search("The lobby is running an incompatible build.", previous_lobby=row.lobby)
+        except SteamBuildMismatch as error:
+            return await self._search(self._incompatible_lobby(error.host_version), previous_lobby=row.lobby)
         except SteamLobbyChanged:
             return await self._search("This lobby changed. Select it again to join.", previous_lobby=row.lobby)
         except (OSError, RuntimeError, ValueError):
