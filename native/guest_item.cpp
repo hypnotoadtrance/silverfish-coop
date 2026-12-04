@@ -1412,8 +1412,7 @@ namespace
         const double interval = rate->GetPropertyValueInContainer(defaults);
         if (capacity < 1 || capacity > 4096 || burst_size < 0 || burst_size > 64 ||
             !std::isfinite(interval) || interval <= 0 ||
-            !weapon_data(field<Unreal::FStructProperty>(defaults, STR("DataStruct")), defaults).type ||
-            !stock_round_matches(defaults, ammo, stock_projectile(defaults, round->projectile_count), round)) return {};
+            (round != &profiles::nine_mm_ball && !ammo_item_row_matches(ammo, *round))) return {};
         profiles::Profile profile{
             {}, nullptr, false, capacity, burst_size, interval, true, round, false,
             boolean(defaults, STR("Action_OnRelease"), true), nullptr, boolean(defaults, STR("SingleReload"), true),
