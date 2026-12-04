@@ -20,6 +20,8 @@ $sfCppAddon = Join-Path $sfConfig 'SilverfishCoopNative\main.dll'
 
 The UE4SS `LoadMap` detour borrows its entry URL while dispatching callbacks. Registered callbacks and the original engine call still receive their by-value URL arguments. The entry parameter remains owned by the detour and is destroyed there. This removes the extra internal copies at detour entry and at the pre- and post-callback loop boundaries. Apply the patch after the object-index patches and rebuild the loader with the same Windows x64 UE4SS v4.0.0 toolchain. Check the export names and ordinals, then verify the pinned DLL on the isolated paired travel route. [Travel dispatch patch](patches/ue4ss-v4-loadmap-url-dispatch.patch)
 
+Apply the map callback isolation patch after the travel dispatch patch. During `LoadMap`, the loader logs and retires a callback that throws a C++ exception, then continues to later callbacks in the same phase. [Map callback isolation patch](patches/ue4ss-v4-loadmap-callback-isolation.patch)
+
 ## Experimental object-index check
 
 A cold isolated launch of the rc-f1633ae test package reported 1,534 actors in UE4SS's object index and 1,468 in the object array. The loader disabled the index, so the co-op title never became ready. The array scan omits unreachable object slots. The index scan in the pinned loader counts those slots.
