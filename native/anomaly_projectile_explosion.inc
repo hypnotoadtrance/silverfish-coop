@@ -2,7 +2,7 @@
 
     struct PayloadGraph
     {
-        const U::FFrame* frame{};
+        U::FFrame* frame{};
         U::FWeakObjectPtr source, world;
         U::FObjectProperty* spawned{};
     };

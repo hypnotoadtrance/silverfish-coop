@@ -1349,6 +1349,7 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         assert await action("sidearm", retry=retry_restore) == b"stock-dock-reload-family-restored"
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
         record(shared, f"a-{prefix}-restored", identity)
+        await witness(shared, f"b-{prefix}-cleared", identity)
     assert fingerprint(client.bridge.process.profile) == baseline
 
 
@@ -1427,6 +1428,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
         # Wait for that before clearing the host's detached fixture rows.
         await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
+        record(shared, f"b-{prefix}-cleared", identity)
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     assert worker.zone_epoch == identity["visit"]
 
