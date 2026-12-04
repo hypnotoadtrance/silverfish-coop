@@ -94,6 +94,8 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 ## Compatibility with game updates and content mods
 
+On `rc-1796a25`, a staged mounted quest appeared in the guest’s journal before its table loaded in an isolated Direct IP pair. The guest verified its title and progress, then read the authored row after loading the table. Retest a guest joining or traveling with a quest from installed content whose table has yet to load locally. [Integration proof](NATIVE-INTEGRATION.md#private-package-without-lua)
+
 Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
 
 On `rc-4386b99`, the native worker discovered the unlisted PDW900 and .338 Pistol through their stock behavior and ammo definitions. Both completed a local R reload and a shot with matching ammo counts in isolated Direct IP. Check the same sequence with an installed stock-compatible content weapon over Steam. [Firearm verification](NATIVE-INTEGRATION.md#private-package-without-lua)
