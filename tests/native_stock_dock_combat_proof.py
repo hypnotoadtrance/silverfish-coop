@@ -1009,7 +1009,8 @@ async def host_leg(shared, fixture, engine, host, host_identity, identity, pawn,
         return next((row for row in worker_events(host.control) if
                      (row.get("event"), row.get("source"), row.get("destination"), row.get("actor"),
                       row.get("entrance")) == (
-                         "native_authored_zone_request", route.source, route.destination, route.actor, route.entrance)), None)
+                         "native_authored_zone_request", route.source, route.destination, route.actor, route.entrance)
+                     and row.get("generation") == start[0] and row.get("result", {}).get("revision", 0) > revision), None)
 
     event = await wait_for(departure, f"the stock Dock {label} overlap request", timeout=45)
     result = event["result"]
