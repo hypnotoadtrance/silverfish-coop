@@ -3124,6 +3124,7 @@ namespace silverfish::native_anomaly_fields
             intercept(call, actor, frame.Node());
             begin_observer_check(call, actor, frame);
             begin_observer_offering(call, actor, frame);
+            begin_projectile_payload(call, actor, frame);
         };
         hooks[0] = H::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* actor, U::UFunction* function, void* locals) {
@@ -3216,6 +3217,7 @@ namespace silverfish::native_anomaly_fields
             end_resident_trap_contact(call, frame.Node());
             end_drum_break(call, frame.Node());
             end_stock_explosion(call, frame.Node());
+            end_projectile_payload(frame);
             end_prop_break(call, frame.Node());
             if (observer_enabled)
             {

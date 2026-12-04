@@ -215,14 +215,14 @@
 
     bool capture_resident_sourced_blast(U::AActor* explosion, U::UWorld* world)
     {
-        auto* source = single_explosion_source(explosion);
-        if (!explosion_authority(source, world)) return false;
-        if (projectile_blast_source(explosion, source, world))
+        if (projectile_explosion_source(explosion, world))
             if (const auto blast = read_projectile_blast(explosion))
             {
                 queue_stock_explosion(world, *blast);
                 return true;
             }
+        auto* source = single_explosion_source(explosion);
+        if (!explosion_authority(source, world)) return false;
         if (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true) return false;
         const auto path = source->GetClassPrivate()->GetPathName();
         const auto vortex = path == vortex_class;
@@ -507,5 +507,6 @@
     {
         stock_explosions = {};
         explosion_calls = {};
+        projectile_payload_graphs = {};
         guest_stock_explosion = {};
     }

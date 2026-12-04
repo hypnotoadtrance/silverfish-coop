@@ -1,5 +1,70 @@
     constexpr auto damage_struct = STR("/Game/Classes/Libraries/Structs/Damage_Struct.Damage_Struct");
 
+    struct PayloadGraph
+    {
+        const U::FFrame* frame{};
+        U::FWeakObjectPtr source, world;
+        U::FObjectProperty* spawned{};
+    };
+
+    thread_local std::array<PayloadGraph, 8> projectile_payload_graphs;
+
+    bool is_projectile_payload_graph(U::UFunction* function)
+    {
+        static const U::FName graph_name{STR("ExecuteUbergraph_BP_ExlposivePayload")};
+        return function && function->GetFName() == graph_name;
+    }
+
+    void begin_projectile_payload(Iteration& call, U::UObject* component, U::FFrame& frame)
+    {
+        auto* function = frame.Node();
+        if (!is_projectile_payload_graph(function) || !U::IsInGameThreadRaw() ||
+            call.OriginalFunctionCallPrevented() || frame.Object() != component || !frame.Locals() ||
+            (!silverfish::native_guest_join::ordinary_active() && !silverfish::native_host_resume::ordinary_active()))
+            return;
+        constexpr auto component_path = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/ProjectileComponents/"
+            "BP_ExlposivePayload.BP_ExlposivePayload_C");
+        auto* type = reflected::find<U::UClass>(component_path);
+        if (!type || !reflected::live(component) || !component->IsA(type) ||
+            function->GetOuterPrivate() != type || function->GetNumParms() != 1 ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native)) return;
+        auto* source = U::Cast<U::AActor>(reflected::owner(component));
+        if (!reflected::live(source) || !firearm_projectile_type(source->GetClassPrivate())) return;
+        auto* world = source->GetWorld();
+        if (!explosion_authority(source, world) || (!resident_listen_world(world) && !guest_network_world(world))) return;
+        auto* spawned = reflected::field<U::FObjectProperty>(function, STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue"));
+        if (!spawned || spawned->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm) ||
+            spawned->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return;
+        if (std::ranges::any_of(projectile_payload_graphs, [&frame](const auto& graph) { return graph.frame == &frame; }))
+            return;
+        const auto slot = std::ranges::find_if(projectile_payload_graphs, [](const auto& graph) { return !graph.frame; });
+        if (slot != projectile_payload_graphs.end()) *slot = {&frame, source, world, spawned};
+    }
+
+    void end_projectile_payload(U::FFrame& frame)
+    {
+        if (!is_projectile_payload_graph(frame.Node()) || !U::IsInGameThreadRaw()) return;
+        const auto slot = std::ranges::find_if(projectile_payload_graphs, [&frame](const auto& graph) { return graph.frame == &frame; });
+        if (slot != projectile_payload_graphs.end()) *slot = {};
+    }
+
+    U::AActor* projectile_explosion_source(U::AActor* explosion, U::UWorld* world)
+    {
+        // The payload graph owns the deferred child when FinishSpawningActor
+        // enters BeginPlay. The explosion's ignore list is a mutable graph argument.
+        for (const auto& graph : projectile_payload_graphs)
+        {
+            if (!graph.frame || graph.world.Get() != world) continue;
+            auto* locals = graph.frame->Locals();
+            if (!locals || graph.spawned->GetObjectPropertyValue(graph.spawned->ContainerPtrToValuePtr<void>(locals)) != explosion)
+                continue;
+            auto* source = U::Cast<U::AActor>(graph.source.Get());
+            if (explosion_authority(source, world)) return source;
+        }
+        auto* source = single_explosion_source(explosion);
+        return projectile_blast_source(explosion, source, world) ? source : nullptr;
+    }
+
     struct ProjectileExplosion
     {
         StockExplosion cue{};
@@ -78,12 +143,11 @@
     void capture_guest_projectile_blast(U::AActor* explosion, U::UWorld* world)
     {
         const auto trace = [](const auto* stage) {
-            if (std::getenv("SILVERFISH_COOP_HEADLESS") && std::getenv("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF"))
+            if (opt_in("SILVERFISH_COOP_HEADLESS") && opt_in("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF"))
                 RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] Stock projectile blast fixture {}\n"), stage);
         };
-        auto* source = single_explosion_source(explosion);
-        if (!projectile_blast_source(explosion, source, world))
-            return trace(source ? STR("source unqualified") : STR("source absent"));
+        auto* source = projectile_explosion_source(explosion, world);
+        if (!source) return trace(STR("source absent"));
         const auto cue = read_projectile_blast(explosion);
         if (!cue) return trace(STR("media unqualified"));
 
