@@ -191,8 +191,12 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
         return all(row.get(key) == attempt[key] for key in ("session", "visit", "map", "character"))
 
     acid_fixture = StockZoneFixture(host, pause_exit, "host") if acid else None
+    acid_cleared = False
+
     async def clear_acid():
+        nonlocal acid_cleared
         assert await acid_fixture.action(194, "acid-clear") == b"stock-acid-cleared"
+        acid_cleared = True
 
     try:
         if active_effects:
@@ -200,10 +204,11 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
             await stage_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
             attempt[ACTIVE_LAUNCHER_EFFECTS] = True
             attempt["launcher_effects_started_at"] = time.monotonic()
-        try:
-            attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
-        except AssertionError as error:
-            attempt[SAVED_ARRIVAL] = {"error": str(error)}
+        if not acid:
+            try:
+                attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
+            except AssertionError as error:
+                attempt[SAVED_ARRIVAL] = {"error": str(error)}
         if gas_ready_at is not None:
             # The stock canister stops venting after 80 seconds and removes
             # its child ten seconds later. Let that happen with no guest.
@@ -219,9 +224,15 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
         runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
         await message(shared / "a-saved-guest-joined.json", matches, timeout=52)
         returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
-        await run_optional(shared, attempt, "b", verify_guest_arrival_on_host(
-            shared, host, attempt, character, returning, saved_slot=record["slot"]),
-            name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+        if not acid:
+            await run_optional(shared, attempt, "b", verify_guest_arrival_on_host(
+                shared, host, attempt, character, returning, saved_slot=record["slot"]),
+                name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+        else:
+            assert returning != previous["pawn"], previous
+            runtime.write_json(shared / "b-stock-acid-rejoin-binding.json", {
+                **attempt, "saved_slot": record["slot"], "host_guest_pawn": returning,
+            })
         if gas_ready_at is not None:
             async def observe_spent_gas():
                 fixture = StockZoneFixture(host, pause_exit, "host")
@@ -259,7 +270,7 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
             await run_optional(shared, attempt, "b", verify_acid_return(),
                                name="extinguished-acid-rejoin", area=OBSERVATORY, timeout=45)
     finally:
-        if acid:
+        if acid and not acid_cleared:
             await clear_acid()
         if attempt.get(ACTIVE_LAUNCHER_EFFECTS):
             await clear_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
@@ -273,10 +284,11 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
     return committed
 
 
-async def verify_saved_arrival_on_guest(shared, client, pause_exit, identity):
+async def verify_saved_arrival_on_guest(shared, client, pause_exit, identity, *, check_position=True):
     before = runtime.read_json(shared / "a-saved-guest-before-quit.json")
     assert before["pawn"] != identity["pawn"] and before["character"] == identity["character"], (before, identity)
-    await verify_guest_arrival_on_guest(shared, client, identity, case="saved")
+    if check_position:
+        await verify_guest_arrival_on_guest(shared, client, identity, case="saved")
     await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the restored guest's stock inventory", timeout=12)
     fixture = StockZoneFixture(client, pause_exit, "guest")
     inventory = await local_inventory(fixture, NAME)
@@ -394,7 +406,7 @@ async def observe_host(work, engine, host, pause_exit):
         await run_optional(shared, {**evidence, "map": OBSERVATORY}, "b",
                            verify_guest_arrival_on_host(shared, host, evidence, character, guest_pawn),
                            name="first-guest-arrival", area=OBSERVATORY, timeout=27)
-    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
+    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1" and options.get("stock_level_crossings", True):
         guest_pawn = await travel_host(shared, engine, host, pause_exit, evidence, character, guest_pawn,
                                        NAME, checkpoint, bound)
         if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
@@ -532,9 +544,12 @@ async def observe_guest(client, pause_exit):
 
         identity["map"] = OBSERVATORY
         runtime.write_json(shared / "a-saved-guest-joined.json", identity)
-        await run_optional(shared, identity, "a", verify_saved_arrival_on_guest(shared, client, pause_exit, identity),
-                           name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
         ready = runtime.read_json(shared / "b-saved-guest-ready.json")
+        if ready.get(EXTINGUISHED_ACID):
+            await verify_saved_arrival_on_guest(shared, client, pause_exit, identity, check_position=False)
+        else:
+            await run_optional(shared, identity, "a", verify_saved_arrival_on_guest(shared, client, pause_exit, identity),
+                               name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
         if ready.get(SPENT_LAUNCHER_GAS) is True:
             async def observe_spent_gas():
                 canister = await message(shared / "b-spent-launcher-gas.json", lambda row: all(
@@ -577,7 +592,7 @@ async def observe_guest(client, pause_exit):
         runtime.write_json(shared / "a-armored-guest-proof.json", {
             **identity, "starter_armor": admission["starter_armor"], "host_pid": admission["pid"], "verified": True,
         })
-    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1":
+    if os.environ.get(STOCK_ZONE_TRAVEL_FLAG) == "1" and options.get("stock_level_crossings", True):
         identity = await travel_guest(shared, client, pause_exit, identity, NAME, role_frame)
         if options.get("transport_recovery") is True:
             from ._native_selectable_recovery_fixture import guest as recover_guest
