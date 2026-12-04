@@ -17,6 +17,8 @@ namespace
     constexpr auto dock_shotgun_class = STR("/Game/Classes/Weapons/Wep_SawnOff_ShotGun.Wep_SawnOff_ShotGun_C");
     constexpr auto dock_shotgun_ammo = STR("/Game/Classes/Items/Ammo_ShotgunShells_BP.Ammo_ShotgunShells_BP_C");
     constexpr auto dock_flare_class = STR("/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare_C");
+    constexpr auto dock_he_grenade_class = STR("/Game/Classes/Equipment/Gren_HE.Gren_HE_C");
+    constexpr auto dock_flashbang_class = STR("/Game/Classes/Equipment/Gren_FlashBang.Gren_FlashBang_C");
     constexpr auto dock_flare_projectile = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/"
         "Flare_Projectile_BP.Flare_Projectile_BP_C");
 
@@ -305,7 +307,8 @@ namespace
             exact(detached, stock_merchant_save) && detached != object_field(pawn, STR("Save")) ? peer : nullptr;
     }
 
-    std::string dock_combat_loadout(U::AActor* pawn, std::string_view verb, std::string_view guid, bool host, bool flare = false)
+    std::string dock_combat_loadout(U::AActor* pawn, std::string_view verb, std::string_view guid, bool host,
+        const U::TCHAR* throwable = nullptr, int utility_slot = 4)
     {
         if (!live(pawn)) return "dock_fixture_waiting_detached_guest";
         auto* save = object_field(pawn, STR("Save"));
@@ -315,11 +318,11 @@ namespace
         auto* selection = field<U::FIntProperty>(save, STR("PlayerEquipIndex"));
         auto* row = equipment ? U::CastField<U::FStructProperty>(equipment->GetInner()) : nullptr;
         const auto wanted = stock_merchant_identity(guid);
-        const bool shotgun = !flare && dock_shotgun_fixture_enabled();
-        const auto* weapon_class = flare ? dock_flare_class : shotgun ? dock_shotgun_class : quick_slot_pistol;
-        auto* weapon = load_fixture_item_class(weapon_class, flare ? STR("/Game/Classes/Equipment/Eqp_Flare.Eqp_Flare") : shotgun ?
-            STR("/Game/Classes/Weapons/Wep_SawnOff_ShotGun.Wep_SawnOff_ShotGun") :
-            STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"));
+        const bool shotgun = !throwable && dock_shotgun_fixture_enabled();
+        const auto* weapon_class = throwable ? throwable : shotgun ? dock_shotgun_class : quick_slot_pistol;
+        const std::wstring_view class_path{weapon_class};
+        const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
+        auto* weapon = load_fixture_item_class(weapon_class, asset.c_str());
         if (!items.valid() || !row || !backpack || !selection || !wanted || !live(weapon) ||
             weapon->GetPathName() != weapon_class) return "dock_fixture_loadout_schema_unavailable";
         U::FScriptArrayHelper slots(equipment, equipment->ContainerPtrToValuePtr<void>(save));
@@ -327,7 +330,7 @@ namespace
         if (slots.Num() < 8 || slots.Num() > 64 || pack.Num() < 0 || pack.Num() > stock_merchant_row_limit)
             return "dock_fixture_loadout_stock_layout_unavailable";
 
-        const int weapon_slot = flare ? 4 : shotgun ? 0 : 1;
+        const int weapon_slot = throwable ? utility_slot : shotgun ? 0 : 1;
         auto* slot = slots.GetRawPtr(weapon_slot);
         auto* type = items.type(slot);
         auto actual = items.identity(slot);
@@ -370,7 +373,7 @@ namespace
                 row->CopyCompleteValue(pack.GetRawPtr(0), reserve.get());
             }
             std::memcpy(items.guid->ContainerPtrToValuePtr<void>(staged.get()), wanted->data(), sizeof(MerchantGuid));
-            items.rounds->SetPropertyValueInContainer(staged.get(), flare ? 2 : shotgun ? 1 : 7);
+            items.rounds->SetPropertyValueInContainer(staged.get(), throwable ? 2 : shotgun ? 1 : 7);
             row->CopyCompleteValue(slot, staged.get());
             if (!row->Identical(slot, staged.get())) return "dock_fixture_loadout_stock_conversion_unverified";
             type = items.type(slot);
@@ -379,7 +382,7 @@ namespace
         }
         const auto rounds = items.rounds->GetPropertyValueInContainer(slot);
         if (type != weapon || actual == MerchantGuid{} || (!host && actual != *wanted) ||
-            rounds < (flare || shotgun ? 1 : 4) || rounds > (flare || shotgun ? 2 : 8))
+            rounds < (throwable || shotgun ? 1 : 4) || rounds > (throwable || shotgun ? 2 : 8))
             return std::format("dock_fixture_loadout_unusable_weapon\t{}\t{}\t{}",
                 type ? RC::to_utf8_string(type->GetPathName()) : "-", stock_merchant_identity(actual), rounds);
 
@@ -614,6 +617,27 @@ namespace
         return std::format("stock-dock-reload-family-input\t{}\t{}", input.accepted ? 1 : 0, input.message);
     }
 
+    std::string dock_throwable_input(U::AActor* pawn, const U::TCHAR* type_path, std::string_view guid, bool press)
+    {
+        auto* item = object_field(pawn, STR("EquipedItem"));
+        auto* type = find<U::UClass>(STR("/Game/Classes/Equipment/Grenade_Master_BP.Grenade_Master_BP_C"));
+        const U::FName name{STR("Use_Item_Primary"), U::FNAME_Find};
+        auto* call = live(item) ? item->GetClassPrivate()->GetFunctionByNameInChain(name) : nullptr;
+        auto* held = field<U::FBoolProperty>(call, STR("Held"));
+        auto* variance = field<U::FDoubleProperty>(call, STR("VarianceScaler"));
+        if (!exact(item, type_path) || melee_items::local_equipped_identity(pawn, item) != guid ||
+            !type || !call || call->GetOuterPrivate() != type || call->GetNumParms() != 2 ||
+            call->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || call->GetReturnProperty() ||
+            !held || !variance || held->GetOffset_Internal() != 0 || variance->GetOffset_Internal() != 8 ||
+            call->GetParmsSize() != 16 || !held->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !variance->HasAnyPropertyFlags(U::CPF_Parm)) return "dock_fixture_flare_wrapper_unavailable";
+        alignas(double) std::array<std::byte, 16> params{};
+        held->SetPropertyValueInContainer(params.data(), press);
+        variance->SetPropertyValueInContainer(params.data(), 1.);
+        item->ProcessEvent(call, params.data());
+        return "stock-dock-flare-input";
+    }
+
     std::string dock_flare_fixture(const Seat& seat, U::AActor* pawn, std::string_view verb, std::string_view argument, bool host)
     {
         if (verb == "flare-world")
@@ -655,29 +679,35 @@ namespace
             const auto separator = argument.find('|');
             if (host != (separator != argument.npos)) return "dock_fixture_flare_arguments";
             return dock_combat_loadout(host ? dock_combat_peer(seat, argument.substr(separator + 1)) : pawn,
-                host ? "loadout" : "seed-loadout", argument.substr(0, separator), host, true);
+                host ? "loadout" : "seed-loadout", argument.substr(0, separator), host, dock_flare_class);
         }
         if (host) return "dock_fixture_flare_wrong_seat";
         if (verb == "flare-equip" || verb == "flare-read")
-            return dock_combat_loadout(pawn, verb == "flare-equip" ? "equip" : "read-equipped", argument, false, true);
+            return dock_combat_loadout(pawn, verb == "flare-equip" ? "equip" : "read-equipped", argument, false, dock_flare_class);
         if (verb != "flare-press" && verb != "flare-release") return "dock_fixture_flare_arguments";
-        auto* flare = object_field(pawn, STR("EquipedItem"));
-        auto* type = find<U::UClass>(STR("/Game/Classes/Equipment/Grenade_Master_BP.Grenade_Master_BP_C"));
-        const U::FName name{STR("Use_Item_Primary"), U::FNAME_Find};
-        auto* call = live(flare) ? flare->GetClassPrivate()->GetFunctionByNameInChain(name) : nullptr;
-        auto* held = field<U::FBoolProperty>(call, STR("Held"));
-        auto* variance = field<U::FDoubleProperty>(call, STR("VarianceScaler"));
-        if (!exact(flare, dock_flare_class) || melee_items::local_equipped_identity(pawn, flare) != argument ||
-            !type || !call || call->GetOuterPrivate() != type || call->GetNumParms() != 2 ||
-            call->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || call->GetReturnProperty() ||
-            !held || !variance || held->GetOffset_Internal() != 0 || variance->GetOffset_Internal() != 8 ||
-            call->GetParmsSize() != 16 || !held->HasAnyPropertyFlags(U::CPF_Parm) ||
-            !variance->HasAnyPropertyFlags(U::CPF_Parm)) return "dock_fixture_flare_wrapper_unavailable";
-        alignas(double) std::array<std::byte, 16> params{};
-        held->SetPropertyValueInContainer(params.data(), verb == "flare-press");
-        variance->SetPropertyValueInContainer(params.data(), 1.);
-        flare->ProcessEvent(call, params.data());
-        return "stock-dock-flare-input";
+        return dock_throwable_input(pawn, dock_flare_class, argument, verb == "flare-press");
+    }
+
+    std::string dock_equipped_grenade(const Seat& seat, U::AActor* pawn, std::string_view verb, std::string_view argument, bool host)
+    {
+        const auto suffix = argument.find('|');
+        if (suffix == argument.npos) return "dock_fixture_grenade_arguments";
+        const auto kind = argument.substr(0, suffix);
+        const auto* type = kind == "grenadehe" ? dock_he_grenade_class : kind == "flashbang" ? dock_flashbang_class : nullptr;
+        if (!type) return "dock_fixture_grenade_type";
+        const auto rest = argument.substr(suffix + 1);
+        const auto owner = rest.find('|');
+        const auto guid = rest.substr(0, owner);
+        if (host != (owner != rest.npos)) return "dock_fixture_grenade_owner";
+        const int slot = kind == "grenadehe" ? 4 : 5;
+        if (verb == "grenade-loadout")
+            return dock_combat_loadout(host ? dock_combat_peer(seat, rest.substr(owner + 1)) : pawn,
+                host ? "loadout" : "seed-loadout", guid, host, type, slot);
+        if (host) return "dock_fixture_grenade_wrong_seat";
+        if (verb == "grenade-equip" || verb == "grenade-read")
+            return dock_combat_loadout(pawn, verb == "grenade-equip" ? "equip" : "read-equipped", guid, false, type, slot);
+        if (verb != "grenade-press" && verb != "grenade-release") return "dock_fixture_grenade_arguments";
+        return dock_throwable_input(pawn, type, guid, verb == "grenade-press");
     }
 
     std::string dock_warehouse_debris(const Seat& seat, U::UWorld* world, std::string_view verb, bool host)
@@ -1418,6 +1448,8 @@ namespace
         }
         if (request.action == 194 && verb.starts_with("flare-"))
             return dock_flare_fixture(seat, pawn, verb, argument, host);
+        if (request.action == 194 && verb.starts_with("grenade-"))
+            return dock_equipped_grenade(seat, pawn, verb, argument, host);
         if (request.action == 194 && (verb == "plank-break" || verb == "plank-read"))
             return dock_warehouse_debris(seat, world, verb, host);
         if (request.action == 194 && verb.starts_with("bottle-"))

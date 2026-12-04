@@ -261,6 +261,79 @@ async def dock_throwable_blast(shared, fixture, identity, kind, *, client=None):
         record(shared, f"a-{prefix}-cue", identity, **proof)
 
 
+async def guest_equipped_grenade(shared, fixture, client, identity, kind):
+    prefix = f"stock-dock-equipped-{kind}"
+    guid = (await witness(shared, f"b-{prefix}-seeded", identity))["guid"]
+    assert (await fixture_reply(fixture, 194, f"grenade-loadout|{kind}|{guid}")).startswith(b"stock-dock-loadout\t")
+    await fixture_reply(fixture, 194, f"grenade-equip|{kind}|{guid}")
+    equipped = f"stock-dock-equip-ready\t{guid}\t".encode("ascii")
+    assert await fixture_reply(fixture, 194, f"grenade-read|{kind}|{guid}",
+                               retry=(b"dock_fixture_waiting_",)) == equipped + b"2"
+    sent, played = [], []
+    action, command = client.gameplay_action, client.bridge.command
+
+    async def observe_throw(verb, operation, target, *args, **kwargs):
+        result = await action(verb, operation, target, *args, **kwargs)
+        if verb == native_flare.RESIDENT and guid in target:
+            sent.append((operation, target, result[native_flare.RESIDENT_RESULT]))
+        return result
+
+    async def observe_cue(verb, *args, **kwargs):
+        reply = await command(verb, *args, **kwargs)
+        if (verb == native_anomaly_effects.RESIDENT_STOCK_EXPLOSION and args[-1].split("|")[1] == kind
+                and reply.get(native_anomaly_effects.STOCK_EXPLOSION_VIEW) == {"map": DOCK, "epoch": identity["visit"]}):
+            played.append(args[-1])
+        return reply
+
+    with patch.object(client, "gameplay_action", observe_throw), patch.object(client.bridge, "command", observe_cue):
+        assert await fixture_reply(fixture, 194, f"grenade-press|{kind}|{guid}") == b"stock-dock-flare-input"
+        await asyncio.sleep(.25)
+        assert await fixture_reply(fixture, 194, f"grenade-release|{kind}|{guid}") == b"stock-dock-flare-input"
+        await wait_for(lambda: sent, f"stock {kind} throw receipt", timeout=7)
+        operation, target, receipt = sent[0]
+        assert (receipt["guid"], receipt["before"], receipt["after"], receipt["status"]) == (guid, 2, 1, "applied"), receipt
+        assert receipt["fuse_ms"] >= 0
+        assert await fixture_reply(fixture, 194, f"grenade-read|{kind}|{guid}") == equipped + b"1"
+        replay = await action(native_flare.RESIDENT, operation, target)
+        assert replay[native_flare.RESIDENT_RESULT] == receipt, replay
+        await wait_for(lambda: played, f"stock {kind} blast cue", timeout=8)
+        await asyncio.sleep(.25)
+        assert len(sent) == len(played) == 1, (sent, played)
+    record(shared, f"a-{prefix}-settled", identity, receipt=receipt, cue=played[0])
+
+
+async def host_equipped_grenade(shared, fixture, engine, worker, identity, pawn, checkpoint, kind):
+    prefix = f"stock-dock-equipped-{kind}"
+    guid = uuid.uuid4().hex.upper()
+    rounds = await fixture_reply(fixture, 194, f"grenade-loadout|{kind}|{guid}|{pawn}",
+                                 retry=(b"dock_fixture_waiting_",))
+    assert rounds == f"stock-dock-loadout\t{guid}\t2\tseeded".encode("ascii"), rounds
+    revision = checkpoint(engine)["revision"]
+    command = engine.bridge.command
+    thrown = []
+
+    async def observe_throw(verb, *args, **kwargs):
+        reply = await command(verb, *args, **kwargs)
+        if verb == native_flare.RESIDENT and args[5].startswith(guid + "|"):
+            thrown.append(reply)
+        return reply
+
+    with patch.object(engine.bridge, "command", observe_throw):
+        record(shared, f"b-{prefix}-seeded", identity, guid=guid)
+        guest = await witness(shared, f"a-{prefix}-settled", identity, timeout=24)
+    host_reply, replay = thrown
+    assert replay == host_reply, thrown
+    assert host_reply["status"] == "accepted" and host_reply["projectile"] == guest["receipt"]["projectile"], host_reply
+    assert host_reply["fuse_ms"] == guest["receipt"]["fuse_ms"] and host_reply["after"] == 1, host_reply
+    inventory = await engine.bridge.capture_guest_inventory(worker.control.generation, identity["visit"], DOCK,
+                                                           identity["character"], pawn)
+    weapon, = [row for row in inventory.splitlines() if guid.encode("ascii") in row]
+    assert b"Ammo_6_4B455DAC4579E0B5AA2B1794FFE3E788=1" in weapon, weapon
+    assert checkpoint(engine)["revision"] == revision
+    record(shared, f"b-{prefix}-settled", identity, verified=True, projectile=host_reply["projectile"],
+           fuse_ms=host_reply["fuse_ms"], checkpoint_unchanged=True)
+
+
 async def read_worker(fixture):
     raw = await fixture_reply(fixture, 194, "sample", retry=(b"dock_fixture_waiting_",))
     row = raw.decode("utf-8").split("\t")
@@ -1976,6 +2049,10 @@ async def guest(shared, fixture, client, identity, role_frame):
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("equipped_guest_grenades") is True:
+        for kind in ("flashbang", "grenadehe"):
+            await run_optional(shared, current, "a", guest_equipped_grenade(shared, fixture, client, current, kind),
+                               name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
     if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
         if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
             await verify_standing_guest(shared, fixture, current, "dock-reload")
@@ -2035,6 +2112,12 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     fight = host_shotgun if shotgun else host_fight
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("equipped_guest_grenades") is True:
+        await stage_exit_approach(fixture, current_pawn)
+        for kind in ("flashbang", "grenadehe"):
+            await run_optional(shared, current, "b", host_equipped_grenade(
+                shared, fixture, engine, worker, current, current_pawn, checkpoint, kind),
+                name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
     if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
         # Stage the party outside the encounter before waiting for reload animations.
         await stage_exit_approach(fixture, current_pawn)
