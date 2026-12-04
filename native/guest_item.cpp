@@ -6570,6 +6570,9 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
     const auto xp = silverfish::stock_board_contract::read_quest_xp(context.save);
     if (!xp) return {{}, "guest_inventory_bootstrap_quest_xp_capture"};
     rows.append(std::format("quest-xp\t1\t{}\t{}\n", xp->balance, xp->earned));
+    const auto timed = silverfish::native_guest_consumable::capture_timed_effects(context.save);
+    if (!timed) return {{}, "guest_inventory_bootstrap_timed_effects_capture"};
+    rows.append("timed-effects\t1\t").append(*timed).push_back('\n');
     auto* base = inventory.item_class->GetMetaClass().Get();
     const auto append = [&](std::size_t store, int index, const void* row) {
         const auto guid = inventory.identity(row);
@@ -6909,12 +6912,21 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
             return "guest_inventory_bootstrap_quest_xp_schema";
         xp = initial;
     }
+    Unreal::FMapProperty* timed{};
+    std::array<std::string_view, 3> timed_record{};
+    if (body.starts_with("timed-effects\t"))
+    {
+        if (!character || !inventory_fields(line(), timed_record) || timed_record[1] != "1" ||
+            !(timed = field<Unreal::FMapProperty>(context.save, STR("PlayerTempEffects"))))
+            return "guest_inventory_bootstrap_timed_effects_schema";
+    }
     constexpr std::size_t character_store = bootstrap_stores.size();
-    const std::array<Unreal::FProperty*, character_store + 1> properties{
-        inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet, character};
-    const auto stores = std::span{properties}.first(character ? properties.size() : character_store);
+    constexpr std::size_t timed_store = character_store + 1;
+    const std::array<Unreal::FProperty*, timed_store + 1> properties{
+        inventory.backpack, inventory.equipment, inventory.armor, inventory.helmet, character, timed};
+    const auto stores = std::span{properties}.first(timed ? properties.size() : character ? timed_store : character_store);
     using Value = std::unique_ptr<void, PropertyDeleter>;
-    std::array<Value, character_store + 1> staged;
+    std::array<Value, timed_store + 1> staged;
     for (std::size_t store = 0; store < stores.size(); ++store)
     {
         auto* property = stores[store];
@@ -6994,13 +7006,15 @@ std::string_view silverfish::native_guest_item::apply_inventory_bootstrap(
     if (saved.Get() != context.save || pawn_ref.Get() != context.pawn) return wrong_owner;
     if (character && !import_bootstrap_character(context.save, character, staged[character_store].get(), character_record[2]))
         return "guest_inventory_bootstrap_character_text";
+    if (timed && !silverfish::native_guest_consumable::stage_timed_effects(context.save, timed_record[2], staged[timed_store].get()))
+        return "guest_inventory_bootstrap_timed_effects_text";
     if (!native_guest_join::ordinary_visit_matches(world, visit.session, visit.visit, visit.map, visit.scope) ||
         saved.Get() != context.save || pawn_ref.Get() != context.pawn || object(context.controller, STR("Pawn")) != context.pawn ||
         object(context.pawn, STR("Save")) != context.save || object(context.instance, STR("SaveSlot_Ref")) != context.save)
         return wrong_owner;
     if (!seed_inventory()) return "guest_inventory_bootstrap_local_inventory_changed";
 
-    std::array<Value, character_store + 1> previous;
+    std::array<Value, timed_store + 1> previous;
     for (std::size_t store = 0; store < stores.size(); ++store)
     {
         auto* property = stores[store];

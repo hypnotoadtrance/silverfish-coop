@@ -3674,7 +3674,7 @@ namespace
         Unreal::FMapProperty* flags{};
         ResidentUseValue initial_flags;
         ResidentUseValue initial_timed_effects;
-        Unreal::FWeakObjectPtr packet_actor;
+        Unreal::FWeakObjectPtr packet_actor, personal_effect_actor;
         int packet_raw_count{};
         bool packet{};
         bool mail{};
@@ -4110,6 +4110,9 @@ namespace
                 running->applied = true;
                 return;
             }
+            if (!running->packet && !running->mail && !iteration.OriginalFunctionCallPrevented() &&
+                resident_use_actor(*running, context, function))
+                running->personal_effect_actor = context;
             if (running->call == call && running->frame == frame && running->trigger == function &&
                 running->manager.Get() == context) ++running->depth;
             return;
@@ -4242,6 +4245,7 @@ namespace
         {
             running->applied = true;
             if (running->packet) running->packet_actor = context;
+            else running->personal_effect_actor = Unreal::FWeakObjectPtr{};
             return;
         }
         if (running->call != call || running->frame != frame ||
@@ -4308,8 +4312,9 @@ namespace
         if (!remaining || remaining->pack_size != consumed.pack_size - (expected == 0 ? 1 : 0) ||
             remaining->ammo != expected_ammo) return;
 
-        auto* timed = consumed.initial_timed_effects.get_deleter().property;
-        if (!timed->Identical(consumed.initial_timed_effects.get(), timed->ContainerPtrToValuePtr<void>(save))) return;
+        const auto effects = silverfish::native_guest_consumable::observed_timed_effects(save,
+            consumed.initial_timed_effects.get());
+        if (!effects) return;
         std::string reason;
         const auto flags = personal_flag_deltas(consumed.flags,
             static_cast<Unreal::FScriptMap*>(consumed.initial_flags.get()),
@@ -4327,6 +4332,8 @@ namespace
         auto payload = std::format("{}|{}|{}|{:.17g},{:.17g},{:.17g},{:.17g},{},{},{}",
             std::string_view(guid.data(), guid.size()), consumed.path, consumed.count, deltas[0], deltas[1], deltas[2], deltas[3],
             (*flags)[0], (*flags)[1], (*flags)[2]);
+        if (!effects->empty()) payload.append("|").append(*effects);
+        if (payload.size() > silverfish::native_guest_consumable::max_personal_use_body) return;
         resident_use.pending.push_back({++resident_use_sequence, std::move(payload)});
         resident_use.latest_vitals_use = resident_use_sequence;
     }
@@ -5565,6 +5572,13 @@ namespace
 }
 
 #include "transport_matrix.inc"
+
+bool silverfish::native_transport::resident_consumable_damage(RC::Unreal::UObject* pawn, RC::Unreal::UObject* source)
+{
+    const auto& attempt = resident_use.attempt;
+    return Unreal::IsInGameThreadRaw() && attempt && source && attempt->personal_effect_actor.Get() == source &&
+        resident_use.pawn.Get() == pawn && current_resident_use() && resident_use_actor(*attempt, source, attempt->effects);
+}
 
 std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::native_transport::observe_resident_personal_use(
     const session_observation::Snapshot& snapshot, Unreal::UObject* save, Unreal::UObject* screen)

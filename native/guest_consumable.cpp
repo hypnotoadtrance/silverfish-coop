@@ -7,6 +7,7 @@
 #include "guest_sickness.hpp"
 #include "host_resume.hpp"
 #include "loot_escrow.hpp"
+#include "native_death.hpp"
 #include "stock_quest_journal.hpp"
 #include "weather_reflection.hpp"
 
@@ -17,10 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <memory>
 #include <optional>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -259,7 +262,7 @@ namespace
         auto* defaults = class_defaults(type);
         auto* timed = field<Unreal::FMapProperty>(defaults, STR("TempEffects/Hours"));
         auto* infection = field<Unreal::FIntProperty>(defaults, STR("Infection"));
-        if (!timed || !infection || timed->ContainerPtrToValuePtr<Unreal::FScriptMap>(defaults)->Num() != 0)
+        if (!timed || !infection || (!resident && timed->ContainerPtrToValuePtr<Unreal::FScriptMap>(defaults)->Num() != 0))
             return nullptr;
         const auto dose = infection->GetPropertyValueInContainer(defaults);
         if (dose < -120 || dose > 120) return nullptr;
@@ -742,6 +745,161 @@ namespace
         return name;
     }
 
+    constexpr auto timed_effects_field = STR("PlayerTempEffects");
+    constexpr auto timespan_path = STR("/Script/CoreUObject.Timespan");
+    constexpr std::size_t max_timed_effect_changes = 12;
+    constexpr std::size_t max_timed_effect_name = 256;
+    bool valid_effect_name(std::string_view name)
+    {
+        return !name.empty() && name.size() <= max_timed_effect_name &&
+            std::ranges::all_of(name, [](unsigned char byte) { return byte >= 32 && byte != 127; });
+    }
+    constexpr std::int64_t remove_timed_effect = -1;
+
+    struct TimedEffect
+    {
+        Unreal::FName name;
+        std::int64_t expires;
+    };
+
+    std::optional<std::int64_t> stock_time(Unreal::UObject* save)
+    {
+        auto* time = field<Unreal::FStructProperty>(save, STR("GameTime"));
+        auto* timespan = find<Unreal::UScriptStruct>(timespan_path);
+        if (!time || !timespan || time->GetStruct().Get() != timespan ||
+            time->GetSize() != sizeof(std::int64_t)) return {};
+        std::int64_t ticks{};
+        std::memcpy(&ticks, time->ContainerPtrToValuePtr<void>(save), sizeof(ticks));
+        return ticks >= 0 ? std::optional{ticks} : std::nullopt;
+    }
+
+    struct TimedEffects
+    {
+        Unreal::FMapProperty* map{};
+        Unreal::FNameProperty* key{};
+        Unreal::FStructProperty* expiry{};
+        Unreal::FScriptMapLayout layout{};
+
+        bool bind(Unreal::UObject* save)
+        {
+            map = field<Unreal::FMapProperty>(save, timed_effects_field);
+            key = map ? Unreal::CastField<Unreal::FNameProperty>(map->GetKeyProp()) : nullptr;
+            expiry = map ? Unreal::CastField<Unreal::FStructProperty>(map->GetValueProp()) : nullptr;
+            auto* span = find<Unreal::UScriptStruct>(timespan_path);
+            if (!key || !expiry || !span || expiry->GetStruct().Get() != span ||
+                key->GetArrayDim() != 1 || expiry->GetArrayDim() != 1 || key->GetOffset_Internal() ||
+                key->GetSize() != sizeof(Unreal::FName) || expiry->GetSize() != sizeof(std::int64_t) ||
+                !key->HasAnyPropertyFlags(Unreal::CPF_HasGetValueTypeHash)) return false;
+            layout = Unreal::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+                expiry->GetSize(), expiry->GetMinAlignment());
+            return expiry->GetOffset_Internal() == layout.ValueOffset;
+        }
+
+        Unreal::FScriptMap* data(Unreal::UObject* save) const
+        {
+            return map->ContainerPtrToValuePtr<Unreal::FScriptMap>(save);
+        }
+
+        auto hash() const { return [this](const void* value) { return key->GetValueTypeHash(value); }; }
+        auto same_key() const { return [this](const void* a, const void* b) { return key->Identical(a, b); }; }
+
+        std::optional<std::vector<TimedEffect>> read(const Unreal::FScriptMap* entries) const
+        {
+            const int count = entries->Num(), extent = entries->GetMaxIndex();
+            if (count < 0 || count > extent || extent > max_inventory) return {};
+            std::vector<TimedEffect> result;
+            result.reserve(count);
+            for (int index = 0; index < extent; ++index)
+            {
+                if (!entries->IsValidIndex(index)) continue;
+                const auto* row = entries->GetData(index, layout);
+                if (!row) return {};
+                std::int64_t ticks{};
+                std::memcpy(&ticks, expiry->ContainerPtrToValuePtr<void>(row), sizeof(ticks));
+                const auto name = key->GetPropertyValue(row);
+                if (name.IsNone() || std::ranges::find(result, name, &TimedEffect::name) != result.end()) return {};
+                result.push_back({name, ticks});
+            }
+            return std::ssize(result) == count ? std::optional{std::move(result)} : std::nullopt;
+        }
+
+        bool write(Unreal::FScriptMap* rows, TimedEffect change, std::int64_t now) const
+        {
+            if (change.expires < now)
+            {
+                const auto index = rows->FindPairIndex(&change.name, layout, hash(), same_key());
+                if (index != Unreal::INDEX_NONE) rows->RemoveAt(index, layout);
+                return !rows->FindValue(&change.name, layout, hash(), same_key());
+            }
+            auto* target = rows->FindOrAdd(&change.name, layout, hash(), same_key(), [&](void* new_key, void* new_value) {
+                key->InitializeValue(new_key);
+                key->SetPropertyValue(new_key, change.name);
+                expiry->InitializeValue(new_value);
+            });
+            if (!target) return false;
+            std::memcpy(target, &change.expires, sizeof(change.expires));
+            auto* value = rows->FindValue(&change.name, layout, hash(), same_key());
+            return value && std::memcmp(value, &change.expires, sizeof(change.expires)) == 0;
+        }
+    };
+
+    std::string encoded_effect_name(Unreal::FName name)
+    {
+        const auto text = RC::to_utf8_string(name.ToString());
+        if (!valid_effect_name(text)) return {};
+        constexpr std::string_view hex = "0123456789ABCDEF";
+        std::string result;
+        result.reserve(text.size() * 2);
+        for (const unsigned char byte : text)
+        {
+            result.push_back(hex[byte >> 4]);
+            result.push_back(hex[byte & 15u]);
+        }
+        return result;
+    }
+
+    std::optional<std::string> encode_timed_effects(std::span<const TimedEffect> changes)
+    {
+        std::vector<std::string> rows;
+        rows.reserve(changes.size());
+        for (const auto& effect : changes)
+        {
+            const auto name = encoded_effect_name(effect.name);
+            if (name.empty() || effect.expires < remove_timed_effect) return {};
+            rows.push_back(std::format("{}:{}", name, effect.expires));
+        }
+        std::ranges::sort(rows);
+        std::string result;
+        for (const auto& row : rows)
+        {
+            if (!result.empty()) result.push_back(';');
+            result += row;
+        }
+        return result;
+    }
+
+    std::optional<std::string> timed_effect_changes(Unreal::UObject* save, const void* before)
+    {
+        TimedEffects effects;
+        if (!before || !live(save) || !effects.bind(save)) return {};
+        const auto* current = effects.data(save);
+        if (effects.map->Identical(before, current)) return std::string{};
+        const auto original = effects.read(static_cast<const Unreal::FScriptMap*>(before));
+        const auto latest = effects.read(current);
+        if (!original || !latest) return {};
+        std::vector<TimedEffect> changed;
+        for (const auto& effect : *latest)
+        {
+            const auto row = std::ranges::find(*original, effect.name, &TimedEffect::name);
+            if (row == original->end() || row->expires != effect.expires) changed.push_back(effect);
+        }
+        for (const auto& effect : *original)
+            if (std::ranges::find(*latest, effect.name, &TimedEffect::name) == latest->end())
+                changed.push_back({effect.name, remove_timed_effect});
+        if (changed.size() > max_timed_effect_changes) return {};
+        return encode_timed_effects(changed);
+    }
+
     struct PersonalOutcome
     {
         std::string_view status;
@@ -756,12 +914,13 @@ namespace
         std::int64_t count{};
         Vitals delta;
         std::int64_t fatigue{}, intox{}, sickness{};
+        std::vector<TimedEffect> timed;
     };
 
     PersonalOutcome apply_personal_use(const Scope& scope, const Guid& guid, const PersonalUse& use, bool resident)
     {
         const auto refuse = [](std::string_view reason) { return PersonalOutcome{reason}; };
-        const auto& [path, observed_count, delta, fatigue_change, intox_change, sickness_change] = use;
+        const auto& [path, observed_count, delta, fatigue_change, intox_change, sickness_change, timed_changes] = use;
         if (!path.starts_with('/') || !path.ends_with("_C") || path.size() > 512 ||
             observed_count < 1 || observed_count > INT32_MAX || !delta.finite() ||
             fatigue_change < -100 || fatigue_change > 100 || intox_change < -100 || intox_change > 100)
@@ -789,7 +948,7 @@ namespace
         if (!health.bind(scope, false).empty() || health.max_health > max_resource ||
             health.before.stim > max_resource || std::abs(delta.food) > 200.0 ||
             std::abs(delta.health) > health.max_health || std::abs(delta.regen) > health.max_health ||
-            std::abs(delta.stim) > max_resource || health.before.health + delta.health <= 0.0)
+            std::abs(delta.stim) > max_resource || (!resident && health.before.health + delta.health <= 0.0))
             return refuse("vitals");
 
         // The host may advance its own simulation before the receipt arrives.
@@ -800,6 +959,16 @@ namespace
             std::clamp(health.before.food + delta.food, 0.0, 200.0),
             std::clamp(health.before.stim + delta.stim, 0.0, max_resource),
         };
+        const bool harmful = resident && delta.health < 0.;
+        const bool fatal = harmful && after.health <= 0.;
+        auto* delay = harmful && !fatal ? field<Unreal::FDoubleProperty>(scope.pawn, STR("Regen_Delay")) : nullptr;
+        auto* maximum_delay = harmful && !fatal ? field<Unreal::FDoubleProperty>(scope.pawn, STR("Max_RegenDelay")) : nullptr;
+        const double delay_expected = maximum_delay ? maximum_delay->GetPropertyValueInContainer(scope.pawn) : 0.;
+        if (fatal && !silverfish::native_death::resident_passive_fatal(scope.world, scope.pawn, scope.guest, false))
+            return refuse("timed_effect_fatal_owner");
+        if (harmful && !fatal && (!delay || !maximum_delay || !std::isfinite(delay_expected) || delay_expected < 0.))
+            return refuse("timed_effect_damage_schema");
+
         auto* bag = inventory.backpack;
         auto* rows = inventory.bag_data(scope.guest);
         auto* stock_rows = inventory.bag_data(scope.stock);
@@ -838,6 +1007,26 @@ namespace
         const auto guest_flags_after = copy_value(flags, guest_flags);
         if (!before_rows || !next_rows || !stock_before || !guest_flags_before || !stock_flags_before || !guest_flags_after)
             return refuse("snapshot");
+        TimedEffects effects;
+        Value guest_effects_before, guest_effects_after, stock_effects_before;
+        Unreal::FScriptMap *guest_effects{}, *stock_effects{};
+        if (!timed_changes.empty())
+        {
+            const auto now = stock_time(scope.stock);
+            if (!now || !effects.bind(scope.guest) || !effects.read(effects.data(scope.guest)) ||
+                scope.guest->GetClassPrivate() != scope.stock->GetClassPrivate())
+                return refuse("timed_effect_schema");
+            guest_effects = effects.data(scope.guest);
+            stock_effects = effects.data(scope.stock);
+            guest_effects_before = copy_value(effects.map, guest_effects);
+            guest_effects_after = copy_value(effects.map, guest_effects);
+            stock_effects_before = copy_value(effects.map, stock_effects);
+            if (!guest_effects_before || !guest_effects_after || !stock_effects_before)
+                return refuse("timed_effect_snapshot");
+            for (const auto& effect : timed_changes)
+                if (!effects.write(static_cast<Unreal::FScriptMap*>(guest_effects_after.get()), effect, *now))
+                    return refuse("timed_effect_preparation");
+        }
         auto* prepared_flags = static_cast<Unreal::FScriptMap*>(guest_flags_after.get());
         if ((fatigue_change && !personal.write(prepared_flags, fatigue_flag(), fatigue_after)) ||
             (intox_change && !personal.write(prepared_flags, intox_after)) ||
@@ -846,12 +1035,14 @@ namespace
             return scope.current() && health.read(scope.stock) == stock_vitals &&
                 health.maximum->GetPropertyValueInContainer(scope.pawn) == health.max_health &&
                 bag->Identical(stock_rows, stock_before.get()) &&
-                flags->Identical(stock_flags, stock_flags_before.get());
+                flags->Identical(stock_flags, stock_flags_before.get()) &&
+                (!stock_effects || effects.map->Identical(stock_effects, stock_effects_before.get()));
         };
         const auto verified = [&](const Vitals& expected, const void* expected_rows,
-                                  const void* expected_flags, int expected_intox) {
+                                  const void* expected_flags, const void* expected_effects, int expected_intox) {
             return protected_unchanged() && health.read(scope.guest) == expected && bag->Identical(rows, expected_rows) &&
                 flags->Identical(guest_flags, expected_flags) &&
+                (!guest_effects || effects.map->Identical(guest_effects, expected_effects)) &&
                 pawn_intox->GetPropertyValueInContainer(scope.pawn) == expected_intox;
         };
 
@@ -875,7 +1066,7 @@ namespace
             inventory.row.set_remaining(item, remaining, unit_weight, unit_value);
             const bool stock_math = silverfish::loot_escrow::stock_stack_matches(
                 scope.pawn, row_property, original.GetRawPtr(inventory.selected), item, -1);
-            if (!verified(health.before, before_rows.get(), guest_flags_before.get(), pawn_before))
+            if (!verified(health.before, before_rows.get(), guest_flags_before.get(), guest_effects_before.get(), pawn_before))
                 return {"mutation_unverified_guest_personal_consumable_stack_calculation"};
             if (!stock_math) return refuse("stock_stack_calculation");
         }
@@ -884,7 +1075,8 @@ namespace
         bag->CopyCompleteValue(rows, next_rows.get());
         if (fatigue_change || intox_change || sickness_change) flags->CopyCompleteValue(guest_flags, prepared_flags);
         if (intox_change) pawn_intox->SetPropertyValueInContainer(scope.pawn, pawn_after);
-        if (!verified(after, next_rows.get(), prepared_flags, pawn_after))
+        if (guest_effects) effects.map->CopyCompleteValue(guest_effects, guest_effects_after.get());
+        if (!verified(after, next_rows.get(), prepared_flags, guest_effects_after.get(), pawn_after))
         {
             if (protected_unchanged())
             {
@@ -892,12 +1084,16 @@ namespace
                 bag->CopyCompleteValue(rows, before_rows.get());
                 flags->CopyCompleteValue(guest_flags, guest_flags_before.get());
                 pawn_intox->SetPropertyValueInContainer(scope.pawn, pawn_before);
-                if (verified(health.before, before_rows.get(), guest_flags_before.get(), pawn_before))
+                if (guest_effects) effects.map->CopyCompleteValue(guest_effects, guest_effects_before.get());
+                if (verified(health.before, before_rows.get(), guest_flags_before.get(), guest_effects_before.get(), pawn_before))
                     return refuse("commit_rolled_back");
             }
             return {"mutation_unverified_guest_personal_consumable_commit"};
         }
 
+        if (fatal && !silverfish::native_death::resident_passive_fatal(scope.world, scope.pawn, scope.guest, true))
+            return {"mutation_unverified_guest_personal_consumable_fatal"};
+        if (delay) delay->SetPropertyValueInContainer(scope.pawn, delay_expected);
         return {"used", inventory.units, remaining, after, fatigue_after, intox_after, sickness_after};
     }
 
@@ -969,9 +1165,53 @@ namespace
         return result.ec == std::errc{} && result.ptr == end;
     }
 
+    bool parse_timed_effects(std::string_view text, std::vector<TimedEffect>& effects, std::size_t limit)
+    {
+        if (text.empty()) return false;
+        while (!text.empty())
+        {
+            if (effects.size() == limit) return false;
+            const auto end = text.find(';');
+            std::array<std::string_view, 2> fields;
+            if (!split_exact(text.substr(0, end), ':', fields) || fields[0].size() % 2 ||
+                fields[0].size() > max_timed_effect_name * 2) return false;
+            std::string decoded;
+            decoded.reserve(fields[0].size() / 2);
+            for (std::size_t index = 0; index < fields[0].size(); index += 2)
+            {
+                unsigned value{};
+                if (!std::ranges::all_of(fields[0].substr(index, 2), [](char input) {
+                        return (input >= '0' && input <= '9') || (input >= 'A' && input <= 'F');
+                    })) return false;
+                const auto* begin = fields[0].data() + index;
+                const auto [last, status] = std::from_chars(begin, begin + 2, value, 16);
+                if (status != std::errc{} || last != begin + 2) return false;
+                decoded.push_back(static_cast<char>(value));
+            }
+            TimedEffect effect{};
+            if (!valid_effect_name(decoded) ||
+                !parse_number(fields[1], effect.expires) || effect.expires < remove_timed_effect) return false;
+            const auto wide = RC::to_wstring(decoded);
+            if (RC::to_utf8_string(wide) != decoded) return false;
+            effect.name = Unreal::FName{wide.c_str(), Unreal::FNAME_Add};
+            if (effect.name.IsNone() || std::ranges::find(effects, effect.name, &TimedEffect::name) != effects.end())
+                return false;
+            effects.push_back(effect);
+            if (end == text.npos) return true;
+            text.remove_prefix(end + 1);
+        }
+        return false;
+    }
+
     bool parse_personal_use(std::string_view body, Guid& guid, PersonalUse& use)
     {
-        if (body.empty() || body.size() > 768) return false;
+        if (body.empty() || body.size() > silverfish::native_guest_consumable::max_personal_use_body) return false;
+        const auto extension = body.find_last_of('|');
+        if (extension != body.npos && std::ranges::count(body, '|') == 4)
+        {
+            if (!parse_timed_effects(body.substr(extension + 1), use.timed, max_timed_effect_changes)) return false;
+            body = body.substr(0, extension);
+        }
         std::array<std::string_view, 4> fields;
         std::array<std::string_view, 7> deltas;
         if (!split_exact(body, '|', fields) || !parse_guid(fields[0], guid) ||
@@ -2260,6 +2500,54 @@ namespace
         return 19;
     }
 
+}
+
+std::optional<std::string> silverfish::native_guest_consumable::observed_timed_effects(
+    Unreal::UObject* save, const void* before)
+{
+    return timed_effect_changes(save, before);
+}
+
+std::optional<std::string> silverfish::native_guest_consumable::capture_timed_effects(Unreal::UObject* save)
+{
+    TimedEffects effects;
+    if (!live(save) || !effects.bind(save)) return {};
+    const auto current = effects.read(effects.data(save));
+    if (!current) return {};
+    if (current->empty()) return std::string{"-"};
+    if (std::ranges::any_of(*current, [](const auto& effect) { return effect.expires < 0; })) return {};
+    return encode_timed_effects(*current);
+}
+
+bool silverfish::native_guest_consumable::stage_timed_effects(
+    Unreal::UObject* save, std::string_view snapshot, void* destination)
+{
+    TimedEffects effects;
+    if (!destination || !live(save) || !effects.bind(save)) return false;
+    auto* map = static_cast<Unreal::FScriptMap*>(destination);
+    if (map->Num()) return false;
+    if (snapshot == "-") return true;
+    std::vector<TimedEffect> values;
+    if (!parse_timed_effects(snapshot, values, max_inventory)) return false;
+    for (const auto& effect : values)
+        if (effect.expires < 0 || !effects.write(map, effect, 0)) return false;
+    return static_cast<std::size_t>(map->Num()) == values.size();
+}
+
+void silverfish::native_guest_consumable::expire_detached_timed_effects(
+    Unreal::UObject* guest, Unreal::UObject* host)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(guest) || !live(host) ||
+        guest == host || guest->GetClassPrivate() != host->GetClassPrivate()) return;
+    TimedEffects effects;
+    if (!effects.bind(guest)) return;
+    auto* data = effects.data(guest);
+    if (!data->Num()) return;
+    const auto now = stock_time(host);
+    const auto current = effects.read(data);
+    if (!now || !current) return;
+    for (const auto& effect : *current)
+        if (effect.expires < *now) effects.write(data, effect, *now);
 }
 
 bool silverfish::native_guest_consumable::qualifies_personal_consumable(Unreal::UClass* type)

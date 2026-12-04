@@ -1,4 +1,5 @@
 #include "host_guest_save.hpp"
+#include "guest_consumable.hpp"
 #include "stock_guest_profile.hpp"
 #include "host_resume.hpp"
 #include "stock_board_contract.hpp"
@@ -388,6 +389,7 @@ guest::BindResult guest::bind(const session::HostRoster& roster, U::UObject* sto
     prior->bound = true;
     prior->downed = downed;
     if (!request.generation.empty()) campaign->generation_owners.try_emplace(std::string{request.generation}, character);
+    silverfish::native_guest_consumable::expire_detached_timed_effects(detached, stock);
     prior->disguise_pending = !silverfish::stock_reputation::refresh_disguise(roster.world, pawn, detached, stock);
     return {detached, {}, rebound, !prior->loaded_slot.empty(), summary->backpack, summary->equipment, true};
 }
@@ -479,6 +481,7 @@ save::TitleResult guest::capture(const session::HostRoster& roster, U::UObject* 
     if (campaign->generation_owners.contains(generation))
         return refused("The co-op guest save generation already exists");
 
+    silverfish::native_guest_consumable::expire_detached_timed_effects(detached, stock);
     const auto result = save::capture_detached_guest_generation(roster.world, roster.controller, roster.pawn, stock,
         detached, scope, generation);
     if (result.wrote) campaign->generation_owners.try_emplace(std::string{generation}, entry->character);
@@ -535,7 +538,7 @@ std::vector<guest::LiveGuest> guest::live_guests(const session::HostRoster& rost
     return result;
 }
 
-void guest::refresh_disguises(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,
+void guest::refresh_personal_effects(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,
                               bool approval_changed)
 {
     auto* instance = exact_host(roster, stock, scope);
@@ -544,7 +547,9 @@ void guest::refresh_disguises(const session::HostRoster& roster, U::UObject* sto
     {
         if (!entry.bound) continue;
         if (approval_changed) entry.disguise_pending = true;
-        if (!entry.disguise_pending || !binding_live(entry, roster)) continue;
+        if (!binding_live(entry, roster)) continue;
+        silverfish::native_guest_consumable::expire_detached_timed_effects(entry.detached.Get(), stock);
+        if (!entry.disguise_pending) continue;
         entry.disguise_pending = !silverfish::stock_reputation::refresh_disguise(
             roster.world, entry.pawn.Get(), entry.detached.Get(), stock);
     }

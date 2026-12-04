@@ -64,7 +64,7 @@ namespace silverfish::native_host_guest_save
     // The views belong to this synchronous game-thread census.
     std::vector<LiveGuest> live_guests(const session_observation::HostRoster& roster,
         RC::Unreal::UObject* stock, std::string_view scope);
-    void refresh_disguises(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock,
+    void refresh_personal_effects(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock,
         std::string_view scope, bool approval_changed);
     std::string status_rows(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock, std::string_view scope);
     native_save_scope::TitleResult close_scope(const native_title_entry::Input& title, std::string_view scope);

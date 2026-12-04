@@ -349,6 +349,17 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     consumable.parse_body(body)
 
+    def test_native_consumable_receipts_allow_exact_timed_passive_expiry_changes(self):
+        hunger = "Hunger".encode().hex().upper()
+        cold = "Cold".encode().hex().upper()
+        self.assertEqual(consumable.parse_body(f"{MEAL}|{hunger}:1764000000000;{cold}:-1"),
+                         consumable.parse_body(MEAL))
+        for effects in ("", f"{hunger}:-2", f"{hunger}:9223372036854775808", f"{hunger}:+1",
+                        f"{hunger}:1;{hunger.lower()}:2", f"{hunger}:1;{hunger}:2",
+                        f"{hunger}:1;", "00:1", "FF:1", "4E6F6E65:1"):
+            with self.subTest(effects=effects), self.assertRaises(ValueError):
+                consumable.parse_body(f"{MEAL}|{effects}")
+
     def test_container_report_rejects_duplicate_rows_and_unbounded_typed_text(self):
         self.assertEqual(consumable.parse_container(KIT), (FIRST, KIT_CLASS, 0, (SECOND,)))
         fresh = KIT.replace(",9,63,", ",-,0,")

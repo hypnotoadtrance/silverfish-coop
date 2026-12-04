@@ -23,6 +23,7 @@ namespace silverfish::native_transport
     };
 
     // Only call on the game thread. The record stays queued until consumed.
+    bool resident_consumable_damage(RC::Unreal::UObject* pawn, RC::Unreal::UObject* source);
     std::optional<ResidentPersonalUse> observe_resident_personal_use(const session_observation::Snapshot& snapshot,
         RC::Unreal::UObject* save, RC::Unreal::UObject* inventory_screen);
     void consume_resident_personal_use(std::uint64_t sequence);

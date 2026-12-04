@@ -19,7 +19,7 @@ LOCAL_COMMANDS = (ACTION, RECOVER)
 INPUT = ACTION.encode("ascii") + b"\t"
 REPLY = ACTION + "-reply"
 RESULT = "native_resident_personal_consumable"
-MAX_BODY = 512
+MAX_BODY = 8192
 MAX_CONTAINER_BODY = 31_600
 _CONTAINER_PREFIXES = ("kit|", "mail|")
 _RECEIPTS_PER_VISIT = 64
@@ -27,6 +27,8 @@ _STATUS_SEQUENCE = re.compile(r"0|[1-9][0-9]{0,15}")
 _REFUSAL = re.compile(r"(?:native_personal_consumable_|mutation_unverified_)[a-z0-9_]{1,96}")
 _QUANTITY = re.compile(r"-1|0|[1-9][0-9]{0,9}")
 _HEX_ROW = re.compile(r"(?:[0-9A-F]{2}){1,1800}")
+_EFFECT_NAME = re.compile(r"(?:[0-9A-F]{2}){1,256}")
+_EFFECT_TICKS = re.compile(r"-1|0|[1-9][0-9]{0,18}")
 
 
 class ConsumableInput(native_inventory_layout.PersonalInput):
@@ -96,10 +98,30 @@ def parse_container(body: str) -> tuple[str, str, int, tuple[str, ...]]:
     return source, item_class, before, tuple(merged)
 
 
+def _timed_effects(text: str) -> None:
+    effects = text.split(";")
+    if not 1 <= len(effects) <= 12:
+        raise ValueError("Invalid timed effect count")
+    names = set()
+    for effect in effects:
+        encoded, _, raw_expiry = effect.partition(":")
+        if not _EFFECT_NAME.fullmatch(encoded) or not _EFFECT_TICKS.fullmatch(raw_expiry) or int(raw_expiry) >= 2**63:
+            raise ValueError("Invalid timed effect change")
+        raw_name = bytes.fromhex(encoded)
+        name = raw_name.decode("utf-8").lower()
+        if name == "none" or name in names or any(byte < 32 or byte == 127 for byte in raw_name):
+            raise ValueError("Invalid timed effect name")
+        names.add(name)
+
+
 def parse_body(body: str) -> tuple[str, str, int]:
     if not isinstance(body, str) or not 0 < len(body) <= MAX_BODY or not body.isascii():
         raise ValueError("Invalid resident personal consumable")
-    guid, item_class, quantity, effects = body.split("|")
+    guid, item_class, quantity, effects, *timed = body.split("|")
+    if timed:
+        if len(timed) != 1:
+            raise ValueError("Invalid timed effects payload")
+        _timed_effects(timed[0])
     before = native_guest_consumable._personal_identity(guid, item_class, quantity, allow_stock=True)
     values = effects.split(",")
     if len(values) != len(native_guest_consumable.PERSONAL_VITALS):

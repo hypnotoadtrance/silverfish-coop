@@ -2404,7 +2404,7 @@ namespace
                 }
                 row.push_back('\n');
             }
-            silverfish::native_host_guest_save::refresh_disguises(roster, save, scope,
+            silverfish::native_host_guest_save::refresh_personal_effects(roster, save, scope,
                 !row.empty() && row != publication.row);
             publication.row = std::move(row);
         }
@@ -7005,7 +7005,9 @@ namespace
         std::string outcome = passive ? "native_passive_tick_owner" :
             is_meal ? "guest_cooked_meal_refused_scope" :
             recovering ? "native_personal_consumable_reply_unavailable" : "native_personal_consumable_scope";
-        if (world && sequence && fields[2].size() <= 512 && body.size() <= (container ? resident_container_body_limit : 768) &&
+        const auto body_limit = container ? resident_container_body_limit :
+            passive || is_meal || mail ? std::size_t{768} : consumables::max_personal_use_body;
+        if (world && sequence && fields[2].size() <= 512 && body.size() <= body_limit &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
             const auto observed = host::observe_ordinary(world, std::nullopt);
