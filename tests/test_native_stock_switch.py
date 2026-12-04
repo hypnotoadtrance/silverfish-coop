@@ -4,9 +4,75 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import gameplay_snapshot, native_stock_door as doors, native_stock_switch as switches, runtime, service
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
+from tools.silverfish.travel import OBSERVATORY
 
 
 class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_late_guest_gets_broken_streamed_light_after_host_leaves_the_room(self):
+        host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
+                            "build", None, "127.0.0.1", 0, False, None,
+                            native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+        host.roles = lambda: {"host": "host", "guest": "late-scout"}
+        area, save, epoch = OBSERVATORY, "b" * 32, host.zone_epoch
+        room = "/CommunityMaps/LoadedHarbor.Harbor:PersistentLevel."
+        lamp = f"Red-Lamp_C {room}Red-Lamp_C_1"
+        alarm = f"AlarmLight_BP_C {room}AlarmLight_BP_C_2"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        base = {"state": "hosting", "map": area, "save_scope": save, runtime.NATIVE_RESIDENT_HOST_STATUS: True}
+
+        def observed(actor, version, *, condition="intact", powered=False):
+            return switches.parse([switches.TAG, area, actor, str(int(powered)), "0", "0", "0", "-", "-",
+                                   condition, f"v={version}"], "hosting", area)
+
+        broken = observed(lamp, 5, condition="broken")
+        sounding = observed(alarm, 6, powered=True)
+        host.observe_host_frame(dict(base, sequence=6, **{switches.KEY: {lamp: broken, alarm: sounding}}))
+        host.observe_host_frame(dict(base, sequence=7, **{switches.CENSUS: 7}))
+        frame = host.snapshot_for_guest("late-guest", "guest")["gameplay"][switches.KEY]
+        self.assertEqual(frame, {"map": area, "epoch": epoch, "sequence": 7, "switches": {lamp: broken}})
+
+        visit = host.control.generation, epoch, area, pawn
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 10,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        receipt = {"state": "connected", "map": area, "sequence": 10, doors.LOCAL_SCOPE: pawn}
+        command = AsyncMock(side_effect=[{**receipt, switches.KEY: {}}, {**receipt, switches.KEY: {lamp: broken}}])
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: visit,
+                                 bridge=SimpleNamespace(command=command))
+        guest_view = switches.GuestView()
+        client.last_game = await guest_view.project_resident(client, frame)
+        self.assertNotIn(lamp, client.last_game[switches.KEY])
+        client.last_game = await guest_view.project_resident(client, frame)
+        self.assertEqual(client.last_game[switches.KEY], {lamp: broken})
+        await guest_view.project_resident(client, frame)
+        self.assertEqual(command.await_count, 2)
+        self.assertTrue(all(call.args[-1] == f"{lamp}|0|broken|5" for call in command.await_args_list))
+
+        repaired = observed(lamp, 8)
+        host.observe_host_frame(dict(base, sequence=8, **{switches.KEY: {lamp: repaired}, switches.CENSUS: 7}))
+        self.assertEqual(host.public_gameplay()[switches.KEY]["switches"], {lamp: repaired})
+        host.observe_host_frame(dict(base, sequence=9, **{switches.CENSUS: 9}))
+        self.assertEqual(host.public_gameplay()[switches.KEY]["switches"], {})
+        host.observe_host_frame(dict(base, sequence=10, **{switches.KEY: {lamp: observed(lamp, 10, condition="removed")}}))
+        host.zone_epoch = "f" * 32
+        host.observe_host_frame(dict(base, sequence=11, **{switches.CENSUS: 11}))
+        self.assertEqual(host.public_gameplay()[switches.KEY]["switches"], {})
+
+    def test_power_history_reserves_snapshot_space_for_live_devices(self):
+        view = switches.HostView()
+        epoch = "a" * 32
+        base = {"state": "hosting", "map": OBSERVATORY}
+        template = "Light_BP_C /CommunityMaps/Shop.Shop:PersistentLevel.Light_BP_C_{}"
+        first, second, third = (template.format(index) for index in range(1, 4))
+        lights = {first: {"lamp": "broken", switches.OBSERVED: 1},
+                  second: {"lamp": "broken", switches.OBSERVED: 2},
+                  third: {"lamp": "removed", switches.OBSERVED: 3}}
+        live = {VALVE: {"powered": True}}
+        with patch.object(switches, "_MAX_POWER_ROWS", 2):
+            for actor, state in lights.items():
+                view.observe({**base, switches.KEY: {actor: state}}, epoch)
+            self.assertEqual(view.frame(base, epoch)["switches"], {third: lights[third], second: lights[second]})
+            self.assertEqual(view.frame({**base, switches.KEY: live}, epoch)["switches"], {**live, third: lights[third]})
+
     async def test_late_latch_interaction_updates_the_exact_linked_door_before_the_census(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
         prefix = area + ".CrossRoads_P:PersistentLevel."

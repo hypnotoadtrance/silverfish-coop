@@ -507,6 +507,7 @@ class Host:
         self.native_requests = NativeRequestQueue(self.native_request_peers)
         self.native_request_ready = asyncio.Event()
         self.stock_doors = native_stock_door.Interactions()
+        self.stock_power = native_stock_switch.HostView()
         self.destructible_roster = native_destructibles.HostRoster()
         self.gameplay_change_scope = None
         self.gameplay_change_state = None
@@ -1346,7 +1347,9 @@ class Host:
             view[native_flashlight.KEY] = flashlight
         if doors := self.stock_doors.world_frame(self.last_game, self.zone_epoch):
             view[native_stock_door.KEY] = doors
-        if switches := native_stock_switch.world_frame(self.last_game, self.zone_epoch):
+        switches = (self.stock_power.frame(self.last_game, self.zone_epoch) if self.resident_native_host
+                    else native_stock_switch.world_frame(self.last_game, self.zone_epoch))
+        if switches:
             view[native_stock_switch.KEY] = switches
         if rolls := self.party.get(native_enemy_loot.STATE_KEY):
             view[native_enemy_loot.STATE_KEY] = native_enemy_loot.published(rolls)
@@ -4174,6 +4177,8 @@ class Host:
             raise RuntimeError("The active co-op host returned to the title")
         self.last_game = self.world_loot.with_resident_readbacks(state, self.control.generation, self.zone_epoch)
         self.last_seen = time.monotonic()
+        if self.resident_native_host and not self.transitioning:
+            self.stock_power.observe(self.last_game, self.zone_epoch)
 
     async def bind_guest_save(self, bridge: Bridge, pawn: str, character: str, saved: dict,
                               health: str, *, binding=None, role: str | None = None, near_host: bool = False) -> bool:

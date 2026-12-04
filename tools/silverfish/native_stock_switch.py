@@ -30,6 +30,8 @@ IGNITION_TARGET = "stock-switch-ignite:"
 OUTCOME_TARGET = "stock-switch-state:"
 _ACTOR = re.compile(r"[A-Za-z0-9_-]+_C (/[A-Za-z0-9_/]+)\.([A-Za-z0-9_]+):PersistentLevel\.[A-Za-z0-9_-]+")
 _LAMP_STATES = {"intact", "broken", "removed"}
+_TERMINAL_LAMP_STATES = {"broken", "removed"}
+_MAX_POWER_ROWS = 240
 
 
 def actor_package(actor):
@@ -135,6 +137,48 @@ def world_frame(game, epoch):
     return frame
 
 
+class HostView:
+    def __init__(self):
+        self.scope = None
+        self.terminal = {}
+
+    def observe(self, game, epoch):
+        area = game.get("map")
+        scope = area, epoch, game.get("save_scope")
+        if scope != self.scope:
+            self.terminal.clear()
+            self.scope = scope
+        if game.get("state") != "hosting":
+            return
+        for actor, row in game.get(KEY, {}).items():
+            if row.get("lamp") not in _TERMINAL_LAMP_STATES:
+                self.terminal.pop(actor, None)
+                continue
+            version = row.get(OBSERVED)
+            if not _version(version) or not version or not (package := actor_package(actor)) or package == area:
+                continue
+            if self.terminal.get(actor) == row:
+                continue
+            self.terminal.pop(actor, None)
+            if len(self.terminal) == _MAX_POWER_ROWS:
+                del self.terminal[next(iter(self.terminal))]
+            self.terminal[actor] = row
+
+    def frame(self, game, epoch):
+        frame = world_frame(game, epoch)
+        rows = frame.get("switches", {})
+        room = _MAX_POWER_ROWS - len(rows)
+        if (room <= 0 or not self.terminal or game.get("state") != "hosting"
+                or (game.get("map"), epoch, game.get("save_scope")) != self.scope):
+            return frame
+        retained = [(actor, self.terminal[actor]) for actor in reversed(self.terminal) if actor not in rows]
+        if not retained:
+            return frame
+        # Keep confirmed damage across host streaming while live devices and
+        # their census still determine which ordinary sounds should stop.
+        return {"map": game["map"], "epoch": epoch, **frame, "switches": rows | dict(retained[:room])}
+
+
 class GuestView:
     def __init__(self):
         self.scope = None
@@ -191,7 +235,7 @@ class GuestView:
         session, epoch, area, pawn = visit
         save = game.get("save_scope")
         if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
-                or not isinstance(rows := frame.get("switches"), dict) or len(rows) > 240
+                or not isinstance(rows := frame.get("switches"), dict) or len(rows) > _MAX_POWER_ROWS
                 or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return game
         self._visit(area, epoch)
