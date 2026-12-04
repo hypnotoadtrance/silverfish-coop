@@ -172,6 +172,17 @@ namespace
         return type && live(object) && object->GetClassPrivate() == type;
     }
 
+    Unreal::UObject* class_defaults(Unreal::UClass* type)
+    {
+        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+        if (!live(type)) return nullptr;
+        auto* defaults = type->GetClassDefaultObject().Get();
+        if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            defaults->GetClassPrivate() != type || defaults->IsUnreachable() || defaults->HasAnyFlags(destroyed))
+            return nullptr;
+        return defaults;
+    }
+
     Unreal::UObject* personal_consumable_defaults(Unreal::UClass* type, bool resident = false)
     {
         auto* base = find<Unreal::UClass>(health_item_path);
@@ -229,12 +240,10 @@ namespace
         if (!valid_begin(base->GetFunctionByNameInChain(begin_play)) ||
             !valid_begin(type->GetFunctionByNameInChain(begin_play))) return nullptr;
 
-        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* defaults = class_defaults(type);
         auto* timed = field<Unreal::FMapProperty>(defaults, STR("TempEffects/Hours"));
         auto* infection = field<Unreal::FIntProperty>(defaults, STR("Infection"));
-        if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
-            defaults->GetClassPrivate() != type || !timed || !infection ||
-            timed->ContainerPtrToValuePtr<Unreal::FScriptMap>(defaults)->Num() != 0)
+        if (!timed || !infection || timed->ContainerPtrToValuePtr<Unreal::FScriptMap>(defaults)->Num() != 0)
             return nullptr;
         const auto dose = infection->GetPropertyValueInContainer(defaults);
         if (dose < -120 || dose > 120) return nullptr;
@@ -1063,9 +1072,8 @@ namespace
         if (owner_path != mail_path && owner_path != small_mail_path) return nullptr;
         if (type == base) return effects;
         if (!type->IsChildOf(base)) return nullptr;
-        auto* defaults = type->GetClassDefaultObject().Get();
-        if (!exact(defaults, type) || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
-            !read_bool(defaults, STR("AddToInventory"), false) || !read_bool(defaults, STR("Stacks"), false))
+        auto* defaults = class_defaults(type);
+        if (!read_bool(defaults, STR("AddToInventory"), false) || !read_bool(defaults, STR("Stacks"), false))
             return nullptr;
         return effects;
     }
@@ -1080,15 +1088,12 @@ namespace
         const auto path = type->GetPathName();
         if ((path == starter_bag_path || path == hyper_bag_path) != starter) return nullptr;
 
-        auto* defaults = type->GetClassDefaultObject().Get();
+        auto* defaults = class_defaults(type);
         auto* stock = find<Unreal::UFunction>(stock_container_effects);
         auto* effects = type->GetFunctionByNameInChain(Unreal::FName{STR("ApplyItemEffects"), Unreal::FNAME_Find});
         auto* contents = field<Unreal::FArrayProperty>(type, STR("Contents"));
         auto* entry = contents ? Unreal::CastField<Unreal::FClassProperty>(contents->GetInner()) : nullptr;
-        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
-        if (!defaults || !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
-            defaults->GetClassPrivate() != type || defaults->IsUnreachable() || defaults->HasAnyFlags(destroyed) ||
-            !stock || effects != stock || stock->GetOuterPrivate() != base || stock->GetNumParms() ||
+        if (!stock || effects != stock || stock->GetOuterPrivate() != base || stock->GetNumParms() ||
             stock->GetParmsSize() || stock->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
             !entry || entry->GetMetaClass().Get() != item || entry->GetOffset_Internal() != 0 ||
             !read_bool(defaults, STR("AddToInventory"), true) || !read_bool(defaults, STR("Important"), false) ||
