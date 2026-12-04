@@ -462,8 +462,18 @@ namespace
         std::optional<std::vector<LoadedQuestTable>> mounted;
         const auto* rows = quests.entries.data(save);
         std::vector<Row> result;
+        std::vector<std::pair<std::size_t, const void*>> mounted_rows;
         std::size_t runtime_bytes{};
         std::optional<bool> display_bound;
+        const auto append_display = [&](std::string& source, const void* row) {
+            if (!display_bound.value_or(false) || runtime_bytes >= journal::runtime_body_limit) return;
+            auto encoded = capture_runtime_offer(quests, row);
+            const auto remaining = journal::runtime_body_limit - runtime_bytes;
+            if (encoded.empty() || encoded.size() > remaining) encoded = capture_runtime_display(quests, row);
+            if (encoded.size() > remaining) return;
+            source.append(encoded);
+            runtime_bytes += encoded.size();
+        };
         for (int index = 0; index < rows->GetMaxIndex(); ++index)
         {
             if (!rows->IsValidIndex(index)) continue;
@@ -485,17 +495,8 @@ namespace
                 if (!mounted)
                     mounted = *display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
                 source = mounted_source(quests, *mounted, key, data);
-                if (*display_bound && runtime_bytes < journal::runtime_body_limit)
-                {
-                    auto text = capture_runtime_offer(quests, data);
-                    if (text.empty() || text.size() > journal::runtime_body_limit - runtime_bytes)
-                        text = capture_runtime_display(quests, data);
-                    if (text.size() <= journal::runtime_body_limit - runtime_bytes)
-                    {
-                        runtime_bytes += text.size();
-                        source.append(text);
-                    }
-                }
+                if (source.empty()) append_display(source, data);
+                else mounted_rows.emplace_back(result.size(), data);
                 if (source.empty()) continue;
             }
             std::string tracker;
@@ -516,6 +517,9 @@ namespace
             if (result.size() == journal::row_limit) return {};
             result.push_back({std::move(id), step, final, std::move(source), std::move(tracker)});
         }
+        // A mounted row can travel as a reference alone. Reserve display space
+        // for runtime-only rows before spending any on optional fallback text.
+        for (const auto& [index, data] : mounted_rows) append_display(result[index].source, data);
         std::ranges::sort(result, {}, &Row::id);
         std::ranges::sort(shared, {}, &journal::DialogueFlag::name);
         return result;

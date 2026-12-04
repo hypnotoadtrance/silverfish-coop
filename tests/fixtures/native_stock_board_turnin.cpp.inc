@@ -270,14 +270,16 @@ namespace
         bool matches(const void* entry)
         {
             U::FScriptArrayHelper lines(descriptions, descriptions->ContainerPtrToValuePtr<void>(entry));
-            const auto read = [](U::FTextProperty* property, const void* source) {
-                alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
-                property->InitializeValue(buffer.data());
-                property->CopySingleValue(buffer.data(), source);
-                return U::FText::StealFromBuffer(buffer.data()).ToString();
-            };
             return lines.Num() == 1 && read(title, title->ContainerPtrToValuePtr<void>(entry)) == runtime_quest_title &&
                 read(description, lines.GetRawPtr(0)) == runtime_quest_details;
+        }
+
+        static auto read(U::FTextProperty* property, const void* source) -> std::wstring
+        {
+            alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
+            property->InitializeValue(buffer.data());
+            property->CopySingleValue(buffer.data(), source);
+            return U::FText::StealFromBuffer(buffer.data()).ToString();
         }
     };
 
@@ -600,13 +602,29 @@ namespace
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 reward->GetPropertyValueInContainer(entry), xp->GetPropertyValueInContainer(entry));
         }
-        if (role != Role::client || (action != "mounted-view" && action != "mounted-view-child" &&
+        const bool fallback = action == "mounted-view-fallback";
+        if (role != Role::client || (!fallback && action != "mounted-view" && action != "mounted-view-child" &&
             action != "mounted-view-stock-id-child"))
             return "stock_mounted_journal_fixture_invalid";
         if (!entry) return "stock-mounted-journal-absent";
-        const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
-        if (!definition || !title->Identical(title->ContainerPtrToValuePtr<void>(entry),
-            title->ContainerPtrToValuePtr<void>(definition))) return "stock_mounted_journal_display_unverified";
+        if (fallback)
+        {
+            auto* stock = find<U::UDataTable>(stock_path);
+            const U::FName reference{STR("Photo_BrnzQuarry"), U::FNAME_Find};
+            const auto* definition = stock && stock->GetRowStruct().Get() == schema && !reference.IsNone() ?
+                stock->FindRowUnchecked(reference) : nullptr;
+            if (table || !definition || title->GetSize() != U::FText::StaticSize() ||
+                U::FText::StaticSize() > U::FText::MaxStorageSize ||
+                RuntimeQuestText::read(title, title->ContainerPtrToValuePtr<void>(entry)) !=
+                    RuntimeQuestText::read(title, title->ContainerPtrToValuePtr<void>(definition)))
+                return "stock_mounted_journal_fallback_unverified";
+        }
+        else
+        {
+            const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;
+            if (!definition || !title->Identical(title->ContainerPtrToValuePtr<void>(entry),
+                title->ContainerPtrToValuePtr<void>(definition))) return "stock_mounted_journal_display_unverified";
+        }
         return std::format("stock-mounted-journal-visible\t{}\t{}", step->GetPropertyValueInContainer(entry),
             final->GetPropertyValueInContainer(entry));
     }

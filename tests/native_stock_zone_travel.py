@@ -4243,7 +4243,8 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     expected_view = f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
     assert partial["rows"].get(MOUNTED_JOURNAL_QUEST) == [step, final], partial
     assert partial["fallbacks"].get(MOUNTED_JOURNAL_QUEST) == frame["fallbacks"][MOUNTED_JOURNAL_QUEST], partial
-    assert await fixture.action(74, "mounted-view") == expected_view
+    fallback_view = await fixture.action(74, "mounted-view-fallback")
+    assert fallback_view == expected_view, fallback_view
     mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
     assert await fixture.action(74, mount) == b"stock-mounted-journal-mounted"
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
