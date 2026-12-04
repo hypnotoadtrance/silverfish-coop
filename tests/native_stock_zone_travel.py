@@ -7289,10 +7289,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                                name="host-prop", timeout=75)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
-            from ._native_stock_guest_prop_proof_fixture import prove_guest_stock_prop
+            from ._native_stock_guest_prop_proof_fixture import prove_guest_stock_prop, prove_guest_stock_prop_impact
 
             await run_optional(shared, identity, "a", prove_guest_stock_prop(shared, fixture, client, identity),
                                name="guest-prop")
+            await run_optional(shared, identity, "a", prove_guest_stock_prop_impact(shared, fixture, client, identity),
+                               name="guest-prop-impact", timeout=65, requires="guest-prop")
             await run_optional(shared, identity, "a", prove_guest_stock_ladder(shared, fixture, client, identity),
                                name="ladder", timeout=55)
         if index == 1 and os.environ.get(STOCK_FLAYER_FLAG) == "1":
@@ -8506,10 +8508,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                                name="host-prop", timeout=75)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
-            from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop
+            from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop, prove_host_stock_guest_prop_impact
 
             await run_optional(shared, guest, "b", prove_host_stock_guest_prop(shared, fixture, engine, guest, pawn, checkpoint),
                                name="guest-prop")
+            await run_optional(shared, guest, "b",
+                               prove_host_stock_guest_prop_impact(shared, fixture, engine, guest, pawn, checkpoint),
+                               name="guest-prop-impact", timeout=65, requires="guest-prop")
             await run_optional(shared, guest, "b", prove_host_stock_ladder(shared, fixture, engine, guest, pawn, checkpoint),
                                name="ladder", timeout=55)
         if index == 1 and os.environ.get(STOCK_FLAYER_FLAG) == "1":

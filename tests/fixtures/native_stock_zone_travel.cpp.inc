@@ -70,6 +70,8 @@ namespace
     constexpr unsigned stage_runtime_exit = 223, read_runtime_exit_wall = 224, cross_runtime_exit = 225, remove_runtime_exit = 226;
     constexpr unsigned sweep_projected_exit_wall = 227, disable_runtime_exit = 228, enable_runtime_exit = 229;
     constexpr unsigned stock_lab_terminal_off = 240, stock_lab_terminal_read = 241, stock_lab_terminal_burst = 242;
+    constexpr unsigned stock_guest_throw_stage = 243, stock_guest_throw_aim = 244, stock_guest_throw_input = 245;
+    constexpr unsigned stock_guest_throw_read = 246, stock_guest_throw_restore = 247;
 
     struct ZoneFixtureRequest
     {
@@ -3015,7 +3017,9 @@ namespace
                 else if (((request->action >= 93 && request->action <= 95) ||
                     request->action == stock_host_prop_impulse_action) && stock_host_prop_fixture_enabled())
                     result = stock_host_prop_fixture_run(native_scene->seat, *request, lease->role);
-                else if (request->action >= 96 && request->action <= 100 && stock_guest_prop_fixture_enabled(request->action))
+                else if (((request->action >= 96 && request->action <= 100) ||
+                          (request->action >= stock_guest_throw_stage && request->action <= stock_guest_throw_restore)) &&
+                         stock_guest_prop_fixture_enabled(request->action))
                     result = stock_guest_prop_fixture_run(native_scene->seat, *request, lease->role);
                 else if (((request->action >= 101 && request->action <= 109) || request->action == 130 || request->action == 188 ||
                     (request->action >= 175 && request->action <= 177)) && stock_party_fixture_enabled())
@@ -3170,7 +3174,9 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
     action_enabled |= ((action >= 93 && action <= 95) || action == stock_host_prop_impulse_action) &&
         stock_host_prop_fixture_enabled();
-    action_enabled |= (action >= 96 && action <= 100) && stock_guest_prop_fixture_enabled(action);
+    action_enabled |= ((action >= 96 && action <= 100) ||
+                       (action >= stock_guest_throw_stage && action <= stock_guest_throw_restore)) &&
+                      stock_guest_prop_fixture_enabled(action);
     action_enabled |= (action >= 125 && action <= 129) && stock_ladder_fixture_enabled();
     action_enabled |= ((action >= 101 && action <= 109) || action == 130 || action == 188 ||
         (action >= 175 && action <= 177)) && stock_party_fixture_enabled();

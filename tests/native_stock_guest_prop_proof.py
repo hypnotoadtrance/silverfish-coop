@@ -543,3 +543,83 @@ async def prove_host_stock_guest_prop(shared, fixture, engine, identity, pawn, c
            checkpoint_unchanged=True)
     guest = await _read(shared, "a-stock-guest-prop-proof", identity)
     assert guest["verified"] is True and guest["grab_serial"] == serial and guest["guest_files_unchanged"] is True, guest
+
+
+async def prove_guest_stock_prop_impact(shared, fixture, client, identity):
+    try:
+        for attempt in range(ATTEMPTS):
+            stage = await _read(shared, f"b-stock-guest-throw-grab-{attempt}", identity, timeout=15)
+            await await_stock_guest_prop_approach(client, stage["position"], identity=identity)
+            opened = await _fixture(fixture, 98)
+            _write(shared, f"a-stock-guest-throw-grab-{attempt}", identity, reply=opened)
+            if not opened.startswith("stock_guest_prop_fixture_focus_missed"):
+                break
+        assert opened == f"stock-guest-prop-grab-dispatched\t{ACTOR}", opened
+        target = await _read(shared, "b-stock-guest-throw-target", identity)
+        aimed = await _fixture(fixture, 244, f"local|{target['point']}")
+        assert aimed == "stock-guest-throw-aimed", aimed
+        await _observe_stable(fixture, "local", lambda pose: _held(pose) and math.hypot(*pose["velocity"]) < 30,
+                              "typewriter ready to throw")
+        local = await _fixture(fixture, 245)
+        assert local == "stock-guest-throw-dispatched", local
+        _write(shared, "a-stock-guest-throw-input", identity, reply=local)
+        impact = await _read(shared, "b-stock-guest-throw-proof", identity, timeout=14)
+        assert impact["verified"], impact
+    finally:
+        restored = await _fixture(fixture, 100)
+        assert restored in ("stock-guest-prop-released\talready-released", "stock-guest-prop-released\tstock-drop",
+                            "stock-guest-prop-released\tno-grip"), restored
+
+
+async def prove_host_stock_guest_prop_impact(shared, fixture, engine, identity, pawn, checkpoint):
+    before = checkpoint(engine)["revision"]
+    control = fixture.worker.control
+    prior = {event.get("lease") for event in worker_events(control) if event["event"] == "native_prop_carry_action"}
+
+    def edge(action, lease=None):
+        return next((event for event in worker_events(control) if event["event"] == "native_prop_carry_action"
+                     and (event.get("edge"), event.get("actor"), event.get("pawn")) == (action, FULL_ACTOR, pawn)
+                     and event.get("lease") not in prior and (lease is None or event["lease"] == lease)), None)
+
+    armed = False
+    try:
+        for attempt in range(ATTEMPTS):
+            approach = await stage_stock_guest_prop(fixture, pawn)
+            _write(shared, f"b-stock-guest-throw-grab-{attempt}", identity, position=approach)
+            response = await _read(shared, f"a-stock-guest-throw-grab-{attempt}", identity, timeout=15)
+            if not response["reply"].startswith("stock_guest_prop_fixture_focus_missed"):
+                break
+        assert response["reply"] == f"stock-guest-prop-grab-dispatched\t{ACTOR}", response
+        grab = await wait_for(lambda: edge("grab"), "host acceptance of the stock prop grip", timeout=8)
+        stage = await _fixture(fixture, 243, pawn)
+        tag, _, point = stage.partition("\t")
+        assert tag == "stock-guest-throw-staged", stage
+        armed = True
+        _write(shared, "b-stock-guest-throw-target", identity, point=point)
+        await _read(shared, "a-stock-guest-throw-input", identity)
+        throw = await wait_for(lambda: edge("throw", grab["lease"]), "host acceptance of the stock throw", timeout=8)
+        assert throw["sequence"] > grab["sequence"], throw
+        samples = []
+        try:
+            async with asyncio.timeout(6):
+                while True:
+                    row = (await _fixture(fixture, 246, pawn)).split("\t")
+                    assert len(row) == 8 and row[0] == "stock-guest-throw-contact", row
+                    count, impulse, attributed, *state = _numbers(row[1:])
+                    samples.append({"position": state[:3], "speed": state[3]})
+                    if count and impulse > 0 and attributed:
+                        break
+                    await asyncio.sleep(.10)
+        except TimeoutError:
+            _write(shared, "b-stock-guest-throw-missed", identity, target=point, throw=throw,
+                   samples=samples, last=row)
+            raise
+        assert checkpoint(engine)["revision"] == before
+        _write(shared, "b-stock-guest-throw-proof", identity, verified=True, throw=throw, grab=grab,
+               target=point, contacts=count, impulse=impulse, attributed=bool(attributed), samples=samples)
+    finally:
+        if armed:
+            restored = await _fixture(fixture, 247, pawn)
+            assert restored == "stock-guest-throw-restored", restored
+        reset = await _restore_after_release(fixture, pawn)
+        assert reset in ("stock-guest-prop-stage-restored\trestored", "stock-guest-prop-stage-restored\tno-stage"), reset

@@ -39,7 +39,7 @@ namespace
         return get.output(0);
     }
 
-    bool stock_host_prop_grab(U::UObject* pawn, bool dropping, bool pickup_items = true)
+    bool stock_host_prop_grab(U::UObject* pawn, bool dropping, bool pickup_items = true, bool toss = false)
     {
         auto* grab = find<U::UFunction>(STR("/Game/Classes/Player/Player_FP.Player_FP_C:Grab_Release_Object"));
         auto* drop = field<U::FBoolProperty>(grab, STR("Drop"));
@@ -54,7 +54,7 @@ namespace
             grab->GetParmsSize() < 3 || grab->GetParmsSize() > 4 || !parameter(throwing, 0) ||
             !parameter(drop, 1) || !parameter(pickup, 2)) return false;
         std::array<std::byte, 4> arguments{};
-        throwing->SetPropertyValueInContainer(arguments.data(), false);
+        throwing->SetPropertyValueInContainer(arguments.data(), toss);
         drop->SetPropertyValueInContainer(arguments.data(), dropping);
         pickup->SetPropertyValueInContainer(arguments.data(), !dropping && pickup_items);
         pawn->ProcessEvent(grab, arguments.data());

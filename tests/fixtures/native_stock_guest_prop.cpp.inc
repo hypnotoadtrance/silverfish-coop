@@ -109,6 +109,168 @@ namespace
         return controlled && viewed && faced;
     }
 
+
+    constexpr auto stock_prop_hit_path = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C:"
+        "BndEvt__PhysicsProp_Master_BP_PropMesh_K2Node_ComponentBoundEvent_0_ComponentHitSignature__DelegateSignature");
+
+    struct GuestThrowWitness
+    {
+        U::FWeakObjectPtr world, prop, receiver, thrower, hit;
+        U::FVector original;
+        U::FRotator facing;
+        unsigned contacts{};
+        double peak_impulse{};
+        bool attributed{};
+        Clock::time_point expires{};
+    };
+    GuestThrowWitness guest_throw;
+
+    void observe_guest_throw(U::UObject* actor, U::UFunction* function, const void* args)
+    {
+        auto& watch = guest_throw;
+        auto* receiver = watch.receiver.Get();
+        if (!U::IsInGameThreadRaw() || !receiver || actor != watch.prop.Get() ||
+            !function || function != watch.hit.Get() || !args || Clock::now() >= watch.expires ||
+            receiver->GetWorld() != watch.world.Get()) return;
+        auto* other = field<U::FObjectProperty>(function, STR("OtherActor"));
+        auto* impulse = field<U::FStructProperty>(function, STR("NormalImpulse"));
+        if (!other || !impulse || impulse->GetSize() != sizeof(FixtureVector) ||
+            impulse->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+            other->GetObjectPropertyValue(other->ContainerPtrToValuePtr<void>(args)) != receiver) return;
+        FixtureVector vector{};
+        std::memcpy(vector.data(), impulse->ContainerPtrToValuePtr<void>(args), sizeof(vector));
+        const auto magnitude = std::hypot(vector[0], vector[1], vector[2]);
+        if (!std::isfinite(magnitude) || magnitude <= 0.) return;
+        ++watch.contacts;
+        watch.peak_impulse = std::max(watch.peak_impulse, magnitude);
+        watch.attributed |= object_field(actor, STR("Instigator")) == watch.thrower.Get();
+    }
+
+    bool start_stock_prop_impact_watch()
+    {
+        namespace hooks = U::Hook;
+        static const std::array callbacks{
+            hooks::RegisterProcessEventPreCallback(
+                [](const Iteration& call, U::UObject* object, U::UFunction* function, void* args) {
+                    if (!call.OriginalFunctionCallPrevented()) observe_guest_throw(object, function, args);
+                }, {false, false, STR("SilverfishPrivateGuestThrow"), STR("Observe stock prop hit")}),
+            hooks::RegisterProcessLocalScriptFunctionPreCallback(
+                [](const Iteration& call, U::UObject* object, U::FFrame& frame, void*) {
+                    if (!call.OriginalFunctionCallPrevented() && frame.Object() == object)
+                        observe_guest_throw(object, frame.Node(), frame.Locals());
+                }, {false, false, STR("SilverfishPrivateGuestThrow"), STR("Observe stock Blueprint prop hit")}),
+        };
+        return std::ranges::find(callbacks, hooks::ERROR_ID) == callbacks.end();
+    }
+
+    std::string stock_guest_throw_fixture(const Seat& seat, const ZoneFixtureRequest& request, Role role,
+                                          U::AActor* local, U::AActor* guest, U::AActor* actor, U::UObject* mesh)
+    {
+        auto* world = U::Cast<U::UWorld>(seat.world.Get());
+        const bool host = role == Role::host;
+        if (host)
+        {
+            auto& watch = guest_throw;
+            if (watch.world.Get() != world) watch = {};
+            const bool matching = watch.receiver.Get() == local && watch.thrower.Get() == guest && watch.prop.Get() == actor;
+            if (request.action == stock_guest_throw_read)
+            {
+                if (!matching) return "stock-guest-throw-no-watch";
+                const auto point = zone_fixture_vector(mesh, host_prop_location);
+                const auto velocity = stock_melee_velocity(mesh);
+                if (!point || !velocity) return "stock-guest-throw-body-unavailable";
+                return std::format("stock-guest-throw-contact\t{}\t{:.6f}\t{}\t{:.3f}\t{:.3f}\t{:.3f}\t{:.3f}",
+                    watch.contacts, watch.peak_impulse, watch.attributed ? 1 : 0,
+                    (*point)[0], (*point)[1], (*point)[2], std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]));
+            }
+            if (request.action == stock_guest_throw_restore)
+            {
+                if (!matching) return "stock-guest-throw-no-watch";
+                if (!local->K2_TeleportTo(watch.original, watch.facing))
+                    return "stock-guest-throw-restore-unavailable";
+                melee_calls::invoke_empty(local, STR("/Script/Engine.Actor:ForceNetUpdate"));
+                watch = {};
+                return "stock-guest-throw-restored";
+            }
+            if (request.action != stock_guest_throw_stage || watch.receiver.Get() ||
+                object_field(guest, STR("HeldObject")) != actor)
+                return "stock-guest-throw-invalid-stage";
+
+            auto* hit = find<U::UFunction>(stock_prop_hit_path);
+            if (!live(hit) || actor->GetFunctionByNameInChain(hit->GetFName()) != hit ||
+                !field<U::FObjectProperty>(hit, STR("OtherActor")) ||
+                !field<U::FStructProperty>(hit, STR("NormalImpulse")) || !start_stock_prop_impact_watch())
+                return "stock-guest-throw-hit-unavailable";
+
+            // Try level floor in clear directions around the thrower. The
+            // stock carry and throw still perform their own physics queries.
+            const auto origin = guest->K2_GetActorLocation();
+            const auto initial = local->K2_GetActorLocation();
+            const auto facing = local->K2_GetActorRotation();
+            auto* capsule = object_field(local, STR("CapsuleComponent"));
+            melee_calls::Call height{capsule, STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, 4};
+            auto* value = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, 4, true);
+            CrateFixtureFloor floor;
+            if (!value || !floor.qualified()) return "stock-guest-throw-floor-unavailable";
+            height.invoke(capsule);
+            const double half = value->GetPropertyValueInContainer(height.data.data());
+            if (!std::isfinite(half) || half < 40. || half > 160.) return "stock-guest-throw-capsule-unavailable";
+
+            const auto lane = [&](double bearing) -> std::optional<U::FVector> {
+                std::optional<double> ground;
+                for (const auto distance : {135., 220., 315.})
+                {
+                    const double x = origin.X() + distance * std::cos(bearing);
+                    const double y = origin.Y() + distance * std::sin(bearing);
+                    ground = floor.ground(guest, local, actor, x, y, origin.Z() + 32., origin.Z() - half - 28.);
+                    if (!ground || std::abs(*ground + half - origin.Z()) > 20.) return {};
+                }
+                return U::FVector{origin.X() + 315. * std::cos(bearing), origin.Y() + 315. * std::sin(bearing),
+                    *ground + half + 2.};
+            };
+            const auto body = mesh ? zone_fixture_vector(mesh, host_prop_location) : std::nullopt;
+            const double forward = body ? std::atan2((*body)[1] - origin.Y(), (*body)[0] - origin.X()) : 0.;
+            for (const double turn : {0., 90., -90., 180., 45., -45., 135., -135.})
+            {
+                auto position = lane(forward + turn * std::numbers::pi / 180.);
+                if (!position || !local->K2_TeleportTo(*position, facing)) continue;
+                const auto arrived = local->K2_GetActorLocation();
+                if (std::hypot(arrived.X() - position->X(), arrived.Y() - position->Y(), arrived.Z() - position->Z()) <= 20.)
+                {
+                    watch = {world, actor, local, guest, hit, initial, facing, 0, 0., false,
+                        Clock::now() + std::chrono::seconds{15}};
+                    melee_calls::invoke_empty(local, STR("/Script/Engine.Actor:ForceNetUpdate"));
+                    return std::format("stock-guest-throw-staged\t{:.3f},{:.3f},{:.3f}", arrived.X(), arrived.Y(), arrived.Z());
+                }
+                if (!local->K2_TeleportTo(initial, facing)) return "stock-guest-throw-stage-restore-unavailable";
+            }
+            return "stock-guest-throw-no-flat-lane";
+        }
+        if (object_field(guest, STR("HeldObject")) != actor || guest_prop_grip.actor.Get() != actor)
+            return "stock-guest-throw-not-held";
+        if (request.action == stock_guest_throw_aim)
+        {
+            const auto aim = melee_player_point(request.pawn.substr(std::string_view{"local|"}.size()));
+            auto* controller = seat.controller.Get();
+            auto* camera = object_field(guest, STR("Camera"));
+            const auto eye = zone_fixture_vector(camera, host_prop_location);
+            if (!aim || !eye || guest_prop_grip.camera.Get() != camera) return "stock-guest-throw-camera-unavailable";
+            const auto dx = (*aim)[0] - (*eye)[0], dy = (*aim)[1] - (*eye)[1];
+            const auto dz = (*aim)[2] + 12. - (*eye)[2];
+            constexpr auto degrees = 180. / std::numbers::pi;
+            const FixtureVector rotation{std::atan2(dz, std::hypot(dx, dy)) * degrees, std::atan2(dy, dx) * degrees, 0.};
+            melee_fixture::StockCameraPose prior;
+            if (!stock_melee_control(controller, rotation) ||
+                !melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{rotation, {}}, prior))
+                return "stock-guest-throw-aim-unavailable";
+            return "stock-guest-throw-aimed";
+        }
+        if (request.action != stock_guest_throw_input ||
+            !stock_host_prop_grab(guest, false, false, true) || object_field(guest, STR("HeldObject")))
+            return "stock-guest-throw-release-unverified";
+        return "stock-guest-throw-dispatched";
+    }
+
     std::string stock_guest_prop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -119,8 +281,11 @@ namespace
             !stock_actor(local, world, host ? 3 : 2) || !bool_field(local, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 ||
             object_field(local, STR("Controller")) != controller ||
-            (!host && (request.pawn != "local" || !enabled(guest_prop_proof_flag))) ||
-            (host && request.action != 96 && request.action != 97 && request.action != 100))
+            (!host && (!enabled(guest_prop_proof_flag) || (request.pawn != "local" &&
+                !(request.action == stock_guest_throw_aim && request.pawn.starts_with("local|"))))) ||
+            (host && request.action != 96 && request.action != 97 && request.action != 100 &&
+                request.action != stock_guest_throw_stage && request.action != stock_guest_throw_read &&
+                request.action != stock_guest_throw_restore))
             return "stock_guest_prop_fixture_scope_unavailable";
 
         auto* pawn = host ? stock_guest_prop_remote(seat, request.pawn) : local;
@@ -137,6 +302,8 @@ namespace
             !bool_field(mesh, STR("bHiddenInGame"), false) || !exact(handle, host_prop_handle) ||
             handle->GetOuterPrivate() != pawn || !field<U::FObjectProperty>(pawn, STR("HeldObject")))
             return "stock_guest_prop_fixture_exact_typewriter_unavailable";
+        if (request.action >= stock_guest_throw_stage && request.action <= stock_guest_throw_restore)
+            return stock_guest_throw_fixture(seat, request, role, local, pawn, actor, mesh);
         const auto center = zone_fixture_vector(mesh, host_prop_location);
         const auto held = melee_calls::flag(actor, STR("BeingHeld"));
         const auto gripped = stock_host_prop_gripped(handle);
