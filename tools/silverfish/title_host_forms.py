@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 import re
 
-from .campaign import CampaignError, StoreBusyError
+from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError
 from .control import NAME
 from .direct_ip import _password_bytes
 from .title_form_model import Choice, Field, Page, Selection
@@ -23,6 +23,7 @@ _RESERVED_NAME = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\Z", re.IGNOR
 _PORT = re.compile(r"[1-9][0-9]{0,4}\Z")
 _BUSY = "Close the hosted campaign before changing this save."
 _SAVE_ERROR = "Could not complete the save request. Reopen the save and try again."
+_SAVE_CHANGED = "This co-op save changed. Review it and try again."
 
 
 def _clip(value, limit):
@@ -221,12 +222,22 @@ class HostForms:
         return self._show("host-confirm", title + "?", (Choice("back", "Cancel"), Choice(confirmation.key, title)),
                           note=note, focus="back")
 
-    async def _read_characters(self, note=""):
+    async def _read_characters(self, note="", *, refresh=True):
         try:
             rows = await asyncio.to_thread(self._manage, self._selected, "characters", None)
             self._characters = tuple(_Character(key, name, creator) for key, name, creator, _account in rows)
         except StoreBusyError:
             return self._save(_BUSY, focus="characters")
+        except CampaignRevisionChanged:
+            if not refresh:
+                return self._save(_SAVE_CHANGED, focus="characters")
+            previous = self._selected
+            await self._refresh_campaigns()
+            self._selected = next((entry for entry in self._campaigns if entry.name == previous.name
+                                   and entry.campaign_id == previous.campaign_id and not entry.deleted), None)
+            if self._selected is None:
+                return self._campaign_list(managing=True, note=_SAVE_CHANGED)
+            return await self._read_characters(note, refresh=False)
         except (OSError, CampaignError, ValueError, RuntimeError):
             return self._save(_SAVE_ERROR, focus="characters")
         return self._character_list(note)
@@ -246,13 +257,17 @@ class HostForms:
         except StoreBusyError:
             await self._refresh_campaigns()
             return self._campaign_list(managing=True, note=_BUSY)
+        except CampaignRevisionChanged:
+            await self._refresh_campaigns()
+            return self._campaign_list(managing=True, note=_SAVE_CHANGED)
         except (OSError, CampaignError, ValueError, RuntimeError):
             await self._refresh_campaigns()
             return self._campaign_list(managing=True, note=_SAVE_ERROR)
         await self._refresh_campaigns()
         if confirmation.character:
-            campaign_id = confirmation.campaign.campaign_id
-            self._selected = next((entry for entry in self._campaigns if entry.campaign_id == campaign_id
+            campaign = confirmation.campaign
+            self._selected = next((entry for entry in self._campaigns if entry.name == campaign.name
+                                  and entry.campaign_id == campaign.campaign_id
                                   and not entry.deleted), None)
             if self._selected is not None:
                 return await self._read_characters("Character deleted.")

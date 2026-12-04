@@ -46,6 +46,10 @@ class CampaignFormatError(CampaignError):
     """A campaign save or candidate value is invalid."""
 
 
+class CampaignRevisionChanged(CampaignError):
+    """The selected campaign identity or revision changed."""
+
+
 class CampaignVersionError(CampaignError):
     """The saved campaign uses a different schema version."""
 
@@ -424,7 +428,7 @@ class CampaignStore:
 
     def require_management_revision(self, campaign_id, revision):
         if (campaign_id, revision) != (self._data["campaign_id"], self._data["revision"]):
-            raise CharacterError("This co-op save changed. Reopen it to review the latest version.")
+            raise CampaignRevisionChanged("This co-op save changed. Reopen it to review the latest version.")
 
     def remove_character(self, campaign_id, revision, character_id):
         """Discard the character data while preserving its identity in world ledgers."""

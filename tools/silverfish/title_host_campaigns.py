@@ -13,7 +13,7 @@ import stat
 import uuid
 
 from . import native_host_save, runtime
-from .campaign import CampaignError, CampaignFormatError, CampaignStore, DELETED, StoreBusyError
+from .campaign import CampaignError, CampaignFormatError, CampaignRevisionChanged, CampaignStore, DELETED, StoreBusyError
 from .control import NAME
 from .steam_cloud import deleted_campaign, record_deletion
 from .title_handoff import TOKEN, _unlink
@@ -146,7 +146,7 @@ def manage_campaign(campaign: Path, saved: Path, entry: CampaignEntry, action: s
     selected, checkpoint = _qualified_campaign(campaign, saved, entry.name)
     campaign_id = str(uuid.UUID(entry.campaign_id))
     if (checkpoint["campaign_id"], checkpoint["revision"]) != (campaign_id, entry.revision):
-        raise CampaignError("This co-op save has changed.")
+        raise CampaignRevisionChanged("This co-op save changed. Reopen it to review the latest version.")
 
     if action == "characters":
         rows = []
@@ -154,7 +154,7 @@ def manage_campaign(campaign: Path, saved: Path, entry: CampaignEntry, action: s
             if value["state"].get(DELETED) is not True:
                 guest = checkpoint["guests"][value["guest_id"]]
                 rows.append((key, value["name"], guest["name"], guest.get("steam_account", "-")))
-        return tuple(sorted(rows, key=lambda row: (row[1].casefold(), row[0]))[:MAX_CHARACTERS])
+        return tuple(sorted(rows, key=lambda row: (row[1].casefold(), row[0])))
     if action not in {"delete-save", "delete-character"}:
         raise ValueError("Unknown save management operation")
     storage = native_host_save.checkpoint_profile(saved.parent, checkpoint)
@@ -317,7 +317,7 @@ class TitleHostCampaigns:
 
     async def _run_management(self, entry, action, character, *, request=None):
         try:
-            rows = await asyncio.to_thread(self._manage, entry, action, character)
+            rows = (await asyncio.to_thread(self._manage, entry, action, character))[:MAX_CHARACTERS]
             data = str(len(rows)) + "".join(f"\n{key}\t{name}\t{creator}\t{account}"
                                             for key, name, creator, account in rows)
             if self._profile_avatars is not None and rows and (request is None or request is self._characters):

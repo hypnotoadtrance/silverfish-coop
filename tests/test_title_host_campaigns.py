@@ -11,8 +11,11 @@ import uuid
 
 from tools.silverfish import embedded_startup, native_host_save
 from tools.silverfish.campaign import CampaignError, CampaignFormatError, CampaignStore, CharacterError, StoreBusyError
-from tools.silverfish.title_handoff import Claim, TitleHandoff
-from tools.silverfish.title_host_campaigns import FILE, CampaignEntry, TitleHostCampaigns, campaign_entries, manage_campaign, saved_campaign
+from tools.silverfish.title_handoff import Claim, HostDefaults, TitleHandoff
+from tools.silverfish.title_host_campaigns import (
+    FILE, MAX_CHARACTERS, CampaignEntry, TitleHostCampaigns, campaign_entries, manage_campaign, saved_campaign,
+)
+from tools.silverfish.title_host_forms import HostForms
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from test_title_handoff import ready
 
@@ -144,6 +147,57 @@ class SavedCampaignTests(unittest.TestCase):
                          ["Default"])
         with self.assertRaisesRegex(ValueError, "different campaign profile"):
             saved_campaign(self.campaign, own_profile / "Saved", "Sibling")
+
+    def test_manage_characters_refreshes_the_same_save_after_a_new_character_arrives(self):
+        directory, _ = self.checkpoint("Expedition")
+        with CampaignStore(directory / "save") as store:
+            guest = store.issue_guest("Steam Friend")
+
+        def manage(entry, action, character):
+            return manage_campaign(self.campaign, self.saved, entry, action, character)
+
+        async def browse():
+            forms = HostForms(HostDefaults("Default", "127.0.0.1", 7777),
+                              lambda: campaign_entries(self.campaign, self.saved), manage)
+            await forms.open()
+            page = await forms.handle("manage", {})
+            await forms.handle(page.choices[0].key, {})
+            with CampaignStore(directory / "save") as store:
+                first = store.create_linked_character(guest["guest_id"], "Mara", "a" * 32)["character_id"]
+            page = await forms.handle("characters", {})
+            self.assertEqual(page.name, "host-characters", page.note)
+            self.assertEqual(page.choices[0].label, "Mara · Steam Friend")
+            await forms.handle(f"character-{first}", {})
+            confirmation = await forms.handle("delete-character", {})
+            self.assertEqual(confirmation.focus, "back")
+            with CampaignStore(directory / "save") as store:
+                second = store.create_linked_character(guest["guest_id"], "Émile", "b" * 32)["character_id"]
+            page = await forms.handle(confirmation.choices[1].key, {})
+            self.assertEqual(page.name, "host-manage")
+            self.assertIn("changed", page.note)
+            current = CampaignStore.read_existing(directory / "save")
+            self.assertEqual({key: row["name"] for key, row in current["characters"].items()},
+                             {first: "Mara", second: "Émile"})
+
+        asyncio.run(browse())
+
+    def test_all_saved_characters_are_available_to_the_paginated_native_manager(self):
+        directory, _ = self.checkpoint("Expedition")
+        with CampaignStore(directory / "save") as store:
+            guest = store.issue_guest("Steam Friend")
+        checkpoint = CampaignStore.read_existing(directory / "save")
+        owner = guest["guest_id"]
+        characters = {
+            str(uuid.uuid5(uuid.UUID(owner), str(index))): {"guest_id": owner, "name": f"Scout {index:03d}", "state": {}}
+            for index in range(MAX_CHARACTERS + 1)
+        }
+        checkpoint["characters"] = characters
+        CampaignStore._validate(checkpoint)
+        CampaignStore._write(directory / "save" / "campaign.json", checkpoint)
+        entry, = campaign_entries(self.campaign, self.saved)
+        rows = manage_campaign(self.campaign, self.saved, entry, "characters", None)
+        self.assertEqual([row[0] for row in rows], list(characters))
+        self.assertEqual(rows[-1][1:], (f"Scout {MAX_CHARACTERS:03d}", "Steam Friend", "-"))
 
     def test_resolve_v5_requalifies_the_selected_saved_campaign(self):
         directory, slot = self.checkpoint("Selected")
