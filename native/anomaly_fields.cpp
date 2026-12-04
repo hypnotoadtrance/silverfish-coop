@@ -2583,23 +2583,15 @@ namespace silverfish::native_anomaly_fields
             {
                 actor = spawn_resident_acid(world, *desired.pose);
                 if (!actor) return false;
-                const U::FWeakObjectPtr spawned{actor};
-                const bool advanced = advance_acid(actor, world, desired.phase);
-                if (!acid_actor(spawned, world)) return false;
-                if (!advanced)
-                {
-                    actor->K2_DestroyActor();
-                    return false;
-                }
-                // A late guest can first see the harmless residue, after the
-                // host has already played the pool's active presentation.
+                entry = view.spawned.emplace(view.spawned.end(), AcidActor{desired.id, actor, desired.pose});
                 if (desired.phase == 'e')
                 {
+                    // Let the stock fizzle finish before showing the expired
+                    // pool. Keep it alive across retries so its timeline runs.
+                    entry->awaiting_extinguished = true;
                     quiet_acid(actor);
-                    if (!acid_actor(spawned, world)) return false;
+                    if (!acid_actor(entry->actor, world) || !conceal_acid(actor)) return false;
                 }
-                view.spawned.push_back({desired.id, actor, desired.pose});
-                continue;
             }
             else
             {
@@ -2613,6 +2605,19 @@ namespace silverfish::native_anomaly_fields
                     actor->SetActorScale3D(U::FVector(scale[0], scale[1], scale[2]));
                     entry->pose = desired.pose;
                 }
+            }
+            if (entry->awaiting_extinguished)
+            {
+                remember_acid_pool(actor, world);
+                if (acid_reader.world.Get() != world || !acid_reader.destroying) return false;
+                const auto phase = acid_sample_phase(acid_reader, actor);
+                if (phase != 'e')
+                {
+                    if (phase == 'a') (void)apply_acid_phase(actor, 'f');
+                    return false;
+                }
+                actor->SetActorHiddenInGame(false);
+                entry->awaiting_extinguished = false;
             }
             if (!advance_acid(actor, world, desired.phase)) return false;
         }

@@ -1493,10 +1493,17 @@ async def stage_extinguished_acid(fixture, host):
 async def observe_rejoined_acid(shared, fixture, identity, stage):
     expected = {"extinguished": True, "damage_active": False, "hidden": False,
                 "collision": False, "sizzle": False}
-    async with asyncio.timeout(12):
-        while (state := await acid_pool_rejoin_state(fixture, stage["point"])) is None:
-            await asyncio.sleep(.12)
-    assert state == expected, state
+    state = None
+    try:
+        async with asyncio.timeout(15):
+            while (state := await acid_pool_rejoin_state(fixture, stage["point"])) != expected:
+                if state:
+                    assert state["hidden"] and not any(state[key] for key in ("damage_active", "collision", "sizzle")), state
+                await asyncio.sleep(.12)
+    except TimeoutError as error:
+        client = fixture.worker
+        roster = client.gameplay.get(native_anomaly_effects.ACID_POOLS)
+        raise AssertionError(f"The rejoined guest did not receive visible residue: {state!r}, roster {roster!r}") from error
     record(shared, "a-stock-acid-rejoin-residue", identity, verified=True, state=state, **stage)
     await witness(shared, "b-stock-acid-rejoin-retired", identity, timeout=12)
     async with asyncio.timeout(12):

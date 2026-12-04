@@ -18,6 +18,7 @@
         U::FWeakObjectPtr actor;
         std::optional<AcidPose> pose;
         bool retired{}, hidden{}, collision{}, playing{};
+        bool awaiting_extinguished{};
     };
 
     struct AcidView
