@@ -1,5 +1,6 @@
 // Included in the isolated stock Pause translation unit for the private travel proof.
 #include "guest_item.hpp"
+#include "guest_join.hpp"
 #include "datasilo_lift.hpp"
 #include "guest_primary_input.hpp"
 #include "stock_power.hpp"
@@ -2557,6 +2558,39 @@ namespace
 
     std::optional<std::string> run_seeded_wipe_fixture(const ZoneFixtureRequest& request)
     {
+        constexpr std::string_view resumed = "resume-wipe|";
+        if (request.action >= 106 && request.action <= 108 && request.pawn.starts_with(resumed) &&
+            enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF"))
+        {
+            auto text = std::string_view{request.pawn}.substr(resumed.size());
+            std::array<std::string_view, 4> parts;
+            for (auto& field : std::span{parts}.first<3>())
+            {
+                const auto split = text.find('|');
+                if (split == text.npos) return "stock_party_wipe_resume_arguments";
+                field = text.substr(0, split);
+                text.remove_prefix(split + 1);
+            }
+            parts.back() = text;
+            namespace guest = silverfish::native_guest_join;
+            auto* world = find<U::UWorld>(STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"));
+            const auto map = stock_overlaps[0].map;
+            if (!exact_token(parts[0]) || !exact_token(parts[1]) ||
+                !guest::ordinary_visit_matches(world, parts[0], request.token, map, parts[1]))
+                return "stock_party_wipe_resume_visit";
+            const auto guest_seat = guest::clock_seat(world, request.token, map);
+            if (!guest_seat || !live(guest_seat->pawn) || !live(guest_seat->save) ||
+                RC::to_utf8_string(guest_seat->pawn->GetFullName()) != parts[2])
+                return "stock_party_wipe_resume_pawn";
+            Seat seat;
+            Lease scope{request.token, Role::client, address(world),
+                        address(guest_seat->controller), address(guest_seat->pawn), 1};
+            if (!seat.bind(world, scope) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != guest_seat->save)
+                return "stock_party_wipe_resume_save";
+            auto input = request;
+            input.pawn = parts.back();
+            return stock_party_fixture_run(seat, input, Role::client);
+        }
         if (((request.action < 106 || request.action > 108) && request.action != 188) ||
             !enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF") || !wipe_fixture_lease ||
             request.token != wipe_fixture_lease->scene.token) return {};

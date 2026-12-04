@@ -352,6 +352,7 @@ async def cold_wipe_guest(shared, client, pause_exit, identity):
 
     prior = await message(shared / "b-cold-reserved.json", lambda row: _matches(identity, row), timeout=32)
     assert prior["guest_pid"] != engine.pid and prior["runtime"] != identity["runtime"], prior
+    fixture.use_resumed_wipe()
     screen = await _wipe_screen(fixture)
     down = await _wipe_state(fixture, "local")
     assert down["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(down), down

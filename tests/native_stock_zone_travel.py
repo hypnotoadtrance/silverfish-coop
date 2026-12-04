@@ -127,10 +127,15 @@ class StockZoneFixture:
         self.copy.argtypes, self.copy.restype = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32], ctypes.c_uint32
         self.worker, self.pause_exit, self.role = worker, pause_exit, role
         self._wipe_token = None
+        self._resumed_wipe = False
         self._crossroads_sample_token = None
 
     def reset_wipe_token(self):
         self._wipe_token = None
+
+    def use_resumed_wipe(self):
+        assert self.role == "guest" and self._wipe_token is None
+        self._resumed_wipe = True
 
     async def action(self, action, pawn=""):
         def offered():
@@ -140,13 +145,21 @@ class StockZoneFixture:
             return None
 
         def submit():
+            argument = pawn
             if action == 153:
                 token = self._crossroads_sample_token
             elif (106 <= action <= 108 or action == 188) and self._wipe_token:
                 token = self._wipe_token
+            elif 106 <= action <= 108 and self._resumed_wipe:
+                visit = self.worker.stock_interaction_scope()
+                if visit is None:
+                    return None
+                session, token, _, local = visit
+                save = self.worker.last_game.get("save_scope", "")
+                argument = f"resume-wipe|{session}|{save}|{local}|{pawn}"
             else:
                 token = offered()
-            if token and (serial := self.submit(token.encode("ascii"), action, pawn.encode("ascii"))):
+            if token and (serial := self.submit(token.encode("ascii"), action, argument.encode("ascii"))):
                 return serial, token
             return None
 
