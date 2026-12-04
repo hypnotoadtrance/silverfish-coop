@@ -11,6 +11,7 @@
 #include "stock_actor_reference.hpp"
 #include "stock_enemy_drops.hpp"
 #include "stock_explosion_cue.hpp"
+#include "stock_power.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
@@ -3319,7 +3320,9 @@ namespace silverfish::native_anomaly_fields
                 end_short_bolt(actor, reason);
                 record_resident_trap_end(actor, reason);
                 end_resident_glass(actor, reason);
-            }, {false, false, owner, STR("Record stock projectile and trap retirement")});
+                if (reason == U::EEndPlayReason::Destroyed)
+                    silverfish::native_stock_power::record_destroyed_lamp(actor);
+            }, {false, false, owner, STR("Record stock projectile, trap, and lamp retirement")});
         stock_actor_begin = H::RegisterBeginPlayPostCallback(
             [](Iteration& call, U::AActor* actor) {
                 finish_throwable(actor);

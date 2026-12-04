@@ -415,7 +415,64 @@ namespace silverfish::stock_power_fixture
 
     std::string read(const power::Seat& seat, std::string_view name)
     {
+        const bool frame_lamp = name.starts_with("frame-lamp@");
+        const bool sample_lamp = name.starts_with("sample-lamp@");
+        if (frame_lamp) name.remove_prefix(11);
+        if (sample_lamp) name.remove_prefix(12);
         if (!qualified(seat, name)) return "stock_power_fixture_scope_unavailable";
+        if (frame_lamp || sample_lamp)
+        {
+            if (!seat.server || !name.ends_with(":PersistentLevel.Prop_GassLight_02_C_1"))
+                return "stock_lamp_render_scope_unavailable";
+            auto* lamp = native_zone::find_level_actor(seat.world, name.substr(name.find(' ') + 1));
+            if (!live(lamp)) return sample_lamp ? "stock-lamp-absent" : "stock_lamp_render_actor_unavailable";
+            if (RC::to_utf8_string(lamp->GetFullName()) != name ||
+                lamp->GetLevel() != object_field(seat.world, STR("PersistentLevel")))
+                return "stock_lamp_render_identity_unavailable";
+            namespace reflection = silverfish::weather_reflection;
+            if (frame_lamp)
+            {
+                auto* pawn = static_cast<U::AActor*>(seat.pawn);
+                auto* controller = object_field(pawn, STR("Controller"));
+                const auto target = lamp->K2_GetActorLocation();
+                const auto origin = pawn->K2_GetActorLocation();
+                constexpr double degrees = 180. / std::numbers::pi;
+                constexpr std::array directions{std::array{0., 165.}, std::array{165., 0.},
+                    std::array{0., -165.}, std::array{-165., 0.}};
+                reflection::Call face{controller, STR("/Script/Engine.Controller:SetControlRotation"), 1, 24};
+                if (!face.structure(STR("NewRotation"), 0, 24, STR("/Script/CoreUObject.Rotator")))
+                    return "stock_lamp_render_camera_unavailable";
+                auto ordered = directions;
+                std::ranges::sort(ordered, [&](const auto& left, const auto& right) {
+                    auto distance = [&](const auto& direction) {
+                        return std::hypot(target.X() + direction[0] - origin.X(), target.Y() + direction[1] - origin.Y());
+                    };
+                    return distance(left) < distance(right);
+                });
+                for (const auto& direction : ordered)
+                {
+                    const U::FVector position{target.X() + direction[0], target.Y() + direction[1], target.Z() + 40.};
+                    if (!pawn->K2_TeleportTo(position, pawn->K2_GetActorRotation())) continue;
+                    const std::array rotation{std::atan2(-92., 165.) * degrees,
+                                              std::atan2(-direction[1], -direction[0]) * degrees, 0.};
+                    std::memcpy(face.data.data(), rotation.data(), sizeof(rotation));
+                    face.invoke(controller);
+                    return "stock-lamp-framed";
+                }
+                return "stock_lamp_render_position_unavailable";
+            }
+            auto* function = reflection::find<U::UFunction>(STR("/Script/Engine.Actor:WasRecentlyRendered"));
+            const auto size = function ? function->GetParmsSize() : 0;
+            reflection::Call rendered{lamp, STR("/Script/Engine.Actor:WasRecentlyRendered"), 2, static_cast<std::size_t>(size)};
+            auto* recent = rendered.param<U::FBoolProperty>(STR("ReturnValue"), sizeof(float), 1, true);
+            if (!recent || !rendered.param<U::FFloatProperty>(STR("Tolerance"), 0, sizeof(float)))
+                return "stock_lamp_render_readback_unavailable";
+            rendered.copy_at(0, .3f);
+            rendered.invoke(lamp);
+            return std::format("stock-lamp-render\t{}\t{}\t{}",
+                recent->GetPropertyValueInContainer(rendered.data.data()),
+                lamp->GetActorEnableCollision(), reflection::flag(lamp, STR("bActorIsBeingDestroyed")) == true);
+        }
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
@@ -490,7 +547,9 @@ namespace silverfish::stock_power_fixture
     std::string toggle_host_gas_lamp(const power::Seat& seat, std::string_view name)
     {
         const bool break_lamp = name.starts_with("break@");
+        const bool remove_lamp = name.starts_with("remove@");
         if (break_lamp) name.remove_prefix(6);
+        if (remove_lamp) name.remove_prefix(7);
         const auto state = !seat.server && qualified(seat, name) ? power::read(seat, name) : std::nullopt;
         if (!state)
             return "stock_gas_lamp_scope_unavailable";
@@ -498,6 +557,11 @@ namespace silverfish::stock_power_fixture
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name ||
             std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) == gas_lamp_classes.end())
             return "stock_gas_lamp_actor_unavailable";
+        if (remove_lamp)
+        {
+            static_cast<U::AActor*>(actor)->K2_DestroyActor();
+            return "stock_gas_lamp_removal_invoked";
+        }
         if (break_lamp)
         {
             if (state->powered || state->lamp != power::LampCondition::intact) return "stock_gas_lamp_not_unlit";

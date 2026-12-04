@@ -1025,6 +1025,31 @@ namespace
 
 namespace silverfish::native_stock_power
 {
+    void record_destroyed_lamp(U::AActor* actor)
+    {
+        if (!U::IsInGameThreadRaw() || !host.world.Get() || !live(host.pawn.Get()) || !live(host.save.Get()) ||
+            !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return;
+        auto* level = actor->GetLevel();
+        if (actor->GetOuterPrivate() != level || !visible_level(level, static_cast<U::UWorld*>(host.world.Get())))
+            return;
+        auto* role = field<U::FByteProperty>(actor, STR("Role"));
+        if (!role || role->GetPropertyValueInContainer(actor) != 3) return;
+        const auto* kind = profile(actor);
+        if (!kind || !kind->breakable_lamp()) return;
+
+        // Destruction can precede the first device scan of a visible level.
+        auto name = RC::to_utf8_string(actor->GetFullName());
+        if (actor_path(name).empty()) return;
+        const auto previous = std::ranges::find(host.entries, name, &Enrollment::name);
+        if (previous != host.entries.end())
+        {
+            previous->actor.Reset();
+            previous->level = level;
+        }
+        else if (host.entries.size() < max_actors)
+            host.entries.push_back({{}, level, kind, std::move(name), {}});
+    }
+
     std::optional<bool> capture_press(const Seat& seat, U::UObject* hit)
     {
         if (!seat.server || !live(hit)) return {};

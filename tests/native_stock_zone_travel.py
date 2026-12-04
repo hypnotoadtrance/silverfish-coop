@@ -49,6 +49,7 @@ STOCK_MELEE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_GAS_LAMP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF"
+STOCK_LAMP_RETIREMENT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LAMP_RETIREMENT_PROOF"
 STOCK_AVATAR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_AVATAR_PROOF"
 STOCK_GAS_LAMP_ACTION = 204
 STOCK_AVATAR_READ_ACTION = 205
@@ -2245,6 +2246,54 @@ async def prove_guest_gas_lamps(shared, fixture, client, identity):
     await prove_broken_gas_lamps(fixture)
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-gas-lamps-break.json", identity)
+
+
+async def prove_host_lamp_retirement(shared, fixture, engine, host, identity, checkpoint):
+    before = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    control, lamp = OBSERVATORY_GAS_LAMPS
+    matches = lambda row: quick_slot_match(identity, row)
+    baseline = await fixture.action(28, control)
+    assert baseline.startswith(b"power\t") and b"\tintact\t" in baseline, baseline
+    await message(shared / "a-lamp-render-ready.json", matches, timeout=16)
+    assert await fixture.action(STOCK_GAS_LAMP_ACTION, f"remove@{lamp}") == b"stock_gas_lamp_removal_invoked"
+    await wait_for(lambda: host.last_game.get(native_stock_switch.KEY, {}).get(lamp, {}).get("lamp") == "removed",
+                   "the host's removed lamp observation", timeout=8)
+    runtime.write_json(shared / "b-lamp-removed.json", {**identity, "control": baseline.decode("ascii")})
+    guest = await message(shared / "a-lamp-retirement.json", matches, timeout=14)
+    assert guest["readback"] in ("stock-lamp-absent", "stock-lamp-render\tfalse\tfalse\ttrue",
+                                  "stock-lamp-render\tfalse\tfalse\tfalse"), guest
+    assert await fixture.action(28, control) == baseline
+    assert fingerprint(engine.profile, engine.session_directory) == before and checkpoint(engine)["revision"] == revision
+
+
+async def prove_guest_lamp_retirement(shared, fixture, client, identity):
+    before = fingerprint(client.bridge.process.profile)
+    control, lamp = OBSERVATORY_GAS_LAMPS
+    assert await fixture.action(28, f"frame-lamp@{lamp}") == b"stock-lamp-framed"
+
+    async def read_until(accepted, timeout):
+        readback = None
+        try:
+            async with asyncio.timeout(timeout):
+                while True:
+                    readback = await fixture.action(28, f"sample-lamp@{lamp}")
+                    if any(readback.startswith(prefix) for prefix in accepted):
+                        return readback
+                    await asyncio.sleep(.12)
+        except TimeoutError as error:
+            host = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(lamp)
+            applied = client.last_game.get(native_stock_switch.KEY, {}).get(lamp)
+            raise AssertionError(f"Expected {accepted!r}; lamp readback {readback!r}; host {host!r}; applied {applied!r}") from error
+
+    baseline = await read_until((b"stock-lamp-render\ttrue\ttrue\tfalse",
+                                 b"stock-lamp-render\ttrue\tfalse\tfalse"), 6)
+    runtime.write_json(shared / "a-lamp-render-ready.json", {**identity, "readback": baseline.decode("ascii")})
+    report = await message(shared / "b-lamp-removed.json", lambda row: quick_slot_match(identity, row), timeout=10)
+    readback = await read_until((b"stock-lamp-absent", b"stock-lamp-render\tfalse\tfalse\t"), 9)
+    assert await fixture.action(28, control) == report["control"].encode("ascii")
+    assert fingerprint(client.bridge.process.profile) == before
+    runtime.write_json(shared / "a-lamp-retirement.json", {**identity, "readback": readback.decode("ascii")})
 
 
 async def prove_broken_gas_lamps(fixture):
@@ -7070,7 +7119,10 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
         await run_optional(shared, identity, "a", prove_guest_power(shared, fixture, client, identity),
                            name="power", area=OBSERVATORY)
-        if os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
+        if os.environ.get(STOCK_LAMP_RETIREMENT_FLAG) == "1":
+            await run_optional(shared, identity, "a", prove_guest_lamp_retirement(shared, fixture, client, identity),
+                               name="lamp-retirement", area=OBSERVATORY, timeout=48)
+        elif os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_gas_lamps(shared, fixture, client, identity),
                                name="gas-lamps", area=OBSERVATORY, timeout=48)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
@@ -8141,7 +8193,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
         await run_optional(shared, guest, "b", prove_host_power(shared, fixture, engine, host, guest, checkpoint),
                            name="power", area=OBSERVATORY)
-        if os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
+        if os.environ.get(STOCK_LAMP_RETIREMENT_FLAG) == "1":
+            await run_optional(shared, guest, "b", prove_host_lamp_retirement(shared, fixture, engine, host, guest, checkpoint),
+                               name="lamp-retirement", area=OBSERVATORY, timeout=48)
+        elif os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
             await run_optional(shared, guest, "b", prove_host_gas_lamps(shared, fixture, engine, guest, checkpoint),
                                name="gas-lamps", area=OBSERVATORY, timeout=48)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":

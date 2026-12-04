@@ -3,7 +3,7 @@
 #include "stock_door.hpp"
 
 namespace silverfish::native_interaction_input { struct ResidentPress; }
-namespace RC::Unreal { class UFunction; }
+namespace RC::Unreal { class AActor; class UFunction; }
 
 namespace silverfish::native_stock_power
 {
@@ -53,6 +53,7 @@ namespace silverfish::native_stock_power
     RC::Unreal::UObject* lantern_focus(const Seat& seat, RC::Unreal::UObject* looked_at);
     std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press);
     std::vector<Observation> observe_host(const Seat& seat);
+    void record_destroyed_lamp(RC::Unreal::AActor* actor);
     // A resolved persistent actor has no streamed occurrence. An unavailable target has no value.
     std::optional<RC::Unreal::UObject*> projection_target(const Seat& seat, std::string_view actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
