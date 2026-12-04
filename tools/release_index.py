@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from time import time_ns
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -14,8 +15,10 @@ INDEX = Path(__file__).resolve().parents[1] / "docs" / "RELEASES.md"
 def published_prereleases():
     page = 1
     releases = []
+    # The public release list can lag behind a just-published tag.
+    refresh = time_ns()
     while True:
-        url = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100&page={page}"
+        url = f"https://api.github.com/repos/{REPOSITORY}/releases?per_page=100&page={page}&refresh={refresh}"
         request = Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "SilverfishCoop-ReleaseIndex"})
         with urlopen(request, timeout=15) as response:
             batch = json.load(response)
