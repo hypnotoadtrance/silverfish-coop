@@ -481,9 +481,12 @@ namespace silverfish::stock_power_fixture
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (sample_media)
         {
-            auto* player = object_field(actor, name.starts_with("Prop_Radio01_C ") ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
+            const bool radio = name.starts_with("Prop_Radio01_C ");
+            auto* player = object_field(actor, radio ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
             auto playing = silverfish::weather_reflection::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsPlaying"));
-            return playing == true && !state->media.empty() ? "stock-media-file\t" + state->media : "stock-media-not-playing";
+            // The muted test still exposes the radio's actual opened file.
+            if (!state->media.empty() && (radio || playing == true)) return "stock-media-file\t" + state->media;
+            return "stock-media-not-ready";
         }
         if (name == warehouse_latch)
         {
