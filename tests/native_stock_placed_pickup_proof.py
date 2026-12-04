@@ -2,6 +2,7 @@
 
 import asyncio
 import math
+import time
 
 from tools.silverfish import native_loose_pickup, native_resident_placed_pickup, runtime
 from tools.silverfish.native_gold import valid_guid
@@ -81,6 +82,60 @@ async def _view(fixture, source, class_path, pawn="local", *, argument=None):
             assert valid_guid(guid) and guid not in rows and str(units) == amount, items
             rows[guid] = units
     return {"visible": visible == "1", "items": rows}
+
+
+async def _timed_action(fixture, verb, *, control=False):
+    prefix = "timed-control-" if control else "timed-"
+    report = "observed" if verb == "observe" else verb
+    return await _action(fixture, 113, prefix + verb, "stock-placed-timed-" + report,
+                         4 if verb == "observe" else 1, timeout=14)
+
+
+async def prove_host_streamed_timed(shared, fixture, engine, host, identity, checkpoint):
+    files = fingerprint(engine.profile, engine.session_directory)
+    revision = checkpoint(engine)["revision"]
+    await _timed_action(fixture, "load")
+    source, class_path, visible = await _timed_action(fixture, "observe")
+    assert visible == "true", source
+    await _timed_action(fixture, "activate")
+    state = host.resident_placed_pickups
+    await wait_for(lambda: state._stock_respawns.get(source) == (class_path, True),
+                   "the host's initial timed pickup availability", timeout=12)
+    sample = state._stock_revision
+    _write(shared, "b-timed-pickup-in-room", identity, source=source, class_path=class_path)
+    await _read(shared, "a-timed-pickup-in-room", identity, timeout=25)
+
+    await _timed_action(fixture, "unload")
+    await _timed_action(fixture, "unloaded")
+    await _timed_action(fixture, "load", control=True)
+    control, control_class, visible = await _timed_action(fixture, "observe", control=True)
+    assert control != source and visible == "true", (control, source)
+    await _timed_action(fixture, "activate", control=True)
+    await wait_for(lambda: state._stock_revision > sample and state._stock_respawns.get(control) == (control_class, True),
+                   "the refreshed census from the separate room", timeout=12)
+    assert state._stock_respawns.get(source) == (class_path, True), state._stock_respawns.get(source)
+    assert source not in state.frame(host)["items"]
+    _write(shared, "b-timed-pickup-host-unloaded", identity, source=source, control=control,
+           stock_revision=state._stock_revision, observed_at=time.monotonic())
+    guest = await _read(shared, "a-timed-pickup-host-unloaded", identity, timeout=20)
+    assert guest["source"] == source and guest["visible"] and guest["verified"]
+    assert fingerprint(engine.profile, engine.session_directory) == files and checkpoint(engine)["revision"] == revision
+
+
+async def prove_guest_streamed_timed(shared, fixture, client, identity):
+    files = fingerprint(client.bridge.process.profile)
+    await _timed_action(fixture, "load")
+    expected = await _read(shared, "b-timed-pickup-in-room", identity, timeout=25)
+    baseline = [expected["source"], expected["class_path"], "true"]
+    assert await _timed_action(fixture, "observe") == baseline
+    _write(shared, "a-timed-pickup-in-room", identity, source=baseline[0])
+    changed = await _read(shared, "b-timed-pickup-host-unloaded", identity, timeout=30)
+    # Observe a new snapshot in the same visit before checking the local stock actor.
+    await wait_for(lambda: client.gameplay.get(native_resident_placed_pickup.FRAME, {}).get("epoch") == identity["visit"]
+                   and client.gameplay_seen >= changed["observed_at"], "a post-unload stock snapshot", timeout=10)
+    assert await _timed_action(fixture, "observe") == baseline
+    assert fingerprint(client.bridge.process.profile) == files
+    _write(shared, "a-timed-pickup-host-unloaded", identity, source=baseline[0], visible=True, verified=True)
 
 
 QUEST_SOURCE = (f"{OBSERVATORY}|/Game/Classes/Maps/Maps_SafeZones/"

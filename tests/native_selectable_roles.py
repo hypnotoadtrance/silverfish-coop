@@ -42,6 +42,7 @@ NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 WORLD_BEFORE_JOIN = "world_before_guest_join"
+STREAMED_TIMED_PICKUP = "streamed_timed_pickup"
 SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
 ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
 EXTINGUISHED_ACID = "extinguished_acid_on_rejoin"
@@ -425,6 +426,11 @@ async def observe_host(work, engine, host, pause_exit):
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
         **admission,
     })
+    if options.get(STREAMED_TIMED_PICKUP) is True:
+        from ._native_stock_placed_pickup_proof_fixture import prove_host_streamed_timed
+
+        await prove_host_streamed_timed(shared, StockZoneFixture(host, pause_exit, "host"), engine, host,
+                                        {**joined, "map": frame["map"]}, checkpoint)
     if options.get(COLD_RESTART) is True:
         from ._native_selectable_recovery_fixture import cold_host, cold_travel_wipe_host, cold_wipe_host
 
@@ -649,6 +655,11 @@ async def observe_guest(client, pause_exit):
         replicated = await stock_world_before_join(StockZoneFixture(client, pause_exit, "guest"), staged)
         assert replicated == staged and fingerprint(engine.profile) == files
         runtime.write_json(shared / "a-world-before-join-proof.json", {**identity, **replicated, "verified": True})
+    if options.get(STREAMED_TIMED_PICKUP) is True:
+        from ._native_stock_placed_pickup_proof_fixture import prove_guest_streamed_timed
+
+        await prove_guest_streamed_timed(shared, StockZoneFixture(client, pause_exit, "guest"), client,
+                                         {**identity, "map": frame["map"]})
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 

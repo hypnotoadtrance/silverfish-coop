@@ -3032,7 +3032,8 @@ namespace
         return server ? RespawnSeat::Inactive : RespawnSeat::Host;
     }
 
-    void remember_resident_respawn(U::UWorld* world, U::AActor* actor, std::string source, std::string class_path)
+    void remember_resident_respawn(U::UWorld* world, U::AActor* actor, std::string source, std::string class_path,
+        bool available = false)
     {
         if (respawn_world.Get() != world)
         {
@@ -3041,11 +3042,10 @@ namespace
         }
         if (const auto prior = resident_respawns.find(source); prior != resident_respawns.end())
         {
-            prior->second.actor = actor;
-            prior->second.class_path = std::move(class_path);
+            prior->second = ResidentRespawn{actor, std::move(class_path), available};
         }
         else if (resident_respawns.size() < maximum_resident_respawns)
-            resident_respawns.emplace(std::move(source), ResidentRespawn{actor, std::move(class_path), {}});
+            resident_respawns.emplace(std::move(source), ResidentRespawn{actor, std::move(class_path), available});
         else return;
         ++resident_respawn_revision;
         resident_respawns_dirty = true;
@@ -3073,7 +3073,8 @@ namespace
             const U::FWeakObjectPtr observed{actor};
             if (!retire_resident_actor(world, actor, false) || observed.Get() != actor) return;
         }
-        remember_resident_respawn(world, actor, std::move(source->source), std::move(source->class_path));
+        remember_resident_respawn(world, actor, std::move(source->source), std::move(source->class_path),
+            resident_visible(actor));
     }
 
     void begin_loose_respawn(Iteration& call, U::UObject* context, U::UFunction* function)
@@ -4326,9 +4327,15 @@ namespace silverfish::native_authored_pickup
         {
             for (auto& [source, stock] : resident_respawns)
             {
-                auto* actor = stock.actor.Get();
-                stock.available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false) &&
-                    (!source.contains('|') || resident_visible(actor));
+                auto* actor = U::Cast<U::AActor>(stock.actor.Get());
+                if (source.contains('|'))
+                {
+                    // The guest may still have this room loaded. Its last stock outcome
+                    // remains valid while the host cannot observe the streamed instance.
+                    if (live(actor) && silverfish::native_zone::visible_actor_level(actor, world))
+                        stock.available = boolean(actor, STR("bActorIsBeingDestroyed"), false) && resident_visible(actor);
+                }
+                else stock.available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
             }
             resident_respawns_dirty = false;
         }
