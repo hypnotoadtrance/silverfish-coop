@@ -31,6 +31,7 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/GameplayStatics.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/Property/FSoftObjectProperty.hpp>
 #include <Unreal/SoftObjectPtr.hpp>
@@ -1397,6 +1398,8 @@ namespace
 
     std::string stock_avatar_fixture_read(const Seat& seat, std::string_view player)
     {
+        const bool detach = player.starts_with("detach@");
+        if (detach) player.remove_prefix(7);
         std::int32_t id{};
         const auto parsed = std::from_chars(player.data(), player.data() + player.size(), id);
         if (parsed.ec != std::errc{} || parsed.ptr != player.data() + player.size() || id < 0)
@@ -1415,15 +1418,56 @@ namespace
         const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->head_pivot &&
             object_field(view->head_pivot, STR("AttachParent")) == view->body &&
             socket->GetPropertyValueInContainer(view->head_pivot) == U::FName{STR("Head"), U::FNAME_Find};
+        U::UObject* tail{};
+        if (view->owns_body)
+        {
+            auto* type = find<U::UClass>(STR("/Script/Engine.SceneComponent"));
+            if (!type) return "stock_avatar_component_type_unavailable";
+            const auto children = view->pawn->K2_GetComponentsByClass(type);
+            if (children.Num() > 128) return "stock_avatar_component_limit";
+            const U::FName hips{STR("Hips"), U::FNAME_Find}, tail_socket{STR("TailSocket_01"), U::FNAME_Find};
+            for (auto* component : children)
+            {
+                if (!visible(component) || component->GetOuterPrivate() != view->pawn ||
+                    object_field(component, STR("AttachParent")) != view->body) continue;
+                auto* mount = field<U::FNameProperty>(component, STR("AttachSocketName"));
+                if (!mount) continue;
+                const auto name = mount->GetPropertyValueInContainer(component);
+                if (!name.IsNone() && (name == hips || name == tail_socket)) tail = component;
+            }
+        }
+        if (detach)
+        {
+            if (!view->owns_body || !attached || !visible(view->head) || view->head->GetOuterPrivate() != view->pawn)
+                return "stock_avatar_owned_attachment_unavailable";
+            const auto detach_part = [](U::UObject* component) {
+                namespace reflection = silverfish::weather_reflection;
+                reflection::Call call{component, STR("/Script/Engine.SceneComponent:K2_DetachFromComponent"), 4, 4};
+                const std::array<const U::TCHAR*, 3> rules{STR("LocationRule"), STR("RotationRule"), STR("ScaleRule")};
+                for (std::size_t index = 0; index < rules.size(); ++index)
+                {
+                    auto* rule = call.param<U::FEnumProperty>(rules[index], index, 1);
+                    if (!rule || !rule->GetEnum() || rule->GetEnum()->GetPathName() !=
+                        STR("/Script/Engine.EDetachmentRule")) return false;
+                    call.copy_at(index, std::uint8_t{1}); // KeepWorld.
+                }
+                if (!call.set_bool(STR("bCallModify"), 3, false)) return false;
+                call.invoke(component);
+                return !object_field(component, STR("AttachParent"));
+            };
+            if (!detach_part(view->head) || (tail && !detach_part(tail)))
+                return "stock_avatar_fixture_detach_unavailable";
+            return tail ? "stock-avatar-head-and-tail-detached" : "stock-avatar-head-detached";
+        }
         const auto* get_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
         const auto head = zone_fixture_vector(view->head, get_location);
         const auto neck = zone_fixture_vector(view->head_pivot, get_location);
         const double distance = head && neck ?
             std::hypot((*head)[0] - (*neck)[0], (*head)[1] - (*neck)[1], (*head)[2] - (*neck)[2]) : -1.;
-        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}", id,
+        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{}", id,
             RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible,
             visible(view->body) && live(object_field(view->body, STR("SkinnedAsset"))), view->owns_body,
-            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance);
+            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance, tail != nullptr);
     }
 
     bool stock_jammer_fixture_enabled()

@@ -25,6 +25,12 @@ def look_row(player, revision):
     ))
 
 
+def resident_host():
+    return service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation=SESSION),
+                        "build", None, "127.0.0.1", 0, False, None,
+                        native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+
+
 class ResidentAvatarRowsTests(unittest.TestCase):
     def test_only_the_stock_held_lighter_accepts_a_flame_mode(self):
         row = look_row(23, 9).split("|")
@@ -95,14 +101,14 @@ class ResidentAvatarRowsTests(unittest.TestCase):
                   f"{native_footsteps.PLAYER_ROW}\t12\t{HOST_PAWN}\n"
                   f"{native_footsteps.PLAYER_ROW}\t23\t{GUEST_PAWN}\n"
                   f"{avatar.STATUS_TAG}\t{SESSION}\t{SAVE}\t{SAVE}\t{OBSERVATORY}\t{HOST_PAWN}\t{look_row(12, 1)}\n")
-        host = SimpleNamespace(
-            zone_epoch=VISIT, stopping=False, transitioning=False, native_guest=True, resident_native_host=True,
-            last_seen=time.monotonic(), map_preflight=None, avatar_looks=avatar.HostLooks(),
-            authenticated_guest=lambda link: ("guest", "guest-character") if link == "guest-link" else None,
-            snapshot_for_guest=lambda *_: {"ok": True},
-            native_recipients=lambda: {"guest-character": member}, guest_lease_ids=lambda: leases,
-            last_game=bridge._parse_status(status),
-        )
+        host = resident_host()
+        host.zone_epoch = VISIT
+        host.last_seen = time.monotonic()
+        host.authenticated_guest = lambda link: ("guest", "guest-character") if link == "guest-link" else None
+        host.snapshot_for_guest = lambda *_: {"ok": True}
+        host.native_recipients = lambda: {"guest-character": member}
+        host.guest_lease_ids = lambda: leases
+        host.last_game = bridge._parse_status(status)
         guest_look = look_row(23, 5)
         report = {"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: guest_look}
         self.assertEqual(service.Host.guest_request(host, "unadmitted", report)["error"], "guest_not_active")
@@ -127,20 +133,15 @@ class ResidentAvatarRowsTests(unittest.TestCase):
         players = {HOST_PAWN: 1, **{pawn: player for player, pawn in enumerate(pawns.values(), 2)}}
         members = {character: {"pawn": pawn, "connected": True} for character, pawn in pawns.items()}
         look = {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, HOST_PAWN), "row": look_row(1, 1)}
-        host = SimpleNamespace(
-            stopping=False, transitioning=False, native_checkpoint_unsafe=False, zone_epoch=VISIT,
-            resident_native_host=True, last_game={"state": "hosting", "map": OBSERVATORY,
-                "save_scope": SAVE, "pawns": {"local": {"name": HOST_PAWN}},
-                native_footsteps.PLAYER_ROWS: players, avatar.LOCAL: look},
-            native_recipients=lambda: members, guest_lease_ids=lambda: {character: character for character in guests},
-            authenticated_guest=lambda peer: ("guest", peer) if peer in guests else None,
-            game_link_connected=Mock(return_value=True), avatar_looks=avatar.HostLooks(),
-            gameplay_change_scope=None, gameplay_change_state=None, gameplay_change_receipts={},
-            gameplay_change_avatar_rows={}, gameplay_change_quest_sources=frozenset(), party={},
-            stock_doors=service.native_stock_door.Interactions(), world_loot=service.native_world_loot.Projection(),
-            guest_wallet_receipts={}, guest_pickup_revisions={}, resident_quest_rewards=SimpleNamespace(earned={}),
-            voice_audio=service.native_voice.VoiceQueue(), stock_quest_journal=service.native_stock_quest_journal.HostView(),
-        )
+        host = resident_host()
+        host.zone_epoch = VISIT
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True,
+                          "save_scope": SAVE, "pawns": {"local": {"name": HOST_PAWN}},
+                          native_footsteps.PLAYER_ROWS: players, avatar.LOCAL: look}
+        host.native_recipients = lambda: members
+        host.guest_lease_ids = lambda: {character: character for character in guests}
+        host.authenticated_guest = lambda peer: ("guest", peer) if peer in guests else None
+        host.game_link_connected = Mock(return_value=True)
         transport = Mock(spec=service.link.HostLink)
 
         def current_views():

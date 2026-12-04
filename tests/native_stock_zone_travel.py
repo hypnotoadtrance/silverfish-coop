@@ -2357,23 +2357,37 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
     target = advertised["owner"]
     assert own != target and advertised["observer_pid"] != pid, advertised
     latest = ""
+    detached = ""
+    previous = ""
     try:
         async with asyncio.timeout(9):
             while True:
                 latest = (await fixture.action(STOCK_AVATAR_READ_ACTION, str(target))).decode("ascii")
                 if latest.startswith("avatar\t"):
-                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached, neck_distance = latest.split("\t")
+                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached, neck_distance, tail = latest.split("\t")
                     assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
                     if pawn_visible == body_visible == "true" and (
                         owns_body == "false" or (head_visible == attached == "true" and 0 <= float(neck_distance) <= 30)
                     ):
-                        return
+                        if owns_body == "false":
+                            assert not detached, latest
+                            return
+                        if detached:
+                            assert previous.split("\t")[2] == pawn, latest
+                            if detached == "stock-avatar-head-detached" or tail == "true":
+                                return
+                        else:
+                            previous = latest
+                            detached = (await fixture.action(STOCK_AVATAR_READ_ACTION, f"detach@{target}")).decode("ascii")
+                            assert detached == ("stock-avatar-head-and-tail-detached" if tail == "true"
+                                                else "stock-avatar-head-detached"), detached
                 await asyncio.sleep(.05)
     except TimeoutError as error:
         raise AssertionError(f"The {side} observer never saw the exact visible remote avatar. Last read {latest}") from error
     finally:
         runtime.write_json(shared / f"{side}-avatar-view.json", {
             **identity, "owner": target, "observer_pid": pid, "native_view": latest,
+            "detached": detached, "initial_view": previous,
         })
 
 

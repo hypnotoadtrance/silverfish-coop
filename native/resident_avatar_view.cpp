@@ -82,8 +82,8 @@ namespace
         std::int32_t id{-1};
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
-        Clock::time_point next_attempt{}, head_retry{};
-        bool seen{}, owns_body{}, hide_plumage{};
+        Clock::time_point next_attempt{}, head_retry{}, next_attachment_check{};
+        bool seen{}, owns_body{}, hide_plumage{}, has_plumage{}, has_tail{}, has_helmet{};
         EyeMaterial eyes;
     };
 
@@ -366,6 +366,35 @@ namespace
         entry.owns_body = false;
         entry.revision = 0;
         entry.head_retry = {};
+        entry.next_attachment_check = {};
+        entry.has_plumage = entry.has_tail = entry.has_helmet = false;
+    }
+
+    bool attached(U::UObject* component, U::UObject* parent)
+    {
+        return reflect::live(component) && reflect::live(parent) &&
+            reflect::object_field(component, STR("AttachParent")) == parent;
+    }
+
+    bool attachments_current(const Peer& entry, U::UObject* movement)
+    {
+        auto* body = entry.body.Get();
+        auto* head = entry.head.Get();
+        if (!attached(body, movement)) return false;
+        if (entry.head_retry != Clock::time_point{})
+        {
+            if (!attached(head, body)) return false;
+        }
+        else
+        {
+            auto* pivot = entry.head_pivot.Get();
+            if (!attached(pivot, body) || !attached(head, pivot)) return false;
+            auto* socket = reflect::member<U::FNameProperty>(pivot, STR("AttachSocketName"));
+            if (!socket || socket->GetPropertyValueInContainer(pivot) != U::FName{STR("Head"), U::FNAME_Find}) return false;
+        }
+        return (!entry.has_plumage || attached(entry.plumage.Get(), head)) &&
+            (!entry.has_helmet || attached(entry.helmet.Get(), head)) &&
+            (!entry.has_tail || attached(entry.tail.Get(), body));
     }
 
     bool set_part(U::FWeakObjectPtr& slot, U::AActor* pawn, U::UObject* parent, U::FName socket,
@@ -453,6 +482,8 @@ namespace
             entry.owns_body = body != nullptr;
             if (!body || !center_body(pawn, movement, body)) return false;
         }
+        else if (!attached(body, movement) &&
+            (!attach_component(body, movement, U::FName{}) || !center_body(pawn, movement, body))) return false;
         const bool body_changed = reference(body, STR("SkinnedAsset")) != selected.body;
         if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
             return false;
@@ -492,6 +523,10 @@ namespace
             tint_mesh(tail, profile);
             visibility(tail, true);
         }
+        entry.has_tail = tail != nullptr;
+        entry.has_plumage = entry.plumage.Get() != nullptr;
+        entry.has_helmet = entry.helmet.Get() != nullptr;
+        entry.next_attachment_check = frame.now + std::chrono::milliseconds{200};
         return show_head(entry, entry.head_retry == Clock::time_point{}) && visibility(body, true);
     }
 
@@ -555,8 +590,8 @@ namespace
             entry.movement = movement;
         }
         static const appearance::Appearance stock_look;
-        const auto& look = target ? target->look : stock_look;
-        const auto revision = target ? target->revision : 0;
+        const auto& look = target ? target->look : entry.applied ? *entry.applied : stock_look;
+        const auto revision = target ? target->revision : entry.revision;
         const bool visible_stock = reflect::live(read(live.skin, movement)) &&
             live.visible->GetPropertyValueInContainer(movement) && !live.hidden->GetPropertyValueInContainer(movement) &&
             !live.owner_only->GetPropertyValueInContainer(movement) &&
@@ -569,9 +604,12 @@ namespace
             return;
         }
         if (!entry.owns_body) entry.body = U::FWeakObjectPtr{};
-        if (entry.owns_body && entry.body.Get() && entry.head.Get() && entry.applied)
+        if (entry.owns_body && entry.body.Get() && entry.head.Get() && entry.applied &&
+            (!target || entry.revision == revision || same_look(*entry.applied, look)))
         {
-            if (!target || entry.revision == revision || same_look(*entry.applied, look))
+            const bool inspect = frame.now >= entry.next_attachment_check;
+            if (inspect) entry.next_attachment_check = frame.now + std::chrono::milliseconds{200};
+            if (!inspect || attachments_current(entry, movement))
             {
                 if (target) entry.revision = revision;
                 if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
