@@ -210,6 +210,30 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                         catalog_body=(payload + "\n").encode("ascii"))
         self.assertEqual(client.bridge.command.await_args_list, [expected, expected])
 
+    async def test_guest_reapplies_previous_frame_after_a_partial_projection(self):
+        rows = {"Jmr_CrossRoads": [1, 3]}
+        previous = {"map": OBSERVATORY, "epoch": VISIT, "rows": rows}
+        name = "MountedContact"
+        partial = {**previous, "rows": {**rows, name: [2, 4]},
+                   "templates": {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests"},
+                   "fallbacks": {name: "~2;Contact;Guide;-;1;Description;0;0"}}
+        world = {journal.KEY: previous}
+        command = AsyncMock(side_effect=[{}, {journal.KEY: {"partial": True}}, {}])
+        client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
+                                 gameplay_seen=10., gameplay={"host_world": world},
+                                 bridge=Mock(command=command), control=Mock())
+        view = journal.GuestView()
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await view.refresh(client)
+            world[journal.KEY] = partial
+            await view.refresh(client)
+        self.assertIsNone(view.applied)
+        world[journal.KEY] = previous
+        with patch.object(journal.time, "monotonic", return_value=11.2):
+            await view.refresh(client)
+        self.assertEqual(command.await_count, 3)
+        self.assertEqual(command.await_args_list[0], command.await_args_list[2])
+
     async def test_bridge_dispatches_journal_catalog_in_memory(self):
         body = b"Jmr_CrossRoads|1|3\n"
 

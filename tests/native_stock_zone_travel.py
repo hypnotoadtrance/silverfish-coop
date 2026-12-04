@@ -4233,18 +4233,13 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
             MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE and MOUNTED_JOURNAL_QUEST in frame.get("fallbacks", {}) else None
 
     frame = await wait_for(current_frame, "the host reporting the mounted journal template", timeout=10)
-    payload = journal._encode(frame["rows"], frame["templates"], frame.get("displays"), frame.get("flags"),
-                              frame.get("notes", ()), frame.get("trackers"), fallbacks=frame["fallbacks"])
-    receipts = await client.bridge.command(journal.PROJECT, visit, OBSERVATORY, "body", timeout=3,
-                                           catalog_body=(payload + "\n").encode("ascii"))
-    partial = receipts[journal.KEY]
-    assert partial.get("partial") is True and partial["rows"].get(stock) == frame["rows"][stock], partial
     step, final = seeded["steps"]
     expected_view = f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
-    assert partial["rows"].get(MOUNTED_JOURNAL_QUEST) == [step, final], partial
-    assert partial["fallbacks"].get(MOUNTED_JOURNAL_QUEST) == frame["fallbacks"][MOUNTED_JOURNAL_QUEST], partial
-    fallback_view = await fixture.action(74, "mounted-view-fallback")
-    assert fallback_view == expected_view, fallback_view
+    assert frame["rows"][MOUNTED_JOURNAL_QUEST] == [step, final], frame
+    assert stock in frame["rows"], frame
+    async with asyncio.timeout(8):
+        while await fixture.action(74, "mounted-view-fallback") != expected_view:
+            await asyncio.sleep(.1)
     mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
     runtime.write_json(shared / "a-mounted-journal-projected.json", {**identity, "row": expected})

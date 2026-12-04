@@ -563,6 +563,8 @@ class GuestView:
         if client.stock_interaction_scope() == scope:
             report = reply.get(KEY) if isinstance(reply, dict) else None
             if isinstance(report, dict) and report.get("partial") is True:
+                # A partial readback may already have changed the guest's journal.
+                self.applied = None
                 self.retry_at = time.monotonic() + 1
             else:
                 self.applied = payload
