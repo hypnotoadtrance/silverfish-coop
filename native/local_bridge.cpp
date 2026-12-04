@@ -7445,13 +7445,13 @@ namespace
         {
             const auto result = items::apply_detached_shot_contact(guest.pawn, guest.save, projectile,
                 contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat);
-            const bool applied = result == "damaged" || result == "defeated";
+            const bool applied = result == "damaged" || result == "defeated" || result == "impacted";
             if (!pellets || result.starts_with("mutation_unverified_"))
             {
                 outcome = {applied ? "applied" : std::string{result}, applied ? std::string{result} : "-"};
                 break;
             }
-            outcome.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : 'x');
+            outcome.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : result == "impacted" ? 'i' : 'x');
         }
         shot.contact_ordinals |= ordinals;
         shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect, sequence});

@@ -254,6 +254,8 @@ namespace silverfish::native_guest_item
     // Apply one authenticated stock reload settlement to the selected guest save.
     std::string_view project_ordinary_reload(RC::Unreal::UWorld* world, const ReloadProjection& projection);
     RC::Unreal::UObject* active_loki_barrel(RC::Unreal::UObject* pawn, RC::Unreal::UObject* receiver);
+    std::string projectile_world_identity(RC::Unreal::UWorld* world, RC::Unreal::UObject* target,
+        RC::Unreal::UObject* component, RC::Unreal::UObject* server);
     bool is_authored_destructible_contact(RC::Unreal::UObject* target, RC::Unreal::UWorld* world);
     std::string shared_contact_identity(RC::Unreal::UObject* target);
     bool bind_stock_npc_contact_reference(RC::Unreal::UObject* marker);

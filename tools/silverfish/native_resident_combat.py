@@ -37,7 +37,7 @@ _PROP = "!prop"
 _MAX_PROPS_PER_PROJECTILE = 4
 _PROP_EFFECT = re.compile(r"prop:([1-9][0-9]{0,4})")
 _PELLET_ORDINAL = re.compile(r"#(?:0|[1-9][0-9]?)")
-_PELLET_EFFECT = re.compile(rf"pellets:[dkx]{{1,{_MAX_PROJECTILES}}}")
+_PELLET_EFFECT = re.compile(rf"pellets:[dikx]{{1,{_MAX_PROJECTILES}}}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
@@ -238,12 +238,12 @@ def _parse_contact_geometry(body: str) -> tuple:
         raise ValueError("Invalid native projectile contact")
     actor, location, velocity, *details = fields
     player = native_guest_melee.player_identity(actor)
-    spawned = actor.startswith("npc:") and native_guest_melee.contact_identity(actor)
+    dynamic = actor.startswith(("npc:", "runtime:")) and native_guest_melee.contact_identity(actor, resident=True)
     if details:
         bone = details[0]
         missing_bone = bone == "-" and len(details) == 2
         valid_bone = _BONE.fullmatch(bone) and bone.lower() not in ("-", "none") and not any(ch in bone for ch in ";|@")
-        if player or not (missing_bone or valid_bone):
+        if player or actor.startswith("runtime:") or not (missing_bone or valid_bone):
             raise ValueError("Invalid native projectile hit bone")
     if len(details) == 2:
         health = details[1].split(",")
@@ -252,7 +252,7 @@ def _parse_contact_geometry(body: str) -> tuple:
             raise ValueError("Invalid native projectile defeat")
     point, motion = location.split(","), velocity.split(",")
     if (len(actor) > 256
-            or (actor_source_map(actor) is None and not (player or spawned)) or len(point) != 3
+            or (actor_source_map(actor) is None and not (player or dynamic)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")
@@ -267,7 +267,7 @@ def _contact_effect(body: str, effect: str) -> bool:
         match = _PROP_EFFECT.fullmatch(effect) if isinstance(effect, str) else None
         return match is not None and int(match[1]) <= 65535
     if not geometry.startswith("#"):
-        return effect in ("damaged", "defeated")
+        return effect in ("damaged", "defeated", "impacted")
     return (isinstance(effect, str) and _PELLET_EFFECT.fullmatch(effect) is not None
             and len(effect) - len("pellets:") == geometry.count(";") + 1)
 
@@ -343,9 +343,9 @@ class HostCombat:
         if action == CONTACT and report[2] not in (_DETONATION, _PROP):
             geometry = report[2]
             actors = [row[1] for row in geometry] if isinstance(geometry, tuple) else [geometry]
-            # Native settlement resolves a spawned NPC reference to its live owner in this visit's world.
+            # Native settlement resolves the shared references against this visit's exact live actors.
             for actor in actors:
-                if (not actor.startswith("npc:") and not native_guest_melee.player_identity(actor)
+                if (not actor.startswith(("npc:", "runtime:")) and not native_guest_melee.player_identity(actor)
                         and actor_source_map(actor) != visit.area):
                     raise party.RuleError("native_weapon_contact_target_scope")
         player = host.party["players"].get(character)

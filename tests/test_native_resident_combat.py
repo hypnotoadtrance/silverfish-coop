@@ -180,6 +180,19 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("damaged", "-"), fields)
 
+    def test_stock_projectile_can_report_an_impulse_on_a_shared_runtime_body(self):
+        body = CONTACT.replace(TARGET, "runtime:65535")
+        scope = (combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""), AREA, PAWN, "2")
+        record = combat.parse_input("\t".join((*scope, body)).encode("ascii"))
+        self.assertIsInstance(record, combat.ContactInput)
+        self.assertEqual(combat.parse_body(combat.CONTACT, record.body, 2)[2], "runtime:65535")
+        self.assertTrue(combat._contact_effect(record.body, "impacted"))
+        for invalid in (body.replace("65535", "65536"), body.replace("65535", "0123"), body + "|Spine1"):
+            self.assertIsNone(combat.parse_input("\t".join((*scope, invalid)).encode("ascii")))
+        pellets = PELLETS.replace("npc:65535", "runtime:65535")
+        self.assertTrue(combat._contact_effect(pellets, "pellets:id"))
+        self.assertFalse(combat._contact_effect(pellets, "pellets:i"))
+
     async def test_projectile_prop_report_and_ack_use_the_exact_receipt_identity(self):
         record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),
                                                 AREA, PAWN, "2", PROP_CONTACT)).encode("ascii"))

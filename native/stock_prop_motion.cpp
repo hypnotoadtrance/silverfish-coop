@@ -924,6 +924,16 @@ namespace silverfish::native_stock_prop_motion
             ? prop_root(actor, world, host) : nullptr;
     }
 
+    U::UObject* projectile_body(U::UWorld* world, U::UObject* actor, bool host)
+    {
+        if (!U::IsInGameThreadRaw() || !live(actor) || flag(actor, STR("BeingHeld")) != false ||
+            object_field(actor, STR("Holding Actor"))) return nullptr;
+        const bool placed = actor->HasAnyFlags(U::RF_WasLoaded);
+        if (placed && flag(actor, STR("bNetLoadOnClient")) != true) return nullptr;
+        auto* body = placed ? prop_root(actor, world, host) : runtime_body(world, actor, host);
+        return body && object_field(actor, STR("PropMesh")) == body ? body : nullptr;
+    }
+
     std::pair<unsigned, U::AActor*> find_guest_runtime(U::UWorld* world, U::UObject* connection,
         U::UObject* actor, unsigned wanted, U::UObject** matched_marker = nullptr)
     {

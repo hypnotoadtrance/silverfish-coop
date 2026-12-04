@@ -11,7 +11,10 @@
 #include "lenny_quest.hpp"
 #include "loot_escrow.hpp"
 #include "resident_stash_schema.hpp"
+#include "save_scope.hpp"
 #include "stock_board_contract.hpp"
+#include "stock_prop_motion.hpp"
+#include "zone_exit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1747,22 +1750,29 @@ namespace
         return true;
     }
 
-    constexpr auto authored_destructible_class =
-        STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C");
-    constexpr auto authored_destructible_damage =
-        STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C:DealDamage");
+    constexpr auto physics_prop_damage =
+        STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C:DealDamage");
 
-    bool authored_destructible(Unreal::UObject* actor, Unreal::UWorld* world)
+    const Unreal::TCHAR* placed_destructible_damage(Unreal::UObject* actor, Unreal::UWorld* world)
     {
-        if (!live(actor) || !actor->HasAnyFlags(Unreal::RF_WasLoaded)) return false;
-        auto* base = find<Unreal::UClass>(authored_destructible_class);
-        auto* damage = find<Unreal::UFunction>(authored_destructible_damage);
-        if (!base || !damage || !actor->IsA(base) || !available_projectile_target(actor, world) ||
-            actor->GetFunctionByNameInChain(damage->GetFName()) != damage) return false;
+        if (!live(actor) || !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+            !available_projectile_target(actor, world)) return nullptr;
         auto* health = field<Unreal::FDoubleProperty>(actor, STR("Health"));
         auto* destroying = field<Unreal::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
         const double hp = health ? health->GetPropertyValueInContainer(actor) : 0.;
-        return destroying && !destroying->GetPropertyValueInContainer(actor) && std::isfinite(hp) && hp > 0.;
+        if (!destroying || destroying->GetPropertyValueInContainer(actor) || !std::isfinite(hp) || hp <= 0.)
+            return nullptr;
+        constexpr std::array paths{
+            STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C:DealDamage"),
+            STR("/Game/Assets/StaticMeshes/Destructable/Static_DestructableObject_Master_BP.Static_DestructableObject_Master_BP_C:DealDamage"),
+        };
+        for (const auto* path : paths)
+        {
+            auto* method = find<Unreal::UFunction>(path);
+            auto* base = method ? Unreal::Cast<Unreal::UClass>(method->GetOuterPrivate()) : nullptr;
+            if (base && actor->IsA(base)) return path;
+        }
+        return nullptr;
     }
 
     bool takes_projectile_damage(Unreal::UObject* actor)
@@ -2088,15 +2098,30 @@ namespace
         const bool player = identity.starts_with("player:");
         auto* target = player ? silverfish::native_guest_melee::player_contact_target(identity, context.world)
                               : resolve_shared_npc(identity, context.world);
-        bool destructible = false;
-        if (!target && !player && !contact_number(identity) && valid_contact_path(identity))
+        namespace props = silverfish::native_stock_prop_motion;
+        Unreal::UObject* prop_body{};
+        const Unreal::TCHAR* environment_damage{};
+        if (!target && !player)
         {
-            const auto path = RC::to_generic_string(identity);
-            auto* placed = find<Unreal::UObject>(path.c_str());
-            if (authority(placed) && placed->GetPathName() == path && authored_destructible(placed, context.world))
+            Unreal::UObject* candidate{};
+            const bool runtime = identity.starts_with("runtime:");
+            if (runtime)
             {
-                target = placed;
-                destructible = true;
+                const auto serial = identity.substr(8);
+                if (serial.empty() || serial.size() > 5 || serial.front() == '0') return "native_weapon_contact_target";
+                unsigned id{};
+                const auto [end, error] = std::from_chars(serial.data(), serial.data() + serial.size(), id);
+                if (error != std::errc{} || end != serial.data() + serial.size() || !id || id > 65535)
+                    return "native_weapon_contact_target";
+                candidate = props::resolve_runtime_reference(context.world, silverfish::native_save_scope::selected_id(), id);
+            }
+            else if (valid_contact_path(identity))
+                candidate = silverfish::native_zone::find_level_actor(context.world, identity);
+            if (authority(candidate))
+            {
+                prop_body = props::projectile_body(context.world, candidate, true);
+                environment_damage = prop_body ? physics_prop_damage : placed_destructible_damage(candidate, context.world);
+                if (environment_damage) target = candidate;
             }
         }
         if (!target) return "native_weapon_contact_target";
@@ -2106,9 +2131,9 @@ namespace
         auto* health = field<Unreal::FDoubleProperty>(owner, player ? STR("PlayerHealth") : STR("Health"));
         const double before = health ? health->GetPropertyValueInContainer(owner) : 0.0;
         if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
-        if ((player || destructible) && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
+        if ((player || environment_damage) && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
         const auto* stock_damage = player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
-            : destructible ? authored_destructible_damage
+            : environment_damage ? environment_damage
             : STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage");
         ResidentDamageCall call;
         if (!call.bind(target, context.pawn, stock_damage)) return "native_weapon_contact_stock_schema";
@@ -2116,7 +2141,14 @@ namespace
         arguments.initialize(call.damage);
         arguments.initialize(call.hit);
         auto* data = arguments.data.data();
-        if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
+        if (prop_body)
+        {
+            const auto center = actor_aim_vector(target, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+            if (!center || squared_length(difference(*center, impact)) > 350.0 * 350.0 ||
+                !silverfish::native_guest_melee::build_stock_contact_hit(target, prop_body, impact, direction,
+                    call.hit, call.hit->ContainerPtrToValuePtr<void>(data))) return "native_weapon_contact_component";
+        }
+        else if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
         {
             if (guest_defeat && settle_reported_npc_defeat(target, context.pawn, health, before)) return "defeated";
             return "native_weapon_contact_component";
@@ -2154,9 +2186,14 @@ namespace
             after = health->GetPropertyValueInContainer(remaining);
             if (!std::isfinite(after)) return "mutation_unverified_guest_weapon_contact";
         }
-        if (after <= 0 || (destructible ? call.lethal->GetPropertyValueInContainer(data)
+        if (after <= 0 || (environment_damage ? call.lethal->GetPropertyValueInContainer(data)
                 : player ? boolean(remaining, STR("Dead"), true) : boolean(remaining, STR("Alive"), false)))
             return "defeated";
+        if (prop_body && force_magnitude > 0 && props::projectile_body(context.world, remaining, true) == prop_body)
+        {
+            props::apply_prop_impulse(remaining, prop_body, impact, impulse);
+            if (after >= before) return "impacted";
+        }
         return after < before ? "damaged" : "native_weapon_contact_no_damage";
     }
 
@@ -8402,9 +8439,24 @@ Unreal::UObject* silverfish::native_guest_item::shared_npc_reference(std::string
     return resolve_npc_reference(identity, world);
 }
 
+std::string silverfish::native_guest_item::projectile_world_identity(Unreal::UWorld* world, Unreal::UObject* target,
+    Unreal::UObject* component, Unreal::UObject* server)
+{
+    if (!Unreal::IsInGameThreadRaw() || !live(target) || !live(component) || component->GetOuterPrivate() != target)
+        return {};
+    namespace props = silverfish::native_stock_prop_motion;
+    if (auto* body = props::projectile_body(world, target, false); body && body == component)
+    {
+        if (target->HasAnyFlags(Unreal::RF_WasLoaded)) return shared_contact_identity(target);
+        const auto reference = props::guest_runtime_reference(world, server, target);
+        return reference ? std::format("runtime:{}", reference) : std::string{};
+    }
+    return placed_destructible_damage(target, world) ? shared_contact_identity(target) : std::string{};
+}
+
 bool silverfish::native_guest_item::is_authored_destructible_contact(Unreal::UObject* target, Unreal::UWorld* world)
 {
-    return Unreal::IsInGameThreadRaw() && authored_destructible(target, world);
+    return Unreal::IsInGameThreadRaw() && placed_destructible_damage(target, world);
 }
 
 std::string silverfish::native_guest_item::shared_contact_identity(Unreal::UObject* target)

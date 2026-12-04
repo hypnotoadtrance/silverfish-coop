@@ -2161,10 +2161,9 @@ namespace
         const bool player = !actor.empty();
         U::FWeakObjectPtr unresolved_npc;
         std::string bone;
-        const bool destructible = !player && items::is_authored_destructible_contact(target, world);
-        if (destructible)
-            actor = items::shared_contact_identity(target);
-        else if (!player)
+        if (!player) actor = items::projectile_world_identity(world, target, component, resident_shots.seat.server.Get());
+        const bool world_contact = !player && !actor.empty();
+        if (!player && !world_contact)
         {
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const bool spawned = silverfish::campaign_npc::is_spawned_stock_npc(target);
@@ -2198,7 +2197,7 @@ namespace
             STR("/Script/CoreUObject.Vector"));
         if ((actor.empty() && !unresolved_npc.Get()) || !point || !velocity ||
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
-        if (!player && !destructible && !resident_shots.contact)
+        if (!player && !world_contact && !resident_shots.contact)
         {
             auto* character = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
             auto* role = field<U::FByteProperty>(target, STR("Role"));
@@ -3102,9 +3101,11 @@ namespace silverfish::native_guest_primary_input
             const bool marked = (env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") ||
                 env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF")) &&
                 actor.starts_with("npc:") && silverfish::campaign_npc::is_spawned_stock_npc(target);
-            const bool destructible = jammer_proof && native_guest_item::is_authored_destructible_contact(target, world);
+            const bool prop = env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") &&
+                silverfish::native_stock_prop_motion::projectile_body(world, target, false);
+            const bool environment = prop || (jammer_proof && native_guest_item::is_authored_destructible_contact(target, world));
             const bool active_npc = (placed_enemy(target) || marked) && alive && alive->GetPropertyValueInContainer(target);
-            if ((!destructible && !active_npc) || actor.empty() ||
+            if ((!environment && !active_npc) || actor.empty() ||
                 !silverfish::campaign_npc::is_actor_in_visible_world(target, world))
                 return {false, "native_resident_shot_fixture_target_unavailable", before};
             const auto center = target->K2_GetActorLocation();
@@ -3116,10 +3117,10 @@ namespace silverfish::native_guest_primary_input
                 const auto& eye = *view.eye;
                 const double dx = center.X() - eye[0], dy = center.Y() - eye[1];
                 const double distance = std::hypot(dx, dy);
-                if (distance < (destructible ? 100.0 : 175.0) || distance > 440.0) return false;
+                if (distance < (environment ? 100.0 : 175.0) || distance > 440.0) return false;
                 constexpr double degrees = 180.0 / std::numbers::pi;
                 const std::array heights{20.0, 45.0, -20.0, 0.0, 70.0, -45.0};
-                for (const double height : std::span{heights}.first(destructible ? heights.size() : 3))
+                for (const double height : std::span{heights}.first(environment ? heights.size() : 3))
                 {
                     const double dz = center.Z() + height - eye[2];
                     const camera_pose::StockCameraPose candidate{
@@ -3153,8 +3154,8 @@ namespace silverfish::native_guest_primary_input
                 return false;
             };
             clear = clear || try_ring(260.0, 10.0) || try_ring(340.0, 10.0);
-            // A randomized jammer can sit on raised terrain with an angled hull.
-            if (!clear && destructible)
+            // Environment targets can be small or sit on raised terrain.
+            if (!clear && environment)
                 clear = try_ring(150.0, 50.0) || try_ring(260.0, 135.0) || try_ring(340.0, 180.0);
             if (!clear) return {false, "native_resident_shot_fixture_target_lane_unavailable", before};
         }
