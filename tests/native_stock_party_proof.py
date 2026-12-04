@@ -52,12 +52,15 @@ async def _hold_guest_wipe_arrival(shared, client, identity, names, wipe_id):
         del worker._send
 
 
-async def _verify_wipe_lease_expiry(shared, host, identity, names, character, wipe_id, recovered):
+async def _verify_wipe_lease_expiry(shared, host, bridge, identity, names, character, wipe_id, recovered):
     held = await _read(shared, f"a-{names}-arrival-held", identity, timeout=14)
     assert held["wipe"] == wipe_id
     worker = host.resident_wipe
     draft = worker.draft
     assert draft.identifier == wipe_id and draft.can_commit and worker.recovery is not None
+    receipt = await worker.command(bridge, draft.visit, "host", draft.members["host"].pawn,
+                                   wipe_id, "retire", character)
+    assert receipt == worker.recovery
     assert character in host.roles().values() and character not in worker.arrived
     before = worker.retry_at
     await wait_for(lambda: worker.retry_at > before, "wipe barrier with the guest lease reserved", timeout=4)
@@ -944,6 +947,17 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             assert draft.choices.keys() == {"host"} and not draft.can_commit
             waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
             assert waiting["widget"] == initial["widget"] and same_world()
+            commands = host.resident_wipe
+            guest_scope = (engine.bridge, draft.visit, character, pawn, draft.identifier)
+            host_scope = (engine.bridge, draft.visit, "host", draft.members["host"].pawn, draft.identifier)
+            argument = draft.rules.argument(guest_items[:1], f"SFCoop_{draft.bag_id(character)}")
+            plan = await commands.command(*guest_scope, "prepare", argument)
+            assert plan.bag and guest_items[1] in plan.dropped
+            assert await commands.command(*host_scope, "retire", character) is True
+            assert await commands.command(*guest_scope, "capture") == draft.manifests[character]
+            replaced = await commands.command(*guest_scope, "prepare", argument)
+            assert replaced == plan
+            assert (await _wipe_state(fixture, pawn))["inventory"] == guest_before["inventory"]
             _write(shared, f"b-{names}-collected", identity, wipe=draft.identifier, sentinel_released=True)
             _write(shared, f"b-{names}-waiting", identity, wipe=draft.identifier)
         first = await _read(shared, f"a-{names}-waiting", identity, timeout=18)
@@ -987,7 +1001,8 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
                          and row.get("wipe_id") == first["wipe"]), None)
 
         if mode == "preserve":
-            receipt = await _verify_wipe_lease_expiry(shared, host, identity, names, character, first["wipe"], recovered)
+            receipt = await _verify_wipe_lease_expiry(shared, host, engine.bridge, identity, names, character,
+                                                     first["wipe"], recovered)
         else:
             receipt = await wait_for(recovered, f"same-map {mode} wipe placement and both Continue receipts", timeout=18)
         assert receipt["map"] == identity["map"] and receipt["confirmed"] == 2, receipt
@@ -1028,7 +1043,8 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
                guest_first=not host_first, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
                bone_recovered=bool(bags), verified_after_collection=mode == "extract",
-               guest_lease_expiry=mode == "preserve", native_selection_retirement=mode == "preserve")
+               guest_lease_expiry=mode == "preserve", native_selection_retirement=mode == "preserve",
+               native_prepared_retirement=mode == "extract", native_recovery_replayed=mode == "preserve")
         cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
                        "regen": [local["regen"], remote["regen"]], "guest_first": not host_first}
