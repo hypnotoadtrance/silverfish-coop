@@ -2,12 +2,15 @@
 
 import asyncio
 import os
+import time
+import uuid
 
 from tools.silverfish import native_title_entry, runtime
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
+from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
 from tools.silverfish.steam_session import _avatar_hex
-from tools.silverfish.steam_transport import PublicLobby, SteamRoute
+from tools.silverfish.steam_transport import PublicLobby, SteamLobbyChanged, SteamRoute
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
 from tools.silverfish.title_host_forms import HostForms
@@ -126,12 +129,22 @@ async def verify(engine, progress):
             assert claim.stock_creator and not claim.stock_resume and claim.friendly_fire
             assert claim.direct_password == "fixture-only-password"
             requests.append({"role": "host", "campaign": claim.host_settings[0], "creator": True, "password_transferred": True})
-        else:
-            draft, profile, character = claim.join_settings
-            assert draft in {DRAFT, STEAM_DRAFT} and profile == "" and character == CHARACTER
-            requests.append({"role": "join", "character_selected": True, "steam": draft == STEAM_DRAFT})
-        # The proof stops at the real resident plan boundary. No test starts a network session.
-        raise ValueError("The fixture validated the title choice")
+            raise ValueError("The fixture validated the host choice")
+        draft, profile, character = claim.join_settings
+        assert draft in {DRAFT, STEAM_DRAFT} and profile == "" and character == CHARACTER
+        requests.append({"role": "join", "character_selected": True, "steam": draft == STEAM_DRAFT})
+        status = {}
+
+        async def refuse():
+            # Use the stock title handoff and substitute the authenticated join result.
+            now = time.time()
+            status.update(schema=1, generation=uuid.uuid4().hex, pid=os.getpid(), role="client",
+                          started_unix=now, updated_unix=now, active=False, state="failed", cleanup_failed=False)
+            if draft == STEAM_DRAFT:
+                raise SteamLobbyChanged()
+            raise JoinRefused("wipe_in_progress")
+
+        return SessionPlan(refuse, lambda: status, lambda _: False)
 
     async def never_start():
         raise AssertionError("The fixture must stop at the resident plan boundary")
@@ -225,6 +238,7 @@ async def verify(engine, progress):
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("host", "join"), focus="join")
         assert requests and requests[-1]["role"] == "join" and len(requests) == 2, requests
+        assert owner._last_failure["reason"] == "wipe_in_progress" and "after they respawn" in forms._page.note
         assert catalogue.requests == [("127.0.0.1", "31959", False)]
 
         progress["step"] = "steam"
@@ -249,6 +263,7 @@ async def verify(engine, progress):
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("steam-public",), focus="join")
         assert requests[-1]["steam"] is True and steam.cancelled == [11, 14, 13]
+        assert owner._last_failure["code"] == "steam_lobby_closed" and "The Steam lobby closed" in forms._page.note
         assert [port for _, port, _ in catalogue.requests[1:]] == ["31960", "31962", "31962", "31962", "31960"]
 
         progress["step"] = "singleplayer"
@@ -265,6 +280,7 @@ async def verify(engine, progress):
             "mock_public_and_invite": True, "native_failure_notices": True, "stock_widget_focus": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,
+            "gameplay_refusal_reason": "wipe_in_progress", "steam_launch_refusal": "steam_lobby_closed",
             "manage_character_avatar": True, "join_character_avatar": True}
 
 

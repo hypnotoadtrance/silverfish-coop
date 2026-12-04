@@ -14,6 +14,7 @@ import uuid
 from . import native_session_exit, native_title_entry, runtime
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
+from .join_admission import JoinRefused
 from .steam_transport import SteamLobbyChanged
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
@@ -325,8 +326,8 @@ class TitleSession:
             while self._bridge.process.poll() is None:
                 snapshot = self._native_forms.snapshot() if self._native_forms is not None else self._bridge.snapshot()
                 plans = {} if self._resident and snapshot is not None and not self._solo_title(snapshot) else self._plans
-                offered = self._handoff.refresh(snapshot, plans, host_defaults=self._host_defaults,
-                                                notice=self._notice)
+                stock_notice = self._notice if self._native_forms is None else None
+                offered = self._handoff.refresh(snapshot, plans, host_defaults=self._host_defaults, notice=stock_notice)
                 if self._native_forms is not None:
                     offered = await self._native_forms.offer(self._handoff.generation if offered else None,
                                                              actions, snapshot, notice=self._notice,
@@ -437,6 +438,7 @@ class TitleSession:
         progress, ready_at, child_generation = None, None, None
         creator_sequence = 0
         runtime_wait_started = False
+        admission_reason = None
         error = "child_exited_before_ready"
         self._starting = True
         self._cancel_requested = False
@@ -555,8 +557,12 @@ class TitleSession:
                 if task.cancelled():
                     error = "start_cancelled"
                 elif task.done() and (failure := task.exception()) is not None:
-                    error = ("steam_lobby_closed" if claim.action == "join" and isinstance(failure, SteamLobbyChanged)
-                             else "launch_failed")
+                    error = "launch_failed"
+                    if claim.action == "join":
+                        if isinstance(failure, SteamLobbyChanged):
+                            error = "steam_lobby_closed"
+                        elif isinstance(failure, JoinRefused) and failure.reason is not None:
+                            error, admission_reason = "join_refused", failure.reason
         except (OSError, RuntimeError, ValueError):
             if retired:
                 error = "session_failed"
@@ -581,9 +587,10 @@ class TitleSession:
                 raise asyncio.CancelledError
         status = _read_plan_status(plan)
         current = _is_attempt(status, baseline, started_wall, claim.action, producer_pid())
-        cleanup_proven = (current and status.get("active") is False and status["generation"] == child_generation
+        cleanup_proven = (current and status.get("active") is False
+                          and (child_generation is None or status["generation"] == child_generation)
                           and status.get("state") in {"failed", "stopped"} and status.get("cleanup_failed") is not True)
-        unsafe = (current and status.get("active") is True) or (child_generation is not None and not cleanup_proven)
+        unsafe = (current or child_generation is not None) and not cleanup_proven
         if self._resident and cleanup_proven:
             try:
                 await self._wait_for_solo_return(original_title[0])
@@ -611,7 +618,14 @@ class TitleSession:
                             if isinstance(identity, str) and type(revision) is int and revision > 0:
                                 self._recover_host = partial(plan.recover_host, (identity, revision))
         if self._resident and not unsafe and not retired and error != "start_cancelled":
-            self._notice = "steam-closed-join" if error == "steam_lobby_closed" else f"start-{claim.action}"
+            self._notice = f"start-{claim.action}"
+            if self._native_forms is not None:
+                if error == "steam_lobby_closed":
+                    self._notice = "steam-closed-join"
+                elif admission_reason is not None:
+                    self._notice = f"refusal-{admission_reason}-join"
         self._last_failure = dict(attempt, code="cleanup_unverified" if unsafe else error)
+        if not unsafe and admission_reason is not None:
+            self._last_failure["reason"] = admission_reason
         self._publish("cleanup_unverified" if unsafe else "failed", attempt=attempt)
         return unsafe

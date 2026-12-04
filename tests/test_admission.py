@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.runtime import MAP
 from tools.silverfish.service import NATIVE_RUNTIME_RETIRING, PROTOCOL, Client, Host, open_admission
@@ -155,6 +156,20 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
 
                 transport.disconnect.assert_awaited_once_with()
                 control.event.assert_not_called()
+                self.assertIsNone(client.host_session)
+
+    async def test_gameplay_refusal_exposes_only_recognized_reasons(self):
+        invite = dict(self.invite, guest_id="guest", credential="credential", character_id="scout", game_build="build")
+        for reason, recognized in (("wipe_in_progress", "wipe_in_progress"), ("private credentials", None), ([], None)):
+            with self.subTest(reason=reason):
+                transport = Mock(address=("127.0.0.1", 7778), game_access=False, runtime_id=None, connect=AsyncMock(return_value={
+                    "accepted": False, "reason": reason,
+                }))
+                client = Client(Mock(), transport, invite, Mock())
+                with self.assertRaises(JoinRefused) as refusal:
+                    await client.connect()
+                self.assertEqual(refusal.exception.reason, recognized)
+                self.assertIn("respawn" if recognized else "Host declined admission", str(refusal.exception))
                 self.assertIsNone(client.host_session)
 
 

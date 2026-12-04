@@ -9,6 +9,7 @@ import time
 import uuid
 
 from . import native_host_save, native_title_entry
+from .join_admission import REFUSAL_MESSAGES
 from .local_bridge import _loaded_bridge_library
 from .steam_transport import SteamBuildMismatch
 from .title_form_model import Choice, GuestCharacter, GuestCreation, Page, Selection
@@ -35,6 +36,7 @@ _NOTICE_TEXT = {
     "steam-closed-join": "The Steam lobby closed before the game could start. Rejoin when the host is ready.",
     "start-host": "Could not start the campaign. Review the Host settings and try again.",
     "start-join": "Could not join the campaign. Check the connection and try again.",
+    **{f"refusal-{reason}-join": message for reason, message in REFUSAL_MESSAGES.items()},
 }
 _NOTICE_PAGE = "multiplayer-recovery"
 _CREATOR_STAGES = {"opening", "creating", "returning", "captured", "cancelled", "failed"}

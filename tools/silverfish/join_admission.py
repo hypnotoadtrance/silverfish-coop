@@ -1,0 +1,22 @@
+"""Recognized gameplay admission refusals for Direct IP and Steam joins."""
+
+REFUSAL_MESSAGES = {
+    "host_unavailable": "The host's campaign is unavailable. Join again after the host reopens it.",
+    "travel_in_progress": "The party is changing maps. Join again after it arrives.",
+    "wipe_in_progress": "The party is recovering from a wipe. Join again after they respawn.",
+    "party_full": "The campaign is full. Join again when a slot opens.",
+    "slot_reserved": "The last slot is reserved for a disconnected player. Try again shortly.",
+    "guest_already_connected": "The host still sees your previous connection. Try again shortly.",
+    "native_runtime_retiring": "The host is still clearing your previous connection. Try again shortly.",
+    "previous_pawn_still_present": "Your previous character is still in the session. Try again shortly.",
+    "native_roster_unavailable": "The host could not assign you a player slot. Try again shortly.",
+    "guest_or_character_unavailable": "The host could not find your selected character. Reopen the character list.",
+    "direct_enrollment_required": "Your connection to this host has expired. Reopen Join to connect again.",
+    "incompatible_game_or_protocol": "The host and guest builds are incompatible. Install the same build on both PCs.",
+}
+
+
+class JoinRefused(RuntimeError):
+    def __init__(self, reason: object):
+        self.reason = reason if isinstance(reason, str) and reason in REFUSAL_MESSAGES else None
+        super().__init__(REFUSAL_MESSAGES.get(self.reason, "Host declined admission"))

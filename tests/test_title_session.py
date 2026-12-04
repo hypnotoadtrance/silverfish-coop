@@ -10,7 +10,9 @@ import uuid
 from test_title_handoff import ready
 from tools.silverfish import native_title_entry, runtime, service, title_host_campaigns, title_session
 from tools.silverfish.control import Control
+from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
+from tools.silverfish.steam_transport import SteamLobbyChanged
 from tools.silverfish.title_form_model import Choice, Page
 from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE, TitleHandoff
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession, host_plan, join_plan
@@ -502,6 +504,55 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         wire.reply.reset_mock()
         await forms.service(handoff)
         wire.reply.assert_not_called()
+
+    async def test_native_join_failure_returns_to_title_with_the_reason_and_can_retry(self):
+        for error, code, hint in ((JoinRefused("wipe_in_progress"), "join_refused", "after they respawn"),
+                                  (SteamLobbyChanged(), "steam_lobby_closed", "The Steam lobby closed")):
+            with self.subTest(code=code):
+                child = Child("join")
+                saved = self.directory.resolve()
+                wire = Mock(lease=7)
+                wire.action.return_value = None
+                forms = NativeTitleForms(wire, Mock(), saved)
+
+                def title_frame():
+                    frame = self.bridge.snapshot()
+                    frame["save_scope"] = None
+                    frame[native_title_entry.STARTUP_KEY] = dict(map=frame["map"], sequence=frame["sequence"],
+                                                                 saved_directory=str(saved))
+                    return frame
+
+                forms.snapshot = title_frame
+
+                async def fail():
+                    child.publish("failed", cleanup_failed=False)
+                    raise error
+
+                plan = SessionPlan(fail, lambda: child.state, lambda _: False)
+                session = TitleSession(self.bridge, {"join": plan}, resident=True, native_forms=forms,
+                                       title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+                with patch.object(session, "_wait_for_solo_return", wraps=session._wait_for_solo_return) as returned:
+                    task = asyncio.create_task(session.run())
+                    try:
+                        initial = await self.wait(lambda: forms._generation)
+                        snapshot = forms.snapshot()
+                        request = uuid.uuid4().hex
+                        self.assertIsNone(session._handoff.queue_local(snapshot, initial, request, "join"))
+                        await self.wait(lambda: wire.reply.called or task.done())
+                        if task.done():
+                            task.result()
+                        returned.assert_awaited_once()
+                        self.assertNotEqual(forms._generation, initial)
+                        page = wire.reply.call_args.args[-1]
+                        self.assertIn(hint, page.note)
+                        self.assertEqual(page.focus, "join")
+                        expected = dict(action="join", code=code, generation=initial, request_id=request)
+                        if code == "join_refused":
+                            expected["reason"] = "wipe_in_progress"
+                        self.assertEqual(self.status()["last_failure"], expected)
+                        self.assertFalse(self.descriptor_path.exists())
+                    finally:
+                        await self.stop(task)
 
     async def test_failed_ready_host_reoffers_campaign_only_when_cleanup_is_verified(self):
         saved = self.directory.resolve() / "game-user" / "Saved"

@@ -35,6 +35,7 @@ from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
 from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
+from .join_admission import JoinRefused
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
                            GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
                            LocalCommandReplyUnavailable)
@@ -7328,7 +7329,7 @@ class Client:
         )
         if not result.get("accepted") or not self.transport.game_access:
             self.next_retry = time.monotonic() + 3
-            raise RuntimeError("Host declined admission")
+            raise JoinRefused(result.get("reason") if result.get("accepted") is False else None)
         if result.get("character_id") != request["character_id"]:
             await self.transport.disconnect()
             raise RuntimeError("Host admission did not confirm the selected character")
@@ -10866,8 +10867,9 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
         except (Exception, asyncio.CancelledError) as error:
             result = "stopped" if isinstance(error, asyncio.CancelledError) else "failed"
             reason = client.session_stop_reason if client else None
+            refusal = {"admission_reason": error.reason} if isinstance(error, JoinRefused) else {}
             report_fault(control, "client_stopping", error, outcome=result,
-                         reason=reason or ("client_cancelled" if result == "stopped" else "client_session_failed"))
+                         reason=reason or ("client_cancelled" if result == "stopped" else "client_session_failed"), **refusal)
             raise
         finally:
             reason = client.session_stop_reason if client else None
