@@ -18,7 +18,7 @@ class FloodJammerObjectiveTests(unittest.IsolatedAsyncioTestCase):
                 area = spec.objective_map
                 binding = session, visit, area, pawn
                 projection = jammer.JammerPlayback()
-                client = SimpleNamespace(last_game={"save_scope": save}, gameplay_seen=time.monotonic(),
+                client = SimpleNamespace(last_game={"save_scope": save, jammer.RESIDENT_INSTANCE: 5}, gameplay_seen=time.monotonic(),
                     stock_interaction_scope=lambda: binding, bridge=SimpleNamespace(command=AsyncMock(
                         return_value={jammer.RESIDENT_VIEW: {"map": area, "epoch": visit}})))
                 frame = {"map": area, "epoch": visit, "state": pose}
@@ -29,10 +29,46 @@ class FloodJammerObjectiveTests(unittest.IsolatedAsyncioTestCase):
                 await projection.project(client, {**frame, "state": "hidden"}, binding)
                 sent = client.bridge.command.await_args_list
                 self.assertEqual([call.args for call in sent], [
-                    (jammer.RESIDENT, area, session, visit, save, pawn, pose),
-                    (jammer.RESIDENT, area, session, visit, save, pawn, "hidden"),
+                    (jammer.RESIDENT, area, session, visit, save, pawn, f"5;{pose}"),
+                    (jammer.RESIDENT, area, session, visit, save, pawn, "5;hidden"),
                 ])
                 self.assertTrue(all(call.kwargs["skip_if_busy"] for call in sent))
+
+    async def test_destroyed_jammer_waits_for_guest_actor_and_reapplies_to_replacement(self):
+        area = jammer.CROSSROADS_JAMMER.objective_map
+        session, visit, save = "1" * 32, "2" * 32, "3" * 32
+        pawn = "Player_FP_C admitted guest"
+        binding = session, visit, area, pawn
+        command = AsyncMock(return_value={jammer.RESIDENT_VIEW: {"map": area, "epoch": visit}})
+        client = SimpleNamespace(last_game={"save_scope": save}, gameplay_seen=time.monotonic(),
+                                 stock_interaction_scope=lambda: binding, bridge=SimpleNamespace(command=command))
+        projection = jammer.JammerPlayback()
+        frame = {"map": area, "epoch": visit, "state": "hidden"}
+
+        await projection.project(client, frame, binding)
+        command.assert_not_awaited()
+        for instance in (5, 6):
+            client.last_game[jammer.RESIDENT_INSTANCE] = instance
+            await projection.project(client, frame, binding)
+            await projection.project(client, frame, binding)
+            del client.last_game[jammer.RESIDENT_INSTANCE]
+            await projection.project(client, frame, binding)
+        self.assertEqual([call.args for call in command.await_args_list], [
+            (jammer.RESIDENT, area, session, visit, save, pawn, "5;hidden"),
+            (jammer.RESIDENT, area, session, visit, save, pawn, "6;hidden"),
+        ])
+
+    def test_jammer_instance_is_read_only_from_a_guest_on_an_objective_map(self):
+        area = jammer.CROSSROADS_JAMMER.objective_map
+        bridge = runtime.Bridge(Path("unused"), None)
+        status = (f"schema\t1\nseq\t8\nsession\tclient\tconnected\t{area}\t1\t0\n"
+                  "native-resident-guest-status\t1\n")
+        row = "native-resident-jammer-instance\t"
+        self.assertEqual(bridge._parse_status(status + row + "5\n")[jammer.RESIDENT_INSTANCE], 5)
+        for rejected in (status.replace(area, jammer.OBSERVATORY) + row + "5\n",
+                         status.replace("\tclient\tconnected", "\thost\thosting") + row + "5\n",
+                         *(status + row + value + "\n" for value in ("0", "-1", str(2**64), "٥"))):
+            self.assertNotIn(jammer.RESIDENT_INSTANCE, bridge._parse_status(rejected))
 
     async def test_board_readback_requires_cooked_faction_ordinals(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))

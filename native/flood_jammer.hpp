@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -14,5 +15,6 @@ namespace silverfish::native_flood_jammer
     void register_lua(RC::LuaMadeSimple::Lua& lua);
     void append_ordinary_objective(std::string& frame, const session_observation::Snapshot& connection);
     std::string_view observe_ordinary_projection(RC::Unreal::UWorld* world);
-    bool apply_ordinary_projection(RC::Unreal::UWorld* world, std::string_view state);
+    std::uint64_t observe_ordinary_guest_instance(RC::Unreal::UWorld* world);
+    bool apply_ordinary_projection(RC::Unreal::UWorld* world, std::uint64_t instance, std::string_view state);
 }

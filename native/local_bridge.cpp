@@ -3638,6 +3638,8 @@ namespace
                     append_resident_shop_menu(frame, connection, visit->visit, std::move(shop_event));
                 append_resident_doors(frame, seat, visit->map, sequence, now);
                 append_resident_power(frame, seat, visit->map, sequence);
+                if (const auto instance = silverfish::native_flood_jammer::observe_ordinary_guest_instance(connection.world))
+                    frame.append("native-resident-jammer-instance\t").append(std::to_string(instance)).push_back('\n');
                 if (observation->phase == session::Phase::connected)
                     pause_offer = pause::observe_guest(connection.world, connection.driver,
                         connection.server_connection, connection.controller, pawn.actor);
@@ -7930,7 +7932,16 @@ namespace
                     else if (canisters) accepted = hazards::apply_ordinary_mobile_canisters(world, fields[7]);
                     else if (electrodes) accepted = hazards::apply_ordinary_electrodes(world, fields[7]);
                     else if (angler) accepted = hazards::apply_ordinary_angler(world, fields[7]);
-                    else if (jammer) accepted = silverfish::native_flood_jammer::apply_ordinary_projection(world, fields[7]);
+                    else if (jammer)
+                    {
+                        const auto separator = fields[7].find(';');
+                        if (separator != std::string_view::npos)
+                        {
+                            const auto instance = title_number<std::uint64_t>(fields[7].substr(0, separator));
+                            if (instance) accepted = silverfish::native_flood_jammer::apply_ordinary_projection(
+                                world, *instance, fields[7].substr(separator + 1));
+                        }
+                    }
                     else if (walls) accepted = silverfish::native_zone::apply_runtime_walls(world, fields[4], fields[7]);
                     else if (explosion) accepted = hazards::apply_ordinary_stock_explosion(
                         world, connection->pawns.front().actor, fields[4], fields[7]);

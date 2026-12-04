@@ -80,6 +80,7 @@ POSE = "native_jammer_pose"
 RESIDENT = "native-resident-jammer-project"
 RESIDENT_STATE = "native_resident_jammer_state"
 RESIDENT_VIEW = "native_resident_jammer_view"
+RESIDENT_INSTANCE = "native_resident_jammer_instance"
 
 
 def valid_resident_state(state):
@@ -109,8 +110,10 @@ class JammerPlayback:
     async def project(self, client, frame, visit):
         if not _current_roster(client, frame, visit) or visit[2] not in OBJECTIVES:
             return
-        if valid_resident_state(state := frame.get("state")):
-            await _project_resident_roster(self, client, visit, RESIDENT, RESIDENT_VIEW, [state])
+        # A destroyed state must apply to the guest actor that actually came into view.
+        instance = client.last_game.get(RESIDENT_INSTANCE)
+        if type(instance) is int and instance > 0 and valid_resident_state(state := frame.get("state")):
+            await _project_resident_roster(self, client, visit, RESIDENT, RESIDENT_VIEW, [f"{instance};{state}"])
 
 
 def _pawn(host, actor, spec):

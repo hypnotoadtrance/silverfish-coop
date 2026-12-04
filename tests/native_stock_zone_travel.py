@@ -975,7 +975,18 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
         reported = await message(host_proof, exact, timeout=12)
         pose = reported["state"]
         visit = identity["session"], identity["visit"], CROSSROADS, identity["pawn"]
-        await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], (pose,)),
+
+        def projected(state):
+            instance = worker.last_game.get(native_flood_jammer.RESIDENT_INSTANCE)
+            return instance and worker.jammer_playback.applied == (visit, identity["scope"], (f"{instance};{state}",))
+
+        def destroyed():
+            host = worker.gameplay.get(key, {})
+            return projected("hidden") or (
+                (host.get("map"), host.get("epoch"), host.get("state")) == (CROSSROADS, identity["visit"], "hidden")
+                and not worker.last_game.get(native_flood_jammer.RESIDENT_INSTANCE))
+
+        await wait_for(lambda: projected(pose),
                        "the guest's verified native jammer placement", timeout=10)
         assert await fixture.action(211, "view") == b"stock-jammer-intact"
         runtime.write_json(guest_placed, {**identity, "state": pose})
@@ -986,7 +997,7 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
             await observe_guest_sidearm(fixture, worker, identity, guid)
         shots = []
         for _ in range(8):
-            if worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)):
+            if destroyed():
                 break
             result = await fixture.action(211, f"fire|{guid}")
             if not result.startswith(b"stock-jammer-shot\t"):
@@ -1003,8 +1014,7 @@ async def prove_stock_jammer_projection(shared, fixture, worker, identity, side,
             await asyncio.sleep(.65)
         assert shots, "The guest did not fire a stock shot"
         try:
-            await wait_for(lambda: worker.jammer_playback.applied == (visit, identity["scope"], ("hidden",)),
-                           "the guest's native jammer destruction receipt", timeout=12)
+            await wait_for(destroyed, "the host's destroyed state and the guest's hidden or retired jammer", timeout=12)
         except AssertionError as error:
             error.add_note(f"Jammer after shots {shots}: {await fixture.action(211, 'view')!r}; "
                            f"host frame {worker.gameplay.get(key)!r}; retry {worker.jammer_playback.retry!r}")

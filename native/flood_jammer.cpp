@@ -178,6 +178,7 @@ namespace
         U::FByteProperty* role{};
         U::FDoubleProperty* health{};
         Clock::time_point retry{};
+        std::uint64_t instance{};
         bool observed{};
         TransformValues last_pose{};
         bool last_collision{};
@@ -185,6 +186,7 @@ namespace
     };
 
     thread_local ProjectionReader projection;
+    thread_local std::uint64_t next_projection_instance{};
 
     bool destroyed_jammer(U::AActor* actor)
     {
@@ -227,6 +229,7 @@ namespace
             if (!projection.capsule || !projection.root || !projection.destroying ||
                 !projection.hidden || !projection.role) return nullptr;
             projection.actor = actor;
+            projection.instance = ++next_projection_instance;
         }
         auto* jammer = static_cast<U::AActor*>(actor);
         if (!live(actor) || jammer->GetWorld() != world || jammer->GetLevel() != level)
@@ -843,14 +846,21 @@ namespace silverfish::native_flood_jammer
         return projection.pose_row;
     }
 
-    bool apply_ordinary_projection(U::UWorld* world, std::string_view state)
+    std::uint64_t observe_ordinary_guest_instance(U::UWorld* world)
     {
         const auto* profile = profile_in_world(world);
-        if (!profile) return false;
+        return profile && qualified_jammer(world, *profile, false, JammerRead::playback_hidden)
+            ? projection.instance : 0;
+    }
+
+    bool apply_ordinary_projection(U::UWorld* world, std::uint64_t instance, std::string_view state)
+    {
+        const auto* profile = profile_in_world(world);
+        if (!profile || !instance) return false;
         if (state == "hidden")
         {
             auto* jammer = qualified_jammer(world, *profile, true, JammerRead::playback_hidden);
-            if (!jammer) return !live(silverfish::weather_reflection::find(profile->jammer));
+            if (!jammer || projection.instance != instance) return false;
             jammer->SetActorEnableCollision(false);
             jammer->SetActorHiddenInGame(true);
             set_jammer_audio(jammer, true);
@@ -858,7 +868,8 @@ namespace silverfish::native_flood_jammer
                 (projection.destroying->GetPropertyValueInContainer(jammer) && hide_retiring_jammer_components(jammer));
         }
         auto* jammer = qualified_jammer(world, *profile, true);
-        if (!jammer || (!state.starts_with("pose,0,") && !state.starts_with("pose,1,"))) return false;
+        if (!jammer || projection.instance != instance ||
+            (!state.starts_with("pose,0,") && !state.starts_with("pose,1,"))) return false;
         const bool collision = state[5] == '1';
         state.remove_prefix(7);
         TransformValues values{};

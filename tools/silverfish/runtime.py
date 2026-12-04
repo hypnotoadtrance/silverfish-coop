@@ -3972,6 +3972,12 @@ class Bridge:
                       and data.get("map") in native_flood_jammer.OBJECTIVES
                       and native_flood_jammer.valid_resident_state(fields[1])):
                     data[native_flood_jammer.RESIDENT_STATE] = fields[1]
+                elif (fields[0] == "native-resident-jammer-instance" and len(fields) == 2
+                      and data.get("mode") == "client" and data.get(NATIVE_RESIDENT_GUEST_STATUS)
+                      and data.get("map") in native_flood_jammer.OBJECTIVES
+                      and 0 < len(fields[1]) <= 20 and fields[1].isascii() and fields[1].isdecimal()
+                      and 0 < (instance := int(fields[1])) < 2**64):
+                    data[native_flood_jammer.RESIDENT_INSTANCE] = instance
                 elif (fields[0] == "native-resident-electrodes-roster" and len(fields) == 2
                       and data.get("state") == "hosting" and data.get(NATIVE_RESIDENT_HOST_STATUS)):
                     if (len(fields[1]) <= native_anomaly_effects.MAX_ELECTRODE_ROSTER_BYTES
