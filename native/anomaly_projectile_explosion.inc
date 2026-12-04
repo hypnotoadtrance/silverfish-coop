@@ -61,9 +61,9 @@
             ? mount : nullptr;
     }
 
-    bool stop_projectile_gas(U::AActor* actor, U::UObject* mount)
+    bool stop_projectile_presentation(U::AActor* actor, const U::TCHAR* emitter, U::UObject* mount = nullptr)
     {
-        auto* jet = object(actor, STR("NI_PoisonGass_Jet"));
+        auto* jet = object(actor, emitter);
         auto* audio = object(actor, STR("Steam01"));
         if (!reflected::exact(jet, STR("/Script/Niagara.NiagaraComponent")) || jet->GetOuterPrivate() != actor ||
             !reflected::exact(audio, STR("/Script/Engine.AudioComponent")) || audio->GetOuterPrivate() != actor) return false;
@@ -79,7 +79,7 @@
             !fade.param<U::FFloatProperty>(STR("FadeVolumeLevel"), 4, 4) || !curve ||
             curve->GetEnum().Get() != reflected::find<U::UEnum>(STR("/Script/Engine.EAudioFaderCurve"))) return false;
         const U::FWeakObjectPtr parent{actor}, effect{jet}, loop{audio};
-        if (auto* cloud = object(mount, STR("ChildActor")); reflected::live(cloud))
+        if (auto* cloud = mount ? object(mount, STR("ChildActor")) : nullptr; reflected::live(cloud))
         {
             constexpr auto path = STR("/Game/Classes/Anomalies/PoisonGass_Sphere_BP.PoisonGass_Sphere_BP_C:Send_PowerSignal");
             auto* function = reflected::find<U::UFunction>(path);
@@ -125,6 +125,58 @@
         return identity.Get() == actor && reflected::flag(actor, STR("HitGround")) == true;
     }
 
+    U::UObject* projectile_flare_timeline(U::AActor* actor)
+    {
+        auto* timeline = object(actor, STR("FadeOut"));
+        return reflected::exact(timeline, STR("/Script/Engine.TimelineComponent")) &&
+            timeline->GetOuterPrivate() == actor ? timeline : nullptr;
+    }
+
+    bool flare_is_fading(ProjectilePropPhase phase)
+    {
+        return phase == ProjectilePropPhase::flare_fading || phase == ProjectilePropPhase::flare_landed_fading;
+    }
+
+    bool start_projectile_flare_fade(U::AActor* actor, U::UObject* timeline)
+    {
+        if (!timeline) return false;
+        const auto playing = reflected::read_bool(timeline, STR("/Script/Engine.TimelineComponent:IsPlaying"));
+        if (!playing || *playing) return playing == true;
+        reflected::Call play{timeline, STR("/Script/Engine.TimelineComponent:PlayFromStart"), 0, 0};
+        const U::FWeakObjectPtr track{timeline};
+        if (!play.target || play.target->GetReturnProperty() ||
+            !stop_projectile_presentation(actor, STR("NI_LighterFlame")) || track.Get() != timeline) return false;
+        play.invoke(timeline);
+        return true;
+    }
+
+    void maintain_projectile_flare(U::UWorld* world, U::UObject* connection, U::AActor* actor,
+        ProjectileEffectState& record, bool host)
+    {
+        namespace props = silverfish::native_stock_prop_motion;
+        if (host)
+        {
+            auto* timeline = projectile_flare_timeline(actor);
+            const bool landed = reflected::flag(actor, STR("HitGround")) == true;
+            const bool fading = flare_is_fading(record.phase) || (timeline &&
+                reflected::read_bool(timeline, STR("/Script/Engine.TimelineComponent:IsPlaying")) == true);
+            const auto phase = fading ? (landed ? ProjectilePropPhase::flare_landed_fading : ProjectilePropPhase::flare_fading)
+                : (landed ? ProjectilePropPhase::landed : ProjectilePropPhase::active);
+            if (phase != record.phase && props::publish_runtime_effect_phase(world, actor, phase)) record.phase = phase;
+            return;
+        }
+        const auto phase = props::guest_runtime_effect_phase(world, connection, actor, record.marker);
+        if (!phase || *phase == record.phase) return;
+        // Until HitSurface runs, the stock replica applies an extra downward force on every tick.
+        if ((*phase == ProjectilePropPhase::landed || *phase == ProjectilePropPhase::flare_landed_fading) &&
+            !apply_projectile_landing(actor)) return;
+        // BeginPlay starts a fresh countdown on the replica, even if this guest
+        // opened the actor channel much later than the host did.
+        if (flare_is_fading(*phase) && !flare_is_fading(record.phase) &&
+            !start_projectile_flare_fade(actor, projectile_flare_timeline(actor))) return;
+        record.phase = *phase;
+    }
+
     void maintain_projectile_effects(U::UWorld* world, bool host)
     {
         namespace props = silverfish::native_stock_prop_motion;
@@ -159,15 +211,7 @@
             }
             if (stock_projectile_flare(actor))
             {
-                // The replica runs its own stock effect graph. Until HitSurface
-                // runs it applies an extra downward force on every tick.
-                if (host)
-                {
-                    if (reflected::flag(actor, STR("HitGround")) == true &&
-                        props::publish_runtime_effect_phase(world, actor, ProjectilePropPhase::landed)) record = {};
-                }
-                else if (props::guest_runtime_effect_phase(world, connection, actor, record.marker) ==
-                    ProjectilePropPhase::landed && apply_projectile_landing(actor)) record = {};
+                maintain_projectile_flare(world, connection, actor, record, host);
                 continue;
             }
             auto* mount = projectile_gas_mount(actor);
@@ -187,7 +231,7 @@
             else if (const auto phase = props::guest_runtime_effect_phase(world, connection, actor, record.marker);
                 phase && *phase <= ProjectilePropPhase::spent && *phase > record.phase)
             {
-                if (record.phase == ProjectilePropPhase::active && stop_projectile_gas(actor, mount))
+                if (record.phase == ProjectilePropPhase::active && stop_projectile_presentation(actor, STR("NI_PoisonGass_Jet"), mount))
                     record.phase = ProjectilePropPhase::stopping;
                 if (record.phase == ProjectilePropPhase::stopping && *phase == ProjectilePropPhase::spent &&
                     retire_projectile_gas_cloud(actor, mount)) record.phase = ProjectilePropPhase::spent;

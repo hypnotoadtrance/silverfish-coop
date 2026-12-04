@@ -1095,8 +1095,14 @@ namespace
             ? STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Flare_40mm.Prop_Flare_40mm_C")
             : STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GasGren_40mm.Prop_GasGren_40mm_C");
         auto* world = pawn->GetWorld();
-        static U::FWeakObjectPtr active_world, launch;
-        static std::string active;
+        static U::FWeakObjectPtr active_world;
+        struct PayloadLaunch
+        {
+            U::FWeakObjectPtr source;
+            bool staged{};
+        };
+        static std::array<PayloadLaunch, 2> launches;
+        auto& launch = launches[flare ? 0 : 1];
         struct GasExposure
         {
             U::FWeakObjectPtr player, save;
@@ -1108,13 +1114,12 @@ namespace
         if (active_world.Get() != world)
         {
             active_world = world;
-            launch.Reset();
-            active.clear();
+            launches = {};
             exposure = {};
         }
         if (verb == "payload-launch" && host)
         {
-            if (launch.Get() || !active.empty()) return "dock_payload_fixture_active";
+            if (launch.source.Get() || launch.staged) return "dock_payload_fixture_active";
             const auto* projectile = flare ? profiles::forty_mm_flare.projectile : profiles::forty_mm_gas.projectile;
             const std::wstring_view class_path{projectile};
             const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
@@ -1143,8 +1148,7 @@ namespace
                         return true;
                     });
                 if (!shot) return "dock_payload_fixture_spawn_failed";
-                launch = shot;
-                active = kind;
+                launch = {shot, true};
                 return "stock-dock-payload-launched";
             }
             return "dock_payload_fixture_floor_unavailable";
@@ -1169,7 +1173,7 @@ namespace
             return !child && !predicted ? "stock-dock-payload-absent" : "dock_payload_fixture_unexpected_actor";
         if (flare && host && verb == "payload-rest")
         {
-            if (active != kind) return "dock_payload_fixture_wrong_launch";
+            if (!launch.staged) return "dock_payload_fixture_wrong_launch";
             if (!child || !bool_field(child, STR("HitGround"), true)) return "dock_payload_fixture_waiting_flare_contact";
             auto* mesh = object_field(child, STR("PropMesh"));
             namespace reflection = silverfish::weather_reflection;
@@ -1300,11 +1304,10 @@ namespace
         }
         if (verb == "payload-clear" && host)
         {
-            if (active != kind) return "dock_payload_fixture_wrong_launch";
+            if (!launch.staged) return "dock_payload_fixture_wrong_launch";
             if (stock_actor(child, world, 3)) child->K2_DestroyActor();
-            if (auto* source = U::Cast<U::AActor>(launch.Get()); stock_actor(source, world, 3)) source->K2_DestroyActor();
-            active.clear();
-            launch.Reset();
+            if (auto* source = U::Cast<U::AActor>(launch.source.Get()); stock_actor(source, world, 3)) source->K2_DestroyActor();
+            launch = {};
             return "stock-dock-payload-cleared";
         }
         if (verb == "payload-gone") return child ? "dock_payload_fixture_waiting_retirement" : "stock-dock-payload-gone";
@@ -1338,7 +1341,7 @@ namespace
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
         const auto map = world ? session::world_package(world) : std::string{};
         const bool payload = request.action == 194 && verb.starts_with("payload-");
-        const bool saved_guest_payload = payload && argument == "gas" &&
+        const bool saved_guest_payload = payload && (argument == "gas" || argument == "flare") &&
             map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
         if (!stock_dock_combat_fixture_enabled() || !world || (map != dock_combat_map && !saved_guest_payload) ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||

@@ -40,6 +40,7 @@ NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
+ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
 COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
@@ -169,9 +170,13 @@ async def verify_guest_arrival_on_guest(shared, client, identity, *, case="first
     })
 
 
-async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identity, character, record, bound, *, gas_ready_at=None):
+async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identity, character, record, bound,
+                                       *, gas_ready_at=None, active_effects=False):
     from ._native_stock_door_live_fixture import run_optional
-    from ._native_stock_dock_combat_proof_fixture import clear_spent_launcher_gas, read_launcher_payload, wait_gas_phase
+    from ._native_stock_dock_combat_proof_fixture import (
+        clear_active_launcher_effects, clear_spent_launcher_gas, observe_active_launcher_effects,
+        read_launcher_payload, stage_active_launcher_effects, wait_gas_phase,
+    )
 
     previous = await message(shared / "a-saved-guest-before-quit.json", lambda row: (
         row.get("session"), row.get("visit"), row.get("character")) == (
@@ -191,6 +196,13 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
             # its child ten seconds later. Let that happen with no guest.
             await asyncio.sleep(max(0., gas_ready_at - time.monotonic()))
             attempt[SPENT_LAUNCHER_GAS] = True
+        if active_effects:
+            assert gas_ready_at is None, "Select one launcher rejoin scenario per campaign"
+            await stage_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
+            attempt[ACTIVE_LAUNCHER_EFFECTS] = True
+            attempt["launcher_effects_started_at"] = time.monotonic()
+            # A fresh local fuse must differ from the host's by more than the fade duration.
+            await asyncio.sleep(8.)
         runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
         await message(shared / "a-saved-guest-joined.json", matches, timeout=52)
         returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
@@ -207,7 +219,13 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
 
             await run_optional(shared, attempt, "b", observe_spent_gas(),
                                name="spent-launcher-gas", area=OBSERVATORY, timeout=26)
+        if active_effects:
+            await run_optional(shared, attempt, "b", observe_active_launcher_effects(
+                shared, StockZoneFixture(host, pause_exit, "host"), attempt, host=True),
+                name="active-launcher-effects", area=OBSERVATORY, timeout=232)
     finally:
+        if attempt.get(ACTIVE_LAUNCHER_EFFECTS):
+            await clear_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
         if gas_ready_at is not None:
             await clear_spent_launcher_gas(StockZoneFixture(host, pause_exit, "host"))
     quit_receipt = await message(shared / "a-saved-guest-quit.json", matches)
@@ -390,6 +408,7 @@ async def observe_host(work, engine, host, pause_exit):
     if options.get(SAVED_ARRIVAL) is True:
         committed = await observe_saved_arrival_on_host(
             shared, engine, host, pause_exit, evidence, character, record, bound, gas_ready_at=gas_ready_at,
+            active_effects=options.get(ACTIVE_LAUNCHER_EFFECTS) is True,
         )
     if options.get(UNREACHABLE_HOST) is True:
         before = checkpoint(engine)
@@ -459,13 +478,14 @@ async def observe_guest(client, pause_exit):
         return
     if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
         from ._native_stock_door_live_fixture import run_optional
-        from ._native_stock_dock_combat_proof_fixture import verify_spent_launcher_gas
+        from ._native_stock_dock_combat_proof_fixture import observe_active_launcher_effects, verify_spent_launcher_gas
 
         identity["map"] = OBSERVATORY
         runtime.write_json(shared / "a-saved-guest-joined.json", identity)
         await run_optional(shared, identity, "a", verify_saved_arrival_on_guest(shared, client, pause_exit, identity),
                            name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
-        if runtime.read_json(shared / "b-saved-guest-ready.json").get(SPENT_LAUNCHER_GAS) is True:
+        ready = runtime.read_json(shared / "b-saved-guest-ready.json")
+        if ready.get(SPENT_LAUNCHER_GAS) is True:
             async def observe_spent_gas():
                 canister = await message(shared / "b-spent-launcher-gas.json", lambda row: all(
                     row.get(key) == identity[key] for key in ("session", "visit", "map", "character")), timeout=14)
@@ -474,6 +494,10 @@ async def observe_guest(client, pause_exit):
 
             await run_optional(shared, identity, "a", observe_spent_gas(), name="spent-launcher-gas", area=OBSERVATORY,
                                timeout=26)
+        if ready.get(ACTIVE_LAUNCHER_EFFECTS) is True:
+            await run_optional(shared, identity, "a", observe_active_launcher_effects(
+                shared, StockZoneFixture(client, pause_exit, "guest"), identity),
+                name="active-launcher-effects", area=OBSERVATORY, timeout=232)
         current = lambda: fingerprint(engine.profile)
         departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
         assert departure["retirement_confirmed"] is True, departure

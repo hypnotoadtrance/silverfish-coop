@@ -1277,6 +1277,19 @@ def reload_family_seed(raw, family):
             "reserve_guid": reserve_guid}
 
 
+async def record_free_launcher_flare(shared, fixture, identity, prefix, side):
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_flare_free_motion") is not True:
+        return
+    samples = []
+    started = time.monotonic()
+    for delay in (0., 1., 3.):
+        await asyncio.sleep(max(0., started + delay - time.monotonic()))
+        raw = await fixture_reply(fixture, 194, "payload-phase|flare")
+        samples.append({"seconds": time.monotonic() - started, "observed_at": time.monotonic(),
+                        "state": flare_phase_sample(raw)})
+    record(shared, f"{side}-{prefix}-free-motion", identity, samples=samples)
+
+
 async def guest_reload_family(shared, fixture, client, identity, family):
     from ._native_stock_zone_travel_fixture import RELOAD_ROUNDS, guest_reload_row
 
@@ -1423,6 +1436,7 @@ async def guest_reload_family(shared, fixture, client, identity, family):
                 await wait_gas_phase(fixture, b"active", 12)
                 gas_reference = reference
             else:
+                await record_free_launcher_flare(shared, fixture, identity, prefix, "a")
                 await witness(shared, f"b-{prefix}-payload-retired", identity, timeout=18)
                 gone = await fixture_reply(fixture, 194, f"payload-gone|{kind}",
                                            retry=(b"dock_payload_fixture_waiting_retirement",))
@@ -1687,6 +1701,10 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                         record(shared, f"b-{prefix}-cloud-retired", identity, reference=reference)
                         if damage_error:
                             raise damage_error
+                    else:
+                        await record_free_launcher_flare(shared, fixture, identity, prefix, "b")
+                        if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_flare_free_motion") is True:
+                            await witness(shared, f"a-{prefix}-free-motion", identity)
                 finally:
                     cleared = await fixture_reply(fixture, 194, f"payload-clear-adopted|{kind}|{reference}")
                     assert cleared == b"stock-dock-payload-cleared", cleared
@@ -1713,18 +1731,21 @@ async def combat_baseline(fixture, pawn):
     return {"before": before, "health": health}
 
 
-async def observe_launcher_flare_lifetime(action, shared, identity, side):
+def flare_phase_sample(raw):
+    if raw == b"stock-dock-payload-gone":
+        return None
+    fields = raw.split(b"\t")
+    assert len(fields) == 7 and fields[0] == b"stock-dock-flare-phase" and fields[-1] in (b"true", b"false"), raw
+    lights = tuple(map(float, fields[1:3]))
+    position = tuple(map(float, fields[3:6]))
+    assert all(math.isfinite(level) and level >= 0 for level in lights), lights
+    assert all(map(math.isfinite, position)), raw
+    return {"lights": lights, "position": position, "grounded": fields[-1] == b"true"}
+
+
+async def observe_launcher_flare_lifetime(action, shared, identity, side, *, prefix="stock-dock-launcher-flare"):
     async def phase():
-        raw = await action("phase")
-        if raw == b"stock-dock-payload-gone":
-            return None
-        fields = raw.split(b"\t")
-        assert len(fields) == 7 and fields[0] == b"stock-dock-flare-phase" and fields[-1] in (b"true", b"false"), raw
-        lights = tuple(map(float, fields[1:3]))
-        assert all(math.isfinite(level) and level >= 0 for level in lights), lights
-        position = tuple(map(float, fields[3:6]))
-        assert all(map(math.isfinite, position)), raw
-        return {"lights": lights, "position": position, "grounded": fields[-1] == b"true"}
+        return flare_phase_sample(await action("phase"))
 
     initial = await phase()
     assert initial and max(initial["lights"]) > 0, initial
@@ -1734,7 +1755,7 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
             initial = await phase()
             assert initial is not None, "Flare disappeared before receiving stock landing state"
     started = time.monotonic()
-    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, **initial)
+    record(shared, f"{side}-{prefix}-burning", identity, **initial)
     peaks, last_seen, fade_seconds, gone = initial["lights"], {"seconds": 0., **initial}, None, False
     while (elapsed := time.monotonic() - started) < 217:
         sample = await phase()
@@ -1747,15 +1768,15 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
         peaks = tuple(max(peak, level) for peak, level in zip(peaks, lights, strict=True))
         if fade_seconds is None and all(level <= .95 * peak for level, peak in zip(lights, peaks, strict=True)):
             fade_seconds = elapsed
-            record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, **last_seen)
+            record(shared, f"{side}-{prefix}-fading", identity, **last_seen)
         # Sample the early part for premature retirement, then sample more
         # often around stock's 180 game-second fade.
         await asyncio.sleep(2 if elapsed < 145 else .15)
-    record(shared, f"{side}-stock-dock-launcher-flare-expired", identity,
-           seconds=time.monotonic() - started, fade_seen=fade_seconds is not None,
-           last_seen=last_seen, gone=gone)
+    record(shared, f"{side}-{prefix}-expired", identity,
+           seconds=time.monotonic() - started, observed_at=time.monotonic(),
+           fade_seen=fade_seconds is not None, last_seen=last_seen, gone=gone)
     peer = "a" if side == "b" else "b"
-    await witness(shared, f"{peer}-stock-dock-launcher-flare-expired", identity,
+    await witness(shared, f"{peer}-{prefix}-expired", identity,
                   timeout=max(12, 225 - (time.monotonic() - started)))
     assert gone and fade_seconds is not None, ("Incomplete stock flare fade", last_seen, fade_seconds)
 
@@ -1783,6 +1804,60 @@ async def verify_spent_launcher_gas(fixture, host):
     assert 0 < guest["reference"] <= 65535 and math.dist(guest["position"], host["position"]) < 200, (guest, host)
     await wait_gas_phase(fixture, b"retired", 3)
     return guest
+
+
+async def stage_active_launcher_effects(fixture):
+    await stage_launcher_gas(fixture)
+    raw = await fixture_reply(fixture, 194, "payload-launch|flare")
+    assert raw == b"stock-dock-payload-launched", raw
+    raw = await fixture_reply(fixture, 194, "payload-rest|flare",
+                              retry=(b"dock_payload_fixture_waiting_flare_contact",))
+    assert raw == b"stock-dock-flare-resting", raw
+
+
+async def clear_active_launcher_effects(fixture):
+    for kind in ("flare", "gas"):
+        raw = await fixture_reply(fixture, 194, f"payload-clear|{kind}")
+        assert raw == b"stock-dock-payload-cleared", raw
+
+
+async def observe_active_launcher_effects(shared, fixture, identity, *, host=False):
+    side = "b" if host else "a"
+    prefix = "stock-rejoin-launcher"
+    await wait_gas_phase(fixture, b"active", 6)
+    gas = await read_launcher_payload(fixture, "gas")
+    flare = await read_launcher_payload(fixture, "flare")
+    record(shared, f"{side}-{prefix}-active", identity, observed_at=time.monotonic(), gas=gas, flare=flare)
+    if not host:
+        before = await witness(shared, f"b-{prefix}-active", identity)
+        for kind, local in (("gas", gas), ("flare", flare)):
+            assert local["reference"] > 0 and math.dist(before[kind]["position"], local["position"]) < 200, (before, local)
+        assert gas["reference"] != flare["reference"]
+
+    # The private bridge exposes one reply slot per game process.
+    probe = asyncio.Lock()
+
+    async def action(verb, kind):
+        async with probe:
+            return await fixture_reply(fixture, 194, f"payload-{verb}|{kind}")
+
+    async def finish_gas():
+        for expected, timeout in ((b"stock-dock-gas-inactive", 105), (b"stock-dock-gas-retired", 20)):
+            async with asyncio.timeout(timeout):
+                while (raw := await action("phase", "gas")) != expected:
+                    assert raw in (b"stock-dock-gas-active", b"stock-dock-gas-inactive"), raw
+                    await asyncio.sleep(.1)
+        async with probe:
+            spent = await read_launcher_payload(fixture, "gas")
+        assert spent["reference"] == gas["reference"], (gas, spent)
+        record(shared, f"{side}-{prefix}-gas-retired", identity, **spent)
+
+    async def flare_action(verb):
+        return await action(verb, "flare")
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(finish_gas())
+        tasks.create_task(observe_launcher_flare_lifetime(flare_action, shared, identity, side, prefix=f"{prefix}-flare"))
 
 
 async def launcher_payload(shared, fixture, identity, kind, *, host=False, observe_lifetime=False):
