@@ -7140,10 +7140,20 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
     relay = client.guest_personal_actions
     send = relay._send
     local_motion = {}
+    contacts = asyncio.Queue()
 
     async def observe_send(worker, record):
-        if (worker is client and isinstance(record, native_resident_combat.MeleeContactInput)
-                and record.body.startswith(f"{guid}|") and not local_motion):
+        if (worker is not client or not isinstance(record, native_resident_combat.MeleeContactInput)
+                or not record.body.startswith(f"{guid}|")):
+            return await send(worker, record)
+        actor = record.body.split("|", 1)[1].split(";", 1)[0]
+        if actor != target:
+            # The stock contact runs after the approach trace. Keep unexpected
+            # hits out of the isolated world while the pair moves to a new lane.
+            contacts.put_nowait((record.sequence, actor))
+            return False
+        if not local_motion:
+            contacts.put_nowait((record.sequence, actor))
             row = await _stock_melee_fixture(fixture, 91, "local", "stock-melee-guest-motion", 8)
             assert row[:2] == [guid, target], row
             speed, displacement = map(float, row[2:4])
@@ -7154,12 +7164,15 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
             })
         return await send(worker, record)
 
+    async def stage():
+        staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
+        assert staged == [guid, target], staged
+
     observer = patch.object(relay, "_send", observe_send)
     observer.start()
     failure = None
     try:
-        staged = await _stock_melee_fixture(fixture, 89, "local", "stock-melee-guest-staged", 3)
-        assert staged == [guid, target], staged
+        await stage()
         await message(shared / "b-stock-melee-held.json", match, timeout=10)
         started = time.time()
         for lane in range(4):
@@ -7172,15 +7185,28 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
             await wait_for(positioned, "the guest to reach the stock toolbox approach", timeout=6)
             used = await _stock_melee_fixture(fixture, 90, "local", "stock-melee-guest-attempt", 5)
             assert used[:2] == [guid, target] and used[2] in {"blocked", "tapped"}, used
+            result, detail = used[2:4]
+            if result == "tapped":
+                assert 0 < float(detail) < 1000, used
+                try:
+                    async with asyncio.timeout(5):
+                        sequence, actor = await contacts.get()
+                except TimeoutError as error:
+                    raise AssertionError("No stock contact after the toolbox swing") from error
+                if actor != target:
+                    result, detail = "intercepted", actor
+                    if lane != 3:
+                        await _stock_melee_cleanup(fixture, "local", guid, None)
+                        await stage()
             runtime.write_json(shared / f"a-stock-melee-attempt-{lane}.json",
-                               {**identity, "result": used[2], "detail": used[3]})
-            if used[2] == "tapped":
-                assert 0 < float(used[3]) < 1000, used
+                               {**identity, "result": result, "detail": detail})
+            if result == "tapped":
                 break
         else:
-            raise AssertionError(f"No stock toolbox approach cleared the melee sweep: {used!r}")
+            raise AssertionError(f"No stock swing contacted the toolbox on four approaches: {result} {detail}")
         contact = await wait_for(lambda: next((event for event in worker_events(client.control)
                                                if event.get("time_unix", 0) >= started
+                                               and event.get("sequence") == sequence
                                                and event.get("event", "").startswith("native_melee_contact_")), None),
                                  "the guest's stock melee contact relay", timeout=10)
         assert contact["event"] == "native_melee_contact_relayed", contact
