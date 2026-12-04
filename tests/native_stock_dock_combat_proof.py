@@ -1443,8 +1443,11 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
             if cue_kind := SCRIPTED_BLASTS.get(family):
                 impact = await witness(shared, f"a-{prefix}-impact", identity)
                 point = ",".join(f"{axis:.4f}" for axis in impact["point"])
-                assert await blast("blast-stage", f"{point}|{pawn}") == b"stock-dock-blast-staged"
+                only_fire = family == "grenade-launcher-flare"
+                stage = await blast("blast-stage-close" if only_fire else "blast-stage", f"{point}|{pawn}")
+                assert stage == b"stock-dock-blast-staged", stage
                 ready = await blast("blast-ready", retry=(b"dock_blast_fixture_waiting_prop_rest",))
+                assert ready.startswith(b"stock-dock-blast-ready\t"), ready
                 tag, health = ready.split(b"\t")
                 assert tag == b"stock-dock-blast-ready", ready
                 before_health = float(health)
@@ -1476,7 +1479,12 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                 cue = await wait_for(stock_cue, f"{family} stock impact cue", timeout=4)
                 after_targets = await read_blast_targets()
                 assert after_targets["health"] < before_health and after_targets["credited"], (ready_targets, after_targets)
-                assert after_targets["speed"] >= 10 or after_targets["displacement"] >= 10, after_targets
+                if only_fire:
+                    # Stock radial force uses twice OverPressure radius. Flare
+                    # ignition only authors fire radius and leaves the prop alone.
+                    assert payload[8][10] == 0 and after_targets["displacement"] < 1, after_targets
+                else:
+                    assert after_targets["speed"] >= 10 or after_targets["displacement"] >= 10, after_targets
                 record(shared, f"b-{prefix}-detonated", identity, receipt=receipt, cue=cue,
                        before=ready_targets, after=after_targets)
                 await witness(shared, f"a-{prefix}-detonated", identity)

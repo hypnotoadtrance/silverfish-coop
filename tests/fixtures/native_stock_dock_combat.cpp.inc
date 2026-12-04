@@ -939,7 +939,7 @@ namespace
             witness = {world};
             return "stock-dock-blast-cleared";
         }
-        if (verb == "blast-stage")
+        if (verb == "blast-stage" || verb == "blast-stage-close")
         {
             const auto separator = argument.find('|');
             if (separator == argument.npos || witness.worker.Get() || witness.toolbox.Get())
@@ -954,13 +954,15 @@ namespace
             if (!impact || !stock_actor(guest, world, 3) || !source || source->GetWorld() != world ||
                 !toolbox_type || !floor.qualified()) return "dock_blast_fixture_stage_unavailable";
             const auto& point = *impact;
+            const double worker_distance = verb == "blast-stage-close" ? 115 : 190;
+            const double prop_distance = verb == "blast-stage-close" ? 105 : 130;
 
             constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
                 std::array{0., 1.}, std::array{0., -1.}};
             for (const auto& direction : directions)
             {
-                const auto wx = point[0] + 115 * direction[0], wy = point[1] + 115 * direction[1];
-                const auto px = point[0] - 105 * direction[0], py = point[1] - 105 * direction[1];
+                const auto wx = point[0] + worker_distance * direction[0], wy = point[1] + worker_distance * direction[1];
+                const auto px = point[0] - prop_distance * direction[0], py = point[1] - prop_distance * direction[1];
                 const auto worker_ground = floor.ground(local, guest, nullptr, wx, wy, point[2] + 140, point[2] - 180);
                 const auto prop_ground = floor.ground(local, guest, nullptr, px, py, point[2] + 100, point[2] - 120);
                 if (!worker_ground || !prop_ground || std::abs(*worker_ground - point[2]) > 50 ||
