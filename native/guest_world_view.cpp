@@ -101,7 +101,7 @@ namespace
         }
 
         host::Sample original, requested;
-        bool realtime{}, changed_weather{}, rain_skipped{};
+        bool realtime{}, changed_fog{}, changed_cloud{}, rain_skipped{};
         std::int64_t saved_ticks{};
         std::uint64_t sequence{};
         Clock::time_point expires{}, next_check{}, next_rain_check{};
@@ -185,18 +185,18 @@ namespace
             (!scene.sky || update_sky(scene.sky));
     }
 
-    bool project_fog(U::UObject* height, const std::array<double, 5>& weather)
+    bool project_fog(U::UObject* height, const std::array<double, 2>& weather)
     {
         return set_float(height, STR("/Script/Engine.ExponentialHeightFogComponent:SetFogDensity"), STR("Value"), weather[0]) &&
             set_float(height, STR("/Script/Engine.ExponentialHeightFogComponent:SetFogHeightFalloff"), STR("Value"), weather[1]);
     }
 
-    bool project_cloud(U::UObject* volume, U::UObject* material, const std::array<double, 5>& weather)
+    bool project_cloud(U::UObject* volume, U::UObject* material, const std::array<double, 3>& weather)
     {
-        return set_float(volume, STR("/Script/Engine.VolumetricCloudComponent:SetLayerBottomAltitude"), STR("NewValue"), weather[2]) &&
-            set_float(volume, STR("/Script/Engine.VolumetricCloudComponent:SetLayerHeight"), STR("NewValue"), weather[3]) &&
+        return set_float(volume, STR("/Script/Engine.VolumetricCloudComponent:SetLayerBottomAltitude"), STR("NewValue"), weather[0]) &&
+            set_float(volume, STR("/Script/Engine.VolumetricCloudComponent:SetLayerHeight"), STR("NewValue"), weather[1]) &&
             set_named_float(material, STR("/Script/Engine.MaterialInstanceDynamic:SetScalarParameterValue"),
-                STR("ParameterName"), STR("Value"), STR("DensityOffset"), weather[4]);
+                STR("ParameterName"), STR("Value"), STR("DensityOffset"), weather[2]);
     }
 
     constexpr std::array local_audio{STR("MS_Rain_SFX"), STR("Rain_Storm_Loop_3")};
@@ -558,12 +558,17 @@ namespace
         }
         if (fields.size() >= 23)
         {
-            const auto weather = fields.subspan(18, 5);
-            if (!std::ranges::all_of(weather, absent))
+            const auto fog = fields.subspan(18, 2);
+            const auto cloud = fields.subspan(20, 3);
+            if (!std::ranges::all_of(fog, absent))
             {
-                result.sample.weather = values(weather,
-                    std::array{Range{0, 1.2001}, Range{0, 2}, Range{1, 10}, Range{3, 20}, Range{0, 1}});
-                if (!result.sample.weather) return {};
+                result.sample.fog = values(fog, std::array{Range{0, 1.2001}, Range{0, 2}});
+                if (!result.sample.fog) return {};
+            }
+            if (!std::ranges::all_of(cloud, absent))
+            {
+                result.sample.cloud = values(cloud, std::array{Range{1, 10}, Range{3, 20}, Range{0, 1}});
+                if (!result.sample.cloud) return {};
             }
         }
         if (fields.size() == 27)
@@ -598,10 +603,14 @@ namespace
         return result;
     }
 
-    bool matches_weather(const std::array<double, 5>& measured, const std::array<double, 5>& desired)
+    template <std::size_t N>
+    bool matches_weather(const std::optional<std::array<double, N>>& measured,
+        const std::optional<std::array<double, N>>& desired)
     {
-        for (std::size_t index = 0; index < desired.size(); ++index)
-            if (std::abs(measured[index] - desired[index]) > weather_tolerance) return false;
+        if (!desired) return true;
+        if (!measured) return false;
+        for (std::size_t index = 0; index < N; ++index)
+            if (std::abs((*measured)[index] - (*desired)[index]) > weather_tolerance) return false;
         return true;
     }
 
@@ -623,15 +632,17 @@ namespace
             matches_direction(local.sun, desired.sun);
     }
 
-    bool restore_weather(const host::Targets& old, const host::Targets& actual, const host::Sample& original)
+    bool restore_fog(const host::Targets& old, const host::Targets& actual, const host::Sample& original)
     {
-        if (!original.weather) return true;
         const bool fog = old.fog && old.fog == actual.fog && old.height == actual.height;
+        return !fog || (original.fog && project_fog(actual.height, *original.fog));
+    }
+
+    bool restore_cloud(const host::Targets& old, const host::Targets& actual, const host::Sample& original)
+    {
         const bool cloud = old.cloud && old.cloud == actual.cloud && old.volume == actual.volume &&
             old.material == actual.material;
-        const bool restored_fog = !fog || project_fog(actual.height, *original.weather);
-        const bool restored_cloud = !cloud || project_cloud(actual.volume, actual.material, *original.weather);
-        return restored_fog && restored_cloud;
+        return !cloud || (original.cloud && project_cloud(actual.volume, actual.material, *original.cloud));
     }
 
     bool restore(Lease&& previous)
@@ -657,11 +668,12 @@ namespace
             if (live_actor(old.day, world) && instance && object_field(old.day, STR("Game Instance")) == instance)
                 day_restored = write_flag(old.day, updater, previous.realtime);
             if (!current) return day_restored;
-            const bool weather_restored = !previous.changed_weather || restore_weather(old, *current, previous.original);
+            const bool fog_restored = !previous.changed_fog || restore_fog(old, *current, previous.original);
+            const bool cloud_restored = !previous.changed_cloud || restore_cloud(old, *current, previous.original);
             const bool sun = old.day && old.day == current->day && old.north == current->north && old.light == current->light &&
                 old.sun == current->sun;
             const bool sun_restored = !sun || project_sun(*current, previous.original);
-            return day_restored && weather_restored && sun_restored;
+            return day_restored && fog_restored && cloud_restored && sun_restored;
         });
         return stock_rain_restored && rain_removed && light_removed && projected_objects_restored;
     }
@@ -692,9 +704,12 @@ namespace
             row += std::format("\t{}\t{}\t{}", (*observed.sky)[0], (*observed.sky)[1], (*observed.sky)[2]);
         else row += "\t-\t-\t-";
         row += std::format("\t{}:{:02}\t1\t{}", (minutes / 60) % 24, minutes % 60, sky_verified ? 1 : 0);
-        if (observed.weather)
-            for (double value : *observed.weather) row += std::format("\t{}", value);
-        else row += "\t-\t-\t-\t-\t-";
+        if (current.requested.fog && observed.fog)
+            for (double value : *observed.fog) row += std::format("\t{}", value);
+        else row += "\t-\t-";
+        if (current.requested.cloud && observed.cloud)
+            for (double value : *observed.cloud) row += std::format("\t{}", value);
+        else row += "\t-\t-\t-";
         row += weather_verified ? "\t1" : "\t0";
         if (current.requested.rain)
         {
@@ -714,14 +729,13 @@ namespace
         const bool sky = current.requested.sky && measured->sky &&
             matches_direction(*measured->sky, *current.requested.sky);
         if (current.requested.sky && !sky) return false;
-        const bool weather = current.requested.weather && measured->weather &&
-            matches_weather(*measured->weather, *current.requested.weather);
-        if (current.requested.weather && !weather) return false;
+        if (!matches_weather(measured->fog, current.requested.fog) ||
+            !matches_weather(measured->cloud, current.requested.cloud)) return false;
         if (current.requested.rain && (*current.requested.rain)[0] > 0 && !current.rain_skipped &&
             (!attached(current.projected.particles.Get(), niagara, current.projected.root.Get(), seat.pawn) ||
              read_bool(current.projected.particles.Get(), STR("/Script/Engine.ActorComponent:IsActive")) != true ||
              current.projected.applied != current.requested.rain)) return false;
-        current.row = status_row(current, *measured, sky, weather);
+        current.row = status_row(current, *measured, sky, current.requested.fog || current.requested.cloud);
         current.next_check = Clock::now() + recheck_after;
         return true;
     }
@@ -791,12 +805,16 @@ namespace
             scene = host::resolve_targets(world, instance, frame.profile);
         }
         if (!scene) return reject("native_world_day_cycle_unavailable", pawn);
+        const auto has_requested_components = [&](const host::Sample& stock) {
+            return (!frame.sample.sky || stock.sky) && (!frame.sample.fog || stock.fog) &&
+                (!frame.sample.cloud || stock.cloud);
+        };
         if (!lease)
         {
             const auto stock = host::read_view(world, seat->save, frame.profile, *scene);
             const auto realtime = flag(scene->day, updater);
             if (!stock || !realtime) return reject("native_world_sun_readback_unavailable", pawn);
-            if ((frame.sample.sky && !stock->sky) || (frame.sample.weather && !stock->weather))
+            if (!has_requested_components(*stock))
                 return reject("native_world_weather_components_unavailable", pawn);
             auto& current = lease.emplace();
             current.world = world;
@@ -814,7 +832,7 @@ namespace
                 current.topology[index] = (*scene).*targets[index];
         }
         auto& current = *lease;
-        if ((frame.sample.sky && !current.original.sky) || (frame.sample.weather && !current.original.weather))
+        if (!has_requested_components(current.original))
             return reject("native_world_weather_components_unavailable", pawn);
         const auto now = Clock::now();
         current.requested = frame.sample;
@@ -827,16 +845,25 @@ namespace
                 "native_world_projection_restore_unverified", pawn);
         };
         if (!write_flag(scene->day, updater, false) || !project_sun(*scene, frame.sample)) return fail();
-        if (frame.sample.weather)
+        if (frame.sample.fog)
         {
-            current.changed_weather = true;
-            if (!project_fog(scene->height, *frame.sample.weather) ||
-                !project_cloud(scene->volume, scene->material, *frame.sample.weather)) return fail();
+            current.changed_fog = true;
+            if (!project_fog(scene->height, *frame.sample.fog)) return fail();
         }
-        else if (current.changed_weather)
+        else if (current.changed_fog)
         {
-            if (!restore_weather(*scene, *scene, current.original)) return fail();
-            current.changed_weather = false;
+            if (!restore_fog(*scene, *scene, current.original)) return fail();
+            current.changed_fog = false;
+        }
+        if (frame.sample.cloud)
+        {
+            current.changed_cloud = true;
+            if (!project_cloud(scene->volume, scene->material, *frame.sample.cloud)) return fail();
+        }
+        else if (current.changed_cloud)
+        {
+            if (!restore_cloud(*scene, *scene, current.original)) return fail();
+            current.changed_cloud = false;
         }
         suppress_local_rain(scene->day, world, current.local_rain);
         current.rain_skipped = frame.sample.rain && (*frame.sample.rain)[0] > 0 && null_renderer_fixture();

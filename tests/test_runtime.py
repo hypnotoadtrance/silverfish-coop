@@ -1184,6 +1184,43 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(applied["save_unchanged"])
         self.assertEqual(applied["fog_density"], source["fog_density"])
 
+    async def test_native_atmosphere_can_project_either_component_independently(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        actor = service.WORLD_VIEW_ACTORS[area]
+        epoch = uuid.uuid4().hex
+        fog, cloud = ("0.2", "0.7"), ("2", "3", "0.1")
+
+        def view(mode, *weather):
+            return runtime._parse_world_view(["native-world-view", mode, area, actor, epoch, "3", "9000",
+                                              "20", "40", "0", "0", "0", "1", "1", "5",
+                                              "0.3", "0.4", "0.5", "02:30", "1", "1", *weather, "1"], "connected")
+
+        for sample in ((*fog, "-", "-", "-"), ("-", "-", *cloud)):
+            with self.subTest(sample=sample):
+                source = view("sample", *sample)
+                projected = view("applied", *sample)
+                bridge = SimpleNamespace(command=AsyncMock(return_value={"native_world_view": projected}))
+                client = self.client(bridge, area, epoch, source)
+                client.last_game[service.native_weather_view.LOCAL_CAPABILITY] = True
+                await service.Client.project_world_view(client)
+                args = bridge.command.await_args.args
+                self.assertEqual(args[0], service.native_weather_view.LOCAL_APPLY)
+                self.assertEqual(args[-5:], tuple(value if value == "-" else str(float(value)) for value in sample))
+                self.assertEqual(client.last_game["native_world_view"], projected)
+
+                bridge.command.return_value = {"native_world_view": view("applied", "-", "-", "-", "-", "-")}
+                client = self.client(bridge, area, epoch, source)
+                client.last_game[service.native_weather_view.LOCAL_CAPABILITY] = True
+                with self.assertRaisesRegex(RuntimeError, "did not verify"):
+                    await service.Client.project_world_view(client)
+
+        for invalid in ((fog[0], "-", "-", "-", "-"), ("-", "-", *cloud[:2], "-")):
+            bridge = SimpleNamespace(command=AsyncMock())
+            client = self.client(bridge, area, epoch, view("sample", *invalid))
+            client.last_game[service.native_weather_view.LOCAL_CAPABILITY] = True
+            await service.Client.project_world_view(client)
+            bridge.command.assert_not_awaited()
+
 
     async def test_wet_rain_keeps_raw_verification_distinct_from_the_local_nullrhi_skip(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/RuinFeilds_P"

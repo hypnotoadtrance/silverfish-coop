@@ -379,41 +379,58 @@ namespace
             [](float axis) { return bounded(axis, -1.01, 1.01).has_value(); }) ? color : std::nullopt;
     }
 
-    struct WeatherTargets
+    struct FogTargets
     {
         U::UObject* fog;
         U::UObject* height;
+    };
+
+    struct CloudTargets
+    {
         U::UObject* cloud;
         U::UObject* volume;
         U::UObject* material;
     };
 
-    std::optional<WeatherTargets> weather_targets(U::UWorld* world, U::UObject* day,
-        std::string_view fog_name, std::string_view cloud_name, bool discovered = false)
+    std::optional<FogTargets> fog_targets(U::UWorld* world, U::UObject* day,
+        std::string_view name, bool discovered)
     {
-        auto* fog = attached_actor(object_field(day, STR("HightFog")), world, fog_class, fog_name, discovered);
-        auto* cloud = attached_actor(object_field(day, STR("Clouds_Ref")), world, cloud_class, cloud_name, discovered);
+        auto* fog = attached_actor(object_field(day, STR("HightFog")), world, fog_class, name, discovered);
         auto* height = object_field(fog, STR("Component"));
+        if (!owned(height, fog, STR("/Script/Engine.ExponentialHeightFogComponent")) ||
+            object_field(fog, STR("RootComponent")) != height) return {};
+        return FogTargets{fog, height};
+    }
+
+    std::optional<CloudTargets> cloud_targets(U::UWorld* world, U::UObject* day,
+        std::string_view name, bool discovered)
+    {
+        auto* cloud = attached_actor(object_field(day, STR("Clouds_Ref")), world, cloud_class, name, discovered);
         auto* volume = object_field(cloud, STR("VolumetricCloudComponent"));
         auto* material = object_field(day, STR("ClodMat_Inst"));
         auto* parent = object_field(material, STR("Parent"));
-        if (!owned(height, fog, STR("/Script/Engine.ExponentialHeightFogComponent")) ||
-            !owned(volume, cloud, STR("/Script/Engine.VolumetricCloudComponent")) ||
-            object_field(fog, STR("RootComponent")) != height || object_field(cloud, STR("RootComponent")) != volume ||
+        if (!owned(volume, cloud, STR("/Script/Engine.VolumetricCloudComponent")) ||
+            object_field(cloud, STR("RootComponent")) != volume ||
             !exact(material, mid_class) || object_field(volume, STR("Material")) != material ||
             !live(parent) || parent != find<U::UObject>(cloud_material)) return {};
-        return WeatherTargets{fog, height, cloud, volume, material};
+        return CloudTargets{cloud, volume, material};
     }
 
-    std::optional<std::array<double, 5>> read_weather(U::UObject* height, U::UObject* volume, U::UObject* material)
+    std::optional<std::array<double, 2>> read_fog(U::UObject* height)
     {
         const auto density = scalar(height, STR("FogDensity"), 0, 1.2001);
         const auto falloff = scalar(height, STR("FogHeightFalloff"), 0, 2);
+        if (!density || !falloff) return {};
+        return std::array{*density, *falloff};
+    }
+
+    std::optional<std::array<double, 3>> read_cloud(U::UObject* volume, U::UObject* material)
+    {
         const auto bottom = scalar(volume, STR("LayerBottomAltitude"), 1, 10);
         const auto depth = scalar(volume, STR("LayerHeight"), 3, 20);
         const auto offset = material_scalar(material, STR("DensityOffset"), 1);
-        if (!density || !falloff || !bottom || !depth || !offset) return {};
-        return std::array{*density, *falloff, *bottom, *depth, *offset};
+        if (!bottom || !depth || !offset) return {};
+        return std::array{*bottom, *depth, *offset};
     }
 
     std::optional<std::array<double, 4>> read_rain(U::UWorld* world, U::UObject* day)
@@ -490,9 +507,10 @@ namespace
             const auto fog_name = profile_string(stack, "fog");
             const auto cloud_name = profile_string(stack, "cloud");
             if (!fog_name || !cloud_name) return 0;
-            const auto targets = weather_targets(world, day, *fog_name, *cloud_name);
-            if (!targets || !matches(8, targets->fog) || !matches(9, targets->height) || !matches(10, targets->cloud) ||
-                !matches(11, targets->volume) || !matches(12, targets->material)) return 0;
+            const auto fog = fog_targets(world, day, *fog_name, false);
+            const auto cloud = cloud_targets(world, day, *cloud_name, false);
+            if (!fog || !cloud || !matches(8, fog->fog) || !matches(9, fog->height) || !matches(10, cloud->cloud) ||
+                !matches(11, cloud->volume) || !matches(12, cloud->material)) return 0;
         }
         lua_pushboolean(stack, true);
         return 1;
@@ -534,8 +552,9 @@ namespace
         if (!seconds) return refuse(stack, "saved_clock");
         if (!read_sun(report, targets->north, targets->light)) return refuse(stack, "sun");
         if (!targets->sky_material || !(report.sky = read_sky(targets->sky_material))) return refuse(stack, "sky");
-        if (!targets->material || !(report.weather = read_weather(targets->height, targets->volume, targets->material)))
-            return refuse(stack, "fog_cloud");
+        report.fog = read_fog(targets->height);
+        report.cloud = read_cloud(targets->volume, targets->material);
+        if (!report.fog || !report.cloud) return refuse(stack, "fog_cloud");
         if (!(report.rain = read_rain(world, targets->day))) return refuse(stack, "rain");
         report.seconds = *seconds;
 
@@ -556,10 +575,9 @@ namespace
         number("game_seconds", report.seconds);
         const auto& sky = *report.sky;
         number("sky_r", sky[0]); number("sky_g", sky[1]); number("sky_b", sky[2]);
-        const auto& atmosphere = *report.weather;
-        number("fog_density", atmosphere[0]); number("fog_falloff", atmosphere[1]);
-        number("cloud_bottom_km", atmosphere[2]); number("cloud_height_km", atmosphere[3]);
-        number("cloud_density_offset", atmosphere[4]);
+        number("fog_density", (*report.fog)[0]); number("fog_falloff", (*report.fog)[1]);
+        number("cloud_bottom_km", (*report.cloud)[0]); number("cloud_height_km", (*report.cloud)[1]);
+        number("cloud_density_offset", (*report.cloud)[2]);
         const auto& rain = *report.rain;
         number("rain_intensity", rain[0]);
         number("rain_x", rain[1]); number("rain_y", rain[2]); number("rain_z", rain[3]);
@@ -762,8 +780,10 @@ namespace
         if (view.sky) append(std::span<const float>{view.sky->data(), 3});
         else row.append("\t-\t-\t-");
         row.append("\t-\t0\t0");
-        if (view.weather) append(*view.weather);
-        else row.append("\t-\t-\t-\t-\t-");
+        if (view.fog) append(*view.fog);
+        else row.append("\t-\t-");
+        if (view.cloud) append(*view.cloud);
+        else row.append("\t-\t-\t-");
         row.append("\t0");
         if (view.rain) append(*view.rain);
         else row.append("\t-\t-\t-\t-");
@@ -981,15 +1001,20 @@ std::optional<weather::Targets> weather::resolve_targets(U::UWorld* world, U::UO
         result.sky_mesh = sky->mesh;
         result.sky_material = sky->material;
     }
-    auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud, discovered);
-    if (!fog_cloud && !discovered) fog_cloud = weather_targets(world, day, {}, {}, true);
-    if (fog_cloud)
+    auto fog = fog_targets(world, day, profile.fog, discovered);
+    if (!fog && !discovered) fog = fog_targets(world, day, {}, true);
+    if (fog)
     {
-        result.fog = fog_cloud->fog;
-        result.height = fog_cloud->height;
-        result.cloud = fog_cloud->cloud;
-        result.volume = fog_cloud->volume;
-        result.material = fog_cloud->material;
+        result.fog = fog->fog;
+        result.height = fog->height;
+    }
+    auto cloud = cloud_targets(world, day, profile.cloud, discovered);
+    if (!cloud && !discovered) cloud = cloud_targets(world, day, {}, true);
+    if (cloud)
+    {
+        result.cloud = cloud->cloud;
+        result.volume = cloud->volume;
+        result.material = cloud->material;
     }
     return result;
 }
@@ -1006,8 +1031,8 @@ std::optional<weather::Sample> weather::read_view(U::UWorld* world, U::UObject* 
     if (!seconds || !read_sun(sample, targets.north, targets.light)) return {};
     sample.seconds = *seconds;
     if (live(targets.sky_material)) sample.sky = read_sky(targets.sky_material);
-    if (live(targets.height) && live(targets.volume) && live(targets.material))
-        sample.weather = read_weather(targets.height, targets.volume, targets.material);
+    if (live(targets.height)) sample.fog = read_fog(targets.height);
+    if (live(targets.volume) && live(targets.material)) sample.cloud = read_cloud(targets.volume, targets.material);
     sample.rain = read_rain(world, targets.day);
     return sample;
 }

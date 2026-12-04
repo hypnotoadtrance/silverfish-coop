@@ -29,7 +29,8 @@ namespace silverfish::native_host_weather
         bool visible{};
         double intensity{}, seconds{};
         std::optional<std::array<float, 4>> sky;
-        std::optional<std::array<double, 5>> weather;
+        std::optional<std::array<double, 2>> fog;
+        std::optional<std::array<double, 3>> cloud;
         // Intensity followed by the world-space rain direction.
         std::optional<std::array<double, 4>> rain;
     };

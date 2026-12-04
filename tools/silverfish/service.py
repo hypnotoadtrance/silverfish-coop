@@ -9122,16 +9122,22 @@ class Client:
         numeric = [frame.get(key) for key in keys]
         sky = [frame.get(key) for key in ("sky_r", "sky_g", "sky_b")]
         weather = [frame.get(key) for key in WORLD_WEATHER_FIELDS]
+        fog, cloud = weather[:2], weather[2:]
+        fog_present = any(value is not None for value in fog)
+        cloud_present = any(value is not None for value in cloud)
+        weather_present = fog_present or cloud_present
         rain = [frame.get(key) for key in native_weather_view.RAIN_FIELDS]
         if (not all(type(value) in (int, float) and abs(value) < 10**12 for value in numeric)
                 or (any(value is not None for value in sky) and not all(
                     type(value) in (int, float) and abs(value) <= 1.01 for value in sky))
-                or (any(value is not None for value in weather) and not all(
-                    type(value) in (int, float) and 0 <= value <= 100 for value in weather))
+                or (fog_present and not all(type(value) in (int, float) and low <= value <= high
+                                             for value, (low, high) in zip(fog, ((0, 1.2001), (0, 2)))))
+                or (cloud_present and not all(type(value) in (int, float) and low <= value <= high
+                                               for value, (low, high) in zip(cloud, ((1, 10), (3, 20), (0, 1)))))
+                or (not native_apply and fog_present != cloud_present)
                 or any(value is not None for value in rain) and not native_weather_view.valid_rain(rain)
                 or type(frame.get("sun_visible")) is not bool):
             return
-        weather_present = all(value is not None for value in weather)
         rain_present = native_weather_view.valid_rain(rain)
         weather_args = tuple("-" if value is None else str(value) for value in weather) if weather_present or rain_present else ()
         rain_args = tuple(map(str, rain)) if rain_present else ()
@@ -9165,12 +9171,15 @@ class Client:
         if self.stock_interaction_scope() != scope:
             return
         proof = snapshot.get("native_world_view", {})
+        weather_verified = proof.get("weather_verified") is True and all(
+            type(proof.get(key)) in (int, float) for key, value in zip(WORLD_WEATHER_FIELDS, weather)
+            if value is not None)
         rain_skipped = (rain_present and rain[0] > 0 and proof.get("rain_verified") is False
                         and proof.get("rain_skipped_nullrhi") is True)
         if (proof.get("map") != area or proof.get("actor") != expected_actor
                 or proof.get("mode") != "applied" or proof.get("epoch") != epoch
                 or proof.get("sequence") != sequence or proof.get("save_unchanged") is not True
-                or weather_present and proof.get("weather_verified") is not True
+                or weather_present and not weather_verified
                 or rain_present and not (proof.get("rain_verified") is True or rain_skipped)):
             raise RuntimeError("The connected guest did not verify the host's rendered world frame")
         self.last_game = (self.bridge.remember_local_world_view(self.last_game, snapshot)
