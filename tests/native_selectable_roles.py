@@ -111,7 +111,7 @@ async def stage_guest_arrival(host, pause_exit, pawn, *, origin=None):
         now = clock()
         if previous is None or math.dist(previous, point) > 2.:
             steady_since, previous = now, point
-        return point if now - steady_since >= .25 else None
+        return point if now - steady_since >= 1.0 else None
 
     anchor = await wait_for(host_at_door, "the host settled at least 15 metres from the starting position", timeout=8)
     return {"origin": origin, "anchor": anchor}
@@ -133,7 +133,8 @@ async def verify_guest_arrival_on_host(shared, host, identity, character, guest_
         return None
 
     anchor, position = await wait_for(arrival, f"the host's view of the {case} guest beside their pawn", timeout=9)
-    assert math.dist(anchor, staged["anchor"]) < 25 and math.dist(position, staged["origin"]) > 1000, (
+    # The staging teleport may leave the capsule above ground until stock movement settles.
+    assert math.dist(anchor[:2], staged["anchor"][:2]) < 25 and math.dist(position, staged["origin"]) > 1000, (
         staged, anchor, position,
     )
     events = [event for event in worker_events(host.control) if event.get("character_id") == character
