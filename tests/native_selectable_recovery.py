@@ -553,10 +553,12 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settle
         fixture.use_resumed_wipe()
         screen = None
         if settled:
-            async def settled_inventory():
-                row = await _wipe_state(fixture, "local")
-                return row if row["downed_gate"] and _wipe_guid_set(row) == {prior["items"][0]} else None
-            before = await wait_for(settled_inventory, "the returning guest's settled inventory and source posture")
+            async with asyncio.timeout(15):
+                while True:
+                    before = await _wipe_state(fixture, "local")
+                    if before["downed_gate"] and _wipe_guid_set(before) == {prior["items"][0]}:
+                        break
+                    await asyncio.sleep(.1)
             assert client.gameplay.get(wipe.FRAME) is None
         else:
             screen = await _wipe_screen(fixture, enabled=False)
