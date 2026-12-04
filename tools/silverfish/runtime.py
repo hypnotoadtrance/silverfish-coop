@@ -91,7 +91,7 @@ from .native_roster import Assignment
 from .travel import CROSSROADS, SCIENTIST_SHOP
 from . import udp_ownership
 from .local_bridge import CRATE_OUTCOME_INPUT_LIMIT, INPUT_CAPACITY, SPATIAL_CUE_RECEIPT_BYTES
-from .local_bridge import LocalCommandInvalidPayload
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandReplyUnavailable
 
 REPO = Path(__file__).resolve().parents[2]
 MOD_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
@@ -4850,12 +4850,12 @@ class Bridge:
                  else native_board_contract.MAX_SETTLEMENT_BODY)
         rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= limit and raw.endswith("\n") else []
         if not rows or len(rows[0]) != 7 or rows[0][:3] != [tag, "1", fields[0]]:
-            raise RuntimeError("The stock board receipt did not match the request")
+            raise LocalCommandReplyUnavailable("The stock board receipt did not match the request")
         _, _, nonce, phase, area, result, message = rows[0]
-        if result != "accepted":
+        if result == "error" and len(rows) == 1:
             raise RuntimeError(message or "The stock board command was refused")
-        if not 2 <= len(rows) <= 2 + native_board_contract.MAX_INVENTORY_ROWS:
-            raise RuntimeError("The stock board receipt did not verify the requested menu")
+        if result != "accepted" or not 2 <= len(rows) <= 2 + native_board_contract.MAX_INVENTORY_ROWS:
+            raise LocalCommandReplyUnavailable("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
         if (fields[1] in (native_board_contract.COMMAND, native_board_contract.BROKER_COMMAND,
@@ -4870,13 +4870,13 @@ class Bridge:
                     (verb != "start" or not native_broker.stock_offer(area, board, quest))
                     or fields[1] == native_board_contract.DIALOGUE_COMMAND and verb != "turnin"
                     or row[:7] != [native_board_contract.COMMAND, verb, receipt_mode, area, pawn, board, quest]):
-                raise RuntimeError("The stock board action receipt did not match the request")
+                raise LocalCommandReplyUnavailable("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
                 if len(rows) > 2:
                     proof[native_board_contract.INVENTORY_KEY] = native_board_contract.parse_inventory(rows[2:], proof)
             except ValueError as error:
-                raise RuntimeError("The stock board action receipt was malformed") from error
+                raise LocalCommandReplyUnavailable("The stock board action receipt was malformed") from error
             reply[native_board_contract.KEY] = {**proof, "bridge_reply_bytes": len(raw.encode("utf-8"))}
             return reply
         if len(rows) != 2:
@@ -5493,6 +5493,8 @@ class Bridge:
             status = self._parse_status(raw)
             if not status or status.get("ack", {}).get("id") != fields[0]:
                 if action not in {"leave", "native-save-scope-release"}:
+                    if command_id is not None:
+                        raise LocalCommandReplyUnavailable("The local co-op command receipt did not match the request")
                     raise RuntimeError("The local co-op command receipt did not match the request")
                 # A later title frame can confirm the same acknowledgement after an unusable reply.
                 # Do not resubmit a command that may already have changed the active save scope.

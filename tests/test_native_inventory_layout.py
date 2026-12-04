@@ -238,7 +238,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(host.stopping)
         self.assertTrue(host.native_checkpoint_unsafe)
 
-    async def test_two_bad_layout_replies_allow_retry_without_stopping_host(self):
+    async def test_exhausted_layout_readbacks_allow_retry_without_stopping_host(self):
         visit = layout.native_guest_inventory.Visit(SESSION, VISIT, AREA, OWNER, PAWN)
         host = SimpleNamespace(
             resident_native_host=True, last_seen=time.monotonic(), party={"wipe": None},
@@ -249,7 +249,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         async def command(payload, timeout):
             nonce, action, _, _, _, operation = payload.decode("ascii").rstrip("\n").split("\t")
             commands.append((action, nonce, operation))
-            if len(commands) <= 2:
+            if len(commands) <= 3:
                 return "truncated\n"
             return f"{layout.REPLY}\t1\t{nonce}\t{AREA}\t{PAWN}\t{OWNER}\t{operation}\tapplied\n"
 
@@ -271,8 +271,10 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await layouts.apply(host, bridge, "guest", OWNER, operation, request.target),
                              receipt(request))
 
-        self.assertEqual([action for action, _, _ in commands], [layout.ACTION, layout.RECOVER, layout.ACTION])
+        self.assertEqual([action for action, _, _ in commands],
+                         [layout.ACTION, layout.RECOVER, layout.RECOVER, layout.ACTION])
         self.assertEqual(commands[0][1:], commands[1][1:])
+        self.assertEqual(commands[0][1:], commands[2][1:])
         self.assertEqual({entry[2] for entry in commands}, {f"op:{operation}"})
 
     def test_memory_input_router_keeps_personal_actions_ordered_and_separate_from_crates(self):

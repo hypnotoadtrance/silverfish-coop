@@ -66,10 +66,16 @@ async def command_with_receipt(bridge, apply, read, *, timeout):
     try:
         return await bridge.command(*apply, timeout=timeout, command_id=command_id)
     except (TimeoutError, LocalCommandReplyUnavailable):
-        try:
-            return await bridge.command(*read, timeout=1.5, command_id=command_id)
-        except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
-            raise LocalCommandReplyUnavailable("The stock settlement receipt is unavailable") from error
+        # Reading the stored result cannot apply the action again. Give a
+        # transient readback failure one more chance on the same command ID.
+        for attempt in range(2):
+            try:
+                return await bridge.command(*read, timeout=1.5, command_id=command_id)
+            except LocalCommandInvalidPayload as error:
+                raise LocalCommandReplyUnavailable("The stock settlement receipt is unavailable") from error
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:
+                if attempt:
+                    raise LocalCommandReplyUnavailable("The stock settlement receipt is unavailable") from error
 
 
 COMBAT_REPLY_WAIT = 0.75
@@ -530,7 +536,10 @@ class LocalBridge(LocalStatus):
                     buffer = ctypes.create_string_buffer(size)
                     if not self._copy(ticket, buffer, size):
                         raise LocalCommandReplyUnavailable("The local co-op command receipt changed")
-                    return buffer.raw.decode("utf-8")
+                    try:
+                        return buffer.raw.decode("utf-8")
+                    except UnicodeDecodeError as error:
+                        raise LocalCommandReplyUnavailable("The local co-op command receipt is unreadable") from error
                 finally:
                     self._cancel(ticket)
         finally:

@@ -175,7 +175,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["native_finite_purchase"]["wallet_after"], 875)
         self.assertEqual(host.checkpoint_native.await_args.kwargs.get("require_guest_frames", frozenset()), frozenset())
 
-    async def test_resident_purchase_retains_the_minted_typed_item_without_an_inventory_refresh(self):
+    async def test_resident_purchase_recovers_the_minted_item_after_an_incomplete_reply_and_readback_timeout(self):
         host = self.host_without_fresh_guest_frame(OBSERVATORY)
         host.resident_native_host = True
         host.last_game["native_guest_save_retention"] = True
@@ -186,6 +186,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         minted = "C" * 32
         weapon = "/Game/Classes/Weapons/Wep_Revolver_9mm.Wep_Revolver_9mm_C"
         item = {"guid": minted, "class_path": weapon, "text": '(Ammo=4,Example="É")'}
+        commands = []
 
         def compact_report(nonce, state, guid, wallet, cash):
             return (
@@ -194,23 +195,31 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
                 f"native-finite-shop-item\t{guid}\t{weapon}\t1\t125\t125\tshelf\t4\t1\t0\t0\n"
             )
 
-        async def game(command, *arguments, timeout):
-            nonce = "1" * 32
+        async def game(command, *arguments, timeout, command_id=None):
+            commands.append((command, command_id))
+            nonce = command_id or "1" * 32
             if command.endswith("-list"):
                 raw = compact_report(nonce, "listed", GUID, 1000, 500)
             else:
                 raw = compact_report(nonce, "purchased", minted, 875, 625)
-                raw += f"{native_finite_shop.PURCHASED_ROW}\t{minted}\t{weapon}\t{item['text']}\n"
+                if command == native_finite_shop.RECOVER:
+                    if sum(kind == command for kind, _ in commands) == 1:
+                        raise TimeoutError("readback expired")
+                    raw += f"{native_finite_shop.PURCHASED_ROW}\t{minted}\t{weapon}\t{item['text']}\n"
             return native_finite_shop.parse_resident_reply(raw, (nonce, command, *arguments))
 
-        bridge = SimpleNamespace(command=AsyncMock(side_effect=game))
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=game))
         arguments = (host, bridge, GUEST, action, f"{GUID}@125", OPERATION_ID)
         result = await native_finite_shop.perform(*arguments, merchant=actor)
         self.assertEqual(result["native_finite_purchase"]["inventory_row"], item)
         self.assertEqual(host.party["receipts"][GUEST][0]["result"], result)
         self.assertEqual(await native_finite_shop.perform(*arguments, merchant=actor), result)
-        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual([command for command, _ in commands],
+                         ["native-finite-shop-list", action, native_finite_shop.RECOVER, native_finite_shop.RECOVER])
+        self.assertIsNotNone(commands[1][1])
+        self.assertEqual({nonce for _, nonce in commands[1:]}, {commands[1][1]})
         self.assertIs(host.last_game, cached_game)
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
         host.checkpoint_native.assert_not_awaited()
 
     def test_resident_purchase_refuses_missing_duplicate_mismatched_or_truncated_typed_item(self):
@@ -356,6 +365,8 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         host.store = Mock()
         host.guest = {"guest_id": "peer", "character_id": GUEST, "lease_id": "lease", "disconnected": None}
         host.members = Mock(grace_seconds=90)
+        host.members.disconnect.return_value = SimpleNamespace(character_id=GUEST)
+        host.interrupt_departure_reports = Mock()
         host.consume_guest_leave = lambda guest_id: False
 
         with self.assertRaisesRegex(party.RuleError, "native_transaction_busy"):
@@ -364,6 +375,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         host.store.disconnect.assert_called_once_with("lease")
         MultiHost.disconnected(host, "peer")
         host.members.disconnect.assert_called_once_with("peer", intentional=False)
+        self.assertEqual([call.args for call in host.interrupt_departure_reports.call_args_list], [(GUEST,), (GUEST,)])
         host.checkpoint.assert_not_called()
 
         host.stopping = True

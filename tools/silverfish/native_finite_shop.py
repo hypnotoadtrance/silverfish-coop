@@ -7,7 +7,7 @@ import time
 
 from . import party
 from .content_paths import actor_package, item_class_name
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_map_preflight import valid_campaign_package
 from .native_gold import valid_guid
 from .native_tape_profiles import BLANK_CLASS
@@ -108,14 +108,14 @@ def parse_purchased_row(fields: list[str]) -> dict:
 def parse_resident_reply(raw, fields):
     rows = [line.split("\t") for line in raw[:-1].split("\n")] if raw.endswith("\n") and len(raw) <= 96_000 else []
     if not rows or len(rows[0]) != 7 or rows[0][:4] != [REPLY, "1", fields[0], "hosting"]:
-        raise RuntimeError("The native merchant receipt did not match its command")
+        raise LocalCommandReplyUnavailable("The native merchant receipt did not match its command")
     _, _, _, phase, area, accepted, message = rows[0]
-    if accepted != "accepted":
+    if accepted == "error" and len(rows) == 1:
         raise RuntimeError(message or "The native merchant request was refused")
     if fields[1] == RECOVER:
         fields = (fields[0], *fields[2:])
-    if len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
-        raise RuntimeError("The native merchant receipt omitted the stock report")
+    if accepted != "accepted" or len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
+        raise LocalCommandReplyUnavailable("The native merchant receipt omitted the stock report")
     try:
         report = parse_summary(rows[1])
         revisions = {}
@@ -152,7 +152,7 @@ def parse_resident_reply(raw, fields):
                 raise ValueError("Unexpected native sale remainder")
             report["inventory_remainder"] = remainder
     except ValueError as error:
-        raise RuntimeError("The native merchant receipt did not verify its stock rows") from error
+        raise LocalCommandReplyUnavailable("The native merchant receipt did not verify its stock rows") from error
     return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
 
 

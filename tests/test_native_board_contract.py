@@ -621,16 +621,19 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                         RuntimeError("native_board_contract_receipt_unavailable")):
             with self.subTest(missing=type(missing).__name__):
                 host = self.host()
+                attempts = 2 if isinstance(missing, LocalCommandNotSubmitted) else 1
                 bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
                     result(EYE, "start", "inspect", None, 1),
                     TimeoutError("mailbox expired after claim"),
-                    missing,
+                    *([missing] * attempts),
                 ]))
                 with self.assertRaisesRegex(RuntimeError, "receipt.*unavailable"):
                     await board.perform(host, bridge, "guest", "start", EYE)
                 self.assertEqual(host.party.get("native_quests", {}), {})
                 self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
                 self.assertFalse(host.transitioning)
+                self.assertEqual([call.args[2] for call in bridge.command.await_args_list],
+                                 ["inspect", "apply"] + ["recover"] * attempts)
                 host.checkpoint_native.assert_not_awaited()
 
     def test_recovered_board_receipt_requires_the_matching_apply_identity(self):
@@ -872,31 +875,41 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "did not match the current world"):
             await bridge.command(board.CATALOG, "Player_FP_C Other", BOARD, "-", "-")
 
-    async def test_compact_turnin_receipt_preserves_world_status_and_rejects_wrong_quest(self):
+    async def test_compact_turnin_recovers_after_a_malformed_reply_and_busy_readback(self):
         host = self.host()
         original = host.last_game, host.last_seen
         bridge = runtime.Bridge(Path("unused"), None)
         bridge._local_status = host.last_game
+        commands = []
 
         async def reply(request, timeout):
             nonce, command, verb, mode, pawn, actor, *_ = request.decode().rstrip("\n").split("\t")
             self.assertEqual((command, verb, pawn, actor), (board.COMMAND, "turnin", PAWN, BOARD))
-            advance = mode == "apply"
-            values = [command, verb, mode, SHOPKEEP, pawn, actor, "Workshop.Supply-Run",
+            commands.append((nonce, mode))
+            advance = mode in ("apply", "recover")
+            header = f"{board.MENU_REPLY}\t1\t{nonce}\thosting\t{SHOPKEEP}\taccepted\tverified\n"
+            if mode == "apply":
+                return header
+            if mode == "recover" and sum(prior == "recover" for _, prior in commands) == 1:
+                raise LocalCommandNotSubmitted("readback was never claimed")
+            values = [command, verb, "apply" if advance else mode, SHOPKEEP, pawn, actor, "Workshop.Supply-Run",
                       "applied" if advance else "qualified", "1", "-10" if advance else "1", "-10",
                       "17", "154" if advance else "17", "3", "4" if advance else "3", "137", "1",
                       "-", "-", "-", "-", "-", "-", "-"]
-            return (f"{board.MENU_REPLY}\t1\t{nonce}\thosting\t{SHOPKEEP}\taccepted\tverified\n"
-                    + "\t".join(values) + "\n")
+            return header + "\t".join(values) + "\n"
 
         bridge.local_bridge = SimpleNamespace(command=reply)
         answer = await board.perform(host, bridge, "guest", "turnin", "Workshop.Supply-Run", board=BOARD)
+        self.assertEqual([mode for _, mode in commands], ["inspect", "apply", "recover", "recover"])
+        self.assertEqual({nonce for nonce, _ in commands[1:]}, {commands[1][0]})
         self.assertEqual((answer["step"], answer["cash"], answer["wallet"]), (-10, 137, 154))
+        self.assertEqual(host.party["players"]["guest"][native_rewards.PENDING], 1)
         self.assertLess(host.control.event.call_args.kwargs["bridge_reply_bytes"], 1024)
         self.assertIs(bridge._local_status, original[0])
         self.assertIs(host.last_game, original[0])
         self.assertEqual(host.last_seen, original[1])
-        self.assertFalse(host.native_checkpoint_unsafe)
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
+        host.checkpoint_native.assert_not_awaited()
         with self.assertRaisesRegex(RuntimeError, "action receipt did not match"):
             await bridge.command(board.COMMAND, "turnin", "inspect", PAWN, BOARD, EYE)
 
