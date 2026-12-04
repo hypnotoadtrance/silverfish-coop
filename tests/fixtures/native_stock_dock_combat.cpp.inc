@@ -412,15 +412,41 @@ namespace
     {
         namespace profiles = silverfish::guest_weapon_profiles;
         const bool buckshot = kind == "grenade-launcher-buckshot";
+        const auto* unlisted = kind == "stock-pdw900" ? STR("/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C") :
+            kind == "stock-338-pistol" ? STR("/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C") : nullptr;
         if (buckshot) kind = "grenade-launcher";
         if (kind != "anti-materiel-rifle" && kind != "break-action-50" && kind != "mp28" &&
-            kind != "grenade-launcher")
+            kind != "grenade-launcher" && !unlisted)
             return "dock_reload_family_unknown_weapon";
         const auto family = std::ranges::find(profiles::firearms, kind, &profiles::Profile::kind);
         const auto identity = stock_merchant_identity(guid);
-        if (family == profiles::firearms.end() || !family->ammo || !identity || !live(pawn))
+        if ((!unlisted && (family == profiles::firearms.end() || !family->ammo)) || !identity || !live(pawn))
             return "dock_reload_family_scope";
-        const auto* ammunition = buckshot ? &profiles::forty_mm_buckshot : family->ammo;
+        const auto* path = unlisted ? unlisted : family->path;
+        const auto* ammunition = unlisted ? nullptr : buckshot ? &profiles::forty_mm_buckshot : family->ammo;
+        int capacity = unlisted ? 0 : family->capacity;
+        if (unlisted)
+        {
+            const std::wstring_view class_path{path};
+            const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
+            auto* type = load_fixture_item_class(path, asset.c_str());
+            auto* defaults = live(type) ? type->GetClassDefaultObject().Get() : nullptr;
+            auto* cap = field<U::FIntProperty>(defaults, STR("MagSize"));
+            auto* payload = field<U::FStructProperty>(defaults, STR("AmmoType"));
+            auto* ammo_class = payload ? field<U::FClassProperty>(payload->GetStruct().Get(),
+                STR("Ammo_Item_9_DC1291D94AB26C3244B369B14FA38582")) : nullptr;
+            if (!cap || !ammo_class) return "dock_reload_family_unlisted_defaults";
+            capacity = cap->GetPropertyValueInContainer(defaults);
+            auto* ammo = ammo_class->GetObjectPropertyValue(ammo_class->ContainerPtrToValuePtr<void>(
+                payload->ContainerPtrToValuePtr<void>(defaults)));
+            if (!live(ammo) || capacity < 1 || capacity > 4096) return "dock_reload_family_unlisted_ammo";
+            const auto ammo_path = ammo->GetPathName();
+            const auto stock = std::ranges::find_if(profiles::stock_ammo, [&](const auto* round) {
+                return ammo_path == round->item;
+            });
+            if (stock == profiles::stock_ammo.end()) return "dock_reload_family_unlisted_ammo";
+            ammunition = *stock;
+        }
         auto reserve_identity = *identity;
         reserve_identity.back() ^= 1;
         auto* save = object_field(pawn, STR("Save"));
@@ -440,7 +466,7 @@ namespace
         auto* slot = slots.GetRawPtr(0);
         const auto matches = [&] {
             auto* type = items.type(slot);
-            return type && type->GetPathName() == family->path && items.identity(slot) == *identity;
+            return type && type->GetPathName() == path && items.identity(slot) == *identity;
         };
         if (verb == "reload-family-seed")
         {
@@ -460,14 +486,14 @@ namespace
             const auto clear = [row](void* data) { row->DestroyAndFreeValue(data); };
             std::unique_ptr<void, decltype(clear)> weapon{row->AllocateAndInitializeValue(), clear};
             std::unique_ptr<void, decltype(clear)> reserve{row->AllocateAndInitializeValue(), clear};
-            if (!weapon || !reserve || !from_stock(family->path, weapon.get()) ||
+            if (!weapon || !reserve || !from_stock(path, weapon.get()) ||
                 !from_stock(ammunition->item, reserve.get()) || object_field(pawn, STR("Save")) != save ||
                 items.type(slot) || items.identity(slot) != MerchantGuid{})
                 return "dock_reload_family_stock_conversion";
-            const int initial = std::max(0, family->capacity - 2);
+            const int initial = std::max(0, capacity - (unlisted ? 1 : 2));
             const int authored_spare = items.rounds->GetPropertyValueInContainer(reserve.get());
-            if (authored_spare < family->capacity - initial) return "dock_reload_family_stock_reserve";
-            const int spare = std::max(authored_spare, family->capacity - initial + 1);
+            if (authored_spare < capacity - initial) return "dock_reload_family_stock_reserve";
+            const int spare = std::max(authored_spare, capacity - initial + 1);
             auto* ammo_type = U::Cast<U::UClass>(items.type(reserve.get()));
             auto* ammo_defaults = ammo_type ? ammo_type->GetClassDefaultObject().Get() : nullptr;
             if (buckshot)
@@ -507,7 +533,7 @@ namespace
             bag.InsertValues(0);
             row->CopyCompleteValue(bag.GetRawPtr(0), reserve.get());
             return std::format("stock-dock-reload-family-seeded\t{}\t{}\t{}\t{}\t{}",
-                RC::to_utf8_string(family->path), RC::to_utf8_string(ammunition->item), initial, spare,
+                RC::to_utf8_string(path), RC::to_utf8_string(ammunition->item), initial, spare,
                 stock_merchant_identity(reserve_identity));
         }
         if (!matches()) return "dock_reload_family_row_unavailable";
@@ -525,7 +551,7 @@ namespace
             return "dock_reload_family_reserve_absent";
         }
         auto* held = object_field(pawn, STR("EquipedItem"));
-        const bool primary_held = live(held) && held->GetClassPrivate()->GetPathName() == family->path &&
+        const bool primary_held = live(held) && held->GetClassPrivate()->GetPathName() == path &&
             melee_items::local_equipped_identity(pawn, held) == guid;
         if (verb == "reload-family-clear")
         {
@@ -570,7 +596,7 @@ namespace
             return ammo && ammo->GetPropertyValueInContainer(held) == rounds
                 ? std::format("stock-dock-reload-family-held\t{}", rounds) : "dock_reload_family_waiting_ammo";
         }
-        if (verb == "reload-family-fire" && kind == "grenade-launcher")
+        if (verb == "reload-family-fire" && (kind == "grenade-launcher" || unlisted))
         {
             const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save, guid);
             return shot.accepted ? std::format("stock-dock-reload-family-fired\t{}\t{}\t{}\t{}",

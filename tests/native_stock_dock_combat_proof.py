@@ -17,7 +17,7 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
-from tools.silverfish.guest_weapon_profiles import FIREARMS, FORTY_MM_BUCKSHOT
+from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -35,7 +35,12 @@ WAREHOUSE_PLANK = "Dest_WoodPlank_BP_C_1"
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
 RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
-RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", "grenade-launcher-buckshot")
+UNLISTED_FIREARMS = {
+    "stock-pdw900": "/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C",
+    "stock-338-pistol": "/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C",
+}
+RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", "grenade-launcher-buckshot",
+                   *UNLISTED_FIREARMS)
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
@@ -1245,10 +1250,15 @@ def reload_family(family):
 
 
 def reload_family_seed(raw, family):
-    tag, weapon_path, ammunition, magazine, reserve, reserve_guid = raw.decode("ascii").split("\t")
-    model = reload_family(family)
-    assert tag == "stock-dock-reload-family-seeded" and weapon_path == model.path, raw
-    assert ammunition == model.magazine.ammo.item_path, raw
+    fields = raw.decode("ascii").split("\t")
+    assert len(fields) == 6 and fields[0] == "stock-dock-reload-family-seeded", raw
+    _, weapon_path, ammunition, magazine, reserve, reserve_guid = fields
+    if family in UNLISTED_FIREARMS:
+        assert weapon_path == UNLISTED_FIREARMS[family] and all(model.path != weapon_path for model in FIREARMS), raw
+        assert ammunition in AMMO_BY_PATH and 0 <= int(magazine) < 4096, raw
+    else:
+        model = reload_family(family)
+        assert weapon_path == model.path and ammunition == model.magazine.ammo.item_path, raw
     return {"weapon": weapon_path, "ammunition": ammunition, "magazine": int(magazine), "reserve": int(reserve),
             "reserve_guid": reserve_guid}
 
@@ -1299,7 +1309,8 @@ async def guest_reload_family(shared, fixture, client, identity, family):
                 assert (session, visit) == (identity["session"], identity["visit"])
                 weapon, ammo, before, after, reserve_before, reserve_after, stacks = native_resident_combat.parse_body(
                     native_resident_combat.RELOAD, body, int(sequence))
-                capacity = reload_family(family).magazine.capacity
+                capacity = (expected["magazine"] + 1 if family in UNLISTED_FIREARMS
+                            else reload_family(family).magazine.capacity)
                 assert (weapon, ammo, before, after) == (guid, expected["ammunition"], expected["magazine"], capacity), body
                 remaining = expected["reserve"] - (after - before)
                 assert reserve_before - reserve_after == after - before
@@ -1316,11 +1327,11 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         assert result["reload"] == body and result["sequence"] == int(sequence), result
         record(shared, f"a-{prefix}-applied", identity, receipt=result)
         await witness(shared, f"b-{prefix}-applied", identity)
-        if family.startswith("grenade-launcher"):
+        if family.startswith("grenade-launcher") or family in UNLISTED_FIREARMS:
             raw = await action("fire", retry=(b"native_resident_shot_fixture_input_busy",))
             tag, sequence, before, after, births = raw.split(b"\t")
             assert tag == b"stock-dock-reload-family-fired" and (int(before), int(after), int(births)) == (
-                1, 0, reload_family(family).magazine.ammo.projectile_count), raw
+                capacity, capacity - 1, AMMO_BY_PATH[expected["ammunition"]].projectile_count), raw
             record(shared, f"a-{prefix}-fired", identity, sequence=int(sequence), spawned=int(births))
             await witness(shared, f"b-{prefix}-fired", identity)
     finally:
@@ -1358,8 +1369,9 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
         assert receipt["receipt"]["reload"] == predicted["report"]
         assert await rounds() == (predicted["magazine"], predicted["reserve"])
         record(shared, f"b-{prefix}-applied", identity, before=expected, after=predicted)
-        if family.startswith("grenade-launcher"):
+        if family.startswith("grenade-launcher") or family in UNLISTED_FIREARMS:
             fired = await witness(shared, f"a-{prefix}-fired", identity)
+            loaded = predicted["magazine"]
 
             def settled_shot():
                 visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
@@ -1367,12 +1379,12 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                     return None
                 for _, reply in replies.values():
                     shot = reply.get(native_resident_combat.ShotInput.result_key, {})
-                    if shot.get("shot") == f"{guid}|1|0" and shot.get("sequence") == fired["sequence"]:
+                    if shot.get("shot") == f"{guid}|{loaded}|{loaded - 1}" and shot.get("sequence") == fired["sequence"]:
                         return shot
                 return None
 
             shot = await wait_for(settled_shot, f"{family} stock shot receipt", timeout=8)
-            assert await rounds() == (0, predicted["reserve"])
+            assert await rounds() == (loaded - 1, predicted["reserve"])
             record(shared, f"b-{prefix}-fired", identity, receipt=shot, spawned=fired["spawned"])
         await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
     except (AssertionError, ValueError, OSError) as error:
