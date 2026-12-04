@@ -89,14 +89,14 @@ class _TitleSteamJoin:
         session = self._session
         return not session._role and not session.pump.done() and session.transport.lobby is None
 
-    def _newest_invite(self, *, departed_lobby: int | None = None) -> SteamInvite | None:
+    def _newest_invite(self, *, departed_lobby: int | None = None, allow_rejoin: bool = False) -> SteamInvite | None:
         queue = self._session.transport.pending_invites
         newest = None
         with suppress(asyncio.QueueEmpty):
             while True:
                 invite = queue.get_nowait()
                 if (departed_lobby is None or invite.current_lobby in (None, departed_lobby)
-                        and invite.lobby != departed_lobby):
+                        and (invite.lobby != departed_lobby or allow_rejoin)):
                     newest = invite
         return newest
 
@@ -117,12 +117,12 @@ class _TitleSteamJoin:
     def poll_invite(self) -> bool:
         return not self._session._lock.locked() and self._ready_invite() is not None
 
-    def _reset_offers(self, *, departed_lobby: int | None = None):
+    def _reset_offers(self, *, departed_lobby: int | None = None, allow_rejoin: bool = False):
         self._public.clear()
         self._public_expires = 0.0
-        newest = self._newest_invite(departed_lobby=departed_lobby)
+        newest = self._newest_invite(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
         self._invite = None
-        # Keep a replacement invite accepted around the departure callback.
+        # Keep an eligible invite accepted while the game still owned the title.
         if departed_lobby is not None and newest is not None:
             expires = min(time.monotonic() + _TITLE_OFFER_LIFETIME,
                           newest.received_at + DEFAULT_RECONNECT_GRACE + _TITLE_OFFER_LIFETIME)
@@ -353,14 +353,17 @@ class SteamSession:
                 yield
         finally:
             departed_lobby = None
+            allow_rejoin = False
             if guest_route is not None:
                 reason = guest_stop_reason() if guest_stop_reason is not None else None
                 # The co-op session can end before Steam reports the old lobby's closure.
                 if self.transport.lobby is None or reason in native_session_exit.GUEST_HOST_END_REASONS:
                     departed_lobby = guest_route.lobby
+                    allow_rejoin = (reason == native_session_exit.HOST_UNREACHABLE
+                                    and self.transport.lobby == departed_lobby)
             self._leave()
             if self.title_join is not None:
-                self.title_join._reset_offers(departed_lobby=departed_lobby)
+                self.title_join._reset_offers(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
             self._role = None
             if self.title_join is None:
                 _status(self.title_bridge, "ready" if not self.pump.done() else "unavailable")

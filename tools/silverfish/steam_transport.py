@@ -668,7 +668,8 @@ class SteamTransport:
                 self._remove_guest_flow(token)
 
     def queue_invite(self, lobby: int) -> None:
-        if _steam_id(lobby) and lobby != self.lobby:
+        # An invite accepted by an active guest may be needed after the game link times out.
+        if _steam_id(lobby) and (lobby != self.lobby or self._guest is not None):
             if self.pending_invites.full():
                 self.pending_invites.get_nowait()
             self.pending_invites.put_nowait(SteamInvite(lobby, time.monotonic(), self.lobby))

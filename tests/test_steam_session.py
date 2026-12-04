@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import zlib
 
 from tools.silverfish import (
-    direct_ip, embedded_startup, interaction_timing, link, native_title_entry, runtime, service, steam_browser,
-    steam_network_report, steam_session, steamworks,
+    direct_ip, embedded_startup, interaction_timing, link, native_session_exit, native_title_entry, runtime,
+    service, steam_browser, steam_network_report, steam_session, steamworks,
 )
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
@@ -1073,6 +1073,40 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(server.connected(guest_id))
                     finally:
                         await transport.close()
+
+    async def test_native_guest_can_use_a_same_lobby_invite_after_reconnect_timeout(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        callback = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
+        for reason, closed in ((native_session_exit.HOST_UNREACHABLE, False),
+                               (native_session_exit.HOST_UNREACHABLE, True),
+                               (native_session_exit.HOST_INTERRUPTED, False), ("guest_left", False)):
+            with self.subTest(reason=reason, closed=closed):
+                guest_api.callbacks.append(callback)
+                await self.ready(guest.title_join.poll_invite)
+                route = await guest.title_join.take_invite()
+                async with guest.playing(route.host, route.port, role="guest", guest_stop_reason=lambda: reason):
+                    guest_api.callbacks.append(callback)
+                    await self.ready(lambda: not guest_api.callbacks)
+                    self.assertFalse(guest.title_join.poll_invite())
+                    self.assertEqual(guest.transport.lobby, LOBBY)
+                    if closed:
+                        with patch.object(guest_api, "lobby_members", return_value={GUEST}):
+                            guest_api.callbacks.append(
+                                (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0)
+                            )
+                            await self.ready(lambda: guest.transport.lobby is None)
+                self.assertEqual(host.transport.lobby, LOBBY)
+                if reason == native_session_exit.HOST_UNREACHABLE and not closed:
+                    self.assertTrue(guest.title_join.poll_invite())
+                    retry = await guest.title_join.take_invite()
+                    self.assertEqual((retry.lobby, retry.fingerprint, retry.peer_id), (LOBBY, fingerprint, HOST))
+                    self.assertIsNot(retry, route)
+                    await guest.title_join.cancel_title_route(retry)
+                else:
+                    self.assertFalse(guest.title_join.poll_invite())
 
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)
