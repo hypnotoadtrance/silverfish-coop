@@ -36,7 +36,7 @@ Choose **Multiplayer** on the first screen, then **Host Game**. **New Game** ope
 
 Host container pickups take effect immediately. The live campaign writes a checkpoint at normal save boundaries such as resting, Save and Quit, or a level transition. A brief connection loss reserves the guest’s character in memory. If the host game closes unexpectedly before a save, the campaign resumes at the last saved checkpoint.
 
-The host uses the stock sleep screen at a compatible bed to advance time for the party and save the campaign. The last bed becomes the party’s rest destination. A bed from a content mod must use stock sleep behavior in the persistent level and be installed on every PC. The host gives guests a short window to finish actions already in progress before committing rest.
+The host uses the stock sleep screen at a compatible bed to advance time for the party and save the campaign. The last bed becomes the party’s rest destination. Beds that use stock sleep behavior can live in the persistent level or a streamed sublevel. Install matching content on every PC. If the saved bed’s sublevel is unavailable when the party returns, the game uses the map’s stock spawn. The host gives guests a short window to finish actions already in progress before committing rest.
 
 Inventory drops fall from the game's stock release point. Either player can pick the item up after it lands.
 
@@ -182,10 +182,10 @@ In sessions opened from the in-game co-op title, automation can use `action --pr
 
 Install matching content mods on every machine. Co-op discovers compatible content from the loaded game, including when it lives in another mounted package. Content authors can use these built-in paths without editing the co-op mod.
 
-- **Quests.** Use the stock quest row and active journal. A compatible bounty board can supply a complete live offer under a unique quest ID. Stock progress flags, ordinary backpack deposits, and stock cash, XP, and item rewards use the shared contract path. A follow-up that needs to start must currently be available to the stock quest loader.
+- **Quests.** Use the stock quest row and active journal. A compatible bounty board can supply a complete live offer under a unique quest ID. Stock progress flags, ordinary backpack deposits, and stock cash, XP, and item rewards use the shared contract path. Follow-ups can come from compatible loaded quest tables. Isolated tests covered a mounted quest with two follow-ups, including one that reused a stock quest ID.
 - **Items and interactables.** Derive from a supported stock Blueprint and keep its stock interaction functions. Co-op uses the exact cooked class for items and the loaded actor for placed interactables. A Blueprint that adds a new gameplay effect can use a shared adapter for that effect across all assets that use it.
 - **Melee weapons.** Inherit the stock melee primary and contact functions. Use the stock melee animation Blueprint's hit notification and stock attack rows so the guest can share each contact. Crowbars and shovels use their tool interactions.
-- **Streamed pickups.** Qualified permanent backpack pickups use the parent map, streamed level, and exact actor identity. The co-op campaign records which copy was collected. Timed and scripted pickups and cash in streamed levels still need coverage.
+- **Streamed pickups.** Qualified pickups use the parent map, streamed level, and exact actor identity. The co-op campaign records which copy was collected. Isolated tests covered stock timed replenishment, a scripted quest bag, and shared cash in streamed levels. Test custom pickup callbacks with both players.
 - **Ordinary containers.** The experimental path resolves data-only children of supported stock crates and cabinets through their inherited Blueprint functions. Keep the stock loot spawners and place the actor in the map or a streamed sublevel. In an isolated Direct IP trial, a host-spawned stock Toolbox and Small Cabinet kept their original loot after the guest reloaded the streamed level. Custom placements still need live playtesting.
 - **Maps and exits.** Use the stock player and save classes and provide a working spawn or arrival marker. Stock overlap exits and transition doors supply the destination World package and entrance tag. Every player needs the destination in their local Asset Registry.
 
