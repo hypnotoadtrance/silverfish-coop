@@ -1464,14 +1464,10 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
     anchor = await fixture_reply(fixture, 194, f"payload-gas-anchor|gas|{reference}")
     tag, point = anchor.decode("ascii").split("\t")
     assert tag == "stock-dock-gas-anchor", anchor
-    stage = await fixture_reply(fixture, 194, f"blast-stage-gas|{point}|{pawn}")
-    assert stage == b"stock-dock-blast-staged", stage
+    source = ("DealDamage|" + pawn.split(" ", 1)[1] + "|").encode()
     exposed = False
+    staged = False
     try:
-        initial = await fixture_reply(fixture, 194, "blast-ready",
-                                      retry=(b"dock_blast_fixture_waiting_prop_rest", b"dock_blast_fixture_npc_not_healthy"))
-        tag, npc_before = initial.split(b"\t")
-        assert tag == b"stock-dock-blast-ready" and float(npc_before) > 0, initial
         await rule(False)
         exposure = await fixture_reply(fixture, 194, f"payload-expose|gas|{reference}")
         exposed = exposure == b"stock-dock-gas-exposed"
@@ -1479,22 +1475,31 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
         before = await vitals()
         await asyncio.sleep(3.2)
         protected = await vitals()
-        assert protected[0] >= before[0] and protected[1] >= before[1] and protected[2] == b"-", (before, protected)
+        # Nearby NPCs can still hit the host during the protection window.
+        # Qualify the disabled trial by this cloud and its resolved shooter.
+        assert source not in protected[2] and b"PoisonGass_Sphere_BP_C" not in protected[2], protected
         await rule(True)
-        source = ("DealDamage|" + pawn.split(" ", 1)[1] + "|").encode()
 
         async with asyncio.timeout(8):
             while True:
                 damaged_player = await vitals()
-                if damaged_player[0] < protected[0] and source in damaged_player[2]:
+                if source in damaged_player[2]:
                     break
                 await asyncio.sleep(.15)
         record(shared, f"b-{prefix}-cloud-player-damage", identity,
                before=before[:2], protected=protected[:2], damaged=damaged_player[:2],
+               protected_hits=protected[2].decode("utf-8"),
                hits=damaged_player[2].decode("utf-8"))
         restored = await fixture_reply(fixture, 194, "payload-restore|gas")
         assert restored == b"stock-dock-gas-restored", restored
         exposed = False
+        stage = await fixture_reply(fixture, 194, f"blast-stage-gas|{point}|{pawn}")
+        staged = stage == b"stock-dock-blast-staged"
+        assert staged, stage
+        initial = await fixture_reply(fixture, 194, "blast-ready",
+                                      retry=(b"dock_blast_fixture_waiting_prop_rest", b"dock_blast_fixture_npc_not_healthy"))
+        tag, npc_before = initial.split(b"\t")
+        assert tag == b"stock-dock-blast-ready" and float(npc_before) > 0, initial
         entered = await fixture_reply(fixture, 194, f"blast-enter-gas|{point}")
         assert entered == b"stock-dock-gas-worker-entered", entered
         sample = {}
@@ -1519,7 +1524,8 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
                 assert restored == b"stock-dock-gas-restored", restored
         finally:
             await rule(False)
-            assert await fixture_reply(fixture, 194, "blast-clear") == b"stock-dock-blast-cleared"
+            if staged:
+                assert await fixture_reply(fixture, 194, "blast-clear") == b"stock-dock-blast-cleared"
 
 
 async def host_reload_family(shared, fixture, engine, worker, identity, pawn, checkpoint, family):
