@@ -685,11 +685,9 @@ async def guest_fight(shared, fixture, client, identity):
         prepare = reconciliation and index == RECONCILIATION_SHOT
         if prepare:
             assert last_host.get("host_reconciliation"), last_host
-        if index > 1:
-            # The host qualified the retreat lane. The stock trigger checks the actual
-            # current sight and muzzle path, including movement after that placement.
-            position = await wait_for(lambda: scoped_guest_position(client, identity),
-                                      "the current local guest pose before the stock follow-up shot", timeout=2)
+        if retreat is not None:
+            # The host's teleport returns before the new position reaches the guest.
+            position = await guest_position(client, identity, retreat)
         fire = "fire-reconciliation" if prepare else "fire"
         raw = await fixture_reply(fixture, 195, f"{fire}|{guid}", retry=(
             b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
