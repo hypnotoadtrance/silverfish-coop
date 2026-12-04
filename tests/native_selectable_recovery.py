@@ -329,6 +329,7 @@ async def cold_guest(shared, client, pause_exit, identity):
 
 async def cold_wipe_guest(shared, client, pause_exit, identity):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
+    from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
     from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
     from ._native_stock_zone_travel_fixture import StockZoneFixture
 
@@ -340,6 +341,7 @@ async def cold_wipe_guest(shared, client, pause_exit, identity):
         runtime.write_json(shared / "a-guest-joined.json", identity)
     await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the party-wipe guest's stock inventory")
     if not returning:
+        await prove_guest_stock_rest(shared, fixture, identity, client)
         staged = await message(shared / "b-cold-wipe-staged.json", lambda row: _matches(identity, row), timeout=25)
         await _wipe_action(fixture, 104, "|".join(staged["items"]), "stock-party-wipe-guest-seeded", 1)
         assert set(staged["items"]) <= _wipe_guid_set(await _wipe_state(fixture, "local"))
@@ -368,6 +370,7 @@ async def cold_wipe_guest(shared, client, pause_exit, identity):
 
 async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
+    from ._native_stock_rest_proof_fixture import prove_host_stock_rest
     from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
     from ._native_stock_zone_travel_fixture import StockZoneFixture, assert_checkpoint_unchanged
 
@@ -377,6 +380,7 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     relay, driver = worker.relay, member.binding.driver
     lease, role = member.lease_id, member.role
     fixture = StockZoneFixture(worker, pause_exit, "host")
+    await prove_host_stock_rest(shared, fixture, current, pawn, checkpoint, engine, worker)
     revision = checkpoint(engine)["revision"]
     files = fingerprint(engine.profile, engine.session_directory)
     host_items, guest_items = ([uuid.uuid4().hex.upper() for _ in range(2)] for _ in range(2))
@@ -412,6 +416,7 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     local, remote = await _wipe_state(fixture, "local"), await _wipe_state(fixture, new_pawn)
     assert all(seat["health"] == seat["maximum"] and not seat["downed_gate"] for seat in (local, remote))
     assert set(host_items) <= _wipe_guid_set(local) and _wipe_guid_set(remote) == original
+    await _wipe_action(fixture, 104, "restore", "stock-party-wipe-rules-restored", 1)
     assert worker.relay is relay and worker.zone_epoch == evidence["visit"]
     assert worker.last_game["pawns"]["local"]["name"] == evidence["pawn"]
     assert_checkpoint_unchanged(engine, checkpoint, revision, files)
