@@ -5427,11 +5427,10 @@ async def prove_npc_corpse(shared, fixture, identity, key, *, host):
         if host:
             await message(shared / "a-stock-npc-corpse-moved.json", match, timeout=10)
     finally:
-        if drag:
-            runtime.write_json(shared / f"{prefix}-samples.json", {**identity, "key": key, "samples": samples})
-            if host:
-                released = await fixture.action(action, f"{key}|corpse-release")
-                assert released == b"stock-npc-corpse-released", released
+        runtime.write_json(shared / f"{prefix}-samples.json", {**identity, "key": key, "samples": samples})
+        if drag and host:
+            released = await fixture.action(action, f"{key}|corpse-release")
+            assert released == b"stock-npc-corpse-released", released
     assert after["actor"] == died["actor"] and not after["alive"] and math.dist(after["root"], living["root"]) <= 12
     assert after["capsule"] == 0 and after["trader_box"] in (-1, 0) and not after["trader_menu"], (before, died, after)
     runtime.write_json(shared / f"{prefix}-proof.json", {**identity, "key": key, "verified": True,

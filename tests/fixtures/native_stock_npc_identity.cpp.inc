@@ -153,7 +153,9 @@ namespace
                 const auto bone_name = value->GetPropertyValueInContainer(name.data.data());
                 if (bone_name.IsNone()) return "stock_npc_corpse_impulse_bone_unavailable";
                 impact.copy_at(offset, bone_name);
-                impact.copy_at(0, FixtureVector{0., -550., 300.});
+                // Lift the anchor clear of the floor so the test measures
+                // shared body motion rather than friction in the resting pose.
+                impact.copy_at(0, FixtureVector{0., -900., 650.});
                 impact.invoke(mesh);
                 return "stock-npc-corpse-impulsed";
             }
