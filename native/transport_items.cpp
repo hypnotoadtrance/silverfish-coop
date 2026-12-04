@@ -996,15 +996,19 @@ namespace
                same_widget_player(manager) && same_widget_player(screen) && same_widget_player(panel);
     }
 
-    [[nodiscard]] Unreal::UObject* top_stock_menu()
+    [[nodiscard]] Unreal::UObject* top_stock_menu(Unreal::UObject* controller)
     {
-        auto* controller = scope.controller.Get();
         auto* menus = field<Unreal::FArrayProperty>(controller, STR("MenuStack"));
         auto* element = menus ? Unreal::CastField<Unreal::FObjectProperty>(menus->GetInner()) : nullptr;
         if (!element || element->GetArrayDim() != 1) return nullptr;
         Unreal::FScriptArrayHelper stack(menus, menus->ContainerPtrToValuePtr<void>(controller));
         return stack.Num() > 0 && stack.Num() <= inventory_limit ? object_value(element, stack.GetRawPtr(stack.Num() - 1))
                                                                : nullptr;
+    }
+
+    [[nodiscard]] Unreal::UObject* top_stock_menu()
+    {
+        return top_stock_menu(scope.controller.Get());
     }
 
     bool stash_seat()
@@ -3743,7 +3747,7 @@ namespace
             object_field(pawn, STR("Save")) == save && object_field(instance, STR("SaveSlot_Ref")) == save;
     }
 
-    bool exact_resident_use_menu(Unreal::UObject* manager)
+    bool exact_resident_use_menu(Unreal::UObject* manager, bool top_only = true)
     {
         auto* screen = resident_use.screen.Get();
         auto* panel = resident_use.panel.Get();
@@ -3756,7 +3760,7 @@ namespace
             object_field(panel, STR("ItemManager")) == manager &&
             object_field(panel, STR("Target")) == resident_use.instance.Get() &&
             index && index->GetPropertyValueInContainer(panel) == 0 &&
-            array_has_widget(controller, STR("MenuStack"), screen, true) &&
+            array_has_widget(controller, STR("MenuStack"), screen, top_only) &&
             same_widget_player(manager, controller, pawn);
     }
 
@@ -4093,8 +4097,9 @@ namespace
         const bool quick_use = name == entries->quick_move;
         const bool taking = name == entries->finish_take;
         const bool inserting = name == entries->insert_item;
-        if ((!menu_use && !quick_use && !taking && !inserting && name != entries->use_held) ||
-            !current_resident_use() || !exact_resident_use_menu(context)) return;
+        const bool confirming = name == entries->confirm_use;
+        if ((!menu_use && !quick_use && !taking && !inserting && !confirming && name != entries->use_held) ||
+            !current_resident_use() || !exact_resident_use_menu(context, !confirming)) return;
         if (inserting ? !resident_use_avatar_slot(context, function, parameters) :
             stock_no_args(context, name) != function) return;
 
@@ -4124,7 +4129,7 @@ namespace
                 object_field(card, STR("ItemManager")) != context || !same_widget_player(card, controller, pawn) ||
                 !array_has_widget(item.panel, STR("Cards"), card, false)) return;
         }
-        else
+        else if (!confirming)
         {
             auto* holding = field<Unreal::FBoolProperty>(context, STR("HoldingItem"));
             if (!holding || !holding->GetPropertyValueInContainer(context)) return;
@@ -5547,6 +5552,14 @@ std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::nat
         resident_use.visit = visit->visit;
         resident_use.map = visit->map;
         resident_use.scope = visit->scope;
+    }
+    if (!screen && resident_use.drag.guid != Guid{})
+    {
+        auto* modal = top_stock_menu(snapshot.controller);
+        // Keep the qualified inventory underneath its stock use confirmation.
+        if (exact_class(modal, confirmation_path) && same_widget_player(modal, snapshot.controller, pawn) &&
+            exact_resident_use_menu(resident_use.drag.manager.Get(), false))
+            screen = resident_use.screen.Get();
     }
     resident_use.screen = screen;
     auto* manager = object_field(screen, STR("ItemManager"));

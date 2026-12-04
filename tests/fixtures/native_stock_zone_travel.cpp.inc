@@ -924,6 +924,24 @@ namespace
             if (!drag()) return "stock_personal_use_drag_unavailable";
             InsertArgs put{avatar, -1};
             manager->ProcessEvent(insert, &put);
+            if (!same_owner()) return "stock_personal_use_owner_changed";
+            ObjectArray menus(seat.controller.Get(), STR("MenuStack"));
+            auto* modal = menus.at(menus.size() - 1);
+            if (exact(modal, STR("/Game/Classes/GUI/New/ConfirmationScreen.ConfirmationScreen_C")))
+            {
+                auto* confirm = modal->GetFunctionByNameInChain(U::FName{
+                    STR("BndEvt__ConfirmationScreen_Button_Confirm_K2Node_ComponentBoundEvent_2_Pressed__DelegateSignature"),
+                    U::FNAME_Find});
+                if (!confirm || confirm->GetOuterPrivate() != modal->GetClassPrivate() || confirm->GetNumParms() ||
+                    confirm->GetParmsSize() || confirm->GetReturnProperty() ||
+                    confirm->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net))
+                    return "stock_personal_use_drag_confirmation_unavailable";
+                modal->ProcessEvent(confirm, nullptr);
+            }
+            if (vital->GetPropertyValueInContainer(save) <= before)
+                return std::format("stock_personal_use_drag_no_effect\t{}\t{}",
+                    live(modal) ? RC::to_utf8_string(modal->GetClassPrivate()->GetPathName()) : "-",
+                    bool_field(manager, STR("HoldingItem"), true));
         }
         else
         {
