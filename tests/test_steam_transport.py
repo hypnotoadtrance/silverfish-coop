@@ -689,6 +689,20 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.send_prop_pose(pose))
         self.assertEqual(await asyncio.wait_for(poses.get(), 2), (request["guest_id"], pose))
 
+        established = {key: flow for key, flow in host._host_flows.items() if key[0] == GUEST}
+        self.assertTrue(established)
+        with patch.object(host.api, "lobby_members", return_value={HOST, OUTSIDER}):
+            host._refresh_roster()
+            self.assertFalse(host._allowed(GUEST))
+            self.assertTrue(all(host._host_flows.get(key) is flow for key, flow in established.items()))
+            self.assertTrue(newcomer.send_prop_pose(pose))
+            self.assertEqual(await asyncio.wait_for(poses.get(), 1), (newcomer_request["guest_id"], pose))
+
+        host._refresh_roster()
+        self.assertTrue(client.send_prop_pose(pose))
+        self.assertEqual(await asyncio.wait_for(poses.get(), 1), (request["guest_id"], pose))
+        self.assertTrue(all(host._host_flows.get(key) is flow for key, flow in established.items()))
+
     async def test_rejects_lobbies_with_the_wrong_owner_or_fingerprint(self):
         platform = Platform()
         platform.members.add(HOST)
@@ -760,6 +774,41 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await game_inbox.receive(), (b"resumed", source))
                 game.sendto(b"reply after reconnect", source)
                 self.assertEqual((await client_inbox.receive())[0], b"reply after reconnect")
+
+    def test_lobby_departure_or_sustained_absence_releases_established_flow(self):
+        for explicit_departure in (False, True):
+            with self.subTest(explicit_departure=explicit_departure):
+                platform = Platform()
+                api = platform.client(HOST)
+                tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+                self.addCleanup(tunnel.close)
+                tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+                platform.members.update((HOST, GUEST))
+                tunnel._refresh_roster()
+                socket = Mock()
+                key = (GUEST, 1)
+                tunnel._host_flows[key] = relay._HostFlow(socket, 10.)
+                tunnel._sessions.add(GUEST)
+                platform.members.remove(GUEST)
+                with patch.object(relay, "time") as clock:
+                    clock.monotonic.return_value = 10.
+                    tunnel._refresh_roster()
+                    self.assertFalse(tunnel._allowed(GUEST))
+                    self.assertIn(key, tunnel._host_flows)
+                    self.assertEqual(api.closed_channels, [])
+                    if explicit_departure:
+                        departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2)
+                        tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+                    else:
+                        clock.monotonic.return_value = 10.5
+                        tunnel._refresh_roster()
+                        socket.close.assert_not_called()
+                        clock.monotonic.return_value = 10.75
+                        tunnel._refresh_roster()
+                self.assertNotIn(key, tunnel._host_flows)
+                self.assertNotIn(GUEST, tunnel._sessions)
+                socket.close.assert_called_once()
+                self.assertEqual(api.closed_channels, [GUEST])
 
     async def test_late_success_after_cancel_releases_the_steam_lobby(self):
         platform = Platform()

@@ -31,6 +31,7 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):({_FINGERPRINT.pattern})")
 _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
+_ROSTER_DEPARTURE = 0x02 | 0x04 | 0x08 | 0x10  # Left, disconnected, kicked, banned.
 _MAGIC = b"SFQ1"
 _MAX_PACKET = 4096 - _HEADER.size
 _MAX_MEMBERS = 5
@@ -46,6 +47,7 @@ _POLL_INTERVAL = .01
 _ACTIVE_RECEIVE_POLL_INTERVAL = .00125
 _MAX_DRAIN_BATCHES = 4
 _ROSTER_INTERVAL = .25
+_RELAY_ABSENCE_GRACE = .75
 _CALLBACK_INVITE = 333
 _CALLBACK_FRIEND_JOIN = 337
 _CALLBACK_ENTER = 504
@@ -163,6 +165,7 @@ class SteamTransport:
         self._owner: int | None = None
         self._members: set[int] = set()
         self._sessions: set[int] = set()
+        self._missing_relay_peers: dict[int, float] = {}
         self._host_flows: dict[tuple[int, int], _HostFlow] = {}
         self._opening_host_flows: dict[tuple[int, int], _OpeningHostFlow] = {}
         self._guest_flows: dict[int, _GuestFlow] = {}
@@ -431,6 +434,7 @@ class SteamTransport:
         self._guest_flows.clear()
         self._guest_sources.clear()
         self._members.clear()
+        self._missing_relay_peers.clear()
         self._owner = None
         if self._join_presence:
             self.api.set_join_presence(None)
@@ -459,7 +463,7 @@ class SteamTransport:
             and (self._host is not None or peer == self._owner)
         )
 
-    def _refresh_roster(self) -> None:
+    def _refresh_roster(self, *, departed: int | None = None) -> None:
         if self.lobby is None or self._owner is None:
             return
         owner = self.api.lobby_owner(self.lobby)
@@ -475,11 +479,24 @@ class SteamTransport:
             self._members = set()
             return
         self._members = members
-        for peer in self._sessions - members:
+        missing = self._sessions - members
+        missing.update(peer for peer, _ in self._host_flows if peer not in members)
+        for peer in self._missing_relay_peers.keys() - missing:
+            del self._missing_relay_peers[peer]
+        now = time.monotonic()
+        confirmed = set()
+        for peer in missing:
+            # A short roster can still contain the host and the local player.
+            # Suspend that peer's traffic now and give its existing route time to recover.
+            since = self._missing_relay_peers.setdefault(peer, now)
+            if peer == departed or now - since >= _RELAY_ABSENCE_GRACE:
+                confirmed.add(peer)
+                del self._missing_relay_peers[peer]
+        for peer in self._sessions & confirmed:
             self.api.close_messages(peer)
             self._sessions.remove(peer)
         for key, flow in list(self._host_flows.items()):
-            if key[0] not in members:
+            if key[0] in confirmed:
                 flow.transport.close()
                 del self._host_flows[key]
         for key in tuple(self._opening_host_flows):
@@ -680,9 +697,9 @@ class SteamTransport:
             if separator and (match := re.fullmatch(rb"\+connect_lobby ([0-9]{1,20})", connect)):
                 self._invite(int(match[1]))
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
-            lobby, _, _, _ = _ROSTER_UPDATE.unpack(data)
+            lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
-                self._refresh_roster()
+                self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None)
         elif callback == _CALLBACK_SESSION_REQUEST:
             self._refresh_roster()
             peer = self.api.callback_peer(data)
