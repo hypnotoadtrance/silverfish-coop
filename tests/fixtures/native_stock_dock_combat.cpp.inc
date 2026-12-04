@@ -1503,6 +1503,15 @@ namespace
         }
         if (!host && request.action == 194 && (verb == "equip" || verb == "read-equipped"))
             return dock_combat_loadout(pawn, verb, argument, false);
+        if (!host && request.action == 194 && verb == "flight")
+        {
+            if (argument.empty()) return "dock_fixture_invalid_shot_sequence";
+            std::uint64_t sequence{};
+            const auto [end, error] = std::from_chars(argument.data(), argument.data() + argument.size(), sequence);
+            if (error != std::errc{} || end != argument.data() + argument.size() || !sequence)
+                return "dock_fixture_invalid_shot_sequence";
+            return silverfish::native_guest_primary_input::read_projectile_fixture_flight(sequence);
+        }
         if (!host && request.action == 194 && verb == "reload" && dock_shotgun_fixture_enabled())
         {
             auto* held = object_field(pawn, STR("EquipedItem"));

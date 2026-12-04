@@ -466,7 +466,11 @@ async def guest_position(client, identity, point):
         position = scoped_guest_position(client, identity)
         return position if position and math.dist(position, point) < 70 else None
 
-    return await wait_for(near, "the guest's stock Dock approach", timeout=6)
+    try:
+        return await wait_for(near, "the guest's stock Dock approach", timeout=6)
+    except AssertionError as error:
+        actual = scoped_guest_position(client, identity)
+        raise AssertionError(f"Dock approach did not reach {point!r}. Last scoped guest position was {actual!r}") from error
 
 
 async def guest_shotgun(shared, fixture, client, identity):
@@ -597,6 +601,23 @@ def projectile_details(proof, shot, guid):
     before, after = map(float, contact[6].split(","))
     assert before > 0 >= after and proof["effect"] == "defeated", proof
     return bone, {"before": before, "after": after}
+
+
+async def read_dock_flight(fixture, shot):
+    latest = ""
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                latest = (await fixture.action(194, f"flight|{shot}")).decode("utf-8")
+                fields = dict(part.split("=", 1) for part in latest.split("|") if "=" in part)
+                if latest.startswith("target=") and ("impact" in fields or "|no-contact|" in latest):
+                    return {"shot": shot, "flight": latest, "actor": fields.get("impact"),
+                            "reportable": fields.get("reportable") == "true"}
+                if latest.startswith("dock_fixture_"):
+                    raise AssertionError(f"Dock projectile flight read refused for shot {shot}. {latest}")
+                await asyncio.sleep(.05)
+    except TimeoutError as error:
+        raise AssertionError(f"No completed Dock projectile flight read for shot {shot}. Last read {latest!r}") from error
 
 
 async def read_projectile_health(fixture, shot_index):
@@ -844,6 +865,7 @@ async def guest_fight(shared, fixture, client, identity):
         if retreat is not None:
             # The host's teleport returns before the new position reaches the guest.
             position = await guest_position(client, identity, retreat)
+        worker_before = await read_worker(fixture)
         fire = "fire-reconciliation" if prepare else "fire"
         raw = await fixture_reply(fixture, 195, f"{fire}|{guid}", retry=(
             b"native_resident_shot_fixture_target_lane_unavailable", b"native_resident_shot_fixture_scope_unavailable",
@@ -883,8 +905,17 @@ async def guest_fight(shared, fixture, client, identity):
             assert math.isfinite(health_before) and health_before > health_after == 1, raw
             shot_row["guest_reconciliation"] = {"before": health_before, "after": health_after}
         record(shared, f"a-stock-dock-shot-{index}", identity, **shot_row)
+        flight = await read_dock_flight(fixture, sequence)
+        if flight["actor"] != WORKER:
+            worker_after = await read_worker(fixture)
+            flight["worker_health"] = [worker_before["health"], worker_after["health"]]
+        record(shared, f"a-stock-dock-flight-{index}", identity, **flight)
         last_host = await witness(shared, f"b-stock-dock-shot-{index}", identity, timeout=21)
         assert last_host["shot"] == sequence, last_host
+        if last_host.get("missed"):
+            assert flight["actor"] != WORKER and not prepare, (flight, last_host)
+            retreat = last_host.get("next_position")
+            continue
         proof, sample, retreat = last_host["contact"], last_host["worker"], last_host.get("next_position")
         if prepare:
             reconciled = last_host.get("reconciliation")
@@ -968,14 +999,29 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
         for index in range(1, rounds + 1):
             submitted = await witness(shared, f"a-stock-dock-shot-{index}", identity, timeout=13)
             shot = submitted["shot"]
-            proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
-                                   "the exact guest projectile's delivered worker hit", timeout=7)
+            flight = await witness(shared, f"a-stock-dock-flight-{index}", identity, timeout=7)
+            assert flight["shot"] == shot, flight
+            if flight["actor"] != WORKER:
+                assert not reconciliation, ("The staged damage comparison requires an exact worker hit", flight)
+                local_before, local_after = flight["worker_health"]
+                assert local_after >= local_before, ("The guest worker lost health without a matching impact report", flight)
+                assert not contact_for(host, identity, pawn, shot, guid), ("Host recorded a worker hit for a different guest impact", flight)
+                row = {"shot": shot, "missed": True, "flight": flight,
+                       "next_position": await approach(fixture, "retreat", pawn)}
+                record(shared, f"b-stock-dock-shot-{index}", identity, **row)
+                continue
+            assert flight["reportable"], ("The guest's stock worker hit did not qualify for relay", flight)
+            try:
+                proof = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid),
+                                       "the exact guest projectile's delivered worker hit", timeout=7)
+            except AssertionError as error:
+                raise AssertionError(f"The guest reported a stock worker impact for shot {shot}. Flight {flight!r}") from error
             assert proof["status"] == "applied"
             bone, guest_defeat = projectile_details(proof, shot, guid)
             if bone:
                 hit_bones.append(bone)
             defeated = proof["effect"] == "defeated"
-            if index == 1:
+            if not history:
                 assert not defeated, "The first projectile left no live worker to retaliate"
                 current = await wait_worker(fixture, lambda row: row["guest_hits"] > 0
                                             and row["target"] == row["credit"] == "guest"
@@ -991,8 +1037,8 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
                 current = await read_worker(fixture)
             assert current["host_hits"] == 0 and current["guest_health"] > 0 and current["credit"] == "guest", current
             assert current["health"] < (history[-1]["worker"] if history else initial)["health"], (current, history)
-            row = dict(shot=shot, contact=proof, worker=current)
-            stock_health = await read_projectile_health(fixture, index)
+            row = dict(shot=shot, contact=proof, worker=current, flight=flight)
+            stock_health = await read_projectile_health(fixture, len(history) + 1)
             if stock_health is not None:
                 row["stock_projectile_health"] = stock_health
             needs_stock_die = False
