@@ -1167,6 +1167,28 @@ namespace
             return !host && predicted == 1 && !child ? "stock-dock-payload-local" : "dock_payload_fixture_waiting_prediction";
         if (verb == "payload-absent")
             return !child && !predicted ? "stock-dock-payload-absent" : "dock_payload_fixture_unexpected_actor";
+        if (flare && verb == "payload-phase")
+        {
+            if (!child) return "stock-dock-payload-gone";
+            namespace reflection = silverfish::weather_reflection;
+            auto* timeline = object_field(child, STR("FadeOut"));
+            if (!exact(timeline, STR("/Script/Engine.TimelineComponent")) || timeline->GetOuterPrivate() != child)
+                return "dock_payload_fixture_flare_timeline";
+            const auto fading = reflection::read_bool(timeline, STR("/Script/Engine.TimelineComponent:IsPlaying"));
+            std::array<float, 2> levels{};
+            std::size_t index = 0;
+            for (const auto name : {STR("PointLight"), STR("PointLight1")})
+            {
+                auto* light = object_field(child, name);
+                auto* intensity = field<U::FFloatProperty>(light, STR("Intensity"));
+                if (!exact(light, STR("/Script/Engine.PointLightComponent")) || light->GetOuterPrivate() != child || !intensity)
+                    return "dock_payload_fixture_flare_light";
+                levels[index++] = intensity->GetPropertyValueInContainer(light);
+            }
+            if (!fading || !std::ranges::all_of(levels, [](float level) { return std::isfinite(level) && level >= 0.f; }))
+                return "dock_payload_fixture_flare_phase";
+            return std::format("stock-dock-flare-phase\t{}\t{:.4f}\t{:.4f}", *fading, levels[0], levels[1]);
+        }
         if (!flare && verb == "payload-phase")
         {
             if (!child) return "dock_payload_fixture_waiting_child";

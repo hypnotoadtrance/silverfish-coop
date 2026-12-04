@@ -1713,6 +1713,36 @@ async def combat_baseline(fixture, pawn):
     return {"before": before, "health": health}
 
 
+async def observe_launcher_flare_lifetime(action, shared, identity, side):
+    async def phase():
+        raw = await action("phase")
+        if raw == b"stock-dock-payload-gone":
+            return None
+        tag, fading, *values = raw.split(b"\t")
+        assert tag == b"stock-dock-flare-phase" and fading in (b"true", b"false") and len(values) == 2, raw
+        lights = tuple(map(float, values))
+        assert all(math.isfinite(level) and level >= 0 for level in lights), lights
+        return fading == b"true", lights
+
+    initial = await phase()
+    assert initial and not initial[0] and max(initial[1]) > 0, initial
+    started = time.monotonic()
+    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, lights=initial[1])
+    # The stock launcher prop starts its fade after 180 game seconds.
+    await asyncio.sleep(165)
+    faded = None
+    async with asyncio.timeout(52):
+        while (sample := await phase()) is not None:
+            fading, lights = sample
+            if fading and max(lights) < .95 * max(initial[1]) and faded is None:
+                faded = {"seconds": time.monotonic() - started, "lights": lights}
+                record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, **faded)
+            await asyncio.sleep(.2)
+    record(shared, f"{side}-stock-dock-launcher-flare-expired", identity,
+           seconds=time.monotonic() - started, fade_seen=faded is not None)
+    assert faded is not None, "The stock flare disappeared before this seat observed its lights fade"
+
+
 async def launcher_payload(shared, fixture, identity, kind, *, host=False):
     prefix = f"stock-dock-launcher-payload-{kind}"
 
@@ -1733,6 +1763,8 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False):
             replica = await witness(shared, f"a-{prefix}-replica", identity)
             last = await sample()
             assert min(math.dist(replica["position"], pose["position"]) for pose in (first, last)) < 200, (replica, first, last)
+            if kind == "flare":
+                await observe_launcher_flare_lifetime(action, shared, identity, "b")
         finally:
             assert await action("clear") == b"stock-dock-payload-cleared"
             record(shared, f"b-{prefix}-cleared", identity)
@@ -1742,6 +1774,8 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False):
         remote = await sample()
         assert 0 < remote["reference"] <= 65535, remote
         record(shared, f"a-{prefix}-replica", identity, **remote)
+        if kind == "flare":
+            await observe_launcher_flare_lifetime(action, shared, identity, "a")
         await witness(shared, f"b-{prefix}-cleared", identity)
         assert await action("gone", retry=(b"dock_payload_fixture_waiting_retirement",)) == b"stock-dock-payload-gone"
         record(shared, f"a-{prefix}-retired", identity)
@@ -1778,7 +1812,7 @@ async def guest(shared, fixture, client, identity, role_frame):
                                name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
         for kind in ("flare", "gas"):
             await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind),
-                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)
+                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if kind == "flare" else 32)
     returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
     if os.environ.get(DEBRIS_FLAG) == "1":
         def current_roster():
@@ -1835,7 +1869,7 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
                                name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
         for kind in ("flare", "gas"):
             await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True),
-                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)
+                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if kind == "flare" else 32)
     returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                              ROUTES[1], checkpoint, bound, "return")
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
