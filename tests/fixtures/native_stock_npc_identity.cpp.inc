@@ -351,7 +351,13 @@ namespace
                     roster.roster->guests.front().state != session::RosterMemberState::ready)
                     return "stock_npc_identity_shot_health_unavailable";
                 if (verb == "stage-host-survival" && bool_field(actor, STR("Alive"), true))
+                {
+                    auto* source = field<U::FObjectProperty>(actor, STR("LastDamagedMe"));
+                    if (!source) return "stock_npc_identity_shot_credit_unavailable";
                     health->SetPropertyValueInContainer(actor, 2000.);
+                    source->SetObjectPropertyValue(source->ContainerPtrToValuePtr<void>(actor), nullptr);
+                    if (object_field(actor, STR("LastDamagedMe"))) return "stock_npc_identity_shot_credit_reset_failed";
+                }
                 const auto value = health->GetPropertyValueInContainer(actor);
                 if (!std::isfinite(value)) return "stock_npc_identity_shot_health_unavailable";
                 const auto credit = object_field(actor, STR("LastDamagedMe")) == roster.roster->guests.front().pawn;
