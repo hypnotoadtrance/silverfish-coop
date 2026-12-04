@@ -452,16 +452,11 @@ namespace
             std::string source;
             auto step = quests.step->GetPropertyValueInContainer(data);
             const auto* stock = table->FindRowUnchecked(key);
-            bool needs_template = !stock;
-            if (stock && step == nullified_quest_step)
-            {
-                if (!display_bound.has_value()) display_bound = quests.bind_display();
-                needs_template = *display_bound && (quests.final->GetPropertyValueInContainer(stock) != final ||
-                    !quests.same_display(stock, data));
-            }
+            if (!display_bound.has_value()) display_bound = quests.bind_display();
+            const bool needs_template = !stock || (*display_bound && (!quests.same_display(stock, data) ||
+                (step == nullified_quest_step && quests.final->GetPropertyValueInContainer(stock) != final)));
             if (needs_template)
             {
-                if (!display_bound.has_value()) display_bound = quests.bind_display();
                 if (!mounted)
                     mounted = *display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
                 source = mounted_source(quests, *mounted, key, data);
@@ -782,7 +777,9 @@ void journal::describe_offers(U::FStructProperty* offer_type, std::span<QuestTem
     for (auto& offer : offers)
     {
         const auto key = known_name(offer.id);
-        if (!key || !offer.row || (stock && stock->FindRowUnchecked(*key))) continue;
+        if (!key || !offer.row) continue;
+        const auto* standard = stock ? stock->FindRowUnchecked(*key) : nullptr;
+        if (standard && offer_type->Identical(standard, offer.row)) continue;
         if (!sources)
         {
             display_bound = quests.bind_display();

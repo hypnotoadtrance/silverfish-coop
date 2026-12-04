@@ -3416,7 +3416,7 @@ MISSION_DOCUMENTS = {
     "mission-document-mounted": ("SFCoop_MountedMissionDocument", MOUNTED_JOURNAL_TABLE),
 }
 JOURNAL_DELTA_ROWS = tuple(f"SFCoop_JournalDelta_{index}" for index in range(8))
-RUNTIME_JOURNAL_QUEST = "SFCoop_RuntimeQuestFixture"
+RUNTIME_JOURNAL_QUEST = "Clt_Brandy"
 WALL_TAPE_QUEST = "QPO_WallTape"
 WALL_TAPE_FLAG = "WallTapeFixture_Flag"
 WALL_TAPE_ADVANTAGE = "Adv_Commune"

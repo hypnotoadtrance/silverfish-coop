@@ -981,7 +981,10 @@ namespace
         const void* offer, std::span<const Effect> issue_flags)
     {
         auto* templates = quest_table(fields.schema);
-        if (!templates || !templates->FindRowUnchecked(name)) return issue_flags.empty() && active.add(name, offer);
+        const auto* stock = templates ? templates->FindRowUnchecked(name) : nullptr;
+        // The board can configure a different quest under a name also used by the stock table.
+        if (!stock || !active.value->Identical(stock, offer))
+            return issue_flags.empty() && active.add(name, offer);
         Call add(context.instance->GetClassPrivate(), STR("AddQuest_ByName"), 1);
         auto* id = add.param<U::FNameProperty>(STR("Quest_ID"));
         if (!id || add.function->GetReturnProperty() || add.function->GetOuterPrivate() != context.instance->GetClassPrivate())

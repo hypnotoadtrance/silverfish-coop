@@ -226,7 +226,8 @@ namespace
     constexpr auto dialogue_start_name = STR("SFCoop_MountedQuestDialogueStart");
     constexpr auto stock_dialogue_start_name = STR("Photo_BrnzQuarry");
     constexpr int journal_delta_rows = 8;
-    constexpr auto runtime_quest_name = STR("SFCoop_RuntimeQuestFixture");
+    // Keep the stock table unmodified so a successful acceptance must use the board's live definition.
+    constexpr auto runtime_quest_name = STR("Clt_Brandy");
     constexpr auto runtime_quest_title = STR("Caf\u00e9; mark | target 50%");
     constexpr auto runtime_quest_details = STR("First visit, confirm.\nThen report.");
     U::FWeakObjectPtr mounted_board, mounted_configure;
@@ -302,16 +303,18 @@ namespace
         const auto verb = action.substr(action.find_last_of('-') + 1);
         const U::FName name{runtime ? runtime_quest_name : mounted_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
         const U::FName reference{runtime ? mounted_child_name : mounted_quest_name, U::FNAME_Find};
+        const auto* stock = runtime ? find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT")) : nullptr;
         TurninMap contracts;
         auto* value = board ? contracts.bind<U::FStructProperty>(board, STR("Contracts")) : nullptr;
         if (!value || !table || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
-            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(reference))
+            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(reference) ||
+            (runtime && (!stock || stock->GetRowStruct().Get() != schema || !stock->FindRowUnchecked(name))))
             return "stock_mounted_board_fixture_unavailable";
         if (role == Role::client && (verb == "pick" || verb == "turnin"))
         {
             if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
             return stock_board_click(seat, board, verb == "turnin",
-                runtime ? "SFCoop_RuntimeQuestFixture" : "SFCoop_MountedQuestFixture", true,
+                runtime ? "Clt_Brandy" : "SFCoop_MountedQuestFixture", true,
                 runtime && verb == "pick" ? check_runtime_offer : nullptr);
         }
         if (role != Role::host) return "stock_mounted_board_fixture_invalid";
@@ -585,7 +588,10 @@ namespace
         const U::FName name{runtime_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
         auto* entry = active.row(name);
         if (role == Role::host && action == "mounted-runtime-retire")
+        {
+            if (!entry || !text.matches(entry)) return "stock_runtime_journal_host_definition_unverified";
             return active.remove(name, row) ? "stock-runtime-journal-absent" : "stock_runtime_journal_retire_failed";
+        }
         if (role != Role::client || action != "mounted-runtime-view") return "stock_runtime_journal_fixture_invalid";
         if (!entry) return "stock-runtime-journal-absent";
         if (!text.matches(entry)) return "stock_runtime_journal_text_unverified";
