@@ -965,6 +965,19 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _assert_saved_campaign_unchanged(engine, checkpoint, committed, before_files)
 
         if not host_first:
+            # Exercise the retirement receipt against the stock capture without
+            # leaving this private pair. Re-enroll the same capture for recovery.
+            arguments = (engine.bridge, draft.visit, "host", draft.members["host"].pawn, draft.identifier)
+            for _ in range(2):
+                assert await host.resident_wipe.command(*arguments, "retire", character) is True
+            retired = (engine.bridge, draft.visit, character, pawn, draft.identifier)
+            try:
+                await host.resident_wipe.command(*retired, "prepare", draft.rules.argument(()))
+            except RuntimeError as error:
+                assert str(error) == "native_wipe_owner_unavailable"
+            else:
+                raise AssertionError("A retired native capture could still prepare a partition")
+            assert await host.resident_wipe.command(*retired, "capture") == draft.manifests[character]
             assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
 
         def recovered():
@@ -1015,7 +1028,7 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
                guest_first=not host_first, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
                bone_recovered=bool(bags), verified_after_collection=mode == "extract",
-               guest_lease_expiry=mode == "preserve")
+               guest_lease_expiry=mode == "preserve", native_selection_retirement=mode == "preserve")
         cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
                        "regen": [local["regen"], remote["regen"]], "guest_first": not host_first}
