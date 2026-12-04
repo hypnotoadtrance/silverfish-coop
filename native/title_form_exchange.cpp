@@ -329,9 +329,11 @@ extern "C" __declspec(dllexport) int SilverfishTitleFormReplyV1(std::uint64_t ex
     if (!packet || !length || length > maximum_page_bytes) return 0;
     auto result = decode({packet, length});
     if (!result) return 0;
+    constexpr unsigned host = 1, join = 2;
+    const unsigned eligible = result->page && result->page->key == "multiplayer-recovery" ? (host | join) : join;
     std::lock_guard lock(mutex);
     if (!lease || lease != expected || Clock::now() >= expires || pending_serial != serial || update ||
-        (!serial && (!(actions & 2) || result->kind != forms::Update::Kind::page)) ||
+        (!serial && (!(actions & eligible) || result->kind != forms::Update::Kind::page)) ||
         (result->kind == forms::Update::Kind::guest_creator && !pending_guest_creator)) return 0;
     clear_pending();
     update = std::move(result);
