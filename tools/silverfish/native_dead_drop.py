@@ -48,7 +48,6 @@ FLOOD_TOWN_DROP = DeadDrop(RUIN_FIELDS, "DeadDrop_FloodTown", "flood-town-dead-d
 BY_MAP = {drop.map: drop for drop in (CROSSROADS_DROP, METRO_DROP, FLOOD_TOWN_DROP)}
 BY_SOURCE = {drop.source: drop for drop in BY_MAP.values()}
 BY_OCCURRENCE = {drop.occurrence: drop for drop in BY_MAP.values()}
-ITEM_CLASSES = frozenset(drop.class_path for drop in BY_MAP.values())
 MAP, QUEST, SOURCE = CROSSROADS_DROP.map, CROSSROADS_DROP.quest, CROSSROADS_DROP.source
 CLASS, WORLD, ACTOR = CROSSROADS_DROP.class_path, CROSSROADS_DROP.world, CROSSROADS_DROP.actor
 TAG = "native-dead-drop"

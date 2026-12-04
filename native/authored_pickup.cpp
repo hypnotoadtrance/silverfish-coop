@@ -1329,9 +1329,10 @@ namespace
         }
         else
         {
-            // A streamed quest occurrence is single-claim. Timed and repeatable streamed
-            // respawns use a different stock contract and cannot share this retirement path.
-            if (resident_respawn_mode(item) != 2 || !(visible_level
+            // An active item objective is single-claim even when the stock actor
+            // normally resets with its level. Timed respawns use separate accounting.
+            const auto mode = resident_respawn_mode(item);
+            if ((mode != 0 && mode != 2) || !(visible_level
                     ? silverfish::native_zone::visible_actor_level(actor, world)
                     : silverfish::native_zone::loaded_actor_level(actor, world))) return {};
         }
@@ -1368,9 +1369,10 @@ namespace
         const auto mode = resident_respawn_mode(item);
         auto* type = field<U::FByteProperty>(item, STR("ItemType"));
         auto* quest = field<U::FNameProperty>(item, STR("Quest_ID"));
-        if (mode < 0 || !type || (streamed && (mode == 0 || (cash && mode != 2)))) return false;
+        if (mode < 0 || !type || (streamed && cash && mode != 2)) return false;
         if (quest && !quest->GetPropertyValueInContainer(item).IsNone() && !pickup_listener(item))
             return resident_authored_quest_id(world, item, visible_level).has_value();
+        if (streamed && mode == 0) return false;
         const auto category = type->GetPropertyValueInContainer(item);
         if (!cash && category >= 2 && category <= 5)
         {

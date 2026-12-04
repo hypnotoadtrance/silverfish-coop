@@ -51,7 +51,20 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(quest=drop.quest):
                 self.assertEqual(pickup.source_map(drop.occurrence, drop.class_path), drop.map)
                 self.assertIsNone(pickup.source_map(drop.occurrence, CLASS))
-                self.assertIsNone(pickup.source_map(SOURCE, drop.class_path))
+
+    def test_mounted_quest_can_reuse_a_stock_dead_drop_bag_class(self):
+        drop = native_dead_drop.CROSSROADS_DROP
+        source = HANDOFF_STREAM.rsplit(".", 1)[0] + "." + drop.actor.split(" ", 1)[0] + "_7"
+        target = pickup.target(EPOCH, source, drop.class_path)
+        self.assertEqual(pickup.parse_target(target), (EPOCH, source, drop.class_path))
+        request = ("1", pickup.ACTION, SAVE, SMUGGLER, OWNER, HANDOFF_PAWN, OPERATION, source, drop.class_path)
+        header = f"{pickup.REPLY}\t1\t1\t{pickup.ACTION}\tclaimed\t-\n"
+        body = f"item\t{GUID}\t2\t{TEXT}\nquest\t{HANDOFF_QUEST}\n"
+        self.assertEqual(pickup.parse_reply(header + body, request),
+                         {**ITEM, "mode": 2, "quest": HANDOFF_QUEST})
+        stock_request = (*request[:3], drop.map, *request[4:7], drop.occurrence, drop.class_path)
+        with self.assertRaises(pickup.PickupReplyError):
+            pickup.parse_reply(header + body, stock_request)
 
     def test_critter_target_requires_the_exact_visit_map_and_stock_item_family(self):
         target = pickup.target(EPOCH, CRITTER, FROG)
@@ -554,19 +567,40 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
     async def test_streamed_quest_claim_leaves_the_persistent_item_with_the_same_leaf_available(self):
         await self._assert_quest_claim_survives_revisit(HANDOFF_STREAM, HANDOFF_SOURCE)
 
-    async def _assert_quest_claim_survives_revisit(self, source, alternate):
+    async def test_mounted_quest_claim_retires_only_its_reused_dead_drop_bag(self):
+        drop = native_dead_drop.CROSSROADS_DROP
+        leaf = drop.actor.split(" ", 1)[0] + "_7"
+        source = HANDOFF_STREAM.rsplit(".", 1)[0] + "." + leaf
+        alternate = HANDOFF_SOURCE.rsplit(".", 1)[0] + "." + leaf
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        row = {**HANDOFF, "class_path": drop.class_path}
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {source: row}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "placed"}))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                 last_game={"save_scope": SAVE}, gameplay_seen=time.monotonic(),
+                                 gameplay={native_loose_pickup.QUEST_FRAME: frame})
+        await pickup.GuestView().project_authored_quests(client, frame, scope)
+        bridge.command.assert_awaited_once_with(
+            pickup.VIEW, SESSION, EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, source, drop.class_path,
+            "place-quest", HANDOFF_QUEST,
+            "17391.000000,-16852.000000,474.000000,3.000000,91.000000,-1.000000,1.000000,1.000000,1.000000",
+            timeout=.2, update_status=False, skip_if_busy=True)
+        await self._assert_quest_claim_survives_revisit(source, alternate, class_path=drop.class_path)
+
+    async def _assert_quest_claim_survives_revisit(self, source, alternate, *, class_path=HANDOFF_CLASS):
         self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN}})
-        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {source: HANDOFF, alternate: HANDOFF}
+        row = {**HANDOFF, "class_path": class_path}
+        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {source: row, alternate: row}
         self.host.last_seen = time.monotonic()
         frame = self.worker.quest_frame(self.host)
-        self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {source: HANDOFF, alternate: HANDOFF}})
+        self.assertEqual(frame, {"map": SMUGGLER, "epoch": EPOCH, "items": {source: row, alternate: row}})
         self.bridge.command.return_value = {**ITEM, "mode": 2, "quest": HANDOFF_QUEST}
-        request = pickup.target(EPOCH, source, HANDOFF_CLASS)
+        request = pickup.target(EPOCH, source, class_path)
         claimed = await self.worker.claim(self.host, self.bridge, "host", request, OPERATION)
         self.assertEqual(claimed[native_loose_pickup.PROOF]["quest"], HANDOFF_QUEST)
         self.assertEqual(await self.worker.claim(self.host, self.bridge, "host", request, OPERATION), claimed)
         self.bridge.command.assert_awaited_once()
-        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: row})
         self.host.zone_epoch = NEXT_EPOCH
         self.host.last_game[pickup.RESPAWN_REVISION] = 1
         self.bridge.command.side_effect = [
@@ -575,15 +609,15 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             {"status": "retired"},
         ]
         await self.worker.refresh_respawns(self.host, self.bridge)
-        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: row})
         with patch.object(pickup.time, "monotonic", return_value=time.monotonic() + 2):
             await self.worker.refresh_respawns(self.host, self.bridge)
         self.bridge.command.assert_awaited_with(
-            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, source, HANDOFF_CLASS,
+            pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, source, class_path,
             "retire-quest-host", HANDOFF_QUEST, timeout=.25, update_status=False, skip_if_busy=True)
         with self.assertRaisesRegex(party.RuleError, "already_claimed"):
-            await self.worker.claim(self.host, self.bridge, "host", pickup.target(NEXT_EPOCH, source, HANDOFF_CLASS), OTHER_OP)
-        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
+            await self.worker.claim(self.host, self.bridge, "host", pickup.target(NEXT_EPOCH, source, class_path), OTHER_OP)
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: row})
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_unavailable_quest_census_is_distinct_from_a_complete_empty_visit(self):

@@ -82,9 +82,8 @@ def source_map(source, class_path):
     # A critter marker identifies a live native actor for the current visit.
     if not isinstance(source, str) or not item_class_name(class_path):
         return None
-    if source in native_dead_drop.BY_OCCURRENCE or class_path in native_dead_drop.ITEM_CLASSES:
-        drop = native_dead_drop.BY_OCCURRENCE.get(source)
-        return drop.map if drop and class_path == drop.class_path else None
+    if drop := native_dead_drop.BY_OCCURRENCE.get(source):
+        return drop.map if class_path == drop.class_path else None
     if source.startswith("critter:"):
         match = _CRITTER.fullmatch(source)
         return (match[1] if match and valid_campaign_package(match[1]) and int(match[2]) <= 65535
@@ -96,8 +95,7 @@ def source_map(source, class_path):
 
 def _quest_source(area, source, class_path, quest):
     return (native_loose_pickup._quest_source(area, source, class_path, quest)
-            and source not in native_dead_drop.BY_OCCURRENCE
-            and class_path not in native_dead_drop.ITEM_CLASSES)
+            and source not in native_dead_drop.BY_OCCURRENCE)
 
 
 def parse_target(value):
