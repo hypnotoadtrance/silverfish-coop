@@ -154,9 +154,9 @@ class StockZoneFixture:
                 visit = self.worker.stock_interaction_scope()
                 if visit is None:
                     return None
-                session, token, _, local = visit
+                session, token, area, local = visit
                 save = self.worker.last_game.get("save_scope", "")
-                argument = f"resume-wipe|{session}|{save}|{local}|{pawn}"
+                argument = f"resume-wipe|{session}|{save}|{area}|{local}|{pawn}"
             else:
                 token = offered()
             if token and (serial := self.submit(token.encode("ascii"), action, argument.encode("ascii"))):

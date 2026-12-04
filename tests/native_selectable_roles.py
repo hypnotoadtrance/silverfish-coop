@@ -19,7 +19,7 @@ from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.title_form_model import GuestCharacter, Selection
 from tools.silverfish.title_handoff import Claim, _isolated_stock_title
 from tools.silverfish.title_session import TitleSession
-from tools.silverfish.travel import OBSERVATORY
+from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 from tools.silverfish.udp_ownership import owns_udp_port, verify_loopback_socket
 
 from ._native_resident_host_detached_save_fixture import (
@@ -506,13 +506,14 @@ async def observe_guest(client, pause_exit):
     assert replica == "a"
     frame = await wait_for(lambda: client.last_game if client.last_game.get("state") == "connected" else None,
                            "the authenticated native guest world", timeout=30)
-    sequence = role_frame(frame, "guest", client.bridge)
+    options = runtime.read_json(shared / SETTINGS)
+    resumed_cross_map = options.get("cold_wipe_travel") is True and (shared / "b-cold-armed.json").is_file()
+    sequence = role_frame(frame, "guest", client.bridge, area=CROSSROADS if resumed_cross_map else OBSERVATORY)
     assert (frame["state"], frame["mode"], frame["server_connection"]) == ("connected", "client", True), frame
     character = client.invite["character_id"]
     assert frame["save_scope"] == uuid.UUID(character).hex
     identity = {"pid": engine.pid, "character": character, "session": client.host_session, "visit": client.zone_epoch,
                 "scope": frame["save_scope"], "pawn": frame["pawns"]["local"]["name"], "sequence": sequence}
-    options = runtime.read_json(shared / SETTINGS)
     if options.get(UNREACHABLE_HOST) is True and (shared / "b-host-link-timeout-ready.json").is_file():
         from ._native_selectable_recovery_fixture import drop_guest_datagrams
 

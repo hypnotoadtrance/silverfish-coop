@@ -2563,8 +2563,8 @@ namespace
             enabled(L"SILVERFISH_COOP_NATIVE_PARTY_WIPE_PROOF"))
         {
             auto text = std::string_view{request.pawn}.substr(resumed.size());
-            std::array<std::string_view, 4> parts;
-            for (auto& field : std::span{parts}.first<3>())
+            std::array<std::string_view, 5> parts;
+            for (auto& field : std::span{parts}.first<4>())
             {
                 const auto split = text.find('|');
                 if (split == text.npos) return "stock_party_wipe_resume_arguments";
@@ -2573,14 +2573,17 @@ namespace
             }
             parts.back() = text;
             namespace guest = silverfish::native_guest_join;
-            auto* world = find<U::UWorld>(STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P"));
-            const auto map = stock_overlaps[0].map;
+            const auto map = parts[2];
+            const auto* path = map == stock_overlaps[0].map
+                ? STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P")
+                : map == stock_overlaps[1].map ? STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P") : nullptr;
+            auto* world = path ? find<U::UWorld>(path) : nullptr;
             if (!exact_token(parts[0]) || !exact_token(parts[1]) ||
                 !guest::ordinary_visit_matches(world, parts[0], request.token, map, parts[1]))
                 return "stock_party_wipe_resume_visit";
             const auto guest_seat = guest::clock_seat(world, request.token, map);
             if (!guest_seat || !live(guest_seat->pawn) || !live(guest_seat->save) ||
-                RC::to_utf8_string(guest_seat->pawn->GetFullName()) != parts[2])
+                RC::to_utf8_string(guest_seat->pawn->GetFullName()) != parts[3])
                 return "stock_party_wipe_resume_pawn";
             Seat seat;
             Lease scope{request.token, Role::client, address(world),
