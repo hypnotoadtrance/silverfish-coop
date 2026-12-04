@@ -3269,6 +3269,7 @@ namespace silverfish::native_anomaly_fields
                     prepare_resident_lingering(actor);
                     observe_resident_glass(actor, false);
                     observe_resident_pyro_jet(actor, false);
+                    capture_host_projectile_prop(actor);
                 }
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);

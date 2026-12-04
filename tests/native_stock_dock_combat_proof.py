@@ -1515,6 +1515,40 @@ async def combat_baseline(fixture, pawn):
     return {"before": before, "health": health}
 
 
+async def launcher_payload(shared, fixture, identity, kind, *, host=False):
+    prefix = f"stock-dock-launcher-payload-{kind}"
+
+    async def action(verb, **kwargs):
+        return await fixture_reply(fixture, 194, f"payload-{verb}|{kind}", **kwargs)
+
+    async def sample():
+        raw = await action("read", retry=(b"dock_payload_fixture_waiting_",))
+        tag, expected, reference, *position = raw.split(b"\t")
+        assert (tag, expected) == (b"stock-dock-payload", kind.encode("ascii")) and len(position) == 3, raw
+        return {"reference": int(reference), "position": tuple(map(float, position))}
+
+    if host:
+        assert await action("launch") == b"stock-dock-payload-launched"
+        try:
+            first = await sample()
+            record(shared, f"b-{prefix}-published", identity, **first)
+            replica = await witness(shared, f"a-{prefix}-replica", identity)
+            last = await sample()
+            assert min(math.dist(replica["position"], pose["position"]) for pose in (first, last)) < 200, (replica, first, last)
+        finally:
+            assert await action("clear") == b"stock-dock-payload-cleared"
+            record(shared, f"b-{prefix}-cleared", identity)
+        await witness(shared, f"a-{prefix}-retired", identity)
+    else:
+        await witness(shared, f"b-{prefix}-published", identity)
+        remote = await sample()
+        assert 0 < remote["reference"] <= 65535, remote
+        record(shared, f"a-{prefix}-replica", identity, **remote)
+        await witness(shared, f"b-{prefix}-cleared", identity)
+        assert await action("gone", retry=(b"dock_payload_fixture_waiting_retirement",)) == b"stock-dock-payload-gone"
+        record(shared, f"a-{prefix}-retired", identity)
+
+
 async def guest(shared, fixture, client, identity, role_frame):
     from ._native_stock_party_proof_fixture import verify_standing_guest
 
@@ -1544,6 +1578,9 @@ async def guest(shared, fixture, client, identity, role_frame):
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=40)
+        for kind in ("flare", "gas"):
+            await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind),
+                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)
     returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
     if os.environ.get(DEBRIS_FLAG) == "1":
         def current_roster():
@@ -1593,6 +1630,9 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
             await run_optional(shared, current, "b", host_reload_family(shared, fixture, engine, worker,
                                                                        current, current_pawn, checkpoint, family),
                                name=f"dock-reload-{family}", area=DOCK, timeout=40)
+        for kind in ("flare", "gas"):
+            await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True),
+                               name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)
     returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                              ROUTES[1], checkpoint, bound, "return")
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":

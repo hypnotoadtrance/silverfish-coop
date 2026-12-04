@@ -55,30 +55,51 @@
         if (slot != projectile_payload_graphs.end()) *slot = {};
     }
 
-    U::AActor* projectile_explosion_source(U::AActor* explosion, U::UWorld* world)
+    U::AActor* projectile_child_source(U::AActor* child, U::UWorld* world)
     {
         // A graph can spawn more than one child. Bind the exact deferred actor
-        // as it enters BeginPlay. Its ignore list can change during BeginPlay.
+        // as it enters BeginPlay, while the spawning graph is still active.
         constexpr std::wstring_view deferred = STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue");
-        auto* actor_type = reflected::find<U::UClass>(STR("/Script/Engine.Actor"));
         for (const auto& graph : projectile_payload_graphs)
         {
             if (!graph.frame || graph.world.Get() != world) continue;
             auto* locals = graph.frame->Locals();
             auto* source = U::Cast<U::AActor>(graph.source.Get());
-            if (!locals || !actor_type || !explosion_authority(source, world)) continue;
+            if (!locals || !explosion_authority(source, world)) continue;
+            auto* actor_type = reflected::find<U::UClass>(STR("/Script/Engine.Actor"));
+            if (!actor_type) return nullptr;
             for (U::TFieldIterator<U::FProperty> member(graph.frame->Node()); member; ++member)
             {
                 auto* spawned = U::CastField<U::FObjectProperty>(*member);
                 if (!spawned || spawned->GetPropertyClass().Get() != actor_type ||
                     spawned->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm) ||
-                    spawned->GetObjectPropertyValue(spawned->ContainerPtrToValuePtr<void>(locals)) != explosion)
+                    spawned->GetObjectPropertyValue(spawned->ContainerPtrToValuePtr<void>(locals)) != child)
                     continue;
                 const auto name = spawned->GetFName().ToString();
                 if (name == deferred || (name.starts_with(deferred) && name.size() > deferred.size() &&
                     name[deferred.size()] == '_')) return source;
             }
         }
+        return nullptr;
+    }
+
+    void capture_host_projectile_prop(U::AActor* actor)
+    {
+        namespace props = silverfish::native_stock_prop_motion;
+        if (!U::IsInGameThreadRaw() || !silverfish::native_host_resume::ordinary_active() ||
+            std::ranges::none_of(projectile_payload_graphs, [](const auto& graph) { return graph.frame; }) ||
+            !reflected::live(actor)) return;
+        auto* world = actor->GetWorld();
+        if (resident_listen_world(world) && props::eligible_loot_body(world, actor) &&
+            projectile_child_source(actor, world))
+            // Publish after the spawning graph has had a chance to set the
+            // child's original velocity. Its stock effect and lifetime stay on the actor.
+            props::observe_stock_loot_birth(world, actor);
+    }
+
+    U::AActor* projectile_explosion_source(U::AActor* explosion, U::UWorld* world)
+    {
+        if (auto* source = projectile_child_source(explosion, world)) return source;
         auto* source = single_explosion_source(explosion);
         return projectile_blast_source(explosion, source, world) ? source : nullptr;
     }

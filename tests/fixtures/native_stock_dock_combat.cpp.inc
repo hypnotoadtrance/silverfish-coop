@@ -1027,6 +1027,100 @@ namespace
             value, bool_field(worker, STR("Alive"), true) ? 1 : 0, attributed ? 1 : 0, speed, displacement);
     }
 
+    std::string dock_launcher_payload(const Seat& seat, U::AActor* pawn, std::string_view verb,
+        std::string_view kind, bool host)
+    {
+        namespace profiles = silverfish::guest_weapon_profiles;
+        namespace props = silverfish::native_stock_prop_motion;
+        if (!stock_reload_fixture_enabled() || (kind != "flare" && kind != "gas"))
+            return "dock_payload_fixture_scope";
+        const bool flare = kind == "flare";
+        const auto* body_class = flare
+            ? STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Flare_40mm.Prop_Flare_40mm_C")
+            : STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GasGren_40mm.Prop_GasGren_40mm_C");
+        auto* world = pawn->GetWorld();
+        static U::FWeakObjectPtr active_world, launch;
+        static std::string active;
+        if (active_world.Get() != world)
+        {
+            active_world = world;
+            launch.Reset();
+            active.clear();
+        }
+        if (verb == "payload-launch" && host)
+        {
+            if (launch.Get() || !active.empty()) return "dock_payload_fixture_active";
+            const auto* projectile = flare ? profiles::forty_mm_flare.projectile : profiles::forty_mm_gas.projectile;
+            const std::wstring_view class_path{projectile};
+            const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
+            auto* type = load_fixture_item_class(projectile, asset.c_str());
+            CrateFixtureFloor floor;
+            if (!type || !floor.qualified()) return "dock_payload_fixture_launch_schema";
+            const auto origin = pawn->K2_GetActorLocation();
+            constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
+                std::array{0., 1.}, std::array{0., -1.}};
+            for (const auto& direction : directions)
+            {
+                const auto x = origin.X() + 900 * direction[0], y = origin.Y() + 900 * direction[1];
+                const auto height = floor.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 280, origin.Z() - 460);
+                if (!height) continue;
+                auto* shot = stock_weather_spawn(world, pawn, type, U::FVector{x, y, *height + 250}, 1,
+                    [pawn](U::AActor* actor) {
+                        auto* velocity = field<U::FStructProperty>(actor, STR("Velocity"));
+                        auto* instigator = field<U::FObjectProperty>(actor, STR("Instigator"));
+                        if (!velocity || velocity->GetSize() != sizeof(FixtureVector) ||
+                            velocity->GetStruct().Get() != find<U::UScriptStruct>(STR("/Script/CoreUObject.Vector")) ||
+                            !instigator || !pawn->IsA(instigator->GetPropertyClass().Get())) return false;
+                        const FixtureVector down{0, 0, -1800};
+                        std::memcpy(velocity->ContainerPtrToValuePtr<void>(actor), down.data(), sizeof(down));
+                        instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(actor), pawn);
+                        actor->SetFlags(U::RF_Transient);
+                        return true;
+                    });
+                if (!shot) return "dock_payload_fixture_spawn_failed";
+                launch = shot;
+                active = kind;
+                return "stock-dock-payload-launched";
+            }
+            return "dock_payload_fixture_floor_unavailable";
+        }
+
+        auto* type = find<U::UClass>(body_class);
+        std::vector<U::AActor*> actors;
+        if (type) U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+        U::AActor* child{};
+        for (auto* actor : actors)
+        {
+            if (!stock_actor(actor, world, host ? 3 : 1) || actor->GetClassPrivate() != type ||
+                actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+            if (child) return "dock_payload_fixture_duplicate";
+            child = actor;
+        }
+        if (verb == "payload-clear" && host)
+        {
+            if (active != kind) return "dock_payload_fixture_wrong_launch";
+            if (stock_actor(child, world, 3)) child->K2_DestroyActor();
+            if (auto* source = U::Cast<U::AActor>(launch.Get()); stock_actor(source, world, 3)) source->K2_DestroyActor();
+            active.clear();
+            launch.Reset();
+            return "stock-dock-payload-cleared";
+        }
+        if (verb == "payload-gone") return child ? "dock_payload_fixture_waiting_retirement" : "stock-dock-payload-gone";
+        if (verb != "payload-read") return "dock_payload_fixture_unknown_action";
+        if (!child) return "dock_payload_fixture_waiting_child";
+        if (!props::runtime_body(world, child, host))
+            return std::format("dock_payload_fixture_waiting_channel\t{}\t{}\t{}",
+                RC::to_utf8_string(child->GetPathName()),
+                bool_field(child, STR("bReplicates"), true), bool_field(child, STR("bReplicateMovement"), true));
+        const auto reference = host ? 0 : props::guest_runtime_reference(world, seat.connection.Get(), child);
+        if (!host && !reference) return "dock_payload_fixture_waiting_reference";
+        auto* effect = object_field(child, flare ? STR("PointLight") : STR("NI_PoisonGass_Jet"));
+        if (!live(effect) || effect->GetOuterPrivate() != child) return "dock_payload_fixture_effect_missing";
+        const auto location = child->K2_GetActorLocation();
+        return std::format("stock-dock-payload\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", kind, reference,
+            location.X(), location.Y(), location.Z());
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1045,6 +1139,8 @@ namespace
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
         if (request.action == 194 && host && verb.starts_with("blast-"))
             return dock_blast_fixture(seat, world, pawn, verb, argument);
+        if (request.action == 194 && verb.starts_with("payload-"))
+            return dock_launcher_payload(seat, pawn, verb, argument, host);
         if (request.action == 194 && verb.starts_with("reload-family-") && stock_reload_fixture_enabled())
         {
             const auto separator = argument.find('|');
