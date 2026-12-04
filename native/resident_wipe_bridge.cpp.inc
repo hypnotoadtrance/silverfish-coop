@@ -297,7 +297,12 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         const auto& seat = wipe.seats.front();
         const std::array plans{wipe_inventory::OwnerCommit{target, seat.plan, admitted_wipe_bag(target, seat)}};
         const auto committed = wipe_inventory::commit(plans);
-        if (!committed.applied) return wipe_error(committed.reason);
+        if (!committed.applied)
+        {
+            wipe.inventory_committed = committed.reason.starts_with("mutation_unverified_");
+            return wipe_error(committed.reason);
+        }
+        wipe.inventory_committed = true;
         const auto recovery = wipe_rest::recover_local(target, rest, placement);
         if (recovery.outcome != wipe_rest::Outcome::applied) return wipe_error(recovery.reason);
         const auto standing = party_view::project(target, party_view::State::standing, placement.health);
@@ -550,8 +555,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (rebind)
         {
             auto& draft = *resident_wipe;
-            if (draft.inventory_committed || std::ranges::any_of(draft.seats,
-                [](const auto& member) { return bool(member.plan); }))
+            if (draft.inventory_committed)
                 return wipe_error("native_wipe_roster_locked");
             const auto visit = unsigned_field(target.visit);
             if (!visit || *visit <= 0 || *visit >= (1ll << 53)) return wipe_error("native_wipe_rebind_visit");
@@ -561,9 +565,12 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             if (!error.empty()) return wipe_error(error);
             if (!death::restore_carried_resident_health(target.world, target.pawn, target.save, *visit, *carried))
                 return wipe_error("native_wipe_rebind_health_unverified");
-            std::erase_if(draft.seats, [&](const auto& member) {
-                return member.owner == owner && (member.pawn.Get() != target.pawn || member.save.Get() != target.save);
-            });
+            const auto prior = std::ranges::find(draft.seats, owner, &ResidentWipeSeat::owner);
+            if (prior != draft.seats.end() && (prior->pawn.Get() != target.pawn || prior->save.Get() != target.save))
+            {
+                if (!release_uncommitted_wipe_bag(draft, *prior)) return wipe_error("native_wipe_bag_release_unavailable");
+                draft.seats.erase(prior);
+            }
             return {"rebound", "-", std::to_string(*carried) + '\n'};
         }
         if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
@@ -574,7 +581,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         auto seat = std::ranges::find(seats, owner, &ResidentWipeSeat::owner);
         if (seat != seats.end() && (seat->pawn.Get() != target.pawn || seat->save.Get() != target.save))
         {
-            if (target.seat != party_view::Seat::guest || verb != "capture" || argument != "-" || seat->plan ||
+            if (target.seat != party_view::Seat::guest || verb != "capture" || argument != "-" ||
+                resident_wipe->inventory_committed ||
                 !wipe_chooser::clear_chooser()) return wipe_error("native_wipe_owner_changed");
             seats.erase(seat);
             seat = seats.end();

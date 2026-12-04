@@ -288,6 +288,7 @@ class Draft:
     plans: dict[str, PreparedPartition] = field(default_factory=dict, init=False)
     bags: dict[str, dict] = field(default_factory=dict, init=False)
     planning: bool = field(default=False, init=False)
+    committing: bool = field(default=False, init=False)
 
     def __post_init__(self):
         if ("host" not in self.members or not 1 <= len(self.members) <= MAX_SEATS
@@ -301,9 +302,7 @@ class Draft:
         self.members = MappingProxyType({key: binding for key, binding in self.members.items() if key != owner})
         self.manifests.pop(owner, None)
         self.choices.pop(owner, None)
-        self.plans.pop(owner, None)
-        self.prepared.discard(owner)
-        self.bags.pop(self.bag_id(owner), None)
+        self.discard_partition(owner)
 
     @staticmethod
     def checked_manifest(manifest):
@@ -319,7 +318,7 @@ class Draft:
             raise party.RuleError("native_wipe_inventory_changed")
 
     def rebind(self, owner, binding, manifest):
-        if owner == "host" or owner not in self.members or self.planning:
+        if owner == "host" or owner not in self.members or self.committing:
             raise party.RuleError("native_wipe_roster_locked")
         manifest = self.checked_manifest(manifest)
         if binding.pawn in (member.pawn for actor, member in self.members.items() if actor != owner):
@@ -328,6 +327,11 @@ class Draft:
             self.choices.pop(owner, None)
         self.manifests[owner] = manifest
         self.members = MappingProxyType({**self.members, owner: binding})
+
+    def discard_partition(self, owner):
+        self.prepared.discard(owner)
+        self.plans.pop(owner, None)
+        self.bags.pop(self.bag_id(owner), None)
 
     @property
     def ready(self):
@@ -434,11 +438,12 @@ class HostWipe:
         if not self.draft:
             return None
         return (self.draft.identifier, len(self.draft.members), self.draft.ready, len(self.draft.choices), self.recovery is not None,
-                len(self.draft.plans), self.draft.can_commit, tuple(self.travel.placements) if self.travel else ())
+                len(self.draft.plans), self.draft.can_commit, self.draft.committing,
+                tuple(self.travel.placements) if self.travel else ())
 
     def accepts_replacement(self, owner):
         return (owner != "host" and self.recovery is None
-                and (self.draft is None or owner in self.draft.members and not self.draft.planning))
+                and (self.draft is None or owner in self.draft.members and not self.draft.committing))
 
     def view(self, host, owner):
         draft = self.draft
@@ -463,7 +468,7 @@ class HostWipe:
                         drop=draft.rules.drop_bone_pile, lose=draft.rules.lose_slot_per_death)
             if owner in draft.plans:
                 view["partition"] = draft.plans[owner].digest
-            if travel and draft.can_commit:
+            if travel and draft.can_commit and draft.committing:
                 view["departure"] = [travel.epoch, travel.route.wire()]
             if self.recovery is not None:
                 anchor, placements = self.recovery
@@ -495,7 +500,12 @@ class HostWipe:
             if actor not in draft.plans:
                 raise party.RuleError("native_wipe_host_plan_unavailable")
             draft.prepare(actor, guids)
-        elif action == DEPARTED and travel and actor in draft.prepared and not guids and draft.confirmed:
+            # The following snapshots can authorize a guest to commit for travel.
+            if travel and draft.can_commit:
+                pawns = current.pawns(host)
+                if all(pawns.get(owner) == binding.pawn for owner, binding in draft.members.items()):
+                    draft.committing = True
+        elif action == DEPARTED and travel and draft.committing and actor in draft.prepared and not guids and draft.confirmed:
             travel.confirmed.add(actor)
         elif action == ARRIVED and self.recovery is not None and actor in draft.prepared and not guids:
             self.arrived.add(actor)
@@ -626,6 +636,7 @@ class HostWipe:
                 draft.prepare(owner, guids)
             return
         if draft.can_commit:
+            draft.committing = True
             if self.travel is None:
                 await self._recover(host, bridge, draft, host_pawn)
             elif self.travel.confirmed == draft.members.keys() - {"host"}:
@@ -633,6 +644,9 @@ class HostWipe:
 
     async def _rebind_guest(self, host, bridge, visit, identifier, owner, pawn):
         draft, epoch = self.draft, host.zone_epoch
+        if draft:
+            # Keep the old partition unavailable while the game thread replaces it.
+            draft.discard_partition(owner)
         sequence = await self.command(bridge, visit, owner, pawn, identifier, "rebind")
         if not native_resident_party.serial(sequence):
             raise party.RuleError("native_wipe_rebind_unverified")

@@ -396,7 +396,8 @@ async def observe_host(work, engine, host, pause_exit):
         from ._native_selectable_recovery_fixture import cold_host, cold_wipe_host
 
         prove = cold_wipe_host if options.get("cold_wipe") is True else cold_host
-        await prove(shared, engine, host, pause_exit, evidence, character, bound, checkpoint)
+        selection = {"prepared": True} if options.get("cold_wipe_prepared") is True else {}
+        await prove(shared, engine, host, pause_exit, evidence, character, bound, checkpoint, **selection)
         before_end = checkpoint(engine)
         assert character_state(before_end, character)["native_guest_save"]["character_id"] == character
         final = await host.end_session(engine.bridge, relay)
@@ -539,7 +540,8 @@ async def observe_guest(client, pause_exit):
         from ._native_selectable_recovery_fixture import cold_guest, cold_wipe_guest
 
         prove = cold_wipe_guest if options.get("cold_wipe") is True else cold_guest
-        await prove(shared, client, pause_exit, {**identity, "map": frame["map"]})
+        selection = {"prepared": True} if options.get("cold_wipe_prepared") is True else {}
+        await prove(shared, client, pause_exit, {**identity, "map": frame["map"]}, **selection)
         return
     if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
         from ._native_stock_door_live_fixture import run_optional

@@ -330,7 +330,47 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(draft.can_commit)
                 self.assertEqual(draft.choices["host"][1], (HOST_ITEM,))
                 draft.planning = True
+                self.assertTrue(worker.accepts_replacement(NEAR))
+                draft.committing = True
                 self.assertFalse(worker.accepts_replacement(NEAR))
+
+    def test_replacement_rebuilds_only_the_returning_guests_uncommitted_partition(self):
+        visit = (AREA, SAVE, HOST_VISIT)
+        worker = wipe.HostWipe()
+        draft = worker.draft = wipe.Draft(
+            IDENTIFIER, visit, EPOCH, {"host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2")},
+            wipe.Rules(1, True, False))
+        guest_inventory = {GUEST_ITEM: "selectable", LOCKED: "selectable"}
+        draft.capture("host", {HOST_ITEM: "selectable"})
+        draft.capture(NEAR, guest_inventory)
+        draft.confirm("host", OPERATION, (HOST_ITEM,))
+        draft.confirm(NEAR, OPERATION, (GUEST_ITEM,))
+        host_plan = wipe.PreparedPartition((HOST_ITEM,), (), ())
+        identifier = draft.bag_id(NEAR)
+        guest_plan = wipe.PreparedPartition((GUEST_ITEM,), (LOCKED,), (), (identifier, (1., 2., 3.)))
+        draft.planning = True
+        draft.record_partition("host", host_plan)
+        draft.record_partition(NEAR, guest_plan)
+        draft.prepare("host", (HOST_ITEM,))
+        draft.prepare(NEAR, (GUEST_ITEM,))
+        self.assertTrue(draft.can_commit)
+        self.assertTrue(worker.accepts_replacement(NEAR))
+
+        draft.discard_partition(NEAR)
+        draft.rebind(NEAR, wipe.Binding(LOCAL_GUEST_PAWN, "12"), guest_inventory)
+        self.assertEqual(draft.plans, {"host": host_plan})
+        self.assertEqual(draft.prepared, {"host"})
+        self.assertEqual(draft.bags, {})
+        self.assertEqual(draft.choices[NEAR], (OPERATION, (GUEST_ITEM,)))
+        self.assertFalse(draft.can_commit)
+        draft.record_partition(NEAR, guest_plan)
+        draft.prepare(NEAR, (GUEST_ITEM,))
+        self.assertTrue(draft.can_commit)
+        self.assertEqual(tuple(draft.bags), (identifier,))
+        draft.committing = True
+        self.assertFalse(worker.accepts_replacement(NEAR))
+        with self.assertRaisesRegex(party.RuleError, "native_wipe_roster_locked"):
+            draft.rebind(NEAR, wipe.Binding(NEAR_PAWN, "13"), guest_inventory)
 
     async def test_settled_same_map_wipe_waits_only_for_guests_with_an_active_lease(self):
         for acknowledged in (False, True):
@@ -529,10 +569,19 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         draft.record_partition(NEAR, wipe.PreparedPartition((GUEST_ITEM,), (), ()))
         bridge = SimpleNamespace(command=AsyncMock(return_value={"host": 100, NEAR: 100}))
         transport = object()
+        host.roles = Mock(return_value={"host": "host", "guest": NEAR})
+        host.recipients[NEAR]["connected"] = False
+        await worker.advance(host, bridge, transport)
+        bridge.command.assert_not_awaited()
+        self.assertNotIn("departure", worker.view(host, NEAR))
+        self.assertTrue(worker.accepts_replacement(NEAR))
+        host.recipients[NEAR]["connected"] = True
+        worker.retry_at = 0
         await worker.advance(host, bridge, transport)
         bridge.command.assert_not_awaited()
         host.switch_zone.assert_not_awaited()
         self.assertEqual(worker.view(host, NEAR)["departure"], [DESTINATION_VISIT, route.wire()])
+        self.assertFalse(worker.accepts_replacement(NEAR))
 
         with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
             worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{DESTINATION_VISIT}@{IDENTIFIER}@-")
