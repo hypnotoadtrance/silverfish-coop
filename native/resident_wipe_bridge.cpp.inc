@@ -520,6 +520,15 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             return wipe_error("native_wipe_recovery_owner_unavailable");
         }
         if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
+        if (verb == "retire")
+        {
+            auto& draft = *resident_wipe;
+            if (target.seat != party_view::Seat::host || argument.size() != 36 || draft.inventory_committed ||
+                std::ranges::any_of(draft.seats, [](const auto& seat) { return bool(seat.plan); }))
+                return wipe_error("native_wipe_roster_locked");
+            std::erase_if(draft.seats, [&](const auto& seat) { return seat.owner == argument; });
+            return {"applied", "-", {}};
+        }
         if (verb == "depart") return depart_resident_wipe(target, owner, session, argument);
         if (verb == "inspect" && argument == "-") return inspect_resident_wipe(target);
 

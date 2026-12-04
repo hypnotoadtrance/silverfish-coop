@@ -324,6 +324,82 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(worker.draft)
                 self.assertEqual(host.party["players"], players)
 
+    async def test_selection_retires_an_expired_guest_and_preserves_the_other_choices(self):
+        host = PartyHost()
+        host.roles = Mock(return_value={"host": "host", "guest1": NEAR, "guest2": FAR})
+        visit = (AREA, SAVE, HOST_VISIT)
+        bindings = {
+            "host": wipe.Binding(HOST_PAWN, "1"),
+            NEAR: wipe.Binding(NEAR_PAWN, "2"),
+            FAR: wipe.Binding(FAR_PAWN, "3"),
+        }
+        host.resident_party = recovery.HostRecovery()
+        host.resident_party.visit = visit
+        host.resident_party.casualties = {
+            owner: recovery.Casualty(binding.pawn, binding.fatal, "downed") for owner, binding in bindings.items()
+        }
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": list(bindings)}
+        worker = wipe.HostWipe()
+        worker.draft = draft = wipe.Draft(IDENTIFIER, visit, EPOCH, bindings, wipe.Rules(1, False, False))
+        worker.shown = True
+        for owner in bindings:
+            draft.capture(owner, {HOST_ITEM: "selectable"} if owner == "host" else {})
+        draft.confirm("host", OPERATION, (HOST_ITEM,))
+        draft.confirm(FAR, SESSION, ())
+        signature = worker.signature()
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            TimeoutError("lost retire reply"), True, wipe.PreparedPartition((HOST_ITEM,), (), ()),
+        ]))
+        host.recipients.pop(NEAR)
+
+        await worker.advance(host, bridge)
+        bridge.command.assert_not_awaited()
+        self.assertEqual(worker.view(host, FAR)["awaiting"], 1)
+
+        host.roles.return_value = {"host": "host", "guest2": FAR}
+        worker.retry_at = 0
+        await worker.advance(host, bridge)
+        self.assertEqual(host.party["wipe"]["roster"], ["host", FAR])
+        self.assertEqual(worker.signature(), signature)
+        self.assertIsNone(worker.view(host, NEAR))
+        with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
+            worker.action(host, NEAR, wipe.CHOOSE, OPERATION, f"{EPOCH}@{IDENTIFIER}@-")
+
+        worker.retry_at = 0
+        await worker.advance(host, bridge)
+        retire = call(wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "retire", NEAR,
+                      timeout=1.5, update_status=False)
+        self.assertEqual(bridge.command.await_args_list[:2], [retire, retire])
+        self.assertEqual(bridge.command.await_args_list[2].args[-2], "prepare")
+        self.assertEqual(draft.choices, {"host": (OPERATION, (HOST_ITEM,)), FAR: (SESSION, ())})
+        self.assertEqual(draft.manifests.keys(), {"host", FAR})
+        self.assertEqual(worker.view(host, FAR)["awaiting"], 0)
+        self.assertIsNone(worker.view(host, NEAR))
+        self.assertNotEqual(worker.signature(), signature)
+
+        # A partition has already reached the game thread. Do not change its roster.
+        host.recipients.pop(FAR)
+        host.roles.return_value = {"host": "host"}
+        worker.retry_at = 0
+        await worker.advance(host, bridge)
+        self.assertEqual(host.party["wipe"]["roster"], ["host", FAR])
+        self.assertEqual(bridge.command.await_count, 3)
+
+    async def test_expired_guest_without_a_captured_draft_does_not_block_host_selection(self):
+        host = PartyHost()
+        host.roles = Mock(return_value={"host": "host"})
+        host.recipients.clear()
+        host.resident_party = recovery.HostRecovery()
+        host.resident_party.casualties["host"] = recovery.Casualty(HOST_PAWN, "1", "downed")
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+        worker = wipe.HostWipe()
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[wipe.Rules(1, False, False), {}]))
+
+        await worker.advance(host, bridge)
+        self.assertEqual(worker.draft.members.keys(), {"host"})
+        self.assertEqual(host.party["wipe"]["roster"], ["host"])
+        self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list], ["inspect", "capture"])
+
 
     async def test_cross_map_waits_for_guest_source_settlement_before_travel(self):
         host = PartyHost()

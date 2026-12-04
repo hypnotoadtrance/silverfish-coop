@@ -103,7 +103,7 @@ def parse_reply(raw, request):
             return row[0], selected_guids(row[1])
     if verb == "recover" and request[1] == HOST and outcome == "recovered":
         return parse_recovery(lines[1:])
-    if verb in ("show", "ack", "close", "recover") and outcome == "applied" and len(lines) == 1:
+    if verb in ("show", "ack", "retire", "close", "recover") and outcome == "applied" and len(lines) == 1:
         return True
     raise RuntimeError("The stock wipe receipt was incomplete")
 
@@ -272,7 +272,7 @@ class Binding:
 
 @dataclass
 class Draft:
-    """One immutable roster and one accepted stock Continue per owner."""
+    """One stock Continue per owner. The roster can shrink before preparation."""
 
     identifier: str
     visit: tuple[str, str, str]
@@ -284,12 +284,20 @@ class Draft:
     prepared: set = field(default_factory=set, init=False)
     plans: dict[str, PreparedPartition] = field(default_factory=dict, init=False)
     bags: dict[str, dict] = field(default_factory=dict, init=False)
+    planning: bool = field(default=False, init=False)
 
     def __post_init__(self):
         if ("host" not in self.members or not 1 <= len(self.members) <= MAX_SEATS
                 or len({member.pawn for member in self.members.values()}) != len(self.members)):
             raise party.RuleError("native_wipe_invalid_roster")
         self.members = MappingProxyType(dict(self.members))
+
+    def retire(self, owner):
+        if self.planning or owner == "host":
+            raise party.RuleError("native_wipe_roster_locked")
+        self.members = MappingProxyType({key: binding for key, binding in self.members.items() if key != owner})
+        self.manifests.pop(owner, None)
+        self.choices.pop(owner, None)
 
     def capture(self, actor, manifest):
         if actor not in self.members:
@@ -404,7 +412,7 @@ class HostWipe:
     def signature(self):
         if not self.draft:
             return None
-        return (self.draft.identifier, self.draft.ready, len(self.draft.choices), self.recovery is not None,
+        return (self.draft.identifier, len(self.draft.members), self.draft.ready, len(self.draft.choices), self.recovery is not None,
                 len(self.draft.plans), self.draft.can_commit, tuple(self.travel.placements) if self.travel else ())
 
     def view(self, host, owner):
@@ -420,6 +428,9 @@ class HostWipe:
                     "epoch": travel.epoch, "map": travel.route.destination,
                     "arrival": [draft.epoch, draft.visit[0], travel.anchor, travel.placements[owner]]}
         if draft.visit != native_resident_party.HostRecovery.current(host) or draft.epoch != host.zone_epoch:
+            return None
+        game_wipe = host.party["wipe"]
+        if not game_wipe or owner not in game_wipe["roster"]:
             return None
         view = draft.view(owner)
         if view is not None:
@@ -504,13 +515,29 @@ class HostWipe:
             return
         owners = host.resident_party.casualties
         pawns = native_resident_party.HostRecovery.pawns(host)
+        identifier = game_wipe["id"]
+        draft = self.draft
+        if draft is not None and (draft.identifier, draft.epoch) != (identifier, host.zone_epoch):
+            return
+        if draft is None or not draft.planning:
+            active = set(host.roles().values())
+            expired = set(game_wipe["roster"]) - active
+            if expired:
+                # Exclude expired characters from admission before the game-thread command can yield.
+                game_wipe["roster"] = [owner for owner in game_wipe["roster"] if owner not in expired]
+                for field in ("players", "drop_positions", "choices"):
+                    for owner in expired:
+                        game_wipe.get(field, {}).pop(owner, None)
+            if draft is not None:
+                for owner in draft.members.keys() - set(game_wipe["roster"]):
+                    await self.command(bridge, visit, "host", draft.members["host"].pawn, identifier, "retire", owner)
+                    draft.retire(owner)
         members = {}
         for owner in game_wipe["roster"]:
             injury = owners.get(owner)
             if not injury or injury.applied != "downed" or injury.pawn != pawns.get(owner):
                 return
             members[owner] = Binding(injury.pawn, injury.serial)
-        identifier = game_wipe["id"]
         host_pawn = members["host"].pawn
         if self.draft is None:
             inspected = await self.command(bridge, visit, "host", host_pawn, identifier, "inspect")
@@ -547,6 +574,8 @@ class HostWipe:
                 continue
             guids = draft.choices[owner][1]
             slot = f"SFCoop_{draft.bag_id(owner)}"
+            # A timed-out command can still prepare a partition on the game thread.
+            draft.planning = True
             plan = await self.command(bridge, visit, owner, binding.pawn, identifier, "prepare",
                                       draft.rules.argument(guids, slot))
             draft.record_partition(owner, plan)
