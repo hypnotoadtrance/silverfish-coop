@@ -973,13 +973,17 @@ std::optional<weather::Targets> weather::resolve_targets(U::UWorld* world, U::UO
     const auto sun = day ? sun_targets(day) : std::nullopt;
     if (!sun) return {};
     Targets result{day, sun->north, sun->sun, sun->light};
-    if (const auto sky = sky_targets(world, day, sun->light, profile.sky, discovered))
+    auto sky = sky_targets(world, day, sun->light, profile.sky, discovered);
+    if (!sky && !discovered) sky = sky_targets(world, day, sun->light, {}, true);
+    if (sky)
     {
         result.sky = sky->sky;
         result.sky_mesh = sky->mesh;
         result.sky_material = sky->material;
     }
-    if (const auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud, discovered))
+    auto fog_cloud = weather_targets(world, day, profile.fog, profile.cloud, discovered);
+    if (!fog_cloud && !discovered) fog_cloud = weather_targets(world, day, {}, {}, true);
+    if (fog_cloud)
     {
         result.fog = fog_cloud->fog;
         result.height = fog_cloud->height;

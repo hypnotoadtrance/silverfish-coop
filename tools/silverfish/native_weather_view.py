@@ -28,6 +28,7 @@ LOCAL_APPLY = "native-world-view-apply-local"
 LOCAL_CAPABILITY = "native_world_view_apply_local"
 ALREADY_OBSERVED = "native_world_snapshot_already_observed"
 DAY_UNAVAILABLE = "native_world_day_cycle_unavailable"
+COMPONENTS_UNAVAILABLE = "native_world_weather_components_unavailable"
 RAIN_FIELDS = ("rain_intensity", "rain_x", "rain_y", "rain_z")
 MAX_SIRENS = 4
 

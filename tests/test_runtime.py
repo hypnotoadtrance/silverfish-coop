@@ -1435,7 +1435,7 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.await_count, 2)
         if authored := service.WORLD_VIEW_ACTORS.get(area):
             source.update(actor=authored, sequence=16)
-            command.side_effect = RuntimeError(weather.DAY_UNAVAILABLE)
+            command.side_effect = RuntimeError(weather.COMPONENTS_UNAVAILABLE)
             await client.project_world_view()
             await client.project_world_view()
             self.assertEqual(command.await_count, 3)

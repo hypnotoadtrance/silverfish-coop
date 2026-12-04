@@ -9153,12 +9153,13 @@ class Client:
             # The next projection pass can use the latest host sample.
             return
         except RuntimeError as error:
-            unavailable = native_apply and str(error) == native_weather_view.DAY_UNAVAILABLE
+            unavailable = native_apply and str(error) in (native_weather_view.DAY_UNAVAILABLE,
+                                                           native_weather_view.COMPONENTS_UNAVAILABLE)
             if str(error) != native_weather_view.ALREADY_OBSERVED and not unavailable:
                 raise
             if self.stock_interaction_scope() == scope:
-                # A streamed controller may be missing or the local lease may
-                # have expired. Retry with the next host sample.
+                # A streamed controller or its scene may still be loading.
+                # An expired lease may also leave a sample we've already seen.
                 self.world_view_cursor = scope, sequence
             return
         if self.stock_interaction_scope() != scope:

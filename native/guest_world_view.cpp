@@ -713,7 +713,7 @@ namespace
         if (!measured || !matches_sun(*measured, current.requested)) return false;
         const bool sky = current.requested.sky && measured->sky &&
             matches_direction(*measured->sky, *current.requested.sky);
-        if (current.requested.sky && measured->sky && !sky) return false;
+        if (current.requested.sky && !sky) return false;
         const bool weather = current.requested.weather && measured->weather &&
             matches_weather(*measured->weather, *current.requested.weather);
         if (current.requested.weather && !weather) return false;
@@ -796,7 +796,8 @@ namespace
             const auto stock = host::read_view(world, seat->save, frame.profile, *scene);
             const auto realtime = flag(scene->day, updater);
             if (!stock || !realtime) return reject("native_world_sun_readback_unavailable", pawn);
-            if (frame.sample.weather && !stock->weather) return reject("native_world_weather_components_unavailable", pawn);
+            if ((frame.sample.sky && !stock->sky) || (frame.sample.weather && !stock->weather))
+                return reject("native_world_weather_components_unavailable", pawn);
             auto& current = lease.emplace();
             current.world = world;
             current.instance = instance;
@@ -813,7 +814,8 @@ namespace
                 current.topology[index] = (*scene).*targets[index];
         }
         auto& current = *lease;
-        if (frame.sample.weather && !current.original.weather) return reject("native_world_weather_components_unavailable", pawn);
+        if ((frame.sample.sky && !current.original.sky) || (frame.sample.weather && !current.original.weather))
+            return reject("native_world_weather_components_unavailable", pawn);
         const auto now = Clock::now();
         current.requested = frame.sample;
         current.sequence = frame.sequence;
