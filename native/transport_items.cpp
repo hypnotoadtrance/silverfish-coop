@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <exception>
 #include <format>
 #include <initializer_list>
 #include <limits>
@@ -3758,6 +3759,7 @@ namespace
         std::deque<ResidentUseRecord> pending;
         std::optional<ResidentUseCallback> use_callback;
         std::uint64_t latest_vitals_use{};
+        Clock::time_point next_delay_lookup{};
     };
 
     constexpr std::size_t max_pending_resident_uses = 64;
@@ -5823,6 +5825,20 @@ std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::nat
     }
     resident_use.screen = screen;
     auto* manager = object_field(screen, STR("ItemManager"));
+    if (manager && Clock::now() >= resident_use.next_delay_lookup &&
+        std::ranges::any_of(resident_delay_hooks, [](const auto& hook) { return !hook.function.Get(); }))
+    {
+        resident_use.next_delay_lookup = Clock::now() + std::chrono::milliseconds{250};
+        // Engine Blueprint libraries can be unavailable when UE4SS registers the mod.
+        try
+        {
+            if (!resident_delay_hooks[0].function.Get())
+                observe_resident_use_delay(resident_delay_hooks[0], STR("/Script/Engine.KismetSystemLibrary:Delay"));
+            if (!resident_delay_hooks[1].function.Get())
+                observe_resident_use_delay(resident_delay_hooks[1], STR("/Script/Engine.KismetSystemLibrary:RetriggerableDelay"));
+        }
+        catch (const std::exception&) {}
+    }
     resident_use.manager = manager;
     resident_use.manager_address = reinterpret_cast<std::uintptr_t>(manager);
     resident_use.panel = object_field(screen, STR("BackpackPanel"));
@@ -6254,11 +6270,6 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Observe completed scripted item use")});
     resident_use_hooks_ready = std::ranges::all_of(hooks, [](auto id) { return id != Hook::ERROR_ID; }) &&
         std::ranges::all_of(resident_use_posts, [](auto id) { return id != Hook::ERROR_ID; });
-    if (resident_use_hooks_ready)
-    {
-        observe_resident_use_delay(resident_delay_hooks[0], STR("/Script/Engine.KismetSystemLibrary:Delay"));
-        observe_resident_use_delay(resident_delay_hooks[1], STR("/Script/Engine.KismetSystemLibrary:RetriggerableDelay"));
-    }
     const bool ready = hooks[0] != Hook::ERROR_ID && hooks[2] != Hook::ERROR_ID;
     hooks_ready.store(ready, std::memory_order_release);
     if (!ready)
