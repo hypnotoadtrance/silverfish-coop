@@ -165,7 +165,11 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 1, CONTACT)))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace("4000.25", "nan"))))
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(TARGET, "NPC_Stock_C " + TARGET))))
-        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, CONTACT.replace(".Tut_Dock_P:", ".CrossRoads_P:"))))
+        instanced = CONTACT.replace("/Tut_Dock_P.", "/CoopDockWing.")
+        contact = combat.parse_input(wire(combat.CONTACT, 2, instanced))
+        self.assertEqual(contact.target, f"{SESSION}@{EPOCH}@2@{instanced}")
+        invalid_export = CONTACT.replace(".Tut_Dock_P:", ".Invalid.Extra:")
+        self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, invalid_export)))
         dig = combat.parse_input(wire(combat.DIG, 2, DIG_CONTACT))
         self.assertEqual(dig.target, f"{SESSION}@{EPOCH}@2@{DIG_CONTACT}")
         self.assertIsNone(combat.parse_input(wire(combat.DIG, 2, DIG_CONTACT.replace("1.000000", "0.600000"))))
@@ -341,7 +345,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dx"},
             )) as dispatch,
         ):
-            streamed = PELLETS.replace("Tut_Dock_P", "Tut_Dock_Interior")
+            streamed = PELLETS.replace("/Tut_Dock_P.", "/CoopDockWing.")
             target = f"{SESSION}@{EPOCH}@2@{streamed}"
             result = await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dk")

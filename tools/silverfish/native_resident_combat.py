@@ -6,7 +6,7 @@ import time
 
 from . import (native_anomaly_effects, native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
-from .content_paths import actor_source_map, item_class_name, named_actor
+from .content_paths import actor_package, item_class_name, named_actor
 from .guest_weapon_profiles import AMMO_BY_PATH
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
@@ -252,7 +252,7 @@ def _parse_contact_geometry(body: str) -> tuple:
             raise ValueError("Invalid native projectile defeat")
     point, motion = location.split(","), velocity.split(",")
     if (len(actor) > 256
-            or (actor_source_map(actor) is None and not (player or dynamic)) or len(point) != 3
+            or (actor_package(actor) is None and not (player or dynamic)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")

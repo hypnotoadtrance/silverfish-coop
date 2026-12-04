@@ -1765,6 +1765,7 @@ namespace
         constexpr std::array paths{
             STR("/Game/Classes/ScriptingActors/Simple_DestroyTarget_BP.Simple_DestroyTarget_BP_C:DealDamage"),
             STR("/Game/Assets/StaticMeshes/Destructable/Static_DestructableObject_Master_BP.Static_DestructableObject_Master_BP_C:DealDamage"),
+            STR("/Game/Classes/Equipment/Eqp_LandMine.Eqp_LandMine_C:DealDamage"),
         };
         for (const auto* path : paths)
         {
