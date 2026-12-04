@@ -14,6 +14,7 @@ import uuid
 from . import native_session_exit, native_title_entry, runtime
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
+from .steam_transport import SteamLobbyChanged
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
 
@@ -553,8 +554,9 @@ class TitleSession:
             if not retired:
                 if task.cancelled():
                     error = "start_cancelled"
-                elif task.done() and task.exception() is not None:
-                    error = "launch_failed"
+                elif task.done() and (failure := task.exception()) is not None:
+                    error = ("steam_lobby_closed" if claim.action == "join" and isinstance(failure, SteamLobbyChanged)
+                             else "launch_failed")
         except (OSError, RuntimeError, ValueError):
             if retired:
                 error = "session_failed"
@@ -608,7 +610,7 @@ class TitleSession:
                             if isinstance(identity, str) and type(revision) is int and revision > 0:
                                 self._recover_host = partial(plan.recover_host, (identity, revision))
         if self._resident and not unsafe and not retired and error != "start_cancelled":
-            self._notice = f"start-{claim.action}"
+            self._notice = "steam-closed-join" if error == "steam_lobby_closed" else f"start-{claim.action}"
         self._last_failure = dict(attempt, code="cleanup_unverified" if unsafe else error)
         self._publish("cleanup_unverified" if unsafe else "failed", attempt=attempt)
         return unsafe

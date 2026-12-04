@@ -23,7 +23,7 @@ from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
     _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _HOST_NAME, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
 )
-from tools.silverfish.title_handoff import DESCRIPTOR_FILE, REQUEST_FILE
+from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
 from tools.silverfish.title_join_forms import JoinForms
 from tools.silverfish.title_join_settings import NativeJoinCatalog, TitleJoinSettings
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession
@@ -1029,6 +1029,80 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest._route)
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)
+
+    async def test_closed_lobby_between_character_confirmation_and_start_keeps_the_replacement_invite(self):
+        host_api, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="public")
+        settings = Mock(spec=TitleJoinSettings)
+        character = "b" * 32
+        settings.connect_native = AsyncMock(
+            return_value=NativeJoinCatalog("c" * 32, ((character, "Public Scout"),), None, "")
+        )
+        generation = "a" * 32
+        forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        listing = await forms.open("steam-public")
+        await forms.handle(listing.focus, {})
+        await forms.handle(f"character-{character}", {})
+        selection = await forms.handle("confirm", {})
+        self.assertEqual(selection.join_settings[-1], character)
+        old_route = guest._route
+
+        reopened = LOBBY + 1
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
+        await self.ready(lambda: not guest.transport.pending_invites.empty())
+        self.assertEqual(guest.transport.lobby, LOBBY)
+        host.transport.leave()
+        guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
+        await self.ready(lambda: guest.transport.lobby is None)
+
+        def create_replacement(*, access):
+            self.platform.members.add(HOST)
+            host_api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, reopened), 25))
+            return 25
+
+        with patch.object(host_api, "create_lobby", side_effect=create_replacement):
+            await host.transport.host(32124, fingerprint=fingerprint, access="public")
+        entered_game = Mock()
+
+        async def start():
+            async with guest.playing(old_route.host, old_route.port, role="guest"):
+                entered_game()
+
+        plan = SessionPlan(start, lambda: {}, lambda _: False)
+        wire = Mock(lease=7)
+        wire.action.return_value = None
+        title_forms = NativeTitleForms(wire, Mock(), mailbox, settings=settings, steam=guest.title_join)
+        self.addAsyncCleanup(title_forms.close)
+        bridge = Mock(directory=mailbox)
+        bridge.process.poll.return_value = None
+        bridge.snapshot.return_value = None
+        supervisor = TitleSession(bridge, {"join": plan}, resident=True, native_forms=title_forms,
+                                  title_saved_directory=mailbox, on_title_ready=Mock(), poll_interval=.005)
+        claim = Claim("join", "d" * 32, generation, plan)
+        self.assertFalse(await supervisor._launch(claim, (1, "title")))
+        entered_game.assert_not_called()
+        self.assertEqual(supervisor._notice, "steam-closed-join")
+        self.assertEqual(runtime.read_json(mailbox / STATUS_FILE)["last_failure"]["code"], "steam_lobby_closed")
+        await title_forms.offer(generation, ("join",), {}, notice=supervisor._notice)
+        self.assertTrue(title_forms._show_notice())
+        page = wire.reply.call_args.args[-1]
+        self.assertEqual((page.focus, page.note), (
+            "join", "The Steam lobby closed before the game could start. Rejoin when the host is ready.",
+        ))
+        self.assertTrue(guest.title_join.poll_invite())
+        handoff = Mock()
+        await title_forms.service(handoff)
+        await title_forms._task
+        await title_forms.service(handoff)
+        page = wire.reply.call_args.args[-1]
+        self.assertEqual((page.name, page.fields), ("join-catalogue", ()))
+        replacement = guest._route
+        self.assertEqual((replacement.lobby, replacement.fingerprint), (reopened, fingerprint))
+        async with guest.playing(replacement.host, replacement.port, role="guest"):
+            self.assertEqual(guest.transport.lobby, reopened)
 
     async def test_native_character_creator_reports_closed_host_and_accepts_a_fresh_invite(self):
         _, host, _ = await self.start(HOST, native_title=True)

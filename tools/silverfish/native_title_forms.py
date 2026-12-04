@@ -30,6 +30,7 @@ _NOTICE_TEXT = {
     "recover-host": "Session ended unexpectedly. Load your campaign to resume from the last save.",
     "recover-join": "The session ended unexpectedly. Rejoin after the host resumes the campaign.",
     "reconnect-join": "Could not reconnect to the host. Rejoin when the session is available.",
+    "steam-closed-join": "The Steam lobby closed before the game could start. Rejoin when the host is ready.",
     "start-host": "Could not start the campaign. Review the Host settings and try again.",
     "start-join": "Could not join the campaign. Check the connection and try again.",
 }

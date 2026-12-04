@@ -14,7 +14,7 @@ import zlib
 from . import runtime, steam_browser, steam_network_report
 from .campaign import DEFAULT_RECONNECT_GRACE, valid_steam_account
 from .embedded_engine import _exact_existing
-from .steam_transport import PublicLobby, SteamBuildMismatch, SteamInvite, SteamRoute, SteamTransportError
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamInvite, SteamLobbyChanged, SteamRoute, SteamTransportError
 
 
 APP_ID = 2941710
@@ -119,9 +119,9 @@ class _TitleSteamJoin:
         self._public_expires = 0.0
         newest = self._newest_invite()
         self._invite = None
-        # Keep a replacement invite accepted after the guest's relay closed.
+        # Keep a replacement invite accepted around the departure callback.
         if (departed_lobby is not None and newest is not None
-                and newest.current_lobby is None and newest.lobby != departed_lobby):
+                and newest.current_lobby in (None, departed_lobby) and newest.lobby != departed_lobby):
             expires = min(time.monotonic() + _TITLE_OFFER_LIFETIME,
                           newest.received_at + DEFAULT_RECONNECT_GRACE + _TITLE_OFFER_LIFETIME)
             self._invite = newest.lobby, expires
@@ -198,10 +198,10 @@ class SteamSession:
         self._expires = 0
         self.title_join = _TitleSteamJoin(self) if native_title else None
 
-    def _route_for(self, address: str, port: int) -> SteamRoute | None:
+    def _route_for(self, address: str, port: int, *, allow_closed: bool = False) -> SteamRoute | None:
         route = self._route
         if (route is not None and (route.host, route.port) == (address, port)
-                and (self.title_join is None or self.transport.lobby == route.lobby)):
+                and (allow_closed or self.title_join is None or self.transport.lobby == route.lobby)):
             return route
         return None
 
@@ -333,7 +333,11 @@ class SteamSession:
         guest_route = None
         try:
             async with self._lock:
-                guest_route = self._route_for(address, port) if role == "guest" else None
+                guest_route = self._route_for(address, port, allow_closed=True) if role == "guest" else None
+                # A confirmed Steam endpoint can outlive its relay before the title hands off.
+                # Keep its lobby identity so cleanup can retain a replacement invite.
+                if guest_route is not None and self.title_join is not None and not self.title_join.route_available(guest_route):
+                    raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
                 if guest_route is None:
                     self._leave()
                 if role == "guest" and guest_route is None:
