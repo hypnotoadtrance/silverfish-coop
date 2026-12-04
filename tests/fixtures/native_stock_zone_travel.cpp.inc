@@ -1,5 +1,6 @@
 // Included in the isolated stock Pause translation unit for the private travel proof.
 #include "guest_item.hpp"
+#include "datasilo_lift.hpp"
 #include "guest_primary_input.hpp"
 #include "stock_power.hpp"
 #include "host_guest_save.hpp"
@@ -30,6 +31,7 @@
 #include <Unreal/CoreUObject/UObject/FStrProperty.hpp>
 #include <Unreal/FSoftObjectPath.hpp>
 #include <Unreal/GameplayStatics.hpp>
+#include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/Property/FSoftObjectProperty.hpp>
 #include <Unreal/SoftObjectPtr.hpp>
 #include <Unreal/UAssetRegistry.hpp>
@@ -67,6 +69,7 @@ namespace
     constexpr unsigned read_stock_wall_shape = 222;
     constexpr unsigned stage_runtime_exit = 223, read_runtime_exit_wall = 224, cross_runtime_exit = 225, remove_runtime_exit = 226;
     constexpr unsigned sweep_projected_exit_wall = 227, disable_runtime_exit = 228, enable_runtime_exit = 229;
+    constexpr unsigned stock_lab_terminal_submit = 240, stock_lab_terminal_read = 241;
 
     struct ZoneFixtureRequest
     {
@@ -1511,6 +1514,85 @@ namespace
         return destroyed ? "stock-jammer-destroyed" : "stock-jammer-damage-did-not-break";
     }
 
+    std::string stock_lab_terminal_fixture_run(const Seat& seat, unsigned action, Role role)
+    {
+        auto* world = static_cast<U::UWorld*>(seat.world.Get());
+        auto* pawn = seat.pawn.Get();
+        auto* controller = seat.controller.Get();
+        constexpr auto lab = STR("/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P.Lab_E206_P");
+        constexpr auto terminal_path = STR(
+            "/Game/Classes/Maps/Maps_Dungeons/Lab_E206_P.Lab_E206_P:PersistentLevel.Terminal_BP_C_1");
+        constexpr auto terminal_type = STR("/Game/Classes/Actors/Terminal_BP.Terminal_BP_C");
+        constexpr auto widget_type = STR("/Game/Classes/GUI/Menu_Terminal_Widget.Menu_Terminal_Widget_C");
+        if (!live(world) || world->GetPathName() != lab || !live(pawn) || !live(controller))
+            return "stock_lab_terminal_fixture_scope_unavailable";
+        if (action == stock_lab_terminal_read)
+        {
+            const auto power = silverfish::native_datasilo_lift::lab_terminal_power(world);
+            return power ? std::format("stock-lab-terminal-power\t{}", int(*power))
+                         : "stock_lab_terminal_power_unobserved";
+        }
+        if (role != Role::client || !live(seat.connection.Get())) return "stock_lab_terminal_fixture_guest_required";
+        ObjectArray menus(controller, STR("MenuStack"));
+        if (menus.size() != 0) return "stock_lab_terminal_fixture_menu_busy";
+        auto* terminal = find<U::UObject>(terminal_path);
+        auto* box = object_field(terminal, STR("Box"));
+        auto* saved = field<U::FTextProperty>(terminal, STR("SavedText"));
+        if (!exact(terminal, terminal_type) || terminal->GetWorld() != world || !exact(box, stock_box_type) ||
+            box->GetOuterPrivate() != terminal || !saved) return "stock_lab_terminal_fixture_actor_unavailable";
+
+        const auto stock_script = [](U::UObject* receiver, const U::TCHAR* name, int parameters, int bytes) {
+            auto* function = receiver->GetClassPrivate()->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
+            return function && function->GetOuterPrivate() == receiver->GetClassPrivate() &&
+                function->GetNumParms() == parameters && function->GetParmsSize() == bytes &&
+                !function->GetReturnProperty() && !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)
+                ? function : nullptr;
+        };
+        auto* interact = stock_script(terminal, STR("SendInteractionToActor"), 2, 2 * sizeof(void*));
+        auto* player = field<U::FObjectProperty>(interact, STR("Player"));
+        auto* hit = field<U::FObjectProperty>(interact, STR("HitComponent"));
+        if (!player || !hit || !player->HasAnyPropertyFlags(U::CPF_Parm) || !hit->HasAnyPropertyFlags(U::CPF_Parm) ||
+            player->GetOffset_Internal() != 0 || hit->GetOffset_Internal() != sizeof(void*))
+            return "stock_lab_terminal_fixture_interact_schema";
+        std::array args{pawn, box};
+        terminal->ProcessEvent(interact, args.data());
+        auto* widget = menus.at(menus.size() - 1);
+        if (!exact(widget, widget_type) || object_field(widget, STR("TerminalRef")) != terminal)
+            return "stock_lab_terminal_fixture_widget_unavailable";
+
+        constexpr auto commit_name = STR(
+            "BndEvt__Menu_Terminal_Widget_EditableTextBox_0_K2Node_ComponentBoundEvent_1_OnEditableTextBoxCommittedEvent__DelegateSignature");
+        auto* commit = widget->GetClassPrivate()->GetFunctionByNameInChain(U::FName{commit_name, U::FNAME_Find});
+        auto* text = field<U::FTextProperty>(commit, STR("Text"));
+        auto* method = field<U::FProperty>(commit, STR("CommitMethod"));
+        constexpr int max_commit_size = 64;
+        if (!commit || commit->GetOuterPrivate() != widget->GetClassPrivate() || commit->GetNumParms() != 2 ||
+            commit->GetReturnProperty() || commit->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+            commit->GetParmsSize() > max_commit_size || !text || text->GetOffset_Internal() != 0 ||
+            text->GetSize() != U::FText::StaticSize() || !text->HasAnyPropertyFlags(U::CPF_Parm) ||
+            !method || !method->HasAnyPropertyFlags(U::CPF_Parm) || method->GetSize() != 1 ||
+            method->GetOffset_Internal() < text->GetSize() || method->GetOffset_Internal() >= commit->GetParmsSize())
+            return "stock_lab_terminal_fixture_commit_schema";
+
+        const U::FWeakObjectPtr retained{terminal};
+        const auto before = saved->GetPropertyValueInContainer(terminal).ToFString().Len();
+        const U::FText command{STR("DOOR-CTRL")};
+        if (!command.GetTextData()) return "stock_lab_terminal_fixture_command_unavailable";
+        alignas(std::max_align_t) std::array<std::byte, max_commit_size> parameters{};
+        text->InitializeValue(parameters.data());
+        text->CopyCompleteValue(parameters.data(), &command);
+        *method->ContainerPtrToValuePtr<std::uint8_t>(parameters.data()) = 1; // OnEnter
+        widget->ProcessEvent(commit, parameters.data());
+        text->DestroyValue(parameters.data());
+        if (retained.Get() != terminal || !live(widget) || widget->GetWorld() != world)
+            return "stock_lab_terminal_fixture_commit_changed_scope";
+        const auto after = saved->GetPropertyValueInContainer(terminal).ToFString();
+        if (after.Len() <= before || RC::StringViewType{*after}.substr(before).find(STR("DOOR-CTRL")) == RC::StringViewType::npos)
+            return "stock_lab_terminal_fixture_command_unacknowledged";
+        if (auto* close = stock_script(widget, STR("RemoveSelf"), 0, 0)) widget->ProcessEvent(close, nullptr);
+        return "stock_lab_terminal_fixture_command_acknowledged";
+    }
+
     std::string stock_power_fixture_run(const Seat& seat, const ZoneFixtureRequest& request)
     {
         namespace power = silverfish::stock_power_fixture;
@@ -2866,6 +2948,9 @@ namespace
                 if ((request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled()) ||
                     (request->action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled()))
                     result = stock_power_fixture_run(native_scene->seat, *request);
+                else if ((request->action == stock_lab_terminal_submit || request->action == stock_lab_terminal_read) &&
+                         stock_scripted_travel_fixture_enabled())
+                    result = stock_lab_terminal_fixture_run(native_scene->seat, request->action, lease->role);
                 else if (request->action == remote_avatar_read_action && stock_avatar_fixture_enabled())
                     result = stock_avatar_fixture_read(native_scene->seat, request->pawn);
                 else if (request->action == stock_jammer_action && stock_jammer_fixture_enabled())
@@ -3069,6 +3154,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 143 && action <= 145) && stock_mushroom_fixture_enabled();
     action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
     action_enabled |= ((action >= 134 && action <= 136) || (action >= 184 && action <= 186)) &&
+        stock_scripted_travel_fixture_enabled();
+    action_enabled |= (action == stock_lab_terminal_submit || action == stock_lab_terminal_read) &&
         stock_scripted_travel_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || (!pause_fixture_enabled() && (action < 152 || action > 153)) ||

@@ -38,6 +38,7 @@ from ._native_resident_host_detached_save_fixture import (
 
 
 STOCK_ZONE_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"
+LAB_TERMINAL_ACTOR = f"Terminal_BP_C {LAB_E206}.Lab_E206_P:PersistentLevel.Terminal_BP_C_1"
 STOCK_DOOR_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOOR_PROOF"
 STOCK_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_CRATE_PROOF"
 STOCK_OBSERVATORY_CABINET_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_OBSERVATORY_CABINET_PROOF"
@@ -2356,6 +2357,31 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     runtime.write_json(shared / "b-stock-use-proof.json", {
         **guest, "host_food_after": float(value), "host_time_shift": time_shift,
         "verified": True, "checkpoint_unchanged": True,
+    })
+
+
+async def prove_guest_lab_terminal(shared, fixture, identity):
+    result = await fixture.action(240)
+    assert result == b"stock_lab_terminal_fixture_command_acknowledged", result
+    power = await fixture.action(241)
+    assert power == b"stock-lab-terminal-power\t1", power
+    runtime.write_json(shared / "a-stock-lab-terminal-proof.json",
+                       {**identity, "actor": LAB_TERMINAL_ACTOR, "powered": True})
+
+
+async def prove_host_lab_terminal(shared, fixture, host, engine, identity, checkpoint):
+    revision = checkpoint(engine)["revision"]
+    await message(shared / "a-stock-lab-terminal-proof.json",
+                  lambda row: quick_slot_match(identity, row), timeout=17)
+    observed = await wait_for(
+        lambda: host.last_game.get(native_stock_switch.KEY, {}).get(LAB_TERMINAL_ACTOR, {}).get("powered") is True,
+        "the guest terminal command in the host's stock power view", timeout=10)
+    assert observed
+    power = await fixture.action(241)
+    assert power == b"stock-lab-terminal-power\t1", power
+    assert checkpoint(engine)["revision"] == revision
+    runtime.write_json(shared / "b-stock-lab-terminal-proof.json", {
+        **identity, "actor": LAB_TERMINAL_ACTOR, "powered": True, "checkpoint_unchanged": True,
     })
 
 
@@ -6336,6 +6362,11 @@ async def scripted_stock_guest(shared, fixture, client, identity, name, role_fra
             await crates.run_optional(shared, identity, "a", crates.guest(
                 shared, fixture, client, identity, crate=crates.LAB_CABINET, name="lab-cabinet"),
                 name="lab-cabinet", area=LAB_E206)
+        if destination == LAB_E206 and source != destination:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_guest_lab_terminal(shared, fixture, identity),
+                               name="lab-terminal", area=LAB_E206)
         if source == LAB_E206 and destination == CISTERN:
             from ._native_stock_door_live_fixture import run_optional
 
@@ -6520,6 +6551,11 @@ async def scripted_stock_host(shared, fixture, engine, host, identity, guest, ch
             await crates.run_optional(shared, guest, "b", crates.host(
                 shared, fixture, engine, host, guest, character, pawn, checkpoint, crate=crates.LAB_CABINET,
                 name="lab-cabinet"), name="lab-cabinet", area=LAB_E206)
+        if destination == LAB_E206 and source != destination:
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_host_lab_terminal(
+                shared, fixture, host, engine, guest, checkpoint), name="lab-terminal", area=LAB_E206)
         if source == LAB_E206 and destination == CISTERN:
             from ._native_stock_door_live_fixture import run_optional
 
