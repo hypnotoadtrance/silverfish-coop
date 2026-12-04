@@ -7283,6 +7283,7 @@ async def _stock_melee_fixture(fixture, action, argument, tag, columns):
                 waiting = (latest == b"zone_fixture_pause_lease_unavailable"
                            or action == 89 and latest == b"stock_melee_waiting_guest_equipped"
                            or action == 90 and latest.startswith(b"stock_melee_waiting_guest_approach")
+                           or action == 91 and latest == b"stock_melee_waiting_host_stow"
                            or action == 92 and latest.startswith(b"stock_melee_waiting_cleanup_selection\t"))
                 if not waiting:
                     break
@@ -7460,7 +7461,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
                 raise AssertionError(f"Guest could not reach the toolbox with a stock sweep: {attempt!r}")
             predicted = await message(shared / "a-stock-melee-before-relay.json", match, timeout=10)
             assert predicted["report"].startswith(f"{guid}|{target};"), predicted
-            stowed = await _stock_melee_fixture(fixture, 91, f"{owner}|stow", "stock-melee-host-stowed", 8)
+            stowed = await _stock_melee_fixture(fixture, 91, f"{owner}|stow", "stock-melee-host-stowed", 3)
             assert stowed == [guid, target] and not (await readback())[3], stowed
             runtime.write_json(shared / "b-stock-melee-stowed.json", {**identity, "guid": guid})
             operation = await message(shared / "a-stock-melee-contact.json", match, timeout=12)
