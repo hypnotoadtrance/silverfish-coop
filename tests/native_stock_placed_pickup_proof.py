@@ -95,12 +95,17 @@ async def prove_host_streamed_timed(shared, fixture, engine, host, identity, che
     files = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     await _timed_action(fixture, "load")
+    await _timed_action(fixture, "activate")
     source, class_path, visible = await _timed_action(fixture, "observe")
     assert visible == "true", source
-    await _timed_action(fixture, "activate")
     state = host.resident_placed_pickups
-    await wait_for(lambda: state._stock_respawns.get(source) == (class_path, True),
-                   "the host's initial timed pickup availability", timeout=12)
+    try:
+        await wait_for(lambda: state._stock_respawns.get(source) == (class_path, True),
+                       "the host's initial timed pickup availability", timeout=12)
+    except AssertionError as error:
+        error.add_note(repr((source, class_path, state._stock_revision, state._stock_respawns.get(source),
+                             host.last_game.get(native_resident_placed_pickup.RESPAWN_REVISION))))
+        raise
     sample = state._stock_revision
     _write(shared, "b-timed-pickup-in-room", identity, source=source, class_path=class_path)
     await _read(shared, "a-timed-pickup-in-room", identity, timeout=25)
@@ -108,9 +113,9 @@ async def prove_host_streamed_timed(shared, fixture, engine, host, identity, che
     await _timed_action(fixture, "unload")
     await _timed_action(fixture, "unloaded")
     await _timed_action(fixture, "load", control=True)
+    await _timed_action(fixture, "activate", control=True)
     control, control_class, visible = await _timed_action(fixture, "observe", control=True)
     assert control != source and visible == "true", (control, source)
-    await _timed_action(fixture, "activate", control=True)
     await wait_for(lambda: state._stock_revision > sample and state._stock_respawns.get(control) == (control_class, True),
                    "the refreshed census from the separate room", timeout=12)
     assert state._stock_respawns.get(source) == (class_path, True), state._stock_respawns.get(source)
@@ -125,6 +130,7 @@ async def prove_host_streamed_timed(shared, fixture, engine, host, identity, che
 async def prove_guest_streamed_timed(shared, fixture, client, identity):
     files = fingerprint(client.bridge.process.profile)
     await _timed_action(fixture, "load")
+    await _timed_action(fixture, "activate")
     expected = await _read(shared, "b-timed-pickup-in-room", identity, timeout=25)
     baseline = [expected["source"], expected["class_path"], "true"]
     assert await _timed_action(fixture, "observe") == baseline
