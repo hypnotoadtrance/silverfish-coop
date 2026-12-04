@@ -11177,6 +11177,7 @@ namespace silverfish::local_bridge
         {
             if (!native_host_resume::accept_ordinary_load(source, map, listen, pending || !host.empty())) return false;
             avatar_equipment::advance_local_consumable(nullptr);
+            if (avatar_projection.world.Get() == source) clear_resident_avatar_projection();
             native_session_exit_input::clear_host();
             native_zone::clear_resident_host();
             clear_resident_stock_interactions();

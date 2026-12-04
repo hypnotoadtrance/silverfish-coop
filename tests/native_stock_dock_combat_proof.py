@@ -1788,6 +1788,11 @@ async def guest(shared, fixture, client, identity, role_frame):
         record(shared, "a-stock-warehouse-roster-new-visit", returned, verified=True, previous_visit=current["visit"])
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         await verify_standing_guest(shared, fixture, returned, "dock-return")
+    if os.environ.get(RELOAD_FLAG) == "1":
+        entered = await guest_leg(shared, fixture, client, returned, ROUTES[0], role_frame, "repeat-entry")
+        assert entered is not None
+        returned = await guest_leg(shared, fixture, client, entered, ROUTES[1], role_frame, "repeat-return")
+        assert returned is not None
     return returned
 
 
@@ -1833,4 +1838,11 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
                                              ROUTES[1], checkpoint, bound, "return")
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         await prepare_standing_guest(shared, fixture, worker, returned, returned["character"], returned_pawn, "dock-return")
+    if os.environ.get(RELOAD_FLAG) == "1":
+        repeated = await host_leg(shared, fixture, engine, worker, host_identity, returned, returned_pawn,
+                                  ROUTES[0], checkpoint, bound, "repeat-entry")
+        assert repeated is not None
+        entered, entered_pawn = repeated
+        returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, entered, entered_pawn,
+                                                 ROUTES[1], checkpoint, bound, "repeat-return")
     return returned_pawn

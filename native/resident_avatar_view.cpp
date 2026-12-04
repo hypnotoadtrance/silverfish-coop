@@ -686,6 +686,31 @@ void view::clear()
     frame = {};
 }
 
+void view::retire_component(U::UObject* component, U::AActor* pawn)
+{
+    if (!U::IsInGameThreadRaw() || !reflect::live(component) || !reflect::live(pawn) ||
+        reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false ||
+        component->GetOuterPrivate() != pawn || owner(component) != pawn) return;
+    const U::FWeakObjectPtr retained_component{component}, retained_pawn{pawn};
+    visibility(component, false);
+    if (retained_component.Get() != component || retained_pawn.Get() != pawn) return;
+
+    auto* skeletal = reflect::find<U::UClass>(skeletal_component);
+    if (skeletal && component->IsA(skeletal) && reflect::object_field(component, STR("SkinnedAsset")))
+    {
+        // Stop future animation ticks and release through the stock mesh setter
+        // before forcibly removing a presentation component.
+        Call tick{component, STR("/Script/Engine.ActorComponent:SetComponentTickEnabled"), 1};
+        if (!tick.boolean(STR("bEnabled"), false) || !tick.run() ||
+            retained_component.Get() != component || retained_pawn.Get() != pawn ||
+            !set_mesh(component, nullptr, true)) return;
+    }
+    if (retained_component.Get() != component || retained_pawn.Get() != pawn ||
+        reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false) return;
+    Call destroy{component, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1};
+    if (destroy.object(STR("Object"), pawn)) destroy.run();
+}
+
 std::optional<view::Components> view::components(U::UWorld* world, std::int32_t player_id)
 {
     if (!U::IsInGameThreadRaw() || !world || frame.world.Get() != world) return {};

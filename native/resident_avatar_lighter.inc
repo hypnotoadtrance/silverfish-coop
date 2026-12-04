@@ -71,9 +71,9 @@
         if (auto* flame = rig.flame.Get())
         {
             if (reflect::owner(flame) == pawn) reflect::invoke_empty(flame, STR("/Script/Engine.ActorComponent:Deactivate"));
-            destroy(flame, pawn);
+            retire_component(flame, pawn);
         }
-        if (auto* light = rig.light.Get()) destroy(light, pawn);
+        if (auto* light = rig.light.Get()) retire_component(light, pawn);
         rig.flame.Reset();
         rig.light.Reset();
     }

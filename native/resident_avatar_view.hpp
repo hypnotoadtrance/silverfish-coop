@@ -17,6 +17,7 @@ namespace silverfish::resident_avatar_view
     void sync(const session_observation::Snapshot& snapshot, std::string_view session, std::string_view visit,
         std::span<const resident_avatar_appearance::Descriptor> peers);
     void clear();
+    void retire_component(RC::Unreal::UObject* component, RC::Unreal::AActor* pawn);
 
     struct Components
     {

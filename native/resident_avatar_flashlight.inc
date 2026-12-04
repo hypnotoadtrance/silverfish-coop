@@ -164,7 +164,7 @@
 
     void retire_flashlight(U::AActor* pawn, FlashlightView& view)
     {
-        if (auto* spot = view.spot.Get()) destroy(spot, pawn);
+        if (auto* spot = view.spot.Get()) retire_component(spot, pawn);
         view = {};
     }
 
@@ -280,6 +280,6 @@
             place.structure(STR("NewRotation"), rotator_struct, rotation) &&
             place.boolean(STR("bSweep"), false) && place.boolean(STR("bTeleport"), true) && place.run() &&
             reflect::set_visible(mount, true)) return mount;
-        destroy(mount, pawn);
+        retire_component(mount, pawn);
         return nullptr;
     }

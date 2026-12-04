@@ -1,4 +1,5 @@
 #include "resident_avatar_equipment.hpp"
+#include "resident_avatar_view.hpp"
 #include "stock_recoil.hpp"
 #include "content_paths.hpp"
 #include "guest_primary_input.hpp"
@@ -28,6 +29,7 @@ namespace
     namespace U = RC::Unreal;
     namespace reflect = silverfish::weather_reflection;
     namespace equipment = silverfish::resident_avatar_equipment;
+    using silverfish::resident_avatar_view::retire_component;
     namespace appearance = silverfish::resident_avatar_appearance;
     using Vector = std::array<double, 3>;
     using Transform = U::FTransform_As500Plus;
@@ -288,14 +290,6 @@ namespace
         return true;
     }
 
-    void destroy(U::UObject* component, U::AActor* pawn)
-    {
-        if (reflect::owner(component) != pawn || component->GetOuterPrivate() != pawn) return;
-        reflect::set_visible(component, false);
-        Call destroy{component, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1};
-        if (destroy.reference(STR("Object"), pawn)) destroy.run();
-    }
-
     U::UObject* add_component(U::AActor* pawn, U::UObject* parent, U::FName socket,
         const U::TCHAR* type, bool mesh)
     {
@@ -312,7 +306,7 @@ namespace
         auto* component = begin.object_result();
         if (!reflect::live(component) || component->GetClassPrivate() != component_class ||
             component->GetOuterPrivate() != pawn || reflect::owner(component) != pawn) return nullptr;
-        const auto fail = [&]() -> U::UObject* { destroy(component, pawn); return nullptr; };
+        const auto fail = [&]() -> U::UObject* { retire_component(component, pawn); return nullptr; };
         Call mobility{component, STR("/Script/Engine.SceneComponent:SetMobility"), 1};
         if (!mobility.byte(STR("NewMobility"), 2) || !mobility.run()) return fail();
         if (mesh)
@@ -657,9 +651,9 @@ namespace
             extinguish(pawn, view.lighter);
             retire_flashlight(pawn, view.held_light);
             retire_flashlight(pawn, view.offhand_light);
-            if (auto* mount = view.offhand_light_mount.Get()) destroy(mount, pawn);
+            if (auto* mount = view.offhand_light_mount.Get()) retire_component(mount, pawn);
             for (auto& weak : view.components | std::views::reverse)
-                if (auto* component = weak.Get()) destroy(component, pawn);
+                if (auto* component = weak.Get()) retire_component(component, pawn);
         }
         view.components.clear();
         view.mesh_fields.clear();
@@ -811,7 +805,7 @@ namespace
                 view.components.pop_back();
                 if (!component) continue;
                 if (auto found = std::ranges::find(mounted, component); found != mounted.end()) *found = nullptr;
-                destroy(component, pawn);
+                retire_component(component, pawn);
             }
             view.mesh_fields.resize(field_count);
         }
@@ -849,7 +843,7 @@ namespace
         if (!state.offhand)
         {
             retire_flashlight(pawn, view.offhand_light);
-            if (offhand) destroy(offhand, pawn);
+            if (offhand) retire_component(offhand, pawn);
             view.offhand_light_mount.Reset();
             return;
         }

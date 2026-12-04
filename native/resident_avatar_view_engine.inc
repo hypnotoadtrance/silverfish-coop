@@ -160,13 +160,8 @@
     void destroy(U::FWeakObjectPtr& reference, U::AActor* pawn)
     {
         auto* value = reference.Get();
-        reference = U::FWeakObjectPtr{};
-        if (!reflect::live(value) || !reflect::live(pawn) ||
-            reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false ||
-            value->GetOuterPrivate() != pawn || owner(value) != pawn) return;
-        visibility(value, false);
-        Call call{value, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1};
-        if (call.object(STR("Object"), pawn)) call.run();
+        reference.Reset();
+        view::retire_component(value, pawn);
     }
 
     bool has_socket(U::UObject* parent, U::FName name)

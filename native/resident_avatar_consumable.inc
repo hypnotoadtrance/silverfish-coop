@@ -130,7 +130,7 @@
         auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
         if (reflect::live(pawn))
         {
-            if (auto* prop = use.prop.Get()) destroy(prop, pawn);
+            if (auto* prop = use.prop.Get()) retire_component(prop, pawn);
             for (auto& weak : use.hidden)
                 if (auto* piece = weak.Get(); reflect::owner(piece) == pawn)
                     reflect::set_visible(piece, true);
