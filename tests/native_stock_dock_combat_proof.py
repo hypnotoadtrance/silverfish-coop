@@ -17,7 +17,7 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
-from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT, FORTY_MM_THERMO
+from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT, FORTY_MM_FLARE, FORTY_MM_THERMO
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -40,8 +40,10 @@ UNLISTED_FIREARMS = {
     "stock-338-pistol": "/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C",
 }
 ALTERNATE_LAUNCHER_AMMO = {"grenade-launcher-buckshot": FORTY_MM_BUCKSHOT,
-                           "grenade-launcher-thermo": FORTY_MM_THERMO}
-SCRIPTED_BLASTS = {"grenade-launcher": "projectilefrag", "grenade-launcher-thermo": "projectilethermo"}
+                           "grenade-launcher-thermo": FORTY_MM_THERMO,
+                           "grenade-launcher-flare": FORTY_MM_FLARE}
+SCRIPTED_BLASTS = {"grenade-launcher": "projectilefrag", "grenade-launcher-thermo": "projectilethermo",
+                   "grenade-launcher-flare": "projectileflare"}
 RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", *ALTERNATE_LAUNCHER_AMMO,
                    *UNLISTED_FIREARMS)
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
@@ -1346,11 +1348,12 @@ async def guest_reload_family(shared, fixture, client, identity, family):
             captured = {}
 
             async def hold_detonation(report, *args, **kwargs):
-                if report.get("action") == native_resident_combat.CONTACT and not captured:
+                if report.get("action") == native_resident_combat.CONTACT:
                     _, _, sequence, body = report["target"].split("@", 3)
                     if body.split("|")[1:3] == [guid, "!blast"]:
-                        captured.update(body=body, sequence=int(sequence))
-                        impact_received.set()
+                        if not captured:
+                            captured.update(body=body, sequence=int(sequence))
+                            impact_received.set()
                         await release_impact.wait()
                 return await request(report, *args, **kwargs)
 
@@ -1460,7 +1463,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                             return impact
                     return None
 
-                receipt = await wait_for(settled_detonation, "stock HE impact receipt", timeout=8)
+                receipt = await wait_for(settled_detonation, f"{family} stock impact receipt", timeout=8)
                 payload = native_resident_combat.parse_body(native_resident_combat.CONTACT,
                     receipt["contact"], receipt["sequence"])
 
@@ -1470,7 +1473,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                                  if row[1] == payload[4] and origins.get(row[0]) == pawn
                                  and math.dist(row[2], payload[5]) < .005), None)
 
-                cue = await wait_for(stock_cue, "host stock HE impact cue", timeout=4)
+                cue = await wait_for(stock_cue, f"{family} stock impact cue", timeout=4)
                 after_targets = await read_blast_targets()
                 assert after_targets["health"] < before_health and after_targets["credited"], (ready_targets, after_targets)
                 assert after_targets["speed"] >= 10 or after_targets["displacement"] >= 10, after_targets

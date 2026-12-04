@@ -12,6 +12,8 @@ namespace silverfish::stock_explosion_cue
     inline constexpr auto frag = STR("/Game/Assets/PFX/FX_Blast_FragGrenade_Converted.FX_Blast_FragGrenade_Converted");
     inline constexpr auto grenade = STR("/Game/Assets/Sounds/MetaSounds/MS_Grenade01.MS_Grenade01");
     inline constexpr auto pop = STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Pop.MS_Blast_Pop");
+    inline constexpr auto launcher = STR("/Game/Assets/Sounds/MetaSounds/MS_GrenadeLauncher.MS_GrenadeLauncher");
+    inline constexpr auto flash = STR("/Game/Assets/PFX/FX_Blast_FlashBang.FX_Blast_FlashBang");
     inline constexpr auto observer_absorb = STR("/Game/Assets/Sounds/CUEs/Blast_Cues/ObserverAbsorb_Cue.ObserverAbsorb_Cue");
     inline constexpr auto attenuation = STR("/Game/Assets/Sounds/SoundClasses/Blast_Attenuation.Blast_Attenuation");
     inline constexpr auto meta_sound = STR("/Script/MetasoundEngine.MetaSoundSource");
@@ -59,7 +61,7 @@ namespace silverfish::stock_explosion_cue
         Media{"fueldrum", frag, grenade},
         Media{"canister", frag, pop},
         Media{"pipebomb", frag, grenade},
-        Media{"flashbang", STR("/Game/Assets/PFX/FX_Blast_FlashBang.FX_Blast_FlashBang"), pop},
+        Media{"flashbang", flash, pop},
         Media{"fixedtank", frag, grenade},
         Media{"powerbox", STR("/Game/Assets/PFX/FX_Blast_PulseGrenade_Converted.FX_Blast_PulseGrenade_Converted"),
             STR("/Game/Assets/Sounds/MetaSounds/MS_ElectricBlast.MS_ElectricBlast")},
@@ -79,13 +81,13 @@ namespace silverfish::stock_explosion_cue
     // projectile classes and mounted content can use the same assets.
     inline constexpr std::array projectile_profiles{
         Media{"projectilefrag", frag, grenade},
-        Media{"projectilelightning", STR("/Game/Assets/PFX/FX_Blast_FlashBang.FX_Blast_FlashBang"),
+        Media{"projectilelightning", flash,
             STR("/Game/Assets/Sounds/MetaSounds/MS_LightningStrike.MS_LightningStrike")},
         Media{"projectilethermo", fireball, STR("/Game/Assets/Sounds/MetaSounds/MS_Thermoberic.MS_Thermoberic")},
         Media{"projectilefireball", fireball, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Molotov.MS_Blast_Molotov")},
         Media{"projectileartillery", frag, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_HENade.MS_Blast_HENade")},
-        Media{"projectilecluster", STR("/Game/Assets/PFX/NI_WaterSplash_Flat.NI_WaterSplash_Flat"),
-            STR("/Game/Assets/Sounds/MetaSounds/MS_GrenadeLauncher.MS_GrenadeLauncher")},
+        Media{"projectilecluster", STR("/Game/Assets/PFX/NI_WaterSplash_Flat.NI_WaterSplash_Flat"), launcher},
+        Media{"projectileflare", flash, launcher},
         Media{"projectilefragrocket", STR("/Game/Assets/PFX/FX_Blast_FragRocket.FX_Blast_FragRocket"), pop},
         Media{"projectileplasma", plasma_impact,
             STR("/Game/Assets/Sounds/CUEs/Blast_Cues/PlasmaImpact_Cue.PlasmaImpact_Cue"), attenuation, sound_cue},

@@ -2827,11 +2827,11 @@ namespace silverfish::native_guest_primary_input
             return {false, "native_resident_shot_fixture_loaded_item_required", before};
         auto* projectile_type = native_guest_item::stock_resident_projectile(receiver, expected_births, direct_contact);
         if (!projectile_type) return {false, "native_resident_shot_fixture_loaded_item_required", before};
+        const auto projectile_name = projectile_type->GetFName();
         const bool aim_for_detonation = !target && env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") &&
-            (projectile_type->GetPathName() == STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
-                "Projectile_40mmGrenade_01.Projectile_40mmGrenade_01_C") ||
-             projectile_type->GetPathName() == STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
-                "Projectile_40mm_Thermo.Projectile_40mm_Thermo_C"));
+            (projectile_name == U::FName{STR("Projectile_40mmGrenade_01_C")} ||
+             projectile_name == U::FName{STR("Projectile_40mm_Thermo_C")} ||
+             projectile_name == U::FName{STR("Projectile_40mm_Flare_C")});
 
         auto* action = find<U::UObject>(action_path);
         auto* action_type = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));

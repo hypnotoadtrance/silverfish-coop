@@ -412,7 +412,8 @@ namespace
     {
         namespace profiles = silverfish::guest_weapon_profiles;
         const profiles::StockAmmo* alternate = kind == "grenade-launcher-buckshot" ? &profiles::forty_mm_buckshot :
-            kind == "grenade-launcher-thermo" ? &profiles::forty_mm_thermo : nullptr;
+            kind == "grenade-launcher-thermo" ? &profiles::forty_mm_thermo :
+            kind == "grenade-launcher-flare" ? &profiles::forty_mm_flare : nullptr;
         const auto* unlisted = kind == "stock-pdw900" ? STR("/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C") :
             kind == "stock-338-pistol" ? STR("/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C") : nullptr;
         if (alternate) kind = "grenade-launcher";
@@ -958,8 +959,8 @@ namespace
                 std::array{0., 1.}, std::array{0., -1.}};
             for (const auto& direction : directions)
             {
-                const auto wx = point[0] + 190 * direction[0], wy = point[1] + 190 * direction[1];
-                const auto px = point[0] - 130 * direction[0], py = point[1] - 130 * direction[1];
+                const auto wx = point[0] + 115 * direction[0], wy = point[1] + 115 * direction[1];
+                const auto px = point[0] - 105 * direction[0], py = point[1] - 105 * direction[1];
                 const auto worker_ground = floor.ground(local, guest, nullptr, wx, wy, point[2] + 140, point[2] - 180);
                 const auto prop_ground = floor.ground(local, guest, nullptr, px, py, point[2] + 100, point[2] - 120);
                 if (!worker_ground || !prop_ground || std::abs(*worker_ground - point[2]) > 50 ||

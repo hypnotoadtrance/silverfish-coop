@@ -46,7 +46,7 @@ OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue
 PROJECTILE_CUES = dict.fromkeys((
     "projectilefrag", "projectilelightning", "projectilethermo",
     "projectilecluster", "projectilefragrocket", "projectileplasma", "projectilepayload",
-    "projectilefireball", "projectileartillery",
+    "projectilefireball", "projectileartillery", "projectileflare",
 ), 500100) | dict.fromkeys((
     "projectilefraground", "projectileairburst", "projectilefragshell", "projectilepulseround",
 ), 8100)

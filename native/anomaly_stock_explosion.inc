@@ -191,8 +191,8 @@
     std::optional<StockExplosion> read_projectile_blast(U::AActor* explosion)
     {
 
-        // The stock payload supplies its projectile as the single ignored
-        // actor. Its impact can be offset from the projectile's current root.
+        // Match the actor's authored cue. Its impact can be offset from the
+        // projectile's current root, including on directly scripted rounds.
         auto* particle = object(explosion, STR("PFX"));
         auto* sound = object(explosion, STR("SFX"));
         auto* attenuation = object(explosion, STR("Attenuation Settings"));
