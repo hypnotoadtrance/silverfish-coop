@@ -41,6 +41,7 @@ FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
 ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
+EXTINGUISHED_ACID = "extinguished_acid_on_rejoin"
 COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
@@ -174,11 +175,11 @@ async def verify_guest_arrival_on_guest(shared, client, identity, *, case="first
 
 
 async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identity, character, record, bound,
-                                       *, gas_ready_at=None, active_effects=False):
+                                       *, gas_ready_at=None, active_effects=False, acid=False):
     from ._native_stock_door_live_fixture import run_optional
     from ._native_stock_dock_combat_proof_fixture import (
         clear_active_launcher_effects, clear_spent_launcher_gas, observe_active_launcher_effects,
-        read_launcher_payload, stage_active_launcher_effects, wait_gas_phase,
+        read_launcher_payload, stage_active_launcher_effects, stage_extinguished_acid, wait_gas_phase,
     )
 
     previous = await message(shared / "a-saved-guest-before-quit.json", lambda row: (
@@ -188,6 +189,10 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
     attempt = {**identity, "map": OBSERVATORY, "visit": host.zone_epoch, "character": character, "pawn": pawn}
     def matches(row):
         return all(row.get(key) == attempt[key] for key in ("session", "visit", "map", "character"))
+
+    acid_fixture = StockZoneFixture(host, pause_exit, "host") if acid else None
+    async def clear_acid():
+        assert await acid_fixture.action(194, "acid-clear") == b"stock-acid-cleared"
 
     try:
         if active_effects:
@@ -208,6 +213,9 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
             # A fresh local fuse must differ from the host's by more than the fade duration.
             elapsed = time.monotonic() - attempt["launcher_effects_started_at"]
             await asyncio.sleep(max(0., 8. - elapsed))
+        if acid:
+            acid_revision = checkpoint(engine)["revision"]
+            attempt[EXTINGUISHED_ACID] = await stage_extinguished_acid(acid_fixture, host)
         runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
         await message(shared / "a-saved-guest-joined.json", matches, timeout=52)
         returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
@@ -228,7 +236,24 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
             await run_optional(shared, attempt, "b", observe_active_launcher_effects(
                 shared, StockZoneFixture(host, pause_exit, "host"), attempt, host=True),
                 name="active-launcher-effects", area=OBSERVATORY, timeout=232)
+        if acid:
+            async def verify_acid_return():
+                observed = await message(shared / "a-stock-acid-rejoin-residue.json", matches, timeout=18)
+                stage = attempt[EXTINGUISHED_ACID]
+                assert observed["verified"] and observed["name"] == stage["name"], observed
+                assert checkpoint(engine)["revision"] == acid_revision
+                assert bound() == returning and host.control.generation == attempt["session"]
+                await clear_acid()
+                await wait_for(lambda: not any(row.startswith(stage["name"] + ":")
+                               for row in host.last_game.get("native_acid_pools", ())), "the host pool retirement")
+                runtime.write_json(shared / "b-stock-acid-rejoin-retired.json", {**attempt, "verified": True})
+                await message(shared / "a-stock-acid-rejoin-retired.json", matches, timeout=16)
+
+            await run_optional(shared, attempt, "b", verify_acid_return(),
+                               name="extinguished-acid-rejoin", area=OBSERVATORY, timeout=45)
     finally:
+        if acid:
+            await clear_acid()
         if attempt.get(ACTIVE_LAUNCHER_EFFECTS):
             await clear_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
         if gas_ready_at is not None:
@@ -424,6 +449,7 @@ async def observe_host(work, engine, host, pause_exit):
         committed = await observe_saved_arrival_on_host(
             shared, engine, host, pause_exit, evidence, character, record, bound, gas_ready_at=gas_ready_at,
             active_effects=options.get(ACTIVE_LAUNCHER_EFFECTS) is True,
+            acid=options.get(EXTINGUISHED_ACID) is True,
         )
     if options.get(UNREACHABLE_HOST) is True:
         before = checkpoint(engine)
@@ -493,7 +519,9 @@ async def observe_guest(client, pause_exit):
         return
     if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
         from ._native_stock_door_live_fixture import run_optional
-        from ._native_stock_dock_combat_proof_fixture import observe_active_launcher_effects, verify_spent_launcher_gas
+        from ._native_stock_dock_combat_proof_fixture import (
+            observe_active_launcher_effects, observe_rejoined_acid, verify_spent_launcher_gas,
+        )
 
         identity["map"] = OBSERVATORY
         runtime.write_json(shared / "a-saved-guest-joined.json", identity)
@@ -513,6 +541,10 @@ async def observe_guest(client, pause_exit):
             await run_optional(shared, identity, "a", observe_active_launcher_effects(
                 shared, StockZoneFixture(client, pause_exit, "guest"), identity),
                 name="active-launcher-effects", area=OBSERVATORY, timeout=232)
+        if stage := ready.get(EXTINGUISHED_ACID):
+            await run_optional(shared, identity, "a", observe_rejoined_acid(
+                shared, StockZoneFixture(client, pause_exit, "guest"), identity, stage),
+                name="extinguished-acid-rejoin", area=OBSERVATORY, timeout=45)
         current = lambda: fingerprint(engine.profile)
         departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest",
                                                  retire_offer=options.get(PAUSE_OFFER_RECOVERY) is True)

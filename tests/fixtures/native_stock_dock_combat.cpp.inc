@@ -30,7 +30,8 @@ namespace
 
     bool stock_dock_combat_fixture_enabled()
     {
-        return zone_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF");
+        return zone_fixture_enabled() && (enabled(L"SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") ||
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ACID_REJOIN_PROOF"));
     }
 
     bool dock_reconciliation_fixture_enabled()
@@ -1409,6 +1410,82 @@ namespace
         return "dock_throwable_blast_no_floor";
     }
 
+
+    U::FWeakObjectPtr stock_acid_rejoin_pool;
+
+    std::string stock_acid_rejoin_fixture(U::UWorld* world, U::AActor* pawn, bool host,
+                                         std::string_view verb, std::string_view argument)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        constexpr auto path = STR("/Game/Classes/Anomalies/AcidPool_BP.AcidPool_BP_C");
+        constexpr auto asset = STR("/Game/Classes/Anomalies/AcidPool_BP.AcidPool_BP");
+        if (verb == "acid-stage" && host)
+        {
+            if (stock_acid_rejoin_pool.Get()) return "acid_fixture_pool_already_staged";
+            auto* type = load_fixture_item_class(path, asset);
+            auto* fizzle = type ? type->GetFunctionByNameInChain(U::FName{STR("FizzleOut"), U::FNAME_Find}) : nullptr;
+            CrateFixtureFloor ground;
+            if (!type || !fizzle || fizzle->GetOuterPrivate() != type ||
+                fizzle->GetNumParms() || fizzle->GetParmsSize() || fizzle->GetReturnProperty() ||
+                fizzle->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !ground.qualified())
+                return "acid_fixture_stage_unavailable";
+            const auto origin = pawn->K2_GetActorLocation();
+            for (unsigned direction = 0; direction < 8; ++direction)
+            {
+                const double angle = direction * std::numbers::pi / 4.;
+                const double x = origin.X() + 680. * std::cos(angle), y = origin.Y() + 680. * std::sin(angle);
+                const auto floor = ground.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 50., origin.Z() - 360.);
+                if (!floor) continue;
+                auto* actor = stock_weather_spawn(world, pawn, type, U::FVector{x, y, *floor + 4.}, 3,
+                    [](U::AActor* pending) { pending->SetFlags(U::RF_Transient); return true; });
+                if (!actor) continue;
+                stock_acid_rejoin_pool = actor;
+                actor->ProcessEvent(fizzle, nullptr);
+                if (stock_acid_rejoin_pool.Get() != actor) return "acid_fixture_stock_pool_destroyed";
+                const auto point = actor->K2_GetActorLocation();
+                return std::format("stock-acid-staged\tspawned_{}\t{:.3f},{:.3f},{:.3f}",
+                    RC::to_utf8_string(actor->GetFName().ToString()), point.X(), point.Y(), point.Z());
+            }
+            return "acid_fixture_no_floor";
+        }
+        if (verb == "acid-clear" && host)
+        {
+            auto* actor = U::Cast<U::AActor>(stock_acid_rejoin_pool.Get());
+            if (live(actor) && actor->GetWorld() == world && exact(actor, path)) actor->K2_DestroyActor();
+            stock_acid_rejoin_pool.Reset();
+            return "stock-acid-cleared";
+        }
+        if (verb != "acid-read") return "acid_fixture_invalid_verb";
+        const auto point = melee_player_point(argument);
+        auto* type = find<U::UClass>(path);
+        if (!point) return "acid_fixture_invalid_position";
+        if (!type) return "stock-acid-pool-absent";
+        std::vector<U::AActor*> actors;
+        U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
+        U::AActor* matched{};
+        for (auto* actor : actors)
+        {
+            if (!live(actor) || actor->GetClassPrivate() != type || actor->GetWorld() != world ||
+                bool_field(actor, STR("bActorIsBeingDestroyed"), true) ||
+                actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+            const auto location = actor->K2_GetActorLocation();
+            if (std::hypot(location.X() - (*point)[0], location.Y() - (*point)[1], location.Z() - (*point)[2]) > 1.)
+                continue;
+            if (matched) return "acid_fixture_duplicate_pool";
+            matched = actor;
+        }
+        if (!matched) return "stock-acid-pool-absent";
+        if (host && matched != stock_acid_rejoin_pool.Get()) return "acid_fixture_wrong_host_pool";
+        auto* dot = object_field(matched, STR("DotVolume"));
+        const auto active = melee_calls::flag(dot, STR("DotActive"));
+        const auto extinguished = melee_calls::flag(matched, STR("FizzledOut"));
+        const auto hidden = melee_calls::flag(matched, STR("bHidden"));
+        const auto sizzle = reflection::read_bool(object_field(matched, STR("Sizzle_SFX")), STR("/Script/Engine.AudioComponent:IsPlaying"));
+        if (!active || !extinguished || !hidden || !sizzle) return "acid_fixture_pool_schema_unavailable";
+        return std::format("stock-acid-pool\t{}\t{}\t{}\t{}\t{}", *extinguished, *active, *hidden,
+            matched->GetActorEnableCollision(), *sizzle);
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1424,11 +1501,15 @@ namespace
         const bool payload = request.action == 194 && verb.starts_with("payload-");
         const bool saved_guest_payload = payload && (argument == "gas" || argument == "flare") &&
             map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
-        if (!stock_dock_combat_fixture_enabled() || !world || (map != dock_combat_map && !saved_guest_payload) ||
+        const bool acid_rejoin = request.action == 194 && verb.starts_with("acid-") &&
+            enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ACID_REJOIN_PROOF") &&
+            map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+        if (!stock_dock_combat_fixture_enabled() || !world || (map != dock_combat_map && !saved_guest_payload && !acid_rejoin) ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
             object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
             return "dock_fixture_wrong_seat";
+        if (acid_rejoin) return stock_acid_rejoin_fixture(world, pawn, host, verb, argument);
         if (request.action == 194 && (verb == "wallet-debt-read" || verb == "wallet-debt-edit"))
         {
             namespace wallet = silverfish::resident_wallet;

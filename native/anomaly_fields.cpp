@@ -2581,10 +2581,25 @@ namespace silverfish::native_anomaly_fields
             U::AActor* actor{};
             if (entry == view.spawned.end())
             {
-                if (desired.phase == 'e') continue;
                 actor = spawn_resident_acid(world, *desired.pose);
                 if (!actor) return false;
+                const U::FWeakObjectPtr spawned{actor};
+                const bool advanced = advance_acid(actor, world, desired.phase);
+                if (!acid_actor(spawned, world)) return false;
+                if (!advanced)
+                {
+                    actor->K2_DestroyActor();
+                    return false;
+                }
+                // A late guest can first see the harmless residue, after the
+                // host has already played the pool's active presentation.
+                if (desired.phase == 'e')
+                {
+                    quiet_acid(actor);
+                    if (!acid_actor(spawned, world)) return false;
+                }
                 view.spawned.push_back({desired.id, actor, desired.pose});
+                continue;
             }
             else
             {

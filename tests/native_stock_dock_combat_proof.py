@@ -1458,6 +1458,50 @@ async def bottle_impact(shared, fixture, identity, kind, *, host=False):
            pools=final[3], rendered=rendered)
 
 
+
+async def acid_pool_rejoin_state(fixture, point):
+    raw = await fixture_reply(fixture, 194, f"acid-read|{point}")
+    if raw == b"stock-acid-pool-absent":
+        return None
+    tag, *flags = raw.split(b"\t")
+    assert tag == b"stock-acid-pool" and len(flags) == 5 and set(flags) <= {b"true", b"false"}, raw
+    return dict(zip(("extinguished", "damage_active", "hidden", "collision", "sizzle"),
+                    (flag == b"true" for flag in flags), strict=True))
+
+
+async def stage_extinguished_acid(fixture, host):
+    assert host.last_game["remote_clients"] == 0
+    raw = await fixture_reply(fixture, 194, "acid-stage")
+    tag, *fields = raw.decode("ascii").split("\t")
+    assert tag == "stock-acid-staged" and len(fields) == 2, raw
+    name, point = fields
+    assert name.startswith("spawned_AcidPool_BP_C"), raw
+
+    def extinguished():
+        return next((row for row in host.last_game.get(native_anomaly_effects.ACID_POOLS, ())
+                     if row.startswith(f"{name}:e:")), None)
+
+    roster = await wait_for(extinguished, "an extinguished stock pool while the guest is at title", timeout=12)
+    state = await acid_pool_rejoin_state(fixture, point)
+    assert state and state["extinguished"] and not state["hidden"] and not state["damage_active"], state
+    return {"name": name, "point": point, "roster": roster, "host_state": state}
+
+
+async def observe_rejoined_acid(shared, fixture, identity, stage):
+    expected = {"extinguished": True, "damage_active": False, "hidden": False,
+                "collision": False, "sizzle": False}
+    async with asyncio.timeout(12):
+        while (state := await acid_pool_rejoin_state(fixture, stage["point"])) is None:
+            await asyncio.sleep(.12)
+    assert state == expected, state
+    record(shared, "a-stock-acid-rejoin-residue", identity, verified=True, state=state, **stage)
+    await witness(shared, "b-stock-acid-rejoin-retired", identity, timeout=12)
+    async with asyncio.timeout(12):
+        while await acid_pool_rejoin_state(fixture, stage["point"]) is not None:
+            await asyncio.sleep(.12)
+    record(shared, "a-stock-acid-rejoin-retired", identity, verified=True)
+
+
 def reload_family(family):
     if ammo := ALTERNATE_LAUNCHER_AMMO.get(family):
         weapon = reload_family("grenade-launcher")
