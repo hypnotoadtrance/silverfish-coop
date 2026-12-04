@@ -2316,6 +2316,13 @@ namespace
             else ++prop_movement.passed;
             return;
         }
+        static const Unreal::FName movement_notify{STR("OnRep_ReplicatedMovement")};
+        if (function && function->GetFName() == movement_notify && !iteration.OriginalFunctionCallPrevented() &&
+            silverfish::native_stock_prop_motion::defer_guest_impact_sleep(pawn, function))
+        {
+            iteration.PreventOriginalFunctionCall();
+            return;
+        }
         if (!exact_dispatch(pawn, function))
         {
             route_interaction(iteration, pawn, function, parameters);

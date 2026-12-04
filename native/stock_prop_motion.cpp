@@ -98,7 +98,6 @@ namespace
         U::FWeakObjectPtr actor;
         std::optional<RigidPose> latest;
         Clock::time_point next_check{};
-        Clock::time_point impact_until{};
         unsigned retries{};
         bool clear_motion{};
     };
@@ -111,7 +110,15 @@ namespace
             U::FWeakObjectPtr actor, body;
             RigidPoint position, force;
         };
+        struct ImpactSleep
+        {
+            U::FWeakObjectPtr actor, body;
+            RigidPose pose;
+            Clock::time_point until;
+            bool deferred{};
+        };
         std::vector<Impact> impacts;
+        std::vector<ImpactSleep> impact_sleeps;
         std::deque<std::shared_ptr<GuestPlacedProp>> bodies;
         // The round-robin queue owns entries. The index only routes notifications.
         std::unordered_map<U::UObject*, std::weak_ptr<GuestPlacedProp>> by_actor;
@@ -126,6 +133,8 @@ namespace
     U::FWeakObjectPtr pending_host_grip;
     unsigned latest_guest_grip{};
     constexpr std::size_t guest_placed_per_observation = 8;
+    constexpr auto guest_impact_window = std::chrono::milliseconds{250};
+    constexpr auto movement_notify = STR("/Script/Engine.Actor:OnRep_ReplicatedMovement");
     struct GuestRestWork
     {
         std::array<std::shared_ptr<GuestPlacedProp>, guest_placed_per_observation> bodies;
@@ -703,18 +712,53 @@ namespace silverfish::native_stock_prop_motion
         if (!live(world) || guest_placed.viewer.Get() != viewer || !live(viewer) || !root ||
             prop_root(actor, world, false) != root || !unheld_replica(viewer, actor, root) ||
             guest_placed.impacts.size() >= guest_placed_per_observation) return;
-        // Give this body's local impact time before applying an older sleeping
-        // snapshot. Other bodies still receive their normal corrections.
-        const auto found = guest_placed.by_actor.find(actor);
-        const auto entry = found == guest_placed.by_actor.end() ? nullptr : found->second.lock();
-        if (entry && entry->actor.Get() == actor)
-            entry->impact_until = Clock::now() + std::chrono::milliseconds{250};
+        // Hold only the specific sleeping pose that predates the strike. A new
+        // host pose can immediately take over, even while the hit is in flight.
+        if (const auto pose = read_replicated_pose(actor, true))
+        {
+            auto& sleepers = guest_placed.impact_sleeps;
+            const auto previous = std::ranges::find_if(sleepers, [actor](const auto& entry) {
+                return entry.actor.Get() == actor;
+            });
+            if (previous == sleepers.end())
+            {
+                if (sleepers.size() < guest_placed_per_observation)
+                    sleepers.push_back({actor, root, *pose, Clock::now() + guest_impact_window});
+            }
+            else if (previous->body.Get() == root && previous->pose == *pose)
+                previous->until = Clock::now() + guest_impact_window;
+        }
         guest_placed.impacts.push_back({actor, root, position, force});
     }
 
     bool guest_impacts_pending()
     {
         return !guest_placed.impacts.empty();
+    }
+
+    bool defer_guest_impact_sleep(U::UObject* actor, U::UFunction* notify)
+    {
+        auto& sleepers = guest_placed.impact_sleeps;
+        const auto entry = std::ranges::find_if(sleepers, [actor](const auto& current) {
+            return current.actor.Get() == actor;
+        });
+        if (entry == sleepers.end() || !live(actor) || notify != find<U::UFunction>(movement_notify)) return false;
+        auto* world = static_cast<U::UWorld*>(guest_placed.index.world.Get());
+        auto* viewer = guest_placed.viewer.Get();
+        auto* root = entry->body.Get();
+        auto* driver = guest_placed.index.driver.Get();
+        auto* server = guest_placed.server.Get();
+        if (Clock::now() < entry->until && live(world) && live(viewer) && root &&
+            driver && server && object_field(world, STR("NetDriver")) == driver &&
+            object_field(driver, STR("ServerConnection")) == server &&
+            prop_root(actor, world, false) == root && unheld_replica(viewer, actor, root) &&
+            read_replicated_pose(actor, true) == entry->pose)
+        {
+            entry->deferred = true;
+            return true;
+        }
+        sleepers.erase(entry);
+        return false;
     }
 
     void observe_ordinary_guest(const session::Snapshot& snapshot, std::string_view visit)
@@ -826,7 +870,8 @@ namespace silverfish::native_stock_prop_motion
 
     bool guest_rests_pending()
     {
-        return guest_rest_work.count != 0 || guest_impacts_pending() || guest_grip_check_due(Clock::now());
+        return guest_rest_work.count != 0 || guest_impacts_pending() || !guest_placed.impact_sleeps.empty() ||
+            guest_grip_check_due(Clock::now());
     }
 
     void settle_guest_after_physics(U::UWorld* world)
@@ -847,6 +892,22 @@ namespace silverfish::native_stock_prop_motion
         const auto cutoff = Clock::now() + guest_placed_budget;
         const auto now = Clock::now();
         if (guest_grip_check_due(now)) steady_guest_host_grip(world, viewer, now);
+        auto& sleepers = guest_placed.impact_sleeps;
+        std::array<GuestPlacedProps::ImpactSleep, guest_placed_per_observation> expired;
+        std::size_t expired_count = 0;
+        std::erase_if(sleepers, [&](const auto& entry) {
+            if (!entry.actor.Get() || !entry.body.Get()) return true;
+            if (now < entry.until) return false;
+            if (entry.deferred) expired[expired_count++] = entry;
+            return true;
+        });
+        for (const auto& entry : std::span{expired.data(), expired_count})
+        {
+            auto* actor = entry.actor.Get();
+            auto* body = entry.body.Get();
+            if (body && prop_root(actor, world, false) == body && unheld_replica(viewer, actor, body) &&
+                read_replicated_pose(actor, true) == entry.pose) engine::invoke_empty(actor, movement_notify);
+        }
         for (const auto& impact : impacts)
         {
             auto* actor = impact.actor.Get();
@@ -867,9 +928,12 @@ namespace silverfish::native_stock_prop_motion
         {
             auto& entry = *work.bodies[i];
             auto* actor = entry.actor.Get();
-            if (Clock::now() < entry.impact_until)
+            const auto prediction = std::ranges::find_if(sleepers, [actor](const auto& candidate) {
+                return candidate.actor.Get() == actor;
+            });
+            if (prediction != sleepers.end() && entry.latest == prediction->pose)
             {
-                entry.next_check = entry.impact_until;
+                entry.next_check = prediction->until;
                 continue;
             }
             const auto result = settle_placed_replica(world, viewer, actor, entry.clear_motion);

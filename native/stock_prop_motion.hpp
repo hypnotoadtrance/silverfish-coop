@@ -4,7 +4,7 @@
 #include <optional>
 #include <string_view>
 
-namespace RC::Unreal { class AActor; class FName; class UObject; class UWorld; struct FWeakObjectPtr; }
+namespace RC::Unreal { class AActor; class FName; class UFunction; class UObject; class UWorld; struct FWeakObjectPtr; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
@@ -65,6 +65,7 @@ namespace silverfish::native_stock_prop_motion
     void predict_guest_prop_impact(RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor, RC::Unreal::UObject* root,
                                    const Point& position, const Point& force);
     bool guest_impacts_pending();
+    bool defer_guest_impact_sleep(RC::Unreal::UObject* actor, RC::Unreal::UFunction* notify);
     void observe_ordinary_guest(const session_observation::Snapshot& snapshot, std::string_view visit);
     void note_guest_host_grip_marker(RC::Unreal::UObject* marker);
     void note_guest_prop_movement(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer, RC::Unreal::UObject* actor);
