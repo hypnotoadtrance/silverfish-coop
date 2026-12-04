@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -550,6 +550,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         await title.cancel_title_route(stale)
         self.assertIsNone(guest.transport.lobby)
 
+        guest.transport.queue_invite(LOBBY)
+        with patch.object(steam_session, "time", wraps=time) as clock:
+            clock.monotonic.return_value = time.monotonic() + steam_session._TITLE_OFFER_LIFETIME
+            self.assertFalse(title.poll_invite())
+
         guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
         await self.ready(title.poll_invite)
         route = await title.take_invite()
@@ -559,7 +564,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         async with guest.playing(route.host, route.port, role="guest"):
             await title.cancel_title_route(route)
             self.assertEqual(guest.fingerprint_for(route.host, route.port), fingerprint)
-            guest.transport.pending_invites.put_nowait(LOBBY)
+            guest.transport.queue_invite(LOBBY + 1)
+            self.assertFalse(guest.transport.pending_invites.empty())
         self.assertFalse(title.poll_invite())
         self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
@@ -925,9 +931,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                                                  verified_fingerprint=route.fingerprint, require_trust=True)
             return route, connection
 
-        async with public_host(LOBBY) as (server, store, generation):
-            route, connection = await enroll(LOBBY)
-            async with guest.playing(route.host, route.port, role="guest"):
+        async with AsyncExitStack() as guest_scope:
+            async with public_host(LOBBY) as (server, store, generation):
+                route, connection = await enroll(LOBBY)
+                await guest_scope.enter_async_context(guest.playing(route.host, route.port, role="guest"))
                 created = await service._character_catalog(connection.session(), "Public Scout", "d" * 32)
                 self.assertTrue(created["ok"], created)
                 character = created["character"]
@@ -946,24 +953,38 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await transport.close()
 
-        reopened = LOBBY + 1
-        async with public_host(reopened) as (server, store, generation):
-            next_route, connection = await enroll(reopened)
-            async with guest.playing(next_route.host, next_route.port, role="guest"):
-                self.assertEqual((store.status()["campaign_id"], store.status()["revision"]), (campaign_id, checkpoint))
-                self.assertEqual(connection.details["guest_id"], guest_id)
-                catalog = await service._character_catalog(connection.session(), None, None)
-                self.assertEqual(catalog["characters"], [character])
-                transport = await link.start_client()
-                try:
-                    player = service.Client(Mock(), transport, connection.session(character["character_id"]), Mock(),
-                                            allowed_maps=frozenset({OBSERVATORY}))
-                    joined = await player.connect()
-                    self.assertEqual((joined["character_id"], player.host_session),
-                                     (character["character_id"], generation))
-                    self.assertTrue(server.connected(guest_id))
-                finally:
-                    await transport.close()
+            departure = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
+            guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, departure, 0))
+            await self.ready(lambda: guest.transport.lobby is None)
+            reopened = LOBBY + 1
+            async with public_host(reopened) as (server, store, generation):
+                guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
+                await self.ready(lambda: not guest.transport.pending_invites.empty())
+                with patch.object(steam_session, "time", wraps=time) as clock:
+                    clock.monotonic.return_value = time.monotonic() + service.DEFAULT_RECONNECT_GRACE
+                    await guest_scope.aclose()
+                    self.assertTrue(guest.title_join.poll_invite())
+                next_route = await guest.title_join.take_invite()
+                self.assertEqual((next_route.lobby, next_route.fingerprint), (reopened, fingerprint))
+                connection = await direct_ip.connect(profile, next_route.host, next_route.port, "", BUILD,
+                                                     service.PROTOCOL, verified_fingerprint=next_route.fingerprint,
+                                                     require_trust=True)
+                async with guest.playing(next_route.host, next_route.port, role="guest"):
+                    self.assertEqual((store.status()["campaign_id"], store.status()["revision"]),
+                                     (campaign_id, checkpoint))
+                    self.assertEqual(connection.details["guest_id"], guest_id)
+                    catalog = await service._character_catalog(connection.session(), None, None)
+                    self.assertEqual(catalog["characters"], [character])
+                    transport = await link.start_client()
+                    try:
+                        player = service.Client(Mock(), transport, connection.session(character["character_id"]), Mock(),
+                                                allowed_maps=frozenset({OBSERVATORY}))
+                        joined = await player.connect()
+                        self.assertEqual((joined["character_id"], player.host_session),
+                                         (character["character_id"], generation))
+                        self.assertTrue(server.connected(guest_id))
+                    finally:
+                        await transport.close()
 
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)

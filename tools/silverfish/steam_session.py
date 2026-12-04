@@ -12,9 +12,9 @@ import uuid
 import zlib
 
 from . import runtime, steam_browser, steam_network_report
-from .campaign import valid_steam_account
+from .campaign import DEFAULT_RECONNECT_GRACE, valid_steam_account
 from .embedded_engine import _exact_existing
-from .steam_transport import PublicLobby, SteamBuildMismatch, SteamRoute, SteamTransportError
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamInvite, SteamRoute, SteamTransportError
 
 
 APP_ID = 2941710
@@ -88,7 +88,7 @@ class _TitleSteamJoin:
         session = self._session
         return not session._role and not session.pump.done() and session.transport.lobby is None
 
-    def _newest_invite(self) -> int | None:
+    def _newest_invite(self) -> SteamInvite | None:
         queue = self._session.transport.pending_invites
         newest = None
         with suppress(asyncio.QueueEmpty):
@@ -101,13 +101,12 @@ class _TitleSteamJoin:
         if not self._available():
             self._invite = None
             return None
-        now = time.monotonic()
         if newest is not None:
-            self._invite = newest, now + _TITLE_OFFER_LIFETIME
+            self._invite = newest.lobby, newest.received_at + _TITLE_OFFER_LIFETIME
         if self._invite is None:
             return None
         lobby, expires = self._invite
-        if now >= expires:
+        if time.monotonic() >= expires:
             self._invite = None
             return None
         return None if self._session.transport.waiting_for_lobby_callback(lobby) else lobby
@@ -115,11 +114,17 @@ class _TitleSteamJoin:
     def poll_invite(self) -> bool:
         return self._ready_invite() is not None and not self._session._lock.locked()
 
-    def _reset_offers(self):
+    def _reset_offers(self, *, departed_lobby: int | None = None):
         self._public.clear()
         self._public_expires = 0.0
+        newest = self._newest_invite()
         self._invite = None
-        self._newest_invite()
+        # Keep a replacement invite accepted after the guest's relay closed.
+        if (departed_lobby is not None and newest is not None
+                and newest.current_lobby is None and newest.lobby != departed_lobby):
+            expires = min(time.monotonic() + _TITLE_OFFER_LIFETIME,
+                          newest.received_at + DEFAULT_RECONNECT_GRACE + _TITLE_OFFER_LIFETIME)
+            self._invite = newest.lobby, expires
 
     def _require_idle(self):
         if not self._available():
@@ -267,12 +272,12 @@ class SteamSession:
                     await self.open_lobby(lobby)
                     continue
             try:
-                lobby = await asyncio.wait_for(self.transport.pending_invites.get(), .2)
+                invite = await asyncio.wait_for(self.transport.pending_invites.get(), .2)
             except TimeoutError:
                 continue
             if not self._role and not self._nonce:
                 # Keep checking cancellation while Steam retires a previous lobby request.
-                deferred_invite = lobby, time.monotonic() + _DEFERRED_INVITE_TIMEOUT
+                deferred_invite = invite.lobby, invite.received_at + _DEFERRED_INVITE_TIMEOUT
 
     async def open_lobby(self, lobby: int, *, browser_nonce: str | None = None,
                          public_listing: PublicLobby | None = None) -> bool:
@@ -325,12 +330,13 @@ class SteamSession:
     @asynccontextmanager
     async def playing(self, address: str = "", port: int = 0, *, role: str, network_run: Path | None = None):
         self._role = role
+        guest_route = None
         try:
             async with self._lock:
-                guest_route = role == "guest" and self._route_for(address, port) is not None
-                if not guest_route:
+                guest_route = self._route_for(address, port) if role == "guest" else None
+                if guest_route is None:
                     self._leave()
-                if role == "guest" and not guest_route:
+                if role == "guest" and guest_route is None:
                     network_run = None
                 if self.title_join is None:
                     _remove(self.title_bridge, JOIN_OFFER, JOIN_CANCEL, JOIN_OPENED)
@@ -339,9 +345,11 @@ class SteamSession:
             async with steam_network_report.capture(self.work, network_run, self.transport, role):
                 yield
         finally:
+            departed_lobby = (guest_route.lobby if guest_route is not None
+                              and self.transport.lobby is None else None)
             self._leave()
             if self.title_join is not None:
-                self.title_join._reset_offers()
+                self.title_join._reset_offers(departed_lobby=departed_lobby)
             self._role = None
             if self.title_join is None:
                 _status(self.title_bridge, "ready" if not self.pump.done() else "unavailable")
@@ -462,7 +470,7 @@ async def installed_steam(work: Path, bridge: Path, argv, *, enabled: bool, nati
             if steam_lobby is not None:
                 cold_lobby = steam_lobby if cold_lobby in (None, steam_lobby) else None
         if cold_lobby is not None:
-            transport.pending_invites.put_nowait(cold_lobby)
+            transport.queue_invite(cold_lobby)
         if native_title:
             yield session
             return

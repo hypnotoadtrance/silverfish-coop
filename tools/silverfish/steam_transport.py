@@ -97,6 +97,13 @@ class SteamRoute:
 
 
 @dataclass(frozen=True, slots=True)
+class SteamInvite:
+    lobby: int
+    received_at: float
+    current_lobby: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class PublicLobby:
     lobby: int
     host_name: str
@@ -159,7 +166,7 @@ class SteamTransport:
             raise ValueError("A Silverfish Co-op build and version are required")
         self.api = api
         self._build, self.version = build, version
-        self.pending_invites: asyncio.Queue[int] = asyncio.Queue(maxsize=4)
+        self.pending_invites: asyncio.Queue[SteamInvite] = asyncio.Queue(maxsize=4)
         self.lobby: int | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
@@ -660,11 +667,11 @@ class SteamTransport:
             if now - flow.seen > _FLOW_IDLE:
                 self._remove_guest_flow(token)
 
-    def _invite(self, lobby: int) -> None:
+    def queue_invite(self, lobby: int) -> None:
         if _steam_id(lobby) and lobby != self.lobby:
             if self.pending_invites.full():
                 self.pending_invites.get_nowait()
-            self.pending_invites.put_nowait(lobby)
+            self.pending_invites.put_nowait(SteamInvite(lobby, time.monotonic(), self.lobby))
 
     def _callback(self, callback: int, data: bytes, handle: int) -> None:
         if callback == _CALLBACK_MATCH_LIST and self._search is not None and self._search[0] == handle:
@@ -696,11 +703,11 @@ class SteamTransport:
             return
         if callback == _CALLBACK_INVITE and len(data) == 16:
             lobby, _friend = struct.unpack("<QQ", data)
-            self._invite(lobby)
+            self.queue_invite(lobby)
         elif callback == _CALLBACK_FRIEND_JOIN and len(data) == 264:
             connect, separator, _ = data[8:].partition(b"\x00")
             if separator and (match := re.fullmatch(rb"\+connect_lobby ([0-9]{1,20})", connect)):
-                self._invite(int(match[1]))
+                self.queue_invite(int(match[1]))
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:

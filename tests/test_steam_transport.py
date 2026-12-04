@@ -257,7 +257,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             "full_receive_batches": 2 * relay._MAX_DRAIN_BATCHES, "receive_drain_budget_hits": 2,
             "receive_unforwarded_messages": 0, "receive_unforwarded_bytes": 0,
         })
-        self.assertEqual(tunnel.pending_invites.get_nowait(), LOBBY + 1)
+        self.assertEqual(tunnel.pending_invites.get_nowait().lobby, LOBBY + 1)
         roster.assert_called_once()
 
     async def test_sdk_filtered_batch_drains_and_refreshes_roster_before_reading_again(self):
@@ -573,7 +573,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
 
         guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
         invite = await asyncio.wait_for(guest.pending_invites.get(), 1)
-        route = await guest.join(invite)
+        route = await guest.join(invite.lobby)
         self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, FINGERPRINT))
         one, one_inbox, _ = await self.bind()
         two, two_inbox, _ = await self.bind()
@@ -611,7 +611,8 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             (_CALLBACK_FRIEND_JOIN, struct.pack("<Q256s", HOST, b"exec anything"), 0),
             (_CALLBACK_FRIEND_JOIN, struct.pack("<Q256s", HOST, f"+connect_lobby {LOBBY}".encode()), 0),
         ])
-        self.assertEqual(await asyncio.wait_for(guest.pending_invites.get(), 1), LOBBY)
+        invite = await asyncio.wait_for(guest.pending_invites.get(), 1)
+        self.assertEqual(invite.lobby, LOBBY)
         self.assertTrue(guest.pending_invites.empty())
 
     async def test_existing_authenticated_quic_carries_unreal_packets_over_the_tunnel(self):
