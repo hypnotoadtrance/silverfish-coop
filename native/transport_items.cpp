@@ -4217,12 +4217,18 @@ namespace
         const auto guid = format_guid(used.guid);
         auto payload = std::format("{}|{}|{}|{:.17g},{:.17g},{:.17g},{:.17g},{},{},{}",
             std::string_view(guid.data(), guid.size()), used.path, used.count, food, health, regen, stim, fatigue, intox, sickness);
-        char separator = '|';
+        std::string deadlines;
         for (const auto& [name, expiry] : effects.timed)
         {
-            payload.push_back(separator);
-            payload.append(name).append(":").append(expiry);
-            separator = ';';
+            if (!deadlines.empty()) deadlines.push_back(';');
+            deadlines.append(name).append(":").append(expiry);
+        }
+        if (!deadlines.empty())
+        {
+            // Each save has its own stock clock. Keep absolute deadlines only within that save.
+            const auto remaining = silverfish::native_guest_consumable::remaining_timed_effects(resident_use.save.Get(), deadlines);
+            if (!remaining) return {};
+            payload.append("|").append(*remaining);
         }
         if (payload.size() > silverfish::native_guest_consumable::max_personal_use_body) return {};
         return payload;

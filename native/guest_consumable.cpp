@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -773,6 +774,14 @@ namespace
         return ticks >= 0 ? std::optional{ticks} : std::nullopt;
     }
 
+    std::optional<TimedEffect> rebase_timed_effect(TimedEffect effect, std::int64_t now)
+    {
+        if (effect.expires == remove_timed_effect) return effect;
+        if (effect.expires > std::numeric_limits<std::int64_t>::max() - now) return {};
+        effect.expires += now;
+        return effect;
+    }
+
     struct TimedEffects
     {
         Unreal::FMapProperty* map{};
@@ -1024,8 +1033,11 @@ namespace
             if (!guest_effects_before || !guest_effects_after || !stock_effects_before)
                 return refuse("timed_effect_snapshot");
             for (const auto& effect : timed_changes)
-                if (!effects.write(static_cast<Unreal::FScriptMap*>(guest_effects_after.get()), effect, *now))
+            {
+                const auto deadline = rebase_timed_effect(effect, *now);
+                if (!deadline || !effects.write(static_cast<Unreal::FScriptMap*>(guest_effects_after.get()), *deadline, *now))
                     return refuse("timed_effect_preparation");
+            }
         }
         auto* prepared_flags = static_cast<Unreal::FScriptMap*>(guest_flags_after.get());
         if ((fatigue_change && !personal.write(prepared_flags, fatigue_flag(), fatigue_after)) ||
@@ -2508,14 +2520,31 @@ std::optional<std::string> silverfish::native_guest_consumable::observed_timed_e
     return timed_effect_changes(save, before);
 }
 
-std::optional<std::string> silverfish::native_guest_consumable::capture_timed_effects(Unreal::UObject* save)
+std::optional<std::string> silverfish::native_guest_consumable::remaining_timed_effects(
+    Unreal::UObject* save, std::string_view changes)
+{
+    if (changes.empty()) return std::string{};
+    const auto now = stock_time(save);
+    std::vector<TimedEffect> values;
+    if (!now || !parse_timed_effects(changes, values, max_timed_effect_changes)) return {};
+    for (auto& effect : values)
+        effect.expires = effect.expires < *now ? remove_timed_effect : effect.expires - *now;
+    return encode_timed_effects(values);
+}
+
+std::optional<std::string> silverfish::native_guest_consumable::capture_timed_effects(
+    Unreal::UObject* save, Unreal::UObject* clock_save)
 {
     TimedEffects effects;
     if (!live(save) || !effects.bind(save)) return {};
-    const auto current = effects.read(effects.data(save));
+    auto current = effects.read(effects.data(save));
     if (!current) return {};
     if (current->empty()) return std::string{"-"};
-    if (std::ranges::any_of(*current, [](const auto& effect) { return effect.expires < 0; })) return {};
+    const auto now = stock_time(clock_save);
+    if (!now) return {};
+    std::erase_if(*current, [now](const auto& effect) { return effect.expires < *now; });
+    if (current->empty()) return std::string{"-"};
+    for (auto& effect : *current) effect.expires -= *now;
     return encode_timed_effects(*current);
 }
 
@@ -2527,10 +2556,14 @@ bool silverfish::native_guest_consumable::stage_timed_effects(
     auto* map = static_cast<Unreal::FScriptMap*>(destination);
     if (map->Num()) return false;
     if (snapshot == "-") return true;
+    const auto now = stock_time(save);
     std::vector<TimedEffect> values;
-    if (!parse_timed_effects(snapshot, values, max_inventory)) return false;
+    if (!now || !parse_timed_effects(snapshot, values, max_inventory)) return false;
     for (const auto& effect : values)
-        if (effect.expires < 0 || !effects.write(map, effect, 0)) return false;
+    {
+        const auto deadline = rebase_timed_effect(effect, *now);
+        if (effect.expires < 0 || !deadline || !effects.write(map, *deadline, *now)) return false;
+    }
     return static_cast<std::size_t>(map->Num()) == values.size();
 }
 

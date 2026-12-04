@@ -29,7 +29,8 @@ namespace silverfish::native_guest_consumable
     inline constexpr std::size_t max_personal_use_body = 8192;
     inline constexpr std::size_t max_timed_effect_changes = 12;
     std::optional<std::string> observed_timed_effects(RC::Unreal::UObject* save, const void* before);
-    std::optional<std::string> capture_timed_effects(RC::Unreal::UObject* save);
+    std::optional<std::string> remaining_timed_effects(RC::Unreal::UObject* save, std::string_view changes);
+    std::optional<std::string> capture_timed_effects(RC::Unreal::UObject* save, RC::Unreal::UObject* clock_save);
     bool stage_timed_effects(RC::Unreal::UObject* save, std::string_view snapshot, void* destination);
     void expire_detached_timed_effects(RC::Unreal::UObject* guest, RC::Unreal::UObject* host);
     std::string apply_detached_personal_use(RC::Unreal::UObject* pawn, RC::Unreal::UObject* guest,

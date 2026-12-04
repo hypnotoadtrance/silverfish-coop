@@ -6570,7 +6570,7 @@ silverfish::native_guest_item::InventoryBootstrapCapture silverfish::native_gues
     const auto xp = silverfish::stock_board_contract::read_quest_xp(context.save);
     if (!xp) return {{}, "guest_inventory_bootstrap_quest_xp_capture"};
     rows.append(std::format("quest-xp\t1\t{}\t{}\n", xp->balance, xp->earned));
-    const auto timed = silverfish::native_guest_consumable::capture_timed_effects(context.save);
+    const auto timed = silverfish::native_guest_consumable::capture_timed_effects(context.save, context.stock);
     if (!timed) return {{}, "guest_inventory_bootstrap_timed_effects_capture"};
     rows.append("timed-effects\t1\t").append(*timed).push_back('\n');
     auto* base = inventory.item_class->GetMetaClass().Get();
