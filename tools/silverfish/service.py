@@ -4124,6 +4124,10 @@ class Host:
             self.last_game, self.last_seen = snapshot, time.monotonic()
             self.control.event("native_joining_pawn_restarted", reservation_id=reservation.id, **proof)
             return True
+        except LocalCommandNotSubmitted:
+            self.native_restart_attempted = None
+            self.native_restart_candidate = (*key, time.monotonic())
+            return False
         except (OSError, TimeoutError, RuntimeError) as error:
             self.control.event("native_joining_pawn_restart_refused", reservation_id=reservation.id, reason=str(error))
             return False
@@ -4172,7 +4176,7 @@ class Host:
         self.last_seen = time.monotonic()
 
     async def bind_guest_save(self, bridge: Bridge, pawn: str, character: str, saved: dict,
-                              health: str, *, binding=None, role: str | None = None, near_host: bool = False) -> None:
+                              health: str, *, binding=None, role: str | None = None, near_host: bool = False) -> bool:
         area = self.last_game.get("map")
         frame = saved.get("native_guest_save")
         arguments = ()
@@ -4197,8 +4201,13 @@ class Host:
                     arguments += (profile, self.store.character_names({character})[character])
             if self.resident_native_host and near_host:
                 arguments += ("near-host",)
-            snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
-                                            binding.connection, character, health, *arguments, timeout=7)
+            try:
+                snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
+                                                binding.connection, character, health, *arguments, timeout=7)
+            except LocalCommandNotSubmitted:
+                # The game never started binding. Keep the connection so the next
+                # observation can attempt the current pawn through the normal path.
+                return False
         elif self.resident_native_host:
             raise RuntimeError("The native Host requires an authenticated Unreal guest assignment")
         else:
@@ -4226,6 +4235,7 @@ class Host:
                                result=arrival)
         if self.resident_native_host and self.resident_wipe.travel:
             await self.resident_wipe.place_returning_guest(self, bridge, character, pawn, frame)
+        return True
 
     async def observe(self, bridge: Bridge, transport) -> None:
         self.observe_host_frame(bridge.snapshot())
@@ -4255,8 +4265,9 @@ class Host:
                 if binding is None:
                     raise RuntimeError("The authenticated native guest save scope is unavailable")
             try:
-                await self.bind_guest_save(bridge, pawn["name"], self.guest["character_id"], self.guest["restore"],
-                                           health, binding=binding, near_host=not self.guest.get("entered"))
+                if not await self.bind_guest_save(bridge, pawn["name"], self.guest["character_id"], self.guest["restore"],
+                                                  health, binding=binding, near_host=not self.guest.get("entered")):
+                    return
             except (OSError, RuntimeError, ValueError) as error:
                 if not self.resident_native_host:
                     raise

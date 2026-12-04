@@ -1,3 +1,4 @@
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -5,8 +6,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
+from tests.test_party_members import connection, snapshot
 from tools.silverfish import native_host_save, party, runtime
 from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_roster import Assignment
 from tools.silverfish.service import PROTOCOL, Client, Host
@@ -118,16 +121,95 @@ class GuestReturnSnapshotTests(unittest.TestCase):
 
 
 class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_joining_pawn_restart_retries_only_when_the_game_never_claimed_it(self):
+        joining = connection(1)
+        pair = joining["connection"], joining["controller"]
+        result = SimpleNamespace(reservation=SimpleNamespace(id=1, guest_id="scout"), joining=pair)
+        game = {"state": "hosting", "map": OBSERVATORY, "native_roster_spawn_ready": True}
+        proof = dict(game, native_roster_spawn=dict(joining, map=OBSERVATORY))
+        transport = Mock(connected=Mock(return_value=True))
+        for failure in (LocalCommandNotSubmitted("game did not claim restart"),
+                        LocalCommandReplyUnavailable("restart may have happened")):
+            with self.subTest(failure=failure):
+                host = SimpleNamespace(native_zones=True, native_guest=True, transitioning=False, stopping=False,
+                                       party=party.new_party(), control=Mock(), last_game=game, last_seen=0,
+                                       native_restart_candidate=(1, pair, time.monotonic() - 3), native_restart_attempted=None)
+                bridge = Mock(command=AsyncMock(side_effect=[failure, proof]))
+                self.assertFalse(await Host.recover_joining_pawn(host, bridge, transport, result))
+                self.assertFalse(await Host.recover_joining_pawn(host, bridge, transport, result))
+                self.assertEqual(bridge.command.await_count, 1)
+                host.native_restart_candidate = (1, pair, time.monotonic() - 3)
+                recovered = await Host.recover_joining_pawn(host, bridge, transport, result)
+                if isinstance(failure, LocalCommandNotSubmitted):
+                    self.assertTrue(recovered)
+                    self.assertEqual(bridge.command.await_args_list, [call("native-roster-restart-player", *pair, timeout=4)] * 2)
+                    self.assertIs(host.last_game, proof)
+                else:
+                    self.assertFalse(recovered)
+                    bridge.command.assert_awaited_once()
+                    self.assertIs(host.last_game, game)
+
+    async def test_unclaimed_native_guest_bind_recovers_on_the_same_admitted_lease(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        invites = [dict(store.issue_invitation(name, name), protocol_version=PROTOCOL, game_build="build")
+                   for name in ("Scout", "Cook")]
+        host = MultiHost(store, Mock(), "build", None, "127.0.0.1", 0, False, None,
+                         native_backend="cpp", native_events=True, native_guest=True, authored_zones=True,
+                         verify_native_roster=True, persist_native_guest=True, native_profile=directory, max_guests=2)
+        first, second = map(connection, (1, 2))
+
+        def frame(sequence, *rows):
+            result = snapshot(sequence, *rows, map_name=OBSERVATORY)
+            result[runtime.NATIVE_RESIDENT_HOST_STATUS] = True
+            result["native_guest_save_members"] = {row["pawn"]: {"state": "bound", "pawn": row["pawn"]} for row in rows[:1]}
+            return result
+
+        host.observe_host_frame(frame(1))
+        self.assertTrue(host.admit(invites[0])["accepted"])
+        host.observe_host_frame(frame(2, first))
+        binding = host.members.observe(host.last_game).assignment
+        host.members.mark_ready(invites[0]["guest_id"], binding)
+        self.assertTrue(host.admit(invites[1])["accepted"])
+        member = host.members.get(invites[1]["guest_id"])
+        lease = member.lease_id
+        checkpoint = store.status()["revision"]
+        confirmed = frame(4, first, second)
+        confirmed["native_guest_save_members"][second["pawn"]] = {"state": "bound", "pawn": second["pawn"]}
+        bridge = Mock(snapshot=Mock(side_effect=[frame(3, first, second), frame(4, first, second)]),
+                      command=AsyncMock(side_effect=[LocalCommandNotSubmitted("game did not claim bind"), confirmed]))
+
+        def abort(identifier):
+            host.disconnected(identifier)
+
+        transport = Mock(abort_guest_route=AsyncMock(side_effect=abort))
+        await host.observe(bridge, transport)
+        self.assertFalse(member.ready)
+        self.assertIsNone(member.disconnected_at)
+        await host.observe(bridge, transport)
+
+        self.assertTrue(member.ready)
+        self.assertEqual(member.lease_id, lease)
+        self.assertEqual(member.binding.pawn, second["pawn"])
+        self.assertTrue(host.members.get(invites[0]["guest_id"]).ready)
+        self.assertFalse(host.stopping)
+        self.assertEqual(store.status()["revision"], checkpoint)
+        transport.abort_guest_route.assert_not_awaited()
+        command = call("native-guest-bind-exact", second["pawn"], second["controller"], second["connection"],
+                       member.character_id, "-", "near-host", timeout=7)
+        self.assertEqual(bridge.command.await_args_list, [command, command])
+
     async def test_attachment_failure_aborts_only_the_joining_guest(self):
         failed = SimpleNamespace(guest_id="peer1", character_id="scout", role="guest", ready=False, disconnected_at=None)
         ready = SimpleNamespace(guest_id="peer2", role="guest2", ready=True, disconnected_at=None)
         frame = {"sequence": 7}
         error = RuntimeError("The retained guest save is unavailable")
         host = SimpleNamespace(
-            members=SimpleNamespace(members=(failed, ready), observe=Mock(return_value=SimpleNamespace(state="ready", reason=None)),
+            members=SimpleNamespace(members=(failed, ready),
                                     match_pawns=Mock(return_value={"guest": object(), "guest2": object()})),
             last_game=frame, party=party.new_party(), control=Mock(), stopping=False,
-            observe_host_frame=Mock(), recover_joining_pawn=AsyncMock(return_value=False), _refresh_pending_return=AsyncMock(),
+            observe_host_frame=Mock(), _observe_enrollment=Mock(return_value=SimpleNamespace(state="ready", reason=None)),
+            recover_joining_pawn=AsyncMock(return_value=False), _refresh_pending_return=AsyncMock(),
             _expire_native_handshake=AsyncMock(), _retire_expired_guests=AsyncMock(), handshake_census_floor=None,
             _attach_member=AsyncMock(side_effect=error), _reserve_next_return=Mock(),
         )
