@@ -1011,9 +1011,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             return route, connection
 
         async with AsyncExitStack() as guest_scope:
+            stop_reason = None
             async with public_host(LOBBY) as (server, store, generation):
                 route, connection = await enroll(LOBBY)
-                await guest_scope.enter_async_context(guest.playing(route.host, route.port, role="guest"))
+                await guest_scope.enter_async_context(guest.playing(
+                    route.host, route.port, role="guest", guest_stop_reason=lambda: stop_reason))
                 created = await service._character_catalog(connection.session(), "Public Scout", "d" * 32)
                 self.assertTrue(created["ok"], created)
                 character = created["character"]
@@ -1028,21 +1030,24 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     checkpoint = store.checkpoint({"map": OBSERVATORY}, {})
                     self.assertEqual(await server.announce_session_end(generation, checkpoint, recovery=True), 1)
                     self.assertTrue(player.check_host_end())
-                    self.assertEqual(player.session_stop_reason, "host_session_interrupted")
+                    stop_reason = player.session_stop_reason
+                    self.assertEqual(stop_reason, "host_session_interrupted")
                 finally:
                     await transport.close()
 
-            departure = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
-            guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, departure, 0))
-            await self.ready(lambda: guest.transport.lobby is None)
             reopened = LOBBY + 1
+            # The encrypted session has ended, but Steam still reports the old lobby.
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
+            await self.ready(lambda: not guest.transport.pending_invites.empty())
+            self.assertEqual(guest.transport.lobby, LOBBY)
+            self.assertFalse(guest.title_join.poll_invite())
+            self.assertFalse(guest.transport.pending_invites.empty())
+            with patch.object(steam_session, "time", wraps=time) as clock:
+                clock.monotonic.return_value = time.monotonic() + service.DEFAULT_RECONNECT_GRACE
+                await guest_scope.aclose()
+                self.assertTrue(guest.title_join.poll_invite())
+            self.assertIn(LOBBY, guest_api.left)
             async with public_host(reopened) as (server, store, generation):
-                guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", reopened, HOST), 0))
-                await self.ready(lambda: not guest.transport.pending_invites.empty())
-                with patch.object(steam_session, "time", wraps=time) as clock:
-                    clock.monotonic.return_value = time.monotonic() + service.DEFAULT_RECONNECT_GRACE
-                    await guest_scope.aclose()
-                    self.assertTrue(guest.title_join.poll_invite())
                 next_route = await guest.title_join.take_invite()
                 self.assertEqual((next_route.lobby, next_route.fingerprint), (reopened, fingerprint))
                 connection = await direct_ip.connect(profile, next_route.host, next_route.port, "", BUILD,
@@ -1136,6 +1141,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         host.transport.leave()
         guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
         await self.ready(lambda: guest.transport.lobby is None)
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(lambda: guest.transport.pending_invites.qsize() == 2)
 
         def create_replacement(*, access):
             self.platform.members.add(HOST)

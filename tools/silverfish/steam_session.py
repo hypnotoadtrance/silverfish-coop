@@ -1,6 +1,7 @@
 """Connect Steam lobbies to the installed game's existing Direct IP flow."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from hashlib import sha256
 from ipaddress import ip_address
@@ -11,7 +12,7 @@ import time
 import uuid
 import zlib
 
-from . import runtime, steam_browser, steam_network_report
+from . import native_session_exit, runtime, steam_browser, steam_network_report
 from .campaign import DEFAULT_RECONNECT_GRACE, valid_steam_account
 from .embedded_engine import _exact_existing
 from .steam_transport import PublicLobby, SteamBuildMismatch, SteamInvite, SteamLobbyChanged, SteamRoute, SteamTransportError
@@ -88,19 +89,21 @@ class _TitleSteamJoin:
         session = self._session
         return not session._role and not session.pump.done() and session.transport.lobby is None
 
-    def _newest_invite(self) -> SteamInvite | None:
+    def _newest_invite(self, *, departed_lobby: int | None = None) -> SteamInvite | None:
         queue = self._session.transport.pending_invites
         newest = None
         with suppress(asyncio.QueueEmpty):
             while True:
-                newest = queue.get_nowait()
+                invite = queue.get_nowait()
+                if (departed_lobby is None or invite.current_lobby in (None, departed_lobby)
+                        and invite.lobby != departed_lobby):
+                    newest = invite
         return newest
 
     def _ready_invite(self) -> int | None:
-        newest = self._newest_invite()
         if not self._available():
-            self._invite = None
             return None
+        newest = self._newest_invite()
         if newest is not None:
             self._invite = newest.lobby, newest.received_at + _TITLE_OFFER_LIFETIME
         if self._invite is None:
@@ -112,16 +115,15 @@ class _TitleSteamJoin:
         return None if self._session.transport.waiting_for_lobby_callback(lobby) else lobby
 
     def poll_invite(self) -> bool:
-        return self._ready_invite() is not None and not self._session._lock.locked()
+        return not self._session._lock.locked() and self._ready_invite() is not None
 
     def _reset_offers(self, *, departed_lobby: int | None = None):
         self._public.clear()
         self._public_expires = 0.0
-        newest = self._newest_invite()
+        newest = self._newest_invite(departed_lobby=departed_lobby)
         self._invite = None
         # Keep a replacement invite accepted around the departure callback.
-        if (departed_lobby is not None and newest is not None
-                and newest.current_lobby in (None, departed_lobby) and newest.lobby != departed_lobby):
+        if departed_lobby is not None and newest is not None:
             expires = min(time.monotonic() + _TITLE_OFFER_LIFETIME,
                           newest.received_at + DEFAULT_RECONNECT_GRACE + _TITLE_OFFER_LIFETIME)
             self._invite = newest.lobby, expires
@@ -328,7 +330,8 @@ class SteamSession:
                 return False
 
     @asynccontextmanager
-    async def playing(self, address: str = "", port: int = 0, *, role: str, network_run: Path | None = None):
+    async def playing(self, address: str = "", port: int = 0, *, role: str, network_run: Path | None = None,
+                      guest_stop_reason: Callable[[], str | None] | None = None):
         self._role = role
         guest_route = None
         try:
@@ -349,8 +352,12 @@ class SteamSession:
             async with steam_network_report.capture(self.work, network_run, self.transport, role):
                 yield
         finally:
-            departed_lobby = (guest_route.lobby if guest_route is not None
-                              and self.transport.lobby is None else None)
+            departed_lobby = None
+            if guest_route is not None:
+                reason = guest_stop_reason() if guest_stop_reason is not None else None
+                # The co-op session can end before Steam reports the old lobby's closure.
+                if self.transport.lobby is None or reason in native_session_exit.GUEST_HOST_END_REASONS:
+                    departed_lobby = guest_route.lobby
             self._leave()
             if self.title_join is not None:
                 self.title_join._reset_offers(departed_lobby=departed_lobby)

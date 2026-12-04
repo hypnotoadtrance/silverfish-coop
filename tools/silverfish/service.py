@@ -7688,8 +7688,7 @@ class Client:
         return result
 
     def check_host_end(self) -> bool:
-        if self.session_stop_reason in ("host_session_ended", native_session_exit.HOST_INTERRUPTED,
-                                        native_session_exit.HOST_UNREACHABLE):
+        if self.session_stop_reason in native_session_exit.GUEST_HOST_END_REASONS:
             return True
         if self.stopping:
             return False
@@ -10856,7 +10855,8 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                     character_id: str | None = None, *, native_zones: bool = False,
                     native_zone_walls: bool = False, guest_reload_input: bool = False,
                     guest_inventory_view: bool = False, guest_primary_input: bool = False,
-                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None) -> None:
+                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None) -> str | None:
+    """Run the guest session and return its stop reason after cleanup."""
     if resident_engine is not None and (embedded_engine or resident_engine.internal_port is not None
                                         or resident_engine.session_directory != directory):
         raise ValueError("The resident title does not own this guest profile")
@@ -10951,3 +10951,4 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
             finally:
                 control.status(active=False, role="client", state=result, character_id=invite["character_id"],
                                stop_reason=reason, cleanup_failed=cleanup_failed)
+        return reason
