@@ -1413,7 +1413,12 @@ async def guest_reload_family(shared, fixture, client, identity, family):
             replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], target)
             assert replay[native_resident_combat.ContactInput.result_key] == receipt, replay
             record(shared, f"a-{prefix}-payload-handoff", identity, reference=reference, replay=True)
-            await witness(shared, f"b-{prefix}-payload-retired", identity)
+            if kind == "gas":
+                await wait_gas_phase(fixture, b"active", 12)
+                await wait_gas_phase(fixture, b"inactive", 105)
+                await wait_gas_phase(fixture, b"retired", 20)
+                record(shared, f"a-{prefix}-cloud-retired", identity, reference=reference)
+            await witness(shared, f"b-{prefix}-payload-retired", identity, timeout=18)
             gone = await fixture_reply(fixture, 194, f"payload-gone|{kind}",
                                        retry=(b"dock_payload_fixture_waiting_retirement",))
             assert gone == b"stock-dock-payload-gone", gone
@@ -1425,6 +1430,65 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         record(shared, f"a-{prefix}-restored", identity)
         await witness(shared, f"b-{prefix}-cleared", identity)
     assert fingerprint(client.bridge.process.profile) == baseline
+
+
+async def wait_gas_phase(fixture, phase, timeout):
+    expected = b"stock-dock-gas-" + phase
+    other = tuple(b"stock-dock-gas-" + value for value in (b"active", b"inactive", b"retired") if value != phase)
+    actual = await fixture_reply(fixture, 194, "payload-phase|gas",
+                                 retry=(*other, b"dock_payload_fixture_waiting_child"), timeout=timeout)
+    assert actual == expected, actual
+
+
+async def check_gas_damage(fixture, engine, worker, receipt, reference, pawn):
+    scope = worker.last_game["save_scope"]
+
+    async def rule(enabled):
+        result = await engine.bridge.command("native-resident-host-friendly-fire", scope, "1" if enabled else "0")
+        action = "enabled" if enabled else "disabled"
+        assert result.get("ack", {}).get("message") == f"native_friendly_fire_{action}", result.get("ack")
+
+    async def vitals():
+        row = await fixture_reply(fixture, 194, "payload-vitals|gas")
+        tag, health, regen, hits = row.split(b"\t")
+        assert tag == b"stock-dock-gas-vitals", row
+        return float(health), float(regen), hits
+
+    point = native_resident_combat.parse_body(native_resident_combat.CONTACT, receipt["contact"], receipt["sequence"])[6]
+    stage = await fixture_reply(fixture, 194, "blast-stage-close|" + ",".join(map(str, point)) + "|" + pawn)
+    assert stage == b"stock-dock-blast-staged", stage
+    exposed = False
+    try:
+        await rule(False)
+        exposure = await fixture_reply(fixture, 194, f"payload-expose|gas|{reference}")
+        exposed = exposure == b"stock-dock-gas-exposed"
+        assert exposed, exposure
+        before = await vitals()
+        await asyncio.sleep(3.2)
+        protected = await vitals()
+        assert protected[0] >= before[0] and protected[1] >= before[1] and protected[2] == b"-", (before, protected)
+        await rule(True)
+        source = ("DealDamage|" + pawn.split(" ", 1)[1] + "|").encode()
+
+        async with asyncio.timeout(8):
+            while True:
+                damaged_player = await vitals()
+                if damaged_player[0] < protected[0] and source in damaged_player[2]:
+                    break
+                await asyncio.sleep(.15)
+        worker_outcome = await fixture_reply(fixture, 194, "blast-result")
+        tag, health, alive, credit, _, _ = worker_outcome.split(b"\t")
+        assert tag == b"stock-dock-blast-result" and credit == b"1", worker_outcome
+        return {"before": before[:2], "protected": protected[:2], "damaged": damaged_player[:2],
+                "npc_health": float(health), "npc_alive": alive == b"1", "npc_credit": True}
+    finally:
+        try:
+            if exposed:
+                restored = await fixture_reply(fixture, 194, "payload-restore|gas")
+                assert restored == b"stock-dock-gas-restored", restored
+        finally:
+            await rule(False)
+            assert await fixture_reply(fixture, 194, "blast-clear") == b"stock-dock-blast-cleared"
 
 
 async def host_reload_family(shared, fixture, engine, worker, identity, pawn, checkpoint, family):
@@ -1553,6 +1617,14 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                 try:
                     handoff = await witness(shared, f"a-{prefix}-payload-handoff", identity)
                     assert handoff["reference"] == reference and handoff["replay"], handoff
+                    if kind == "gas":
+                        await wait_gas_phase(fixture, b"active", 12)
+                        outcome = await check_gas_damage(fixture, engine, worker, receipt, reference, pawn)
+                        record(shared, f"b-{prefix}-cloud-damage", identity, **outcome)
+                        await wait_gas_phase(fixture, b"inactive", 104)
+                        await wait_gas_phase(fixture, b"retired", 20)
+                        await witness(shared, f"a-{prefix}-cloud-retired", identity, timeout=10)
+                        record(shared, f"b-{prefix}-cloud-retired", identity, reference=reference)
                 finally:
                     cleared = await fixture_reply(fixture, 194, f"payload-clear-adopted|{kind}|{reference}")
                     assert cleared == b"stock-dock-payload-cleared", cleared
@@ -1643,7 +1715,7 @@ async def guest(shared, fixture, client, identity, role_frame):
             await verify_standing_guest(shared, fixture, current, "dock-reload")
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "a", guest_reload_family(shared, fixture, client, current, family),
-                               name=f"dock-reload-{family}", area=DOCK, timeout=40)
+                               name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
         for kind in ("flare", "gas"):
             await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind),
                                name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)
@@ -1695,7 +1767,7 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         for family in RELOAD_FAMILIES:
             await run_optional(shared, current, "b", host_reload_family(shared, fixture, engine, worker,
                                                                        current, current_pawn, checkpoint, family),
-                               name=f"dock-reload-{family}", area=DOCK, timeout=40)
+                               name=f"dock-reload-{family}", area=DOCK, timeout=145 if family == "grenade-launcher-gas" else 40)
         for kind in ("flare", "gas"):
             await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True),
                                name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=32)

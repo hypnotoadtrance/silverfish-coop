@@ -2755,6 +2755,11 @@ namespace silverfish::native_anomaly_fields
         return adopt_projectile_prop(world, static_cast<U::AActor*>(pawn), scope, payload);
     }
 
+    U::UObject* projectile_prop_shooter(U::UWorld* world, U::UObject* source)
+    {
+        return resolve_projectile_prop_shooter(world, source);
+    }
+
     bool apply_ordinary_stock_explosion(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
     {
         auto* actor = U::Cast<U::AActor>(pawn);
@@ -3269,6 +3274,7 @@ namespace silverfish::native_anomaly_fields
             {false, false, owner, STR("Scope stock thrown projectile replication")});
         short_bolt_end = H::RegisterEndPlayPreCallback(
             [](Iteration&, U::AActor* actor, U::EEndPlayReason reason) {
+                if (U::IsInGameThreadRaw()) projectile_prop_sources.erase(actor);
                 end_short_bolt(actor, reason);
                 record_resident_trap_end(actor, reason);
                 end_resident_glass(actor, reason);
@@ -3302,6 +3308,8 @@ namespace silverfish::native_anomaly_fields
 
     void uninstall_hooks()
     {
+        projectile_prop_sources.clear();
+        projectile_prop_world.Reset();
         clear_ordinary_acid();
         clear_ordinary_fixed();
         clear_ordinary_mobile_effects();

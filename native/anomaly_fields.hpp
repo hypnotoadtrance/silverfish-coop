@@ -46,6 +46,7 @@ namespace silverfish::native_anomaly_fields
     std::string sample_projectile_prop(RC::Unreal::UWorld* world, RC::Unreal::AActor* actor);
     unsigned settle_projectile_prop(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UClass* projectile, std::string_view scope, std::string_view payload);
+    RC::Unreal::UObject* projectile_prop_shooter(RC::Unreal::UWorld* world, RC::Unreal::UObject* source);
     bool apply_ordinary_stock_explosion(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view frame);
     bool apply_ordinary_drum_fire(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,

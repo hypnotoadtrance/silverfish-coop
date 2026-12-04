@@ -1841,7 +1841,7 @@ namespace
         auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
         if (resident)
         {
-            if (resident_death_scope.allow_friendly_fire || !resident_target(world, context)) return;
+            if (!resident_target(world, context)) return;
         }
         else if (!ready() || death_scope.allow_friendly_fire || !death_scope.local.address || death_scope.generation != generation ||
             Clock::now() >= death_scope.expires || !includes_pawn(death_scope, context)) return;
@@ -1852,12 +1852,23 @@ namespace
         }
         if (!parameters)
         {
-            warn_missing_damage_frame();
+            if (!resident || !resident_death_scope.allow_friendly_fire) warn_missing_damage_frame();
             return;
         }
 
         const auto& schema = resident ? resident_death_scope.friendly_fire : death_scope.friendly_fire;
-        auto* attacker = schema.instigator->GetObjectPropertyValue(schema.instigator->ContainerPtrToValuePtr<void>(parameters));
+        auto* source = schema.instigator->ContainerPtrToValuePtr<void>(parameters);
+        auto* attacker = schema.instigator->GetObjectPropertyValue(source);
+        if (resident)
+        {
+            auto* shooter = silverfish::native_anomaly_fields::projectile_prop_shooter(world, attacker);
+            if (shooter && shooter->IsA(schema.instigator->GetPropertyClass().Get()))
+            {
+                schema.instigator->SetObjectPropertyValue(source, shooter);
+                attacker = shooter;
+            }
+            if (resident_death_scope.allow_friendly_fire) return;
+        }
         if (attacker == context) return;
         if (resident ? !resident_target(world, attacker) : !includes_pawn(death_scope, attacker) || !qualified_roster(death_scope))
             return;

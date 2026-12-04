@@ -1,4 +1,5 @@
 #include "campaign_npc.hpp"
+#include "anomaly_fields.hpp"
 #include "content_paths.hpp"
 #include "stock_actor_reference.hpp"
 #include "guest_item.hpp"
@@ -2496,6 +2497,17 @@ namespace
             prevent_roster_damage(call, receiver, frame.Node(), &frame, nullptr)) return;
         if (name == damage_name)
         {
+            auto* instigator = field<U::FObjectProperty>(frame.Node(), STR("Instigator"));
+            if (instigator && frame.Object() == receiver && frame.Locals() &&
+                instigator->GetArrayDim() == 1 && instigator->HasAnyPropertyFlags(U::CPF_Parm) &&
+                !instigator->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm))
+            {
+                auto* world = combat_world(receiver);
+                auto* source = get_object(instigator, frame.Locals());
+                auto* shooter = silverfish::native_anomaly_fields::projectile_prop_shooter(world, source);
+                if (shooter && shooter->IsA(instigator->GetPropertyClass().Get()))
+                    instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(frame.Locals()), shooter);
+            }
             if (watch_combat) before_stock_melee(receiver, frame);
             if (watch_flayer_projectiles) before_flayer_projectile(receiver, frame);
             return;

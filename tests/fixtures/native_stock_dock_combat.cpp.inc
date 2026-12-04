@@ -1052,11 +1052,20 @@ namespace
         auto* world = pawn->GetWorld();
         static U::FWeakObjectPtr active_world, launch;
         static std::string active;
+        struct GasExposure
+        {
+            U::FWeakObjectPtr player, save;
+            U::FVector origin{};
+            U::FRotator facing{};
+            double health{}, regen{};
+        };
+        static GasExposure exposure;
         if (active_world.Get() != world)
         {
             active_world = world;
             launch.Reset();
             active.clear();
+            exposure = {};
         }
         if (verb == "payload-launch" && host)
         {
@@ -1113,6 +1122,63 @@ namespace
             return !host && predicted == 1 && !child ? "stock-dock-payload-local" : "dock_payload_fixture_waiting_prediction";
         if (verb == "payload-absent")
             return !child && !predicted ? "stock-dock-payload-absent" : "dock_payload_fixture_unexpected_actor";
+        if (!flare && verb == "payload-phase")
+        {
+            if (!child) return "dock_payload_fixture_waiting_child";
+            auto* mount = object_field(child, STR("PoisonGass_Sphere_BP"));
+            auto* cloud = object_field(mount, STR("ChildActor"));
+            if (!live(mount) || !live(cloud)) return "stock-dock-gas-retired";
+            return bool_field(cloud, STR("GasActive"), true) ? "stock-dock-gas-active" : "stock-dock-gas-inactive";
+        }
+        if (!flare && host && verb == "payload-expose")
+        {
+            auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);
+            auto* cloud = object_field(object_field(child, STR("PoisonGass_Sphere_BP")), STR("ChildActor"));
+            auto* sphere = object_field(cloud, STR("Sphere"));
+            auto* save = object_field(pawn, STR("Save"));
+            auto* regen = field<U::FDoubleProperty>(save, STR("PlayerRegen"));
+            const auto center = zone_fixture_vector(sphere, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            const auto health = dock_player_health(pawn);
+            auto* capsule = object_field(pawn, STR("CapsuleComponent"));
+            silverfish::weather_reflection::Call height{capsule,
+                STR("/Script/Engine.CapsuleComponent:GetScaledCapsuleHalfHeight"), 1, sizeof(float)};
+            auto* half = height.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+            CrateFixtureFloor floor;
+            if (!child || adopted != child || exposure.player.Get() || !regen || !center ||
+                !health || *health < 40 || !half || !floor.qualified()) return "dock_payload_fixture_exposure_unavailable";
+            height.invoke(capsule);
+            const auto capsule_half = half->GetPropertyValueInContainer(height.data.data());
+            const auto [cx, cy, cz] = *center;
+            const auto x = cx + 55;
+            const auto z = floor.ground(pawn, nullptr, child, x, cy, cz + 150, cz - 220);
+            if (!z) return "dock_payload_fixture_exposure_no_ground";
+            if (!silverfish::fixture::stock_damage::start(pawn))
+                return "dock_payload_fixture_exposure_damage_witness";
+            const auto original = pawn->K2_GetActorLocation();
+            const auto facing = pawn->K2_GetActorRotation();
+            if (!pawn->K2_TeleportTo({x, cy, *z + capsule_half + 3.}, facing)) return "dock_payload_fixture_exposure_position";
+            exposure = {pawn, save, original, facing, *health, regen->GetPropertyValueInContainer(save)};
+            return "stock-dock-gas-exposed";
+        }
+        if (!flare && host && (verb == "payload-vitals" || verb == "payload-restore"))
+        {
+            auto* save = exposure.save.Get();
+            auto* hp = field<U::FDoubleProperty>(save, STR("PlayerHealth"));
+            auto* regen = field<U::FDoubleProperty>(save, STR("PlayerRegen"));
+            const auto* witness = silverfish::fixture::stock_damage::find_seat(pawn);
+            if (exposure.player.Get() != pawn || object_field(pawn, STR("Save")) != save || !hp || !regen || !witness)
+                return "dock_payload_fixture_exposure_unbound";
+            if (verb == "payload-vitals")
+                return std::format("stock-dock-gas-vitals\t{:.6f}\t{:.6f}\t{}",
+                    hp->GetPropertyValueInContainer(save), regen->GetPropertyValueInContainer(save),
+                    silverfish::fixture::stock_damage::describe(*witness));
+            if (!pawn->K2_TeleportTo(exposure.origin, exposure.facing))
+                return "dock_payload_fixture_exposure_restore_position";
+            hp->SetPropertyValueInContainer(save, exposure.health);
+            regen->SetPropertyValueInContainer(save, exposure.regen);
+            exposure = {};
+            return "stock-dock-gas-restored";
+        }
         if (verb == "payload-clear-adopted" && host)
         {
             auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);

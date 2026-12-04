@@ -8,6 +8,53 @@
 
     thread_local std::array<PayloadGraph, 8> projectile_payload_graphs;
 
+    struct ProjectilePropSource
+    {
+        U::FWeakObjectPtr prop, shooter;
+    };
+
+    thread_local U::FWeakObjectPtr projectile_prop_world;
+    thread_local std::unordered_map<U::UObject*, ProjectilePropSource> projectile_prop_sources;
+
+    void remember_projectile_prop(U::UWorld* world, U::AActor* prop, U::UObject* shooter)
+    {
+        if (!explosion_authority(shooter, world)) return;
+        if (projectile_prop_world.Get() != world)
+        {
+            projectile_prop_sources.clear();
+            projectile_prop_world = world;
+        }
+        constexpr std::size_t limit = 256;
+        if (projectile_prop_sources.size() >= limit)
+            std::erase_if(projectile_prop_sources, [](const auto& entry) {
+                return !entry.second.prop.Get() || !entry.second.shooter.Get();
+            });
+        if (projectile_prop_sources.size() < limit)
+            projectile_prop_sources.insert_or_assign(prop, ProjectilePropSource{prop, shooter});
+    }
+
+    U::UObject* resolve_projectile_prop_shooter(U::UWorld* world, U::UObject* source)
+    {
+        if (!U::IsInGameThreadRaw() || projectile_prop_sources.empty() ||
+            projectile_prop_world.Get() != world || !resident_listen_world(world)) return nullptr;
+        // A deployed prop can hand damage to a mounted stock child actor.
+        // Follow only live, reciprocal ChildActorComponent links.
+        for (int depth = 0; depth < 4 && reflected::live(source); ++depth)
+        {
+            if (const auto found = projectile_prop_sources.find(source); found != projectile_prop_sources.end())
+            {
+                auto* shooter = found->second.shooter.Get();
+                return found->second.prop.Get() == source && explosion_authority(source, world) &&
+                    explosion_authority(shooter, world) ? shooter : nullptr;
+            }
+            auto* parent = property<U::FWeakObjectProperty>(source, STR("ParentComponent"));
+            auto* mount = parent ? parent->GetPropertyValueInContainer(source).Get() : nullptr;
+            if (!reflected::live(mount) || object(mount, STR("ChildActor")) != source) return nullptr;
+            source = mount->GetOuterPrivate();
+        }
+        return nullptr;
+    }
+
     void begin_projectile_payload(Iteration& call, U::UObject* context, U::FFrame& frame)
     {
         static const U::FName payload_graph{STR("ExecuteUbergraph_BP_ExlposivePayload")};
@@ -94,9 +141,12 @@
         auto* source = projectile_child_source(actor, world);
         if (!source) return;
         if (resident_listen_world(world))
+        {
             // Publish after the spawning graph has had a chance to set the
             // child's original velocity. Its stock effect and lifetime stay on the actor.
+            remember_projectile_prop(world, actor, object(source, STR("Instigator")));
             props::observe_stock_loot_birth(world, actor);
+        }
         else if (guest_network_world(world))
             silverfish::native_guest_primary_input::observe_projectile_prop(source, actor);
     }
@@ -273,7 +323,11 @@
             silverfish::physics_body::VelocityWriter motion{mesh};
             if (motion.qualified() && motion.apply(pose.velocity, pose.spin) && spawned.Get() == actor &&
                 saved_world.Get() == world)
-                if (const auto reference = props::publish_runtime_prop(world, actor, scope)) return reference;
+                if (const auto reference = props::publish_runtime_prop(world, actor, scope))
+                {
+                    remember_projectile_prop(world, actor, saved_shooter.Get());
+                    return reference;
+                }
         }
         if (spawned.Get() == actor && saved_world.Get() == world && reflected::live_actor(actor, world)) actor->K2_DestroyActor();
         return 0;
