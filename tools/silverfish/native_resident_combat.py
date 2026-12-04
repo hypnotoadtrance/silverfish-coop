@@ -338,8 +338,6 @@ class HostCombat:
         if (not host.resident_native_host or not bridge.local_bridge or visit is None
                 or time.monotonic() - host.last_seen > 3 or host.party.get("wipe")):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
-        if self.quarantined.get(character) == visit:
-            raise party.RuleError("native_weapon_shot_verification_required")
         # Authored targets can belong to a streamed sublevel. Native settlement
         # verifies the exact actor and its visible level against this visit's live world.
         player = host.party["players"].get(character)
@@ -347,7 +345,9 @@ class HostCombat:
                 or action == DIG and player.get("downed") is not False):
             raise party.RuleError("native_weapon_shot_player_unavailable")
 
-        history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(action, self.completed)
+        # Shots, projectile contacts, and reloads share the ordered magazine state.
+        lane = action if action in (MELEE, DIG) else SHOT
+        history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(lane, self.completed)
         recorded_visit, receipts = history.get(character, (None, None))
         if recorded_visit != visit:
             receipts = OrderedDict()
@@ -357,6 +357,8 @@ class HostCombat:
             if fingerprint == (action, operation, body):
                 return result
             raise party.RuleError("native_weapon_shot_sequence_conflict")
+        if self.quarantined.get(character, {}).get(lane) == visit:
+            raise party.RuleError("native_weapon_shot_verification_required")
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_weapon_shot_sequence_expired")
 
@@ -377,7 +379,9 @@ class HostCombat:
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
-                self.quarantine(host, visit, operation, status)
+                self.quarantined.setdefault(character, {})[lane] = visit
+                host.control.event("native_weapon_shot_unverified", character_id=character, action=action,
+                                   operation_id=operation, reason=status[:160])
             raise party.RuleError(status or "native_weapon_shot_reply_unavailable")
 
         record = _REPORT[action]
@@ -395,9 +399,3 @@ class HostCombat:
             for departed in candidates.keys() - active.keys():
                 candidates.pop(departed, None)
         return result
-
-    def quarantine(self, host, visit, operation, reason):
-        # An explicitly unverified native mutation needs reconciliation before later reports.
-        self.quarantined[visit.character] = visit
-        host.control.event("native_weapon_shot_unverified", character_id=visit.character,
-                           operation_id=operation, reason=reason[:160])

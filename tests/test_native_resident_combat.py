@@ -360,6 +360,70 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dx")
             self.assertEqual([call.args[1][-2] for call in dispatch.await_args_list], [streamed, foreign, mixed])
 
+    async def test_unverified_melee_keeps_confirmed_receipts_and_allows_firearm_and_shovel_actions(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        source = f"{SESSION}@{EPOCH}"
+        accepted = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied"}
+        unverified = "mutation_unverified_guest_melee_contact_readback"
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit) as lookup,
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=(
+                {**accepted, "effect": "hit"}, {"status": unverified}, {**accepted, "effect": "-"},
+                {**accepted, "effect": "-"}, {**accepted, "effect": "hit"},
+            ))) as dispatch,
+        ):
+            original = f"{source}@1@{MELEE_CONTACT}"
+            receipt = await state.apply(host, bridge, "peer", OWNER, OP, original, combat.MELEE)
+            with self.assertRaisesRegex(combat.party.RuleError, unverified):
+                await state.apply(host, bridge, "peer", OWNER, "4" * 32, f"{source}@2@{MELEE_CONTACT}", combat.MELEE)
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, original, combat.MELEE), receipt)
+            with self.assertRaisesRegex(combat.party.RuleError, "verification_required"):
+                await state.apply(host, bridge, "peer", OWNER, "5" * 32, f"{source}@3@{MELEE_CONTACT}", combat.MELEE)
+            await state.apply(host, bridge, "peer", OWNER, "6" * 32, f"{source}@4@{SHOT}", combat.SHOT)
+            await state.apply(host, bridge, "peer", OWNER, "7" * 32, f"{source}@5@{DIG_CONTACT}", combat.DIG)
+            destination = "8" * 32
+            lookup.return_value = native_guest_inventory.Visit(SESSION, destination, AREA, OWNER, PAWN)
+            returned = await state.apply(
+                host, bridge, "peer", OWNER, "9" * 32, f"{SESSION}@{destination}@1@{MELEE_CONTACT}", combat.MELEE)
+            self.assertEqual(returned[combat.MeleeContactInput.result_key]["effect"], "hit")
+            self.assertEqual([call.args[1][0] for call in dispatch.await_args_list],
+                             [combat.MELEE, combat.MELEE, combat.SHOT, combat.DIG, combat.MELEE])
+        host.control.event.assert_called_once_with("native_weapon_shot_unverified", character_id=OWNER,
+                                                   action=combat.MELEE, operation_id="4" * 32, reason=unverified)
+
+    async def test_unverified_ammo_debit_still_blocks_reload_and_projectile_contact(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        source = f"{SESSION}@{EPOCH}"
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        reload = f"{GUID}|{ammo}|0|3|64|61|{'1' * 32},64,61"
+        unverified = "mutation_unverified_weapon_shot_ammo"
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+            patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=(
+                {"status": unverified},
+                {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "hit"},
+            ))) as dispatch,
+        ):
+            with self.assertRaisesRegex(combat.party.RuleError, unverified):
+                await state.apply(host, bridge, "peer", OWNER, OP, f"{source}@1@{SHOT}", combat.SHOT)
+            for action, body in ((combat.CONTACT, CONTACT), (combat.RELOAD, reload)):
+                with self.assertRaisesRegex(combat.party.RuleError, "verification_required"):
+                    await state.apply(host, bridge, "peer", OWNER, "4" * 32, f"{source}@2@{body}", action)
+            await state.apply(host, bridge, "peer", OWNER, "5" * 32, f"{source}@3@{MELEE_CONTACT}", combat.MELEE)
+            self.assertEqual([call.args[1][0] for call in dispatch.await_args_list], [combat.SHOT, combat.MELEE])
+
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
                                stopping=False, party={"players": {OWNER: {"downed": False}},
