@@ -136,9 +136,17 @@ async def prove_guest_streamed_timed(shared, fixture, client, identity):
     assert await _timed_action(fixture, "observe") == baseline
     _write(shared, "a-timed-pickup-in-room", identity, source=baseline[0])
     changed = await _read(shared, "b-timed-pickup-host-unloaded", identity, timeout=30)
+
+    def published():
+        key = native_resident_placed_pickup.FRAME
+        frame = client.gameplay_snapshots.read_only_section(key, client.gameplay.get(key))
+        if frame and frame.get("epoch") == identity["visit"] and client.gameplay_seen >= changed["observed_at"]:
+            return frame
+        return None
+
     # Observe a new snapshot in the same visit before checking the local stock actor.
-    await wait_for(lambda: client.gameplay.get(native_resident_placed_pickup.FRAME, {}).get("epoch") == identity["visit"]
-                   and client.gameplay_seen >= changed["observed_at"], "a post-unload stock snapshot", timeout=10)
+    frame = await wait_for(published, "a post-unload stock snapshot", timeout=10)
+    assert baseline[0] not in frame["items"]
     assert await _timed_action(fixture, "observe") == baseline
     assert fingerprint(client.bridge.process.profile) == files
     _write(shared, "a-timed-pickup-host-unloaded", identity, source=baseline[0], visible=True, verified=True)
