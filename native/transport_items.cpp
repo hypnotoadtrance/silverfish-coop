@@ -3809,21 +3809,35 @@ namespace
 #include "resident_stock_drop.inc"
 #include "resident_sealed_package.inc"
 
-    bool resident_use_avatar_slot(Unreal::UObject* manager, Unreal::UFunction* function, const void* parameters)
+    struct ResidentInventoryInsert
     {
+        Unreal::UObject* widget;
+        std::int32_t index;
+    };
+
+    Unreal::UFunction* resident_inventory_insert(Unreal::UObject* manager)
+    {
+        auto* function = manager->GetClassPrivate()->GetFunctionByNameInChain(entries->insert_item);
         auto* target = field<Unreal::FObjectProperty>(function, STR("InventoryWidget"));
         auto* index = field<Unreal::FIntProperty>(function, STR("Index"));
         const auto input = [](Unreal::FProperty* parameter, int offset) {
             return parameter && parameter->GetOffset_Internal() == offset && parameter->HasAnyPropertyFlags(Unreal::CPF_Parm) &&
                 !parameter->HasAnyPropertyFlags(Unreal::CPF_OutParm | Unreal::CPF_ReturnParm);
         };
-        if (!parameters || function != manager->GetClassPrivate()->GetFunctionByNameInChain(entries->insert_item) ||
-            function->GetOuterPrivate() != manager->GetClassPrivate() ||
+        if (!function || function->GetOuterPrivate() != manager->GetClassPrivate() ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
             function->GetNumParms() != 2 || function->GetReturnProperty() ||
-            function->GetParmsSize() < 12 || function->GetParmsSize() > 16 || !input(target, 0) || !input(index, 8))
-            return false;
-        auto* card = object_value(target, parameters);
+            function->GetParmsSize() < offsetof(ResidentInventoryInsert, index) + sizeof(std::int32_t) ||
+            function->GetParmsSize() > sizeof(ResidentInventoryInsert) ||
+            !input(target, offsetof(ResidentInventoryInsert, widget)) ||
+            !input(index, offsetof(ResidentInventoryInsert, index))) return nullptr;
+        return function;
+    }
+
+    bool resident_use_avatar_slot(Unreal::UObject* manager, Unreal::UFunction* function, const void* parameters)
+    {
+        if (!parameters || function != resident_inventory_insert(manager)) return false;
+        auto* card = object_value(field<Unreal::FObjectProperty>(function, STR("InventoryWidget")), parameters);
         return live(card) && card == object_field(resident_use.screen.Get(), STR("PlayerCard")) &&
             same_widget_player(card, resident_use.controller.Get(), resident_use.pawn.Get());
     }
@@ -3841,8 +3855,17 @@ namespace
         if (!row || (row->ammo && *row->ammo != count) ||
             (cursor ? drag.manager.Get() != manager || drag.item_class.Get() != type || drag.guid != guid ||
                 drag.count != count : !row->ammo)) return false;
-        auto* finish_cursor = cursor ? stock_no_args(manager, row->ammo ? entries->clear_held : entries->return_item) : nullptr;
+        const bool restore = cursor && !row->ammo;
+        auto* finish_cursor = !cursor ? nullptr : restore ? resident_inventory_insert(manager) :
+            stock_no_args(manager, entries->clear_held);
         if (cursor && !finish_cursor) return false;
+        auto* panel = resident_use.panel.Get();
+        if (restore)
+        {
+            auto* target = field<Unreal::FObjectProperty>(finish_cursor, STR("InventoryWidget"));
+            if (!panel || !target || !target->GetPropertyClass().Get() ||
+                !panel->IsA(target->GetPropertyClass().Get())) return false;
+        }
 
         auto* controller = resident_use.controller.Get();
         return open_guest_blueprint(manager, save, type, cursor, resident_use.world.Get(), resident_use.pawn.Get(),
@@ -3857,7 +3880,8 @@ namespace
                     resident_use.drag = {};
                     // A stock drag can move the real row to the cursor. Return
                     // it by the inventory's normal route before opening Read.
-                    manager->ProcessEvent(finish_cursor, nullptr);
+                    ResidentInventoryInsert placement{panel, -1};
+                    manager->ProcessEvent(finish_cursor, restore ? &placement : nullptr);
                     if (!current()) return false;
                     auto* holding = field<Unreal::FBoolProperty>(manager, STR("HoldingItem"));
                     if (!holding || holding->GetPropertyValueInContainer(manager)) return false;

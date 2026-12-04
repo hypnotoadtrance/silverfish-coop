@@ -889,7 +889,7 @@ namespace
                 ? function : nullptr;
         };
         const auto before = vital->GetPropertyValueInContainer(save);
-        if (action == 24)
+        if (action == 24 || blueprint)
         {
             auto* begin = script(STR("InitiateItemTake"), 0, 0);
             auto* take = script(STR("FinalTakeItem"), 0, 0);
@@ -917,11 +917,14 @@ namespace
             };
             if (!drag()) return "stock_personal_use_drag_unavailable";
             struct InsertArgs { U::UObject* panel; std::int32_t index; };
-            InsertArgs cancel{backpack, -1};
-            manager->ProcessEvent(insert, &cancel);
-            if (!current() || !bool_field(manager, STR("HoldingItem"), false) || count() != 1 ||
-                vital->GetPropertyValueInContainer(save) != before) return "stock_personal_use_cancel_changed_item";
-            if (!drag()) return "stock_personal_use_drag_unavailable";
+            if (!blueprint)
+            {
+                InsertArgs cancel{backpack, -1};
+                manager->ProcessEvent(insert, &cancel);
+                if (!current() || !bool_field(manager, STR("HoldingItem"), false) || count() != 1 ||
+                    vital->GetPropertyValueInContainer(save) != before) return "stock_personal_use_cancel_changed_item";
+                if (!drag()) return "stock_personal_use_drag_unavailable";
+            }
             InsertArgs put{avatar, -1};
             manager->ProcessEvent(insert, &put);
             if (!same_owner()) return "stock_personal_use_owner_changed";
@@ -938,7 +941,7 @@ namespace
                     return "stock_personal_use_drag_confirmation_unavailable";
                 modal->ProcessEvent(confirm, nullptr);
             }
-            if (vital->GetPropertyValueInContainer(save) <= before)
+            if (!blueprint && vital->GetPropertyValueInContainer(save) <= before)
                 return std::format("stock_personal_use_drag_no_effect\t{}\t{}",
                     live(modal) ? RC::to_utf8_string(modal->GetClassPrivate()->GetPathName()) : "-",
                     bool_field(manager, STR("HoldingItem"), true));
@@ -958,7 +961,7 @@ namespace
                 return "stock_personal_use_wrappers_unavailable";
             manager->ProcessEvent(open, &card);
             if (!current() || object_field(menu, STR("Item Card")) != card) return "stock_personal_use_menu_unavailable";
-            if (blueprint || kit || package)
+            if (kit || package)
             {
                 auto* read = menu->GetFunctionByNameInChain(U::FName{
                     STR("BndEvt__ItemContextMenu_Button_Use_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature"), U::FNAME_Find});

@@ -2323,6 +2323,7 @@ async def prove_guest_personal_use(shared, fixture, client, identity):
         **identity, "guid": guid, "food_before": float(start), "food_after": float(finish),
         "entry": "avatar-drag",
         "operation_id": outcome["operation_id"], "blueprint": blueprint, "recipe": recipe_index,
+        "blueprint_entry": "avatar-drag",
         "guest_time_shift": time_shift,
     })
 
@@ -2340,6 +2341,7 @@ async def prove_host_personal_use(shared, fixture, engine, host, identity, chara
     runtime.write_json(shared / "b-stock-use-seed.json", {**identity, "guid": guid, "blueprint": blueprint})
     guest = await message(shared / "a-stock-use-applied.json", lambda row: quick_slot_match(identity, row), timeout=27)
     assert guest["guid"] == guid and guest["blueprint"] == blueprint and guest["entry"] == "avatar-drag"
+    assert guest["blueprint_entry"] == "avatar-drag"
     body = await engine.bridge.capture_guest_inventory(
         host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     rows = {parts[3]: parts for line in body.splitlines() if (parts := line.split(b"\t", 5))[0] == b"item"}
