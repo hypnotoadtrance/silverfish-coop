@@ -43,10 +43,12 @@ class InitialEntryRetry:
         self._visit = None
         self._arrival_sequence = None
         self.failures = 0
+        self.return_errors = 0
 
     def _matches(self, client: "Client", visit, snapshot: dict) -> bool:
         if self._visit != visit:
             self._visit, self._arrival_sequence, self.failures = visit, None, 0
+            self.return_errors = 0
         # Hydration is retained across stock pawn replacement, even after ready() becomes false.
         if (client.guest_inventory_bootstrap.hydrated is not None
                 or snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
@@ -67,8 +69,16 @@ class InitialEntryRetry:
                 or snapshot["sequence"] <= self._arrival_sequence):
             return False
         self._arrival_sequence = None
+        self.return_errors = 0
         self.failures += 1
         return self.failures >= self.limit
+
+    def observe_return_error(self, client: "Client", visit, snapshot: dict) -> bool:
+        if (not self._matches(client, visit, snapshot) or self._arrival_sequence is None
+                or snapshot["sequence"] < self._arrival_sequence):
+            return False
+        self.return_errors += 1
+        return self.return_errors >= self.limit
 
 
 class EmptyZoneRetry:

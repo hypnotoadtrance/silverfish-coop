@@ -7470,6 +7470,7 @@ class Client:
             self.last_game = self.bridge.snapshot() or self.last_game
             self.control.event("native_game_join_timeout", zone_epoch=self.zone_epoch,
                                phase=self.last_game.get("state"), map=self.last_game.get("map"),
+                               diagnostic=self.last_game.get("diagnostic"),
                                sent=self.transport.game_packets_sent, received=self.transport.game_packets_received,
                                local_datagrams=self.transport.game_local_datagrams)
             raise
@@ -7551,7 +7552,17 @@ class Client:
                 state = current or state
             await self.leave_for_rejoin(state, destination)
         else:
-            await self.leave_for_rejoin(state)
+            try:
+                await self.leave_for_rejoin(state)
+            except (OSError, RuntimeError) as error:
+                if (previous is not None or not native_zone_rejoin.may_join(self, return_visit)
+                        or not self.initial_entry_retry.observe_return_error(self, return_visit, state)):
+                    raise
+                self.session_stop_reason = "native_guest_initial_return_failed"
+                self.stopping = True
+                self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2],
+                                   reason=str(error)[:200], attempts=self.initial_entry_retry.return_errors)
+                raise native_zone_rejoin.InitialEntryFailed("The game could not recover the initial multiplayer connection") from error
         if not native_zone_rejoin.may_join(self, return_visit):
             return
         if (self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True

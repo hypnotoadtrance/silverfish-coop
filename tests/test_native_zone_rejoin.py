@@ -76,6 +76,34 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(13, title=True)))
         self.assertEqual(self.retry.failures, 1)
 
+    async def test_client_stops_when_the_proven_initial_arrival_cannot_return(self):
+        entry = self.frame(10)
+        self.retry.observe_entry(self.client, self.visit, entry)
+        self.client.bridge.snapshot.return_value = entry
+        self.client.leave_for_rejoin.side_effect = RuntimeError("The native guest return was refused")
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "return was refused"):
+                await Client.reconcile_game(self.client)
+            self.assertFalse(self.client.stopping)
+
+        with self.assertRaisesRegex(InitialEntryFailed, "could not recover"):
+            await Client.reconcile_game(self.client)
+
+        self.assertTrue(self.client.stopping)
+        self.client.open_game_link.assert_not_called()
+        self.client.control.event.assert_called_once_with(
+            "native_guest_initial_return_failed", zone_epoch=self.visit[1], map=CITY,
+            reason="The native guest return was refused", attempts=3,
+        )
+
+    def test_unscoped_return_errors_do_not_consume_initial_recovery(self):
+        entry = self.frame(10)
+        self.retry.observe_entry(self.client, self.visit, entry)
+        for _ in range(3):
+            self.assertFalse(self.retry.observe_return_error(self.client, self.visit, dict(entry, save_scope="d" * 32)))
+            self.assertFalse(self.retry.observe_return_error(self.client, self.visit, self.frame(9)))
+        self.assertEqual(self.retry.return_errors, 0)
+
     def test_new_visit_resets_failures_and_warm_recovery_never_uses_the_cap(self):
         for sequence in (1, 3):
             self.retry.observe_entry(self.client, self.visit, self.frame(sequence))

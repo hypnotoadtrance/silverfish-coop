@@ -271,6 +271,20 @@ namespace
         return server && (!*server || *server == network.server);
     }
 
+    bool owns_unbound_arrival(U::UWorld* world)
+    {
+        auto* instance = guest->ordinary_instance.Get();
+        auto* driver = guest->driver.Get();
+        if (guest->stage != Stage::joining || !instance || !driver ||
+            object_field(world, STR("OwningGameInstance")) != instance ||
+            object_field(world, STR("NetDriver")) != driver || census::world_package(world) != guest->map)
+            return false;
+        const auto authority = object_field(world, STR("AuthorityGameMode"));
+        const auto server = object_field(driver, STR("ServerConnection"));
+        // LoadMap qualified the driver and connection before the local pawn could bind.
+        return authority && !*authority && server && (!*server || *server == guest->server.Get());
+    }
+
     bool owns_replacement_world(U::UWorld* world)
     {
         auto* instance = guest->ordinary_instance.Get();
@@ -736,8 +750,10 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
 {
     if (!U::IsInGameThreadRaw() || !ordinary_active() || guest->closing || guest->id != id || save::selected_id() != id)
         return refused("The co-op save scope did not match");
-    if (!world || (current && current->world != world) || !guest->save.Get() ||
-        (!current && guest->stage != Stage::disconnected && !returning_to_title()))
+    if (!world || (current && current->world != world) || !guest->save.Get())
+        return refused("The current native guest view is unavailable");
+    const bool exact_arrival = owns_unbound_arrival(world);
+    if (!current && !exact_arrival && guest->stage != Stage::disconnected && !returning_to_title())
         return refused("The current native guest view is unavailable");
     const auto acknowledge_return = [](save::TitleResult result) {
         if (result.accepted) guest->ordinary_return_requested = true;
@@ -761,7 +777,7 @@ save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<ti
     const auto result = request_leave(world, current);
     if (result.accepted) return acknowledge_return(result);
     const bool exact_source = guest->world.Get() == world || (guest->stage == Stage::joining && guest->source.Get() == world);
-    if (!(exact_source && owns_return_connection(world)) && !owns_replacement_world(world))
+    if (!exact_arrival && !(exact_source && owns_return_connection(world)) && !owns_replacement_world(world))
         return refused("The outgoing native guest world or connection did not match");
     guest->return_source = world;
     if (!travel::request_guest_source_title(world, guest->ordinary_instance.Get()))
