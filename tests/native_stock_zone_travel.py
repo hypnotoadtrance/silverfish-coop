@@ -4253,9 +4253,12 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         assert item == NINE_MM_BALL.item_path and int(RELOAD_ROUNDS.search(text)[1]) == 9
     completed = f"{MOUNTED_JOURNAL_QUEST}|{native_board_contract.COMPLETE}|{final}|{MOUNTED_JOURNAL_TABLE}"
     followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
+    stock_id_followup = f"{RUNTIME_JOURNAL_QUEST}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST,
                                  f"{MOUNTED_JOURNAL_QUEST}|{final}|{final}|{MOUNTED_JOURNAL_TABLE}")
     assert await fixture.action(74, "mounted-view-child") == b"stock-mounted-journal-absent"
+    if "debt_before" not in ready:
+        assert await fixture.action(74, "mounted-view-stock-id-child") == b"stock-mounted-journal-absent"
     menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
     began = time.time()
     target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
@@ -4289,6 +4292,10 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
             await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
             await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
             assert await fixture.action(74, "mounted-view-child") == f"stock-mounted-journal-visible\t1\t{final}".encode("ascii")
+            if not voucher:
+                await verify_guest_quest_row(client, RUNTIME_JOURNAL_QUEST, stock_id_followup)
+                assert await fixture.action(74, "mounted-view-stock-id-child") == (
+                    f"stock-mounted-journal-visible\t1\t{final}".encode("ascii"))
             if voucher:
                 await wait_for(lambda: discarded, "the discarded stock settlement reply", timeout=8)
                 expected_debt = ready["debt_before"] - 3_000_000
@@ -4314,8 +4321,9 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     replay = await client.gameplay_action("native-quest-turnin", operation, target)
     assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
         native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
-    assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
-                                   "template": MOUNTED_JOURNAL_TABLE}], replay
+    children = (MOUNTED_JOURNAL_FOLLOWUP,) if voucher else (MOUNTED_JOURNAL_FOLLOWUP, RUNTIME_JOURNAL_QUEST)
+    assert replay["followups"] == [{"quest_id": child, "step": 1, "present": False,
+                                   "template": MOUNTED_JOURNAL_TABLE} for child in children], replay
     if voucher_debt:
         assert replay["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], replay
         assert (replay["objective_guid"], replay["objective_units_remaining"]) == (objective, 8), replay
@@ -4326,6 +4334,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
+        **({"stock_id_followup": stock_id_followup} if not voucher else {}),
         **({"debt": voucher_debt, "live_bandage_guid": bandage, "lost_reply_recovered": discarded is not None,
             "objective_guid": objective, "objective_units": [9, 8]}
            if voucher_debt else {}),
@@ -4333,7 +4342,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
                    all(name + "|" not in client.stock_quest_journal.applied
-                       for name in (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_FOLLOWUP)),
+                       for name in (MOUNTED_JOURNAL_QUEST, *children)),
                    "retirement of the test quest chain", timeout=8)
     runtime_ready = await message(shared / "b-runtime-board-enabled.json", match, timeout=10)
     objective = runtime_ready["objective_guid"]
@@ -4465,6 +4474,8 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
         assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"
     assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
     assert await fixture.action(72, "mounted-retire-child") == b"stock-mounted-journal-absent"
+    if not voucher:
+        assert await fixture.action(72, "mounted-retire-stock-id-child") == b"stock-mounted-journal-absent"
     assert checkpoint_unchanged(), "The mounted quest chain changed the disk checkpoint"
     runtime.write_json(shared / "b-mounted-board-cleaned.json", identity)
     assert await fixture.action(72, "mounted-runtime-board-enable") == b"stock-mounted-board-enabled"

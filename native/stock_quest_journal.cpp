@@ -825,26 +825,56 @@ bool journal::paint_runtime_offer(U::UScriptStruct* schema, void* prepared_row, 
     return quests.bind_display() && write_runtime_offer(quests, prepared_row, source, true);
 }
 
-void journal::resolve_followup_tables(U::UScriptStruct* schema, std::string_view parent,
+void journal::resolve_followup_tables(U::FStructProperty* quest_type, std::string_view parent,
     const void* active_parent, std::span<QuestTemplate> children)
 {
+    if (!quest_type || children.empty()) return;
     QuestMap quests;
-    quests.type = schema;
-    if (children.empty() || !quests.bind_display()) return;
+    quests.type = quest_type->GetStruct().Get();
     auto* stock = stock_table(quests);
-    const auto tables = mounted_quest_tables(quests, stock);
     const auto parent_key = known_name(parent);
-    const auto parent_path = parent_key && active_parent && (!stock || !stock->FindRowUnchecked(*parent_key))
-        ? mounted_source(quests, tables, *parent_key, active_parent) : std::string{};
-    const auto preferred = std::ranges::find(tables, parent_path, &LoadedQuestTable::path);
+    PropertyValue comparison{nullptr, {quest_type}};
+    if (parent_key && active_parent && quests.bind_steps())
+    {
+        comparison.reset(quest_type->AllocateAndInitializeValue());
+        if (comparison) quest_type->CopyCompleteValue(comparison.get(), active_parent);
+    }
+    const auto same_parent = [&](const void* row) {
+        if (!row || !comparison) return false;
+        // Completion advances the journal step without changing the authored quest definition.
+        quests.step->SetPropertyValueInContainer(comparison.get(), quests.step->GetPropertyValueInContainer(row));
+        return quest_type->Identical(comparison.get(), row);
+    };
+    const bool stock_parent = stock && parent_key && same_parent(stock->FindRowUnchecked(*parent_key));
+    const bool needs_mounted = !stock_parent || std::ranges::any_of(children, [&](const auto& child) {
+        const auto name = known_name(child.id);
+        return name && !stock->FindRowUnchecked(*name);
+    });
+    const auto tables = needs_mounted && quests.bind_display() ?
+        mounted_quest_tables(quests, stock) : std::vector<LoadedQuestTable>{};
+    const LoadedQuestTable* preferred{};
+    if (!stock_parent && parent_key)
+    {
+        for (const auto& candidate : tables)
+        {
+            if (!same_parent(candidate.table->FindRowUnchecked(*parent_key))) continue;
+            if (preferred) { preferred = nullptr; break; }
+            preferred = &candidate;
+        }
+    }
 
     for (auto& child : children)
     {
         const auto key = known_name(child.id);
         if (!key) continue;
         const LoadedQuestTable* source{};
-        const void* definition = preferred != tables.end() ? preferred->table->FindRowUnchecked(*key) : nullptr;
-        if (definition) source = &*preferred;
+        const void* definition = preferred ? preferred->table->FindRowUnchecked(*key) : nullptr;
+        if (definition) source = preferred;
+        else if (const auto* fallback = stock ? stock->FindRowUnchecked(*key) : nullptr)
+        {
+            child.row = fallback;
+            continue;
+        }
         else
         {
             for (const auto& candidate : tables)

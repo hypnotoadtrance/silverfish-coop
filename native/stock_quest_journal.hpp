@@ -72,7 +72,7 @@ namespace silverfish::native_stock_quest_journal
     // Capture the offer while the authored rows are still bound to the current board.
     void describe_offers(RC::Unreal::FStructProperty* offer_type, std::span<QuestTemplate> offers);
     bool paint_runtime_offer(RC::Unreal::UScriptStruct* schema, void* prepared_row, std::string_view source);
-    void resolve_followup_tables(RC::Unreal::UScriptStruct* schema, std::string_view parent,
+    void resolve_followup_tables(RC::Unreal::FStructProperty* quest_type, std::string_view parent,
         const void* active_parent, std::span<QuestTemplate> children);
     bool valid_template_table(std::string_view path);
     const void* loaded_template(RC::Unreal::UScriptStruct* schema, std::string_view id, std::string_view path);

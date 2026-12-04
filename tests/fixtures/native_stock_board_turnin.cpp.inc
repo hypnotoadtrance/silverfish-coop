@@ -392,6 +392,8 @@ namespace
         constexpr std::array names{
             std::pair{"mounted-retire-dialogue-start", dialogue_start_name},
             std::pair{"mounted-retire-dialogue-stock", stock_dialogue_start_name},
+            std::pair{"mounted-retire-stock-id-child", runtime_quest_name},
+            std::pair{"mounted-view-stock-id-child", runtime_quest_name},
         };
         const auto extra = std::ranges::find_if(names, [action](const auto& entry) { return action == entry.first; });
         const auto* row_name = extra != names.end() ? extra->second
@@ -521,6 +523,16 @@ namespace
             U::FScriptArrayHelper sequence(follows, follows->ContainerPtrToValuePtr<void>(mounted));
             if (sequence.Num() != 0) return "stock_mounted_journal_source_changed";
             follows_name->SetPropertyValue(sequence.GetRawPtr(sequence.AddValues(1)), followup);
+            if (!deposit)
+            {
+                const U::FName stock_child{runtime_quest_name, U::FNAME_Find};
+                if (stock_child.IsNone() || !stock->FindRowUnchecked(stock_child) || active.row(stock_child))
+                    return "stock_mounted_journal_stock_child_unavailable";
+                table->AddRow(stock_child, next, schema);
+                if (!table->FindRowUnchecked(stock_child))
+                    return "stock_mounted_journal_stock_child_unavailable";
+                follows_name->SetPropertyValue(sequence.GetRawPtr(sequence.AddValues(1)), stock_child);
+            }
             if (deposit)
             {
                 auto* objectives = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
@@ -588,7 +600,8 @@ namespace
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 reward->GetPropertyValueInContainer(entry), xp->GetPropertyValueInContainer(entry));
         }
-        if (role != Role::client || (action != "mounted-view" && action != "mounted-view-child"))
+        if (role != Role::client || (action != "mounted-view" && action != "mounted-view-child" &&
+            action != "mounted-view-stock-id-child"))
             return "stock_mounted_journal_fixture_invalid";
         if (!entry) return "stock-mounted-journal-absent";
         const auto* definition = table ? table->FindRowUnchecked(name) : nullptr;

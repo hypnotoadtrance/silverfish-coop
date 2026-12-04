@@ -15,6 +15,7 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -541,6 +542,7 @@ namespace
         std::optional<int> step;
         bool present{};
         std::string table;
+        bool suppress_stock{};
     };
 
     std::optional<std::vector<Followup>> followups(const QuestFields& fields, const Map& active, U::FName parent, const void* row)
@@ -558,19 +560,13 @@ namespace
                 std::ranges::find(result, name, &Followup::key) != result.end()) return {};
             if (const auto* existing = active.get(name))
                 result.push_back({name, fields.step->GetPropertyValueInContainer(existing), true, {}});
-            else if (const auto* definition = table ? table->FindRowUnchecked(name) : nullptr)
-            {
-                const auto step = fields.start(definition);
-                if (!step) return {};
-                result.push_back({name, step, false, {}});
-            }
             else
             {
                 mounted.push_back({quest_text(name), nullptr, {}});
                 result.push_back({name, {}, false, {}});
             }
         }
-        journal::resolve_followup_tables(fields.schema, quest_text(parent), row, mounted);
+        journal::resolve_followup_tables(static_cast<U::FStructProperty*>(active.value), quest_text(parent), row, mounted);
         const auto* authored_values = fields.followups->ContainerPtrToValuePtr<void>(row);
         const bool matches_stock_chain = !mounted.empty() && parent_template && fields.followups->Identical(authored_values,
             fields.followups->ContainerPtrToValuePtr<void>(parent_template));
@@ -583,6 +579,7 @@ namespace
                 next.step = fields.start(missing->row);
                 if (!next.step) return {};
                 next.table = std::move(missing->source);
+                next.suppress_stock = !next.table.empty() && table && table->FindRowUnchecked(next.key);
             }
             else if (!matches_stock_chain) return {};
             ++missing;
@@ -1131,22 +1128,56 @@ namespace
         const Recipe& recipe, U::FName key, Outcome& proof, bool scientist)
     {
         auto& deposits = proof.deposits;
-        if (recipe.empty_consumption)
+        auto* before = active.get(key);
+        if (!before) return "board_objective_active_recipe_required";
+        const auto destroy = [&](void* value) { fields.followups->DestroyAndFreeValue(value); };
+        std::unique_ptr<void, decltype(destroy)> authored{nullptr, destroy}, staged{nullptr, destroy};
+        if (std::ranges::any_of(recipe.followups, &Followup::suppress_stock))
         {
-            auto* row = active.get(key);
-            if (!row) return "mutation_unverified_stock_board_consumption_restore";
-            fields.consumed->SetPropertyValueInContainer(row, false);
+            auto* values = fields.followups->ContainerPtrToValuePtr<void>(before);
+            authored.reset(fields.followups->AllocateAndInitializeValue());
+            staged.reset(fields.followups->AllocateAndInitializeValue());
+            if (!authored || !staged) return "stock_board_followup_preparation_unavailable";
+            fields.followups->CopyCompleteValue(authored.get(), values);
+            fields.followups->CopyCompleteValue(staged.get(), values);
+            U::FScriptArrayHelper names(fields.followups, staged.get());
+            for (int index = names.Num() - 1; index >= 0; --index)
+            {
+                const auto name = fields.followup_key->GetPropertyValue(names.GetRawPtr(index));
+                const auto found = std::ranges::find(recipe.followups, name, &Followup::key);
+                if (found != recipe.followups.end() && found->suppress_stock) names.RemoveValues(index, 1);
+            }
         }
+        const U::FWeakObjectPtr save{context.save};
         const auto restore = [&] {
-            if (!recipe.empty_consumption) return true;
-            auto* row = active.get(key);
+            if (!recipe.empty_consumption && !authored) return true;
+            Map current;
+            if (save.Get() != context.save || !quest_map(current, context.save, STR("ActiveQuests"), max_journal, fields.schema))
+                return false;
+            auto* row = current.get(key);
             if (!row) return false;
-            fields.consumed->SetPropertyValueInContainer(row, true);
-            return fields.consumed->GetPropertyValueInContainer(row);
+            if (recipe.empty_consumption) fields.consumed->SetPropertyValueInContainer(row, true);
+            if (authored)
+            {
+                auto* values = fields.followups->ContainerPtrToValuePtr<void>(row);
+                fields.followups->CopyCompleteValue(values, authored.get());
+                if (!fields.followups->Identical(values, authored.get())) return false;
+            }
+            return !recipe.empty_consumption || fields.consumed->GetPropertyValueInContainer(row);
         };
         std::optional<std::string_view> error;
         try
         {
+            if (staged)
+            {
+                // Stock turns child names into stock rows during payout. Install a mounted
+                // replacement after verifying the payout, before notifying board listeners.
+                auto* values = fields.followups->ContainerPtrToValuePtr<void>(before);
+                fields.followups->CopyCompleteValue(values, staged.get());
+                if (!fields.followups->Identical(values, staged.get()))
+                    return restore() ? "stock_board_followup_staging_unavailable" : "mutation_unverified_stock_board_restore";
+            }
+            if (recipe.empty_consumption) fields.consumed->SetPropertyValueInContainer(before, false);
             if (context.save != context.receiving && (!deposits.empty() || !recipe.rewards.empty()))
             {
                 std::vector<rewards::BoardObjective> requested;
@@ -1189,7 +1220,7 @@ namespace
         {
             error = "mutation_unverified_stock_board_contract";
         }
-        return restore() ? error : std::optional<std::string_view>{"mutation_unverified_stock_board_consumption_restore"};
+        return restore() ? error : std::optional<std::string_view>{"mutation_unverified_stock_board_restore"};
     }
 }
 
