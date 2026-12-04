@@ -4210,7 +4210,25 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert await fixture.action(74, "mounted-view-child") == b"stock-mounted-journal-absent"
     menu, _ = await open_stock_board(fixture, client, identity, after=menu["open"])
     began = time.time()
-    redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
+    target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
+    discarded = None
+    transport_request = client.transport.request
+
+    async def lose_turnin_reply(payload, *args, **options):
+        nonlocal discarded
+        result = await transport_request(payload, *args, **options)
+        if (discarded is None and result.get("ok") is True and payload.get("action") == "native-quest-turnin"
+                and payload.get("target") == target):
+            discarded = payload["operation_id"]
+            raise link.ActionTimeout("private lost reply after the stock board payout")
+        return result
+
+    if "debt_before" in ready:
+        with patch.object(client.transport, "request", new=lose_turnin_reply):
+            redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
+            await wait_for(lambda: discarded, "the discarded stock settlement reply", timeout=8)
+    else:
+        redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
     assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
@@ -4221,17 +4239,9 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
                      if row.get("event") == "native_wire_board_interaction" and row.get("state") == "completed"
                      and row.get("quest") == MOUNTED_JOURNAL_QUEST), None)
 
-    event = await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8)
-    target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
-    replay = await client.gameplay_action("native-quest-turnin", event["operation_id"], target)
-    assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
-        native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
-    assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
-                                   "template": MOUNTED_JOURNAL_TABLE}], replay
     voucher_debt = None
     bandage = None
     if "debt_before" in ready:
-        assert replay["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], replay
         expected_debt = ready["debt_before"] - 3_000_000
         async with asyncio.timeout(8):
             while await fixture.action(74, "voucher-debt") != f"stock-board-voucher-debt\t{expected_debt}".encode():
@@ -4244,12 +4254,23 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
                 await asyncio.sleep(.1)
         assert len(bandages) == len(prior_bandages) + 1 and set(prior_bandages) <= set(bandages), bandages
         (bandage,) = set(bandages) - set(prior_bandages)
-        assert await client.gameplay_action("native-quest-turnin", event["operation_id"], target) == replay
         voucher_debt = [ready["debt_before"], expected_debt]
+    operation = discarded or (await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8))["operation_id"]
+    replay = await client.gameplay_action("native-quest-turnin", operation, target)
+    assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
+        native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
+    assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
+                                   "template": MOUNTED_JOURNAL_TABLE}], replay
+    if voucher_debt:
+        assert replay["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], replay
+        assert await client.gameplay_action("native-quest-turnin", operation, target) == replay
+        current = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")[1:]
+        assert current == bandages, current
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
-        **({"debt": voucher_debt, "live_bandage_guid": bandage} if voucher_debt else {}),
+        **({"debt": voucher_debt, "live_bandage_guid": bandage, "lost_reply_recovered": discarded is not None}
+           if voucher_debt else {}),
     })
     await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
@@ -4324,12 +4345,14 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
         if voucher:
             assert await fixture.action(72, "voucher-debt") == f"stock-board-voucher-debt\t{debt - 3_000_000}".encode()
             assert guest["debt"] == [debt, debt - 3_000_000] and checkpoint_unchanged()
+            assert guest["lost_reply_recovered"]
             retained = await guest_backpack()
             bandage = guest["live_bandage_guid"]
             assert retained[bandage][1] == "/Game/Classes/Items/Item_Bandage.Item_Bandage_C", retained.get(bandage)
             runtime.write_json(shared / "b-mounted-voucher-proof.json", {
                 **identity, "verified": True, "debt": guest["debt"], "cash": cash, "xp": xp,
                 "live_bandage_guid": bandage,
+                "lost_reply_recovered": True,
             })
     finally:
         assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"

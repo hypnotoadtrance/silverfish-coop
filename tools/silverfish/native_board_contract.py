@@ -38,6 +38,7 @@ MAX_SETTLEMENT_BODY = 256 * 1024
 INVENTORY_TAG = "native-board-inventory"
 INVENTORY_KEY = "native_board_inventory"
 INVENTORY_PAGE = INVENTORY_TAG + "-page"
+INVENTORY_ACK = "native_board_inventory_ack"
 MAX_INVENTORY_ROWS = MAX_OBJECTIVES + 8
 _INSPECTED_FIELDS = ("step_before", "expected_step", "cash", "xp", "remaining")
 
@@ -182,28 +183,30 @@ class InventoryReceipts:
     def __init__(self):
         self.epoch = None
         self.by_ticket = {}
-        self.by_contract = {}
 
-    def record(self, epoch, character, area, pawn, source, quest, operations):
+    def record(self, epoch, character, area, pawn, operations):
         if self.epoch != epoch:
             self.epoch = epoch
             self.by_ticket.clear()
-            self.by_contract.clear()
         ticket = uuid.uuid4().hex
-        key = (character, area, pawn, source, quest)
-        self.by_ticket[ticket] = key, operations
-        self.by_contract[key] = ticket
-        if len(self.by_ticket) > 128:
-            old_ticket = next(iter(self.by_ticket))
-            old_key, _ = self.by_ticket.pop(old_ticket)
-            if self.by_contract.get(old_key) == old_ticket:
-                del self.by_contract[old_key]
-        return {"ticket": ticket, "count": len(operations)}
+        self.by_ticket[ticket] = ((character, area, pawn), operations)
 
-    def previous(self, epoch, character, area, pawn, source, quest):
-        if self.epoch == epoch and (ticket := self.by_contract.get((character, area, pawn, source, quest))):
-            return {"ticket": ticket, "count": len(self.by_ticket[ticket][1])}
+    def frame(self, host, character, pawn):
+        if self.epoch != host.zone_epoch:
+            self.by_ticket.clear()
+            return None
+        area = host.last_game.get("map")
+        for ticket, (owner, operations) in self.by_ticket.items():
+            if owner == (character, area, pawn):
+                return {"ticket": ticket, "count": len(operations), "epoch": self.epoch, "character": character, "map": area}
         return None
+
+    def acknowledge(self, host, character, pawn, ticket):
+        if not isinstance(ticket, str) or self.epoch != host.zone_epoch:
+            return
+        frame = self.frame(host, character, pawn)
+        if frame and frame["ticket"] == ticket:
+            del self.by_ticket[ticket]
 
     def page(self, host, guest_id, character, ticket, target):
         if (not isinstance(ticket, str) or not VISIT_ID.fullmatch(ticket) or not isinstance(target, str)
@@ -212,7 +215,7 @@ class InventoryReceipts:
         session, epoch, index = target.split("@")
         visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
         entry = self.by_ticket.get(ticket)
-        if not visit or epoch != self.epoch or not entry or entry[0][:3] != (character, visit.area, visit.pawn):
+        if not visit or epoch != self.epoch or not entry or entry[0] != (character, visit.area, visit.pawn):
             raise ValueError("native_board_inventory_scope_unavailable")
         index = int(index)
         if index >= len(entry[1]):
@@ -224,40 +227,46 @@ class GuestInventoryReceipts:
     def __init__(self, client):
         self.client = client
         self.scope = None
-        self.pending = {}
+        self.progress = None
         self.delivered = set()
         self.next_attempt = 0.
 
-    def record(self, scope, value):
-        if scope is None or self.client.stock_interaction_scope() != scope:
-            return
-        if (not isinstance(value, dict) or value.keys() != {"ticket", "count"}
-                or not isinstance(value["ticket"], str) or not VISIT_ID.fullmatch(value["ticket"])
-                or type(value["count"]) is not int or not 1 <= value["count"] <= MAX_INVENTORY_ROWS):
-            raise ValueError("Invalid stock board inventory ticket")
-        self.update_scope(scope)
-        if value["ticket"] not in self.delivered:
-            self.pending.setdefault(value["ticket"], (0, value["count"]))
+    def _ticket(self, scope):
+        frame = self.client.gameplay.get(INVENTORY_KEY)
+        if (not isinstance(frame, dict) or not scope
+                or (frame.get("epoch"), frame.get("map"), frame.get("character")) !=
+                (scope[1], scope[2], self.client.invite.get("character_id"))):
+            return None
+        ticket, count = frame.get("ticket"), frame.get("count")
+        if isinstance(ticket, str) and VISIT_ID.fullmatch(ticket) and type(count) is int and 1 <= count <= MAX_INVENTORY_ROWS:
+            return ticket, count
+        return None
 
-    def update_scope(self, scope):
-        if self.scope != scope:
-            self.scope = scope
-            self.pending.clear()
-            self.delivered.clear()
-            self.next_attempt = 0.
+    def acknowledge(self):
+        scope = self.client.stock_interaction_scope()
+        if self.scope == scope and (current := self._ticket(scope)) and current[0] in self.delivered:
+            return current[0]
+        return None
 
     async def poll(self, active):
         client = self.client
         scope = client.stock_interaction_scope() if active else None
         if not scope:
             return
-        self.update_scope(scope)
+        if self.scope != scope:
+            self.scope = scope
+            self.progress = None
+            self.delivered.clear()
+            self.next_attempt = 0.
+        current = self._ticket(scope)
+        if not current or current[0] in self.delivered:
+            return
         save = client.last_game.get("save_scope")
-        if not self.pending or not isinstance(save, str) or not VISIT_ID.fullmatch(save) or time.monotonic() < self.next_attempt:
+        if not isinstance(save, str) or not VISIT_ID.fullmatch(save) or time.monotonic() < self.next_attempt:
             return
         session, visit, area, pawn = scope
-        ticket = next(iter(self.pending))
-        index, count = self.pending[ticket]
+        ticket, count = current
+        index = self.progress[1] if self.progress and self.progress[0] == ticket else 0
         try:
             reply = await client.gameplay_action(INVENTORY_PAGE, ticket, f"{session}@{visit}@{index}")
             page = reply.get(INVENTORY_KEY)
@@ -276,11 +285,11 @@ class GuestInventoryReceipts:
             return
         if index + 1 == count:
             self.delivered.add(ticket)
-            self.pending.pop(ticket, None)
+            self.progress = None
             if client.stock_interaction_scope() == scope:
                 client.guest_ui.queue_stock_inventory(client)
         else:
-            self.pending[ticket] = (index + 1, count)
+            self.progress = (ticket, index + 1)
 
 
 def _parse_followups(raw, proof):
@@ -563,8 +572,6 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                 projection = getattr(host, "scientist_awards", {}).get((actor, quest))
                 if projection and projection[0] == (host.zone_epoch, pawn, board):
                     present[native_resident_scientist.AWARD_KEY] = projection[1]
-                if (inventory := host.board_inventory.previous(host.zone_epoch, actor, area, pawn, board, quest)):
-                    present[INVENTORY_KEY] = inventory
             return present
         if (before["state"] != "qualified" or before["expected_step"] is None
                 or (before["expected_step"] == COMPLETE) != turning_in
@@ -612,7 +619,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             host.scientist_awards[(actor, quest)] = ((host.zone_epoch, pawn, board), award)
             answer[native_resident_scientist.AWARD_KEY] = award
         if actor != "host" and (operations := result.get(INVENTORY_KEY)):
-            answer[INVENTORY_KEY] = host.board_inventory.record(host.zone_epoch, actor, area, pawn, board, quest, operations)
+            host.board_inventory.record(host.zone_epoch, actor, area, pawn, operations)
         return answer
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:

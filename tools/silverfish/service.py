@@ -2925,6 +2925,8 @@ class Host:
                 gameplay[native_rewards.FRAME] = quest_xp
             if self.resident_native_host and (package := self.resident_package_handoff.frame(self, character, pawn)):
                 gameplay[native_package_handoff_journal.FRAME] = package
+            if self.resident_native_host and (board_inventory := self.board_inventory.frame(self, character, pawn)):
+                gameplay[native_board_contract.INVENTORY_KEY] = board_inventory
             if self.resident_native_host and (looks := self.avatar_looks.frame(self, character)):
                 gameplay[resident_avatar.FRAME] = looks
             if revision := self.guest_pickup_revisions.get(character):
@@ -3129,6 +3131,7 @@ class Host:
             "action", "voice_events", "avatar_aim", "sprinting", "zone_epoch", native_guest_clock.WORLD_START,
             resident_avatar.REPORT,
             native_package_handoff_journal.ACK,
+            native_board_contract.INVENTORY_ACK,
             native_flashlight.GUEST_SOURCE, native_player_avatar.GUEST_LIGHTER, native_player_avatar.GUEST_VISOR,
             gameplay_snapshot.BASE, gameplay_snapshot.ROW_UPDATES, gameplay_snapshot.WORLD_UPDATES,
             gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.DROP_UPDATES, gameplay_snapshot.FIELD_UPDATES,
@@ -3154,6 +3157,9 @@ class Host:
                     if self.resident_native_host and native_package_handoff_journal.ACK in request:
                         self.resident_package_handoff.acknowledge(self, character, member["pawn"],
                                                                  request[native_package_handoff_journal.ACK])
+                    if self.resident_native_host and native_board_contract.INVENTORY_ACK in request:
+                        self.board_inventory.acknowledge(self, character, member["pawn"],
+                                                         request[native_board_contract.INVENTORY_ACK])
                     if type(request.get("avatar_aim")) is bool:
                         native_player_avatar.guest_aim(self, character, member, request["avatar_aim"])
                     if native_player_avatar.GUEST_LIGHTER in request:
@@ -7745,8 +7751,6 @@ class Client:
                 or self.game_visit and self.game_visit != (session, epoch, area)):
             raise RuntimeError("game_connection_unavailable")
         authored_visit = None
-        board_visit = (self.stock_interaction_scope() if action in ("native-quest-turnin", native_board_contract.DIALOGUE_COMMAND)
-            else None)
         door_visit = None
         crate_visit = None
         if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
@@ -7892,8 +7896,6 @@ class Client:
                 and (self.host_session, self.zone_epoch) == (session, epoch)
                 and (award := reply.pop(native_resident_scientist.AWARD_KEY, None))):
             self.resident_scientist.record(self.stock_interaction_scope(), reply.get("objective_owner"), award)
-        if board_visit is not None and (inventory := reply.pop(native_board_contract.INVENTORY_KEY, None)):
-            self.board_inventory.record(board_visit, inventory)
         cue = reply.pop(native_pickup_audio.KEY, None)
         if action == native_authored_pickup.ACTION and (
                 authored_visit is None or self.stock_interaction_scope() != authored_visit):
@@ -8796,6 +8798,8 @@ class Client:
                 self.next_avatar_attempt = now + .25
             if package_ack := self.resident_package_delivery.acknowledge(self):
                 request.update({native_package_handoff_journal.ACK: package_ack, "zone_epoch": self.zone_epoch})
+            if board_ack := self.board_inventory.acknowledge():
+                request.update({native_board_contract.INVENTORY_ACK: board_ack, "zone_epoch": self.zone_epoch})
             if aim_update is not None:
                 request.update(avatar_aim=aim, zone_epoch=self.zone_epoch)
             if sprint_update is not None:

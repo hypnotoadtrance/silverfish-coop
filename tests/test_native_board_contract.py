@@ -162,12 +162,18 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             board.parse_inventory(rows[1:], applied)
         operations = board.parse_inventory(rows, applied)
-        ticket = host.board_inventory.record(VISIT, "guest", SHOPKEEP, PAWN, BOARD, EYE, operations)
-        self.assertEqual(ticket, host.board_inventory.previous(VISIT, "guest", SHOPKEEP, PAWN, BOARD, EYE))
+        host.board_inventory.record(VISIT, "guest", SHOPKEEP, PAWN, operations)
+        host.board_inventory.record(VISIT, "guest", SHOPKEEP, PAWN, operations)
+        frame = host.board_inventory.frame(host, "guest", PAWN)
+        ticket = frame["ticket"]
+        self.assertIsNone(host.board_inventory.frame(host, "offline", PAWN))
+        self.assertIsNone(host.board_inventory.frame(host, "guest", "Player_FP_C ReplacedGuest"))
+        host.board_inventory.acknowledge(host, "offline", PAWN, ticket)
+        self.assertEqual(host.board_inventory.frame(host, "guest", PAWN), frame)
         with self.assertRaises(ValueError):
-            host.board_inventory.page(host, "other", "guest", ticket["ticket"], f"{session}@{VISIT}@0")
+            host.board_inventory.page(host, "other", "guest", ticket, f"{session}@{VISIT}@0")
         with self.assertRaises(ValueError):
-            host.board_inventory.page(host, "sender", "guest", ticket["ticket"], f"{session}@{VISIT}@2")
+            host.board_inventory.page(host, "sender", "guest", ticket, f"{session}@{VISIT}@2")
 
         scope = (session, VISIT, SHOPKEEP, PAWN)
         save = "45" * 16
@@ -178,15 +184,21 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         project = AsyncMock(side_effect=[None, TimeoutError(), None])
         client = SimpleNamespace(stock_interaction_scope=lambda: scope, last_game={"save_scope": save},
                                  gameplay_action=page, bridge=SimpleNamespace(command=project),
+                                 invite={"character_id": "guest"}, gameplay={board.INVENTORY_KEY: frame},
                                  control=Mock(), guest_ui=Mock())
         inventory = board.GuestInventoryReceipts(client)
-        inventory.record(scope, ticket)
         await inventory.poll(True)
         await inventory.poll(True)
+        self.assertIsNone(inventory.acknowledge())
         inventory.next_attempt = 0.
         await inventory.poll(True)
-        inventory.record(scope, ticket)
         await inventory.poll(True)
+        self.assertEqual(inventory.acknowledge(), ticket)
+        host.board_inventory.acknowledge(host, "guest", PAWN, ticket)
+        with self.assertRaises(ValueError):
+            host.board_inventory.page(host, "sender", "guest", ticket, f"{session}@{VISIT}@0")
+        self.assertNotEqual(host.board_inventory.frame(host, "guest", PAWN)["ticket"], ticket)
+        self.assertEqual(inventory.acknowledge(), ticket)  # A lost ACK can be sent again without replaying the item.
         debit, attempted, retry = (call.args[6:] for call in project.await_args_list)
         self.assertEqual(debit, ("reduce", GUID, objective, "1", "2", "(Remaining=1)"))
         self.assertEqual(attempted, ("receive", reward_guid, bandage, "1", "0", "(Reward=1)"))
