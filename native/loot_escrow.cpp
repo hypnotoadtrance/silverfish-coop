@@ -453,6 +453,35 @@ namespace
         return !item.text.empty() && silverfish::content_paths::item_class(std::string_view{item.class_path});
     }
 
+    std::string_view import_row(const Inventory& inventory, Unreal::UObject* context, void* row,
+                                const silverfish::loot_escrow::StockRow& item)
+    {
+        const auto& [identity, class_path, text] = item;
+        const auto guid = parse_guid(identity);
+        if (guid == Guid{} || class_path.size() > 512 ||
+            !silverfish::content_paths::item_class(std::string_view{class_path}) ||
+            text.empty() || text.size() > max_item_text || !text.starts_with('(') || !text.ends_with(')') ||
+            std::ranges::any_of(text, [](unsigned char value) { return value < 32; }))
+            return "native_loot_import_payload_unqualified";
+
+        try
+        {
+            auto* expected = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
+            if (!live(expected) || !expected->IsChildOf(inventory.item_base)) return "native_loot_import_class_unavailable";
+            const auto decoded = RC::to_wstring(text);
+            const auto* tail = inventory.row->ImportText_Direct(decoded.c_str(), row, context, Unreal::PPF_Delimited, nullptr);
+            if (tail != decoded.data() + decoded.size() || inventory.klass(row) != expected ||
+                inventory.identity(row) != guid || !std::isfinite(inventory.weight->GetPropertyValueInContainer(row)) ||
+                inventory.ammo->GetPropertyValueInContainer(row) < -1 || item_text(inventory, context, row) != text)
+                return "native_loot_import_payload_mismatch";
+        }
+        catch (const std::exception&)
+        {
+            return "native_loot_import_encoding";
+        }
+        return {};
+    }
+
     int export_escrow(const Lua& lua)
     {
         if (!enabled() || !Unreal::IsInGameThreadRaw() || lua.get_stack_size() != 1 || !lua.is_integer(1))
@@ -536,32 +565,10 @@ namespace
         if (rows.Num() || !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
             return "native_loot_blank_escrow_required";
         AddedRows append{rows};
-        for (const auto& [identity, class_path, text] : items)
+        for (const auto& item : items)
         {
-            const auto guid = parse_guid(identity);
-            if (guid == Guid{} || class_path.size() > 512 ||
-                !silverfish::content_paths::item_class(std::string_view{class_path}) ||
-                text.empty() || text.size() > max_item_text || !text.starts_with('(') || !text.ends_with(')') ||
-                std::ranges::any_of(text, [](unsigned char value) { return value < 32; }))
-                return "native_loot_import_payload_unqualified";
-            try
-            {
-                auto* expected = find<Unreal::UClass>(RC::to_wstring(class_path).c_str());
-                if (!live(expected) || !expected->IsChildOf(inventory.item_base))
-                    return "native_loot_import_class_unavailable";
-                const auto target = rows.AddValue();
-                auto* row = rows.GetRawPtr(target);
-                const auto decoded = RC::to_wstring(text);
-                const auto* tail = inventory.row->ImportText_Direct(decoded.c_str(), row, scratch, Unreal::PPF_Delimited, nullptr);
-                if (tail != decoded.data() + decoded.size() || inventory.klass(row) != expected ||
-                    inventory.identity(row) != guid || !std::isfinite(inventory.weight->GetPropertyValueInContainer(row)) ||
-                    inventory.ammo->GetPropertyValueInContainer(row) < -1 || item_text(inventory, scratch, row) != text)
-                    return "native_loot_import_payload_mismatch";
-            }
-            catch (const std::exception&)
-            {
-                return "native_loot_import_encoding";
-            }
+            auto* row = rows.GetRawPtr(rows.AddValue());
+            if (const auto failure = import_row(inventory, scratch, row, item); !failure.empty()) return failure;
         }
         if (rows.Num() != static_cast<int>(items.size()) ||
             !qualified_escrow(inventory, scratch, rows, static_cast<int>(capacity)))
@@ -1538,17 +1545,18 @@ namespace silverfish::loot_escrow
 
     static ClaimResult claim_placed_item(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
         Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, Unreal::UClass* defaults,
-        bool auto_equip)
+        bool auto_equip, const PlacedStockRow* retained = nullptr)
     {
         constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
-        const bool qualified_item = defaults ? live(defaults) && actor && actor->GetClassPrivate() == defaults &&
+        const bool qualified_item = retained || (defaults ? live(defaults) && actor && actor->GetClassPrivate() == defaults &&
             defaults->GetClassDefaultObject().Get() == actor && actor->HasAnyFlags(Unreal::RF_ClassDefaultObject) &&
-            !actor->HasAnyFlags(destroyed) && !actor->IsUnreachable() : live(actor);
+            !actor->HasAnyFlags(destroyed) && !actor->IsUnreachable() : live(actor));
         if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(pawn) || !live(save) ||
             !live(canonical) || !qualified_item || !source.apply || !source.settled || !source.restore)
             return {false, "native_placed_pickup_owner_unavailable"};
         const Unreal::FWeakObjectPtr saved_world{world}, saved_pawn{pawn}, saved_save{save},
             saved_canonical{canonical}, saved_actor{actor};
+        const auto current_item = [&] { return retained || saved_actor.Get() == actor; };
         const auto current_owner = [&](Owner& owner) {
             return saved_world.Get() == world && saved_pawn.Get() == pawn && saved_save.Get() == save &&
                 saved_canonical.Get() == canonical &&
@@ -1557,7 +1565,7 @@ namespace silverfish::loot_escrow
         };
         Owner owner;
         if (!current_owner(owner)) return {false, "native_placed_pickup_owner_unavailable"};
-        if (!defaults && stock_cash::is_family(actor->GetClassPrivate()))
+        if (actor && !defaults && stock_cash::is_family(actor->GetClassPrivate()))
         {
             auto* instance = canonical_game_instance(owner);
             stock_wallet::Wallet wallet;
@@ -1610,8 +1618,14 @@ namespace silverfish::loot_escrow
         auto* target = storage->ContainerPtrToValuePtr<void>(save);
         auto before = copy_value(storage, target);
         if (!before) return {false, "native_placed_pickup_snapshot_unavailable"};
-        auto item = convert(inventory, pawn, actor);
-        if (!item || saved_actor.Get() != actor || !current_owner(owner) || !storage->Identical(before.get(), target))
+        Value item;
+        if (retained)
+        {
+            item = Value(inventory.row->AllocateAndInitializeValue(), {inventory.row});
+            if (item && !import_row(inventory, save, item.get(), retained->item).empty()) item.reset();
+        }
+        else item = convert(inventory, pawn, actor);
+        if (!item || !current_item() || !current_owner(owner) || !storage->Identical(before.get(), target))
             return {false, "native_placed_pickup_payload_unverified"};
         const auto guid = inventory.identity(item.get());
         auto* type = Unreal::Cast<Unreal::UClass>(inventory.klass(item.get()));
@@ -1631,10 +1645,11 @@ namespace silverfish::loot_escrow
         };
         if (!exclusive(guid, nullptr)) return {false, "native_placed_pickup_guid_conflict"};
 
-        auto* source_stacks = field<Unreal::FBoolProperty>(actor, STR("Stacks"));
-        if (!source_stacks) return {false, "native_placed_pickup_stack_schema"};
+        auto* source_stacks = retained ? nullptr : field<Unreal::FBoolProperty>(actor, STR("Stacks"));
+        if (!retained && !source_stacks) return {false, "native_placed_pickup_stack_schema"};
+        const bool stacks = retained ? retained->stacks : source_stacks->GetPropertyValueInContainer(actor);
         StackPickup stack;
-        if (source_stacks->GetPropertyValueInContainer(actor))
+        if (stacks)
         {
             if (auto_equip)
             {
@@ -1657,7 +1672,7 @@ namespace silverfish::loot_escrow
                 if (!exclusive(stack.guid, current)) return {false, "native_placed_pickup_stack_guid_conflict"};
                 if (!stock_stack_matches(pawn, inventory.row, current, stack.row.get(), stack.units))
                     return {false, "native_placed_pickup_stack_unverified"};
-                if (saved_actor.Get() != actor || !current_owner(owner) || !storage->Identical(before.get(), target))
+                if (!current_item() || !current_owner(owner) || !storage->Identical(before.get(), target))
                     return {false, "native_placed_pickup_stack_unverified"};
             }
         }
@@ -1709,7 +1724,7 @@ namespace silverfish::loot_escrow
         try
         {
             storage->CopyCompleteValue(target, proposed.get());
-            if (storage->Identical(proposed.get(), target) && current_owner(owner) && saved_actor.Get() == actor &&
+            if (storage->Identical(proposed.get(), target) && current_owner(owner) && current_item() &&
                 source.apply() && current_owner(owner) && (!refresh || canonical_game_instance(owner) == instance))
             {
                 if (refresh)
@@ -1728,6 +1743,30 @@ namespace silverfish::loot_escrow
         Unreal::UObject* save, Unreal::UObject* canonical, Unreal::UObject* actor, const PlacedSourceChange& source, bool auto_equip)
     {
         return claim_placed_item(world, pawn, save, canonical, actor, source, nullptr, auto_equip);
+    }
+
+    std::optional<PlacedStockRow> capture_placed_stock_item(Unreal::UObject* pawn,
+        Unreal::UObject* save, Unreal::UObject* actor)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(pawn) || !live(save) || !live(actor)) return {};
+        Inventory inventory;
+        if (!inventory.bind() || save->GetClassPrivate() != inventory.save_class) return {};
+        const Unreal::FWeakObjectPtr instance{actor}, owner{pawn}, scoped_save{save};
+        auto* field_stacks = field<Unreal::FBoolProperty>(actor, STR("Stacks"));
+        if (!field_stacks) return {};
+        const bool stacks = field_stacks->GetPropertyValueInContainer(actor);
+        auto row = convert(inventory, pawn, actor);
+        if (!row || instance.Get() != actor || owner.Get() != pawn || scoped_save.Get() != save ||
+            field_stacks->GetPropertyValueInContainer(actor) != stacks) return {};
+        PlacedStockRow item{{}, stacks};
+        if (!export_row(inventory, save, row.get(), item.item)) return {};
+        return item;
+    }
+
+    ClaimResult claim_retained_placed_stock_item(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
+        Unreal::UObject* canonical, const PlacedStockRow& item, const PlacedSourceChange& source, bool auto_equip)
+    {
+        return claim_placed_item(world, pawn, save, canonical, nullptr, source, nullptr, auto_equip, &item);
     }
 
     ClaimResult claim_placed_stock_defaults(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,

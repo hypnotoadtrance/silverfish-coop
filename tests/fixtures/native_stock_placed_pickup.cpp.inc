@@ -465,9 +465,10 @@ namespace
     std::size_t quest_pickup_approach{};
     bool quest_pickup_journal_created{};
 
-    std::string stock_timed_pickup_fixture(const Seat& seat, std::string_view verb, bool host)
+    std::string stock_timed_pickup_fixture(const Seat& seat, const ZoneFixtureRequest& request, std::string_view verb, bool host)
     {
         static DockDoorStream primary, control;
+        static std::size_t approach_index{};
         const bool is_control = verb.starts_with("control-");
         if (is_control) verb.remove_prefix(8);
         auto& slot = is_control ? control : primary;
@@ -486,6 +487,7 @@ namespace
                 {is_control ? 85000. : 65000., 70000., 8000.});
             if (!stream || !show(stream, false)) return "stock_placed_fixture_timed_load";
             slot = {seat.world, seat.driver, U::FWeakObjectPtr{stream}};
+            approach_index = 0;
             return "stock-placed-timed-load";
         }
         auto* stream = slot.current(seat) ? slot.stream.Get() : nullptr;
@@ -501,6 +503,13 @@ namespace
         }
         if (verb == "unloaded") return !state->loaded && !state->visible && !state->level ?
             "stock-placed-timed-unloaded" : "stock_placed_waiting_timed_unload";
+        if (verb == "reload" && host && !state->loaded && !state->visible && !state->level)
+        {
+            stream_fields::Call loaded{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
+            if (!loaded.set_bool(STR("bInShouldBeLoaded"), 0, true)) return "stock_placed_fixture_timed_setter";
+            loaded.invoke(stream);
+            return "stock-placed-timed-reload";
+        }
         if (!state->loaded || !live(state->level)) return "stock_placed_waiting_timed_level";
         const auto path = state->level->GetPathName() + STR(".Item_Bandage_C_1");
         auto* actor = find<U::AActor>(path.c_str());
@@ -508,16 +517,36 @@ namespace
         if (verb == "activate")
         {
             auto* mode = field<U::FByteProperty>(actor, STR("Item_RespawnMode"));
-            if (!mode || state->visible) return "stock_placed_fixture_timed_respawn";
+            auto* amount = field<U::FIntProperty>(actor, STR("Ammo"));
+            if (!mode || !amount || state->visible) return "stock_placed_fixture_timed_respawn";
             // Author the test variant before Unreal runs the stock BeginPlay and HandleRespawn sequence.
             mode->SetPropertyValueInContainer(actor, 1);
+            amount->SetPropertyValueInContainer(actor, 3);
             return show(stream, true) ? "stock-placed-timed-activate" : "stock_placed_fixture_timed_setter";
         }
-        if (verb != "observe") return "stock_placed_fixture_timed_argument";
         if (!state->visible) return "stock_placed_waiting_timed_visible";
-        auto* type = actor->GetClassPrivate();
-        return std::format("stock-placed-timed-observed\t{}|{}\t{}\t{}", stock_merchant_map, RC::to_utf8_string(path),
-            RC::to_utf8_string(type->GetPathName()), !bool_field(actor, STR("bHidden"), true) && actor->GetActorEnableCollision());
+        const auto source = std::format("{}|{}", stock_merchant_map, RC::to_utf8_string(path));
+        const auto class_path = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
+        if (verb == "observe")
+            return std::format("stock-placed-timed-observed\t{}\t{}\t{}", source, class_path,
+                !bool_field(actor, STR("bHidden"), true) && actor->GetActorEnableCollision());
+        if (host) return "stock_placed_fixture_timed_argument";
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        if (verb == "view") return stock_placed_view(object_field(pawn, STR("Save")), actor, source, class_path);
+        auto* box = object_field(actor, STR("Box"));
+        if (verb == "approach")
+        {
+            const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            if (!point) return "stock_placed_fixture_timed_box";
+            const ZoneFixtureRequest approach{request.token, "local", request.action, request.serial};
+            const auto result = stock_board_approach(seat, approach, actor, *point,
+                "stock-placed-timed-approach", &approach_index);
+            return result.starts_with("stock-placed-timed-approach\t") ? "stock-placed-timed-approach" : result;
+        }
+        if (verb != "press") return "stock_placed_fixture_timed_argument";
+        const auto qualified = placed_pickup::resident_source(world, box);
+        return qualified && qualified->source == source && qualified->class_path == class_path
+            ? stock_placed_press(seat, *qualified) : "stock_placed_waiting_timed_source";
     }
 
     bool prepare_quest_pickup_journal(U::UObject* instance, U::UObject* save, U::AActor* actor, const U::FName& quest)
@@ -699,7 +728,7 @@ namespace
         const auto argument = std::string_view{request.pawn};
 #if defined(SILVERFISH_PRIVATE_STOCK_DOOR) && defined(SILVERFISH_PRIVATE_STOCK_CRATE)
         if (request.action == 113 && argument.starts_with("timed-"))
-            return stock_timed_pickup_fixture(seat, argument.substr(6), host);
+            return stock_timed_pickup_fixture(seat, request, argument.substr(6), host);
         if (request.action == 113 && argument.starts_with("quest-"))
             return stock_quest_pickup_fixture(seat, request, host);
 #endif

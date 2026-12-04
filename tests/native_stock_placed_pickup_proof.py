@@ -3,6 +3,7 @@
 import asyncio
 import math
 import time
+import uuid
 
 from tools.silverfish import native_loose_pickup, native_resident_placed_pickup, runtime
 from tools.silverfish.native_gold import valid_guid
@@ -91,7 +92,7 @@ async def _timed_action(fixture, verb, *, control=False):
                          4 if verb == "observe" else 1, timeout=14)
 
 
-async def prove_host_streamed_timed(shared, fixture, engine, host, identity, checkpoint):
+async def prove_host_streamed_timed(shared, fixture, engine, host, identity, checkpoint, *, claim=False):
     files = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
     await _timed_action(fixture, "load")
@@ -124,10 +125,25 @@ async def prove_host_streamed_timed(shared, fixture, engine, host, identity, che
            stock_revision=state._stock_revision, observed_at=time.monotonic())
     guest = await _read(shared, "a-timed-pickup-host-unloaded", identity, timeout=20)
     assert guest["source"] == source and guest["visible"] and guest["verified"]
+    if claim:
+        pressed = await _read(shared, "a-timed-pickup-claimed", identity, timeout=42)
+        records = [event for event in worker_events(host.control)
+                   if event.get("event") == "native_resident_placed_pickup_claimed" and event.get("actor") == source]
+        receipt, = records
+        assert (receipt["class_path"], receipt["owner"], receipt["mode"], receipt["operation_id"], receipt["guid"]) == (
+            class_path, identity["character"], 1, pressed["operation"], pressed["guid"]), receipt
+        await _timed_action(fixture, "unloaded")
+        assert state.frame(host)["items"].get(source) == class_path
+        await _timed_action(fixture, "reload")
+        await _timed_action(fixture, "activate")
+        assert await _timed_action(fixture, "observe") == [source, class_path, "false"]
+        assert await _timed_action(fixture, "observe", control=True) == [control, control_class, "true"]
+        _write(shared, "b-timed-pickup-claim-verified", identity, source=source, guid=receipt["guid"],
+               operation=receipt["operation_id"], verified=True, hidden_on_host_reload=True)
     assert fingerprint(engine.profile, engine.session_directory) == files and checkpoint(engine)["revision"] == revision
 
 
-async def prove_guest_streamed_timed(shared, fixture, client, identity):
+async def prove_guest_streamed_timed(shared, fixture, client, identity, *, claim=False):
     files = fingerprint(client.bridge.process.profile)
     await _timed_action(fixture, "load")
     await _timed_action(fixture, "activate")
@@ -150,6 +166,56 @@ async def prove_guest_streamed_timed(shared, fixture, client, identity):
     assert await _timed_action(fixture, "observe") == baseline
     assert fingerprint(client.bridge.process.profile) == files
     _write(shared, "a-timed-pickup-host-unloaded", identity, source=baseline[0], visible=True, verified=True)
+    if not claim:
+        return
+
+    source, class_path, _ = baseline
+    before = await _view(fixture, source, class_path, argument="timed-view")
+    assert before["visible"]
+    for _ in range(APPROACH_ATTEMPTS):
+        await _timed_action(fixture, "approach")
+        try:
+            assert await _action(fixture, 113, "timed-press", "stock-placed-fired", 3,
+                                 timeout=2, approach_misses=APPROACH_MISS[111]) == [source, class_path]
+        except ApproachMiss:
+            continue
+        break
+    else:
+        raise ApproachMiss("The guest did not reach the timed pickup with stock Interact")
+
+    revealed = {}
+
+    async def check_backpack():
+        deadline = asyncio.get_running_loop().time() + 14
+        while asyncio.get_running_loop().time() < deadline:
+            current = await _view(fixture, source, class_path, argument="timed-view")
+            revealed.update(current)
+            if not current["visible"] and sum(current["items"].values()) == sum(before["items"].values()) + 3:
+                return current
+            await asyncio.sleep(.12)
+        raise AssertionError(f"The unloaded timed pickup never reached the stock backpack: {before!r} -> {revealed!r}")
+
+    after = await check_backpack()
+    guid, = (item for item, units in after["items"].items() if units - before["items"].get(item, 0) == 3)
+    applied = await wait_for(lambda: next((event for event in worker_events(client.control)
+        if event.get("event") == "native_pickup_inventory_applied" and event.get("guid") == guid), None),
+        "the retained pickup receipt entering the guest's backpack", timeout=8)
+    operation = applied["operation_id"]
+    target = native_resident_placed_pickup.target(identity["visit"], source, class_path)
+    replay = await client.gameplay_action(native_resident_placed_pickup.ACTION, operation, target)
+    assert replay[native_loose_pickup.PROOF]["guid"] == guid
+    try:
+        await client.gameplay_action(native_resident_placed_pickup.ACTION, uuid.uuid4().hex, target)
+    except ValueError as error:
+        assert str(error) == "native_placed_pickup_already_claimed", error
+    else:
+        raise AssertionError("A second operation collected the same unloaded timed pickup")
+    assert await _view(fixture, source, class_path, argument="timed-view") == after
+    assert fingerprint(client.bridge.process.profile) == files
+    _write(shared, "a-timed-pickup-claimed", identity, source=source, guid=guid, operation=operation,
+           units=3, verified=True, replayed_once=True)
+    result = await _read(shared, "b-timed-pickup-claim-verified", identity, timeout=28)
+    assert result["guid"] == guid and result["hidden_on_host_reload"]
 
 
 QUEST_SOURCE = (f"{OBSERVATORY}|/Game/Classes/Maps/Maps_SafeZones/"

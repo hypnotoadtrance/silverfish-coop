@@ -430,7 +430,8 @@ async def observe_host(work, engine, host, pause_exit):
         from ._native_stock_placed_pickup_proof_fixture import prove_host_streamed_timed
 
         await prove_host_streamed_timed(shared, StockZoneFixture(host, pause_exit, "host"), engine, host,
-                                        {**joined, "map": frame["map"]}, checkpoint)
+                                        {**joined, "map": frame["map"]}, checkpoint,
+                                        claim=options.get("streamed_timed_claim") is True)
     if options.get(COLD_RESTART) is True:
         from ._native_selectable_recovery_fixture import cold_host, cold_travel_wipe_host, cold_wipe_host
 
@@ -659,7 +660,8 @@ async def observe_guest(client, pause_exit):
         from ._native_stock_placed_pickup_proof_fixture import prove_guest_streamed_timed
 
         await prove_guest_streamed_timed(shared, StockZoneFixture(client, pause_exit, "guest"), client,
-                                         {**identity, "map": frame["map"]})
+                                         {**identity, "map": frame["map"]},
+                                         claim=options.get("streamed_timed_claim") is True)
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 

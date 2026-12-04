@@ -2972,6 +2972,8 @@ namespace
         U::FWeakObjectPtr actor;
         std::string class_path;
         bool available{};
+        U::FWeakObjectPtr captured_for;
+        std::optional<silverfish::loot_escrow::PlacedStockRow> item;
     };
     std::map<std::string, ResidentRespawn, std::less<>> resident_respawns;
     std::map<U::AActor*, U::FWeakObjectPtr> pending_streamed_respawns;
@@ -3055,6 +3057,17 @@ namespace
     {
         // Keep stock daily replenishment, with an identity that includes the streamed package.
         return STR("SFCoopPickup|") + RC::to_wstring(source);
+    }
+
+    std::pair<int, int> temporary_activation_state(const TemporaryActivations& temporary, U::UObject* save,
+        std::wstring_view key)
+    {
+        auto rows = temporary.rows(save);
+        const int count = rows.Num();
+        if (count < 0 || count > TemporaryActivations::max_count) return {-1, -2};
+        const int found = temporary.find(rows, key);
+        if (found >= 0 && temporary.find(rows, key, found + 1) >= 0) return {count, -2};
+        return {count, found};
     }
 
     void observe_streamed_respawn(U::UWorld* world, U::AActor* actor)
@@ -4315,16 +4328,19 @@ namespace silverfish::native_authored_pickup
         return respawn_world.Get() == world ? resident_respawn_revision : 1;
     }
 
-    std::optional<StockRespawnFrame> resident_stock_respawns(U::UWorld* world, U::UObject* canonical,
+    std::optional<StockRespawnFrame> resident_stock_respawns(U::UWorld* world, U::UObject* pawn, U::UObject* canonical,
         std::uint64_t known_revision)
     {
-        if (!ready() || !live(world) || !exact(canonical, save_path) ||
+        if (!ready() || !live(world) || !exact(pawn, pawn_path) || !exact(canonical, save_path) ||
+            object(pawn, STR("Save")) != canonical ||
             object(object(world, STR("OwningGameInstance")), STR("SaveSlot_Ref")) != canonical ||
             respawn_seat(world, world->GetPathName()) != RespawnSeat::Host) return {};
         if (respawn_world.Get() != world)
             return StockRespawnFrame{1, {}};
+        bool more_to_capture = false;
         if (resident_respawns_dirty)
         {
+            std::size_t captures = 0;
             for (auto& [source, stock] : resident_respawns)
             {
                 auto* actor = U::Cast<U::AActor>(stock.actor.Get());
@@ -4333,11 +4349,37 @@ namespace silverfish::native_authored_pickup
                     // The guest may still have this room loaded. Its last stock outcome
                     // remains valid while the host cannot observe the streamed instance.
                     if (live(actor) && silverfish::native_zone::visible_actor_level(actor, world))
+                    {
                         stock.available = boolean(actor, STR("bActorIsBeingDestroyed"), false) && resident_visible(actor);
+                        if (!stock.available)
+                        {
+                            stock.item.reset();
+                            stock.captured_for.Reset();
+                        }
+                        else if (stock.captured_for.Get() != canonical)
+                        {
+                            if (captures == 24)
+                            {
+                                more_to_capture = true;
+                                continue;
+                            }
+                            ++captures;
+                            stock.captured_for = canonical;
+                            stock.item.reset();
+                            // Scripted pickups still need their live actor to run the authored callback.
+                            auto* quest = field<U::FNameProperty>(actor, STR("Quest_ID"));
+                            if ((!quest || quest->GetPropertyValueInContainer(actor).IsNone()) &&
+                                !pickup_listener(actor) && !generic_payload_fault(actor, false))
+                            {
+                                auto captured = loot_escrow::capture_placed_stock_item(pawn, canonical, actor);
+                                if (captured && captured->item.class_path == stock.class_path) stock.item = std::move(captured);
+                            }
+                        }
+                    }
                 }
                 else stock.available = live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
             }
-            resident_respawns_dirty = false;
+            resident_respawns_dirty = more_to_capture;
         }
         StockRespawnFrame frame{resident_respawn_revision, {}};
         if (known_revision != frame.revision)
@@ -4346,6 +4388,7 @@ namespace silverfish::native_authored_pickup
             for (const auto& [source, stock] : resident_respawns)
                 frame.rows.push_back({source, stock.class_path, stock.available});
         }
+        if (more_to_capture) ++resident_respawn_revision;
         return frame;
     }
 
@@ -4586,15 +4629,93 @@ namespace silverfish::native_authored_pickup
         return source && in_range(pawn, source->actor) ? std::move(source) : std::nullopt;
     }
 
+    static loot_escrow::ClaimResult claim_unloaded_timed_pickup(U::UWorld* world, U::UObject* pawn,
+        U::UObject* save, U::UObject* canonical, std::string_view source, std::string_view class_path,
+        int& respawn_mode, bool auto_equip)
+    {
+        constexpr auto unavailable = "native_placed_pickup_source_unavailable";
+        if (!ready() || !live(world) || !source.contains('|') || save == canonical ||
+            respawn_world.Get() != world || !exact(canonical, save_path)) return {false, unavailable};
+        const auto path = loose_actor_path(source, RC::to_utf8_string(world->GetPathName()));
+        if (path.empty()) return {false, unavailable};
+        const auto package = path.substr(0, path.find('.'));
+        auto* instance = object(world, STR("OwningGameInstance"));
+        if (!exact(instance, instance_path)) return {false, unavailable};
+        const U::FWeakObjectPtr current_world{world}, canonical_save{canonical}, game_instance{instance};
+        const auto same_save = [&] {
+            return current_world.Get() == world && respawn_world.Get() == world && canonical_save.Get() == canonical &&
+                game_instance.Get() == instance && object(world, STR("OwningGameInstance")) == instance &&
+                object(instance, STR("SaveSlot_Ref")) == canonical;
+        };
+        const auto current = [&]() -> ResidentRespawn* {
+            if (!same_save() || silverfish::native_zone::streamed_level_loaded(world, package)) return nullptr;
+            const auto found = resident_respawns.find(source);
+            if (found == resident_respawns.end()) return nullptr;
+            auto& stock = found->second;
+            return stock.captured_for.Get() == canonical && stock.available && stock.item &&
+                stock.class_path == class_path ? &stock : nullptr;
+        };
+        const auto* stock = current();
+        if (!stock) return {false, unavailable};
+        const auto item = *stock->item;
+        const TemporaryActivations temporary{field<U::FArrayProperty>(canonical, STR("TempActivations"))};
+        if (!temporary) return {false, "native_placed_pickup_temp_activation_schema"};
+        const auto key = streamed_temporary_key(source);
+        const auto [before, existing] = temporary_activation_state(temporary, canonical, key);
+        if (before < 0 || before >= TemporaryActivations::max_count || existing == -2)
+            return {false, "native_placed_pickup_temp_activation_schema"};
+        if (existing != -1) return {false, "native_placed_pickup_already_claimed"};
+        const auto marked = [&] {
+            const auto [count, index] = temporary_activation_state(temporary, canonical, key);
+            return count == before + 1 && index >= 0;
+        };
+        bool attempted = false;
+        const loot_escrow::PlacedSourceChange change{
+            .apply = [&] {
+                const auto* entry = current();
+                if (!entry || entry->item->item.guid != item.item.guid ||
+                    temporary_activation_state(temporary, canonical, key) != std::pair{before, -1}) return false;
+                attempted = true;
+                auto rows = temporary.rows(canonical);
+                temporary.item->SetPropertyValue(rows.GetRawPtr(rows.AddValues(1)), U::FString{key});
+                return marked();
+            },
+            .settled = [&] {
+                auto* entry = current();
+                if (!entry || entry->item->item.guid != item.item.guid || !marked()) return false;
+                entry->available = false;
+                entry->item.reset();
+                ++resident_respawn_revision;
+                return true;
+            },
+            .restore = [&] {
+                if (!attempted) return true;
+                if (!same_save()) return false;
+                const auto [count, index] = temporary_activation_state(temporary, canonical, key);
+                if (count == before + 1 && index >= 0)
+                {
+                    auto rows = temporary.rows(canonical);
+                    rows.RemoveValues(index, 1);
+                }
+                return temporary_activation_state(temporary, canonical, key) == std::pair{before, -1};
+            },
+        };
+        auto result = loot_escrow::claim_retained_placed_stock_item(world, pawn, save, canonical, item, change, auto_equip);
+        if (result.accepted) respawn_mode = 1;
+        return result;
+    }
+
     loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
         U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode, std::string& quest, bool auto_equip)
     {
         respawn_mode = -1;
         quest.clear();
-        const auto binding = lookup_resident(world, source, class_path);
-        if (!binding || !exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world ||
-            role(binding->actor) != 3)
+        if (!exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world)
             return {false, "native_placed_pickup_source_unavailable"};
+        const auto binding = lookup_resident(world, source, class_path);
+        if (!binding) return claim_unloaded_timed_pickup(world, pawn, save, canonical, source, class_path,
+                                                        respawn_mode, auto_equip);
+        if (role(binding->actor) != 3) return {false, "native_placed_pickup_source_unavailable"};
 
         auto* actor = binding->actor;
         const bool streamed = binding->source.contains('|');
@@ -4666,12 +4787,7 @@ namespace silverfish::native_authored_pickup
         std::wstring activation_key;
         int temporary_before{};
         const auto temporary_state = [&]() -> std::pair<int, int> {
-            auto rows = temporary.rows(canonical);
-            const int count = rows.Num();
-            if (count < 0 || count > TemporaryActivations::max_count) return {-1, -2};
-            const int found = temporary.find(rows, activation_key);
-            if (found >= 0 && temporary.find(rows, activation_key, found + 1) >= 0) return {count, -2};
-            return {count, found};
+            return temporary_activation_state(temporary, canonical, activation_key);
         };
         if (dead_drop)
         {

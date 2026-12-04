@@ -9369,7 +9369,7 @@ namespace
             {
                 const auto& pawn = host->connection->pawns.front();
                 if (pawn.name == fields[4])
-                    frame = placed_pickup::resident_stock_respawns(world, pawn.save, static_cast<std::uint64_t>(*known));
+                    frame = placed_pickup::resident_stock_respawns(world, pawn.actor, pawn.save, static_cast<std::uint64_t>(*known));
             }
         }
         std::string output;

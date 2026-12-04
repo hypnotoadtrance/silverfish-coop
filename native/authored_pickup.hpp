@@ -43,7 +43,7 @@ namespace silverfish::native_authored_pickup
 
     std::uint64_t resident_stock_respawn_revision(RC::Unreal::UWorld* world);
     std::optional<StockRespawnFrame> resident_stock_respawns(RC::Unreal::UWorld* world,
-        RC::Unreal::UObject* canonical, std::uint64_t known_revision);
+        RC::Unreal::UObject* pawn, RC::Unreal::UObject* canonical, std::uint64_t known_revision);
 
     std::optional<ResidentSource> resident_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* focus,
                                                     bool ordinary_persistent = false);
