@@ -88,15 +88,15 @@ namespace
 
     using RigidPoint = silverfish::native_stock_prop_motion::Point;
     using RestingReplicaResult = silverfish::native_stock_prop_motion::RestingReplicaResult;
-    struct RestingPose
+    struct RigidPose
     {
         RigidPoint position, rotation;
-        bool operator==(const RestingPose&) const = default;
+        bool operator==(const RigidPose&) const = default;
     };
     struct GuestPlacedProp
     {
         U::FWeakObjectPtr actor;
-        std::optional<RestingPose> latest;
+        std::optional<RigidPose> latest;
         Clock::time_point next_check{};
         Clock::time_point impact_until{};
         unsigned retries{};
@@ -119,7 +119,9 @@ namespace
     struct GuestHostGrip
     {
         U::FWeakObjectPtr marker, actor, root;
-        bool gravity_suppressed{};
+        bool restore_gravity{};
+        std::optional<RigidPoint> stationary_anchor;
+        Clock::time_point stationary_since{}, next_check{};
     } guest_host_grip;
     U::FWeakObjectPtr pending_host_grip;
     unsigned latest_guest_grip{};
@@ -134,6 +136,10 @@ namespace
     constexpr auto resting_pose_retry_period = std::chrono::milliseconds{50};
     constexpr auto settled_pose_check_period = std::chrono::seconds{2};
     constexpr auto guest_placed_budget = std::chrono::microseconds{750};
+    constexpr auto grip_check_period = std::chrono::milliseconds{50};
+    constexpr auto grip_stationary_period = std::chrono::milliseconds{100};
+    constexpr double grip_stationary_distance = 3.;
+    constexpr double grip_correction_distance = 6.;
 
     struct RuntimeReferences
     {
@@ -214,17 +220,17 @@ namespace
         return result->GetPropertyValueInContainer(call.data.data());
     }
 
-    std::optional<RestingPose> read_resting_pose(U::UObject* actor)
+    std::optional<RigidPose> read_replicated_pose(U::UObject* actor, bool require_sleep)
     {
-        RestingPose pose{};
+        RigidPose pose{};
         auto* movement = member<U::FStructProperty>(actor, STR("ReplicatedMovement"));
         auto* type = movement ? movement->GetStruct().Get() : nullptr;
         if (!type || type != find<U::UScriptStruct>(STR("/Script/Engine.RepMovement"))) return {};
         auto* asleep = engine::field<U::FBoolProperty>(type, STR("bSimulatedPhysicSleep"));
         auto* physics = engine::field<U::FBoolProperty>(type, STR("bRepPhysics"));
         const auto* row = movement->ContainerPtrToValuePtr<void>(actor);
-        if (!asleep || !physics || !asleep->GetPropertyValueInContainer(row) ||
-            !physics->GetPropertyValueInContainer(row)) return {};
+        if (!physics || !physics->GetPropertyValueInContainer(row) ||
+            (require_sleep && (!asleep || !asleep->GetPropertyValueInContainer(row)))) return {};
         auto* location = engine::field<U::FStructProperty>(type, STR("Location"));
         auto* angles = engine::field<U::FStructProperty>(type, STR("Rotation"));
         constexpr auto rotator_type = STR("/Script/CoreUObject.Rotator");
@@ -239,7 +245,7 @@ namespace
         return pose;
     }
 
-    bool localize_resting_position(U::UObject* actor, RigidPoint& position)
+    bool localize_replicated_position(U::UObject* actor, RigidPoint& position)
     {
         auto* library = find<U::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         constexpr auto input = sizeof(void*);
@@ -449,8 +455,14 @@ namespace
         const auto previous = std::exchange(guest_host_grip, {});
         auto* body = previous.root.Get();
         auto* actor = previous.actor.Get();
-        if (previous.gravity_suppressed && live(actor) && live(body) &&
+        if (previous.restore_gravity && live(actor) && live(body) &&
             object_field(actor, STR("RootComponent")) == body) set_gravity(body, true);
+    }
+
+    bool guest_holds_body(U::UObject* viewer, U::UObject* actor, U::UObject* root)
+    {
+        return object_field(viewer, STR("HeldObject")) == actor ||
+            (root && object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == root);
     }
 
     void apply_guest_host_grip(U::UWorld* world, U::UObject* viewer)
@@ -464,20 +476,78 @@ namespace
         auto* actor = object_field(candidate, STR("Owner"));
         auto* root = prop_root(actor, world, false);
         if (!root) root = silverfish::native_stock_prop_motion::authored_item_body(world, actor, false);
-        const bool local_grip = object_field(viewer, STR("HeldObject")) == actor ||
-            (root && object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) == root);
+        const bool local_grip = guest_holds_body(viewer, actor, root);
         if (local_grip || (active == candidate && guest_host_grip.root.Get() != root)) release_guest_host_grip();
         if (!root || local_grip || !simulating(root)) return;
         if (guest_host_grip.marker.Get() == candidate) return;
+        if (guest_host_grip.actor.Get() == actor && guest_host_grip.root.Get() == root)
+        {
+            // The new grab can arrive ahead of the previous marker's retirement.
+            // Keep the body's original gravity setting across that handoff.
+            guest_host_grip.marker = candidate;
+            guest_host_grip.stationary_anchor.reset();
+            latest_guest_grip = reference;
+            return;
+        }
+        release_guest_host_grip();
         const auto gravity = engine::read_bool(root, STR("/Script/Engine.PrimitiveComponent:IsGravityEnabled"));
         if (!gravity) return;
-        release_guest_host_grip();
         if (*gravity && !set_gravity(root, false)) return;
         guest_host_grip = {candidate, actor, root, *gravity};
         latest_guest_grip = reference;
         // Discard the fall accumulated before the stock owner reference arrived.
         // The actor channel continues to carry current movement while held.
-        if (guest_host_grip.gravity_suppressed)
+        if (guest_host_grip.restore_gravity)
+        {
+            silverfish::physics_body::VelocityWriter velocity{root};
+            if (velocity.qualified()) velocity.apply({}, {});
+        }
+    }
+
+    bool guest_grip_check_due(Clock::time_point now)
+    {
+        return guest_host_grip.root.Get() && now >= guest_host_grip.next_check;
+    }
+
+    void steady_guest_host_grip(U::UWorld* world, U::UObject* viewer, Clock::time_point now)
+    {
+        auto& grip = guest_host_grip;
+        grip.next_check = now + grip_check_period;
+        auto* actor = U::Cast<U::AActor>(grip.actor.Get());
+        auto* root = grip.root.Get();
+        auto* marker = grip.marker.Get();
+        if (!live(actor) || !live(root) || object_field(marker, STR("Owner")) != actor ||
+            !grip_reference(marker, world, false) || object_field(actor, STR("RootComponent")) != root ||
+            !silverfish::native_zone::visible_actor_level(actor, world) || guest_holds_body(viewer, actor, root))
+        {
+            release_guest_host_grip();
+            return;
+        }
+        auto* role = member<U::FByteProperty>(actor, STR("Role"));
+        auto pose = role && role->GetPropertyValueInContainer(actor) == 1 &&
+            flag(actor, STR("bReplicateMovement")) == true ? read_replicated_pose(actor, false) : std::nullopt;
+        if (!pose || !localize_replicated_position(actor, pose->position))
+        {
+            grip.stationary_anchor.reset();
+            return;
+        }
+        const auto& [x, y, z] = pose->position;
+        const auto& anchor = grip.stationary_anchor;
+        if (!anchor || std::hypot(x - (*anchor)[0], y - (*anchor)[1], z - (*anchor)[2]) > grip_stationary_distance)
+        {
+            grip.stationary_anchor = pose->position;
+            grip.stationary_since = now;
+            return;
+        }
+        if (now - grip.stationary_since < grip_stationary_period) return;
+
+        // Let stock replication follow a moving handle. A stationary handle
+        // can leave residual motion in the observer's independent physics body.
+        const auto position = actor->K2_GetActorLocation();
+        if (std::hypot(x - position.X(), y - position.Y(), z - position.Z()) <= grip_correction_distance ||
+            !simulating(root) || grip.actor.Get() != actor || grip.root.Get() != root) return;
+        if (silverfish::native_actor_pose::set_location_rotation(actor, pose->position, pose->rotation) &&
+            grip.actor.Get() == actor && grip.root.Get() == root)
         {
             silverfish::physics_body::VelocityWriter velocity{root};
             if (velocity.qualified()) velocity.apply({}, {});
@@ -530,13 +600,13 @@ namespace
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
     }
 
-    RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RestingPose pose, bool clear_motion)
+    RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RigidPose pose, bool clear_motion)
     {
         const U::FWeakObjectPtr lifetime{actor}, body{root};
         auto& [position, rotation] = pose;
         if (!simulating(root) || lifetime.Get() != actor || body.Get() != root)
             return RestingReplicaResult::body_unavailable;
-        if (!localize_resting_position(actor, position)) return RestingReplicaResult::rebase_unavailable;
+        if (!localize_replicated_position(actor, position)) return RestingReplicaResult::rebase_unavailable;
         if (lifetime.Get() != actor || body.Get() != root) return RestingReplicaResult::body_unavailable;
 
         auto* placed = static_cast<U::AActor*>(actor);
@@ -577,7 +647,7 @@ namespace
         return RestingReplicaResult::sleep_requested;
     }
 
-    void queue_guest_rest(const std::shared_ptr<GuestPlacedProp>& entry, std::optional<RestingPose> pose,
+    void queue_guest_rest(const std::shared_ptr<GuestPlacedProp>& entry, std::optional<RigidPose> pose,
                           Clock::time_point now)
     {
         if (pose != entry->latest)
@@ -604,7 +674,7 @@ namespace silverfish::native_stock_prop_motion
             return RestingReplicaResult::ineligible;
         auto* root = prop_root(actor, world, false);
         if (!unheld_replica(viewer, actor, root)) return RestingReplicaResult::ineligible;
-        const auto pose = read_resting_pose(actor);
+        const auto pose = read_replicated_pose(actor, true);
         return pose ? apply_resting_pose(actor, root, *pose, clear_motion) : RestingReplicaResult::no_sleeping_pose;
     }
 
@@ -719,7 +789,7 @@ namespace silverfish::native_stock_prop_motion
             auto* actor = static_cast<U::AActor*>(entry->actor.Get());
             if (!live(actor)) continue;
             queue_guest_rest(entry,
-                flag(actor, STR("bReplicateMovement")) == true ? read_resting_pose(actor) : std::nullopt, now);
+                flag(actor, STR("bReplicateMovement")) == true ? read_replicated_pose(actor, true) : std::nullopt, now);
             guest_placed.bodies.push_back(std::move(entry));
         }
     }
@@ -744,7 +814,7 @@ namespace silverfish::native_stock_prop_motion
         // An actor address can be reused before the next level census.
         if (!entry || entry->actor.Get() != actor ||
             flag(actor, STR("bReplicateMovement")) != true) return;
-        const auto pose = read_resting_pose(actor);
+        const auto pose = read_replicated_pose(actor, true);
         if (!pose) return;
         const auto now = Clock::now();
         // A new stock sleep notification can report the same quantized pose
@@ -756,7 +826,7 @@ namespace silverfish::native_stock_prop_motion
 
     bool guest_rests_pending()
     {
-        return guest_rest_work.count != 0 || guest_impacts_pending();
+        return guest_rest_work.count != 0 || guest_impacts_pending() || guest_grip_check_due(Clock::now());
     }
 
     void settle_guest_after_physics(U::UWorld* world)
@@ -775,6 +845,8 @@ namespace silverfish::native_stock_prop_motion
         // pose. Apply the bounded batch at the end of the frame, after those
         // physics updates and any changes in custody have been processed.
         const auto cutoff = Clock::now() + guest_placed_budget;
+        const auto now = Clock::now();
+        if (guest_grip_check_due(now)) steady_guest_host_grip(world, viewer, now);
         for (const auto& impact : impacts)
         {
             auto* actor = impact.actor.Get();

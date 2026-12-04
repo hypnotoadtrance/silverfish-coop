@@ -1,5 +1,6 @@
 // Included after the private stock merchant and melee fixtures.
 #include "guest_melee.hpp"
+#include "guest_drop_projection.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
 
@@ -278,9 +279,11 @@ namespace
         const bool diagnose_clear = !host && request.action == 94 && request.pawn == "rest-diagnose-clear";
         const bool diagnose = diagnose_clear || (!host && request.action == 94 && request.pawn == "rest-diagnose");
         const bool wake = !host && request.action == 94 && request.pawn == "rest-wake";
+        const bool held_offset = !host && request.action == 94 && request.pawn == "held-offset";
         const bool pawn_collision = !host && request.action == 94 &&
             (request.pawn == "rest-pawn-read" || request.pawn == "rest-pawn-ignore" || request.pawn == "rest-pawn-block");
-        if (!stock_host_prop_fixture_enabled() || (!rest_probe && !diagnose && !wake && !pawn_collision && request.pawn != "local") ||
+        if (!stock_host_prop_fixture_enabled() ||
+            (!rest_probe && !diagnose && !wake && !held_offset && !pawn_collision && request.pawn != "local") ||
             session::world_package(world) != host_prop_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
             ObjectArray(controller, STR("MenuStack")).size() != 0 || (request.action != 94 && !host))
@@ -311,6 +314,21 @@ namespace
         const bool owned = object_field(actor, STR("Holding Actor")) != nullptr;
         const auto label = RC::to_utf8_string(host_prop_path);
         if (rest_probe) return stock_host_prop_rest_probe(world, actor, request.pawn == "rest-arm");
+        if (held_offset)
+        {
+            if (*held_flag || owned || held_here || local_role->GetPropertyValueInContainer(actor) != 1 || !*movement)
+                return "stock_host_prop_fixture_held_offset_unavailable";
+            constexpr auto gravity = STR("/Script/Engine.PrimitiveComponent:IsGravityEnabled");
+            if (silverfish::weather_reflection::read_bool(mesh, gravity) != false)
+                return "stock_host_prop_fixture_host_grip_not_observed";
+            const auto angles = stock_host_prop_angles(mesh);
+            const FixtureVector target{(*center)[0], (*center)[1], (*center)[2] + 25.};
+            if (!angles || !silverfish::native_actor_pose::set_location_rotation(actor, target, *angles))
+                return "stock_host_prop_fixture_held_offset_failed";
+            const auto displaced = zone_fixture_vector(mesh, host_prop_location);
+            return displaced && (*displaced)[2] >= (*center)[2] + 24.
+                ? "stock-host-prop-offset-applied" : "stock_host_prop_fixture_held_offset_failed";
+        }
         if (pawn_collision)
         {
             if (*held_flag || owned || held_here || local_role->GetPropertyValueInContainer(actor) != 1 || !*movement)

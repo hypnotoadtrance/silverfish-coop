@@ -5781,8 +5781,18 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
             stationary.append(sample)
     vertical_error = max(abs(sample["location"][2] - sample["network"]["location"][2]) for sample in stationary)
     assert vertical_error <= 8, stationary
+    assert await fixture.action(94, "held-offset") == b"stock-host-prop-offset-applied"
+    started = time.monotonic()
+    async with asyncio.timeout(2):
+        while True:
+            corrected = await stock_host_prop_fixture(fixture, 94)
+            if math.dist(corrected["location"], corrected["network"]["location"]) <= 8:
+                break
+            await asyncio.sleep(.04)
+    assert math.dist(corrected["network"]["location"], stationary[-1]["network"]["location"]) <= 6, corrected
     runtime.write_json(shared / "a-stock-host-prop-held.json", {
-        **identity, "pose": observed, "stationary": stationary,
+        **identity, "pose": observed, "stationary": stationary, "corrected": corrected,
+        "offset_recovery_ms": round((time.monotonic() - started) * 1000),
     })
 
     await message(shared / "b-stock-host-prop-dropped.json", match, timeout=14)
@@ -5801,7 +5811,7 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-stock-host-prop-proof.json", {
         **identity, "verified": True, "origin": origin, "unheld": settled_unheld, "held": observed,
-        "held_vertical_error_cm": vertical_error, "dropped": settled,
+        "held_vertical_error_cm": vertical_error, "offset_recovered": True, "dropped": settled,
     })
 
 
@@ -5861,6 +5871,7 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
             assert stationary["held"] and stationary["local_grip"], stationary
             assert stock_prop_pose_matches(held, stationary, distance=16), (held, stationary)
             assert stock_prop_pose_matches(observer["stationary"][-1], stationary, distance=16), (observer, stationary)
+            assert stock_prop_pose_matches(observer["corrected"], stationary, distance=16), (observer, stationary)
         finally:
             await stock_host_prop_fixture(fixture, 95)
         dropped = await settled_stock_host_prop(
