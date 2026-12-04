@@ -1056,10 +1056,6 @@ namespace
         const auto item_rewards = request.rewards;
         if ((objectives.empty() && item_rewards.empty()) || objectives.size() > 16 || item_rewards.size() > 8)
             return fail("board_objective_arguments_unqualified");
-        if (request.immediate_voucher && (item_rewards.size() != 1 ||
-            item_rewards.front() != find<U::UClass>(STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"))))
-            return fail("board_objective_arguments_unqualified");
-        const auto awards_inventory = !item_rewards.empty() && !request.immediate_voucher;
         std::vector<U::UClass*> classes;
         classes.reserve(objectives.size());
         for (std::size_t index = 0; index < objectives.size(); ++index)
@@ -1072,11 +1068,13 @@ namespace
                 return fail("board_objective_arguments_unqualified");
             classes.push_back(item.type);
         }
+        std::vector<U::UClass*> inventory_rewards;
         for (std::size_t index = 0; index < item_rewards.size(); ++index)
         {
             const auto prior = item_rewards.first(index);
             if (!board_item(item_rewards[index], inventory) || std::ranges::find(prior, item_rewards[index]) != prior.end())
                 return fail("board_objective_arguments_unqualified");
+            if (!rewards::stock_debt_voucher_value(item_rewards[index])) inventory_rewards.push_back(item_rewards[index]);
         }
         const std::wstring quest_name(request.quest);
         const auto matches_recipe = [&] {
@@ -1158,8 +1156,8 @@ namespace
                 planned_to.RemoveValues(index, 1);
         }
         const int host_rows = planned_to.Num();
-        if (host_rows + std::max(objectives.size(), item_rewards.size()) > max_inventory ||
-            planned_from.Num() + item_rewards.size() > max_inventory)
+        if (host_rows + std::max(objectives.size(), inventory_rewards.size()) > max_inventory ||
+            planned_from.Num() + inventory_rewards.size() > max_inventory)
             return fail("board_objective_inventory_full");
 
         std::vector<Guid> consumed;
@@ -1225,7 +1223,7 @@ namespace
                 redeemed = deposit.redeem(party);
                 if (!objectives.empty()) planned_to.RemoveValues(host_rows, static_cast<int>(objectives.size()));
                 redeemed = redeemed && inventories[0].unchanged();
-                if (redeemed && awards_inventory)
+                if (redeemed && !inventory_rewards.empty())
                 {
                     // The stock callback creates these complete inventory rows, including any item-specific metadata.
                     U::FScriptArrayHelper awarded(inventory.backpack, to);
@@ -1235,8 +1233,8 @@ namespace
                     for (int index = 0; index < prior_host.Num(); ++index)
                         original_ids.push_back(inventory.identity(prior_host.GetRawPtr(index)));
                     std::ranges::sort(original_ids);
-                    const bool expected_size = awarded.Num() == host_rows + static_cast<int>(item_rewards.size());
-                    std::vector<U::UClass*> outstanding(item_rewards.begin(), item_rewards.end());
+                    const bool expected_size = awarded.Num() == host_rows + static_cast<int>(inventory_rewards.size());
+                    auto outstanding = inventory_rewards;
                     std::vector<Guid> granted;
                     redeemed = expected_size && inventories[1].unchanged(1);
                     for (int index = 0; redeemed && index < awarded.Num(); ++index)
@@ -2033,6 +2031,28 @@ silverfish::native_quest_rewards::BoardRedemptionResult silverfish::native_quest
     const BoardRedemptionRequest& request)
 {
     return redeem_board(request);
+}
+
+std::optional<int> silverfish::native_quest_rewards::stock_debt_voucher_value(U::UClass* type)
+{
+    if (!live(type)) return {};
+    const U::FName pickup{STR("SendInteractionToActor"), U::FNAME_Find};
+    const auto* function = type->GetFunctionByNameInChain(pickup);
+    if (!function) return {};
+    constexpr auto voucher_classes = std::array{
+        STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher.Item_DebtVoucher_C"),
+        STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_1Mil.Item_DebtVoucher_1Mil_C"),
+    };
+    const auto inherited = std::ranges::any_of(voucher_classes, [&](const auto* path) {
+        auto* base = find<U::UClass>(path);
+        return base && type->IsChildOf(base) && function->GetOuterPrivate() == base;
+    });
+    if (!inherited) return {};
+    auto* defaults = type->GetClassDefaultObject().Get();
+    auto* units = field<U::FIntProperty>(defaults, STR("Ammo"));
+    if (!units || defaults->GetClassPrivate() != type || !defaults->HasAnyFlags(U::RF_ClassDefaultObject)) return {};
+    const int amount = units->GetPropertyValueInContainer(defaults);
+    return amount > 0 ? std::optional{amount} : std::nullopt;
 }
 
 bool silverfish::native_quest_rewards::active_dead_drop(U::UObject* canonical_save, U::UObject* item)

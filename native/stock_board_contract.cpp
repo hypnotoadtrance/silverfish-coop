@@ -598,7 +598,7 @@ namespace
         bool empty_consumption{};
         std::vector<Item> objectives, rewards;
         std::vector<Followup> followups;
-        bool immediate_voucher{};
+        std::int64_t debt_reduction{};
     };
 
     std::optional<Recipe> recipe(const QuestFields& fields, const Map& active, const Map& flags, U::FName key, void* row,
@@ -635,19 +635,21 @@ namespace
             if (broker->reward)
             {
                 auto* reward = find<U::UClass>(broker->reward);
-                auto* defaults = reward ? reward->GetClassDefaultObject().Get() : nullptr;
-                auto* units = field<U::FIntProperty>(defaults, STR("Ammo"));
                 if (!reward || items->front().type != reward ||
-                    (!broker->scientist && (!units || units->GetPropertyValueInContainer(defaults) != broker->debt))) return {};
+                    (!broker->scientist && rewards::stock_debt_voucher_value(reward) != broker->debt)) return {};
             }
             if (broker->scientist && fields.kind->GetPropertyValueInContainer(row) != 1) return {};
         }
+        std::int64_t debt_reduction{};
         for (const auto& reward : *items)
+        {
             if (std::ranges::find(*objectives, reward.type, &Item::type) != objectives->end()) return {};
+            debt_reduction += rewards::stock_debt_voucher_value(reward.type).value_or(0);
+        }
         auto chain = followups(fields, active, key, row);
         if (!chain) return {};
         return Recipe{final, cash, xp, fields.tracked(flags, row), empty && consumed,
-            std::move(*objectives), std::move(*items), std::move(*chain), broker && broker->reward && !broker->scientist};
+            std::move(*objectives), std::move(*items), std::move(*chain), debt_reduction};
     }
 
     const broker_input::Quest* scientist_recipe(const Context& room, std::string_view id)
@@ -1149,7 +1151,7 @@ namespace
                 for (const auto& item : recipe.rewards) items.push_back(item.type);
                 const auto name = key.ToString();
                 auto result = rewards::redeem_board_objectives({context.world, context.participant, context.receiving,
-                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, recipe.immediate_voucher, scientist});
+                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, scientist});
                 if (!result.redeemed) error = result.message;
                 else if (result.consumed.size() != deposits.size()) error = "mutation_unverified_stock_board_objective_guids";
                 else if (scientist && result.awards.size() != 1) error = "mutation_unverified_scientist_stock_award";
@@ -1496,21 +1498,21 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             if (!totals) return refusal("reward_quantity_unqualified");
             previous_rewards = std::move(*totals);
             std::vector<std::string> paths;
-            if (!qualifying->immediate_voucher)
-                for (const auto& item : qualifying->rewards) paths.push_back(item.path);
+            for (const auto& item : qualifying->rewards)
+                if (!rewards::stock_debt_voucher_value(item.type)) paths.push_back(item.path);
             proof.rewards = csv(paths);
         }
         auto qualified_effects = effects(*room, fields, flags, quest_row);
         if (!qualified_effects) return refusal("effect_unqualified");
         expected_effects = std::move(*qualified_effects);
-        if (qualifying->immediate_voucher)
+        if (qualifying->debt_reduction)
         {
             const U::FName debt_key{STR("Player_Debt"), U::FNAME_Find};
             const auto debt = flag_value(flags, debt_key);
-            if (!debt || !std::in_range<int>(static_cast<std::int64_t>(*debt) - broker->debt) ||
+            if (!debt || !std::in_range<int>(static_cast<std::int64_t>(*debt) - qualifying->debt_reduction) ||
                 std::ranges::find(expected_effects, debt_key, &Effect::key) != expected_effects.end())
                 return refusal("effect_unqualified");
-            expected_effects.push_back({debt_key, *debt - broker->debt});
+            expected_effects.push_back({debt_key, static_cast<int>(*debt - qualifying->debt_reduction)});
         }
         std::vector<std::string> followups;
         for (const auto& chain : qualifying->followups)
@@ -1564,8 +1566,13 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             if (!previous_rewards.empty())
             {
                 const auto after = inventory.totals(room->receiving, qualifying->rewards);
-                if (!after || (qualifying->immediate_voucher ? previous_rewards != *after
-                    : !std::ranges::equal(previous_rewards, *after, std::less<>{}))) return unverified();
+                if (!after || after->size() != previous_rewards.size()) return unverified();
+                for (std::size_t index = 0; index < after->size(); ++index)
+                {
+                    const bool voucher = rewards::stock_debt_voucher_value(qualifying->rewards[index].type).has_value();
+                    if (voucher ? (*after)[index] != previous_rewards[index] : (*after)[index] <= previous_rewards[index])
+                        return unverified();
+                }
             }
             if (!owned.empty())
             {

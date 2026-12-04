@@ -4224,9 +4224,18 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
     assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
                                    "template": MOUNTED_JOURNAL_TABLE}], replay
+    voucher_debt = None
+    if "debt_before" in ready:
+        assert replay["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], replay
+        expected_debt = ready["debt_before"] - 3_000_000
+        async with asyncio.timeout(8):
+            while await fixture.action(74, "voucher-debt") != f"stock-board-voucher-debt\t{expected_debt}".encode():
+                await asyncio.sleep(.1)
+        voucher_debt = [ready["debt_before"], expected_debt]
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
+        **({"debt": voucher_debt} if voucher_debt else {}),
     })
     await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
@@ -4282,12 +4291,28 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     try:
         await message(shared / "a-mounted-board-proof.json", match, timeout=34)
         host_xp, guest_xp, shared_cash = await stock_balances()
-        finished = (await fixture.action(72, "mounted-finish")).decode("ascii").split("\t")
+        settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
+        voucher = settings.get("mounted_voucher_turnin") is True
+        debt = None
+        if voucher:
+            tag, value = (await fixture.action(72, "voucher-debt")).decode("ascii").split("\t")
+            assert tag == "stock-board-voucher-debt" and int(value) >= 3_000_000
+            debt = int(value)
+        action = "mounted-finish-voucher" if voucher else "mounted-finish"
+        finished = (await fixture.action(72, action)).decode("ascii").split("\t")
         assert len(finished) == 4 and finished[0] == "stock-mounted-journal-finished", finished
         _, cash, xp = map(int, finished[1:])
-        runtime.write_json(shared / "b-mounted-board-ready.json", {**identity, "cash": cash, "xp": xp})
-        await message(shared / "a-mounted-followup-proof.json", match, timeout=38)
+        runtime.write_json(shared / "b-mounted-board-ready.json", {
+            **identity, "cash": cash, "xp": xp, **({"debt_before": debt} if voucher else {}),
+        })
+        guest = await message(shared / "a-mounted-followup-proof.json", match, timeout=38)
         assert await stock_balances() == (host_xp + xp, guest_xp + xp, shared_cash + cash)
+        if voucher:
+            assert await fixture.action(72, "voucher-debt") == f"stock-board-voucher-debt\t{debt - 3_000_000}".encode()
+            assert guest["debt"] == [debt, debt - 3_000_000] and checkpoint_unchanged()
+            runtime.write_json(shared / "b-mounted-voucher-proof.json", {
+                **identity, "verified": True, "debt": guest["debt"], "cash": cash, "xp": xp,
+            })
     finally:
         assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"
     assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"

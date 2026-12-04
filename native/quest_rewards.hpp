@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -38,8 +39,6 @@ namespace silverfish::native_quest_rewards
         int final_step{}, cash{}, xp{};
         std::span<const BoardObjective> objectives;
         std::span<RC::Unreal::UClass* const> rewards;
-        // Stock debt vouchers apply immediately and never enter the recipient's inventory.
-        bool immediate_voucher{};
         bool report_stock_awards{};
     };
 
@@ -53,6 +52,7 @@ namespace silverfish::native_quest_rewards
 
     // Call synchronously on the game thread with the live host roster and detached guest save.
     BoardRedemptionResult redeem_board_objectives(const BoardRedemptionRequest& request);
+    std::optional<int> stock_debt_voucher_value(RC::Unreal::UClass* type);
     bool scientist_board_qualified(RC::Unreal::UWorld* world, RC::Unreal::UObject* board);
     bool scientist_board_turn_in(RC::Unreal::UWorld* world, RC::Unreal::UObject* board,
         RC::Unreal::UObject* canonical_save, std::string_view quest);

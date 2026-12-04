@@ -520,7 +520,7 @@ namespace
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 cash->GetPropertyValueInContainer(added), xp->GetPropertyValueInContainer(added));
         }
-        if (role == Role::host && action == "mounted-finish")
+        if (role == Role::host && (action == "mounted-finish" || action == "mounted-finish-voucher"))
         {
             if (!entry || step->GetPropertyValueInContainer(entry) != 1 ||
                 active.row(U::FName{mounted_child_name, U::FNAME_Find})) return "stock_mounted_journal_finish_unavailable";
@@ -528,6 +528,22 @@ namespace
             auto* reward = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
             auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
             if (end <= 1 || !reward || !xp) return "stock_mounted_journal_reward_unavailable";
+            if (action == "mounted-finish-voucher")
+            {
+                auto* rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
+                auto* reward_type = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+                auto* voucher = load_fixture_item_class(
+                    STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_3Mil.Item_DebtVoucher_3Mil_C"),
+                    STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_3Mil.Item_DebtVoucher_3Mil"));
+                auto* bandage = load_fixture_item_class(fixture_bandage_class,
+                    STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
+                if (!reward_type || !voucher || !bandage) return "stock_mounted_voucher_schema_unavailable";
+                U::FScriptArrayHelper rows(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
+                if (rows.Num() != 0) return "stock_mounted_voucher_reward_unavailable";
+                rows.AddValues(2);
+                reward_type->SetObjectPropertyValue(rows.GetRawPtr(0), voucher);
+                reward_type->SetObjectPropertyValue(rows.GetRawPtr(1), bandage);
+            }
             step->SetPropertyValueInContainer(entry, end);
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
                 reward->GetPropertyValueInContainer(entry), xp->GetPropertyValueInContainer(entry));
@@ -656,6 +672,12 @@ namespace
             !bool_field(seat.pawn.Get(), STR("Dead"), false) || !exact(canonical, turnin_save_type) ||
             object_field(seat.pawn.Get(), STR("Save")) != canonical)
             return "stock_board_turnin_fixture_scope_unavailable";
+        if ((request.action == 72 && role == Role::host || request.action == 74 && role == Role::client) &&
+            request.pawn == "voucher-debt")
+        {
+            const auto debt = stock_board_turnin_flag(canonical, STR("Player_Debt"));
+            return debt ? std::format("stock-board-voucher-debt\t{}", *debt) : "stock_board_voucher_debt_unavailable";
+        }
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
             request.pawn.starts_with("counter-"))
             return stock_counter_fixture(seat, canonical, request.pawn, role);
