@@ -327,7 +327,7 @@ async def cold_guest(shared, client, pause_exit, identity):
     await asyncio.Future()
 
 
-async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=False):
+async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=False, settled=False):
     from tools.silverfish import native_resident_wipe
     from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
     from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
@@ -339,6 +339,7 @@ async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=Fals
     fixture = StockZoneFixture(client, pause_exit, "guest")
     returning = (shared / "b-cold-armed.json").is_file()
     hold_prepared = prepared
+    hold_resumed = settled and returning
     original_action = client.gameplay_action
 
     async def hold_prepare_receipt(action, operation, target, **kwargs):
@@ -348,10 +349,24 @@ async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=Fals
                 frame = client.gameplay[native_resident_wipe.FRAME]
                 runtime.write_json(pending, {**identity, "partition": frame["partition"], "wipe": frame["id"]})
             raise RuntimeError("fixture held the prepared wipe receipt")
+        if hold_resumed and action == native_resident_wipe.RESUMED:
+            pending = shared / "a-cold-wipe-replacement-settled.json"
+            if not pending.is_file():
+                frame = client.gameplay[native_resident_wipe.FRAME]
+                runtime.write_json(pending, {**identity, "wipe": frame["id"]})
+            raise RuntimeError("fixture held the settled wipe receipt")
         return await original_action(action, operation, target, **kwargs)
 
-    if prepared:
+    async def hold_local_recovery(_client, key, _receipt):
+        pending = shared / "a-cold-wipe-settlement-seen.json"
+        if not pending.is_file():
+            runtime.write_json(pending, {**identity, "wipe": key[-1]})
+        raise RuntimeError("fixture held the committed wipe before local recovery")
+
+    if prepared or settled:
         client.gameplay_action = hold_prepare_receipt
+    if settled and not returning:
+        client.resident_wipe._recover = hold_local_recovery
     if not returning:
         runtime.write_json(shared / "a-guest-joined.json", identity)
     await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the party-wipe guest's stock inventory")
@@ -363,7 +378,7 @@ async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=Fals
         runtime.write_json(shared / "a-cold-wipe-seeded.json", identity)
         await _wipe_screen(fixture)
         runtime.write_json(shared / "a-cold-wipe-screen.json", identity)
-        if prepared:
+        if prepared or settled:
             item = staged["items"][0]
             assert await _wipe_action(fixture, 107, item, "stock-party-wipe-selected", 2) == [item]
             assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [item]
@@ -372,31 +387,41 @@ async def cold_wipe_guest(shared, client, pause_exit, identity, *, prepared=Fals
     prior = await message(shared / "b-cold-reserved.json", lambda row: _matches(identity, row), timeout=32)
     assert prior["guest_pid"] != engine.pid and prior["runtime"] != identity["runtime"], prior
     fixture.use_resumed_wipe()
-    selected = prior["items"][0] if prepared else "-"
-    screen = await _wipe_screen(fixture, selected=selected, enabled=not prepared)
-    down = await _wipe_state(fixture, "local")
-    assert down["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(down), down
-    if prepared:
-        pending = await message(shared / "a-cold-wipe-replacement-prepared.json",
-                                lambda row: _matches(identity, row), timeout=15)
-        assert pending["wipe"] == prior["wipe"] and pending["partition"] == prior["partition"]
+    selected = prior["items"][0] if prepared or settled else "-"
+    if settled:
+        pending = await message(shared / "a-cold-wipe-replacement-settled.json",
+                                lambda row: _matches(identity, row), timeout=30)
+        assert pending["wipe"] == prior["wipe"]
+        restored = await _wipe_state(fixture, "local")
+        assert restored["health"] == restored["maximum"] and not restored["downed_gate"], restored
+        assert _wipe_guid_set(restored) == {selected}, restored
+        runtime.write_json(shared / "a-cold-returned.json", {**identity, "settled": True})
+        hold_resumed = False
     else:
-        selection = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
-        assert selection == ["-"], selection
-    runtime.write_json(shared / "a-cold-returned.json", {**identity, "screen": screen, "downed": True})
-    hold_prepared = False
+        screen = await _wipe_screen(fixture, selected=selected, enabled=not prepared)
+        down = await _wipe_state(fixture, "local")
+        assert down["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(down), down
+        if prepared:
+            pending = await message(shared / "a-cold-wipe-replacement-prepared.json",
+                                    lambda row: _matches(identity, row), timeout=15)
+            assert pending["wipe"] == prior["wipe"] and pending["partition"] == prior["partition"]
+        else:
+            selection = await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+            assert selection == ["-"], selection
+        runtime.write_json(shared / "a-cold-returned.json", {**identity, "screen": screen, "downed": True})
+        hold_prepared = False
     await message(shared / "b-cold-restored.json", lambda row: _matches(identity, row), timeout=30)
     restored = await _wipe_state(fixture, "local")
     assert restored["health"] == restored["maximum"] and not restored["downed_gate"], restored
-    expected = {selected} if prepared else _wipe_guid_set(down)
-    assert _wipe_guid_set(restored) == expected, (down, restored)
+    expected = {selected} if prepared or settled else _wipe_guid_set(down)
+    assert _wipe_guid_set(restored) == expected, restored
     current = lambda: fingerprint(engine.profile)
     departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
     assert departure["retirement_confirmed"]
     runtime.write_json(shared / "a-cold-quit.json", {**identity, "revision": departure["revision"], "pause": pause})
 
 
-async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint, *, prepared=False):
+async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint, *, prepared=False, settled=False):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
     from ._native_stock_rest_proof_fixture import prove_host_stock_rest
     from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
@@ -412,7 +437,8 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     revision = checkpoint(engine)["revision"]
     files = fingerprint(engine.profile, engine.session_directory)
     host_items, guest_items = ([uuid.uuid4().hex.upper() for _ in range(2)] for _ in range(2))
-    mode = "extract" if prepared else "preserve"
+    extract = prepared or settled
+    mode = "extract" if extract else "preserve"
     await _wipe_action(fixture, 104, "|".join((mode, pawn, *host_items, *guest_items)), "stock-party-wipe-staged", 7)
     runtime.write_json(shared / "b-cold-wipe-staged.json", {**current, "items": guest_items})
     await message(shared / "a-cold-wipe-seeded.json", lambda row: _matches(current, row), timeout=20)
@@ -426,38 +452,52 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     assert draft and draft.ready and worker.native_recipients()[character]["pawn"] == pawn
     ready = {**current, "items": guest_items, "guest_pid": old["pid"], "runtime": old["runtime"],
              "old_guest_pawn": pawn, "revision": revision, "wipe": draft.identifier}
-    selection = host_items[0] if prepared else "-"
-    if prepared:
+    selection = host_items[0] if extract else "-"
+    if extract:
         assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
         assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
+    if prepared:
         pending = await message(shared / "a-cold-wipe-original-prepared.json", lambda row: _matches(current, row), timeout=20)
         await wait_for(lambda: "host" in draft.prepared, "the host's staged wipe inventory while the guest receipt is held")
         assert draft.confirmed and draft.planning and not draft.committing and draft.prepared == {"host"}
         original_plan = draft.plans[character]
         assert original_plan.bag and original_plan.digest == pending["partition"] and pending["wipe"] == draft.identifier
         ready["partition"] = original_plan.digest
+    elif settled:
+        receipt = await message(shared / "a-cold-wipe-settlement-seen.json",
+                                lambda row: _matches(current, row), timeout=25)
+        assert receipt["wipe"] == draft.identifier
+        assert draft.confirmed and draft.committing and draft.prepared == {"host", character}
+        assert worker.resident_wipe.recovery and character not in worker.resident_wipe.arrived
     else:
         assert not draft.choices
     runtime.write_json(shared / "b-cold-armed.json", ready)
     await wait_for(lambda: member.disconnected_at is not None, "the crashed guest's reserved lease", timeout=36)
     assert worker.members.get(member.guest_id).lease_id == lease
-    if not prepared:
+    if not extract:
         assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == ["-"]
         await wait_for(lambda: "host" in draft.choices, "host Continue while the guest is disconnected")
-    waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
-    assert waiting["widget"] == screen["widget"] and draft.choices.keys() == ({"host", character} if prepared else {"host"})
+    if settled:
+        assert worker.resident_wipe.draft is draft and worker.resident_wipe.recovery
+    else:
+        waiting = await _wipe_screen(fixture, selected=selection, enabled=False)
+        assert waiting["widget"] == screen["widget"] and draft.choices.keys() == ({"host", character} if prepared else {"host"})
     runtime.write_json(shared / "b-cold-reserved.json", ready)
 
     guest = await message(shared / "a-cold-returned.json", lambda row: _matches(current, row), timeout=80)
     new_pawn = await wait_for(bound, "the party-wipe guest's replacement pawn")
-    assert guest["downed"] and new_pawn != pawn and draft.members[character].pawn == new_pawn
+    assert new_pawn != pawn
+    if settled:
+        assert guest["settled"] and draft.members[character].pawn == pawn
+    else:
+        assert guest["downed"] and draft.members[character].pawn == new_pawn
     resumed = worker.members.get(member.guest_id)
     assert (resumed.lease_id, resumed.role, resumed.binding.driver) == (lease, role, driver)
     await wait_for(lambda: worker.party["wipe"] is None and worker.resident_wipe.draft is None,
                    "both Continues complete the original party wipe", timeout=25)
     local, remote = await _wipe_state(fixture, "local"), await _wipe_state(fixture, new_pawn)
     assert all(seat["health"] == seat["maximum"] and not seat["downed_gate"] for seat in (local, remote))
-    if prepared:
+    if extract:
         assert _wipe_guid_set(local) == {host_items[0]} and _wipe_guid_set(remote) == {guest_items[0]}
         for owner, item in (("host", host_items[1]), (character, guest_items[1])):
             bag_id = draft.bag_id(owner)
@@ -473,7 +513,8 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     runtime.write_json(shared / "b-cold-restored.json", {
         **ready, "verified": True, "save_unchanged": True, "host_stayed_in_world": True,
         "new_guest_pid": guest["pid"], "new_guest_pawn": new_pawn,
-        "host_selected_during_disconnect": not prepared, "same_wipe_recovered": True, "recovered_prepared": prepared,
+        "host_selected_during_disconnect": not extract, "same_wipe_recovered": True, "recovered_prepared": prepared,
+        "recovered_settled": settled,
     })
     await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
 

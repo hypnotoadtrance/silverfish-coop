@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from tests.test_party_members import connection, snapshot
-from tools.silverfish import native_host_save, party, runtime
+from tools.silverfish import native_host_save, native_resident_wipe, party, runtime
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
@@ -254,7 +254,7 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True}
         host.persist_native_guest, host.native_profile = True, object()
         host.pending_guest_saves, host.control = {}, Mock()
-        host.resident_wipe = SimpleNamespace(travel=None)
+        host.resident_wipe = native_resident_wipe.HostWipe()
         character = "69d4b565-ff2f-4528-a1fc-b18cc2dcef30"
         pawn, controller, connection = "Player_FP_C Guest", "PlayerControler_FP_C Guest", "IpConnection Guest"
         binding = Assignment("guest", character, "d1", "c1", connection, controller, pawn)

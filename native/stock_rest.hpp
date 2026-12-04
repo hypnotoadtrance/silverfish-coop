@@ -177,6 +177,8 @@ namespace silverfish::native_stock_rest
     // The caller verifies the authenticated wipe receipt and the guest's local visit.
     RecoveryResult recover_local(const native_resident_party_view::Target&, const RecoveryAnchor&,
         const RecoveryPlacement&, bool inspect_only = false);
+    RecoveryResult recover_settled_guest(const native_resident_party_view::Target&, const RecoveryAnchor&,
+        const RecoveryPlacement&);
     // Clear source holds and restore vitals before normal travel captures the downed seat's save.
     RecoveryDeparture prepare_recovery_departure(const native_resident_party_view::Target&, bool inspect_only = false);
     // Apply the authenticated placement to the fresh pawn after a cross-map return.

@@ -257,6 +257,10 @@ class GuestBootstrap:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+    async def refresh(self):
+        await self.close()
+        self.hydrated = self.attempt = None
+
     async def sync(self, client):
         visit = self.visit(client)
         if self.running is not None and self.running[0] != visit:

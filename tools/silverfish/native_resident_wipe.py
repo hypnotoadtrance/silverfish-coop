@@ -19,6 +19,7 @@ GUEST = "native-resident-wipe-guest"
 CHOOSE = "native-resident-wipe-choose"
 PREPARED = "native-resident-wipe-prepared"
 ARRIVED = "native-resident-wipe-arrived"
+RESUMED = "native-resident-wipe-resumed"
 DEPARTED = "native-resident-wipe-departed"
 TRAVEL = "native-resident-host-recovery-travel"
 STOCK_ARRIVAL = "native-resident-wipe-arrival"
@@ -106,7 +107,7 @@ def parse_reply(raw, request):
             return lines[1]
     if verb in ("recover", "retire") and request[1] == HOST and outcome == "recovered":
         return parse_recovery(lines[1:])
-    if verb in ("show", "ack", "retire", "close", "recover") and outcome == "applied" and len(lines) == 1:
+    if verb in ("show", "ack", "retire", "close", "recover", "settled-place") and outcome == "applied" and len(lines) == 1:
         return True
     raise RuntimeError("The stock wipe receipt was incomplete")
 
@@ -426,6 +427,7 @@ class HostWipe:
         self.shown = self.ack_pending = False
         self.recovery = self.travel = None
         self.arrived = set()
+        self.settled_guests = {}
         self.retry_at = 0.0
         self.last_error = None
 
@@ -439,11 +441,12 @@ class HostWipe:
             return None
         return (self.draft.identifier, len(self.draft.members), self.draft.ready, len(self.draft.choices), self.recovery is not None,
                 len(self.draft.plans), self.draft.can_commit, self.draft.committing,
+                tuple(self.settled_guests.items()),
                 tuple(self.travel.placements) if self.travel else ())
 
     def accepts_replacement(self, owner):
-        return (owner != "host" and self.recovery is None
-                and (self.draft is None or owner in self.draft.members and not self.draft.committing))
+        return (owner != "host" and (self.draft is None
+                or owner in self.draft.members and (self.recovery is not None or not self.draft.committing)))
 
     def view(self, host, owner):
         draft = self.draft
@@ -462,6 +465,13 @@ class HostWipe:
         game_wipe = host.party["wipe"]
         if not game_wipe or owner not in game_wipe["roster"]:
             return None
+        if self.recovery is not None and owner in self.settled_guests:
+            pawn = self.settled_guests[owner]
+            if native_resident_party.HostRecovery.pawns(host).get(owner) != pawn:
+                return None
+            anchor, placements = self.recovery
+            return {"id": draft.identifier, "session": host.control.generation, "epoch": draft.epoch, "map": draft.visit[0],
+                    "settled": [pawn, anchor, placements[owner][1]]}
         view = draft.view(owner)
         if view is not None:
             view.update(session=host.control.generation, epoch=draft.epoch, map=draft.visit[0],
@@ -479,6 +489,12 @@ class HostWipe:
         epoch, identifier, guids = parse_choice(target)
         draft = self.draft
         travel = self.travel
+        if (action == RESUMED and draft and self.recovery is not None and not guids
+                and (identifier, epoch) == (draft.identifier, draft.epoch)
+                and native_resident_party.token(operation) and actor in self.settled_guests
+                and self.view(host, actor) is not None):
+            self.arrived.add(actor)
+            return {"wipe_id": identifier, "action": action}
         if (action == ARRIVED and draft and travel and travel.anchor is not None and not guids
                 and (identifier, epoch) == (draft.identifier, travel.epoch)
                 and native_resident_party.token(operation) and self.view(host, actor)
@@ -671,6 +687,7 @@ class HostWipe:
         self.draft = self.recovery = self.travel = None
         self.shown = self.ack_pending = False
         self.arrived.clear()
+        self.settled_guests.clear()
 
     async def _depart(self, host, bridge, transport, draft, host_pawn):
         travel = self.travel
@@ -714,6 +731,17 @@ class HostWipe:
 
     async def place_returning_guest(self, host, bridge, owner, pawn, frame):
         travel, draft = self.travel, self.draft
+        if (draft and self.recovery is not None and owner in draft.members
+                and pawn != draft.members[owner].pawn and self.settled_guests.get(owner) != pawn):
+            if (native_resident_party.HostRecovery.current(host) != draft.visit or host.zone_epoch != draft.epoch
+                    or host.last_game.get("native_guest_save_rebound", {}).get(owner) != pawn):
+                raise party.RuleError("native_wipe_settled_save_unavailable")
+            await self.command(bridge, draft.visit, owner, pawn, draft.identifier, "settled-place")
+            self.arrived.discard(owner)
+            self.settled_guests[owner] = pawn
+            host.resident_party.casualties.pop(owner, None)
+            host.control.event("native_resident_wipe_settled_guest_placed", wipe_id=draft.identifier, character_id=owner)
+            return
         if not travel or travel.anchor is None or not draft or owner not in draft.members:
             return
         if (host.zone_epoch != travel.epoch or host.last_game.get("map") != travel.route.destination
@@ -751,7 +779,8 @@ class HostWipe:
         # includes disconnected guests during grace and drops them on expiry.
         active = draft.members.keys() & set(host.roles().values())
         if (not (active - {"host"}) <= self.arrived
-                or any(owner not in casualties or casualties[owner].applied != "standing" for owner in active)):
+                or any(owner not in self.settled_guests
+                       and (owner not in casualties or casualties[owner].applied != "standing") for owner in active)):
             return
         await self.command(bridge, draft.visit, "host", draft.members["host"].pawn, draft.identifier, "close")
         host.party["wipe"] = None
@@ -781,6 +810,7 @@ class HostWipe:
 class GuestWipe:
     def __init__(self):
         self.key = None
+        self.settled_key = None
         self.travel_origin = None
         self.departed = False
         self.captured = self.shown = self.prepared = self.recovered = self.closed = self.arrived = False
@@ -819,13 +849,17 @@ class GuestWipe:
                                            timeout=1.5, update_status=False)
 
     def blocks_projection(self, client):
+        settled = self.settled_frame(client)
+        if settled is not None:
+            return self.settled_key != settled[0] or not self.recovered
         frame = self.frame(client)
         return bool(frame and frame[-1] is not None and (self.key != frame[0] or not self.recovered))
 
     async def sync(self, client):
         now = time.monotonic()
-        if now >= self.retry_at and await self._sync_arrival(client):
-            return
+        if now >= self.retry_at:
+            if await self._sync_settled(client) or await self._sync_arrival(client):
+                return
         frame = self.frame(client)
         if frame is None or now < self.retry_at:
             return
@@ -870,6 +904,57 @@ class GuestWipe:
                 client.control.event("native_resident_wipe_deferred", wipe_id=key[-1], reason=self.last_error)
         else:
             self.last_error = None
+
+    @staticmethod
+    def settled_frame(client):
+        frame = client.gameplay.get(FRAME)
+        if not isinstance(frame, dict) or time.monotonic() - client.gameplay_seen >= 3:
+            return None
+        notice = frame.get("settled")
+        if not isinstance(notice, list) or len(notice) != 3:
+            return None
+        authority, anchor, position = notice
+        visit = client.guest_inventory_bootstrap.visit(client)
+        save, identifier = client.last_game.get("save_scope"), frame.get("id")
+        if (visit is None or (visit.session, visit.epoch, visit.area) != (frame.get("session"), frame.get("epoch"), frame.get("map"))
+                or not native_resident_party.token(save) or not native_resident_party.token(identifier)
+                or not native_resident_party.body(authority) or not valid_anchor(anchor) or not valid_position(position)):
+            return None
+        return (visit.session, visit.epoch, visit.area, visit.pawn, save, identifier, authority), anchor, position
+
+    async def _sync_settled(self, client):
+        frame = self.settled_frame(client)
+        if frame is None:
+            return False
+        identity, anchor, position = frame
+        key, authority = identity[:-1], identity[-1]
+        self.retry_at = time.monotonic() + RETRY_DELAY
+        try:
+            if self.settled_key != identity:
+                # Force a new inventory receipt even if the same runtime retained
+                # its local save before the host committed the wipe.
+                await client.guest_inventory_bootstrap.refresh()
+                self.settled_key = identity
+                self.recovered = self.closed = self.arrived = False
+            if not client.guest_inventory_bootstrap.ready(client):
+                return True
+            if not self.recovered:
+                owner = client.invite["character_id"]
+                await self.command(client, key, "settled-place", "|".join((*anchor[1:], owner, *position)))
+                self.recovered = True
+            if not self.closed:
+                await self.command(client, key, "close")
+                self.closed = True
+            if not self.arrived:
+                await self._send(client, key, RESUMED, authority, ())
+                self.arrived = True
+        except (OSError, RuntimeError, ValueError) as error:
+            if str(error) != self.last_error:
+                self.last_error = str(error)
+                client.control.event("native_resident_wipe_deferred", wipe_id=key[-1], reason=self.last_error)
+        else:
+            self.last_error = None
+        return True
 
     async def _depart(self, client, key, rules, departure):
         session, epoch, area, _, save, identifier = key

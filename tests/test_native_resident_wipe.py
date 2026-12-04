@@ -418,6 +418,47 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(worker.draft)
                 self.assertEqual(host.party["players"], players)
 
+    async def test_settled_wipe_replaces_a_guest_only_with_the_rebound_save(self):
+        host = PartyHost()
+        host.recipients = {NEAR: {"connected": True, "pawn": LOCAL_GUEST_PAWN}}
+        host.resident_party = recovery.HostRecovery()
+        host.resident_party.casualties = {"host": recovery.Casualty(HOST_PAWN, "1", "standing"),
+                                          NEAR: recovery.Casualty(NEAR_PAWN, "2", "standing")}
+        host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+        visit = (AREA, SAVE, HOST_VISIT)
+        worker = wipe.HostWipe()
+        worker.draft = wipe.Draft(IDENTIFIER, visit, EPOCH, {
+            "host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2"),
+        }, wipe.Rules(1, True, False))
+        worker.draft.committing = True
+        worker.recovery = ANCHOR, POSITIONS
+        bridge = SimpleNamespace(command=AsyncMock(return_value=True))
+        self.assertTrue(worker.accepts_replacement(NEAR))
+        with self.assertRaisesRegex(party.RuleError, "settled_save_unavailable"):
+            await worker.place_returning_guest(host, bridge, NEAR, LOCAL_GUEST_PAWN, None)
+        bridge.command.assert_not_awaited()
+        host.last_game["native_guest_save_rebound"] = {NEAR: LOCAL_GUEST_PAWN}
+        await worker.place_returning_guest(host, bridge, NEAR, LOCAL_GUEST_PAWN, None)
+        await worker.place_returning_guest(host, bridge, NEAR, LOCAL_GUEST_PAWN, None)
+        bridge.command.assert_awaited_once_with(wipe.HOST, *visit, NEAR, LOCAL_GUEST_PAWN, IDENTIFIER, "settled-place", "-",
+                                               timeout=1.5, update_status=False)
+        self.assertNotIn(NEAR, host.resident_party.casualties)
+        self.assertEqual(worker.view(host, NEAR)["settled"], [LOCAL_GUEST_PAWN, ANCHOR, POSITIONS[NEAR][1]])
+        await worker.advance(host, bridge)
+        self.assertIsNotNone(host.party["wipe"])
+        target = f"{EPOCH}@{IDENTIFIER}@-"
+        with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
+            worker.action(host, NEAR, wipe.ARRIVED, OPERATION, target)
+        host.recipients[NEAR]["connected"] = False
+        with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
+            worker.action(host, NEAR, wipe.RESUMED, OPERATION, target)
+        host.recipients[NEAR]["connected"] = True
+        worker.action(host, NEAR, wipe.RESUMED, OPERATION, target)
+        worker.retry_at = 0
+        await worker.advance(host, bridge)
+        self.assertIsNone(host.party["wipe"])
+        self.assertEqual(bridge.command.await_args.args[-2:], ("close", "-"))
+
     async def test_selection_retires_an_expired_guest_and_preserves_the_other_choices(self):
         host = PartyHost()
         host.roles = Mock(return_value={"host": "host", "guest1": NEAR, "guest2": FAR})
@@ -683,6 +724,39 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GuestWipeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_settled_wipe_guest_refreshes_inventory_before_placement_and_retries_only_ack(self):
+        import time
+
+        worker = wipe.GuestWipe()
+        bootstrap = SimpleNamespace(
+            visit=Mock(return_value=SimpleNamespace(session=SESSION, epoch=EPOCH, area=AREA, pawn=LOCAL_GUEST_PAWN)),
+            ready=Mock(return_value=False), refresh=AsyncMock(),
+        )
+        frame = {"id": IDENTIFIER, "session": SESSION, "epoch": EPOCH, "map": AREA,
+                 "settled": [NEAR_PAWN, ANCHOR, POSITIONS[NEAR][1]]}
+        client = SimpleNamespace(gameplay_seen=time.monotonic(), gameplay={wipe.FRAME: frame},
+                                 last_game={"save_scope": SAVE}, invite={"character_id": NEAR},
+                                 guest_inventory_bootstrap=bootstrap,
+                                 bridge=SimpleNamespace(input_namespace=BRIDGE, command=AsyncMock(return_value=True)),
+                                 gameplay_action=AsyncMock(side_effect=[TimeoutError(), {"wipe_id": IDENTIFIER, "action": wipe.RESUMED}]),
+                                 control=Mock())
+        self.assertTrue(worker.blocks_projection(client))
+        await worker.sync(client)
+        bootstrap.refresh.assert_awaited_once()
+        client.bridge.command.assert_not_awaited()
+        bootstrap.ready.return_value = True
+        worker.retry_at = 0
+        await worker.sync(client)
+        self.assertFalse(worker.blocks_projection(client))
+        self.assertEqual([entry.args[-2] for entry in client.bridge.command.await_args_list], ["settled-place", "close"])
+        worker.retry_at = 0
+        await worker.sync(client)
+        first, second = client.gameplay_action.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(first.args[0], wipe.RESUMED)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        bootstrap.refresh.assert_awaited_once()
+
     async def test_only_preserve_accepts_a_different_keep_all_inventory(self):
         host_plan = wipe.PreparedPartition((GUEST_ITEM,), (), ())
         guest_plan = wipe.PreparedPartition((GUEST_ITEM, LOCKED), (), ())

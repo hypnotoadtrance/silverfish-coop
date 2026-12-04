@@ -131,7 +131,7 @@ _NATIVE_REQUEST_PASS_SECONDS = .025
 # The wipe coordinator already validates the source or destination visit
 # together with its wipe ID. Those acknowledgments drive the transition itself.
 _WIPE_TRAVEL_ACTIONS = (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED,
-                        native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED)
+                        native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED, native_resident_wipe.RESUMED)
 _GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
@@ -4238,7 +4238,7 @@ class Host:
         if self.resident_native_host and arrival and arrival != "native guest save bound":
             self.control.event("native_guest_travel_arrival", character_id=character, pawn=pawn, map=area,
                                result=arrival)
-        if self.resident_native_host and self.resident_wipe.travel:
+        if self.resident_native_host and self.resident_wipe.draft:
             await self.resident_wipe.place_returning_guest(self, bridge, character, pawn, frame)
         return True
 

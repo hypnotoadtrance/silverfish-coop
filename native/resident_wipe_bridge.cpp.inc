@@ -504,6 +504,36 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     {
         if (verb == "arrive" || verb == "resume-arrival" || verb == "place")
             return arrive_resident_wipe(target, wipe, owner, verb, argument, session);
+        if (verb == "settled-place")
+        {
+            if (target.seat == party_view::Seat::host_guest && argument == "-" && resident_wipe &&
+                resident_wipe->matches(target, wipe) && resident_wipe->inventory_committed && resident_wipe->rest)
+            {
+                const auto& draft = *resident_wipe;
+                const auto prior = std::ranges::find(draft.seats, owner, &ResidentWipeSeat::owner);
+                const auto placed = std::ranges::find(draft.placements, owner, &wipe_rest::RecoveryPlacement::character);
+                if (prior != draft.seats.end() && placed != draft.placements.end() &&
+                    prior->save.Get() == target.save && prior->pawn.Get() != target.pawn)
+                {
+                    auto arrival = *placed;
+                    arrival.pawn = RC::to_utf8_string(target.pawn->GetFullName());
+                    const auto result = wipe_rest::recover_settled_guest(target, *draft.rest, arrival);
+                    return result.outcome == wipe_rest::Outcome::applied ?
+                        WipeReply{"applied", "-", {}} : wipe_error(result.reason);
+                }
+            }
+            if (target.seat == party_view::Seat::guest)
+            {
+                const auto fields = wipe_parts<18>(argument, '|');
+                const auto arrival = fields ? read_wipe_placement(target, owner, *fields) : std::nullopt;
+                if (!arrival) return wipe_error("native_wipe_arrival_arguments");
+                const auto& [anchor, placement] = *arrival;
+                const auto result = wipe_rest::recover_settled_guest(target, anchor, placement);
+                return result.outcome == wipe_rest::Outcome::applied ?
+                    WipeReply{"applied", "-", {}} : wipe_error(result.reason);
+            }
+            return wipe_error("native_wipe_settled_save_unavailable");
+        }
         const bool rebind = verb == "rebind";
         if (rebind && (target.seat != party_view::Seat::host_guest || argument != "-"))
             return wipe_error("native_wipe_rebind_owner_unavailable");

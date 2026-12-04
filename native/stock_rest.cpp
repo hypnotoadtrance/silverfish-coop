@@ -2256,6 +2256,15 @@ rest::RecoveryResult rest::recover_local(const party::Target& target, const Reco
     return recover_positioned_guest(target, expected, placement, nullptr, inspect_only);
 }
 
+rest::RecoveryResult rest::recover_settled_guest(const party::Target& target, const RecoveryAnchor& expected,
+    const RecoveryPlacement& placement)
+{
+    if (target.seat == party::Seat::host || !is_live(target.pawn) || !is_false(target.pawn, STR("Dead")) ||
+        party::downed(target) || placement.pawn != RC::to_utf8_string(target.pawn->GetFullName()))
+        return {Outcome::refused, "party_recovery_settled_guest_unavailable", {}};
+    return recover_positioned_guest(target, expected, placement, nullptr, false);
+}
+
 rest::RecoveryResult rest::recover_arrived_local(const party::Target& target, const RecoveryRoute& route,
     const RecoveryAnchor& expected, const RecoveryPlacement& placement, bool inspect_only)
 {
