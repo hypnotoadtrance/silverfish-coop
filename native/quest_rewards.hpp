@@ -39,7 +39,7 @@ namespace silverfish::native_quest_rewards
         int final_step{}, cash{}, xp{};
         std::span<const BoardObjective> objectives;
         std::span<RC::Unreal::UClass* const> rewards;
-        bool report_stock_awards{};
+        bool report_inventory{};
     };
 
     struct BoardRedemptionResult
@@ -48,6 +48,7 @@ namespace silverfish::native_quest_rewards
         std::string_view message;
         std::vector<BoardObjectiveGuid> consumed;
         std::vector<loot_escrow::StockRow> awards;
+        std::vector<loot_escrow::StockRow> remainders;
     };
 
     // Call synchronously on the game thread with the live host roster and detached guest save.

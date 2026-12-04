@@ -4199,6 +4199,10 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         **identity, "verified": True, "accepted": click, "row": expected,
     })
     ready = await message(shared / "b-mounted-board-ready.json", match, timeout=12)
+    prior_bandages = ()
+    if "debt_before" in ready:
+        tag, *prior_bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
+        assert tag == "stock-board-voucher-backpack"
     completed = f"{MOUNTED_JOURNAL_QUEST}|{native_board_contract.COMPLETE}|{final}|{MOUNTED_JOURNAL_TABLE}"
     followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST,
@@ -4225,17 +4229,27 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert replay["followups"] == [{"quest_id": MOUNTED_JOURNAL_FOLLOWUP, "step": 1, "present": False,
                                    "template": MOUNTED_JOURNAL_TABLE}], replay
     voucher_debt = None
+    bandage = None
     if "debt_before" in ready:
         assert replay["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], replay
         expected_debt = ready["debt_before"] - 3_000_000
         async with asyncio.timeout(8):
             while await fixture.action(74, "voucher-debt") != f"stock-board-voucher-debt\t{expected_debt}".encode():
                 await asyncio.sleep(.1)
+            while True:
+                tag, *bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
+                assert tag == "stock-board-voucher-backpack"
+                if len(bandages) > len(prior_bandages):
+                    break
+                await asyncio.sleep(.1)
+        assert len(bandages) == len(prior_bandages) + 1 and set(prior_bandages) <= set(bandages), bandages
+        (bandage,) = set(bandages) - set(prior_bandages)
+        assert await client.gameplay_action("native-quest-turnin", event["operation_id"], target) == replay
         voucher_debt = [ready["debt_before"], expected_debt]
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
-        **({"debt": voucher_debt} if voucher_debt else {}),
+        **({"debt": voucher_debt, "live_bandage_guid": bandage} if voucher_debt else {}),
     })
     await message(shared / "b-mounted-board-cleaned.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
@@ -4277,7 +4291,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     })
 
 
-async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged, stock_balances):
+async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged, stock_balances, guest_backpack):
     seed = (await fixture.action(72, "mounted-seed")).decode("ascii").split("\t")
     assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
     match = lambda row: quick_slot_match(identity, row)
@@ -4310,8 +4324,12 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
         if voucher:
             assert await fixture.action(72, "voucher-debt") == f"stock-board-voucher-debt\t{debt - 3_000_000}".encode()
             assert guest["debt"] == [debt, debt - 3_000_000] and checkpoint_unchanged()
+            retained = await guest_backpack()
+            bandage = guest["live_bandage_guid"]
+            assert retained[bandage][1] == "/Game/Classes/Items/Item_Bandage.Item_Bandage_C", retained.get(bandage)
             runtime.write_json(shared / "b-mounted-voucher-proof.json", {
                 **identity, "verified": True, "debt": guest["debt"], "cash": cash, "xp": xp,
+                "live_bandage_guid": bandage,
             })
     finally:
         assert await fixture.action(72, "mounted-board-disable") == b"stock-mounted-board-disabled"
@@ -4560,8 +4578,12 @@ async def prove_host_board(shared, fixture, host, identity, character, pawn, che
         assert baseline == checkpoint(engine)["revision"]
         runtime.write_json(shared / f"b-stock-board-wallet-{operation}.json", identity)
     await message(shared / "a-stock-board-proof.json", lambda row: quick_slot_match(identity, row), timeout=14)
+    async def guest_backpack():
+        visit = host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn
+        return stock_reload_rows(await engine.bridge.capture_guest_inventory(*visit))
+
     await prove_host_mounted_journal(shared, fixture, identity, lambda: baseline == checkpoint(engine)["revision"],
-                                    stock_balances)
+                                    stock_balances, guest_backpack)
 
     before = await stock_balances()
     start = time.time()

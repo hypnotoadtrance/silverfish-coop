@@ -1079,6 +1079,8 @@ namespace
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
         std::optional<silverfish::loot_escrow::StockRow> scientist_award;
+        std::vector<silverfish::loot_escrow::StockRow> guest_awards, guest_remainders;
+        bool guest_deposits{};
 
         std::string additional(bool include_consumed) const
         {
@@ -1151,13 +1153,19 @@ namespace
                 for (const auto& item : recipe.rewards) items.push_back(item.type);
                 const auto name = key.ToString();
                 auto result = rewards::redeem_board_objectives({context.world, context.participant, context.receiving,
-                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, scientist});
+                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, true});
                 if (!result.redeemed) error = result.message;
                 else if (result.consumed.size() != deposits.size()) error = "mutation_unverified_stock_board_objective_guids";
                 else if (scientist && result.awards.size() != 1) error = "mutation_unverified_scientist_stock_award";
                 else
                 {
                     if (scientist) proof.scientist_award = std::move(result.awards.front());
+                    else
+                    {
+                        proof.guest_deposits = true;
+                        proof.guest_awards = std::move(result.awards);
+                        proof.guest_remainders = std::move(result.remainders);
+                    }
                     for (std::size_t index = 0; index < deposits.size(); ++index)
                     {
                         auto& part = deposits[index];
@@ -1404,6 +1412,28 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             const auto& deposit = proof.deposits.front();
             rows.append(std::format("native-board-scientist-award\t{}\t{}\t{}\t{}\t{}\t{}\n", quest,
                 guid_text(deposit.item.guid), deposit.item.units, award.guid, award.class_path, award.text));
+        }
+        if (proof.guest_deposits)
+        {
+            for (const auto& deposit : proof.deposits)
+            {
+                const auto guid = guid_text(deposit.item.guid);
+                const auto path = RC::to_utf8_string(deposit.item.type->GetPathName());
+                if (deposit.remaining == 0)
+                    rows.append(std::format("native-board-inventory\tremove\t{}\t{}\t{}\t-\n",
+                        guid, path, deposit.item.units));
+                else
+                {
+                    const auto remainder = std::ranges::find(proof.guest_remainders, guid,
+                        &silverfish::loot_escrow::StockRow::guid);
+                    if (remainder == proof.guest_remainders.end()) return unverified();
+                    rows.append(std::format("native-board-inventory\treduce\t{}\t{}\t{}\t{}\n",
+                        guid, path, deposit.item.units, remainder->text));
+                }
+            }
+            for (const auto& award : proof.guest_awards)
+                rows.append(std::format("native-board-inventory\treceive\t{}\t{}\t0\t{}\n",
+                    award.guid, award.class_path, award.text));
         }
         return Result{true, std::move(message), std::move(rows)};
     };

@@ -2,9 +2,10 @@
 
 import re
 import time
+import uuid
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
-from . import native_computer_board, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_stock_quest_journal, party
+from . import native_computer_board, native_finite_shop, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_shop_view, native_stock_quest_journal, party
 from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
@@ -33,6 +34,11 @@ COMPLETE = -10
 MAX_OBJECTIVES = 16
 MAX_FOLLOWUPS = 16
 MAX_CATALOG_BODY = 64 * 1024
+MAX_SETTLEMENT_BODY = 256 * 1024
+INVENTORY_TAG = "native-board-inventory"
+INVENTORY_KEY = "native_board_inventory"
+INVENTORY_PAGE = INVENTORY_TAG + "-page"
+MAX_INVENTORY_ROWS = MAX_OBJECTIVES + 8
 _INSPECTED_FIELDS = ("step_before", "expected_step", "cash", "xp", "remaining")
 
 
@@ -129,6 +135,152 @@ def parse(fields):
     proof["item_rewards"] = rewards
     proof["followups"] = _parse_followups(fields[23] if len(fields) == 24 else "-", proof)
     return proof
+
+
+def _inventory_row(kind, guid, class_path, ammo, text):
+    if (kind not in ("receive", "remove", "reduce") or not valid_guid(guid)
+            or not item_class_name(class_path, 512) or type(ammo) is not int or not -1 <= ammo < 2**31
+            or kind == "receive" and ammo != 0 or kind == "reduce" and ammo < 2):
+        raise ValueError("Invalid stock board inventory operation")
+    if kind == "remove":
+        if text != "-":
+            raise ValueError("An objective removal cannot carry an inventory row")
+    else:
+        native_finite_shop.parse_purchased_row((INVENTORY_TAG, guid, class_path, text))
+    return kind, guid, class_path, ammo, text
+
+
+def parse_inventory(rows, proof):
+    if (not 1 <= len(rows) <= MAX_INVENTORY_ROWS or proof["verb"] != "turnin"
+            or proof["mode"] != "apply" or proof["state"] != "applied"):
+        raise ValueError("Unexpected stock board inventory operations")
+    deposits = {part["guid"]: part for part in (proof, *proof["additional_deposits"]) if part["guid"] != "-"}
+    spent = {part["consumed"] for part in deposits.values()}
+    rewarded, seen, operations = set(), set(), []
+    for tag, kind, guid, class_path, ammo, text in rows:
+        if tag != INVENTORY_TAG or not re.fullmatch(r"-1|0|[1-9][0-9]{0,9}", ammo) or guid in seen:
+            raise ValueError("Invalid stock board inventory receipt")
+        operation = _inventory_row(kind, guid, class_path, int(ammo), text)
+        if kind == "receive":
+            if guid in deposits or guid in spent or class_path not in proof["item_rewards"] or class_path in rewarded:
+                raise ValueError("Unexpected stock board item reward")
+            rewarded.add(class_path)
+        else:
+            part = deposits.get(guid)
+            if not part or operation[3] != part["units"] or (kind == "remove") != (part["remaining"] == 0):
+                raise ValueError("The stock board deposit did not match the inventory receipt")
+        seen.add(guid)
+        operations.append(operation)
+    if not deposits.keys() <= seen:
+        raise ValueError("Missing stock board objective inventory receipt")
+    return operations
+
+
+class InventoryReceipts:
+    """Page the exact native settlement rows without re-reading or saving a backpack."""
+
+    def __init__(self):
+        self.epoch = None
+        self.by_ticket = {}
+        self.by_contract = {}
+
+    def record(self, epoch, character, area, pawn, source, quest, operations):
+        if self.epoch != epoch:
+            self.epoch = epoch
+            self.by_ticket.clear()
+            self.by_contract.clear()
+        ticket = uuid.uuid4().hex
+        key = (character, area, pawn, source, quest)
+        self.by_ticket[ticket] = key, operations
+        self.by_contract[key] = ticket
+        if len(self.by_ticket) > 128:
+            old_ticket = next(iter(self.by_ticket))
+            old_key, _ = self.by_ticket.pop(old_ticket)
+            if self.by_contract.get(old_key) == old_ticket:
+                del self.by_contract[old_key]
+        return {"ticket": ticket, "count": len(operations)}
+
+    def previous(self, epoch, character, area, pawn, source, quest):
+        if self.epoch == epoch and (ticket := self.by_contract.get((character, area, pawn, source, quest))):
+            return {"ticket": ticket, "count": len(self.by_ticket[ticket][1])}
+        return None
+
+    def page(self, host, guest_id, character, ticket, target):
+        if (not isinstance(ticket, str) or not VISIT_ID.fullmatch(ticket) or not isinstance(target, str)
+                or not re.fullmatch(r"[0-9a-f]{32}@[0-9a-f]{32}@(0|[1-9][0-9]?)", target)):
+            raise ValueError("native_board_inventory_invalid_request")
+        session, epoch, index = target.split("@")
+        visit = native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch)
+        entry = self.by_ticket.get(ticket)
+        if not visit or epoch != self.epoch or not entry or entry[0][:3] != (character, visit.area, visit.pawn):
+            raise ValueError("native_board_inventory_scope_unavailable")
+        index = int(index)
+        if index >= len(entry[1]):
+            raise ValueError("native_board_inventory_page_unavailable")
+        return {"ticket": ticket, "index": index, "row": list(entry[1][index])}
+
+
+class GuestInventoryReceipts:
+    def __init__(self, client):
+        self.client = client
+        self.scope = None
+        self.pending = {}
+        self.delivered = set()
+        self.next_attempt = 0.
+
+    def record(self, scope, value):
+        if scope is None or self.client.stock_interaction_scope() != scope:
+            return
+        if (not isinstance(value, dict) or value.keys() != {"ticket", "count"}
+                or not isinstance(value["ticket"], str) or not VISIT_ID.fullmatch(value["ticket"])
+                or type(value["count"]) is not int or not 1 <= value["count"] <= MAX_INVENTORY_ROWS):
+            raise ValueError("Invalid stock board inventory ticket")
+        self.update_scope(scope)
+        if value["ticket"] not in self.delivered:
+            self.pending.setdefault(value["ticket"], (0, value["count"]))
+
+    def update_scope(self, scope):
+        if self.scope != scope:
+            self.scope = scope
+            self.pending.clear()
+            self.delivered.clear()
+            self.next_attempt = 0.
+
+    async def poll(self, active):
+        client = self.client
+        scope = client.stock_interaction_scope() if active else None
+        if not scope:
+            return
+        self.update_scope(scope)
+        save = client.last_game.get("save_scope")
+        if not self.pending or not isinstance(save, str) or not VISIT_ID.fullmatch(save) or time.monotonic() < self.next_attempt:
+            return
+        session, visit, area, pawn = scope
+        ticket = next(iter(self.pending))
+        index, count = self.pending[ticket]
+        try:
+            reply = await client.gameplay_action(INVENTORY_PAGE, ticket, f"{session}@{visit}@{index}")
+            page = reply.get(INVENTORY_KEY)
+            if (not isinstance(page, dict) or (page.get("ticket"), page.get("index")) != (ticket, index)
+                    or not isinstance(page.get("row"), list) or len(page["row"]) != 5):
+                raise ValueError("The stock board inventory page did not match the request")
+            kind, guid, path, ammo, text = _inventory_row(*page["row"])
+            if client.stock_interaction_scope() != scope or client.last_game.get("save_scope") != save:
+                return
+            body = () if kind == "remove" else (text,)
+            await client.bridge.command(native_shop_view.PROJECT_ITEM, session, visit, area, save, pawn,
+                kind, guid, path, "1", str(ammo), *body, timeout=2, update_status=False)
+        except (OSError, RuntimeError, ValueError, TimeoutError) as error:
+            self.next_attempt = time.monotonic() + 1.
+            client.control.event("native_board_inventory_deferred", index=index, reason=str(error))
+            return
+        if index + 1 == count:
+            self.delivered.add(ticket)
+            self.pending.pop(ticket, None)
+            if client.stock_interaction_scope() == scope:
+                client.guest_ui.queue_stock_inventory(client)
+        else:
+            self.pending[ticket] = (index + 1, count)
 
 
 def _parse_followups(raw, proof):
@@ -411,6 +563,8 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                 projection = getattr(host, "scientist_awards", {}).get((actor, quest))
                 if projection and projection[0] == (host.zone_epoch, pawn, board):
                     present[native_resident_scientist.AWARD_KEY] = projection[1]
+                if (inventory := host.board_inventory.previous(host.zone_epoch, actor, area, pawn, board, quest)):
+                    present[INVENTORY_KEY] = inventory
             return present
         if (before["state"] != "qualified" or before["expected_step"] is None
                 or (before["expected_step"] == COMPLETE) != turning_in
@@ -457,6 +611,8 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                 host.scientist_awards = {}
             host.scientist_awards[(actor, quest)] = ((host.zone_epoch, pawn, board), award)
             answer[native_resident_scientist.AWARD_KEY] = award
+        if actor != "host" and (operations := result.get(INVENTORY_KEY)):
+            answer[INVENTORY_KEY] = host.board_inventory.record(host.zone_epoch, actor, area, pawn, board, quest, operations)
         return answer
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:

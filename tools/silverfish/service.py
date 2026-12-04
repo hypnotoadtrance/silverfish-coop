@@ -454,6 +454,7 @@ class Host:
         self.stock_quest_journal = native_stock_quest_journal.HostView()
         self.resident_quest_rewards = native_rewards.ResidentRewards()
         self.resident_package_handoff = native_package_handoff_journal.ResidentJournal()
+        self.board_inventory = native_board_contract.InventoryReceipts()
         self.resident_sealed_packages = native_sealed_package.HostPackages()
         self.resident_party = native_resident_party.HostRecovery()
         self.resident_wipe = native_resident_wipe.HostWipe()
@@ -3210,6 +3211,14 @@ class Host:
         if request.get("zone_epoch") != self.zone_epoch:
             return {"ok": False, "error": "game_snapshot_unavailable"}
         request = {key: value for key, value in request.items() if key != "zone_epoch"}
+        if self.resident_native_host and action == native_board_contract.INVENTORY_PAGE:
+            if set(request) != {"action", "operation_id", "target"}:
+                return {"ok": False, "error": "native_board_inventory_invalid_request"}
+            try:
+                page = self.board_inventory.page(self, guest_id, character, request["operation_id"], request["target"])
+                return {"ok": True, native_board_contract.INVENTORY_KEY: page}
+            except ValueError as error:
+                return {"ok": False, "error": str(error)}
         if self.resident_native_host and action == native_resident_party.REVIVE:
             if set(request) != {"action", "operation_id", "target"}:
                 return {"ok": False, "error": "native_resident_party_invalid_request"}
@@ -7241,6 +7250,7 @@ class Client:
         self.mindcore_carry = native_mindcore_carry.GuestInput(self) if invite.get("native_zones") else None
         self.resident_tape = native_resident_tape.GuestTape(self)
         self.resident_scientist = native_resident_scientist.GuestScientist(self)
+        self.board_inventory = native_board_contract.GuestInventoryReceipts(self)
         self.resident_package_delivery = native_package_handoff_journal.GuestDelivery()
         self.prop_carry = native_prop_carry.Guest(self)
         self.last_primary_intent = 0
@@ -7735,6 +7745,8 @@ class Client:
                 or self.game_visit and self.game_visit != (session, epoch, area)):
             raise RuntimeError("game_connection_unavailable")
         authored_visit = None
+        board_visit = (self.stock_interaction_scope() if action in ("native-quest-turnin", native_board_contract.DIALOGUE_COMMAND)
+            else None)
         door_visit = None
         crate_visit = None
         if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
@@ -7880,6 +7892,8 @@ class Client:
                 and (self.host_session, self.zone_epoch) == (session, epoch)
                 and (award := reply.pop(native_resident_scientist.AWARD_KEY, None))):
             self.resident_scientist.record(self.stock_interaction_scope(), reply.get("objective_owner"), award)
+        if board_visit is not None and (inventory := reply.pop(native_board_contract.INVENTORY_KEY, None)):
+            self.board_inventory.record(board_visit, inventory)
         cue = reply.pop(native_pickup_audio.KEY, None)
         if action == native_authored_pickup.ACTION and (
                 authored_visit is None or self.stock_interaction_scope() != authored_visit):
@@ -10546,6 +10560,7 @@ class Client:
                 await self.mindcore_carry.poll(active)
             await self.resident_tape.poll(active and inventory_ready)
             await self.resident_scientist.poll(active and inventory_ready)
+            await self.board_inventory.poll(active and inventory_ready)
             await self.resident_package_delivery.poll(self, active and inventory_ready)
             self.prop_carry.poll(active)
             await self.sync_primary_scope(active)

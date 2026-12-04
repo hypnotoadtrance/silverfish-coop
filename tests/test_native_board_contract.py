@@ -138,11 +138,60 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
             native_profile=True, native_zones=True, native_guest=True, stopping=False, transitioning=False,
             allowed_maps={SHOPKEEP},
             native_checkpoint_unsafe=False, pending_host_save=False, party=saved,
+            board_inventory=board.InventoryReceipts(), zone_epoch=VISIT,
             last_seen=time.monotonic(), last_game={"state": "hosting", "map": SHOPKEEP},
             checkpoint_native=AsyncMock(), checkpoint=Mock(), control=Mock(),
             roles=lambda: {"host": "host", "guest": "guest"},
             native_recipients=lambda: {"guest": {"pawn": PAWN, "connected": True}},
         )
+
+    async def test_scoped_inventory_pages_project_the_deposit_and_reward_once(self):
+        host = self.host()
+        session = "73" * 16
+        host.control.generation = session
+        host.authenticated_guest = lambda sender: ("guest-role", "guest") if sender == "sender" else None
+        reward_guid, spent = "21" * 16, "58" * 16
+        bandage = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        objective = "/Game/Classes/Items/Item_Eye.Item_Eye_C"
+        applied = result(EYE, "turnin", "apply", 1, board.COMPLETE, guid=GUID, raw_units=2,
+                         remaining=1, consumed=spent, rewards=bandage)[board.KEY]
+        rows = [
+            (board.INVENTORY_TAG, "reduce", GUID, objective, "2", "(Remaining=1)"),
+            (board.INVENTORY_TAG, "receive", reward_guid, bandage, "0", "(Reward=1)"),
+        ]
+        with self.assertRaises(ValueError):
+            board.parse_inventory(rows[1:], applied)
+        operations = board.parse_inventory(rows, applied)
+        ticket = host.board_inventory.record(VISIT, "guest", SHOPKEEP, PAWN, BOARD, EYE, operations)
+        self.assertEqual(ticket, host.board_inventory.previous(VISIT, "guest", SHOPKEEP, PAWN, BOARD, EYE))
+        with self.assertRaises(ValueError):
+            host.board_inventory.page(host, "other", "guest", ticket["ticket"], f"{session}@{VISIT}@0")
+        with self.assertRaises(ValueError):
+            host.board_inventory.page(host, "sender", "guest", ticket["ticket"], f"{session}@{VISIT}@2")
+
+        scope = (session, VISIT, SHOPKEEP, PAWN)
+        save = "45" * 16
+        async def page(action, key, target):
+            self.assertEqual(action, board.INVENTORY_PAGE)
+            return {board.INVENTORY_KEY: host.board_inventory.page(host, "sender", "guest", key, target)}
+
+        project = AsyncMock(side_effect=[None, TimeoutError(), None])
+        client = SimpleNamespace(stock_interaction_scope=lambda: scope, last_game={"save_scope": save},
+                                 gameplay_action=page, bridge=SimpleNamespace(command=project),
+                                 control=Mock(), guest_ui=Mock())
+        inventory = board.GuestInventoryReceipts(client)
+        inventory.record(scope, ticket)
+        await inventory.poll(True)
+        await inventory.poll(True)
+        inventory.next_attempt = 0.
+        await inventory.poll(True)
+        inventory.record(scope, ticket)
+        await inventory.poll(True)
+        debit, attempted, retry = (call.args[6:] for call in project.await_args_list)
+        self.assertEqual(debit, ("reduce", GUID, objective, "1", "2", "(Remaining=1)"))
+        self.assertEqual(attempted, ("receive", reward_guid, bandage, "1", "0", "(Reward=1)"))
+        self.assertEqual(retry, attempted)
+        client.guest_ui.queue_stock_inventory.assert_called_once_with(client)
 
     async def test_unregistered_collection_uses_selected_stock_recipe_then_replays_once(self):
         self.assertNotIn(EYE, native_computer_board.CONTRACTS)

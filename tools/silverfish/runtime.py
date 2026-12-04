@@ -4843,14 +4843,15 @@ class Bridge:
     @staticmethod
     def _local_board_menu_reply(raw: str, fields: tuple[str, ...]) -> dict:
         tag = native_board_contract.MENU_REPLY
-        limit = native_board_contract.MAX_CATALOG_BODY if fields[1] == native_board_contract.CATALOG else 32768
+        limit = (native_board_contract.MAX_CATALOG_BODY if fields[1] == native_board_contract.CATALOG
+                 else native_board_contract.MAX_SETTLEMENT_BODY)
         rows = [line.split("\t") for line in raw[:-1].split("\n")] if len(raw) <= limit and raw.endswith("\n") else []
         if not rows or len(rows[0]) != 7 or rows[0][:3] != [tag, "1", fields[0]]:
             raise RuntimeError("The stock board receipt did not match the request")
         _, _, nonce, phase, area, result, message = rows[0]
         if result != "accepted":
             raise RuntimeError(message or "The stock board command was refused")
-        if len(rows) not in (2, 3):
+        if not 2 <= len(rows) <= 2 + native_board_contract.MAX_INVENTORY_ROWS:
             raise RuntimeError("The stock board receipt did not verify the requested menu")
         row = rows[1]
         reply = {"state": phase, "map": area, tag: True, "ack": {"id": nonce, "result": result, "message": message}}
@@ -4869,8 +4870,10 @@ class Bridge:
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
-                if len(rows) == 3:
+                if len(rows) == 3 and rows[2][0] == native_resident_scientist.AWARD_TAG:
                     proof[native_resident_scientist.AWARD_KEY] = native_resident_scientist.parse_award(rows[2], proof)
+                elif len(rows) > 2:
+                    proof[native_board_contract.INVENTORY_KEY] = native_board_contract.parse_inventory(rows[2:], proof)
             except ValueError as error:
                 raise RuntimeError("The stock board action receipt was malformed") from error
             reply[native_board_contract.KEY] = {**proof, "bridge_reply_bytes": len(raw.encode("utf-8"))}

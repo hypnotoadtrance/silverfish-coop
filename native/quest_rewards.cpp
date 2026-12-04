@@ -1162,6 +1162,7 @@ namespace
 
         std::vector<Guid> consumed;
         std::vector<int> removed;
+        std::vector<silverfish::loot_escrow::StockRow> exported_remainders;
         for (std::size_t selection = 0; selection < objectives.size(); ++selection)
         {
             const auto& item = objectives[selection];
@@ -1191,6 +1192,12 @@ namespace
                 auto* row = planned_from.GetRawPtr(slot);
                 inventory.row->CopyCompleteValue(row, remainder.get());
                 if (!inventory.identical(row, remainder.get())) return fail("board_objective_remainder_unverified");
+                if (request.report_inventory)
+                {
+                    auto exported = silverfish::loot_escrow::export_stock_inventory_row(party.detached, inventory.row, row);
+                    if (!exported) return fail("board_objective_remainder_unverified");
+                    exported_remainders.push_back(std::move(*exported));
+                }
             }
             else removed.push_back(slot);
             if (std::ranges::find(consumed, spent) != consumed.end()) return fail("board_objective_guid_collision");
@@ -1257,7 +1264,7 @@ namespace
                         }
                         outstanding.erase(found);
                         granted.push_back(id);
-                        if (request.report_stock_awards)
+                        if (request.report_inventory)
                         {
                             auto exported = silverfish::loot_escrow::export_stock_inventory_row(party.detached, inventory.row, row);
                             if (!exported)
@@ -1289,7 +1296,7 @@ namespace
             restore(0, from);
             return fail("mutation_unverified_stock_board_objective_debit");
         }
-        return {true, "redeemed", std::move(consumed), std::move(exported_awards)};
+        return {true, "redeemed", std::move(consumed), std::move(exported_awards), std::move(exported_remainders)};
     }
 
     int redeem_board_objectives_lua(const Lua& lua)

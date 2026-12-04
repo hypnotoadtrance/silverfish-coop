@@ -678,6 +678,30 @@ namespace
             const auto debt = stock_board_turnin_flag(canonical, STR("Player_Debt"));
             return debt ? std::format("stock-board-voucher-debt\t{}", *debt) : "stock_board_voucher_debt_unavailable";
         }
+        if (request.action == 74 && role == Role::client && request.pawn == "voucher-backpack")
+        {
+            auto* backpack = field<U::FArrayProperty>(canonical, STR("PlayerBackpack"));
+            auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
+            auto* schema = row ? row->GetStruct().Get() : nullptr;
+            auto* item_class = field<U::FClassProperty>(schema, STR("Item_Class_3_2813641E42AA35FC0693029E4EE49F81"));
+            auto* bandage = load_fixture_item_class(fixture_bandage_class,
+                STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
+            if (!item_class || !bandage) return "stock_board_voucher_backpack_unavailable";
+            U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(canonical));
+            std::vector<std::string> ids;
+            for (int i = 0; i < rows.Num(); ++i)
+            {
+                const auto* item = rows.GetRawPtr(i);
+                if (item_class->GetObjectPropertyValue(item_class->ContainerPtrToValuePtr<void>(item)) != bandage) continue;
+                const auto exported = silverfish::loot_escrow::export_stock_inventory_row(canonical, row, item);
+                if (!exported) return "stock_board_voucher_backpack_row_unavailable";
+                ids.push_back(exported->guid);
+            }
+            std::ranges::sort(ids);
+            std::string result = "stock-board-voucher-backpack";
+            for (const auto& id : ids) result.append("\t").append(id);
+            return result;
+        }
         if (((request.action == 72 && role == Role::host) || (request.action == 74 && role == Role::client)) &&
             request.pawn.starts_with("counter-"))
             return stock_counter_fixture(seat, canonical, request.pawn, role);
