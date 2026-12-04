@@ -358,7 +358,7 @@ namespace
         Vector origin{}, direction{}, impact{};
         U::UObject* first{};
         U::FName bone{};
-        unsigned runtime_reference{};
+        bool runtime_prop{};
     };
 
     std::optional<int> player_contact_id(U::UObject* pawn);
@@ -522,15 +522,11 @@ namespace
                 if (!component && overlap) component = hit.component->GetPropertyValueInContainer(row).Get();
                 auto* target = live(component) ? component->GetOuterPrivate() : nullptr;
                 const bool prop_mesh = live(target) && object(target, STR("PropMesh")) == component;
-                unsigned runtime_reference{};
-                if (runtime_props && prop_mesh && !target->HasAnyFlags(U::RF_WasLoaded) && physics_prop_target(target))
-                {
-                    auto* connection = object(object(world, STR("NetDriver")), STR("ServerConnection"));
-                    runtime_reference = prop_motion::guest_runtime_reference(world, connection, target);
-                }
+                const bool runtime_prop = runtime_props && prop_mesh && physics_prop_target(target) &&
+                    prop_motion::runtime_body(world, target, false) == component;
                 if (live(target) && target != pawn && (player_contact_id(target) ||
                     (npc && target->IsA(npc) && boolean(target, STR("Alive"), true)) || placed_destructible(target, world) ||
-                    (prop_mesh && (runtime_reference || placed_physics_prop(target, world)))))
+                    (prop_mesh && (runtime_prop || placed_physics_prop(target, world)))))
                 {
                     const auto impact = overlap ? origin : read_vector(hit.impact, row, impact_vector_path);
                     if (impact)
@@ -542,7 +538,7 @@ namespace
                                 local_prop_hit->values.data()), row);
                         }
                         return accept_local(TraceProof{*origin, *direction, *impact, component,
-                            hit.bone->GetPropertyValueInContainer(row), runtime_reference});
+                            hit.bone->GetPropertyValueInContainer(row), runtime_prop});
                     }
                 }
                 continue;
@@ -852,9 +848,10 @@ namespace
     std::int64_t serial{};
     std::array callbacks{H::ERROR_ID, H::ERROR_ID, H::ERROR_ID};
 
-    struct DeferredNpcContact
+    struct DeferredContact
     {
         U::FWeakObjectPtr target;
+        std::optional<U::FWeakObjectPtr> prop_body;
         Clock::time_point expires;
         std::string guid;
         GuestMeleeContact contact;
@@ -866,9 +863,9 @@ namespace
         std::string session, visit, map, owner;
         std::vector<PipeFence> fences;
         std::deque<melee::ResidentContact> pending;
-        std::deque<DeferredNpcContact> awaiting_npcs;
+        std::deque<DeferredContact> awaiting_targets;
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
-        U::FWeakObjectPtr fixture_hidden_npc;
+        U::FWeakObjectPtr fixture_hidden_target;
 #endif
 
         bool current() const
@@ -889,14 +886,24 @@ namespace
     thread_local std::uint64_t resident_contact_sequence{};
     constexpr auto max_resident_contact_sequence = (std::uint64_t{1} << 53) - 1;
     constexpr std::size_t resident_contact_limit = 32;
-    constexpr auto npc_reference_timeout = std::chrono::seconds{3};
+    constexpr auto reference_timeout = std::chrono::seconds{3};
 
     std::string shared_contact_identity(U::UObject* target)
     {
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
-        if (target && resident_contacts.fixture_hidden_npc.Get() == target) return {};
+        if (target && resident_contacts.fixture_hidden_target.Get() == target) return {};
 #endif
         return guest_item::shared_contact_identity(target);
+    }
+
+    std::string runtime_contact_identity(U::UWorld* world, U::UObject* target)
+    {
+#ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
+        if (target && resident_contacts.fixture_hidden_target.Get() == target) return {};
+#endif
+        auto* connection = object(object(world, STR("NetDriver")), STR("ServerConnection"));
+        const auto reference = prop_motion::guest_runtime_reference(world, connection, target);
+        return reference ? std::format("runtime:{}", reference) : std::string{};
     }
 
     bool resident_contact_room()
@@ -905,9 +912,9 @@ namespace
             resident_contact_sequence < max_resident_contact_sequence;
     }
 
-    void resolve_deferred_npc_contacts(U::UWorld* world)
+    void resolve_deferred_contacts(U::UWorld* world)
     {
-        auto& awaiting = resident_contacts.awaiting_npcs;
+        auto& awaiting = resident_contacts.awaiting_targets;
         const auto now = Clock::now();
         for (auto it = awaiting.begin(); it != awaiting.end();)
         {
@@ -917,9 +924,16 @@ namespace
                 it = awaiting.erase(it);
                 continue;
             }
+            if (it->prop_body &&
+                (!it->prop_body->Get() || !physics_prop_target(target) ||
+                 prop_motion::runtime_body(world, target, false) != it->prop_body->Get()))
+            {
+                it = awaiting.erase(it);
+                continue;
+            }
             if (resident_contact_room())
             {
-                auto identity = shared_contact_identity(target);
+                auto identity = it->prop_body ? runtime_contact_identity(world, target) : shared_contact_identity(target);
                 if (!identity.empty())
                 {
                     // Assign the sequence when queued for relay so earlier unresolved
@@ -1094,7 +1108,8 @@ namespace
             return reject("target_class_unqualified");
         auto* actor = static_cast<U::AActor*>(candidate);
         auto* role = field<U::FByteProperty>(actor, STR("Role"));
-        if ((!placed && actor->GetWorld() != world) || !role || role->GetPropertyValueInContainer(actor) != 3)
+        if (!silverfish::campaign_npc::is_actor_in_visible_world(actor, world) ||
+            !role || role->GetPropertyValueInContainer(actor) != 3)
             return reject("target_authority_unqualified");
         if ((npc && !boolean(actor, STR("Alive"), true)) || (player && !boolean(actor, STR("Dead"), false)) ||
             !boolean(actor, STR("bActorIsBeingDestroyed"), false))
@@ -1667,7 +1682,8 @@ namespace
                 local, resident, resident ? &prop_hit : nullptr) : std::nullopt;
         std::string identity;
         std::optional<GuestMeleeContact> contact;
-        U::FWeakObjectPtr hit_actor, hit_body, unresolved_npc;
+        U::FWeakObjectPtr hit_actor, hit_body, unresolved_target;
+        std::optional<U::FWeakObjectPtr> unresolved_prop_body;
         if (selected)
         {
             auto* receiver = selected->first->GetOuterPrivate();
@@ -1676,21 +1692,37 @@ namespace
                 hit_actor = receiver;
                 hit_body = selected->first;
             }
-            identity = selected->runtime_reference ? std::format("runtime:{}", selected->runtime_reference)
-                                                   : melee::player_contact_identity(receiver);
-            if (identity.empty()) identity = shared_contact_identity(receiver);
-            if (resident && (identity.empty() || std::ranges::any_of(resident_contacts.awaiting_npcs,
-                    [receiver](const auto& entry) { return entry.target.Get() == receiver; })) &&
-                silverfish::campaign_npc::is_spawned_stock_npc(receiver))
+            auto* world = U::Cast<U::UWorld>(resident_contacts.world.Get());
+            const auto already_waiting = [receiver] {
+                return std::ranges::any_of(resident_contacts.awaiting_targets,
+                    [receiver](const auto& entry) { return entry.target.Get() == receiver; });
+            };
+            if (selected->runtime_prop)
             {
-                auto* actor = U::Cast<U::AActor>(receiver);
-                auto* role = field<U::FByteProperty>(actor, STR("Role"));
-                if (role && role->GetPropertyValueInContainer(actor) == 1 &&
-                    silverfish::campaign_npc::is_actor_in_visible_world(actor, U::Cast<U::UWorld>(resident_contacts.world.Get())))
-                    unresolved_npc = actor;
+                identity = runtime_contact_identity(world, receiver);
+                if (identity.empty() || already_waiting())
+                {
+                    unresolved_target = receiver;
+                    unresolved_prop_body = hit_body;
+                }
             }
+            else
+            {
+                identity = melee::player_contact_identity(receiver);
+                if (identity.empty()) identity = shared_contact_identity(receiver);
+                if (resident && (identity.empty() || already_waiting()) &&
+                    silverfish::campaign_npc::is_spawned_stock_npc(receiver))
+                {
+                    auto* actor = U::Cast<U::AActor>(receiver);
+                    auto* role = field<U::FByteProperty>(actor, STR("Role"));
+                    if (role && role->GetPropertyValueInContainer(actor) == 1 &&
+                        silverfish::campaign_npc::is_actor_in_visible_world(actor, world))
+                        unresolved_target = actor;
+                }
+            }
+            if (unresolved_target.Get()) identity.clear();
             if (identity.empty()) status = "contact_identity_unavailable";
-            if (local && (!identity.empty() || unresolved_npc.Get()))
+            if (local && (!identity.empty() || unresolved_target.Get()))
                 contact = guest_stock_damage(pawn, weapon, frame, *selected, identity, resident);
             // The reflected component is only valid in this call.
             selected->first = nullptr;
@@ -1700,24 +1732,24 @@ namespace
             if (resident)
             {
                 if (!resident_contacts.current()) return;
-                if (unresolved_npc.Get())
+                if (unresolved_target.Get())
                 {
-                    if (resident_contacts.awaiting_npcs.size() < resident_contact_limit)
-                        resident_contacts.awaiting_npcs.push_back({unresolved_npc, Clock::now() + npc_reference_timeout,
-                            std::string{resident_guid}, std::move(*contact)});
+                    if (resident_contacts.awaiting_targets.size() >= resident_contact_limit) return;
+                    resident_contacts.awaiting_targets.push_back({unresolved_target, unresolved_prop_body,
+                        Clock::now() + reference_timeout, std::string{resident_guid}, *contact});
                 }
-                else if (!contact->identity.empty() && resident_contact_room())
+                else
                 {
+                    if (contact->identity.empty() || !resident_contact_room()) return;
                     resident_contacts.pending.push_back({++resident_contact_sequence, std::string{resident_guid}, *contact});
-                    // Predict only the local presentation of the same reported body.
-                    // The host still applies the stock damage and shares the result.
-                    if (auto* body = hit_body.Get(); body && hit_actor.Get() && prop_hit.count)
-                    {
-                        auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
-                        const auto force = ahead(Vector{}, contact->direction, contact->knockback);
-                        prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body, selected->impact, force);
-                        reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
-                    }
+                }
+                // Play the stock local contact even if reporting must wait for the prop reference.
+                if (auto* body = hit_body.Get(); body && hit_actor.Get() && prop_hit.count)
+                {
+                    auto* hit = U::CastField<U::FStructProperty>(prop_hit.constructed[0]);
+                    const auto force = ahead(Vector{}, contact->direction, contact->knockback);
+                    prop_motion::predict_guest_prop_impact(pawn, hit_actor.Get(), body, selected->impact, force);
+                    reported_melee_effect(pawn, *contact, hit, hit->ContainerPtrToValuePtr<void>(prop_hit.values.data()));
                 }
             }
             else
@@ -2893,7 +2925,7 @@ std::optional<melee::ResidentContact> melee::observe_ordinary_contact(const sess
         retire_ordinary_contacts();
         return {};
     }
-    if (!current.awaiting_npcs.empty()) resolve_deferred_npc_contacts(snapshot.world);
+    if (!current.awaiting_targets.empty()) resolve_deferred_contacts(snapshot.world);
     if (current.pending.empty() || prop_motion::guest_impacts_pending()) return {};
     return current.pending.front();
 }
@@ -2917,17 +2949,17 @@ bool melee::hold_fixture_npc_identity(U::UObject* target)
         !env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_MELEE_PROOF") || !resident_contacts.current() ||
         !silverfish::campaign_npc::is_spawned_stock_npc(target) ||
         !guest_item::shared_contact_identity(target).starts_with("npc:")) return false;
-    resident_contacts.fixture_hidden_npc = target;
+    resident_contacts.fixture_hidden_target = target;
     return true;
 }
 
 bool melee::release_fixture_npc_identity(U::UObject* target, bool require_contact)
 {
-    if (!U::IsInGameThreadRaw() || !target || resident_contacts.fixture_hidden_npc.Get() != target) return false;
-    const bool observed = std::ranges::any_of(resident_contacts.awaiting_npcs, [target](const auto& pending) {
+    if (!U::IsInGameThreadRaw() || !target || resident_contacts.fixture_hidden_target.Get() != target) return false;
+    const bool observed = std::ranges::any_of(resident_contacts.awaiting_targets, [target](const auto& pending) {
         return pending.target.Get() == target && pending.contact.identity.empty();
     });
-    if (observed || !require_contact) resident_contacts.fixture_hidden_npc = U::FWeakObjectPtr{};
+    if (observed || !require_contact) resident_contacts.fixture_hidden_target = U::FWeakObjectPtr{};
     return observed;
 }
 #endif
