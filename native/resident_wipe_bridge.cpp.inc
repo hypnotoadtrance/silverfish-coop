@@ -33,22 +33,24 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
 
     std::optional<ResidentWipe> resident_wipe;
 
+    bool release_uncommitted_wipe_bag(const ResidentWipe& wipe, const ResidentWipeSeat& seat)
+    {
+        if (seat.bag_slot.empty()) return true;
+        const auto entry = find_resident_escrow(seat.bag_slot);
+        if (entry == resident_escrows.end() || !entry->bag || entry->scope != wipe.scope ||
+            entry->character != seat.owner || entry->save.Get() != wipe_inventory::prepared_bag(seat.plan) ||
+            !silverfish::native_save_scope::reference_detached_guest_save(entry->instance.Get(), entry->save.Get(), false))
+            return false;
+        resident_escrows.erase(entry);
+        return true;
+    }
+
     void clear_resident_wipe()
     {
         if (!wipe_chooser::clear_chooser()) return;
         if (resident_wipe && !resident_wipe->inventory_committed)
-        {
-            namespace save = silverfish::native_save_scope;
             for (const auto& seat : resident_wipe->seats)
-            {
-                if (seat.bag_slot.empty()) continue;
-                const auto entry = find_resident_escrow(seat.bag_slot);
-                if (entry != resident_escrows.end() && entry->bag && entry->scope == resident_wipe->scope &&
-                    entry->save.Get() == wipe_inventory::prepared_bag(seat.plan) &&
-                    save::reference_detached_guest_save(entry->instance.Get(), entry->save.Get(), false))
-                    resident_escrows.erase(entry);
-            }
-        }
+                release_uncommitted_wipe_bag(*resident_wipe, seat);
         resident_wipe.reset();
     }
 
@@ -191,6 +193,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         auto& wipe = *resident_wipe;
         if (!wipe.rest) return wipe_error("native_wipe_rest_unavailable");
         if (!wipe.placements.empty()) return {"recovered", "-", wipe_recovery_receipt(wipe)};
+        if (wipe.inventory_committed) return wipe_error("mutation_unverified_native_wipe_recovery");
         const auto observation = host::observe_ordinary(target.world, std::nullopt);
         if (!observation) return wipe_error("native_wipe_rest_unavailable");
         if (wipe.route && wipe.route->bed.starts_with("/") && wipe.rest->placement != "fallback_start" &&
@@ -231,7 +234,11 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (!wipe_rest::settle_wipe_retention(target, wipe.rest->rules, true))
             return wipe_error("native_wipe_retention_plan_changed");
         const auto committed = wipe_inventory::commit(plans);
-        if (!committed.applied) return wipe_error(committed.reason);
+        if (!committed.applied)
+        {
+            wipe.inventory_committed = committed.reason.starts_with("mutation_unverified_");
+            return wipe_error(committed.reason);
+        }
         wipe.inventory_committed = true;
         auto recovery = wipe_rest::recover_same_map(*observation, *wipe.rest, members);
         if (recovery.outcome != wipe_rest::Outcome::applied) return wipe_error(recovery.reason);
@@ -519,16 +526,25 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             if (target.seat == party_view::Seat::guest) return recover_resident_guest_wipe(target, owner, argument);
             return wipe_error("native_wipe_recovery_owner_unavailable");
         }
-        if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
         if (verb == "retire")
         {
             auto& draft = *resident_wipe;
-            if (target.seat != party_view::Seat::host || argument.size() != 36 || draft.inventory_committed ||
-                std::ranges::any_of(draft.seats, [](const auto& seat) { return bool(seat.plan); }))
+            if (target.seat != party_view::Seat::host || argument.size() != 36)
                 return wipe_error("native_wipe_roster_locked");
-            std::erase_if(draft.seats, [&](const auto& seat) { return seat.owner == argument; });
+            if (!draft.placements.empty()) return {"recovered", "-", wipe_recovery_receipt(draft)};
+            if (draft.inventory_committed) return wipe_error("mutation_unverified_native_wipe_recovery");
+            if (!party_view::downed(target) || (draft.route && draft.route->source != draft.route->destination &&
+                std::ranges::any_of(draft.seats, [](const auto& seat) { return bool(seat.plan); })))
+                return wipe_error("native_wipe_roster_locked");
+            const auto seat = std::ranges::find(draft.seats, argument, &ResidentWipeSeat::owner);
+            if (seat != draft.seats.end())
+            {
+                if (!release_uncommitted_wipe_bag(draft, *seat)) return wipe_error("native_wipe_bag_release_unavailable");
+                draft.seats.erase(seat);
+            }
             return {"applied", "-", {}};
         }
+        if (!party_view::downed(target)) return wipe_error("native_wipe_owner_not_downed");
         if (verb == "depart") return depart_resident_wipe(target, owner, session, argument);
         if (verb == "inspect" && argument == "-") return inspect_resident_wipe(target);
 

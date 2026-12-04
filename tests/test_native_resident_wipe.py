@@ -377,13 +377,56 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(worker.view(host, NEAR))
         self.assertNotEqual(worker.signature(), signature)
 
-        # A partition has already reached the game thread. Do not change its roster.
+        # A cross-map guest may already be settling its inventory on the source.
+        worker.travel = wipe.WipeTravel(wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, draft.rules))
         host.recipients.pop(FAR)
         host.roles.return_value = {"host": "host"}
         worker.retry_at = 0
         await worker.advance(host, bridge)
         self.assertEqual(host.party["wipe"]["roster"], ["host", FAR])
         self.assertEqual(bridge.command.await_count, 3)
+
+    async def test_expiry_discards_an_uncommitted_plan_or_recovers_the_original_receipt(self):
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                host = PartyHost()
+                host.roles = Mock(return_value={"host": "host"})
+                host.recipients.clear()
+                visit = (AREA, SAVE, HOST_VISIT)
+                host.resident_party = recovery.HostRecovery()
+                host.resident_party.visit = visit
+                host.resident_party.casualties["host"] = recovery.Casualty(HOST_PAWN, "1", "downed")
+                host.party["players"][NEAR].update(downed=True, health=0)
+                host.party["wipe"] = {"id": IDENTIFIER, "roster": ["host", NEAR]}
+                worker = wipe.HostWipe()
+                worker.draft = draft = wipe.Draft(IDENTIFIER, visit, EPOCH, {
+                    "host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2"),
+                }, wipe.Rules(1, True, False))
+                worker.shown = True
+                draft.planning = True
+                draft.capture("host", {HOST_ITEM: "selectable"})
+                draft.capture(NEAR, {GUEST_ITEM: "selectable"})
+                draft.confirm("host", OPERATION, (HOST_ITEM,))
+                draft.confirm(NEAR, SESSION, ())
+                draft.record_partition("host", wipe.PreparedPartition((HOST_ITEM,), (), ()))
+                bag = draft.bag_id(NEAR)
+                draft.record_partition(NEAR, wipe.PreparedPartition((), (GUEST_ITEM,), (), (bag, (1, 2, 3))))
+                draft.prepare("host", (HOST_ITEM,))
+                draft.prepare(NEAR, ())
+                placements = POSITIONS if committed else {"host": POSITIONS["host"]}
+                replies = [(ANCHOR, placements)] if committed else [True, (ANCHOR, placements)]
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=replies))
+
+                await worker.advance(host, bridge)
+
+                verbs = [entry.args[-2] for entry in bridge.command.await_args_list]
+                self.assertEqual(verbs, ["retire"] if committed else ["retire", "recover"])
+                self.assertEqual(worker.recovery, (ANCHOR, placements))
+                self.assertEqual(host.party["wipe"]["roster"], list(placements))
+                self.assertEqual(draft.plans.keys(), placements.keys())
+                self.assertEqual(draft.prepared, placements.keys())
+                self.assertEqual(bag in host.party.get("native_backpacks", {}), committed)
+                self.assertEqual(host.party["players"][NEAR]["downed"], not committed)
 
     async def test_expired_guest_without_a_captured_draft_does_not_block_host_selection(self):
         host = PartyHost()
@@ -731,10 +774,12 @@ class WipeReceiptTests(unittest.TestCase):
                 wipe.parse_reply("\n".join((header, *broken, "")), request)
 
     def test_host_receipt_only_accepts_exact_id_and_unique_owners(self):
-        req = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, "recover", "-")
-        header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, "recover", "recovered", "-"))
-        member = "\t".join(("member", "host", HOST_PAWN, *POSITIONS["host"][1]))
-        rows = "\n".join((header, "\t".join(ANCHOR), member)) + "\n"
-        self.assertEqual(wipe.parse_reply(rows, req), (ANCHOR, {"host": POSITIONS["host"]}))
-        self.assertRaisesRegex(RuntimeError, "invalid owner", wipe.parse_reply, rows + member + "\n", req)
-        self.assertRaisesRegex(RuntimeError, "did not identify", wipe.parse_reply, rows.replace(IDENTIFIER, SAVE), req)
+        for verb, argument in (("recover", "-"), ("retire", NEAR)):
+            with self.subTest(verb=verb):
+                req = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, verb, argument)
+                header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, verb, "recovered", "-"))
+                member = "\t".join(("member", "host", HOST_PAWN, *POSITIONS["host"][1]))
+                rows = "\n".join((header, "\t".join(ANCHOR), member)) + "\n"
+                self.assertEqual(wipe.parse_reply(rows, req), (ANCHOR, {"host": POSITIONS["host"]}))
+                self.assertRaisesRegex(RuntimeError, "invalid owner", wipe.parse_reply, rows + member + "\n", req)
+                self.assertRaisesRegex(RuntimeError, "did not identify", wipe.parse_reply, rows.replace(IDENTIFIER, SAVE), req)

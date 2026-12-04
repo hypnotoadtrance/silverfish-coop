@@ -101,7 +101,7 @@ def parse_reply(raw, request):
         row = lines[1].split("\t")
         if len(row) == 2 and native_resident_party.serial(row[0]):
             return row[0], selected_guids(row[1])
-    if verb == "recover" and request[1] == HOST and outcome == "recovered":
+    if verb in ("recover", "retire") and request[1] == HOST and outcome == "recovered":
         return parse_recovery(lines[1:])
     if verb in ("show", "ack", "retire", "close", "recover") and outcome == "applied" and len(lines) == 1:
         return True
@@ -272,7 +272,7 @@ class Binding:
 
 @dataclass
 class Draft:
-    """One stock Continue per owner. The roster can shrink before preparation."""
+    """One stock Continue per owner, with departure-scoped inventory plans."""
 
     identifier: str
     visit: tuple[str, str, str]
@@ -293,11 +293,14 @@ class Draft:
         self.members = MappingProxyType(dict(self.members))
 
     def retire(self, owner):
-        if self.planning or owner == "host":
+        if owner == "host":
             raise party.RuleError("native_wipe_roster_locked")
         self.members = MappingProxyType({key: binding for key, binding in self.members.items() if key != owner})
         self.manifests.pop(owner, None)
         self.choices.pop(owner, None)
+        self.plans.pop(owner, None)
+        self.prepared.discard(owner)
+        self.bags.pop(self.bag_id(owner), None)
 
     def capture(self, actor, manifest):
         if actor not in self.members:
@@ -519,19 +522,27 @@ class HostWipe:
         draft = self.draft
         if draft is not None and (draft.identifier, draft.epoch) != (identifier, host.zone_epoch):
             return
-        if draft is None or not draft.planning:
+        if draft is None or self.travel is None or not draft.planning:
             active = set(host.roles().values())
             expired = set(game_wipe["roster"]) - active
             if expired:
                 # Exclude expired characters from admission before the game-thread command can yield.
                 game_wipe["roster"] = [owner for owner in game_wipe["roster"] if owner not in expired]
-                for field in ("players", "drop_positions", "choices"):
-                    for owner in expired:
-                        game_wipe.get(field, {}).pop(owner, None)
             if draft is not None:
-                for owner in draft.members.keys() - set(game_wipe["roster"]):
-                    await self.command(bridge, visit, "host", draft.members["host"].pawn, identifier, "retire", owner)
+                expired = draft.members.keys() - set(game_wipe["roster"])
+                for owner in expired:
+                    receipt = await self.command(bridge, visit, "host", draft.members["host"].pawn,
+                                                 identifier, "retire", owner)
+                    if receipt is not True:
+                        # Recovery can have committed before the old game-thread reply was lost.
+                        self._accept_recovery(host, draft, receipt)
+                        game_wipe["roster"] = list(draft.members)
+                        return
                     draft.retire(owner)
+                    self._forget_wipe_member(game_wipe, owner)
+            else:
+                for owner in expired:
+                    self._forget_wipe_member(game_wipe, owner)
         members = {}
         for owner in game_wipe["roster"]:
             injury = owners.get(owner)
@@ -587,6 +598,11 @@ class HostWipe:
                 await self._recover(host, bridge, draft, host_pawn)
             elif self.travel.confirmed == draft.members.keys() - {"host"}:
                 await self._depart(host, bridge, transport, draft, host_pawn)
+
+    @staticmethod
+    def _forget_wipe_member(game_wipe, owner):
+        for field in ("players", "drop_positions", "choices"):
+            game_wipe.get(field, {}).pop(owner, None)
 
     def reset(self):
         self.draft = self.recovery = self.travel = None
@@ -650,7 +666,11 @@ class HostWipe:
         )
 
     async def _recover(self, host, bridge, draft, host_pawn):
-        anchor, placements = await self.command(bridge, draft.visit, "host", host_pawn, draft.identifier, "recover")
+        receipt = await self.command(bridge, draft.visit, "host", host_pawn, draft.identifier, "recover")
+        self._accept_recovery(host, draft, receipt)
+
+    def _accept_recovery(self, host, draft, receipt):
+        anchor, placements = receipt
         if (placements.keys() != draft.members.keys()
                 or any(pawn != draft.members[owner].pawn for owner, (pawn, _) in placements.items())
                 or native_resident_party.HostRecovery.current(host) != draft.visit or host.zone_epoch != draft.epoch):
