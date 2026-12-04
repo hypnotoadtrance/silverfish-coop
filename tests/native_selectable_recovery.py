@@ -685,7 +685,9 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     assert worker.resident_wipe.draft is draft and worker.zone_epoch == source["visit"]
     runtime.write_json(shared / "b-cold-reserved.json", armed)
     if expired:
-        await wait_for(lambda: worker.members.get(member.guest_id) is None, "the expired Unreal connection")
+        stock_timeout = worker.last_game.get("connection_timeout", 120)
+        await wait_for(lambda: worker.members.get(member.guest_id) is None, "the expired Unreal connection",
+                       timeout=max(35, float(stock_timeout) + 10))
         assert character not in worker.roles().values()
         runtime.write_json(acknowledged, armed)
     else:
