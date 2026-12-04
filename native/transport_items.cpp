@@ -3674,7 +3674,7 @@ namespace
         Unreal::FMapProperty* flags{};
         ResidentUseValue initial_flags;
         ResidentUseValue initial_timed_effects;
-        Unreal::FWeakObjectPtr packet_actor, personal_effect_actor;
+        Unreal::FWeakObjectPtr packet_actor;
         int packet_raw_count{};
         bool packet{};
         bool mail{};
@@ -4110,9 +4110,6 @@ namespace
                 running->applied = true;
                 return;
             }
-            if (!running->packet && !running->mail && !iteration.OriginalFunctionCallPrevented() &&
-                resident_use_actor(*running, context, function))
-                running->personal_effect_actor = context;
             if (running->call == call && running->frame == frame && running->trigger == function &&
                 running->manager.Get() == context) ++running->depth;
             return;
@@ -4245,7 +4242,6 @@ namespace
         {
             running->applied = true;
             if (running->packet) running->packet_actor = context;
-            else running->personal_effect_actor = Unreal::FWeakObjectPtr{};
             return;
         }
         if (running->call != call || running->frame != frame ||
@@ -5576,7 +5572,7 @@ namespace
 bool silverfish::native_transport::resident_consumable_damage(RC::Unreal::UObject* pawn, RC::Unreal::UObject* source)
 {
     const auto& attempt = resident_use.attempt;
-    return Unreal::IsInGameThreadRaw() && attempt && source && attempt->personal_effect_actor.Get() == source &&
+    return Unreal::IsInGameThreadRaw() && attempt && source && !attempt->packet && !attempt->mail &&
         resident_use.pawn.Get() == pawn && current_resident_use() && resident_use_actor(*attempt, source, attempt->effects);
 }
 

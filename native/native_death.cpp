@@ -1810,6 +1810,9 @@ namespace
         {
             const auto* args = frame ? frame->Locals() : parameters;
             const auto* instigator = reflected_field<Unreal::FObjectProperty>(callee, STR("Instagator"));
+            auto* caller = frame ? frame->PreviousFrame() : nullptr;
+            if (caller && silverfish::native_transport::resident_consumable_damage(context, caller->Object()))
+                return false;
             if (args && instigator && instigator->HasAnyPropertyFlags(Unreal::CPF_Parm) &&
                 silverfish::native_transport::resident_consumable_damage(context,
                     instigator->GetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(args))))
