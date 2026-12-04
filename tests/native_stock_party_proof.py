@@ -33,6 +33,49 @@ async def _read(shared, name, identity, timeout=14):
     return await message(shared / f"{name}.json", lambda row: _matches(identity, row), timeout=timeout)
 
 
+async def _hold_guest_wipe_arrival(shared, client, identity, names, wipe_id):
+    worker = client.resident_wipe
+    send = worker._send
+
+    async def report(client, key, action, sequence, guids):
+        if action != native_resident_wipe.ARRIVED or key[-1] != wipe_id:
+            return await send(client, key, action, sequence, guids)
+        assert worker.recovered and worker.closed
+        _write(shared, f"a-{names}-arrival-held", identity, wipe=wipe_id)
+        release = await _read(shared, f"b-{names}-arrival-released", identity, timeout=16)
+        assert release["wipe"] == wipe_id
+
+    worker._send = report
+    try:
+        return await _read(shared, f"b-{names}-recovered", identity, timeout=20)
+    finally:
+        del worker._send
+
+
+async def _verify_wipe_lease_expiry(shared, host, identity, names, character, wipe_id, recovered):
+    held = await _read(shared, f"a-{names}-arrival-held", identity, timeout=14)
+    assert held["wipe"] == wipe_id
+    worker = host.resident_wipe
+    draft = worker.draft
+    assert draft.identifier == wipe_id and draft.can_commit and worker.recovery is not None
+    assert character in host.roles().values() and character not in worker.arrived
+    before = worker.retry_at
+    await wait_for(lambda: worker.retry_at > before, "wipe barrier with the guest lease reserved", timeout=4)
+    assert host.party["wipe"]["id"] == wipe_id and worker.draft is draft
+
+    # Reproduce lease expiry while keeping both game processes and their pawns
+    # available to verify the applied stock recovery and run the next case.
+    roles = host.roles
+    host.roles = lambda: {role: owner for role, owner in roles().items() if owner != character}
+    try:
+        receipt = await wait_for(recovered, "same-map wipe after the guest lease expires", timeout=6)
+        assert character not in worker.arrived
+    finally:
+        del host.roles
+    _write(shared, f"b-{names}-arrival-released", identity, wipe=wipe_id)
+    return receipt
+
+
 async def party_wipe_blocked(shared, identity):
     guest, host = await asyncio.gather(*(_read(shared, f"{seat}-stock-party-outcome", identity) for seat in ("a", "b")))
     if guest["verified"] and host["verified"]:
@@ -787,7 +830,10 @@ async def prove_guest_wipe(shared, fixture, client, identity):
                    selected=selection, waiting=waiting)
         else:
             accepted = {"id": first["wipe"]}
-        done = await _read(shared, f"b-{names}-recovered", identity, timeout=20)
+        if mode == "preserve":
+            done = await _hold_guest_wipe_arrival(shared, client, identity, names, accepted["id"])
+        else:
+            done = await _read(shared, f"b-{names}-recovered", identity, timeout=20)
         assert done["wipe"] == accepted["id"], (done, accepted)
         current = await _wipe_state(fixture, "local")
         _wipe_recovered(current, before, staging, own[0])
@@ -927,7 +973,10 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
             return next((row for row in worker_events(host.control) if row.get("event") == "native_resident_wipe_recovered"
                          and row.get("wipe_id") == first["wipe"]), None)
 
-        receipt = await wait_for(recovered, f"same-map {mode} wipe placement and both Continue receipts", timeout=18)
+        if mode == "preserve":
+            receipt = await _verify_wipe_lease_expiry(shared, host, identity, names, character, first["wipe"], recovered)
+        else:
+            receipt = await wait_for(recovered, f"same-map {mode} wipe placement and both Continue receipts", timeout=18)
         assert receipt["map"] == identity["map"] and receipt["confirmed"] == 2, receipt
         local = await _wipe_state(fixture, "local")
         remote = await _wipe_state(fixture, pawn)
@@ -965,7 +1014,8 @@ async def prove_host_wipe(shared, fixture, engine, host, identity, character, pa
         _write(shared, f"b-{names}-proof", identity, verified=True, wipe=first["wipe"],
                guest_first=not host_first, host_waiting=waiting, host=local, guest_authority=remote, rest_actor=actor,
                rest_position=staging["position"], driver_unchanged=True, campaign_unchanged=True,
-               bone_recovered=bool(bags), verified_after_collection=mode == "extract")
+               bone_recovered=bool(bags), verified_after_collection=mode == "extract",
+               guest_lease_expiry=mode == "preserve")
         cases[mode] = {"wipe": first["wipe"], "host_selected": selection, "guest_selected": first["selected"],
                        "rest": actor, "health": [local["health"], remote["health"]],
                        "regen": [local["regen"], remote["regen"]], "guest_first": not host_first}
