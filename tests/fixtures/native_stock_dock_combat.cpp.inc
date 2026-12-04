@@ -1315,18 +1315,22 @@ namespace
         auto* save = object_field(pawn, STR("Save"));
         auto* controller = seat.controller.Get();
         const bool host = role == Role::host;
-        if (!stock_dock_combat_fixture_enabled() || !world || session::world_package(world) != dock_combat_map ||
-            !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
-            !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
-            object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
-            return "dock_fixture_wrong_seat";
         const auto request_text = std::string_view{request.pawn};
         const auto divider = request_text.find('|');
         const auto verb = request_text.substr(0, divider);
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        const auto map = world ? session::world_package(world) : std::string{};
+        const bool payload = request.action == 194 && verb.starts_with("payload-");
+        const bool saved_guest_payload = payload && argument == "gas" &&
+            map == "/Game/Classes/Maps/Maps_OverWorld/Observitory_P";
+        if (!stock_dock_combat_fixture_enabled() || !world || (map != dock_combat_map && !saved_guest_payload) ||
+            !stock_actor(pawn, world, host ? 3 : 2) || !bool_field(pawn, STR("Dead"), false) ||
+            !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
+            object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
+            return "dock_fixture_wrong_seat";
         if (request.action == 194 && host && verb.starts_with("blast-"))
             return dock_blast_fixture(seat, world, pawn, verb, argument);
-        if (request.action == 194 && verb.starts_with("payload-"))
+        if (payload)
             return dock_launcher_payload(seat, pawn, verb, argument, host);
         if (request.action == 194 && verb.starts_with("reload-family-") && stock_reload_fixture_enabled())
         {

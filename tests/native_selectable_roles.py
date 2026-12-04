@@ -1,6 +1,7 @@
 """Prove ordinary Lua-free Host, Guest, and Host roles on one process."""
 
 import asyncio
+from contextlib import nullcontext
 import math
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RES
 NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
+SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
 COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
@@ -170,25 +172,36 @@ async def verify_guest_arrival_on_guest(shared, client, identity, *, case="first
 
 async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identity, character, record, bound):
     from ._native_stock_door_live_fixture import run_optional
+    from ._native_stock_dock_combat_proof_fixture import spent_launcher_gas
 
     previous = await message(shared / "a-saved-guest-before-quit.json", lambda row: (
         row.get("session"), row.get("visit"), row.get("character")) == (
             identity["session"], host.zone_epoch, character))
     pawn = host.last_game["pawns"]["local"]["name"]
     attempt = {**identity, "map": OBSERVATORY, "visit": host.zone_epoch, "character": character, "pawn": pawn}
+    def matches(row):
+        return all(row.get(key) == attempt[key] for key in ("session", "visit", "map", "character"))
+
     try:
         attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
     except AssertionError as error:
         attempt[SAVED_ARRIVAL] = {"error": str(error)}
-    runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
-    await message(shared / "a-saved-guest-joined.json", lambda row: all(row.get(key) == attempt[key]
-                  for key in ("session", "visit", "map", "character")), timeout=52)
-    returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
-    await run_optional(shared, attempt, "b", verify_guest_arrival_on_host(
-        shared, host, attempt, character, returning, saved_slot=record["slot"]),
-        name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
-    quit_receipt = await message(shared / "a-saved-guest-quit.json", lambda row: all(row.get(key) == attempt[key]
-                                 for key in ("session", "visit", "map", "character")))
+    check_spent_gas = runtime.read_json(shared / SETTINGS).get(SPENT_LAUNCHER_GAS) is True
+    fixture = StockZoneFixture(host, pause_exit, "host") if check_spent_gas else None
+    gas = spent_launcher_gas(fixture) if fixture else nullcontext()
+    async with gas as canister:
+        if canister:
+            attempt[SPENT_LAUNCHER_GAS] = canister
+        runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
+        await message(shared / "a-saved-guest-joined.json", matches, timeout=52)
+        returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
+        await run_optional(shared, attempt, "b", verify_guest_arrival_on_host(
+            shared, host, attempt, character, returning, saved_slot=record["slot"]),
+            name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+        if canister:
+            await run_optional(shared, attempt, "b", message(shared / "a-spent-launcher-gas.json", matches, timeout=16),
+                name="spent-launcher-gas", area=OBSERVATORY, timeout=18)
+    quit_receipt = await message(shared / "a-saved-guest-quit.json", matches)
     await wait_for(lambda: host.last_game.get("remote_clients") == 0, "the restored guest's stock Quit retirement")
     committed = checkpoint(engine)
     assert committed["revision"] == quit_receipt["revision"]
@@ -423,11 +436,19 @@ async def observe_guest(client, pause_exit):
         return
     if options.get(SAVED_ARRIVAL) is True and (shared / "b-saved-guest-ready.json").is_file():
         from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_dock_combat_proof_fixture import verify_spent_launcher_gas
 
         identity["map"] = OBSERVATORY
         runtime.write_json(shared / "a-saved-guest-joined.json", identity)
         await run_optional(shared, identity, "a", verify_saved_arrival_on_guest(shared, client, pause_exit, identity),
                            name="saved-guest-arrival", area=OBSERVATORY, timeout=27)
+        if canister := runtime.read_json(shared / "b-saved-guest-ready.json").get(SPENT_LAUNCHER_GAS):
+            async def observe_spent_gas():
+                sample = await verify_spent_launcher_gas(StockZoneFixture(client, pause_exit, "guest"), canister)
+                runtime.write_json(shared / "a-spent-launcher-gas.json", {**identity, **sample})
+
+            await run_optional(shared, identity, "a", observe_spent_gas(), name="spent-launcher-gas", area=OBSERVATORY,
+                               timeout=18)
         current = lambda: fingerprint(engine.profile)
         departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
         assert departure["retirement_confirmed"] is True, departure
@@ -647,6 +668,8 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
     try:
         initial = await neutral()
         options = await message(shared / SETTINGS)
+        if options.get(SPENT_LAUNCHER_GAS) is True:
+            assert options.get(SAVED_ARRIVAL) is True, "The spent gas check needs an ordinary saved character rejoin"
         if options.get("unlisted_host_resume") is True:
             assert all(os.environ.get(flag) == "1" for flag in (STOCK_ZONE_TRAVEL_FLAG, STOCK_MAP_PACKAGE_FLAG)), (
                 "Unlisted host resume needs the stock travel route that creates its checkpoint")
@@ -751,7 +774,8 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         assert fingerprint(title.profile, work / "campaigns" / CAMPAIGN) == before_join
         if options.get(SAVED_ARRIVAL) is True:
             stage = "saved_guest_session"
-            await message(shared / "b-saved-guest-ready.json", lambda row: row.get("session") == b["session"])
+            timeout = 145 if options.get(SPENT_LAUNCHER_GAS) is True else 30
+            await message(shared / "b-saved-guest-ready.json", lambda row: row.get("session") == b["session"], timeout=timeout)
             generation, catalogue = await open_guest_catalogue(join_settings, ports["b"])
             assert tuple(catalogue.characters) == ((character, NAME),), catalogue.characters
             await play_guest(join, join_settings, seat, generation, catalogue, character, pid)

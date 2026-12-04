@@ -1,6 +1,7 @@
 """Exercise the same authored Dock worker and its real stock loot in a two-seat native run."""
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
 import math
 import os
@@ -1742,25 +1743,47 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
     assert faded is not None, "The stock flare disappeared before this seat observed its lights fade"
 
 
+async def read_launcher_payload(fixture, kind):
+    raw = await fixture_reply(fixture, 194, f"payload-read|{kind}", retry=(b"dock_payload_fixture_waiting_",))
+    tag, expected, reference, *position = raw.split(b"\t")
+    assert (tag, expected) == (b"stock-dock-payload", kind.encode("ascii")) and len(position) == 3, raw
+    return {"reference": int(reference), "position": tuple(map(float, position))}
+
+
+@asynccontextmanager
+async def spent_launcher_gas(fixture):
+    raw = await fixture_reply(fixture, 194, "payload-launch|gas")
+    assert raw == b"stock-dock-payload-launched", raw
+    try:
+        await wait_gas_phase(fixture, b"active", 12)
+        await wait_gas_phase(fixture, b"inactive", 105)
+        await wait_gas_phase(fixture, b"retired", 20)
+        yield await read_launcher_payload(fixture, "gas")
+    finally:
+        cleared = await fixture_reply(fixture, 194, "payload-clear|gas")
+        assert cleared == b"stock-dock-payload-cleared", cleared
+
+
+async def verify_spent_launcher_gas(fixture, host):
+    guest = await read_launcher_payload(fixture, "gas")
+    assert 0 < guest["reference"] <= 65535 and math.dist(guest["position"], host["position"]) < 200, (guest, host)
+    await wait_gas_phase(fixture, b"retired", 3)
+    return guest
+
+
 async def launcher_payload(shared, fixture, identity, kind, *, host=False):
     prefix = f"stock-dock-launcher-payload-{kind}"
 
     async def action(verb, **kwargs):
         return await fixture_reply(fixture, 194, f"payload-{verb}|{kind}", **kwargs)
 
-    async def sample():
-        raw = await action("read", retry=(b"dock_payload_fixture_waiting_",))
-        tag, expected, reference, *position = raw.split(b"\t")
-        assert (tag, expected) == (b"stock-dock-payload", kind.encode("ascii")) and len(position) == 3, raw
-        return {"reference": int(reference), "position": tuple(map(float, position))}
-
     if host:
         assert await action("launch") == b"stock-dock-payload-launched"
         try:
-            first = await sample()
+            first = await read_launcher_payload(fixture, kind)
             record(shared, f"b-{prefix}-published", identity, **first)
             replica = await witness(shared, f"a-{prefix}-replica", identity)
-            last = await sample()
+            last = await read_launcher_payload(fixture, kind)
             assert min(math.dist(replica["position"], pose["position"]) for pose in (first, last)) < 200, (replica, first, last)
             if kind == "flare":
                 await observe_launcher_flare_lifetime(action, shared, identity, "b")
@@ -1770,7 +1793,7 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False):
         await witness(shared, f"a-{prefix}-retired", identity)
     else:
         await witness(shared, f"b-{prefix}-published", identity)
-        remote = await sample()
+        remote = await read_launcher_payload(fixture, kind)
         assert 0 < remote["reference"] <= 65535, remote
         record(shared, f"a-{prefix}-replica", identity, **remote)
         if kind == "flare":
