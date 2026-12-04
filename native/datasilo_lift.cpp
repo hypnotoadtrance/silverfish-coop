@@ -292,7 +292,6 @@ namespace
         auto* pawn = lab.pawn.Get();
         auto* widget = script_terminal ? script_terminal : event_terminal;
         if (!lab.active || !world || !live(pawn) || !args || !live(widget) || !lab.save.Get() ||
-            lab.pending ||
             widget->GetWorld() != world || !stock_actor(pawn, world) || authority(pawn) == lab.guest ||
             object(pawn, STR("Save")) != lab.save.Get()) return;
         auto* controller = object(pawn, STR("Controller"));
@@ -308,6 +307,8 @@ namespace
         if (!power || function != power.function || read(power.instigator, args)) return;
         lab.link = receiver;
         lab.powered = power.powered->GetPropertyValueInContainer(args);
+        // The terminal reports absolute power. If two commands run before
+        // publication, the newer stock result supersedes the unsent one.
         if (lab.guest)
             if (const auto sequence = silverfish::native_interaction_input::reserve_resident_interaction_sequence())
                 lab.pending = {*sequence, *lab.powered};
@@ -428,7 +429,8 @@ namespace silverfish::native_datasilo_lift
     bool apply_lab_terminal_power(U::UWorld* world, bool powered, bool guest)
     {
         if (!available() || !lab.active || !live(world) || lab.world.Get() != world || lab.guest != guest ||
-            !stock_actor(lab.pawn.Get(), world) || object(lab.pawn.Get(), STR("Save")) != lab.save.Get()) return false;
+            !stock_actor(lab.pawn.Get(), world) || object(lab.pawn.Get(), STR("Save")) != lab.save.Get() ||
+            (guest && lab.pending && lab.pending->powered != powered)) return false;
         auto* driver = object(world, STR("NetDriver"));
         if (!live(driver) || live(object(driver, STR("ServerConnection"))) != guest) return false;
         auto* terminal = find<U::UObject>(lab_terminal);

@@ -69,7 +69,7 @@ namespace
     constexpr unsigned read_stock_wall_shape = 222;
     constexpr unsigned stage_runtime_exit = 223, read_runtime_exit_wall = 224, cross_runtime_exit = 225, remove_runtime_exit = 226;
     constexpr unsigned sweep_projected_exit_wall = 227, disable_runtime_exit = 228, enable_runtime_exit = 229;
-    constexpr unsigned stock_lab_terminal_submit = 240, stock_lab_terminal_read = 241;
+    constexpr unsigned stock_lab_terminal_off = 240, stock_lab_terminal_read = 241, stock_lab_terminal_burst = 242;
 
     struct ZoneFixtureRequest
     {
@@ -1582,24 +1582,37 @@ namespace
             saved->CopyCompleteValue(copy.data(), saved->ContainerPtrToValuePtr<void>(terminal));
             return U::FText::StealFromBuffer(copy.data()).ToFString();
         };
-        const U::FWeakObjectPtr retained{terminal};
-        const auto before = saved_text().Len();
-        const U::FText command{STR("DOOR-CTRL")};
-        if (!command.GetTextData()) return "stock_lab_terminal_fixture_command_unavailable";
-        alignas(std::max_align_t) std::array<std::byte, U::FText::MaxStorageSize> borrowed{};
-        command.CopyBorrowedTo(borrowed.data());
-        alignas(std::max_align_t) std::array<std::byte, max_commit_size> parameters{};
-        text->InitializeValue(parameters.data());
-        text->CopyCompleteValue(parameters.data(), borrowed.data());
-        *static_cast<std::uint8_t*>(method->ContainerPtrToValuePtr<void>(parameters.data())) = 1; // OnEnter
-        widget->ProcessEvent(commit, parameters.data());
-        text->DestroyValue(parameters.data());
-        if (retained.Get() != terminal || !live(widget) || widget->GetWorld() != world)
-            return "stock_lab_terminal_fixture_commit_changed_scope";
-        const auto after = saved_text();
-        if (after.Len() <= before || RC::StringViewType{*after}.substr(before).find(STR("DOOR-CTRL")) == RC::StringViewType::npos)
+        const U::FWeakObjectPtr retained{terminal}, retained_widget{widget};
+        const auto submit = [&](const U::TCHAR* value) {
+            const auto before = saved_text().Len();
+            const U::FText command{value};
+            if (!command.GetTextData()) return false;
+            alignas(std::max_align_t) std::array<std::byte, U::FText::MaxStorageSize> borrowed{};
+            command.CopyBorrowedTo(borrowed.data());
+            alignas(std::max_align_t) std::array<std::byte, max_commit_size> parameters{};
+            text->InitializeValue(parameters.data());
+            text->CopyCompleteValue(parameters.data(), borrowed.data());
+            *static_cast<std::uint8_t*>(method->ContainerPtrToValuePtr<void>(parameters.data())) = 1; // OnEnter
+            widget->ProcessEvent(commit, parameters.data());
+            text->DestroyValue(parameters.data());
+            if (retained.Get() != terminal || retained_widget.Get() != widget || widget->GetWorld() != world)
+                return false;
+            const auto after = saved_text();
+            return after.Len() > before &&
+                RC::StringViewType{*after}.substr(before).find(STR("DOOR-CTRL")) != RC::StringViewType::npos;
+        };
+        if (!submit(STR("DOOR-CTRL OFF")) ||
+            (action == stock_lab_terminal_burst && !submit(STR("DOOR-CTRL"))))
             return "stock_lab_terminal_fixture_command_unacknowledged";
-        if (auto* close = stock_script(widget, STR("RemoveSelf"), 0, 0)) widget->ProcessEvent(close, nullptr);
+        const auto pending = silverfish::native_datasilo_lift::pending_lab_terminal_power();
+        if (!pending || pending->powered != (action == stock_lab_terminal_burst))
+            return "stock_lab_terminal_fixture_latest_command_unpublished";
+        if (action == stock_lab_terminal_burst && silverfish::native_datasilo_lift::apply_lab_terminal_power(world, false, true))
+            return "stock_lab_terminal_fixture_stale_power_applied";
+        auto* close = stock_script(widget, STR("RemoveSelf"), 0, 0);
+        if (!close) return "stock_lab_terminal_fixture_close_unavailable";
+        widget->ProcessEvent(close, nullptr);
+        if (menus.size() != 0) return "stock_lab_terminal_fixture_menu_not_closed";
         return "stock_lab_terminal_fixture_command_acknowledged";
     }
 
@@ -2958,7 +2971,7 @@ namespace
                 if ((request->action >= 26 && request->action <= 28 && stock_power_fixture_enabled()) ||
                     (request->action == host_gas_lamp_action && stock_gas_lamp_fixture_enabled()))
                     result = stock_power_fixture_run(native_scene->seat, *request);
-                else if ((request->action == stock_lab_terminal_submit || request->action == stock_lab_terminal_read) &&
+                else if (request->action >= stock_lab_terminal_off && request->action <= stock_lab_terminal_burst &&
                          stock_scripted_travel_fixture_enabled())
                     result = stock_lab_terminal_fixture_run(native_scene->seat, request->action, lease->role);
                 else if (request->action == remote_avatar_read_action && stock_avatar_fixture_enabled())
@@ -3165,7 +3178,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
     action_enabled |= (action >= 114 && action <= 119) && stock_inventory_drop_fixture_enabled();
     action_enabled |= ((action >= 134 && action <= 136) || (action >= 184 && action <= 186)) &&
         stock_scripted_travel_fixture_enabled();
-    action_enabled |= (action == stock_lab_terminal_submit || action == stock_lab_terminal_read) &&
+    action_enabled |= action >= stock_lab_terminal_off && action <= stock_lab_terminal_burst &&
         stock_scripted_travel_fixture_enabled();
 #endif
     if (!zone_fixture_enabled() || !action_enabled || (!pause_fixture_enabled() && (action < 152 || action > 153)) ||

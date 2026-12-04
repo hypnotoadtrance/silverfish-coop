@@ -2364,24 +2364,37 @@ async def prove_guest_lab_terminal(shared, fixture, identity):
     result = await fixture.action(240)
     assert result == b"stock_lab_terminal_fixture_command_acknowledged", result
     power = await fixture.action(241)
+    assert power == b"stock-lab-terminal-power\t0", power
+    await message(shared / "b-stock-lab-terminal-off.json",
+                  lambda row: quick_slot_match(identity, row) and row["powered"] is False, timeout=14)
+    result = await fixture.action(242)
+    assert result == b"stock_lab_terminal_fixture_command_acknowledged", result
+    power = await fixture.action(241)
     assert power == b"stock-lab-terminal-power\t1", power
-    runtime.write_json(shared / "a-stock-lab-terminal-proof.json",
-                       {**identity, "actor": LAB_TERMINAL_ACTOR, "powered": True})
+    runtime.write_json(shared / "a-stock-lab-terminal-proof.json", {
+        **identity, "actor": LAB_TERMINAL_ACTOR, "powered": True, "same_tick_commands": 2,
+        "stale_power_refused": True,
+    })
 
 
 async def prove_host_lab_terminal(shared, fixture, host, engine, identity, checkpoint):
+    def power_matches(expected):
+        actual = host.last_game.get(native_stock_switch.KEY, {}).get(LAB_TERMINAL_ACTOR, {}).get("powered")
+        return actual is expected
+
     revision = checkpoint(engine)["revision"]
+    await wait_for(lambda: power_matches(False), "the guest's initial terminal power off", timeout=12)
+    power = await fixture.action(241)
+    assert power == b"stock-lab-terminal-power\t0", power
+    runtime.write_json(shared / "b-stock-lab-terminal-off.json", {**identity, "powered": False})
     await message(shared / "a-stock-lab-terminal-proof.json",
                   lambda row: quick_slot_match(identity, row), timeout=17)
-    observed = await wait_for(
-        lambda: host.last_game.get(native_stock_switch.KEY, {}).get(LAB_TERMINAL_ACTOR, {}).get("powered") is True,
-        "the guest terminal command in the host's stock power view", timeout=10)
-    assert observed
+    await wait_for(lambda: power_matches(True), "the guest's latest terminal command on the host", timeout=10)
     power = await fixture.action(241)
     assert power == b"stock-lab-terminal-power\t1", power
     assert checkpoint(engine)["revision"] == revision
     runtime.write_json(shared / "b-stock-lab-terminal-proof.json", {
-        **identity, "actor": LAB_TERMINAL_ACTOR, "powered": True, "checkpoint_unchanged": True,
+        **identity, "actor": LAB_TERMINAL_ACTOR, "powered": True, "previous_power": False, "checkpoint_unchanged": True,
     })
 
 
