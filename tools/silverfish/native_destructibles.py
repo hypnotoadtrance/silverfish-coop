@@ -23,9 +23,11 @@ def valid_roster(ids):
         if _ACTOR_ID.fullmatch(actor):
             continue
         match = _STREAM_ID.fullmatch(actor)
-        if not match or not valid_campaign_package(match[1]):
+        if not match:
             return False
         if actor.endswith(":PersistentLevel"):
+            if not valid_campaign_package(match[1]):
+                return False
             scopes.add(actor)
         elif actor.rsplit(".", 1)[0] not in scopes:
             return False
@@ -50,17 +52,18 @@ class Playback:
             return
         session, epoch, area, pawn = visit
         ids = frame.get("actors")
-        if (frame.get("map"), frame.get("epoch")) != (area, epoch) or not valid_roster(ids):
-            return
-        fingerprint = visit, tuple(ids)
-        if self.applied == fingerprint:
+        if ((frame.get("map"), frame.get("epoch")) != (area, epoch)
+                or not isinstance(ids, list) or len(ids) > _MAX_ACTORS):
             return
         save_scope = client.last_game.get("save_scope")
         if not valid_id(save_scope):
             return
+        fingerprint = visit, save_scope, tuple(ids)
+        if self.applied == fingerprint or not valid_roster(ids):
+            return
         result = await client.bridge.command(RESIDENT_COMMAND, area, session, epoch, save_scope,
             pawn, "|".join(ids) or "-", timeout=1.5, update_status=False)
-        if (client.stock_interaction_scope() == visit and
+        if (client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save_scope and
                 result.get("native_destructible_view") == {"map": area, "epoch": epoch}):
             self.applied = fingerprint
 
@@ -73,10 +76,12 @@ class Playback:
         if not isinstance(frame, dict) or not valid_id(epoch) or (frame.get("map"), frame.get("epoch")) != (area, epoch):
             return game
         ids = frame.get("actors")
-        if not valid_roster(ids):
+        if not isinstance(ids, list) or len(ids) > _MAX_ACTORS:
             return game
         fingerprint = (area, epoch, tuple(ids))
         if view.get("epoch") == epoch and self.applied == fingerprint:
+            return game
+        if not valid_roster(ids):
             return game
         updated = await bridge.command("native-destructible-apply", area, epoch, *(ids or ["-"]), timeout=1.5)
         if updated.get("native_destructible_view") == {"map": area, "epoch": epoch}:

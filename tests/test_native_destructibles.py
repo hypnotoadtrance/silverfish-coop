@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tools.silverfish.native_destructibles import Playback, RESIDENT_COMMAND, resident_reply, valid_roster
 from tools.silverfish.travel import OBSERVATORY
@@ -30,16 +30,22 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         await view.project_resident(client, frame, visit)
         command.assert_not_awaited()
         close_scope = visit
-        for _ in range(2):
-            await view.project_resident(client, frame, visit)
+        with patch("tools.silverfish.native_destructibles.valid_roster", wraps=valid_roster) as validate:
+            for _ in range(2):
+                await view.project_resident(client, frame, visit)
+            validate.assert_called_once_with([])
         command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, session, epoch, save, visit[3],
                                          "-", timeout=1.5, update_status=False)
 
+        client.last_game["save_scope"] = "d" * 32
+        await view.project_resident(client, frame, visit)
+        self.assertEqual(command.await_count, 2)
         level = "/CoopPack/Maps/Dock.RedDock:PersistentLevel"
         await view.project_resident(client, {**frame, "actors": [level + ".Plank_C_1"]}, visit)
-        self.assertEqual(command.await_count, 1)
-        await view.project_resident(client, {**frame, "actors": [level]}, visit)
         self.assertEqual(command.await_count, 2)
+        frame["actors"].append(level)
+        await view.project_resident(client, frame, visit)
+        self.assertEqual(command.await_count, 3)
         self.assertEqual(command.await_args.args[-1], level)
 
     def test_bound_resident_receipt_rejects_stale_epoch_and_error(self):

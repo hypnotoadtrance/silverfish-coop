@@ -176,7 +176,9 @@ def valid_mobile_canisters(states):
     return True
 
 
-async def _project_resident_roster(playback, client, visit, action, view, states):
+async def _project_resident_roster(playback, client, visit, action, view, states, validate=None):
+    if not isinstance(states, list) or len(states) > MAX_SENSORS:
+        return
     session, epoch, area, pawn = visit
     save_scope = client.last_game.get("save_scope")
     if not valid_id(save_scope):
@@ -184,6 +186,8 @@ async def _project_resident_roster(playback, client, visit, action, view, states
     fingerprint = visit, save_scope, tuple(states)
     if playback.applied == fingerprint or (
             playback.retry and playback.retry[0] == fingerprint and time.monotonic() < playback.retry[1]):
+        return
+    if validate is not None and not validate(states):
         return
     try:
         updated = await client.bridge.command(action, area, session, epoch, save_scope,
@@ -213,9 +217,8 @@ class AcidPoolPlayback:
     async def project_resident(self, client, frame, visit):
         if not _current_roster(client, frame, visit):
             return
-        states = frame.get("actors")
-        if valid_acid_pools(states):
-            await _project_resident_roster(self, client, visit, RESIDENT_ACID, ACID_POOL_VIEW, states)
+        await _project_resident_roster(
+            self, client, visit, RESIDENT_ACID, ACID_POOL_VIEW, frame.get("actors"), valid_acid_pools)
 
     async def project(self, bridge, game, frame, epoch):
         area = game.get("map")
@@ -227,12 +230,14 @@ class AcidPoolPlayback:
         if not isinstance(frame, dict) or not valid_id(epoch) or (frame.get("map"), frame.get("epoch")) != (area, epoch):
             return game
         states = frame.get("actors")
-        if not valid_acid_pools(states):
+        if not isinstance(states, list) or len(states) > _MAX_ACID_POOLS:
             return game
         fingerprint = (area, epoch, tuple(states))
         if self.applied == fingerprint and view.get("epoch") == epoch:
             return game
         if self.retry and self.retry[0] == fingerprint and time.monotonic() < self.retry[1]:
+            return game
+        if not valid_acid_pools(states):
             return game
         try:
             updated = await bridge.command("native-acid-pools-apply", area, epoch, *(states or ["-"]), timeout=1.5)
@@ -272,9 +277,8 @@ class ElectrodePlayback:
     async def project(self, client, frame, visit):
         if not _current_roster(client, frame, visit):
             return
-        actors = frame.get("actors")
-        if valid_electrode_roster(actors):
-            await _project_resident_roster(self, client, visit, RESIDENT_ELECTRODES, ELECTRODE_VIEW, actors)
+        await _project_resident_roster(
+            self, client, visit, RESIDENT_ELECTRODES, ELECTRODE_VIEW, frame.get("actors"), valid_electrode_roster)
 
 
 class MobileCanisterPlayback:
@@ -285,9 +289,9 @@ class MobileCanisterPlayback:
     async def project_resident(self, client, frame, visit):
         if not _current_roster(client, frame, visit):
             return
-        states = frame.get("actors")
-        if valid_mobile_canisters(states):
-            await _project_resident_roster(self, client, visit, RESIDENT_MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, states)
+        await _project_resident_roster(
+            self, client, visit, RESIDENT_MOBILE_CANISTERS, MOBILE_CANISTER_VIEW,
+            frame.get("actors"), valid_mobile_canisters)
 
 
 class ResidentStockExplosionPlayback:

@@ -30,7 +30,6 @@ namespace silverfish::snapshot_compare
         decltype(&PySet_Size) set_size{};
         decltype(&PyTuple_New) tuple_new{};
         decltype(&PyUnicode_GetLength) text_length{};
-        decltype(&PyUnicode_AsUTF8AndSize) text_bytes{};
         decltype(&PyUnicode_FindChar) text_find{};
         decltype(&PyUnicode_Substring) text_substring{};
         decltype(&PyObject_RichCompareBool) equal{};
@@ -66,7 +65,7 @@ namespace silverfish::snapshot_compare
             load(api.list_sort, "PyList_Sort") &&
             load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
-            load(api.text_length, "PyUnicode_GetLength") && load(api.text_bytes, "PyUnicode_AsUTF8AndSize") &&
+            load(api.text_length, "PyUnicode_GetLength") &&
             load(api.text_find, "PyUnicode_FindChar") &&
             load(api.text_substring, "PyUnicode_Substring") &&
             load(api.equal, "PyObject_RichCompareBool") && load(api.constant, "Py_GetConstant") &&
@@ -398,7 +397,13 @@ namespace silverfish::snapshot_compare
         PyObject* value;
     };
 
-    enum class RosterInput { valid, invalid, fallback, error };
+    enum class RosterInput { valid, invalid, fallback };
+
+    inline std::string_view ascii_roster_text(PyObject* value) noexcept
+    {
+        return {reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(value)),
+                static_cast<std::size_t>(PyUnicode_GET_LENGTH(value))};
+    }
 
     inline RosterInput ascii_roster_rows(PyObject* values, PyObject* split,
         std::array<RosterRow, max_roster_rows>& rows, bool removals = false) noexcept
@@ -413,11 +418,8 @@ namespace silverfish::snapshot_compare
             auto* value = PyList_GET_ITEM(values, index);
             // Keep Unicode comparison and unusual Python objects on the existing path.
             if (Py_TYPE(value) != api.string || !PyUnicode_IS_ASCII(value)) return RosterInput::fallback;
-            Py_ssize_t length{};
-            const auto* bytes = api.text_bytes(value, &length);
-            if (!bytes) return RosterInput::error;
-            if (!length || length > max_roster_row_length) return RosterInput::invalid;
-            std::string_view identity{bytes, static_cast<std::size_t>(length)};
+            auto identity = ascii_roster_text(value);
+            if (identity.empty() || identity.size() > max_roster_row_length) return RosterInput::invalid;
             if (split_identity)
             {
                 const auto colon = first_colon ? identity.find(':') : identity.rfind(':');
@@ -449,7 +451,6 @@ namespace silverfish::snapshot_compare
                 case RosterInput::valid: sizes[index] = PyList_GET_SIZE(args[index]); break;
                 case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
                 case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
-                case RosterInput::error: return nullptr;
             }
         }
         const auto [before_size, changed_size, removed_size] = sizes;
@@ -493,14 +494,12 @@ namespace silverfish::snapshot_compare
             case RosterInput::valid: break;
             case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
             case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
-            case RosterInput::error: return nullptr;
         }
         switch (ascii_roster_rows(args[1], args[2], after))
         {
             case RosterInput::valid: break;
             case RosterInput::invalid: return api.constant(Py_CONSTANT_NONE);
             case RosterInput::fallback: return api.constant(Py_CONSTANT_NOT_IMPLEMENTED);
-            case RosterInput::error: return nullptr;
         }
         Owned changed(api.list_new(0)), removed(api.list_new(0));
         if (!changed || !removed) return nullptr;
@@ -528,9 +527,9 @@ namespace silverfish::snapshot_compare
                 const auto& row = after[new_index++];
                 if (old_index < before_size && before[old_index].identity == row.identity)
                 {
-                    const int equal = api.equal(before[old_index++].value, row.value, Py_EQ);
-                    if (equal < 0) return nullptr;
-                    if (equal) continue;
+                    auto* previous = before[old_index++].value;
+                    if (previous == row.value || ascii_roster_text(previous) == ascii_roster_text(row.value))
+                        continue;
                 }
                 if (api.list_append(changed.get(), row.value) < 0) return nullptr;
             }

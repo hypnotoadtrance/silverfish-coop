@@ -13,6 +13,7 @@ class NativeSnapshotComparisonTests(unittest.TestCase):
             ("native_destructible_roster", ["a", "c", "d"], ["b", "c", "e"], (["b", "e"], ["a", "d"])),
             ("native_destructible_roster", ["ö", "🚪"], ["z", "🚪"], (["z"], ["ö"])),
             ("native_mobile_canisters", ["a:0", "b:0"], ["b:1"], (["b:1"], ["a"])),
+            ("native_mobile_canisters", ["a:0", "b:0"], ["a:0\x00", "b:0"], (["a:0\x00"], [])),
             ("native_mobile_canisters", ["a:0"], ["a:0", "a:1"], None),
             ("native_resident_electrodes", ["p/map:Level.A:0"], ["p/map:Level.B:1"],
              (["p/map:Level.B:1"], ["p/map:Level.A"])),
