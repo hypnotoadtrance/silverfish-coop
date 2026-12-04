@@ -568,9 +568,17 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.command.assert_awaited_once()
         self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
         self.host.zone_epoch = NEXT_EPOCH
-        self.bridge.command.side_effect = [{"status": "retired"}, {"revision": 1, "rows": {}}]
+        self.host.last_game[pickup.RESPAWN_REVISION] = 1
+        self.bridge.command.side_effect = [
+            pickup.PickupRefused("native_quest_placement_identity_unqualified"),
+            {"revision": 1, "rows": {}},
+            {"status": "retired"},
+        ]
         await self.worker.refresh_respawns(self.host, self.bridge)
-        self.bridge.command.assert_any_await(
+        self.assertEqual(self.worker.quest_frame(self.host)["items"], {alternate: HANDOFF})
+        with patch.object(pickup.time, "monotonic", return_value=time.monotonic() + 2):
+            await self.worker.refresh_respawns(self.host, self.bridge)
+        self.bridge.command.assert_awaited_with(
             pickup.VIEW, SESSION, NEXT_EPOCH, SAVE, SMUGGLER, HANDOFF_PAWN, source, HANDOFF_CLASS,
             "retire-quest-host", HANDOFF_QUEST, timeout=.25, update_status=False, skip_if_busy=True)
         with self.assertRaisesRegex(party.RuleError, "already_claimed"):
@@ -864,7 +872,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
         scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
         frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
         bridge = SimpleNamespace(command=AsyncMock(side_effect=[
-            pickup.PickupRefused("native_quest_placement_identity_unqualified"), {"status": "placed"},
+            pickup.PickupRefused("native_quest_placement_retired"), {"status": "placed"},
         ]))
         client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
                                  last_game={"save_scope": SAVE}, gameplay_seen=100.,
@@ -881,6 +889,52 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             await view.project_authored_quests(client, latest, scope)
             self.assertEqual(view._quest_placements[HANDOFF_SOURCE][0], changed)
             self.assertEqual(bridge.command.await_count, 2)
+
+    async def test_streamed_quest_rechecks_the_same_placement_after_local_qualification_changes(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_STREAM: HANDOFF}}
+        for reason in ("native_quest_placement_identity_unqualified", "native_quest_placement_capacity_unavailable"):
+            with self.subTest(reason=reason):
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+                    pickup.PickupRefused(reason), {"status": "placed"},
+                ]))
+                client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                         last_game={"save_scope": SAVE}, gameplay_seen=100.,
+                                         gameplay={native_loose_pickup.QUEST_FRAME: frame})
+                view = pickup.GuestView()
+                with patch.object(pickup.time, "monotonic", return_value=100.):
+                    await view.project_authored_quests(client, frame, scope)
+                with patch.object(pickup.time, "monotonic", return_value=101.):
+                    await view.project_authored_quests(client, frame, scope)
+                bridge.command.assert_awaited_once()
+                client.gameplay_seen = 103.
+                with patch.object(pickup.time, "monotonic", return_value=103.):
+                    await view.project_authored_quests(client, frame, scope)
+                self.assertEqual(bridge.command.await_count, 2)
+                self.assertEqual(bridge.command.await_args_list[0], bridge.command.await_args_list[1])
+                self.assertEqual(view._quest_placements[HANDOFF_STREAM][0], HANDOFF)
+
+    async def test_quest_refusal_from_a_replaced_guest_save_does_not_affect_the_new_save(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_STREAM: HANDOFF}}
+        view = pickup.GuestView()
+
+        async def reject(*args, **options):
+            client.last_game["save_scope"] = NEXT_EPOCH
+            self.assertTrue(view._observe(client, scope))
+            raise pickup.PickupRefused("native_quest_placement_retired")
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=reject))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope,
+                                 last_game={"save_scope": SAVE}, gameplay_seen=100.,
+                                 gameplay={native_loose_pickup.QUEST_FRAME: frame})
+        with patch.object(pickup.time, "monotonic", return_value=100.):
+            await view.project_authored_quests(client, frame, scope)
+            bridge.command.side_effect = None
+            bridge.command.return_value = {"status": "placed"}
+            await view.project_authored_quests(client, frame, scope)
+        self.assertEqual(view._quest_placements[HANDOFF_STREAM][0], HANDOFF)
+        self.assertEqual([attempt.args[3] for attempt in bridge.command.await_args_list], [SAVE, NEXT_EPOCH])
 
     async def test_quest_batch_rechecks_the_latest_desired_row_before_each_place(self):
         scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN

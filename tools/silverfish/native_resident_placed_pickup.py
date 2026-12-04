@@ -51,12 +51,15 @@ _QUEST_LIMIT = 32
 _QUEST_BATCH = 4
 _QUEST_RENEWAL = .8
 _QUEST_RETRY_SECONDS = .4
+_QUEST_QUALIFICATION_RETRY = 2.5
 _QUEST_MAX_AGE = 1.5
 _QUEST_COMMAND_TIMEOUT = .2
-_QUEST_TERMINAL_REFUSALS = frozenset((
+_QUEST_RECHECK_REFUSALS = frozenset((
     "native_quest_placement_identity_unqualified",
-    "native_quest_placement_transform_unqualified",
     "native_quest_placement_capacity_unavailable",
+))
+_QUEST_TERMINAL_REFUSALS = frozenset((
+    "native_quest_placement_transform_unqualified",
     "native_quest_placement_retired",
 ))
 _MAX_RESPAWNS = 2048
@@ -773,7 +776,8 @@ class GuestView:
                 continue
             previous, refreshed = self._quest_placements.get(source, (None, -float("inf")))
             row = items[source] if source in current else None
-            if row is not None and row == self._quest_rejected.get(source):
+            rejected = self._quest_rejected.get(source)
+            if rejected and row == rejected[0] and now < rejected[1]:
                 continue
             same = (row is not None and previous is not None and row["class_path"] == previous["class_path"]
                     and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"]))
@@ -806,11 +810,18 @@ class GuestView:
                                     "place-quest" if row is not None else "clear-quest", *arguments,
                                     timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
             except PickupRefused as error:
-                if str(error) in _QUEST_TERMINAL_REFUSALS:
+                if not self._observe(client, scope) or self.scope != binding:
+                    break
+                reason = str(error)
+                recheck = reason in _QUEST_RECHECK_REFUSALS
+                if recheck or reason in _QUEST_TERMINAL_REFUSALS:
                     if row is None:
                         self._quest_placements.pop(source, None)
                     else:
-                        self._quest_rejected[source] = row
+                        # The exact actor can finish initializing or be replaced while
+                        # the host's placement remains unchanged.
+                        until = time.monotonic() + _QUEST_QUALIFICATION_RETRY if recheck else float("inf")
+                        self._quest_rejected[source] = row, until
                 continue
             except (OSError, RuntimeError, ValueError):
                 continue
