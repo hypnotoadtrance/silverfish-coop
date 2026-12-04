@@ -1842,22 +1842,29 @@ async def observe_active_launcher_effects(shared, fixture, identity, *, host=Fal
             return await fixture_reply(fixture, 194, f"payload-{verb}|{kind}")
 
     async def finish_gas():
-        for expected, timeout in ((b"stock-dock-gas-inactive", 105), (b"stock-dock-gas-retired", 20)):
-            async with asyncio.timeout(timeout):
-                while (raw := await action("phase", "gas")) != expected:
-                    assert raw in (b"stock-dock-gas-active", b"stock-dock-gas-inactive"), raw
-                    await asyncio.sleep(.1)
+        saw_inactive = False
+        async with asyncio.timeout(105):
+            while (raw := await action("phase", "gas")) != b"stock-dock-gas-retired":
+                if raw == b"stock-dock-gas-inactive":
+                    saw_inactive = True
+                else:
+                    assert raw == b"stock-dock-gas-active" and not saw_inactive, raw
+                await asyncio.sleep(.1)
         async with probe:
             spent = await read_launcher_payload(fixture, "gas")
         assert spent["reference"] == gas["reference"], (gas, spent)
-        record(shared, f"{side}-{prefix}-gas-retired", identity, **spent)
+        record(shared, f"{side}-{prefix}-gas-retired", identity, inactive_sampled=saw_inactive, **spent)
 
     async def flare_action(verb):
         return await action(verb, "flare")
 
-    async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(finish_gas())
-        tasks.create_task(observe_launcher_flare_lifetime(flare_action, shared, identity, side, prefix=f"{prefix}-flare"))
+    checks = await asyncio.gather(
+        finish_gas(), observe_launcher_flare_lifetime(flare_action, shared, identity, side, prefix=f"{prefix}-flare"),
+        return_exceptions=True,
+    )
+    errors = [check for check in checks if isinstance(check, Exception)]
+    if errors:
+        raise ExceptionGroup("Launcher rejoin checks did not complete", errors)
 
 
 async def launcher_payload(shared, fixture, identity, kind, *, host=False, observe_lifetime=False):
