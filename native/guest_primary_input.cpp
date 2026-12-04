@@ -1524,7 +1524,7 @@ namespace
         ShotCall call{};
         Guid guid{};
         int before{}, expected_births{}, births{}, depth{}, impact_count{};
-        bool owned{true};
+        bool owned{true}, direct_contact{};
         Clock::time_point expires;
         std::array<StockShotProjectile, resident_projectile_limit> projectiles{};
         std::array<int, resident_projectile_limit> impact_order{};
@@ -2114,7 +2114,7 @@ namespace
         if (call.OriginalFunctionCallPrevented()) return;
 
         std::optional<LocalNpcContact> npc;
-        if (auto& shot = resident_shots.active; shot)
+        if (auto& shot = resident_shots.active; shot && shot->direct_contact)
         {
             const auto birth = std::ranges::find_if(shot->projectiles, [projectile](const auto& entry) {
                 return entry.actor.Get() == projectile;
@@ -2243,7 +2243,9 @@ namespace
         const auto before = ammo->GetPropertyValueInContainer(receiver);
         if (before < 1 || before > 4096 || saved->ammo->GetPropertyValueInContainer(saved->row) != before) return;
         int expected_births{};
-        auto* projectile = silverfish::native_guest_item::stock_resident_projectile(receiver, &expected_births);
+        bool direct_contact{};
+        auto* projectile = silverfish::native_guest_item::stock_resident_projectile(
+            receiver, expected_births, direct_contact);
         if (!projectile || expected_births < 1 || expected_births > resident_projectile_limit) return;
 
         StockShot active;
@@ -2255,6 +2257,7 @@ namespace
         active.guid = saved->guid;
         active.before = before;
         active.expected_births = expected_births;
+        active.direct_contact = direct_contact;
         active.expires = Clock::now() + flight_window;
         resident_shots.active.emplace(std::move(active));
     }
@@ -2339,6 +2342,7 @@ namespace
                 STR("[SilverfishCoopNative] Stock projectile fixture shot={} start=({},{},{}) target=({},{},{}) velocity=({},{},{})\n"),
                 serial, start.X(), start.Y(), start.Z(), point[0], point[1], point[2], direction[0], direction[1], direction[2]);
         }
+        if (!shot.direct_contact) return;
         const bool single_projectile = shot.births == 1;
         for (int index = 0; index < shot.impact_count; ++index)
         {
@@ -2756,9 +2760,10 @@ namespace silverfish::native_guest_primary_input
         const auto before = ammo ? ammo->GetPropertyValueInContainer(receiver) : -1;
         Guid expected{};
         int expected_births{};
+        bool direct_contact{};
         if (!parse_guid(guid, expected) || !magazine || magazine->guid != expected || before < 1 ||
             magazine->ammo->GetPropertyValueInContainer(magazine->row) != before ||
-            !native_guest_item::stock_resident_projectile(receiver, &expected_births))
+            !native_guest_item::stock_resident_projectile(receiver, expected_births, direct_contact))
             return {false, "native_resident_shot_fixture_loaded_item_required", before};
 
         auto* action = find<U::UObject>(action_path);

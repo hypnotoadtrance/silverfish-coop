@@ -1,6 +1,7 @@
 """Exercise the same authored Dock worker and its real stock loot in a two-seat native run."""
 
 import asyncio
+from dataclasses import replace
 import math
 import os
 import time
@@ -16,7 +17,7 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
-from tools.silverfish.guest_weapon_profiles import FIREARMS
+from tools.silverfish.guest_weapon_profiles import FIREARMS, FORTY_MM_BUCKSHOT
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -34,7 +35,7 @@ WAREHOUSE_PLANK = "Dest_WoodPlank_BP_C_1"
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
 RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
-RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50")
+RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", "grenade-launcher-buckshot")
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
@@ -1237,6 +1238,9 @@ async def bottle_impact(shared, fixture, identity, kind, *, host=False):
 
 
 def reload_family(family):
+    if family == "grenade-launcher-buckshot":
+        weapon = reload_family("grenade-launcher")
+        return replace(weapon, magazine=replace(weapon.magazine, ammo=FORTY_MM_BUCKSHOT))
     return next(weapon for weapon in FIREARMS if weapon.kind == family)
 
 
@@ -1312,6 +1316,13 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         assert result["reload"] == body and result["sequence"] == int(sequence), result
         record(shared, f"a-{prefix}-applied", identity, receipt=result)
         await witness(shared, f"b-{prefix}-applied", identity)
+        if family.startswith("grenade-launcher"):
+            raw = await action("fire", retry=(b"native_resident_shot_fixture_input_busy",))
+            tag, sequence, before, after, births = raw.split(b"\t")
+            assert tag == b"stock-dock-reload-family-fired" and (int(before), int(after), int(births)) == (
+                1, 0, reload_family(family).magazine.ammo.projectile_count), raw
+            record(shared, f"a-{prefix}-fired", identity, sequence=int(sequence), spawned=int(births))
+            await witness(shared, f"b-{prefix}-fired", identity)
     finally:
         retry_restore = (b"dock_reload_family_waiting_restore",)
         assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
@@ -1347,6 +1358,22 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
         assert receipt["receipt"]["reload"] == predicted["report"]
         assert await rounds() == (predicted["magazine"], predicted["reserve"])
         record(shared, f"b-{prefix}-applied", identity, before=expected, after=predicted)
+        if family.startswith("grenade-launcher"):
+            fired = await witness(shared, f"a-{prefix}-fired", identity)
+
+            def settled_shot():
+                visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
+                    return None
+                for _, reply in replies.values():
+                    shot = reply.get(native_resident_combat.ShotInput.result_key, {})
+                    if shot.get("shot") == f"{guid}|1|0" and shot.get("sequence") == fired["sequence"]:
+                        return shot
+                return None
+
+            shot = await wait_for(settled_shot, f"{family} stock shot receipt", timeout=8)
+            assert await rounds() == (0, predicted["reserve"])
+            record(shared, f"b-{prefix}-fired", identity, receipt=shot, spawned=fired["spawned"])
         await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))

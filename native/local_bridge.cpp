@@ -4072,7 +4072,7 @@ namespace
         NativeCommand action;
         std::string shot_status;
         int projectile_count{};
-        unsigned contact_ordinals{};
+        std::uint32_t contact_ordinals{};
         std::vector<ResidentContactReceipt> contacts;
     };
     thread_local std::deque<ResidentShotReceipt> resident_shot_receipts;
@@ -7349,7 +7349,7 @@ namespace
 
         std::array<ResidentContactGeometry, items::resident_projectile_limit> contacts;
         std::size_t count{};
-        unsigned ordinals{};
+        std::uint32_t ordinals{};
         do
         {
             const auto separator = pellets ? impacts.find(';') : std::string_view::npos;
@@ -7361,13 +7361,16 @@ namespace
             unsigned ordinal{};
             if (pellets)
             {
-                if (row.size() < 4 || row[0] != '#' || row[1] < '0' ||
-                    row[1] >= '0' + shot.projectile_count || row[2] != '|')
+                const auto marker = row.find('|');
+                if (marker < 2 || marker > 3 || row[0] != '#' || (marker == 3 && row[1] == '0'))
                     return {"native_weapon_contact_payload"};
-                ordinal = static_cast<unsigned>(row[1] - '0');
-                row.remove_prefix(3);
+                const auto index = title_number<unsigned>(row.substr(1, marker - 1));
+                if (!index || *index >= static_cast<unsigned>(shot.projectile_count))
+                    return {"native_weapon_contact_payload"};
+                ordinal = *index;
+                row.remove_prefix(marker + 1);
             }
-            const auto bit = 1u << ordinal;
+            const auto bit = std::uint32_t{1} << ordinal;
             if ((ordinals & bit) || count >= contacts.size()) return {"native_weapon_contact_payload"};
             if (shot.contact_ordinals & bit) return {"native_weapon_contact_operation_conflict"};
             const auto contact = parse_resident_contact_geometry(row);

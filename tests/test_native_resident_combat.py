@@ -187,7 +187,12 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(combat.parse_input(wire(PELLETS.split(";")[0])))
         report = combat.parse_input(wire(PELLETS))
         self.assertEqual(report.target, f"{SESSION}@{EPOCH}@2@{PELLETS}")
-        for malformed in (PELLETS + ";", PELLETS.replace("#2", "#7"), PELLETS.replace("#2", "#9"),
+        large_shot = PELLETS.replace("#7|", "#29|").replace("#2|", "#10|")
+        _, _, large_contacts = combat.parse_body(combat.CONTACT, large_shot, 2)
+        self.assertEqual([contact[0] for contact in large_contacts], [29, 10])
+        self.assertEqual(combat.parse_input(wire(large_shot)).body, large_shot)
+        for malformed in (PELLETS + ";", PELLETS.replace("#2", "#7"), PELLETS.replace("#2", "#32"),
+                          large_shot.replace("#10|", "#29|"),
                           PELLETS.replace("#2", "#02"), PELLETS.replace("#2", "2"),
                           PELLETS.replace("4001,0,-10", "nan,0,-10"), PELLETS.replace(";#", ";\n#")):
             with self.subTest(body=malformed):

@@ -30,7 +30,9 @@ _MAX_RECEIPTS = 64
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
-_PELLET_EFFECT = re.compile(r"pellets:[dkx]{1,9}")
+_MAX_PROJECTILES = 32
+_PELLET_ORDINAL = re.compile(r"#(?:0|[1-9][0-9]?)")
+_PELLET_EFFECT = re.compile(rf"pellets:[dkx]{{1,{_MAX_PROJECTILES}}}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
 
 
@@ -109,9 +111,11 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
     contacts = []
     for row in impacts.split(";"):
         ordinal, separator, geometry = row.partition("|")
-        if not separator or len(ordinal) != 2 or ordinal[0] != "#" or ordinal[1] not in "012345678":
+        if not separator or not _PELLET_ORDINAL.fullmatch(ordinal):
             raise ValueError("Invalid native pellet ordinal")
-        index = int(ordinal[1])
+        index = int(ordinal[1:])
+        if index >= _MAX_PROJECTILES:
+            raise ValueError("Invalid native pellet ordinal")
         if index in ordinals:
             raise ValueError("Duplicate native pellet ordinal")
         ordinals.add(index)

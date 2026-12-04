@@ -257,8 +257,9 @@ namespace
             melee_items::local_equipped_identity(pawn, held) != arguments ||
             ammo->GetPropertyValueInContainer(held) != rounds) return "stock_buckshot_fixture_waiting_held";
         int expected_births{};
-        auto* pellet = silverfish::native_guest_item::stock_resident_projectile(held, &expected_births);
-        if (expected_births != (hyperball ? 3 : 9) || !pellet ||
+        bool direct_contact{};
+        auto* pellet = silverfish::native_guest_item::stock_resident_projectile(held, expected_births, direct_contact);
+        if (expected_births != (hyperball ? 3 : 9) || !direct_contact || !pellet ||
             pellet->GetPathName() != (hyperball ? stock_hyperball_pellet : stock_buckshot_pellet))
             return "stock_buckshot_fixture_loaded_stock_round_unavailable";
         if (action == "read") return std::format("stock-buckshot-magazine\t{}\t{}\t{}", rounds, index, rounds);
