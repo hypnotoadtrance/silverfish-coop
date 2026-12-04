@@ -14,6 +14,7 @@ from tools.silverfish import direct_ip, native_anomaly_effects, native_host_save
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import status as control_status
 from tools.silverfish.embedded_engine import EmbeddedEngine, ResidentRole, assert_private_saved_tree
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.title_form_model import GuestCharacter, Selection
 from tools.silverfish.title_handoff import Claim, _isolated_stock_title
 from tools.silverfish.title_session import TitleSession
@@ -47,6 +48,7 @@ UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
 HOST_CHECKPOINT_RECOVERY = "host_checkpoint_recovery"
 PAUSE_OFFER_RECOVERY = "pause_offer_recovery"
+LOST_JOIN_REPLIES = "lost_join_replies"
 
 
 def context(work):
@@ -686,12 +688,42 @@ async def open_guest_catalogue(join_settings, port):
     return generation, catalogue
 
 
-async def play_guest(join, join_settings, seat, generation, catalogue, character, pid, *, stop_reason="guest_left"):
+async def play_guest(join, join_settings, seat, generation, catalogue, character, pid, *, stop_reason="guest_left",
+                     loss_proof=None):
     claim = Claim("join", uuid.uuid4().hex, generation, object(),
                   join_settings=(catalogue.import_id, seat.name, character))
     plan = join.resolve_claim(claim)
     join_settings.disarm_native()
-    await plan.start()
+    if loss_proof is None:
+        await plan.start()
+    else:
+        command, receipts = runtime.Bridge.command, []
+
+        async def lose_join_reply(bridge, action, *args, **options):
+            receipt = await command(bridge, action, *args, **options)
+            if action != "native-resident-guest-join":
+                return receipt
+            scope, session, visit, area, *_ = args
+            assert receipt["ack"] == {"id": options["command_id"], "result": "accepted",
+                                      "message": "client travel requested"}
+            receipts.append({"scope": scope, "session": session, "visit": visit, "map": area,
+                             "command": options["command_id"]})
+            if len(receipts) == 1:
+                raise LocalCommandReplyUnavailable("Private fixture discarded the initial join reply")
+            if len(receipts) == 2:
+                raise TimeoutError("Private fixture discarded the outbound travel reply")
+            return receipt
+
+        with patch.object(runtime.Bridge, "command", new=lose_join_reply):
+            await plan.start()
+        arrive = [runtime.read_json(loss_proof / f"a-travel-{index}.json") for index in range(3)]
+        assert len(receipts) == 3 and len({receipt["visit"] for receipt in receipts}) == 3
+        for receipt, arrival in zip(receipts, arrive, strict=True):
+            assert arrival["pid"] == pid and arrival["character"] == character
+            assert all(receipt[key] == arrival[key] for key in ("scope", "session", "visit", "map"))
+        runtime.write_json(loss_proof / "a-stock-join-receipt-recovery.json", {
+            "pid": pid, "character": character, "verified": True, "joins": receipts, "discarded_replies": 2,
+        })
     stopped = plan.read_status()
     assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (
         "stopped", stop_reason, pid, character), stopped
@@ -933,7 +965,8 @@ async def run_roles(work, mailbox, saved, seat, host, join, join_settings):
         character, name = catalogue.characters[0]
         assert name == NAME
         stage = "guest_session"
-        await play_guest(join, join_settings, seat, generation, catalogue, character, pid)
+        await play_guest(join, join_settings, seat, generation, catalogue, character, pid,
+                         loss_proof=shared if options.get(LOST_JOIN_REPLIES) is True else None)
         guest = await message(shared / "a-guest-quit.json", lambda row: row.get("pid") == pid)
         saved_guest = await message(shared / "b-guest-checkpoint.json", lambda row: row.get("pid") == b["pid"])
         assert (guest["character"], guest["revision"], guest["session"]) == (

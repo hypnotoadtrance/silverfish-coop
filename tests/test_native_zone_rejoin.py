@@ -2,14 +2,15 @@ import asyncio
 import time
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 from tools.silverfish import gameplay_snapshot
 from tools.silverfish.link import ClientLink
+from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_guest_clock import WORLD_START
 from tools.silverfish.native_zone_rejoin import EmptyZoneRetry, InitialEntryFailed, InitialEntryRetry
-from tools.silverfish.runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
+from tools.silverfish.runtime import Bridge, MENU, NATIVE_RESIDENT_GUEST_STATUS
 from tools.silverfish.service import Client, Host
 
 
@@ -455,6 +456,19 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
 
 
 class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
+    def test_native_join_distinguishes_an_unreadable_reply_from_a_refusal(self):
+        nonce, scope = "a" * 32, "b" * 32
+        action = "native-resident-guest-join"
+        fields = (nonce, action, scope)
+        header = f"native-resident-guest-reply\t1\t{nonce}\t{action}\t42\t"
+        for invalid in ("truncated", header + f"accepted\t{'c' * 32}\tclient travel requested\n"):
+            with self.assertRaises(LocalCommandReplyUnavailable):
+                Bridge._local_resident_lifecycle_reply(invalid, fields)
+        with self.assertRaisesRegex(RuntimeError, "The stock guest travel request was refused") as refused:
+            Bridge._local_resident_lifecycle_reply(
+                header + f"error\t{scope}\tThe stock guest travel request was refused\n", fields)
+        self.assertNotIsInstance(refused.exception, LocalCommandReplyUnavailable)
+
     async def test_reconnect_rejoins_an_expired_lease_even_with_a_stale_connected_frame(self):
         session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
         character = "cccccccc-cccc-cccc-cccc-cccccccccccc"
@@ -467,7 +481,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 game = {"state": "connected", "map": CITY, "mode": "client", "save_scope": scope,
                         "sequence": 10, "server_connection": True, NATIVE_RESIDENT_GUEST_STATUS: True}
 
-                async def command(action, *_):
+                async def command(action, *_, **options):
                     if action == "native-resident-guest-return":
                         game.update(state="ready", map=MENU, mode="idle", sequence=12)
                     else:
@@ -562,9 +576,59 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                     game = connected
                     await client.reconcile_game()
 
-                command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000")
+                command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000", command_id=ANY)
                 self.assertEqual(client.game_visit, visit)
                 self.assertEqual(client.last_game, connected)
+                self.assertFalse(client.needs_travel)
+
+    async def test_lost_join_reply_recovers_original_native_acknowledgement(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, CITY
+        character = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        title = {"state": "ready", "mode": "idle", "map": MENU, "save_scope": scope,
+                 "server_connection": False, "sequence": 40, NATIVE_RESIDENT_GUEST_STATUS: True}
+        for error in (TimeoutError, LocalCommandReplyUnavailable):
+            with self.subTest(error=error):
+                game = title
+                reads = 0
+
+                async def command(*args, **options):
+                    nonlocal game
+                    nonce = options.get("command_id", "d" * 32)
+                    game = dict(title, state="joining", mode="client", sequence=41,
+                                ack={"id": nonce, "result": "accepted", "message": "client travel requested"})
+                    raise error("The native game did not return the join reply")
+
+                async def wait_for(condition, *, timeout, interval=None):
+                    nonlocal game, reads
+                    reads += 1
+                    if reads == 1:
+                        self.assertFalse(condition(dict(game, save_scope="e" * 32)))
+                        self.assertFalse(condition(dict(game, ack={**game["ack"], "id": "f" * 32})))
+                    else:
+                        game = dict(game, state="connected", map=CITY, sequence=42, server_connection=True)
+                    self.assertTrue(condition(game))
+                    return game
+
+                bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True,
+                    resident_guest_native_status=True, process=SimpleNamespace(poll=lambda: None),
+                    snapshot=lambda: game, command=AsyncMock(side_effect=command),
+                    wait_for=AsyncMock(side_effect=wait_for))
+                transport = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=False,
+                                            session_end=None, reset_game_endpoint=Mock(),
+                                            request=AsyncMock(return_value={"ok": False}))
+                client = Client(SimpleNamespace(event=Mock()), transport,
+                                {"character_id": character, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
+                client.host_session, client.zone_epoch, client.expected_zone = visit
+
+                await client.open_game_link()
+
+                self.assertEqual(bridge.command.await_count, 1)
+                self.assertEqual(bridge.command.await_args.args,
+                                 ("native-resident-guest-join", scope, *visit, "31000"))
+                self.assertRegex(bridge.command.await_args.kwargs["command_id"], "^[0-9a-f]{32}$")
+                self.assertEqual(reads, 2)
+                self.assertEqual(client.game_visit, visit)
                 self.assertFalse(client.needs_travel)
 
     async def test_active_join_follows_a_new_visit_and_ignores_the_old_connection(self):

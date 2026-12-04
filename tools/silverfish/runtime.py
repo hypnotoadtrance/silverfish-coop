@@ -5042,16 +5042,17 @@ class Bridge:
         base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
+        receipt_error = LocalCommandReplyUnavailable if action == "native-resident-guest-join" else RuntimeError
         if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
-            raise RuntimeError(f"The resident {owner} receipt did not match the request")
+            raise receipt_error(f"The resident {owner} receipt did not match the request")
         if row[5] == "error":
             raise RuntimeError(row[7] or f"The game declined the resident {owner} command")
         scope = None if row[6] == "-" else row[6]
         expected_scope = None if action == f"{base}-release" else fields[2]
         guest_released = owner == "guest" and action == f"{base}-return" and scope is None
         if not (sequence := _held_input_sequence(row[4])) or (scope != expected_scope and not guest_released):
-            raise RuntimeError(f"The resident {owner} receipt did not match the current scope")
+            raise receipt_error(f"The resident {owner} receipt did not match the current scope")
         status = {"sequence": sequence, "save_scope": scope,
                   "ack": {"id": row[2], "result": row[5], "message": row[7]}}
         if action == "native-resident-guest-join":
