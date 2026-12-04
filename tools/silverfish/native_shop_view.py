@@ -9,6 +9,7 @@ import uuid
 
 from . import native_inventory
 from .content_paths import item_class_name
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
     CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
     stock_merchant, valid_stock_revision,
@@ -393,12 +394,25 @@ class ShopView:
         session, visit, _, area, pawn, _ = scope
         expected = (session, visit, area, pawn)
         private_save = client.last_game.get("save_scope")
-        if not private_save or client.stock_interaction_scope() != expected:
-            raise ValueError("The stock merchant item belongs to another visit")
-        await client.bridge.command(PROJECT_ITEM, session, visit, area, private_save, pawn,
-                                    kind, guid, item_class, str(quantity), *details, timeout=3)
-        if client.stock_interaction_scope() != expected:
-            raise ValueError("The stock merchant item belongs to another visit")
+
+        def require_current_visit():
+            if (not private_save or client.last_game.get("save_scope") != private_save
+                    or client.stock_interaction_scope() != expected):
+                raise ValueError("The stock merchant item belongs to another visit")
+
+        # The host already settled the trade. The native item operations accept the
+        # exact resulting row (or confirmed absence), so replay only the local update.
+        for attempt in range(2):
+            require_current_visit()
+            try:
+                await client.bridge.command(PROJECT_ITEM, session, visit, area, private_save, pawn,
+                                            kind, guid, item_class, str(quantity), *details, timeout=3)
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+                if attempt:
+                    raise
+            else:
+                require_current_visit()
+                return
 
     async def _settle_unload(self, client, scope, operation, event, guid, rounds):
         session, visit, sequence, area, pawn, actor = scope

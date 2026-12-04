@@ -55,6 +55,59 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
         self.assertEqual(command.await_count, 1)
 
+    async def test_committed_trade_retries_only_the_same_local_inventory_update(self):
+        session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid = "stock guest", "D" * 32
+        visit = (session, epoch, area, pawn)
+        scope = (session, epoch, 1, area, pawn, actor)
+        event = (2, 1, "buy", area, pawn, actor, guid, "20")
+        game = {"map": area, "save_scope": save, "native_resident_guest_status": True,
+                "pawns": {"local": {"name": pawn}},
+                "native_shop_view": dict(stock=True, state="buying", sequence=1, map=area, pawn=pawn, actor=actor,
+                                         guid=guid, price=20),
+                "native_shop_view_request": dict(sequence=1, map=area, pawn=pawn, actor=actor, pending_event=2)}
+        item = {"guid": guid, "class_path": BALL_AMMO, "quantity": 4, "ammo": 4}
+        report = {"native_finite_purchase": {"state": "purchased", "map": area, "actor": actor, "offers": [item],
+                                             "inventory_row": dict(item, text="(Exact=Four)")}}
+        for error in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+            with self.subTest(error=error):
+                command = AsyncMock(side_effect=[error("local update reply failed"), {"guid": guid}])
+                client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
+                                         bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID),
+                                         stock_interaction_scope=Mock(return_value=visit), control=Mock(),
+                                         gameplay_action=AsyncMock(return_value=report))
+                view = ShopView()
+                view.rendered = (scope, {guid: 20})
+                with patch.object(view, "_render", new_callable=AsyncMock) as render:
+                    await view.sync(client, True, events=[event])
+                client.gameplay_action.assert_awaited_once()
+                self.assertEqual(client.gameplay_action.await_args.args[0], "native-finite-shop-buy")
+                render.assert_awaited_once()
+                self.assertEqual(command.await_count, 2)
+                self.assertEqual(command.await_args_list[0], command.await_args_list[1])
+                self.assertEqual(command.await_args.args, (native_shop_view.PROJECT_ITEM, session, epoch, area, save,
+                                                         pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)"))
+
+    async def test_committed_trade_does_not_retry_into_a_replaced_save(self):
+        session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid = "stock guest", "D" * 32
+        visit = (session, epoch, area, pawn)
+        scope = (session, epoch, 1, area, pawn, actor)
+        game = {"save_scope": save}
+
+        async def replace_save(*args, **kwargs):
+            game["save_scope"] = "e" * 32
+            raise LocalCommandReplyUnavailable("local update reply failed")
+
+        command = AsyncMock(side_effect=replace_save)
+        client = SimpleNamespace(last_game=game, bridge=SimpleNamespace(command=command),
+                                 stock_interaction_scope=Mock(return_value=visit))
+        with self.assertRaisesRegex(ValueError, "belongs to another visit"):
+            await ShopView()._project_item(client, scope, "remove", guid, BALL_AMMO, 4, "4")
+        self.assertEqual(command.await_count, 1)
+
     async def test_partial_sale_replays_the_exact_portion_and_projects_the_original_remainder(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
