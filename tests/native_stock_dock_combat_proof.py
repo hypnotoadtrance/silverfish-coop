@@ -17,7 +17,7 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
-from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT
+from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT, FORTY_MM_THERMO
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -39,7 +39,10 @@ UNLISTED_FIREARMS = {
     "stock-pdw900": "/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C",
     "stock-338-pistol": "/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C",
 }
-RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", "grenade-launcher-buckshot",
+ALTERNATE_LAUNCHER_AMMO = {"grenade-launcher-buckshot": FORTY_MM_BUCKSHOT,
+                           "grenade-launcher-thermo": FORTY_MM_THERMO}
+SCRIPTED_BLASTS = {"grenade-launcher": "projectilefrag", "grenade-launcher-thermo": "projectilethermo"}
+RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", *ALTERNATE_LAUNCHER_AMMO,
                    *UNLISTED_FIREARMS)
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
@@ -1243,9 +1246,9 @@ async def bottle_impact(shared, fixture, identity, kind, *, host=False):
 
 
 def reload_family(family):
-    if family == "grenade-launcher-buckshot":
+    if ammo := ALTERNATE_LAUNCHER_AMMO.get(family):
         weapon = reload_family("grenade-launcher")
-        return replace(weapon, magazine=replace(weapon.magazine, ammo=FORTY_MM_BUCKSHOT))
+        return replace(weapon, magazine=replace(weapon.magazine, ammo=ammo))
     return next(weapon for weapon in FIREARMS if weapon.kind == family)
 
 
@@ -1327,22 +1330,50 @@ async def guest_reload_family(shared, fixture, client, identity, family):
         assert result["reload"] == body and result["sequence"] == int(sequence), result
         record(shared, f"a-{prefix}-applied", identity, receipt=result)
         await witness(shared, f"b-{prefix}-applied", identity)
-        if family.startswith("grenade-launcher") or family in UNLISTED_FIREARMS:
+        async def fire():
             raw = await action("fire", retry=(b"native_resident_shot_fixture_input_busy",))
             tag, sequence, before, after, births = raw.split(b"\t")
             assert tag == b"stock-dock-reload-family-fired" and (int(before), int(after), int(births)) == (
                 capacity, capacity - 1, AMMO_BY_PATH[expected["ammunition"]].projectile_count), raw
             record(shared, f"a-{prefix}-fired", identity, sequence=int(sequence), spawned=int(births))
             await witness(shared, f"b-{prefix}-fired", identity)
-            if family == "grenade-launcher":
-                detonation = await witness(shared, f"b-{prefix}-detonated", identity)
-                target = f"{identity['session']}@{identity['visit']}@{detonation['receipt']['sequence']}@{detonation['receipt']['contact']}"
-                replay = await client.gameplay_action(native_resident_combat.CONTACT,
-                    detonation["receipt"]["operation_id"], target)
-                assert replay[native_resident_combat.ContactInput.result_key] == detonation["receipt"], replay
-                projected = client.gameplay.get(native_anomaly_effects.KEY, {}).get("cues", ())
-                assert all(row[0] != detonation["cue"][0] for row in projected), projected
-                record(shared, f"a-{prefix}-detonated", identity, receipt=detonation["receipt"], replay=True)
+            return int(sequence)
+
+        if family == "grenade-launcher-buckshot" or family in UNLISTED_FIREARMS:
+            await fire()
+        if cue_kind := SCRIPTED_BLASTS.get(family):
+            impact_received, release_impact = asyncio.Event(), asyncio.Event()
+            captured = {}
+
+            async def hold_detonation(report, *args, **kwargs):
+                if report.get("action") == native_resident_combat.CONTACT and not captured:
+                    _, _, sequence, body = report["target"].split("@", 3)
+                    if body.split("|")[1:3] == [guid, "!blast"]:
+                        captured.update(body=body, sequence=int(sequence))
+                        impact_received.set()
+                        await release_impact.wait()
+                return await request(report, *args, **kwargs)
+
+            try:
+                with patch.object(client.transport, "request", hold_detonation):
+                    shot = await fire()
+                    async with asyncio.timeout(8):
+                        await impact_received.wait()
+                    observed = native_resident_combat.parse_body(native_resident_combat.CONTACT,
+                        captured["body"], captured["sequence"])
+                    assert observed[:5] == (shot, guid, "!blast", 0, cue_kind), observed
+                    record(shared, f"a-{prefix}-impact", identity, point=observed[5])
+                    await witness(shared, f"b-{prefix}-targets", identity)
+            finally:
+                release_impact.set()
+            detonation = await witness(shared, f"b-{prefix}-detonated", identity)
+            target = f"{identity['session']}@{identity['visit']}@{detonation['receipt']['sequence']}@{detonation['receipt']['contact']}"
+            replay = await client.gameplay_action(native_resident_combat.CONTACT,
+                detonation["receipt"]["operation_id"], target)
+            assert replay[native_resident_combat.ContactInput.result_key] == detonation["receipt"], replay
+            projected = client.gameplay.get(native_anomaly_effects.KEY, {}).get("cues", ())
+            assert all(row[0] != detonation["cue"][0] for row in projected), projected
+            record(shared, f"a-{prefix}-detonated", identity, receipt=detonation["receipt"], replay=True)
     finally:
         retry_restore = (b"dock_reload_family_waiting_restore",)
         assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
@@ -1361,6 +1392,16 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
 
     async def action(verb, *, retry=()):
         return await fixture_reply(fixture, 194, f"reload-family-{verb}|{family}|{guid}|{pawn}", retry=retry)
+
+    async def blast(verb, argument="", *, retry=()):
+        return await fixture_reply(fixture, 194, verb + ("|" + argument if argument else ""), retry=retry)
+
+    async def read_blast_targets():
+        row = await blast("blast-result")
+        tag, health, alive, cause, speed, displacement = row.split(b"\t")
+        assert tag == b"stock-dock-blast-result", row
+        return {"health": float(health), "alive": int(alive), "credited": int(cause),
+                "speed": float(speed), "displacement": float(displacement)}
 
     expected = reload_family_seed(await action("seed"), family)
     record(shared, f"b-{prefix}-seed", identity, guid=guid, source=expected)
@@ -1396,7 +1437,18 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
             shot = await wait_for(settled_shot, f"{family} stock shot receipt", timeout=8)
             assert await rounds() == (loaded - 1, predicted["reserve"])
             record(shared, f"b-{prefix}-fired", identity, receipt=shot, spawned=fired["spawned"])
-            if family == "grenade-launcher":
+            if cue_kind := SCRIPTED_BLASTS.get(family):
+                impact = await witness(shared, f"a-{prefix}-impact", identity)
+                point = ",".join(f"{axis:.4f}" for axis in impact["point"])
+                assert await blast("blast-stage", f"{point}|{pawn}") == b"stock-dock-blast-staged"
+                ready = await blast("blast-ready", retry=(b"dock_blast_fixture_waiting_prop_rest",))
+                tag, health = ready.split(b"\t")
+                assert tag == b"stock-dock-blast-ready", ready
+                before_health = float(health)
+                ready_targets = await read_blast_targets()
+                assert ready_targets["health"] == before_health and ready_targets["alive"], ready_targets
+                record(shared, f"b-{prefix}-targets", identity, before=ready_targets)
+
                 def settled_detonation():
                     visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
                     if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
@@ -1404,7 +1456,7 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                     for _, reply in replies.values():
                         impact = reply.get(native_resident_combat.ContactInput.result_key, {})
                         if (impact.get("effect") == "detonated"
-                                and impact.get("contact", "").startswith(f"{fired['sequence']}|{guid}|!blast|0|projectilefrag|")):
+                                and impact.get("contact", "").startswith(f"{fired['sequence']}|{guid}|!blast|0|{cue_kind}|")):
                             return impact
                     return None
 
@@ -1419,11 +1471,21 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                                  and math.dist(row[2], payload[5]) < .005), None)
 
                 cue = await wait_for(stock_cue, "host stock HE impact cue", timeout=4)
-                record(shared, f"b-{prefix}-detonated", identity, receipt=receipt, cue=cue)
+                after_targets = await read_blast_targets()
+                assert after_targets["health"] < before_health and after_targets["credited"], (ready_targets, after_targets)
+                assert after_targets["speed"] >= 10 or after_targets["displacement"] >= 10, after_targets
+                record(shared, f"b-{prefix}-detonated", identity, receipt=receipt, cue=cue,
+                       before=ready_targets, after=after_targets)
+                await witness(shared, f"a-{prefix}-detonated", identity)
+                replayed = await read_blast_targets()
+                assert replayed["health"] == after_targets["health"], (after_targets, replayed)
+                record(shared, f"b-{prefix}-replayed", identity, targets=replayed)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))
         raise
     finally:
+        if family in SCRIPTED_BLASTS:
+            assert await blast("blast-clear") == b"stock-dock-blast-cleared"
         # The guest restores the held slot even when the blast check fails.
         # Wait for that before clearing the host's detached fixture rows.
         await witness(shared, f"a-{prefix}-restored", identity, timeout=18)

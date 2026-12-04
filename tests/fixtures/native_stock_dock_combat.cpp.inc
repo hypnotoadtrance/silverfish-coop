@@ -411,10 +411,11 @@ namespace
     std::string dock_reload_family(U::AActor* pawn, std::string_view verb, std::string_view kind, std::string_view guid)
     {
         namespace profiles = silverfish::guest_weapon_profiles;
-        const bool buckshot = kind == "grenade-launcher-buckshot";
+        const profiles::StockAmmo* alternate = kind == "grenade-launcher-buckshot" ? &profiles::forty_mm_buckshot :
+            kind == "grenade-launcher-thermo" ? &profiles::forty_mm_thermo : nullptr;
         const auto* unlisted = kind == "stock-pdw900" ? STR("/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C") :
             kind == "stock-338-pistol" ? STR("/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C") : nullptr;
-        if (buckshot) kind = "grenade-launcher";
+        if (alternate) kind = "grenade-launcher";
         if (kind != "anti-materiel-rifle" && kind != "break-action-50" && kind != "mp28" &&
             kind != "grenade-launcher" && !unlisted)
             return "dock_reload_family_unknown_weapon";
@@ -423,7 +424,7 @@ namespace
         if ((!unlisted && (family == profiles::firearms.end() || !family->ammo)) || !identity || !live(pawn))
             return "dock_reload_family_scope";
         const auto* path = unlisted ? unlisted : family->path;
-        const auto* ammunition = unlisted ? nullptr : buckshot ? &profiles::forty_mm_buckshot : family->ammo;
+        const auto* ammunition = unlisted ? nullptr : alternate ? alternate : family->ammo;
         int capacity = unlisted ? 0 : family->capacity;
         if (unlisted)
         {
@@ -496,7 +497,7 @@ namespace
             const int spare = std::max(authored_spare, capacity - initial + 1);
             auto* ammo_type = U::Cast<U::UClass>(items.type(reserve.get()));
             auto* ammo_defaults = ammo_type ? ammo_type->GetClassDefaultObject().Get() : nullptr;
-            if (buckshot)
+            if (alternate)
             {
                 struct WeaponPayload { U::UScriptStruct* type; void* data; };
                 WeaponPayload payload{};
@@ -912,6 +913,117 @@ namespace
         return std::format("stock-dock-bottle-state\t{}\t{}\t{}\t{}", intact, dock_bottle.audio, dock_bottle.particles, pools);
     }
 
+    struct DockBlastWitness
+    {
+        U::FWeakObjectPtr world, shooter, worker, toolbox;
+        FixtureVector rest{};
+    };
+
+    DockBlastWitness dock_blast;
+
+    std::string dock_blast_fixture(const Seat& seat, U::UWorld* world, U::AActor* local, std::string_view verb,
+        std::string_view argument)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        auto& witness = dock_blast;
+        if (witness.world.Get() != world)
+        {
+            witness = {};
+            witness.world = world;
+        }
+        if (verb == "blast-clear")
+        {
+            for (const auto& weak : {witness.worker, witness.toolbox})
+                if (auto* actor = U::Cast<U::AActor>(weak.Get()); stock_actor(actor, world, 3)) actor->K2_DestroyActor();
+            witness = {world};
+            return "stock-dock-blast-cleared";
+        }
+        if (verb == "blast-stage")
+        {
+            const auto separator = argument.find('|');
+            if (separator == argument.npos || witness.worker.Get() || witness.toolbox.Get())
+                return "dock_blast_fixture_invalid_stage";
+            const auto impact = melee_player_point(argument.substr(0, separator));
+            auto* guest = dock_combat_peer(seat, argument.substr(separator + 1));
+            auto* source = find<U::AActor>(dock_combat_worker);
+            const std::wstring_view toolbox_path{melee_fixture_prop};
+            const std::wstring toolbox_asset{toolbox_path.substr(0, toolbox_path.size() - 2)};
+            auto* toolbox_type = load_fixture_item_class(melee_fixture_prop, toolbox_asset.c_str());
+            CrateFixtureFloor floor;
+            if (!impact || !stock_actor(guest, world, 3) || !source || source->GetWorld() != world ||
+                !toolbox_type || !floor.qualified()) return "dock_blast_fixture_stage_unavailable";
+            const auto& point = *impact;
+
+            constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
+                std::array{0., 1.}, std::array{0., -1.}};
+            for (const auto& direction : directions)
+            {
+                const auto wx = point[0] + 190 * direction[0], wy = point[1] + 190 * direction[1];
+                const auto px = point[0] - 130 * direction[0], py = point[1] - 130 * direction[1];
+                const auto worker_ground = floor.ground(local, guest, nullptr, wx, wy, point[2] + 140, point[2] - 180);
+                const auto prop_ground = floor.ground(local, guest, nullptr, px, py, point[2] + 100, point[2] - 120);
+                if (!worker_ground || !prop_ground || std::abs(*worker_ground - point[2]) > 50 ||
+                    std::abs(*prop_ground - point[2]) > 50) continue;
+
+                const auto transient = [](U::AActor* actor) { actor->SetFlags(U::RF_Transient); return true; };
+                auto* worker = stock_weather_spawn(world, local, source->GetClassPrivate(),
+                    U::FVector{wx, wy, *worker_ground + 95}, 3, transient);
+                if (!worker) continue;
+                auto* movement = object_field(worker, STR("CharacterMovement"));
+                if (!reflection::invoke_empty(movement, STR("/Script/Engine.CharacterMovementComponent:DisableMovement")))
+                {
+                    worker->K2_DestroyActor();
+                    return "dock_blast_fixture_npc_movement_unavailable";
+                }
+                auto* prop = stock_weather_spawn(world, local, toolbox_type,
+                    U::FVector{px, py, *prop_ground + 35}, 3, transient);
+                if (!prop)
+                {
+                    worker->K2_DestroyActor();
+                    continue;
+                }
+                auto* mesh = object_field(prop, STR("PropMesh"));
+                reflection::Call simulate{mesh, STR("/Script/Engine.PrimitiveComponent:SetSimulatePhysics"), 1, 1};
+                if (!exact(mesh, STR("/Script/Engine.StaticMeshComponent")) || mesh->GetOuterPrivate() != prop ||
+                    !simulate.set_bool(STR("bSimulate"), 0, true))
+                {
+                    prop->K2_DestroyActor();
+                    worker->K2_DestroyActor();
+                    return "dock_blast_fixture_prop_physics_unavailable";
+                }
+                simulate.invoke(mesh);
+                witness = {world, guest, worker, prop};
+                return "stock-dock-blast-staged";
+            }
+            return "dock_blast_fixture_no_floor_near_impact";
+        }
+
+        auto* worker = U::Cast<U::AActor>(witness.worker.Get());
+        auto* prop = U::Cast<U::AActor>(witness.toolbox.Get());
+        auto* health = field<U::FDoubleProperty>(worker, STR("Health"));
+        if (!stock_actor(worker, world, 3) || !stock_actor(prop, world, 3) || !health ||
+            !stock_actor(U::Cast<U::AActor>(witness.shooter.Get()), world, 3)) return "dock_blast_fixture_no_targets";
+        auto* mesh = object_field(prop, STR("PropMesh"));
+        const auto position = zone_fixture_vector(mesh, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        const auto velocity = stock_melee_velocity(mesh);
+        if (!position || !velocity) return "dock_blast_fixture_no_prop_sample";
+        const auto speed = std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]);
+        const auto value = health->GetPropertyValueInContainer(worker);
+        if (verb == "blast-ready")
+        {
+            if (speed > 3) return "dock_blast_fixture_waiting_prop_rest";
+            if (!std::isfinite(value) || value <= 0 || !bool_field(worker, STR("Alive"), true))
+                return "dock_blast_fixture_npc_not_healthy";
+            witness.rest = *position;
+            return std::format("stock-dock-blast-ready\t{:.5f}", value);
+        }
+        if (verb != "blast-result") return "dock_blast_fixture_invalid_command";
+        const auto displacement = std::hypot((*position)[0] - witness.rest[0], (*position)[1] - witness.rest[1]);
+        const bool attributed = object_field(worker, STR("LastDamagedMe")) == witness.shooter.Get();
+        return std::format("stock-dock-blast-result\t{:.5f}\t{}\t{}\t{:.5f}\t{:.5f}",
+            value, bool_field(worker, STR("Alive"), true) ? 1 : 0, attributed ? 1 : 0, speed, displacement);
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -928,6 +1040,8 @@ namespace
         const auto divider = request_text.find('|');
         const auto verb = request_text.substr(0, divider);
         const auto argument = divider == request_text.npos ? std::string_view{} : request_text.substr(divider + 1);
+        if (request.action == 194 && host && verb.starts_with("blast-"))
+            return dock_blast_fixture(seat, world, pawn, verb, argument);
         if (request.action == 194 && verb.starts_with("reload-family-") && stock_reload_fixture_enabled())
         {
             const auto separator = argument.find('|');

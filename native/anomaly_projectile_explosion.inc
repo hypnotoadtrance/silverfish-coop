@@ -192,6 +192,16 @@
     std::string_view apply_projectile_explosion(U::UWorld* world, U::AActor* shooter, const ProjectileExplosion& payload)
     {
         const auto& cue = payload.cue;
+        const U::FWeakObjectPtr current_world{world}, current_shooter{shooter};
+        const U::FWeakObjectPtr particle_ref{mounted_projectile_media(cue.media->particle, drum_particle_type)};
+        const U::FWeakObjectPtr sound_ref{mounted_projectile_media(cue.media->sound, cue.media->sound_class)};
+        auto* attenuation = mounted_projectile_media(cue.media->falloff, STR("/Script/Engine.SoundAttenuation"));
+        // Loading authored assets can run engine callbacks. Recheck the visit
+        // before retaining any gameplay pointers or spawning into that world.
+        if (current_world.Get() != world || current_shooter.Get() != shooter ||
+            !reflected::live_actor(shooter, world) || !resident_listen_world(world))
+            return "native_weapon_contact_explosion_shooter";
+
         auto* type = reflected::find<U::UClass>(explosion_class);
         ProjectileExplosionFields fields;
         auto* instigator = reflected::field<U::FObjectProperty>(type, STR("Instigator"));
@@ -203,14 +213,11 @@
             !ignored_actor || ignored_actor->GetPropertyClass().Get() != actor_type || !fields.bind(type))
             return "native_weapon_contact_explosion_schema";
 
-        auto* particle = mounted_projectile_media(cue.media->particle, drum_particle_type);
-        auto* sound = mounted_projectile_media(cue.media->sound, cue.media->sound_class);
-        auto* attenuation = mounted_projectile_media(cue.media->falloff, STR("/Script/Engine.SoundAttenuation"));
+        auto* particle = particle_ref.Get();
+        auto* sound = sound_ref.Get();
         if (!particle || !sound || !attenuation || !particle->IsA(fields.particle->GetPropertyClass().Get()) ||
             !sound->IsA(fields.sound->GetPropertyClass().Get()) || !attenuation->IsA(fields.attenuation->GetPropertyClass().Get()))
             return "native_weapon_contact_explosion_media";
-        if (!reflected::live_actor(shooter, world) || !resident_listen_world(world))
-            return "native_weapon_contact_explosion_shooter";
 
         auto* statics = reflected::find(STR("/Script/Engine.Default__GameplayStatics"));
         reflected::Call spawn{statics, STR("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass"), 7, 0x90, true};
