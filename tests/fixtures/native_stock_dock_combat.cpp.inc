@@ -1130,6 +1130,19 @@ namespace
             if (!live(mount) || !live(cloud)) return "stock-dock-gas-retired";
             return bool_field(cloud, STR("GasActive"), true) ? "stock-dock-gas-active" : "stock-dock-gas-inactive";
         }
+        if (!flare && host && verb == "payload-gas-anchor")
+        {
+            auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);
+            if (!child || adopted != child) return "dock_payload_fixture_wrong_adoption";
+            auto* mesh = object_field(child, STR("PropMesh"));
+            silverfish::weather_reflection::Call simulate{mesh,
+                STR("/Script/Engine.PrimitiveComponent:SetSimulatePhysics"), 1, 1};
+            if (!live(mesh) || mesh->GetOuterPrivate() != child || !simulate.set_bool(STR("bSimulate"), 0, false))
+                return "dock_payload_fixture_anchor_unavailable";
+            simulate.invoke(mesh);
+            const auto point = child->K2_GetActorLocation();
+            return std::format("stock-dock-gas-anchor\t{:.4f},{:.4f},{:.4f}", point.X(), point.Y(), point.Z());
+        }
         if (!flare && host && verb == "payload-expose")
         {
             auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);

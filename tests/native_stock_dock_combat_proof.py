@@ -48,8 +48,8 @@ ALTERNATE_LAUNCHER_AMMO = {"grenade-launcher-buckshot": FORTY_MM_BUCKSHOT,
 SCRIPTED_BLASTS = {"grenade-launcher": "projectilefrag", "grenade-launcher-thermo": "projectilethermo",
                    "grenade-launcher-flare": "projectileflare"}
 PERSISTENT_PAYLOADS = {"grenade-launcher-flare": "flare", "grenade-launcher-gas": "gas"}
-RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", *ALTERNATE_LAUNCHER_AMMO,
-                   *UNLISTED_FIREARMS)
+RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", *UNLISTED_FIREARMS,
+                   *ALTERNATE_LAUNCHER_AMMO)
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
 EXIT_WALL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_EXIT_WALL_PROOF"
 DEBRIS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_DEBRIS_PROOF"
@@ -1440,7 +1440,7 @@ async def wait_gas_phase(fixture, phase, timeout):
     assert actual == expected, actual
 
 
-async def check_gas_damage(fixture, engine, worker, receipt, reference, pawn):
+async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, reference, pawn):
     scope = worker.last_game["save_scope"]
 
     async def rule(enabled):
@@ -1454,11 +1454,16 @@ async def check_gas_damage(fixture, engine, worker, receipt, reference, pawn):
         assert tag == b"stock-dock-gas-vitals", row
         return float(health), float(regen), hits
 
-    point = native_resident_combat.parse_body(native_resident_combat.CONTACT, receipt["contact"], receipt["sequence"])[6]
-    stage = await fixture_reply(fixture, 194, "blast-stage-close|" + ",".join(map(str, point)) + "|" + pawn)
+    anchor = await fixture_reply(fixture, 194, f"payload-gas-anchor|gas|{reference}")
+    tag, point = anchor.decode("ascii").split("\t")
+    assert tag == "stock-dock-gas-anchor", anchor
+    stage = await fixture_reply(fixture, 194, f"blast-stage-close|{point}|{pawn}")
     assert stage == b"stock-dock-blast-staged", stage
     exposed = False
     try:
+        initial = await fixture_reply(fixture, 194, "blast-result")
+        tag, npc_before, _, _, _, _ = initial.split(b"\t")
+        assert tag == b"stock-dock-blast-result" and float(npc_before) > 0, initial
         await rule(False)
         exposure = await fixture_reply(fixture, 194, f"payload-expose|gas|{reference}")
         exposed = exposure == b"stock-dock-gas-exposed"
@@ -1476,11 +1481,21 @@ async def check_gas_damage(fixture, engine, worker, receipt, reference, pawn):
                 if damaged_player[0] < protected[0] and source in damaged_player[2]:
                     break
                 await asyncio.sleep(.15)
-        worker_outcome = await fixture_reply(fixture, 194, "blast-result")
-        tag, health, alive, credit, _, _ = worker_outcome.split(b"\t")
-        assert tag == b"stock-dock-blast-result" and credit == b"1", worker_outcome
-        return {"before": before[:2], "protected": protected[:2], "damaged": damaged_player[:2],
-                "npc_health": float(health), "npc_alive": alive == b"1", "npc_credit": True}
+        record(shared, f"b-{prefix}-cloud-player-damage", identity,
+               before=before[:2], protected=protected[:2], damaged=damaged_player[:2],
+               hits=damaged_player[2].decode("utf-8"))
+        restored = await fixture_reply(fixture, 194, "payload-restore|gas")
+        assert restored == b"stock-dock-gas-restored", restored
+        exposed = False
+        async with asyncio.timeout(8):
+            while True:
+                worker_outcome = await fixture_reply(fixture, 194, "blast-result")
+                tag, health, alive, credit, _, _ = worker_outcome.split(b"\t")
+                assert tag == b"stock-dock-blast-result", worker_outcome
+                if credit == b"1" and float(health) < float(npc_before):
+                    return {"npc_before": float(npc_before), "npc_health": float(health),
+                            "npc_alive": alive == b"1", "npc_credit": True}
+                await asyncio.sleep(.2)
     finally:
         try:
             if exposed:
@@ -1619,12 +1634,20 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                     assert handoff["reference"] == reference and handoff["replay"], handoff
                     if kind == "gas":
                         await wait_gas_phase(fixture, b"active", 12)
-                        outcome = await check_gas_damage(fixture, engine, worker, receipt, reference, pawn)
-                        record(shared, f"b-{prefix}-cloud-damage", identity, **outcome)
+                        damage_error = None
+                        try:
+                            outcome = await check_gas_damage(shared, fixture, engine, worker, identity, prefix,
+                                                             reference, pawn)
+                            record(shared, f"b-{prefix}-cloud-damage", identity, **outcome)
+                        except (AssertionError, TimeoutError, ValueError) as error:
+                            damage_error = error
+                            record(shared, f"b-{prefix}-cloud-damage-failure", identity, error=repr(error))
                         await wait_gas_phase(fixture, b"inactive", 104)
                         await wait_gas_phase(fixture, b"retired", 20)
                         await witness(shared, f"a-{prefix}-cloud-retired", identity, timeout=10)
                         record(shared, f"b-{prefix}-cloud-retired", identity, reference=reference)
+                        if damage_error:
+                            raise damage_error
                 finally:
                     cleared = await fixture_reply(fixture, 194, f"payload-clear-adopted|{kind}|{reference}")
                     assert cleared == b"stock-dock-payload-cleared", cleared
