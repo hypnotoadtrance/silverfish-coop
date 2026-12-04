@@ -2527,6 +2527,20 @@ async def prove_guest_ammo_kit(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-ammo-kit-applied.json", {**identity, "kit": kit, "ball": ball, "outcome": outcome})
 
 
+def assert_same_package_inventory(before, after):
+    # A bootstrap capture also includes character vitals and the current game
+    # clock. Compare the exact stored items, slot layout, stash, and XP rows.
+    inventory = (b"inventory-layout\t", b"item\t", b"stash-layout\t", b"stash\t", b"stash-item\t", b"quest-xp\t")
+    expected = tuple(row for row in before.splitlines() if row.startswith(inventory))
+    current = tuple(row for row in after.splitlines() if row.startswith(inventory))
+    assert expected and expected[0].startswith(b"inventory-layout\t") and current == expected, (
+        "A package retry or refusal changed the exact inventory layout, items, stash, or XP")
+    before_clock, = (int(row.split(b"\t", 3)[2]) for row in before.splitlines() if row.startswith(b"timed-effects\t2\t"))
+    after_clock, = (int(row.split(b"\t", 3)[2]) for row in after.splitlines() if row.startswith(b"timed-effects\t2\t"))
+    assert after_clock >= before_clock, "The host world clock moved backwards during a package check"
+    return after_clock > before_clock
+
+
 async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character, pawn, checkpoint):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
@@ -2571,11 +2585,13 @@ async def prove_host_ammo_kit(shared, fixture, engine, host, identity, character
     member, = (member for member in host.members.members if member.character_id == character)
     replay = await host.guest_personal_consumables.apply(
         host, engine.bridge, member.guest_id, character, operation, target)
-    assert replay == proof and await read(*scope) == received
+    assert replay == proof
+    clock_advanced = assert_same_package_inventory(received, await read(*scope))
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     runtime.write_json(shared / "b-stock-ammo-kit-proof.json", {
         **guest, "verified": True, "checkpoint_unchanged": True, "ball_before": ball_before, "ball_after": ball_before + 54,
         "new_ap_guid": ap[3].decode("ascii"), "new_ap_rounds": 48, "replay_unchanged": True,
+        "clock_advanced_during_replay": clock_advanced,
     })
 
 
@@ -2637,7 +2653,7 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     missing = await engine.bridge.command(native_sealed_package.RECOVER, save, identity["map"], pawn, character,
         uuid.uuid4().hex, guid, "1", "0", timeout=4, update_status=False)
     assert missing["status"] == "guest_missing_contact_package_refused_receipt_unavailable", missing
-    assert await read(*scope) == before
+    assert_same_package_inventory(before, await read(*scope))
     xp = {seat: state.get("quest_xp", 0) for seat, state in host.party["players"].items()}
     original = engine.bridge.command
     applied, recovered, requests = [], [], []
@@ -2676,9 +2692,9 @@ async def prove_sealed_package_receipt(shared, engine, host, identity, member, c
     replay = await host.resident_sealed_packages.guest(host, engine.bridge, member.guest_id, character, operation, target)
     assert replay[native_sealed_package.RESULT]["awards"] == applied[0]["awards"]
     assert all(host.party["players"][seat]["quest_xp"] == old + 1 for seat, old in xp.items())
-    assert await read(*scope) == payload
+    clock_advanced = assert_same_package_inventory(payload, await read(*scope))
     return {"debit": guid, "operation_id": operation, "replay_unchanged": True, "read_only_recovery": True,
-            "awards": applied[0]["awards"]}
+            "awards": applied[0]["awards"], "clock_advanced_during_replay": clock_advanced}
 
 
 async def prove_host_packages(shared, fixture, engine, host, identity, character, pawn, checkpoint):
@@ -2701,7 +2717,7 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
             refused = await engine.bridge.command(native_resident_consumable.ACTION, pawn, character,
                 f"mail|{guid}|{item_class}|0|-", f"op:{uuid.uuid4().hex}", timeout=4, update_status=False)
             assert refused["status"] == "native_personal_consumable_guest_mail_package_refused_exact_bag", refused
-            assert await read(*scope) == original
+            assert_same_package_inventory(original, await read(*scope))
         runtime.write_json(shared / f"b-stock-package-{seed_action}.json", {**identity, "guid": guid})
         guest = await message(shared / f"a-stock-package-{seed_action}.json",
                               lambda row: quick_slot_match(identity, row), timeout=28)
@@ -2729,7 +2745,7 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
         target = f"{identity['session']}@{identity['visit']}@{sequence}@{report}"
         assert await host.guest_personal_consumables.apply(
             host, engine.bridge, member.guest_id, character, operation, target) == proof
-        assert await read(*scope) == payload
+        clock_advanced = assert_same_package_inventory(payload, await read(*scope))
         current_revision = checkpoint(engine)["revision"]
         assert current_revision == revision, (item_class, "checkpoint revision", revision, current_revision)
         current = package_save_fingerprint(engine)
@@ -2737,7 +2753,7 @@ async def prove_host_packages(shared, fixture, engine, host, identity, character
                          if before.get(path) != current.get(path))
         assert not changed, (item_class, "changed save or campaign files", changed)
         evidence[item_class] = {"debit": guid, "operation_id": operation, "replay_unchanged": True,
-                                "merged_stacks": len(merged)}
+                                "merged_stacks": len(merged), "clock_advanced_during_replay": clock_advanced}
         if seed_action == 137:
             evidence[item_class]["mail_action_refused"] = True
     runtime.write_json(shared / "b-stock-packages-proof.json", {**identity, "verified": True, "packages": evidence})
