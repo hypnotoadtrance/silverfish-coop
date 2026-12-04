@@ -1538,8 +1538,10 @@ namespace
         auto* terminal = find<U::UObject>(terminal_path);
         auto* box = object_field(terminal, STR("Box"));
         auto* saved = field<U::FTextProperty>(terminal, STR("SavedText"));
+        const int text_size = U::FText::StaticSize();
         if (!exact(terminal, terminal_type) || terminal->GetWorld() != world || !exact(box, stock_box_type) ||
-            box->GetOuterPrivate() != terminal || !saved) return "stock_lab_terminal_fixture_actor_unavailable";
+            box->GetOuterPrivate() != terminal || !saved || text_size <= 0 || text_size > U::FText::MaxStorageSize ||
+            saved->GetSize() != text_size) return "stock_lab_terminal_fixture_actor_unavailable";
 
         const auto stock_script = [](U::UObject* receiver, const U::TCHAR* name, int parameters, int bytes) {
             auto* function = receiver->GetClassPrivate()->GetFunctionByNameInChain(U::FName{name, U::FNAME_Find});
@@ -1569,24 +1571,32 @@ namespace
         if (!commit || commit->GetOuterPrivate() != widget->GetClassPrivate() || commit->GetNumParms() != 2 ||
             commit->GetReturnProperty() || commit->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             commit->GetParmsSize() > max_commit_size || !text || text->GetOffset_Internal() != 0 ||
-            text->GetSize() != U::FText::StaticSize() || !text->HasAnyPropertyFlags(U::CPF_Parm) ||
+            text->GetSize() != text_size || !text->HasAnyPropertyFlags(U::CPF_Parm) ||
             !method || !method->HasAnyPropertyFlags(U::CPF_Parm) || method->GetSize() != 1 ||
             method->GetOffset_Internal() < text->GetSize() || method->GetOffset_Internal() >= commit->GetParmsSize())
             return "stock_lab_terminal_fixture_commit_schema";
 
+        const auto saved_text = [&] {
+            alignas(std::max_align_t) std::array<std::byte, U::FText::MaxStorageSize> copy{};
+            saved->InitializeValue(copy.data());
+            saved->CopyCompleteValue(copy.data(), saved->ContainerPtrToValuePtr<void>(terminal));
+            return U::FText::StealFromBuffer(copy.data()).ToFString();
+        };
         const U::FWeakObjectPtr retained{terminal};
-        const auto before = saved->GetPropertyValueInContainer(terminal).ToFString().Len();
+        const auto before = saved_text().Len();
         const U::FText command{STR("DOOR-CTRL")};
         if (!command.GetTextData()) return "stock_lab_terminal_fixture_command_unavailable";
+        alignas(std::max_align_t) std::array<std::byte, U::FText::MaxStorageSize> borrowed{};
+        command.CopyBorrowedTo(borrowed.data());
         alignas(std::max_align_t) std::array<std::byte, max_commit_size> parameters{};
         text->InitializeValue(parameters.data());
-        text->CopyCompleteValue(parameters.data(), &command);
-        *method->ContainerPtrToValuePtr<std::uint8_t>(parameters.data()) = 1; // OnEnter
+        text->CopyCompleteValue(parameters.data(), borrowed.data());
+        *static_cast<std::uint8_t*>(method->ContainerPtrToValuePtr<void>(parameters.data())) = 1; // OnEnter
         widget->ProcessEvent(commit, parameters.data());
         text->DestroyValue(parameters.data());
         if (retained.Get() != terminal || !live(widget) || widget->GetWorld() != world)
             return "stock_lab_terminal_fixture_commit_changed_scope";
-        const auto after = saved->GetPropertyValueInContainer(terminal).ToFString();
+        const auto after = saved_text();
         if (after.Len() <= before || RC::StringViewType{*after}.substr(before).find(STR("DOOR-CTRL")) == RC::StringViewType::npos)
             return "stock_lab_terminal_fixture_command_unacknowledged";
         if (auto* close = stock_script(widget, STR("RemoveSelf"), 0, 0)) widget->ProcessEvent(close, nullptr);
