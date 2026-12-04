@@ -451,6 +451,37 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         host.queue_guest_save.assert_called_once()
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_guest_checkpoint_waits_for_a_stock_consumable_callback(self):
+        relay = layout.GuestPersonalActions()
+        observed = asyncio.Event()
+        completed = asyncio.Event()
+        record = consumable.ConsumableInput(SCOPE, 1, MEAL)
+        queued = deque([record])
+
+        def snapshot():
+            observed.set()
+            return {"native_resident_consumable_waiting": not completed.is_set()}
+
+        def read_inputs(**_):
+            return [queued.popleft()] if completed.is_set() and queued else []
+
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": SAVE},
+            stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN), invite={"character_id": OWNER}, control=Mock(),
+            bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE, snapshot=snapshot,
+                                   resident_personal_inputs=read_inputs, wake_guest_update=Mock()),
+            gameplay_action=AsyncMock(return_value=meal_receipt(record)),
+        )
+        flush = asyncio.create_task(relay.flush(client))
+        await observed.wait()
+        self.assertFalse(flush.done())
+        client.gameplay_action.assert_not_awaited()
+        completed.set()
+        await flush
+        client.gameplay_action.assert_awaited_once_with(record.action, record.operation(NAMESPACE), record.target)
+        self.assertEqual(relay.last_vitals_use, record.sequence)
+        self.assertFalse(relay.pending)
+
     async def test_guest_retries_a_stale_snapshot_in_order_and_flushes_before_leave(self):
         relay = layout.GuestPersonalActions()
         edits = [layout.LayoutInput(SCOPE, 11, DELTA), consumable.ConsumableInput(SCOPE, 1, MEAL),
@@ -469,7 +500,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(
             last_game={"native_resident_guest_status": True, "save_scope": SAVE},
             stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN), invite={"character_id": OWNER}, control=Mock(),
-            bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE,
+            bridge=SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE, snapshot=lambda: {},
                                    resident_personal_inputs=Mock(side_effect=lambda **_: queued.popleft() if queued else []),
                                    wake_guest_update=Mock()),
             gameplay_action=AsyncMock(side_effect=deliver),
@@ -505,6 +536,7 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge = SimpleNamespace(
             input_ready=lambda: bool(native_fifo),
             read_input=lambda limit: [native_fifo.popleft() for _ in range(min(limit, len(native_fifo)))],
+            read_status=lambda: None,
         )
         shot = combat.ShotInput(SCOPE, 1, f"{FIRST}|8|7")
         contact = combat.ContactInput(SCOPE, 2, f"1|{FIRST}|npc:1|1,2,3|4000,0,-10")

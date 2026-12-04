@@ -2299,6 +2299,8 @@ class Bridge:
                 elif fields[0] == "session" and len(fields) == 6:
                     data.update({"mode": fields[1], "state": fields[2], "map": fields[3],
                                  "remote_clients": int(fields[4]), "server_connection": fields[5] == "1"})
+                elif fields == ["native-resident-consumable-waiting", "1"] and data.get("state") == "connected":
+                    data["native_resident_consumable_waiting"] = True
                 elif fields[0] == "native-inventory-grant-ready" and len(fields) == 2 and data.get("state") == "connected":
                     data[native_inventory_grant.READY] = native_inventory_grant.parse_ready(fields)
                 elif fields == ["native-guest-ui-memory", "1"] and data.get("state") in ("hosting", "connected"):

@@ -8686,6 +8686,7 @@ class Client:
         visit = self.stock_interaction_scope() if active and not self.suspended else None
         offer = self.departure_offer
         if (not offer or not visit or offer[0] != visit[1] or not self.transport.game_access
+                or self.last_game.get("native_resident_consumable_waiting") is True
                 or self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending()
                 or self.cooked_meals.pending or self.stock_inventory_job is not None
                 or self.shop_view and self.shop_view.mutation_pending(self, visit)

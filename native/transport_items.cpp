@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -3659,6 +3660,13 @@ namespace
         return copy;
     }
 
+    struct ResidentUseContinuation
+    {
+        Unreal::FWeakObjectPtr actor, callback;
+        int entry{};
+        Clock::time_point expires;
+    };
+
     struct ResidentUseAttempt
     {
         StockCall call{};
@@ -3675,16 +3683,40 @@ namespace
         ResidentUseValue initial_flags;
         ResidentUseValue initial_timed_effects;
         Unreal::FWeakObjectPtr packet_actor;
+        std::vector<ResidentUseContinuation> continuations;
         int packet_raw_count{};
         bool packet{};
         bool mail{};
         bool applied{};
     };
 
+    struct ResidentUseEffects
+    {
+        std::array<double, 4> vitals{};
+        std::array<int, 3> flags{};
+        std::map<std::string, std::string> timed;
+    };
+
+    struct DelayedResidentUse
+    {
+        ResidentUseAttempt used;
+        ResidentUseEffects effects;
+    };
+
     struct ResidentUseRecord
     {
         std::uint64_t sequence;
         std::string body;
+        std::optional<DelayedResidentUse> delayed{};
+    };
+
+    struct ResidentUseCallback
+    {
+        std::uint64_t sequence;
+        Unreal::FWeakObjectPtr actor, function;
+        StockCall call;
+        const Unreal::FFrame* frame{};
+        int depth{};
     };
 
     struct ResidentUseDrag
@@ -3724,6 +3756,7 @@ namespace
         std::deque<ResidentPacketUse> packets;
         std::optional<ResidentPacketGrant> packet_grant;
         std::deque<ResidentUseRecord> pending;
+        std::optional<ResidentUseCallback> use_callback;
         std::uint64_t latest_vitals_use{};
     };
 
@@ -3732,6 +3765,12 @@ namespace
     thread_local std::uint64_t resident_use_sequence{};
     std::array<Hook::GlobalCallbackId, 3> resident_use_posts{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
     bool resident_use_hooks_ready{};
+    struct ResidentDelayHook
+    {
+        Unreal::FWeakObjectPtr function;
+        Unreal::CallbackId id{Unreal::InvalidCallbackId};
+    };
+    std::array<ResidentDelayHook, 2> resident_delay_hooks;
 
     bool current_resident_use()
     {
@@ -4095,10 +4134,212 @@ namespace
             object_field(context, STR("Player_Ref")) == pawn;
     }
 
+    ResidentUseAttempt* active_resident_consumable()
+    {
+        if (resident_use.use_callback)
+        {
+            const auto row = std::ranges::find(resident_use.pending, resident_use.use_callback->sequence,
+                &ResidentUseRecord::sequence);
+            return row != resident_use.pending.end() && row->delayed ? &row->delayed->used : nullptr;
+        }
+        return resident_use.attempt ? &*resident_use.attempt : nullptr;
+    }
+
+    bool sample_resident_use(ResidentUseAttempt& use)
+    {
+        auto* save = resident_use.save.Get();
+        if (!save) return false;
+        use.vitals = {field<Unreal::FDoubleProperty>(save, STR("PlayerFood")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerHealth")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerRegen")),
+            field<Unreal::FDoubleProperty>(save, STR("PlayerStim"))};
+        if (std::ranges::find(use.vitals, nullptr) != use.vitals.end()) return false;
+        for (std::size_t index = 0; index < use.vitals.size(); ++index)
+        {
+            use.before[index] = use.vitals[index]->GetPropertyValueInContainer(save);
+            if (!std::isfinite(use.before[index])) return false;
+        }
+        use.flags = field<Unreal::FMapProperty>(save, STR("Flags"));
+        auto* timed = field<Unreal::FMapProperty>(save, STR("PlayerTempEffects"));
+        if (!use_map_bound(use.flags, save) || !use_map_bound(timed, save)) return false;
+        use.initial_flags = copy_use_property(use.flags, save);
+        use.initial_timed_effects = copy_use_property(timed, save);
+        return use.initial_flags && use.initial_timed_effects;
+    }
+
+    bool accumulate_resident_use(const ResidentUseAttempt& used, ResidentUseEffects& accumulated)
+    {
+        auto* save = resident_use.save.Get();
+        const auto timed = silverfish::native_guest_consumable::observed_timed_effects(save,
+            used.initial_timed_effects.get());
+        if (!timed) return false;
+        std::string reason;
+        const auto flags = personal_flag_deltas(used.flags,
+            static_cast<Unreal::FScriptMap*>(used.initial_flags.get()),
+            used.flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save), reason);
+        if (!flags) return false;
+
+        constexpr std::array limits{200.0, 1'000'000.0, 1'000'000.0, 1'000'000.0};
+        auto merged = accumulated;
+        for (std::size_t index = 0; index < limits.size(); ++index)
+        {
+            merged.vitals[index] += used.vitals[index]->GetPropertyValueInContainer(save) - used.before[index];
+            if (!std::isfinite(merged.vitals[index]) || std::abs(merged.vitals[index]) > limits[index]) return false;
+        }
+        constexpr std::array flag_limits{100, 100, 120};
+        for (std::size_t index = 0; index < flag_limits.size(); ++index)
+        {
+            merged.flags[index] += (*flags)[index];
+            if (std::abs(merged.flags[index]) > flag_limits[index]) return false;
+        }
+        auto rows = std::string_view{*timed};
+        while (!rows.empty())
+        {
+            const auto end = rows.find(';');
+            const auto row = rows.substr(0, end);
+            const auto colon = row.find(':');
+            if (colon == row.npos) return false;
+            merged.timed.insert_or_assign(std::string{row.substr(0, colon)}, std::string{row.substr(colon + 1)});
+            if (end == rows.npos) break;
+            rows.remove_prefix(end + 1);
+        }
+        if (merged.timed.size() > silverfish::native_guest_consumable::max_timed_effect_changes) return false;
+        accumulated = std::move(merged);
+        return true;
+    }
+
+    std::string resident_use_body(const ResidentUseAttempt& used, const ResidentUseEffects& effects)
+    {
+        const auto& [food, health, regen, stim] = effects.vitals;
+        const auto& [fatigue, intox, sickness] = effects.flags;
+        const auto guid = format_guid(used.guid);
+        auto payload = std::format("{}|{}|{}|{:.17g},{:.17g},{:.17g},{:.17g},{},{},{}",
+            std::string_view(guid.data(), guid.size()), used.path, used.count, food, health, regen, stim, fatigue, intox, sickness);
+        char separator = '|';
+        for (const auto& [name, expiry] : effects.timed)
+        {
+            payload.push_back(separator);
+            payload.append(name).append(":").append(expiry);
+            separator = ';';
+        }
+        if (payload.size() > silverfish::native_guest_consumable::max_personal_use_body) return {};
+        return payload;
+    }
+
+    void complete_resident_use(ResidentUseRecord& record)
+    {
+        auto& delayed = record.delayed;
+        record.body = resident_use_body(delayed->used, delayed->effects);
+        delayed.reset();
+    }
+
+    void observe_resident_use_delay(ResidentDelayHook& hook, const Unreal::TCHAR* path)
+    {
+        auto* fn = find<Unreal::UFunction>(path);
+        if (!fn || fn->GetOuterPrivate() != find<Unreal::UClass>(STR("/Script/Engine.KismetSystemLibrary")) ||
+            !fn->HasAllFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Static) || !fn->GetFunc() ||
+            fn->GetNumParms() != 3 || fn->GetReturnProperty()) return;
+        auto* duration = field<Unreal::FFloatProperty>(fn, STR("Duration"));
+        auto* latent = field<Unreal::FStructProperty>(fn, STR("LatentInfo"));
+        auto* schema = latent ? latent->GetStruct().Get() : nullptr;
+        auto* target = field<Unreal::FObjectProperty>(schema, STR("CallbackTarget"));
+        auto* name = field<Unreal::FNameProperty>(schema, STR("ExecutionFunction"));
+        auto* link = field<Unreal::FIntProperty>(schema, STR("Linkage"));
+        if (!duration || !latent || !schema || schema != find<Unreal::UScriptStruct>(STR("/Script/Engine.LatentActionInfo")) ||
+            !target || !name || !link || !duration->HasAnyPropertyFlags(Unreal::CPF_Parm) ||
+            !latent->HasAnyPropertyFlags(Unreal::CPF_Parm)) return;
+        hook.id = fn->RegisterPreHook([fn, duration, latent, target, name, link](
+            Unreal::UnrealScriptFunctionCallableContext& call, void*) {
+            if (!Unreal::IsInGameThreadRaw() || (call.TheStack.Node() != fn && call.TheStack.CurrentNativeFunction() != fn))
+                return;
+            auto* used = active_resident_consumable();
+            auto* args = call.TheStack.Locals();
+            if (!used || used->packet || used->mail || !args) return;
+            const auto seconds = duration->GetPropertyValueInContainer(args);
+            const auto* data = latent->ContainerPtrToValuePtr<void>(args);
+            auto* actor = object_value(target, data);
+            if (!std::isfinite(seconds) || seconds < 0. || seconds > 60. ||
+                !resident_use_actor(*used, actor, used->effects) || !current_resident_use()) return;
+            const auto entry = link->GetPropertyValueInContainer(data);
+            auto* callback = actor->GetFunctionByNameInChain(name->GetPropertyValueInContainer(data));
+            auto* parameter = field<Unreal::FIntProperty>(callback, STR("EntryPoint"));
+            if (!callback || !parameter || !parameter->HasAnyPropertyFlags(Unreal::CPF_Parm) ||
+                callback->GetNumParms() != 1 || callback->GetParmsSize() != sizeof(int) || callback->GetReturnProperty() ||
+                callback->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || parameter->GetOffset_Internal() ||
+                entry < 0 || entry >= callback->GetScript().Num()) return;
+
+            const auto expires = Clock::now() + std::chrono::milliseconds{static_cast<int>((seconds + 15.) * 1000)};
+            const auto existing = std::ranges::find_if(used->continuations, [&](const ResidentUseContinuation& pending) {
+                return pending.actor.Get() == actor && pending.callback.Get() == callback && pending.entry == entry;
+            });
+            if (existing != used->continuations.end()) existing->expires = expires;
+            else if (used->continuations.size() < max_pending_resident_uses)
+                used->continuations.push_back({actor, callback, entry, expires});
+        }, nullptr);
+        if (hook.id != Unreal::InvalidCallbackId) hook.function = fn;
+    }
+
+    bool resident_delayed_pre(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
+        StockCall call, const void* parameters, const Unreal::FFrame* frame)
+    {
+        if (auto& active = resident_use.use_callback; active)
+        {
+            if (active->function.Get() == function && active->actor.Get() == context &&
+                active->call == call && active->frame == frame) ++active->depth;
+            return true;
+        }
+        if (resident_use.pending.empty() || !parameters || function->GetNumParms() != 1 ||
+            function->GetParmsSize() != sizeof(int) || iteration.OriginalFunctionCallPrevented()) return false;
+        for (auto& row : resident_use.pending)
+        {
+            if (!row.delayed) continue;
+            auto& used = row.delayed->used;
+            const auto waiting = std::ranges::find_if(used.continuations, [&](const ResidentUseContinuation& pending) {
+                return pending.actor.Get() == context && pending.callback.Get() == function &&
+                    pending.entry == *static_cast<const int*>(parameters);
+            });
+            if (waiting == used.continuations.end()) continue;
+            const auto expires = waiting->expires;
+            used.continuations.erase(waiting);
+            if (Clock::now() >= expires || !current_resident_use() || !resident_use_actor(used, context, used.effects) ||
+                !sample_resident_use(used))
+            {
+                if (used.continuations.empty()) complete_resident_use(row);
+                return true;
+            }
+            resident_use.use_callback.emplace(ResidentUseCallback{row.sequence, context, function, call, frame});
+            return true;
+        }
+        return false;
+    }
+
+    bool resident_delayed_post(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
+        StockCall call, const Unreal::FFrame* frame)
+    {
+        auto& active = resident_use.use_callback;
+        if (!active || function != active->function.Get() || context != active->actor.Get() ||
+            active->frame != frame || active->call != call) return false;
+        if (active->depth > 0)
+        {
+            --active->depth;
+            return true;
+        }
+        const auto sequence = active->sequence;
+        active.reset();
+        const auto row = std::ranges::find(resident_use.pending, sequence, &ResidentUseRecord::sequence);
+        if (row == resident_use.pending.end() || !row->delayed) return true;
+        auto& delayed = *row->delayed;
+        if (!iteration.OriginalFunctionCallPrevented() && current_resident_use())
+            accumulate_resident_use(delayed.used, delayed.effects);
+        if (delayed.used.continuations.empty()) complete_resident_use(*row);
+        return true;
+    }
+
     void resident_use_pre(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
         StockCall call, const void* parameters, const Unreal::FFrame* frame = nullptr)
     {
-        if (!function || !context || resident_packet_pre(iteration, context, function, call, frame)) return;
+        if (!function || !context || resident_packet_pre(iteration, context, function, call, frame) ||
+            resident_delayed_pre(iteration, context, function, call, parameters, frame)) return;
         if (auto& running = resident_use.attempt; running)
         {
             // Mail generates shared world actors. Let the stock menu and local use
@@ -4213,29 +4454,14 @@ namespace
         const int count = raw == 0 || (raw == -1 && !*stacks) ? 1 : raw;
         if (count < 1 || (!*stacks && count != 1)) return;
         attempt.count = count;
-        attempt.vitals = {field<Unreal::FDoubleProperty>(save, STR("PlayerFood")),
-            field<Unreal::FDoubleProperty>(save, STR("PlayerHealth")),
-            field<Unreal::FDoubleProperty>(save, STR("PlayerRegen")),
-            field<Unreal::FDoubleProperty>(save, STR("PlayerStim"))};
-        if (std::ranges::find(attempt.vitals, nullptr) != attempt.vitals.end()) return;
-        for (std::size_t index = 0; index < attempt.vitals.size(); ++index)
-        {
-            attempt.before[index] = attempt.vitals[index]->GetPropertyValueInContainer(save);
-            if (!std::isfinite(attempt.before[index])) return;
-        }
-        attempt.flags = field<Unreal::FMapProperty>(save, STR("Flags"));
-        auto* timed = field<Unreal::FMapProperty>(save, STR("PlayerTempEffects"));
-        if (!use_map_bound(attempt.flags, save) || !use_map_bound(timed, save)) return;
-        attempt.initial_flags = copy_use_property(attempt.flags, save);
-        attempt.initial_timed_effects = copy_use_property(timed, save);
-        if (!attempt.initial_flags || !attempt.initial_timed_effects) return;
-        resident_use.attempt.emplace(std::move(attempt));
+        if (sample_resident_use(attempt)) resident_use.attempt.emplace(std::move(attempt));
     }
 
     void resident_use_post(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function,
         StockCall call, const Unreal::FFrame* frame = nullptr)
     {
-        if (resident_packet_post(iteration, context, function, call, frame)) return;
+        if (resident_packet_post(iteration, context, function, call, frame) ||
+            resident_delayed_post(iteration, context, function, call, frame)) return;
         auto& running = resident_use.attempt;
         if (!running || !function || !context) return;
         if (!running->mail && !iteration.OriginalFunctionCallPrevented() && resident_use_actor(*running, context, function))
@@ -4308,30 +4534,14 @@ namespace
         if (!remaining || remaining->pack_size != consumed.pack_size - (expected == 0 ? 1 : 0) ||
             remaining->ammo != expected_ammo) return;
 
-        const auto effects = silverfish::native_guest_consumable::observed_timed_effects(save,
-            consumed.initial_timed_effects.get());
-        if (!effects) return;
-        std::string reason;
-        const auto flags = personal_flag_deltas(consumed.flags,
-            static_cast<Unreal::FScriptMap*>(consumed.initial_flags.get()),
-            consumed.flags->ContainerPtrToValuePtr<Unreal::FScriptMap>(save), reason);
-        if (!flags) return;
-
-        constexpr std::array limits{200.0, 1'000'000.0, 1'000'000.0, 1'000'000.0};
-        std::array<double, limits.size()> deltas{};
-        for (std::size_t index = 0; index < deltas.size(); ++index)
-        {
-            deltas[index] = consumed.vitals[index]->GetPropertyValueInContainer(save) - consumed.before[index];
-            if (!std::isfinite(deltas[index]) || std::abs(deltas[index]) > limits[index]) return;
-        }
-        const auto guid = format_guid(consumed.guid);
-        auto payload = std::format("{}|{}|{}|{:.17g},{:.17g},{:.17g},{:.17g},{},{},{}",
-            std::string_view(guid.data(), guid.size()), consumed.path, consumed.count, deltas[0], deltas[1], deltas[2], deltas[3],
-            (*flags)[0], (*flags)[1], (*flags)[2]);
-        if (!effects->empty()) payload.append("|").append(*effects);
-        if (payload.size() > silverfish::native_guest_consumable::max_personal_use_body) return;
-        resident_use.pending.push_back({++resident_use_sequence, std::move(payload)});
-        resident_use.latest_vitals_use = resident_use_sequence;
+        ResidentUseEffects effects;
+        if (!accumulate_resident_use(consumed, effects)) return;
+        auto body = resident_use_body(consumed, effects);
+        if (body.empty()) return;
+        const auto sequence = ++resident_use_sequence;
+        resident_use.latest_vitals_use = sequence;
+        if (consumed.continuations.empty()) resident_use.pending.push_back({sequence, std::move(body)});
+        else resident_use.pending.push_back({sequence, {}, DelayedResidentUse{std::move(consumed), std::move(effects)}});
     }
 
     int lua_preview_personal_consumable(const Lua& lua)
@@ -5571,8 +5781,8 @@ namespace
 
 bool silverfish::native_transport::resident_consumable_damage(RC::Unreal::UObject* pawn, RC::Unreal::UObject* source)
 {
-    const auto& attempt = resident_use.attempt;
-    return Unreal::IsInGameThreadRaw() && attempt && source && !attempt->packet && !attempt->mail &&
+    const auto* attempt = Unreal::IsInGameThreadRaw() ? active_resident_consumable() : nullptr;
+    return attempt && source && !attempt->packet && !attempt->mail &&
         resident_use.pawn.Get() == pawn && current_resident_use() && resident_use_actor(*attempt, source, attempt->effects);
 }
 
@@ -5624,8 +5834,27 @@ std::optional<silverfish::native_transport::ResidentPersonalUse> silverfish::nat
         });
     }
     if (resident_use.pending.empty()) return {};
-    const auto& record = resident_use.pending.front();
+    auto& record = resident_use.pending.front();
+    if (auto& delayed = record.delayed; delayed && !resident_use.use_callback)
+    {
+        const auto now = Clock::now();
+        std::erase_if(delayed->used.continuations, [now](const auto& continuation) {
+            return continuation.expires <= now || !continuation.actor.Get() || !continuation.callback.Get();
+        });
+        if (delayed->used.continuations.empty()) complete_resident_use(record);
+    }
+    if (record.delayed) return {};
+    if (record.body.empty())
+    {
+        resident_use.pending.pop_front();
+        return {};
+    }
     return ResidentPersonalUse{record.sequence, record.body};
+}
+
+bool silverfish::native_transport::resident_consumable_waiting()
+{
+    return Unreal::IsInGameThreadRaw() && !resident_use.pending.empty();
 }
 
 void silverfish::native_transport::consume_resident_personal_use(std::uint64_t sequence)
@@ -5996,35 +6225,40 @@ void silverfish::native_transport::install_hooks()
         }, {false, false, mod_name, STR("Guard Blueprint transport use")});
     resident_use_posts[0] = Hook::RegisterProcessEventPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void*) {
-            if ((!sealed_confirmation && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_use.attempt && !resident_use.packet_grant && !resident_use.use_callback && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
             if (sealed_confirmation) capture_sealed_post(iteration, context, function, StockCall::event);
-            if (resident_use.attempt || resident_use.packet_grant)
+            if (resident_use.attempt || resident_use.packet_grant || resident_use.use_callback)
                 resident_use_post(iteration, context, function, StockCall::event);
             if (stash_screen.resident) show_resident_shop_backpack_action(context, function);
         }, {false, false, mod_name, STR("Observe completed local stock item use")});
     resident_use_posts[1] = Hook::RegisterProcessInternalPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !resident_use.use_callback && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
             if (sealed_confirmation) capture_sealed_post(iteration, context, frame.Node(), StockCall::internal, &frame);
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::internal, frame);
-            if (resident_use.attempt || resident_use.packet_grant)
+            if (resident_use.attempt || resident_use.packet_grant || resident_use.use_callback)
                 resident_use_post(iteration, context, frame.Node(), StockCall::internal, &frame);
             if (stash_screen.resident) show_resident_shop_backpack_action(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed Blueprint item use")});
     resident_use_posts[2] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
         [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
-            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !stash_screen.resident) ||
+            if ((!sealed_confirmation && !resident_drop.attempt && !resident_use.attempt && !resident_use.packet_grant && !resident_use.use_callback && !stash_screen.resident) ||
                 !Unreal::IsInGameThreadRaw()) return;
             if (sealed_confirmation) capture_sealed_post(iteration, context, frame.Node(), StockCall::script, &frame);
             if (resident_drop.attempt) resident_drop_floor_post(iteration, context, StockCall::script, frame);
-            if (resident_use.attempt || resident_use.packet_grant)
+            if (resident_use.attempt || resident_use.packet_grant || resident_use.use_callback)
                 resident_use_post(iteration, context, frame.Node(), StockCall::script, &frame);
             if (stash_screen.resident) show_resident_shop_backpack_action(context, frame.Node());
         }, {false, false, mod_name, STR("Observe completed scripted item use")});
     resident_use_hooks_ready = std::ranges::all_of(hooks, [](auto id) { return id != Hook::ERROR_ID; }) &&
         std::ranges::all_of(resident_use_posts, [](auto id) { return id != Hook::ERROR_ID; });
+    if (resident_use_hooks_ready)
+    {
+        observe_resident_use_delay(resident_delay_hooks[0], STR("/Script/Engine.KismetSystemLibrary:Delay"));
+        observe_resident_use_delay(resident_delay_hooks[1], STR("/Script/Engine.KismetSystemLibrary:RetriggerableDelay"));
+    }
     const bool ready = hooks[0] != Hook::ERROR_ID && hooks[2] != Hook::ERROR_ID;
     hooks_ready.store(ready, std::memory_order_release);
     if (!ready)
@@ -6058,6 +6292,12 @@ void silverfish::native_transport::uninstall_hooks()
     for (const auto id : resident_use_posts)
         if (id != Hook::ERROR_ID) Hook::UnregisterCallback(id);
     resident_use_posts.fill(Hook::ERROR_ID);
+    for (auto& hook : resident_delay_hooks)
+    {
+        auto* function = static_cast<Unreal::UFunction*>(hook.function.Get());
+        if (function && hook.id != Unreal::InvalidCallbackId) function->UnregisterHook(hook.id);
+        hook = {};
+    }
     for (const auto id : hooks)
     {
         if (id != Hook::ERROR_ID)

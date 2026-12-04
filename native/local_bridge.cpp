@@ -3730,6 +3730,7 @@ namespace
                         if (silverfish::local_bridge::queue_input(std::move(row)))
                             personal_use::consume_resident_personal_use(used->sequence);
                     }
+                    if (personal_use::resident_consumable_waiting()) frame.append("native-resident-consumable-waiting\t1\n");
                 }
                 else personal_use::retire_resident_personal_use();
                 if (const auto* tick = silverfish::native_guest_sickness::pending_local_tick())

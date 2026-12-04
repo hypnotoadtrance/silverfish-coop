@@ -747,7 +747,7 @@ namespace
 
     constexpr auto timed_effects_field = STR("PlayerTempEffects");
     constexpr auto timespan_path = STR("/Script/CoreUObject.Timespan");
-    constexpr std::size_t max_timed_effect_changes = 12;
+    using silverfish::native_guest_consumable::max_timed_effect_changes;
     constexpr std::size_t max_timed_effect_name = 256;
     bool valid_effect_name(std::string_view name)
     {

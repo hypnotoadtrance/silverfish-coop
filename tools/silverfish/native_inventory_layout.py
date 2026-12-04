@@ -391,9 +391,13 @@ class GuestPersonalActions:
             return
         try:
             async with asyncio.timeout(7):
-                while await self.poll(client, True):
+                while True:
+                    native = client.bridge.snapshot() or {}
+                    pending = await self.poll(client, True)
+                    if not pending and native.get("native_resident_consumable_waiting") is not True:
+                        break
                     if self.task is None:
-                        await asyncio.sleep(max(.01, self.next_retry - time.monotonic()))
+                        await asyncio.sleep(max(.02, self.next_retry - time.monotonic()))
                     else:
                         await asyncio.shield(self.task)
         except TimeoutError as error:
