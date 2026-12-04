@@ -484,6 +484,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
                 await self.worker.refresh_respawns(self.host, self.bridge)
             self.assertEqual(self.bridge.command.await_count, 3)
             self.assertEqual(self.worker.frame(self.host)["items"], {})
+            self.assertEqual(self.worker.frame(self.host)["replenished"], {STREAM_SOURCE: CLASS})
 
             self.host.zone_epoch = NEXT_EPOCH
             now = 15
@@ -491,6 +492,46 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.bridge.command.await_count, 4)
             self.assertEqual(self.bridge.command.await_args.args[-1], "0")
             self.assertEqual(self.worker.frame(self.host)["items"], {STREAM_SOURCE: CLASS})
+            self.assertNotIn("replenished", self.worker.frame(self.host))
+
+    async def test_stock_timer_replenishes_streamed_pickup_without_a_coop_claim_after_rebind(self):
+        def sample(revision, available):
+            self.host.last_game[pickup.RESPAWN_REVISION] = revision
+            self.bridge.command.return_value = {"revision": revision, "rows": {
+                STREAM_SOURCE: (CLASS, available), SOURCE: (CLASS, False),
+                STREAM_SOURCE.rsplit("_", 1)[0] + "_9": (CLASS, True),
+            }}
+
+        now = 1
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[{"status": "retired"}, {"status": "retired"},
+                                                                {"status": "replenished"}, {"status": "retired"}]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        view = pickup.GuestView()
+        with patch.object(pickup, "time", SimpleNamespace(monotonic=lambda: now)):
+            sample(2, False)
+            await self.worker.refresh_respawns(self.host, self.bridge)
+            first = self.worker.frame(self.host)
+            await view.project(client, first)
+            self.assertEqual(view.hidden, {STREAM_SOURCE: CLASS, SOURCE: CLASS})
+            self.assertNotIn("replenished", first)
+
+            now += 2
+            sample(3, True)
+            await self.worker.refresh_respawns(self.host, self.bridge)
+            frame = self.worker.frame(self.host)
+            self.assertEqual(frame["items"], {SOURCE: CLASS})
+            self.assertEqual(frame["replenished"], {STREAM_SOURCE: CLASS})
+            self.assertNotIn(native_loose_pickup.STATE, self.host.party)
+
+            scope = (*scope[:3], pawn(3))
+            await view.project(client, frame)
+            await view.project(client, dict(frame))
+        self.assertEqual(view.hidden, {SOURCE: CLASS})
+        self.assertEqual([(call.args[5], call.args[6], call.args[8]) for call in bridge.command.await_args_list],
+                         [(pawn(1), STREAM_SOURCE, "retire"), (pawn(1), SOURCE, "retire"),
+                          (pawn(3), STREAM_SOURCE, "replenish"), (pawn(3), SOURCE, "retire")])
+        self.host.checkpoint_native.assert_not_awaited()
 
     async def test_unchanged_respawn_revision_does_not_delay_permanent_retirement(self):
         self.host.last_game[pickup.RESPAWN_REVISION] = 2

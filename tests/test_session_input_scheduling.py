@@ -24,7 +24,7 @@ from tools.silverfish.travel import CROSSROADS, OBSERVATORY, PLAYTEST_MAPS
 class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     def guest(self, request):
         control = Mock()
-        transport = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None)
+        transport = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None, connected=True)
         client = service.Client(control, transport, {"character_id": "guest"}, Mock())
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         return client
@@ -951,7 +951,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             for index in range(128)
         }}
         host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch="epoch",
-                               map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
+                               departure_reports=None, map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
                                authenticated_guest=Mock(return_value=("guest", "character")))
         host.snapshot_for_guest = lambda *_: {
             "ok": True, "gameplay": dict(gameplay), "zone_epoch": host.zone_epoch, "zone": OBSERVATORY,
@@ -1056,7 +1056,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             "map": area, "epoch": "epoch", "sequence": 10, "doors": doors,
         }}
         host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch="epoch",
-                               map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
+                               departure_reports=None, map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
                                authenticated_guest=Mock(return_value=("guest", "character")))
         host.snapshot_for_guest = lambda *_: {
             "ok": True, "gameplay": dict(gameplay), "zone_epoch": host.zone_epoch, "zone": area,
@@ -1198,7 +1198,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         }
         gameplay = {"players": {}, loose.QUEST_FRAME: {"map": OBSERVATORY, "epoch": epoch, "items": items}}
         host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch=epoch,
-                               map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
+                               departure_reports=None, map_preflight=None, gameplay_snapshots=gameplay_snapshot.HostSnapshots(),
                                authenticated_guest=Mock(return_value=("guest", "character")))
         host.snapshot_for_guest = lambda *_: {
             "ok": True, "gameplay": gameplay.copy(), "zone_epoch": host.zone_epoch, "zone": OBSERVATORY,
@@ -1306,7 +1306,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             drops[drop_id] = row
         stock_drops = service.resident_drops.HostDrops()
         host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch=epoch,
-                               map_preflight=None, gameplay_snapshots=snapshot.HostSnapshots(),
+                               departure_reports=None, map_preflight=None, gameplay_snapshots=snapshot.HostSnapshots(),
                                authenticated_guest=Mock(return_value=("guest", "guest")),
                                last_game={"state": "hosting", "map": OBSERVATORY},
                                party={record.STATE: drops})
@@ -1406,7 +1406,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         gameplay = {"players": {}, "host_world": {"native_world_view": clock, "native_seed": {"value": 42}},
                     "native_guest_health": health, native_stock_door.KEY: doors}
         host = SimpleNamespace(stopping=False, native_guest=False, transitioning=False, zone_epoch=epoch,
-                               map_preflight=None, gameplay_snapshots=snapshot.HostSnapshots(),
+                               departure_reports=None, map_preflight=None, gameplay_snapshots=snapshot.HostSnapshots(),
                                authenticated_guest=Mock(return_value=("guest", "character")))
         host.snapshot_for_guest = lambda *_: {"ok": True, "gameplay": gameplay.copy(), "zone_epoch": epoch,
                                              "zone": OBSERVATORY, "viewer_role": "guest", "travel_in_progress": False}

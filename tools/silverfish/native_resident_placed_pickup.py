@@ -289,6 +289,7 @@ class HostClaims:
         self._stock_visit = None
         self._stock_revision = 0
         self._stock_respawns = {}
+        self._stock_hidden_streams = {}
         self._retirement_scope = None
         self._retirements = OrderedDict()
         self._next_stock_probe = 0.0
@@ -315,6 +316,7 @@ class HostClaims:
             return
         if self._stock_visit != visit:
             self._stock_visit, self._stock_revision, self._stock_respawns = visit, 0, {}
+            self._stock_hidden_streams.clear()
             self._next_stock_probe = 0.0
             self._publication = None
         now = time.monotonic()
@@ -365,6 +367,11 @@ class HostClaims:
             return
         if observed["rows"] is not None and host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER) is ledger:
             self._stock_respawns = observed["rows"]
+            # A timed activation can predate the co-op claim ledger.
+            self._stock_hidden_streams.update(
+                (source, class_path) for source, (class_path, available) in self._stock_respawns.items()
+                if not available and "|" in source
+            )
             self._stock_revision = observed["revision"]
             self._publication = None
 
@@ -376,9 +383,10 @@ class HostClaims:
         ledger = host.party.get(native_loose_pickup.STATE, _EMPTY_LEDGER)
         if self._publication and self._publication[0] == visit and self._publication[1] is ledger:
             return self._publication[2]
-        items = ({source: class_path for source, (class_path, available) in self._stock_respawns.items() if not available}
-                 if self._stock_visit == visit else {})
-        replenished = {}
+        stock = self._stock_respawns if self._stock_visit == visit else {}
+        items = {source: class_path for source, (class_path, available) in stock.items() if not available}
+        replenished = {source: class_path for source, (class_path, available) in stock.items()
+                       if available and self._stock_hidden_streams.get(source) == class_path}
         for source, row in ledger.items():
             class_path = row["class_path"]
             if row["map"] != area or source_map(source, class_path) != area:
@@ -390,6 +398,7 @@ class HostClaims:
                     items[source] = class_path
             elif (row["mode"] in (0, 1) and row["epoch"] == epoch or row["mode"] == 2 and row.get("resident")):
                 items[source] = class_path
+                replenished.pop(source, None)
         frame = {"session": session, "epoch": epoch, "map": area, "items": items}
         if replenished:
             frame["replenished"] = replenished
@@ -673,12 +682,13 @@ class GuestView:
             self._frame = frame
             retired = {source: item for source, item in self._published_rows(scope, frame).items()
                        if source_map(source, item) == scope[2]}
+            previous = self._replenished
             self._replenished = {
                 source: item for source, item in self._published_rows(scope, frame, "replenished").items()
                 if source not in retired and source_map(source, item) == scope[2] and "|" in source
             }
             for source, class_path in self._replenished.items():
-                if self.confirmed.get(source) == class_path:
+                if previous.get(source) != class_path or self.confirmed.get(source) == class_path:
                     self.pending[source] = class_path
             for source, class_path in retired.items():
                 self.confirmed[source] = class_path
