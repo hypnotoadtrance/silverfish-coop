@@ -4229,8 +4229,24 @@ namespace
         }
         auto consumed = std::move(*running);
         running.reset();
-        if (iteration.OriginalFunctionCallPrevented() || !consumed.applied || !current_resident_use() ||
+        if (iteration.OriginalFunctionCallPrevented() || !current_resident_use() ||
             resident_use_sequence >= static_cast<std::uint64_t>(max_drop_sequence)) return;
+        if (!consumed.applied)
+        {
+            // The avatar slot can leave a personal consumable on the cursor.
+            // Use the stock held-item action if the original drop left it there.
+            if (consumed.packet || consumed.mail || function->GetNamePrivate() != entries->insert_item ||
+                !exact_resident_use_menu(context)) return;
+            const auto held = manager_item(context, entries->use_held);
+            const GuidFields identity(held.structure);
+            auto* holding = field<Unreal::FBoolProperty>(context, STR("HoldingItem"));
+            if (!holding || !holding->GetPropertyValueInContainer(context) || !held.value || !identity.valid() ||
+                identity.read(held.value) != consumed.guid ||
+                object_value(field<Unreal::FClassProperty>(held.structure, item_class_name), held.value) != consumed.type.Get())
+                return;
+            if (auto* use = stock_no_args(context, entries->use_held)) context->ProcessEvent(use, nullptr);
+            return;
+        }
 
         auto* save = resident_use.save.Get();
         auto* type = Unreal::Cast<Unreal::UClass>(consumed.type.Get());
