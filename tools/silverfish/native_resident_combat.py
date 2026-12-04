@@ -323,6 +323,12 @@ class HostCombat:
         self.dig_completed = {}
         self.quarantined = {}
 
+    @staticmethod
+    def _remember(receipts, sequence, fingerprint, result):
+        receipts[sequence] = fingerprint, result
+        if len(receipts) > _MAX_RECEIPTS:
+            receipts.popitem(last=False)
+
     async def apply(self, host, bridge, guest_id, character, operation, target, action):
         parts = native_inventory_layout.scoped_target(target, _BODY_LIMITS.get(action, MAX_BODY))
         if (action not in ACTIONS or parts is None or not isinstance(operation, str)
@@ -345,16 +351,19 @@ class HostCombat:
                 or action == DIG and player.get("downed") is not False):
             raise party.RuleError("native_weapon_shot_player_unavailable")
 
-        # Shots, projectile contacts, and reloads share the ordered magazine state.
+        # Contacts are ordered with their shots and reloads on the guest.
         lane = action if action in (MELEE, DIG) else SHOT
         history = {MELEE: self.melee_completed, DIG: self.dig_completed}.get(lane, self.completed)
         recorded_visit, receipts = history.get(character, (None, None))
         if recorded_visit != visit:
             receipts = OrderedDict()
             history[character] = visit, receipts
+        fingerprint = action, operation, body
         if sequence in receipts:
-            fingerprint, result = receipts[sequence]
-            if fingerprint == (action, operation, body):
+            recorded_fingerprint, result = receipts[sequence]
+            if recorded_fingerprint == fingerprint:
+                if error := result.get("error"):
+                    raise party.RuleError(error)
                 return result
             raise party.RuleError("native_weapon_shot_sequence_conflict")
         if self.quarantined.get(character, {}).get(lane) == visit:
@@ -379,7 +388,12 @@ class HostCombat:
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
-                self.quarantined.setdefault(character, {})[lane] = visit
+                if action == CONTACT:
+                    # Native settlement already claimed the contact's ordinals.
+                    # Its uncertain target state leaves the magazine usable.
+                    self._remember(receipts, sequence, fingerprint, {"error": status})
+                else:
+                    self.quarantined.setdefault(character, {})[lane] = visit
                 host.control.event("native_weapon_shot_unverified", character_id=character, action=action,
                                    operation_id=operation, reason=status[:160])
             raise party.RuleError(status or "native_weapon_shot_reply_unavailable")
@@ -390,9 +404,7 @@ class HostCombat:
             "sequence": sequence, "operation_id": operation, record.body_key: body, "status": status,
             "effect": receipt["effect"],
         }}
-        receipts[sequence] = ((action, operation, body), result)
-        if len(receipts) > _MAX_RECEIPTS:
-            receipts.popitem(last=False)
+        self._remember(receipts, sequence, fingerprint, result)
         histories = (self.completed, self.melee_completed, self.dig_completed, self.quarantined)
         active = host.guest_lease_ids()
         for candidates in histories:

@@ -424,6 +424,59 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             await state.apply(host, bridge, "peer", OWNER, "5" * 32, f"{source}@3@{MELEE_CONTACT}", combat.MELEE)
             self.assertEqual([call.args[1][0] for call in dispatch.await_args_list], [combat.SHOT, combat.MELEE])
 
+    async def test_unverified_contact_is_not_reapplied_and_leaves_ammo_and_later_hits_available(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        source = f"{SESSION}@{EPOCH}"
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        reload = f"{GUID}|{ammo}|7|8|9|8|{'1' * 32},9,8"
+        unverified = "mutation_unverified_guest_weapon_contact"
+        commands = []
+
+        async def command(payload, timeout):
+            nonce, action, pawn, character, epoch, sequence, body, operation = (
+                payload.decode("ascii").removesuffix("\n").split("\t"))
+            commands.append((action, sequence, nonce))
+            kind = action.removesuffix(combat.RECOVER_SUFFIX)
+            if action == combat.CONTACT and sequence == "2":
+                raise TimeoutError
+            status = unverified if sequence == "2" else "applied"
+            effect = "damaged" if kind == combat.CONTACT and status == "applied" else "-"
+            return "\t".join((kind + "-reply", "1", nonce, AREA, pawn, character, epoch,
+                              sequence, operation, status, effect)) + "\n"
+
+        bridge = runtime.Bridge(Path("."), None)
+        bridge.local_bridge = SimpleNamespace(command=command)
+        impact = f"{source}@2@{CONTACT}"
+        impact_op = "8" * 32
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
+        ):
+            await state.apply(host, bridge, "peer", OWNER, OP, f"{source}@1@{SHOT}", combat.SHOT)
+            with self.assertRaisesRegex(combat.party.RuleError, unverified):
+                await state.apply(host, bridge, "peer", OWNER, impact_op, impact, combat.CONTACT)
+            self.assertEqual(commands[1][2], commands[2][2])
+            await state.apply(host, bridge, "peer", OWNER, "4" * 32, f"{source}@3@{reload}", combat.RELOAD)
+            await state.apply(host, bridge, "peer", OWNER, "5" * 32, f"{source}@4@{SHOT}", combat.SHOT)
+            following = CONTACT.replace("1|", "4|", 1)
+            result = await state.apply(
+                host, bridge, "peer", OWNER, "6" * 32, f"{source}@5@{following}", combat.CONTACT)
+            self.assertEqual(result[combat.ContactInput.result_key]["effect"], "damaged")
+            with self.assertRaisesRegex(combat.party.RuleError, unverified):
+                await state.apply(host, bridge, "peer", OWNER, impact_op, impact, combat.CONTACT)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, "7" * 32, impact, combat.CONTACT)
+        self.assertEqual([(action, sequence) for action, sequence, _ in commands], [
+            (combat.SHOT, "1"), (combat.CONTACT, "2"), (combat.CONTACT + combat.RECOVER_SUFFIX, "2"),
+            (combat.RELOAD, "3"), (combat.SHOT, "4"), (combat.CONTACT, "5"),
+        ])
+        host.control.event.assert_called_once_with("native_weapon_shot_unverified", character_id=OWNER,
+                                                   action=combat.CONTACT, operation_id=impact_op, reason=unverified)
+
     async def test_ammo_and_impact_retries_are_exact_and_leave_campaign_running(self):
         host = SimpleNamespace(last_game={"map": AREA}, last_seen=time.monotonic(), resident_native_host=True,
                                stopping=False, party={"players": {OWNER: {"downed": False}},
