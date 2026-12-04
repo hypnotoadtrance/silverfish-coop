@@ -893,7 +893,6 @@ namespace
         {
             auto* begin = script(STR("InitiateItemTake"), 0, 0);
             auto* take = script(STR("FinalTakeItem"), 0, 0);
-            auto* restore = script(STR("ReturnItem"), 0, 0);
             auto* insert = script(STR("InsertItem"), 2, 16);
             if (!insert) insert = script(STR("InsertItem"), 2, 12);
             auto* avatar = object_field(screen, STR("PlayerCard"));
@@ -901,9 +900,10 @@ namespace
             auto* index = field<U::FIntProperty>(insert, STR("Index"));
             auto* hover = field<U::FObjectProperty>(manager, STR("HoveredCard"));
             auto* held = field<U::FStructProperty>(manager, STR("HeldItem"));
-            if (!begin || !take || !restore || !live(avatar) || !destination || !index || !hover ||
+            if (!begin || !take || !live(avatar) || !destination || !index || !hover ||
                 !held || held->GetStruct().Get() != item || destination->GetOffset_Internal() != 0 ||
                 !destination->GetPropertyClass().Get() || !avatar->IsA(destination->GetPropertyClass().Get()) ||
+                !backpack->IsA(destination->GetPropertyClass().Get()) ||
                 index->GetOffset_Internal() != sizeof(void*)) return "stock_personal_use_drag_wrappers_unavailable";
             const auto drag = [&] {
                 auto* card = find_card();
@@ -916,11 +916,13 @@ namespace
                     matches(held->ContainerPtrToValuePtr<void>(manager));
             };
             if (!drag()) return "stock_personal_use_drag_unavailable";
-            manager->ProcessEvent(restore, nullptr);
+            struct InsertArgs { U::UObject* panel; std::int32_t index; };
+            InsertArgs cancel{backpack, -1};
+            manager->ProcessEvent(insert, &cancel);
             if (!current() || !bool_field(manager, STR("HoldingItem"), false) || count() != 1 ||
                 vital->GetPropertyValueInContainer(save) != before) return "stock_personal_use_cancel_changed_item";
             if (!drag()) return "stock_personal_use_drag_unavailable";
-            struct { U::UObject* panel; std::int32_t index; } put{avatar, -1};
+            InsertArgs put{avatar, -1};
             manager->ProcessEvent(insert, &put);
         }
         else
