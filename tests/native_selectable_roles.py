@@ -41,6 +41,7 @@ ROLE = {"host": runtime.NATIVE_RESIDENT_HOST_STATUS, "guest": runtime.NATIVE_RES
 NAME = "Selectable role scout"
 FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
+WORLD_BEFORE_JOIN = "world_before_guest_join"
 SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
 ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
 EXTINGUISHED_ACID = "extinguished_acid_on_rejoin"
@@ -120,6 +121,33 @@ async def stage_guest_arrival(host, pause_exit, pawn, *, origin=None):
 
     anchor = await wait_for(host_at_door, "the host settled at least 15 metres from the starting position", timeout=8)
     return {"origin": origin, "anchor": anchor}
+
+
+async def stock_world_before_join(fixture, staged=None):
+    from ._native_stock_zone_travel_fixture import (
+        OBSERVATORY_GAS_LAMPS, STOCK_GAS_LAMP_ACTION, await_stock_media,
+        await_stock_power, prove_broken_gas_lamps,
+    )
+
+    if staged is None:
+        for actor in OBSERVATORY_GAS_LAMPS:
+            state = await fixture.action(28, actor)
+            assert b"\tintact\t" in state, (actor, state)
+            broken = await fixture.action(STOCK_GAS_LAMP_ACTION, f"break@{actor}")
+            assert broken == b"stock_gas_lamp_break_invoked", (actor, broken)
+        television = (await fixture.action(26)).decode("ascii")
+        assert television.startswith("Prop_TV_"), television
+        stock = await fixture.action(28, television)
+        assert stock == b"power\t0\tnone", (television, stock)
+        press = await fixture.action(27, television)
+        assert press == b"stock_interact_pressed", (television, press)
+        filename = None
+    else:
+        television, filename = staged["television"], staged["media"]
+    await prove_broken_gas_lamps(fixture)
+    await await_stock_power(fixture, television, True)
+    return {"television": television, "media": await await_stock_media(fixture, television, filename),
+            "broken_lamps": list(OBSERVATORY_GAS_LAMPS)}
 
 
 async def verify_guest_arrival_on_host(shared, host, identity, character, guest_pawn, *, saved_slot=None):
@@ -363,6 +391,11 @@ async def observe_host(work, engine, host, pause_exit):
             evidence[FIRST_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn)
         except AssertionError as error:
             evidence[FIRST_ARRIVAL] = {"error": str(error)}
+    if options.get(WORLD_BEFORE_JOIN) is True:
+        assert host.last_game["remote_clients"] == 0
+        files = fingerprint(engine.profile, engine.session_directory)
+        evidence[WORLD_BEFORE_JOIN] = await stock_world_before_join(StockZoneFixture(host, pause_exit, "host"))
+        assert host.last_game["remote_clients"] == 0 and fingerprint(engine.profile, engine.session_directory) == files
     runtime.write_json(shared / "b-host-ready.json", evidence)
     joined = await message(shared / "a-guest-joined.json", lambda row: row.get("session") == evidence["session"],
                            timeout=60)
@@ -610,6 +643,12 @@ async def observe_guest(client, pause_exit):
     admission = await message(shared / "b-guest-bound.json", lambda row: (
         row.get("character"), row.get("session"), row.get("visit")) == (
             character, identity["session"], identity["visit"]))
+    if options.get(WORLD_BEFORE_JOIN) is True:
+        files = fingerprint(engine.profile)
+        staged = admission[WORLD_BEFORE_JOIN]
+        replicated = await stock_world_before_join(StockZoneFixture(client, pause_exit, "guest"), staged)
+        assert replicated == staged and fingerprint(engine.profile) == files
+        runtime.write_json(shared / "a-world-before-join-proof.json", {**identity, **replicated, "verified": True})
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 
