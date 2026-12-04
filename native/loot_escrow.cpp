@@ -3,6 +3,7 @@
 #include "stock_enemy_drops.hpp"
 #include "enemy_loot.hpp"
 #include "guest_item.hpp"
+#include "loaded_object.hpp"
 #include "resident_wallet.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
@@ -70,11 +71,7 @@ namespace
     std::array<Unreal::FWeakObjectPtr, 64> qualified_escrows{};
     std::size_t next_qualified_escrow{};
 
-    template<typename T>
-    T* find(const Unreal::TCHAR* path)
-    {
-        return Unreal::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template<typename T>
     T* field(Unreal::UObject* object, const Unreal::TCHAR* name)

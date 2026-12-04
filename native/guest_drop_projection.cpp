@@ -4,6 +4,7 @@
 #include "guest_drop_maps.hpp"
 #include "guest_join.hpp"
 #include "host_resume.hpp"
+#include "loaded_object.hpp"
 #include "resident_avatar_equipment.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
@@ -40,7 +41,6 @@
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Rotator.hpp>
 #include <Unreal/UnrealInitializer.hpp>
-#include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -135,10 +135,7 @@ namespace
     std::atomic<bool> installed{}, retire_requested{};
     Clock::time_point next_check{};
 
-    template <class T> T* find(const U::TCHAR* path)
-    {
-        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template <class T> T* field(U::UObject* owner, const U::TCHAR* name)
     {

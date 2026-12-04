@@ -8,6 +8,7 @@
 #include "enemy_loot.hpp"
 #include "host_resume.hpp"
 #include "loot_escrow.hpp"
+#include "loaded_object.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
@@ -111,11 +112,7 @@ namespace
     constexpr int max_clients = 4;
     constexpr int max_effects = 256;
 
-    template <typename T>
-    T* find(const Unreal::TCHAR* path)
-    {
-        return Unreal::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template <typename T>
     T* field(Unreal::UObject* object, const Unreal::TCHAR* name)

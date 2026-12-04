@@ -8,6 +8,7 @@
 #include "host_resume.hpp"
 #include "interaction_input.hpp"
 #include "loot_escrow.hpp"
+#include "loaded_object.hpp"
 #include "resident_wallet.hpp"
 #include "shared_loot.hpp"
 #include "stock_cash.hpp"
@@ -39,7 +40,6 @@
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
-#include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
 
 namespace
@@ -171,10 +171,7 @@ namespace
     bool available() { return installed.load(std::memory_order_acquire) && U::IsInGameThreadRaw(); }
     Address address(const U::UObject* object) { return reinterpret_cast<Address>(object); }
 
-    template <class T> T* find(const U::TCHAR* path)
-    {
-        return U::UObjectGlobals::StaticFindObject<T*>(nullptr, nullptr, path);
-    }
+    using silverfish::loaded_objects::find;
 
     template <class T> T* field(U::UObject* object, const U::TCHAR* name)
     {
