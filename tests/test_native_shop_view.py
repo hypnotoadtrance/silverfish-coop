@@ -123,7 +123,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         game = {"state": "hosting", "map": area, "native_guest_save_retention": True}
         host = SimpleNamespace(native_guest=True, native_zones=True, native_profile=object(), resident_native_host=True,
                                stopping=False, transitioning=False, native_checkpoint_unsafe=False, last_game=game,
-                               last_seen=time.monotonic(), control=Mock(), checkpoint_native=AsyncMock(),
+                               last_seen=time.monotonic(), zone_epoch=epoch, control=Mock(), checkpoint_native=AsyncMock(),
                                native_pickup=Mock(), pending_guest_saves={"guest": (pawn,)},
                                native_recipients=lambda: {"guest": {"pawn": pawn, "connected": True}},
                                party=party.load_party(None))

@@ -5,7 +5,7 @@ import math
 import re
 import time
 
-from . import party
+from . import native_loot, party
 from .content_paths import actor_package, item_class_name
 from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_map_preflight import valid_campaign_package
@@ -215,18 +215,27 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     if merchant is not None and (not guest or not resident and (area, merchant) != (OBSERVATORY, CASTAWAY_ACTOR)):
         raise party.RuleError("native_finite_shop_merchant_unavailable")
     merchant_args = (merchant,) if merchant is not None else ()
-    if not guest:
-        if area != SCIENTIST_SHOP or action not in ACTIONS[:2]:
-            raise party.RuleError("native_scientist_host_camera_purchase_only")
-        pawn = host.last_game.get("pawns", {}).get("local", {}).get("name")
-    else:
-        member = host.native_recipients().get(character)
-        pawn = member["pawn"] if member and member["connected"] else None
+    if not guest and (area != SCIENTIST_SHOP or action not in ACTIONS[:2]):
+        raise party.RuleError("native_scientist_host_camera_purchase_only")
+    pawn = native_loot._scope(host, character)
     if not pawn or host.party["wipe"] is not None or character in host.party["pending_spawns"]:
         reason = "native_finite_shop_host_unavailable" if character == "host" else "native_finite_shop_guest_unavailable"
         raise party.RuleError(reason)
     if host.party["players"][character]["downed"]:
         raise party.RuleError("downed")
+    visit = (host.zone_epoch, area, host.last_game.get("save_scope")) if resident else None
+
+    def require_current_visit():
+        if visit is None:
+            return
+        game = host.last_game
+        player = host.party["players"].get(character)
+        if (host.stopping or host.transitioning or host.native_checkpoint_unsafe or game.get("state") != "hosting"
+                or (host.zone_epoch, game.get("map"), game.get("save_scope")) != visit
+                or native_loot._scope(host, character) != pawn or not player or player["downed"]
+                or host.party["wipe"] is not None or character in host.party["pending_spawns"]):
+            raise party.RuleError("native_finite_shop_scope_changed")
+
     listing_only = action == "native-finite-shop-list"
     quote_only = action == "native-finite-shop-sale-quote"
     sale = quote_only or action == "native-finite-shop-sell"
@@ -269,10 +278,13 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         arguments = (pawn,)
     try:
         snapshot = await bridge.command(preflight, *arguments, *merchant_args, timeout=6)
+    except LocalCommandNotSubmitted as error:
+        raise party.RuleError("finite_shop_refused_bridge_busy") from error
     except RuntimeError as error:
         if str(error).startswith("finite_shop_refused_"):
             raise party.RuleError(str(error)) from error
         raise
+    require_current_visit()
     listing = matching_report(snapshot, area, pawn, "sale-quote" if sale else "listed", guest=guest, merchant=merchant,
                               resident=resident)
     if (listing["wallet_before"] != listing["wallet_after"] or listing["merchant_cash_before"] != listing["merchant_cash_after"]
@@ -312,9 +324,13 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     if guest:
         from .native_inventory import retain_guest_save
 
-        defer_save = await retain_guest_save(host, bridge, character, pawn)
+        try:
+            defer_save = await retain_guest_save(host, bridge, character, pawn)
+        except LocalCommandNotSubmitted as error:
+            raise party.RuleError("finite_shop_refused_bridge_busy") from error
     else:
         defer_save = host.last_game.get("native_guest_save_retention") is True
+    require_current_visit()
     if resident and not defer_save:
         raise party.RuleError("native_finite_shop_guest_retention_unavailable")
     if not defer_save:

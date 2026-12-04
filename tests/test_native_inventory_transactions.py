@@ -3,12 +3,13 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_computer_board, native_finite_shop, native_inventory, party
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_tape_profiles import BLANK_CLASS
 from tools.silverfish.runtime import Bridge, read_json, write_json
@@ -34,7 +35,7 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
 
         return SimpleNamespace(
             native_zones=True, native_guest=True, native_profile=True, stopping=False, transitioning=False,
-            native_checkpoint_unsafe=False, last_seen=time.monotonic(), party=state, control=Mock(),
+            native_checkpoint_unsafe=False, last_seen=time.monotonic(), zone_epoch="e" * 32, party=state, control=Mock(),
             last_game={"state": "hosting", "map": area, "pawns": {"local": {"name": HOST_PAWN}}},
             native_recipients=lambda: {GUEST: {"pawn": PAWN, "connected": True}},
             roles=lambda: {"host": "host", "guest": GUEST},
@@ -174,6 +175,66 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         result = await native_finite_shop.perform(host, bridge, "host", "native-finite-shop-buy", f"{GUID}@125", OPERATION_ID)
         self.assertEqual(result["native_finite_purchase"]["wallet_after"], 875)
         self.assertEqual(host.checkpoint_native.await_args.kwargs.get("require_guest_frames", frozenset()), frozenset())
+
+    async def test_resident_trade_drops_quote_if_guest_or_visit_changes_during_retention(self):
+        area, action = OBSERVATORY, "native-finite-shop-buy"
+        actor = native_finite_shop.MERCHANTS[area]
+        for changed in ("disconnect", "pawn", "epoch", "save"):
+            with self.subTest(changed=changed):
+                host = self.host_without_fresh_guest_frame(area)
+                host.resident_native_host = True
+                host.last_game["save_scope"] = "1" * 32
+                participants = host.native_recipients()
+                host.native_recipients = lambda: participants
+                listing = self.shop_frame(area, PAWN, "listed")
+                purchase = self.shop_frame(area, PAWN, "purchased", wallet_delta=-125)
+                offer = purchase["native_finite_shop"]["offers"][0]
+                purchase["native_finite_shop"]["inventory_row"] = {"guid": GUID, "class_path": offer["class_path"],
+                                                                   "text": "(Stack=1)"}
+                for frame in (listing, purchase):
+                    frame[native_finite_shop.REPLY] = True
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[listing, purchase]))
+
+                async def retain(*args):
+                    if changed == "disconnect":
+                        participants[GUEST]["connected"] = False
+                    elif changed == "pawn":
+                        participants[GUEST]["pawn"] = "replacement pawn"
+                    elif changed == "epoch":
+                        host.zone_epoch = "f" * 32
+                    else:
+                        host.last_game["save_scope"] = "2" * 32
+                    return True
+
+                with patch.object(native_inventory, "retain_guest_save", side_effect=retain):
+                    with self.assertRaisesRegex(party.RuleError, "native_finite_shop_scope_changed"):
+                        await native_finite_shop.perform(host, bridge, GUEST, action, f"{GUID}@125", OPERATION_ID,
+                                                         merchant=actor)
+                bridge.command.assert_awaited_once_with("native-finite-shop-list", PAWN, actor, timeout=6)
+                host.checkpoint_native.assert_not_awaited()
+                self.assertEqual(host.party["economy"]["wallet"], 1000)
+                self.assertFalse(host.party["receipts"])
+                self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+
+    async def test_resident_trade_reports_busy_before_a_mutation_can_start(self):
+        area, action = OBSERVATORY, "native-finite-shop-buy"
+        actor = native_finite_shop.MERCHANTS[area]
+        for blocked in ("quote", "retain"):
+            with self.subTest(blocked=blocked):
+                host = self.host_without_fresh_guest_frame(area)
+                host.resident_native_host = True
+                listing = dict(self.shop_frame(area, PAWN, "listed"), **{native_finite_shop.REPLY: True})
+                busy = LocalCommandNotSubmitted("game did not claim trade preflight")
+                command = AsyncMock(side_effect=[busy if blocked == "quote" else listing])
+                bridge = SimpleNamespace(local_bridge=object(), command=command)
+                with patch.object(native_inventory, "retain_guest_save", side_effect=busy) as retain:
+                    with self.assertRaisesRegex(party.RuleError, "finite_shop_refused_bridge_busy"):
+                        await native_finite_shop.perform(host, bridge, GUEST, action, f"{GUID}@125", OPERATION_ID,
+                                                         merchant=actor)
+                self.assertEqual(retain.await_count, int(blocked == "retain"))
+                command.assert_awaited_once_with("native-finite-shop-list", PAWN, actor, timeout=6)
+                host.checkpoint_native.assert_not_awaited()
+                self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
 
     async def test_resident_purchase_recovers_the_minted_item_after_an_incomplete_reply_and_readback_timeout(self):
         host = self.host_without_fresh_guest_frame(OBSERVATORY)
