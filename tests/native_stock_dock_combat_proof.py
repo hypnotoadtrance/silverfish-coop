@@ -1763,13 +1763,10 @@ async def read_launcher_payload(fixture, kind):
     return {"reference": int(reference), "position": tuple(map(float, position))}
 
 
-async def stage_spent_launcher_gas(fixture):
+async def stage_launcher_gas(fixture):
     raw = await fixture_reply(fixture, 194, "payload-launch|gas")
     assert raw == b"stock-dock-payload-launched", raw
     await wait_gas_phase(fixture, b"active", 12)
-    await wait_gas_phase(fixture, b"inactive", 105)
-    await wait_gas_phase(fixture, b"retired", 20)
-    return await read_launcher_payload(fixture, "gas")
 
 
 async def clear_spent_launcher_gas(fixture):
@@ -1793,6 +1790,9 @@ async def launcher_payload(shared, fixture, identity, kind, *, host=False, obser
     if host:
         assert await action("launch") == b"stock-dock-payload-launched"
         try:
+            if observe_lifetime:
+                resting = await action("rest", retry=(b"dock_payload_fixture_waiting_flare_contact",))
+                assert resting == b"stock-dock-flare-resting", resting
             first = await read_launcher_payload(fixture, kind)
             record(shared, f"b-{prefix}-published", identity, **first)
             replica = await witness(shared, f"a-{prefix}-replica", identity)

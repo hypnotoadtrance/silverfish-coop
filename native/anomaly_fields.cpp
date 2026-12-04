@@ -2329,7 +2329,11 @@ namespace silverfish::native_anomaly_fields
     {
         maintain_resident_traps(world, host);
         maintain_resident_lingering(world, host);
-        if (host) maintain_resident_glass(world);
+        if (host)
+        {
+            maintain_resident_glass(world);
+            if (U::IsInGameThreadRaw() && resident_listen_world(world)) maintain_projectile_gas(world, true);
+        }
         maintain_resident_pyro_jets(world, host);
     }
 
@@ -2723,7 +2727,6 @@ namespace silverfish::native_anomaly_fields
     {
         if (U::IsInGameThreadRaw()) retire_finished_flares(world);
         if (!U::IsInGameThreadRaw() || !resident_listen_world(world)) return {};
-        maintain_projectile_gas(world, true);
         std::string rows;
         const auto now = Clock::now();
         for (const auto& cue : stock_explosions)

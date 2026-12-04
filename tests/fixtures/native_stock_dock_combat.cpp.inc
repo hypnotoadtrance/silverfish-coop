@@ -1167,6 +1167,21 @@ namespace
             return !host && predicted == 1 && !child ? "stock-dock-payload-local" : "dock_payload_fixture_waiting_prediction";
         if (verb == "payload-absent")
             return !child && !predicted ? "stock-dock-payload-absent" : "dock_payload_fixture_unexpected_actor";
+        if (flare && host && verb == "payload-rest")
+        {
+            if (active != kind) return "dock_payload_fixture_wrong_launch";
+            if (!child || !bool_field(child, STR("HitGround"), true)) return "dock_payload_fixture_waiting_flare_contact";
+            auto* mesh = object_field(child, STR("PropMesh"));
+            namespace reflection = silverfish::weather_reflection;
+            reflection::Call simulate{mesh, STR("/Script/Engine.PrimitiveComponent:SetSimulatePhysics"), 1, 1};
+            if (!live(mesh) || mesh->GetOuterPrivate() != child || object_field(child, STR("RootComponent")) != mesh ||
+                !simulate.set_bool(STR("bSimulate"), 0, false)) return "dock_payload_fixture_flare_rest_unavailable";
+            // Keep this trial in the stock effect graph long enough to observe
+            // its fade. A canister falling out of the level is a separate case.
+            simulate.invoke(mesh);
+            return reflection::read_bool(mesh, STR("/Script/Engine.SceneComponent:IsAnySimulatingPhysics")) == false
+                ? "stock-dock-flare-resting" : "dock_payload_fixture_flare_rest_unavailable";
+        }
         if (flare && verb == "payload-phase")
         {
             if (!child) return "stock-dock-payload-gone";
