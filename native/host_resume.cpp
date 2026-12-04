@@ -936,7 +936,12 @@ save::TitleResult resume::change_ordinary_recovery(U::UWorld* world, std::string
         return refused("wipe_recovery_route_unavailable");
 
     auto seat = observe_ordinary_host(world, route.source);
-    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members, true, absent))
+    if (!seat) return refused("wipe_recovery_scope_unavailable");
+    // The stock census can retire the connection before the detached save
+    // registry has seen the departure. Keep the original captured generation.
+    if (!absent.empty() && !guests::reconcile(seat->roster, ordinary->save.Get(), ordinary->id).accepted)
+        return refused("wipe_recovery_retained_guests_pending");
+    if (!ordinary_travel_checkpoint(seat->roster, host_generation, members, true, absent))
         return refused("wipe_recovery_checkpoint_changed");
     OrdinaryObservation departure{session::Phase::hosting, ordinary->id, ordinary->generation, route.source, ordinary->port};
     departure.connection = std::move(seat->connection);
