@@ -5497,6 +5497,7 @@ async def prove_guest_npc_ballistic(shared, fixture, client, identity, key, *, f
                 runtime.write_json(shared / "a-stock-npc-defeat-flight.json", {
                     **identity, "key": key, "shot": sequence, "trace": trace,
                 })
+            assert "|awaiting-npc-reference" in trace, ("The fatal stock hit did not exercise deferred identity", trace)
 
         def outcome():
             if refusal := rejected.get(sequence):
