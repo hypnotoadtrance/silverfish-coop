@@ -3,10 +3,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4, uuid5
 
-from tools.silverfish import link
+from tools.silverfish import direct_ip, link, service
 from tools.silverfish.title_join_settings import MAX_CHARACTERS, MAX_IMPORTS, TitleJoinSettings
 
 
@@ -114,6 +114,32 @@ class TitleJoinSettingsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(character, f"{CHARACTER}\tÀlex")
         photos.assert_awaited_once_with({account})
         self.assertTrue(settings.resolve(GEN, identity, CHARACTER).is_file())
+
+    async def test_native_catalogue_survives_profile_image_timeout(self):
+        account = "76561198000000002"
+        reply = {"ok": True, "characters": [ROW], "creator": {"name": "Steam Test Guest", "steam_account": account}}
+        pending = asyncio.Event()
+
+        async def stalled_avatar(accounts):
+            self.assertEqual(accounts, {account})
+            await pending.wait()
+
+        connection = Mock()
+        photos = AsyncMock(side_effect=stalled_avatar)
+        settings = TitleJoinSettings(self.work, self.bridge, direct_profile=self.bridge, native_title=True,
+                                     profile_avatars=photos, timeout=.2)
+        self.addAsyncCleanup(settings.close)
+        settings.begin_native(GEN)
+        with (patch.object(service, "staged_build", return_value="build"),
+              patch.object(service, "validate_invite"),
+              patch.object(service, "_character_catalog", AsyncMock(return_value=reply)),
+              patch.object(direct_ip, "connect", AsyncMock(return_value=connection)),
+              patch("tools.silverfish.title_join_settings._AVATAR_LOOKUP_TIMEOUT", .01, create=True)):
+            catalogue = await settings.connect_native(GEN, "127.0.0.1", "7777")
+        self.assertEqual(catalogue.characters, ((CHARACTER, "Àlex"),))
+        self.assertEqual((catalogue.creator, catalogue.creator_image), ("Steam Test Guest", "-"))
+        self.assertIs(settings.resolve(GEN, catalogue.import_id, CHARACTER), connection)
+        photos.assert_awaited_once_with({account})
 
     async def test_create_retries_one_host_operation_when_the_receipt_is_lost(self):
         names = {CHARACTER: ROW["name"]}

@@ -28,6 +28,7 @@ RESPONSE_FILE = "title-join-response.tsv"
 MAX_IMPORTS = 4
 MAX_CHARACTERS = 64
 MAX_OPERATIONS = 128
+_AVATAR_LOOKUP_TIMEOUT = .75
 _REQUEST_LIMIT = INVITE_LIMIT + 512
 _RESPONSE_LIMIT = 30 * 1024
 _ENVELOPE = re.compile(rb"1\t([0-9a-f]{32})\t([0-9a-f]{32})\t")
@@ -391,7 +392,7 @@ class TitleJoinSettings:
     def _error(self, operation_id, code):
         self._outbox = f"1\t{self._generation}\t{operation_id}\terror\t{code}\t0\n".encode("ascii")
 
-    async def _fetch(self, draft, name, operation_id, appearance=None, profile=None):
+    async def _fetch(self, draft, name, operation_id, appearance=None, profile=None, *, deadline=None):
         async def request(name, operation_id, refusal, **creation):
             draft.verify()
             try:
@@ -411,7 +412,9 @@ class TitleJoinSettings:
                 raise _DraftError(refusal)
             return reply
 
-        async with asyncio.timeout(self._timeout):
+        if deadline is None:
+            deadline = asyncio.get_running_loop().time() + self._timeout
+        async with asyncio.timeout_at(deadline):
             created = None
             if name is not None:
                 creation = {"appearance": appearance} if appearance is not None else {}
@@ -426,16 +429,21 @@ class TitleJoinSettings:
             characters = _roster(reply.get("characters"))
             if created is not None and created not in characters:
                 raise _DraftError("catalog_invalid")
-            creator, image = None, "-"
-            owner = reply.get("creator")
-            if isinstance(owner, dict) and owner.keys() == {"name", "steam_account"}:
-                display_name, account = owner["name"], owner["steam_account"]
-                if (isinstance(display_name, str) and 1 <= len(display_name) <= 64 and display_name.isprintable()
-                        and display_name == display_name.strip() and valid_steam_account(account)):
-                    creator = display_name
-                    if self._profile_avatars is not None and characters:
-                        image = (await self._profile_avatars({account})).get(account, "-")
-            return characters, creator, image
+
+        creator, image = None, "-"
+        owner = reply.get("creator")
+        if isinstance(owner, dict) and owner.keys() == {"name", "steam_account"}:
+            display_name, account = owner["name"], owner["steam_account"]
+            if (isinstance(display_name, str) and 1 <= len(display_name) <= 64 and display_name.isprintable()
+                    and display_name == display_name.strip() and valid_steam_account(account)):
+                creator = display_name
+                if self._profile_avatars is not None and characters:
+                    try:
+                        async with asyncio.timeout(_AVATAR_LOOKUP_TIMEOUT):
+                            image = (await self._profile_avatars({account})).get(account, "-")
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+        return characters, creator, image
 
     async def _connect(self, draft: _Direct, payload: bytes):
         return await self._connect_endpoint(draft, _endpoint(payload))
@@ -450,7 +458,8 @@ class TitleJoinSettings:
                 raise _DraftError("direct_identity_verification_failed")
             fingerprint = steam_fingerprint
         build = staged_build(self._work)
-        async with asyncio.timeout(self._timeout):
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        async with asyncio.timeout_at(deadline):
             try:
                 draft.connection = await direct_ip.connect(self._direct_profile, address, port, password, build, PROTOCOL,
                                                            verified_fingerprint=fingerprint, require_trust=True)
@@ -466,7 +475,7 @@ class TitleJoinSettings:
                     self._qualify_connection(invite)
             except ValueError:
                 raise _DraftError("incompatible_game_or_protocol") from None
-            return await self._fetch(draft, None, None)
+        return await self._fetch(draft, None, None, deadline=deadline)
 
     def _queue(self, request):
         operation_id, fingerprint = request.operation_id, request.fingerprint

@@ -729,7 +729,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(guest.transport.lobby, LOBBY)
         self.assertEqual(list(mailbox.iterdir()), [])
 
-    async def test_two_steam_guests_create_characters_without_reopening_the_catalogue(self):
+    async def test_two_steam_guests_create_characters_during_travel_without_profile_images(self):
         _, host, _ = await self.start(HOST, native_title=True)
         identity = link.make_server_identity()
         fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
@@ -740,6 +740,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                                  native_backend=None, native_events=False, native_guest=False)
         enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
                                           steam_profile=host.transport.peer_profile)
+        authority.transitioning = True
         created = set()
         all_creating = asyncio.Event()
         arrivals = set()
@@ -771,8 +772,10 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
         async def join_and_create(account, name):
             api, seat, directory = await self.start(account, native_title=True)
+            photos = AsyncMock(side_effect=OSError("Steam profile unavailable"))
             settings = TitleJoinSettings(self.directory, directory, direct_profile=directory,
-                                         endpoint_fingerprint=seat.fingerprint_for, native_title=True, timeout=9)
+                                         endpoint_fingerprint=seat.fingerprint_for, profile_avatars=photos,
+                                         native_title=True, timeout=9)
             self.addAsyncCleanup(settings.close)
             forms = JoinForms(settings, lambda: generation, steam=seat.title_join)
             self.addAsyncCleanup(forms.close)
@@ -784,6 +787,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             page = await forms.resume_creator(generation, attempt, GuestCharacter(name, appearance, profile))
             self.assertEqual(page.name, "join-catalogue")
             self.assertIn(name, {choice.label for choice in page.choices}, page.note)
+            photos.assert_awaited_once_with({str(account)})
             key, = (choice.key for choice in page.choices if choice.label == name)
             await forms.handle(key, {})
             selected = await forms.handle("confirm", {})

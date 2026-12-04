@@ -219,6 +219,18 @@ class RuntimeAdmissionTests(unittest.TestCase):
         self.assertEqual(self.store.status(), self.old_status)
         self.host.enrollment.reserve.assert_not_called()
 
+    def test_travel_preserves_authenticated_catalogue_access_without_a_game_route(self):
+        self.host.transitioning = True
+        request = {key: self.old_request[key] for key in ("guest_id", "credential", "game_build", "protocol_version")}
+        request["catalog"] = True
+        self.assertEqual(self.host.admit(request),
+                         {"accepted": True, "game_access": False, "session_id": self.control.generation})
+        self.assertEqual(self.host.admit(dict(request, credential="wrong"))["reason"], "guest_unavailable")
+        self.assertEqual(self.host.admit(dict(request, game_build="different"))["reason"],
+                         "incompatible_game_or_protocol")
+        self.assertEqual(self.host.admit(self.fresh_request)["reason"], "travel_in_progress")
+        self.assert_old_state()
+
     def test_fresh_runtime_is_parked_until_the_old_native_seat_retires(self):
         refusal = {"accepted": False, "reason": NATIVE_RUNTIME_RETIRING}
         self.assertEqual(self.host.admit(self.fresh_request), refusal)

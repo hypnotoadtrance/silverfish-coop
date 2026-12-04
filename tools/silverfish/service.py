@@ -643,16 +643,17 @@ class Host:
     def admit(self, request: dict) -> dict:
         if self.stopping:
             return {"accepted": False, "reason": "host_unavailable"}
-        if self.transitioning:
-            return {"accepted": False, "reason": "travel_in_progress"}
         if request["protocol_version"] != PROTOCOL or request["game_build"] != self.game_build:
             return {"accepted": False, "reason": "incompatible_game_or_protocol"}
+        # Catalogue links use the campaign store and never reserve a native travel seat.
         if request.get("catalog") is True:
             try:
                 self.store.list_characters(request["guest_id"], request["credential"])
             except CampaignError:
                 return {"accepted": False, "reason": "guest_unavailable"}
             return {"accepted": True, "game_access": False, "session_id": self.control.generation}
+        if self.transitioning:
+            return {"accepted": False, "reason": "travel_in_progress"}
         if reason := self.restart_admission_refusal(request, capacity=1):
             return {"accepted": False, "reason": reason}
         if self.guest and self.guest["guest_id"] != request["guest_id"]:
