@@ -1169,9 +1169,9 @@ async def guest_warehouse_roster(shared, fixture, client, identity):
             native_removal = True
         return rows
 
-    def read_and_observe(reply):
+    def read_and_observe(reply, **kwargs):
         nonlocal observed
-        result = read(reply)
+        result = read(reply, **kwargs)
         patch = reply.get(gameplay_snapshot.DELTA, {}).get(gameplay_snapshot.ROSTER_CHANGES, {}).get(
             native_destructibles.KEY)
         if patch and WAREHOUSE_PLANK in patch["removed"]:
@@ -1192,7 +1192,8 @@ async def guest_warehouse_roster(shared, fixture, client, identity):
         await wait_for(lambda: observed, "the stock plank removal in a received sparse roster", timeout=10)
         patch_rows, actors = observed
         assert WAREHOUSE_PLANK not in actors and set(stage["padding"]) <= set(actors)
-        await wait_for(lambda: client.destructible_playback.applied == (client.stock_interaction_scope(), actors),
+        await wait_for(lambda: client.destructible_playback.applied == (
+                           client.stock_interaction_scope(), client.last_game.get("save_scope"), actors),
                        "the native game bridge acknowledging the reconstructed roster", timeout=10)
     assert native_removal and client.transport.statistics()[counter] > decoded
     record(shared, "a-stock-warehouse-roster-proof", identity, verified=True,
