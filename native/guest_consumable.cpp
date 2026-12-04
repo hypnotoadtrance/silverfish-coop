@@ -1237,7 +1237,7 @@ namespace
         if (extension != body.npos && std::ranges::count(body, '|') == 4)
         {
             auto timed = body.substr(extension + 1);
-            if (const auto separator = timed.find('@'); separator != timed.npos)
+            if (const auto separator = timed.find('~'); separator != timed.npos)
             {
                 std::int64_t origin{};
                 if (!parse_number(timed.substr(0, separator), origin) || origin < 0) return false;
@@ -2559,7 +2559,7 @@ std::optional<std::string> silverfish::native_guest_consumable::remaining_timed_
             std::max<std::int64_t>(0, *now - guest_timed_clock.local_ticks);
         const auto available = std::numeric_limits<std::int64_t>::max() - guest_timed_clock.host_ticks;
         const auto origin = guest_timed_clock.host_ticks + std::min(local_elapsed, available);
-        return std::format("{}@{}", origin, *encoded);
+        return std::format("{}~{}", origin, *encoded);
     }
     return encoded;
 }
