@@ -9,6 +9,7 @@
 
 #include <Unreal/Engine/UDataTable.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/World.hpp>
 
@@ -50,6 +51,7 @@ namespace
     constexpr auto validate_turnins = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnIn_Contracts");
     constexpr auto accept = STR("/Game/Classes/GUI/SubWidgets/Quest_DetailsWindow_Widget.Quest_DetailsWindow_Widget_C:AddQuest");
     constexpr auto turnin = STR("/Game/Classes/GUI/SubWidgets/Quest_TurnIn_Widget.Quest_TurnIn_Widget_C:TurnIn");
+    constexpr auto setup_turnin = STR("/Game/Classes/GUI/SubWidgets/Quest_TurnIn_Widget.Quest_TurnIn_Widget_C:SetUp_Data");
     constexpr auto close_stock = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:CloseMenu");
     constexpr auto quest_schema = STR("/Game/Classes/Libraries/Structs/Quest_Struct.Quest_Struct");
     constexpr auto quest_table = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
@@ -477,8 +479,41 @@ namespace
         }
     };
 
+    bool paint_turnin(U::UObject* row, U::UObject* save, U::FNameProperty* identity, U::FStructProperty* payload)
+    {
+        const auto key = identity->GetPropertyValueInContainer(row);
+        auto* data = payload->ContainerPtrToValuePtr<void>(row);
+        const auto changed = journal::copy_turnin_preview(save, key, payload, data);
+        if (!changed.has_value() || !*changed) return changed.has_value();
+        auto* setup = blueprint(row, setup_turnin, 0, 0);
+        auto* table = find<U::UDataTable>(quest_table);
+        auto* consumes = field<U::FBoolProperty>(payload->GetStruct().Get(),
+            STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
+        if (!setup || setup->GetReturnProperty() || !exact(table, STR("/Script/Engine.DataTable")) ||
+            table->GetRowStruct().Get() != payload->GetStruct().Get() || table->FindRowUnchecked(U::FName{}) || !consumes)
+            return false;
+        auto* warning = object_field(row, STR("ScrollBox_TurnIn_Warning"));
+        engine::Call visibility{warning, STR("/Script/UMG.Widget:SetVisibility"), 1, 1};
+        const auto* input = visibility.param<U::FEnumProperty>(STR("InVisibility"), 0, 1);
+        const auto* type = input ? input->GetEnum().Get() : nullptr;
+        if (!type || type->GetPathName() != STR("/Script/UMG.ESlateVisibility")) return false;
+        if (consumes->GetPropertyValueInContainer(data))
+        {
+            visibility.copy_at(0, std::uint8_t{0});
+            visibility.invoke(warning);
+        }
+        // Stock setup keeps the supplied struct when its table lookup misses.
+        // Only this hidden widget temporarily has no ID. The table and journal stay intact.
+        identity->SetPropertyValueInContainer(row, U::FName{});
+        try { row->ProcessEvent(setup, nullptr); }
+        catch (...) { identity->SetPropertyValueInContainer(row, key); throw; }
+        identity->SetPropertyValueInContainer(row, key);
+        return identity->GetPropertyValueInContainer(row) == key &&
+            journal::copy_turnin_preview(save, key, payload, data) == std::optional{false};
+    }
+
     bool read_rows(U::UObject* menu, const U::TCHAR* list_name, const U::TCHAR* row_type,
-        const std::vector<U::FName>& expected)
+        const std::vector<U::FName>& expected, U::UObject* save = nullptr)
     {
         auto* list = object_field(menu, list_name);
         if (!exact(list, STR("/Script/UMG.VerticalBox"))) return false;
@@ -504,6 +539,7 @@ namespace
             if (!id || !payload || payload->GetStruct().Get() != schema) return false;
             const auto key = id->GetPropertyValueInContainer(row);
             if (std::ranges::find(expected, key) == expected.end() || std::ranges::find(seen, key) != seen.end()) return false;
+            if (save && !paint_turnin(row, save, id, payload)) return false;
             seen.push_back(key);
         }
         return true;
@@ -551,7 +587,7 @@ namespace
         return restored && screen.validations == 1 && stock_menu(screen, menu) &&
             top_menu(screen.controller.Get()) == menu &&
             read_rows(menu, STR("VerticalBox_ContractsList"), listed_type, screen.offers) &&
-            read_rows(menu, STR("VerticalBox_CompletedList"), turnin_type, screen.turnins) &&
+            read_rows(menu, STR("VerticalBox_CompletedList"), turnin_type, screen.turnins, screen.save.Get()) &&
             reveal(screen);
     }
 

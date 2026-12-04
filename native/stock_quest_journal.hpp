@@ -81,6 +81,8 @@ namespace silverfish::native_stock_quest_journal
     std::string canonical_rows(const session_observation::Snapshot& host);
     bool inactive_or_at_step(RC::Unreal::UObject* canonical, std::string_view quest, int step);
     std::optional<int> active_step(RC::Unreal::UObject* canonical, std::string_view quest);
+    std::optional<bool> copy_turnin_preview(RC::Unreal::UObject* save, const RC::Unreal::FName& quest,
+        RC::Unreal::FStructProperty* property, void* destination);
     bool active_item_objective(RC::Unreal::UObject* canonical, const RC::Unreal::FName& quest,
         RC::Unreal::UClass* item);
     std::optional<int> save_flag(RC::Unreal::UObject* canonical, std::string_view key);

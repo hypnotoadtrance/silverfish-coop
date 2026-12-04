@@ -895,6 +895,21 @@ std::optional<int> journal::active_step(U::UObject* canonical, std::string_view 
     return entry ? std::optional{rows.step->GetPropertyValueInContainer(entry)} : std::nullopt;
 }
 
+std::optional<bool> journal::copy_turnin_preview(U::UObject* save, const U::FName& quest,
+    U::FStructProperty* property, void* destination)
+{
+    QuestMap rows;
+    if (!U::IsInGameThreadRaw() || quest.IsNone() || !destination || !property ||
+        !rows.bind(save) || property->GetStruct().Get() != rows.type || !rows.bind_display()) return {};
+    const auto* source = rows.entries.find_value(rows.entries.data(save), quest);
+    if (!source || !rows.valid_details(source)) return {};
+    if (rows.same_display(source, destination)) return false;
+    for (auto* field : rows.display)
+        field->CopyCompleteValue(field->ContainerPtrToValuePtr<void>(destination),
+            field->ContainerPtrToValuePtr<void>(source));
+    return rows.same_display(source, destination) ? std::optional{true} : std::nullopt;
+}
+
 bool journal::active_item_objective(U::UObject* canonical, const U::FName& quest, U::UClass* item)
 {
     QuestMap rows;
