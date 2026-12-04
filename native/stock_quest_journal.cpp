@@ -142,9 +142,20 @@ namespace
         U::UScriptStruct* type{};
         U::FStructProperty* row{};
         U::FIntProperty *step{}, *final{};
+        U::FIntProperty *cash{}, *xp{};
+        U::FBoolProperty* consumed{};
+        U::FArrayProperty* rewards{};
+        U::FClassProperty* reward{};
         U::FNameProperty* track{};
         NameMap entries;
-        std::array<U::FProperty*, 7> display{};
+        std::array<U::FProperty*, 11> display{};
+
+        bool bind_steps()
+        {
+            step = field<U::FIntProperty>(type, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+            final = field<U::FIntProperty>(type, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
+            return step && step->GetSize() == sizeof(int) && final && final->GetSize() == sizeof(int);
+        }
 
         bool bind(U::UObject* save)
         {
@@ -152,11 +163,9 @@ namespace
             type = find<U::UScriptStruct>(quest_path);
             auto* quests = field<U::FMapProperty>(save, STR("ActiveQuests"));
             row = quests ? U::CastField<U::FStructProperty>(quests->GetValueProp()) : nullptr;
-            step = field<U::FIntProperty>(type, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
-            final = field<U::FIntProperty>(type, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
             track = field<U::FNameProperty>(type, STR("TrackFlag_ForStep_111_31112EA54B887C1D869E1291BC819774"));
             return type && row && row->GetStruct().Get() == type && row->GetSize() == type->GetStructureSize() &&
-                step && step->GetSize() == sizeof(int) && final && final->GetSize() == sizeof(int) &&
+                bind_steps() &&
                 track && track->GetSize() == sizeof(U::FName) && entries.bind(save, STR("ActiveQuests"), row, sparse_limit);
         }
 
@@ -178,13 +187,21 @@ namespace
             auto* descriptions = field<U::FArrayProperty>(type, STR("Descriptions_ByStep_20_CE78450B4708786A5D7D71BFE2D3DE0B"));
             auto* images = field<U::FArrayProperty>(type, STR("Images_ByStep_92_0AB9A29B482457A8FB719ABB327DDD56"));
             auto* objectives = objective_items();
+            cash = field<U::FIntProperty>(type, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+            xp = field<U::FIntProperty>(type, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+            consumed = field<U::FBoolProperty>(type, STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
+            rewards = field<U::FArrayProperty>(type, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
+            reward = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+            auto* base_item = find<U::UClass>(item_path);
             auto* texture_type = find<U::UClass>(STR("/Script/Engine.Texture2D"));
             auto* detail = descriptions ? U::CastField<U::FTextProperty>(descriptions->GetInner()) : nullptr;
             auto* image = images ? U::CastField<U::FObjectProperty>(images->GetInner()) : nullptr;
             if (!name || !giver || !kind || !texture_type || !objectives || !icon ||
                 icon->GetPropertyClass().Get() != texture_type || !detail || detail->GetArrayDim() != 1 ||
-                !image || image->GetArrayDim() != 1 || image->GetPropertyClass().Get() != texture_type) return false;
-            display = {name, giver, kind, icon, descriptions, images, objectives};
+                !image || image->GetArrayDim() != 1 || image->GetPropertyClass().Get() != texture_type ||
+                !cash || !xp || !consumed || !base_item || !reward || reward->GetArrayDim() != 1 ||
+                reward->GetMetaClass().Get() != base_item || !bind_steps()) return false;
+            display = {name, giver, kind, icon, descriptions, images, objectives, cash, xp, consumed, rewards};
             return true;
         }
 
@@ -463,7 +480,9 @@ namespace
                 if (source.empty())
                 {
                     if (!*display_bound || runtime_bytes >= journal::runtime_body_limit) continue;
-                    source = capture_runtime_display(quests, data);
+                    source = capture_runtime_offer(quests, data);
+                    if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes)
+                        source = capture_runtime_display(quests, data);
                     if (source.empty() || source.size() > journal::runtime_body_limit - runtime_bytes) continue;
                     runtime_bytes += source.size();
                 }
@@ -621,14 +640,23 @@ namespace
             if (value->source.starts_with("~"))
             {
                 runtime_bytes += value->source.size();
-                auto display = decode_runtime_display(value->source);
-                if (!display || runtime_bytes > journal::runtime_body_limit)
+                if (runtime_bytes > journal::runtime_body_limit)
                     return {"native_quest_journal_invalid_payload"};
                 const auto wide = RC::to_wstring(value->id);
                 const U::FName key{wide.c_str(), U::FNAME_Add};
                 if (wire_id(key) != value->id || !runtime_text_layout(quests)) continue;
                 PropertyValue definition{quests.row->AllocateAndInitializeValue(), {quests.row}};
-                if (!definition || !write_runtime_display(quests, definition.get(), *display)) continue;
+                if (!definition) continue;
+                if (value->source.find('^') != std::string::npos)
+                {
+                    if (!write_runtime_offer(quests, definition.get(), value->source, false)) continue;
+                }
+                else
+                {
+                    const auto display = decode_runtime_display(value->source);
+                    if (!display) return {"native_quest_journal_invalid_payload"};
+                    if (!write_runtime_display(quests, definition.get(), *display)) continue;
+                }
                 requested.push_back({std::move(*value), key, definition.get(), std::move(definition)});
                 continue;
             }
@@ -792,38 +820,9 @@ void journal::describe_offers(U::FStructProperty* offer_type, std::span<QuestTem
 
 bool journal::paint_runtime_offer(U::UScriptStruct* schema, void* prepared_row, std::string_view source)
 {
-    constexpr std::size_t fixed_terms = 5, reward_limit = 8;
-    if (!prepared_row || source.size() > runtime_row_limit) return false;
-    const auto divider = source.find('^');
-    if (divider == source.npos) return false;
-    const auto display = decode_runtime_display(source.substr(0, divider));
-    if (!display) return false;
-    std::vector<std::string_view> terms;
-    for (const auto term : std::views::split(source.substr(divider + 1), ';'))
-        terms.emplace_back(term.begin(), term.end());
-    if (terms.size() < fixed_terms || terms.size() > fixed_terms + reward_limit) return false;
-    const auto step = number(terms[0]), final = number(terms[1]), cash = number(terms[2]), xp = number(terms[3]);
-    if (!step || !final || *step < 1 || *step > *final || !cash || *cash < 0 || !xp || *xp < 0 ||
-        (terms[4] != "0" && terms[4] != "1")) return false;
-    const auto rewards = std::span{terms}.subspan(fixed_terms);
-    if (!std::ranges::all_of(rewards, [](auto path) { return display_asset_path(path, true); })) return false;
-
     QuestMap quests;
     quests.type = schema;
-    OfferFields fields;
-    if (!quests.bind_display() || !runtime_text_layout(quests) || !fields.bind(schema) ||
-        !write_runtime_display(quests, prepared_row, *display)) return false;
-    fields.step->SetPropertyValueInContainer(prepared_row, *step);
-    fields.final->SetPropertyValueInContainer(prepared_row, *final);
-    fields.cash->SetPropertyValueInContainer(prepared_row, *cash);
-    fields.xp->SetPropertyValueInContainer(prepared_row, *xp);
-    fields.consumed->SetPropertyValueInContainer(prepared_row, terms[4] == "1");
-    U::FScriptArrayHelper items(fields.rewards, fields.rewards->ContainerPtrToValuePtr<void>(prepared_row));
-    items.EmptyValues();
-    for (const auto path : rewards)
-        if (auto* item = local_display_asset(fields.reward_type, path, true))
-            fields.reward_type->SetObjectPropertyValue(items.GetRawPtr(items.AddValues(1)), item);
-    return true;
+    return quests.bind_display() && write_runtime_offer(quests, prepared_row, source, true);
 }
 
 void journal::resolve_followup_tables(U::UScriptStruct* schema, std::string_view parent,

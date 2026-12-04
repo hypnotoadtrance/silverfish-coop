@@ -1,4 +1,4 @@
-    // Runtime-only journal rows carry presentation fields. Script, rewards, and flags stay on the host.
+    // Runtime-only journal rows carry presentation and the reward preview. Settlement stays on the host.
     struct RuntimeDisplay
     {
         int kind{};
@@ -220,41 +220,51 @@
         return true;
     }
 
-    struct OfferFields
-    {
-        U::FIntProperty *step{}, *final{}, *cash{}, *xp{};
-        U::FBoolProperty* consumed{};
-        U::FArrayProperty* rewards{};
-        U::FClassProperty* reward_type{};
-
-        bool bind(U::UScriptStruct* schema)
-        {
-            step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
-            final = field<U::FIntProperty>(schema, STR("Objective_FinalStep_57_F5A16DBF4E231A030BBD9F864F62A14B"));
-            cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
-            xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
-            consumed = field<U::FBoolProperty>(schema, STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
-            rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
-            reward_type = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
-            const auto base = find<U::UClass>(item_path);
-            return step && final && cash && xp && consumed && base && reward_type && reward_type->GetArrayDim() == 1 &&
-                reward_type->GetMetaClass().Get() == base;
-        }
-    };
-
     std::string capture_runtime_offer(const QuestMap& quests, const void* source)
     {
         constexpr int reward_limit = 8;
-        OfferFields fields;
-        if (!fields.bind(quests.type)) return {};
         auto display = capture_runtime_display(quests, source);
         if (display.empty()) return {};
-        U::FScriptArrayHelper rewards(fields.rewards, fields.rewards->ContainerPtrToValuePtr<void>(source));
+        U::FScriptArrayHelper rewards(quests.rewards, quests.rewards->ContainerPtrToValuePtr<void>(source));
         if (rewards.Num() < 0 || rewards.Num() > reward_limit) return {};
-        display.append(std::format("^{};{};{};{};{}", fields.step->GetPropertyValueInContainer(source),
-            fields.final->GetPropertyValueInContainer(source), fields.cash->GetPropertyValueInContainer(source),
-            fields.xp->GetPropertyValueInContainer(source), fields.consumed->GetPropertyValueInContainer(source) ? 1 : 0));
+        const auto cash = quests.cash->GetPropertyValueInContainer(source);
+        const auto xp = quests.xp->GetPropertyValueInContainer(source);
+        if (cash < 0 || xp < 0) return {};
+        display.append(std::format("^{};{};{};{};{}", quests.step->GetPropertyValueInContainer(source),
+            quests.final->GetPropertyValueInContainer(source), cash, xp,
+            quests.consumed->GetPropertyValueInContainer(source) ? 1 : 0));
         for (int i = 0; i < rewards.Num(); ++i)
-            display.append(";").append(display_asset(fields.reward_type, rewards.GetRawPtr(i), true));
+            display.append(";").append(display_asset(quests.reward, rewards.GetRawPtr(i), true));
         return display.size() <= journal::runtime_row_limit ? std::move(display) : std::string{};
+    }
+
+    bool write_runtime_offer(const QuestMap& quests, void* prepared_row, std::string_view source, bool for_offer)
+    {
+        constexpr std::size_t fixed_terms = 5, reward_limit = 8;
+        if (!prepared_row || source.size() > journal::runtime_row_limit || !runtime_text_layout(quests)) return false;
+        const auto divider = source.find('^');
+        if (divider == source.npos) return false;
+        const auto display = decode_runtime_display(source.substr(0, divider));
+        if (!display) return false;
+        std::vector<std::string_view> terms;
+        for (const auto term : std::views::split(source.substr(divider + 1), ';'))
+            terms.emplace_back(term.begin(), term.end());
+        if (terms.size() < fixed_terms || terms.size() > fixed_terms + reward_limit) return false;
+        const auto step = number(terms[0]), final = number(terms[1]), cash = number(terms[2]), xp = number(terms[3]);
+        if (!step || !final || *final < 1 || (for_offer && (*step < 1 || *step > *final)) ||
+            !cash || *cash < 0 || !xp || *xp < 0 || (terms[4] != "0" && terms[4] != "1")) return false;
+        const auto rewards = std::span{terms}.subspan(fixed_terms);
+        if (!std::ranges::all_of(rewards, [](auto path) { return display_asset_path(path, true); }) ||
+            !write_runtime_display(quests, prepared_row, *display)) return false;
+        quests.step->SetPropertyValueInContainer(prepared_row, *step);
+        quests.final->SetPropertyValueInContainer(prepared_row, *final);
+        quests.cash->SetPropertyValueInContainer(prepared_row, *cash);
+        quests.xp->SetPropertyValueInContainer(prepared_row, *xp);
+        quests.consumed->SetPropertyValueInContainer(prepared_row, terms[4] == "1");
+        U::FScriptArrayHelper items(quests.rewards, quests.rewards->ContainerPtrToValuePtr<void>(prepared_row));
+        items.EmptyValues();
+        for (const auto path : rewards)
+            if (auto* item = local_display_asset(quests.reward, path, true))
+                quests.reward->SetObjectPropertyValue(items.GetRawPtr(items.AddValues(1)), item);
+        return true;
     }

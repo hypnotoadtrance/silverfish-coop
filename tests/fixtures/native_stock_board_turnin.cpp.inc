@@ -290,7 +290,13 @@ namespace
         RuntimeQuestText text;
         if (!schema || !property || property->GetStruct().Get() != schema || !cash || !xp || !text.bind(schema)) return false;
         const auto* entry = property->ContainerPtrToValuePtr<void>(widget);
-        return text.matches(entry) && cash->GetPropertyValueInContainer(entry) == 123 && xp->GetPropertyValueInContainer(entry) == 4;
+        auto* rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
+        auto* item = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+        if (!item) return false;
+        U::FScriptArrayHelper awards(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
+        return text.matches(entry) && cash->GetPropertyValueInContainer(entry) == 123 &&
+            xp->GetPropertyValueInContainer(entry) == 4 && awards.Num() == 1 &&
+            item->GetObjectPropertyValue(awards.GetRawPtr(0)) == find<U::UClass>(fixture_bandage_class);
     }
 
     std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
@@ -315,7 +321,7 @@ namespace
             if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
             return stock_board_click(seat, board, verb == "turnin",
                 runtime ? "Clt_Brandy" : "SFCoop_MountedQuestFixture", true,
-                runtime && verb == "pick" ? check_runtime_offer : nullptr);
+                runtime ? check_runtime_offer : nullptr);
         }
         if (role != Role::host) return "stock_mounted_board_fixture_invalid";
         if (verb == "disable")
@@ -347,11 +353,28 @@ namespace
                     auto* schema = property->GetStruct().Get();
                     auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
                     auto* xp = field<U::FIntProperty>(schema, STR("Reward_PlayerXp_44_8ED601354EEC8BFBAC19B8BE0F25C797"));
+                    auto* consumed = field<U::FBoolProperty>(schema, STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
+                    auto* objectives = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+                    auto* rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
+                    auto* objective = objectives ? U::CastField<U::FClassProperty>(objectives->GetInner()) : nullptr;
+                    auto* reward = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+                    auto* ammunition = load_fixture_item_class(STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"),
+                        STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP"));
+                    auto* bandage = load_fixture_item_class(fixture_bandage_class,
+                        STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
                     RuntimeQuestText text;
-                    if (!cash || !xp || !text.bind(schema)) return;
+                    if (!cash || !xp || !consumed || !objective || !reward || !ammunition || !bandage || !text.bind(schema))
+                        return;
                     text.set(entry);
                     cash->SetPropertyValueInContainer(entry, 123);
                     xp->SetPropertyValueInContainer(entry, 4);
+                    consumed->SetPropertyValueInContainer(entry, true);
+                    U::FScriptArrayHelper needed(objectives, objectives->ContainerPtrToValuePtr<void>(entry));
+                    U::FScriptArrayHelper awarded(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
+                    needed.EmptyValues();
+                    awarded.EmptyValues();
+                    objective->SetObjectPropertyValue(needed.GetRawPtr(needed.AddValues(1)), ammunition);
+                    reward->SetObjectPropertyValue(awarded.GetRawPtr(awarded.AddValues(1)), bandage);
                 }
             }, {false, true, STR("SilverfishCoopNative"), STR("Stage one isolated mounted board offer")});
         if (hook == Hooks::ERROR_ID) return "stock_mounted_board_hook_unavailable";
@@ -587,6 +610,13 @@ namespace
             return "stock_runtime_journal_schema_unavailable";
         const U::FName name{runtime_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
         auto* entry = active.row(name);
+        if (role == Role::host && action == "mounted-runtime-finish")
+        {
+            if (!entry || !text.matches(entry) || step->GetPropertyValueInContainer(entry) != 1 ||
+                final->GetPropertyValueInContainer(entry) != 2) return "stock_runtime_journal_host_definition_unverified";
+            step->SetPropertyValueInContainer(entry, 2);
+            return "stock-runtime-journal-ready";
+        }
         if (role == Role::host && action == "mounted-runtime-retire")
         {
             if (!entry || !text.matches(entry)) return "stock_runtime_journal_host_definition_unverified";
