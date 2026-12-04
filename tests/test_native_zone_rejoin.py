@@ -456,6 +456,41 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
 
 
 class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
+    async def test_lost_native_departure_reply_preserves_the_completed_stock_return(self):
+        scope = "c" * 32
+        source = {"state": "connected", "mode": "client", "map": BOROUGH, "save_scope": scope,
+                  "server_connection": True, "sequence": 40, NATIVE_RESIDENT_GUEST_STATUS: True}
+        game = source
+
+        async def command(*args, **options):
+            nonlocal game
+            nonce = options.get("command_id", "d" * 32)
+            game = dict(source, state="ready", mode="idle", map=MENU, sequence=41,
+                        server_connection=False, remote_clients=0,
+                        ack={"id": nonce, "result": "accepted", "message": "leaving session"})
+            raise LocalCommandReplyUnavailable("The native game did not return the departure reply")
+
+        async def wait_for(condition, *, timeout, interval=None):
+            self.assertFalse(condition(dict(game, save_scope="e" * 32)))
+            self.assertTrue(condition(game))
+            return game
+
+        bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True,
+            resident_guest_native_status=True, process=SimpleNamespace(poll=lambda: None),
+            snapshot=lambda: game, command=AsyncMock(side_effect=command),
+            wait_for=AsyncMock(side_effect=wait_for))
+        client = Client(SimpleNamespace(event=Mock()), SimpleNamespace(address=("127.0.0.1", 31000)),
+                        {"character_id": "cccccccc-cccc-cccc-cccc-cccccccccccc", "native_zones": True},
+                        bridge, allowed_maps=frozenset({BOROUGH, CITY}))
+        client.game_visit = "a" * 32, "b" * 32, BOROUGH
+        client.source_fade = (client.game_visit, CITY, time.monotonic())
+
+        await client.leave_for_rejoin(source, CITY)
+
+        bridge.command.assert_awaited_once_with("native-resident-guest-return", scope, command_id=ANY, timeout=8)
+        self.assertEqual(bridge.wait_for.await_count, 1)
+        self.assertEqual(client.last_game, game)
+
     def test_native_join_distinguishes_an_unreadable_reply_from_a_refusal(self):
         nonce, scope = "a" * 32, "b" * 32
         action = "native-resident-guest-join"
@@ -576,7 +611,8 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                     game = connected
                     await client.reconcile_game()
 
-                command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000", command_id=ANY)
+                command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000",
+                                                 command_id=ANY, timeout=8)
                 self.assertEqual(client.game_visit, visit)
                 self.assertEqual(client.last_game, connected)
                 self.assertFalse(client.needs_travel)

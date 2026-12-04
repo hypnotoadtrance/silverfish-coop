@@ -697,32 +697,45 @@ async def play_guest(join, join_settings, seat, generation, catalogue, character
     if loss_proof is None:
         await plan.start()
     else:
-        command, receipts = runtime.Bridge.command, []
+        command = runtime.Bridge.command
+        joins, departures = [], []
 
-        async def lose_join_reply(bridge, action, *args, **options):
+        async def lose_lifecycle_reply(bridge, action, *args, **options):
             receipt = await command(bridge, action, *args, **options)
+            if action == "native-resident-guest-return":
+                scope, = args
+                assert receipt["ack"] == {"id": options["command_id"], "result": "accepted", "message": "leaving session"}
+                departures.append({"scope": scope, "command": options["command_id"]})
+                if len(departures) in (1, 3):
+                    raise LocalCommandReplyUnavailable("Private fixture discarded a stock departure reply")
+                if len(departures) == 2:
+                    raise TimeoutError("Private fixture discarded the return travel departure reply")
+                return receipt
             if action != "native-resident-guest-join":
                 return receipt
             scope, session, visit, area, *_ = args
             assert receipt["ack"] == {"id": options["command_id"], "result": "accepted",
                                       "message": "client travel requested"}
-            receipts.append({"scope": scope, "session": session, "visit": visit, "map": area,
-                             "command": options["command_id"]})
-            if len(receipts) == 1:
+            joins.append({"scope": scope, "session": session, "visit": visit, "map": area,
+                          "command": options["command_id"]})
+            if len(joins) == 1:
                 raise LocalCommandReplyUnavailable("Private fixture discarded the initial join reply")
-            if len(receipts) == 2:
+            if len(joins) == 2:
                 raise TimeoutError("Private fixture discarded the outbound travel reply")
             return receipt
 
-        with patch.object(runtime.Bridge, "command", new=lose_join_reply):
+        with patch.object(runtime.Bridge, "command", new=lose_lifecycle_reply):
             await plan.start()
         arrive = [runtime.read_json(loss_proof / f"a-travel-{index}.json") for index in range(3)]
-        assert len(receipts) == 3 and len({receipt["visit"] for receipt in receipts}) == 3
-        for receipt, arrival in zip(receipts, arrive, strict=True):
+        assert len(joins) == 3 and len({receipt["visit"] for receipt in joins}) == 3
+        assert len(departures) == 3 and len({receipt["command"] for receipt in departures}) == 3
+        for receipt, departure, arrival in zip(joins, departures, arrive, strict=True):
             assert arrival["pid"] == pid and arrival["character"] == character
             assert all(receipt[key] == arrival[key] for key in ("scope", "session", "visit", "map"))
+            assert departure["scope"] == arrival["scope"]
         runtime.write_json(loss_proof / "a-stock-join-receipt-recovery.json", {
-            "pid": pid, "character": character, "verified": True, "joins": receipts, "discarded_replies": 2,
+            "pid": pid, "character": character, "verified": True,
+            "joins": joins, "departures": departures, "discarded_replies": 5,
         })
     stopped = plan.read_status()
     assert (stopped["state"], stopped["stop_reason"], stopped["pid"], stopped["character_id"]) == (

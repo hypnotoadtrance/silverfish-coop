@@ -12,7 +12,7 @@ import stat
 import threading
 import uuid
 
-from . import native_host_save, native_map_preflight, native_title_entry, runtime
+from . import native_host_save, native_map_preflight, native_title_entry, native_zone_rejoin, runtime
 from .control import NAME
 from .local_bridge import LocalBridge, LocalStatus, NativeTitleStartup, ResidentRole
 from .title_handoff import _isolated_stock_title, _stock_title
@@ -578,18 +578,25 @@ class EmbeddedEngine:
         elif resident_host:
             status = await self.bridge.command("native-resident-host-return", self._save_scope, timeout=timeout)
         elif resident_guest:
-            if getattr(self.bridge, "resident_guest_native_status", False) is not True:
+            if getattr(self.bridge, "resident_guest_native_status", False) is True:
+                status = await native_zone_rejoin.command_with_ack(
+                    self.bridge, "native-resident-guest-return", self._save_scope, timeout=min(timeout / 2, 8))
+            else:
                 await self.bridge.command("native-guest-return-presentation", self._save_scope, timeout=timeout)
-            status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
+                status = await self.bridge.command("native-resident-guest-return", self._save_scope, timeout=timeout)
         else:
             status = await self.bridge.command("leave", timeout=timeout)
         acknowledged = status.get("sequence")
         if (type(acknowledged) is not int or acknowledged < self._sequence
                 or acknowledged == self._sequence and not (resident_guest or resident_host)):
             raise RuntimeError("The staged engine did not acknowledge stock leave on a new frame")
-        ready = await self.bridge.wait_for(
-            lambda frame: stock_title(frame) and frame["sequence"] > acknowledged, timeout=timeout,
-        )
+        if (resident_guest and status.get(runtime.NATIVE_RESIDENT_GUEST_STATUS) is True
+                and status.get("save_scope") == self._save_scope and stock_title(status)):
+            ready = status
+        else:
+            ready = await self.bridge.wait_for(
+                lambda frame: stock_title(frame) and frame["sequence"] > acknowledged, timeout=timeout,
+            )
         if self._save_scope is not None:
             if ready["save_scope"] == self._save_scope:
                 if resident_guest or resident_host:

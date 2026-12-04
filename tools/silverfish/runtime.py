@@ -5042,7 +5042,8 @@ class Bridge:
         base = f"native-resident-{owner}"
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
-        receipt_error = LocalCommandReplyUnavailable if action == "native-resident-guest-join" else RuntimeError
+        receipt_error = (LocalCommandReplyUnavailable
+                         if action in ("native-resident-guest-join", "native-resident-guest-return") else RuntimeError)
         if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
             raise receipt_error(f"The resident {owner} receipt did not match the request")

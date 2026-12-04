@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 from test_title_handoff import ready
 from tools.silverfish import embedded_engine as embedded
@@ -187,7 +187,8 @@ class EmbeddedEngineTests(unittest.IsolatedAsyncioTestCase):
                 lane.close.assert_called_once()
                 self.assertEqual(engine.bridge.command.await_args_list, [
                     call(f"native-resident-{command}-select", scope.id),
-                    call(f"native-resident-{command}-return", scope.id, timeout=12),
+                    (call("native-resident-guest-return", scope.id, command_id=ANY, timeout=6)
+                     if role is embedded.ResidentRole.GUEST else call("native-resident-host-return", scope.id, timeout=12)),
                     call(f"native-resident-{command}-release", scope.id, timeout=12),
                 ])
         self.assertEqual(opened.call_args_list, [call(self.executable, embedded.ResidentRole.HOST, 20),

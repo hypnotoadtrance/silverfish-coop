@@ -7493,33 +7493,12 @@ class Client:
         if resident_join:
             scope = self.invite["character_id"].replace("-", "")
             loopback_port = self.endpoint.removeprefix("127.0.0.1:")
-            nonce = uuid.uuid4().hex
-            try:
-                started = await self.bridge.command(
-                    "native-resident-guest-join", scope, *arguments, loopback_port, *world_start, command_id=nonce)
-            except (TimeoutError, LocalCommandReplyUnavailable) as error:
-                if getattr(self.bridge, "resident_guest_native_status", False) is not True:
-                    raise
-
-                def observed(state):
-                    return (not native_zone_rejoin.may_join(self, visit) or
-                            (state.get(NATIVE_RESIDENT_GUEST_STATUS) is True and state.get("save_scope") == scope
-                             and type(state.get("sequence")) is int and state.get("ack", {}).get("id") == nonce))
-
-                # Native status carries the exact acknowledgement even if the command reply was lost.
-                try:
-                    started = await self.bridge.wait_for(observed, timeout=2, interval=.025)
-                except TimeoutError:
-                    raise TimeoutError("The game did not confirm the native guest join") from error
-                if not native_zone_rejoin.may_join(self, visit):
-                    return
-                ack = started["ack"]
-                if ack["result"] != "accepted":
-                    raise RuntimeError(ack["message"] or "The game declined the native guest join") from error
-                self.control.event("native_guest_join_receipt_recovered", zone_epoch=visit[1], map=visit[2])
+            started = await native_zone_rejoin.command_with_ack(
+                self.bridge, "native-resident-guest-join", scope, *arguments, loopback_port, *world_start,
+                current=lambda: native_zone_rejoin.may_join(self, visit), control=self.control)
         else:
             started = await self.bridge.command("join", self.endpoint, *arguments, *world_start)
-        if not native_zone_rejoin.may_join(self, visit):
+        if started is None or not native_zone_rejoin.may_join(self, visit):
             return
         sequence = started.get("sequence")
         if resident_join and type(sequence) is int:
@@ -7605,20 +7584,26 @@ class Client:
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
-                arguments = ()
                 if getattr(self.bridge, "resident_guest_native_status", False) is True:
                     if cover is not None and self.game_visit and not self.source_fade:
                         await self.start_guest_zone_loading(self.game_visit, cover)
+                    left = await native_zone_rejoin.command_with_ack(
+                        self.bridge, "native-resident-guest-return", scope, control=self.control)
                 else:
                     presentation = (cover,) if cover is not None else ()
                     await self.bridge.command("native-guest-return-presentation", scope, *presentation)
                     arguments = ("covered",) if cover is not None else ()
-                left = await self.bridge.command("native-resident-guest-return", scope, *arguments)
+                    left = await self.bridge.command("native-resident-guest-return", scope, *arguments)
             else:
                 arguments = (MENU, cover) if cover is not None else ()
                 left = await self.bridge.command("leave", *arguments)
-            self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"
-                                                        and snapshot["sequence"] > left["sequence"], timeout=15)
+            if (left.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                    and (left.get("mode"), left.get("state"), left.get("map")) == ("idle", "ready", MENU)
+                    and left.get("server_connection") is False and left.get("remote_clients") == 0):
+                self.last_game = left
+            else:
+                self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"
+                                                            and snapshot["sequence"] > left["sequence"], timeout=15)
             if cover is not None:
                 self.control.event("native_zone_loading_transition", destination=cover,
                                    cue=_zone_loading_cue(self.last_game, cover, "guest"),

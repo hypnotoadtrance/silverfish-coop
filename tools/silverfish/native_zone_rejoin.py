@@ -1,7 +1,9 @@
 """Recover one empty Unreal join after travel or a guest title ejection."""
 
 from typing import TYPE_CHECKING
+import uuid
 
+from .local_bridge import LocalCommandReplyUnavailable
 from .runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
 
 if TYPE_CHECKING:
@@ -21,6 +23,38 @@ def may_join(client: "Client", visit: tuple[str | None, str | None, str | None])
     return (not client.stopping and not client.check_host_end() and not client.suspended
             and not client.server_transitioning and client.transport.game_access
             and (client.host_session, client.zone_epoch, client.expected_zone) == visit)
+
+
+async def command_with_ack(bridge, action: str, scope: str, *arguments: str, current=None, control=None,
+                           timeout=8) -> dict | None:
+    nonce = uuid.uuid4().hex
+    try:
+        return await bridge.command(action, scope, *arguments, command_id=nonce, timeout=timeout)
+    except (TimeoutError, LocalCommandReplyUnavailable) as error:
+        if getattr(bridge, "resident_guest_native_status", False) is not True:
+            raise
+
+        def superseded():
+            return current is not None and not current()
+
+        def acknowledged(state):
+            return (superseded() or (state.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+                    and state.get("save_scope") == scope and type(state.get("sequence")) is int
+                    and state.get("ack", {}).get("id") == nonce))
+
+        # Native status records the same acknowledgement as the compact command reply.
+        try:
+            snapshot = await bridge.wait_for(acknowledged, timeout=2, interval=.025)
+        except TimeoutError:
+            raise TimeoutError(f"The game did not confirm {action}") from error
+        if superseded():
+            return None
+        ack = snapshot["ack"]
+        if ack["result"] != "accepted":
+            raise RuntimeError(ack["message"] or f"The game declined {action}") from error
+        if control is not None:
+            control.event("native_guest_lifecycle_receipt_recovered", action=action)
+        return snapshot
 
 
 def reserved_return_frame(client: "Client", visit: tuple[str | None, str | None, str | None]) -> dict | None:
