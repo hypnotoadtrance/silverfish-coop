@@ -4,6 +4,8 @@ This page records native integration tests across development builds. Check the 
 
 ## Private package without Lua
 
+On `rc-40c1d42`, a three-guest loopback test used the shipped QUIC and admission code with a staged stock roster. The host left a timed-out reservation in place while its census was stale, closed only that guest's route after a fresh census showed an unfinished pawn, and waited until the old connection drained before admitting the next guest. The established guest retained its pawn and completed a control request. The campaign revision stayed unchanged. Two-account Steam timing remains for the live playtest. [Admission test](../tests/test_native_selectable_recovery.py)
+
 On `rc-a329751`, the private Crossroads fixture withheld the host’s resolved cloud and fog links in separate phases. A rendered Direct IP pair matched the remaining fog or cloud settings in each phase. Rain start and stop, one siren, and two lightning flashes with cleanup also passed. The two game processes preserved the original saves and test checkpoints. [Grouped weather checks](../tests/native_stock_zone_travel.py)
 
 On `rc-90f456c`, the private profile kept the normal Crossroads controller and supplied stale names for its sky, fog, and cloud actors. The rendered Direct IP pair resolved the controller's live links and verified sunlight, sky, fog, clouds, a rain start and stop, one siren, and two lightning flashes with cleanup. Both processes closed with the original and copied save baselines intact. The source and packaged checks passed, as did the clean and upgrade preflights. [Grouped weather checks](../tests/native_stock_zone_travel.py)
