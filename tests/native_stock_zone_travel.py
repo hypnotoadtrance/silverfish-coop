@@ -4339,11 +4339,28 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         assert await fixture.action(22, objective) == b"stock_reload_reserve_seeded"
         item, text = await guest_reload_row(fixture, objective)
         assert item == NINE_MM_BALL.item_path and int(RELOAD_ROUNDS.search(text)[1]) == 9
-    completed = f"{MOUNTED_JOURNAL_QUEST}|{native_board_contract.COMPLETE}|{final}|{MOUNTED_JOURNAL_TABLE}"
+    async def verify_parent(current_step):
+        if "debt_before" not in ready:
+            expected = f"{MOUNTED_JOURNAL_QUEST}|{current_step}|{final}|{MOUNTED_JOURNAL_TABLE}"
+        else:
+            def runtime_quote():
+                frame = client.gameplay.get("host_world", {}).get(journal.KEY, {})
+                if (frame.get("epoch") == visit
+                        and frame.get("rows", {}).get(MOUNTED_JOURNAL_QUEST) == [current_step, final]):
+                    return frame.get("displays", {}).get(MOUNTED_JOURNAL_QUEST)
+                return None
+
+            display = await wait_for(runtime_quote, "the amended voucher and item reward from the host", timeout=12)
+            terms = display.partition("^")[2].split(";")
+            assert terms[:5] == [str(current_step), str(final), str(ready["cash"]), str(ready["xp"]), "1"], terms
+            assert terms[5:] == ["/Game/Classes/Items/Key_Items/Item_DebtVoucher_3Mil.Item_DebtVoucher_3Mil_C",
+                                 "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"], terms
+            expected = f"{MOUNTED_JOURNAL_QUEST}|{current_step}|{final}|{display}"
+        return await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
+
     followup = f"{MOUNTED_JOURNAL_FOLLOWUP}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
     stock_id_followup = f"{RUNTIME_JOURNAL_QUEST}|1|{final}|{MOUNTED_JOURNAL_TABLE}"
-    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST,
-                                 f"{MOUNTED_JOURNAL_QUEST}|{final}|{final}|{MOUNTED_JOURNAL_TABLE}")
+    await verify_parent(final)
     assert await fixture.action(74, "mounted-view-child") == b"stock-mounted-journal-absent"
     if "debt_before" not in ready:
         assert await fixture.action(74, "mounted-view-stock-id-child") == b"stock-mounted-journal-absent"
@@ -4377,7 +4394,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         try:
             redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
             assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
-            await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
+            completed = await verify_parent(native_board_contract.COMPLETE)
             await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
             assert await fixture.action(74, "mounted-view-child") == f"stock-mounted-journal-visible\t1\t{final}".encode("ascii")
             if not voucher:
