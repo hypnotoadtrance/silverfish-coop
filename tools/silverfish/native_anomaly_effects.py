@@ -10,6 +10,7 @@ from .native_guest_drop_record import valid_id, valid_position
 
 
 KEY = "native_anomaly_cues"
+CUE_ORIGINS = "native_anomaly_cue_origins"
 PLAY_CUES = "native-anomaly-play-cues"
 RESIDENT_STOCK_EXPLOSION = "native-resident-stock-explosion-play"
 STOCK_EXPLOSION_VIEW = "native_stock_explosion_view"

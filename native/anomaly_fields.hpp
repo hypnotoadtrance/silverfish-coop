@@ -6,7 +6,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class UObject; class UWorld; }
+namespace RC::Unreal { class UObject; class UClass; class UWorld; }
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_anomaly_fields
@@ -41,6 +41,8 @@ namespace silverfish::native_anomaly_fields
 
     const std::string& ordinary_drum_fire_rows(RC::Unreal::UWorld* world);
     std::string ordinary_stock_explosion_rows(RC::Unreal::UWorld* world);
+    std::string_view settle_projectile_detonation(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UClass* projectile, std::string_view payload);
     bool apply_ordinary_stock_explosion(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view frame);
     bool apply_ordinary_drum_fire(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,

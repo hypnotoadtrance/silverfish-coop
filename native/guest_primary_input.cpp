@@ -1514,6 +1514,7 @@ namespace
     {
         U::FWeakObjectPtr actor;
         std::optional<ResidentImpact> impact;
+        std::string detonation;
     };
 
     struct StockShot
@@ -1537,6 +1538,7 @@ namespace
         std::uint64_t shot;
         Clock::time_point expires;
         int ordinal;
+        bool direct_contact{}, detonated{};
     };
 
     struct LocalNpcContact
@@ -1669,6 +1671,15 @@ namespace
         resident_shots.records.push_back({++resident_shot_sequence, std::move(body), WeaponRecordKind::contact, 0,
             pellet ? shot : 0, pellet_offset});
         return resident_shot_sequence;
+    }
+
+    bool queue_resident_detonation(std::uint64_t shot, const Guid& guid, int ordinal, std::string_view payload)
+    {
+        if (resident_shots.records.size() >= resident_shot_limit || resident_shot_sequence == max_sequence) return false;
+        resident_shots.records.push_back({++resident_shot_sequence,
+            std::format("{}|{}|!blast|{}|{}", shot, shot_guid(guid),
+                ordinal == single_projectile_ordinal ? 0 : ordinal, payload), WeaponRecordKind::contact});
+        return true;
     }
 
     void freeze_contact_batch(std::deque<ShotRecord>& records)
@@ -2133,7 +2144,7 @@ namespace
         auto& impacts = resident_shots.impacts;
         const auto now = Clock::now();
         const auto shot = std::ranges::find_if(impacts, [projectile, now](const PendingImpact& candidate) {
-            return candidate.expires > now && candidate.projectile.Get() == projectile;
+            return candidate.direct_contact && candidate.expires > now && candidate.projectile.Get() == projectile;
         });
         if (shot == impacts.end()) return;
         const auto impact = read_resident_impact(projectile, function, arguments, npc);
@@ -2143,7 +2154,8 @@ namespace
             const auto report = queue_resident_impact(shot->shot, shot->guid, *impact, shot->ordinal);
             if (report && npc)
                 contact = StockImpactCall{projectile, function, frame, source, 0, *npc, report, !impact->bone.empty()};
-            impacts.erase(shot);
+            shot->direct_contact = false;
+            if (shot->detonated) impacts.erase(shot);
         }
     }
 
@@ -2342,7 +2354,6 @@ namespace
                 STR("[SilverfishCoopNative] Stock projectile fixture shot={} start=({},{},{}) target=({},{},{}) velocity=({},{},{})\n"),
                 serial, start.X(), start.Y(), start.Z(), point[0], point[1], point[2], direction[0], direction[1], direction[2]);
         }
-        if (!shot.direct_contact) return;
         const bool single_projectile = shot.births == 1;
         for (int index = 0; index < shot.impact_count; ++index)
         {
@@ -2354,10 +2365,13 @@ namespace
         for (int ordinal = 0; ordinal < shot.births; ++ordinal)
         {
             const auto& birth = shot.projectiles[ordinal];
-            if (birth.impact || !birth.actor.Get()) continue;
+            const auto reported_ordinal = single_projectile ? single_projectile_ordinal : ordinal;
+            const bool detonated = !birth.detonation.empty();
+            if (detonated) queue_resident_detonation(serial, shot.guid, reported_ordinal, birth.detonation);
+            const bool direct = shot.direct_contact && !birth.impact;
+            if ((!direct && detonated) || !birth.actor.Get()) continue;
             if (pending.size() == resident_pending_projectile_limit) pending.pop_front();
-            pending.push_back({birth.actor, shot.guid, serial, shot.expires,
-                single_projectile ? single_projectile_ordinal : ordinal});
+            pending.push_back({birth.actor, shot.guid, serial, shot.expires, reported_ordinal, direct, detonated});
         }
     }
 
@@ -2714,6 +2728,35 @@ namespace silverfish::native_guest_primary_input
             resident_shots.records.front().sequence == sequence) resident_shots.records.pop_front();
     }
 
+    void observe_projectile_detonation(U::AActor* projectile, std::string_view payload)
+    {
+        if (!projectile || payload.empty() || !U::IsInGameThreadRaw() || !current_resident_shooter() ||
+            projectile->GetWorld() != resident_shots.seat.world.Get() ||
+            object_field(projectile, STR("Instigator")) != resident_shots.seat.pawn.Get()) return;
+
+        if (auto& active = resident_shots.active; active)
+        {
+            const auto recorded = std::ranges::find_if(active->projectiles, [projectile](const auto& birth) {
+                return birth.actor.Get() == projectile;
+            });
+            if (recorded != active->projectiles.end())
+            {
+                if (recorded->detonation.empty()) recorded->detonation = payload;
+                return;
+            }
+        }
+
+        auto& pending = resident_shots.impacts;
+        const auto now = Clock::now();
+        const auto recorded = std::ranges::find_if(pending, [=](const auto& entry) {
+            return !entry.detonated && entry.expires > now && entry.projectile.Get() == projectile;
+        });
+        if (recorded == pending.end() ||
+            !queue_resident_detonation(recorded->shot, recorded->guid, recorded->ordinal, payload)) return;
+        if (recorded->direct_contact) recorded->detonated = true;
+        else pending.erase(recorded);
+    }
+
     void retire_resident_shots()
     {
         if (U::IsInGameThreadRaw() && !resident_shots.session.empty()) resident_shots = {};
@@ -2762,9 +2805,13 @@ namespace silverfish::native_guest_primary_input
         int expected_births{};
         bool direct_contact{};
         if (!parse_guid(guid, expected) || !magazine || magazine->guid != expected || before < 1 ||
-            magazine->ammo->GetPropertyValueInContainer(magazine->row) != before ||
-            !native_guest_item::stock_resident_projectile(receiver, expected_births, direct_contact))
+            magazine->ammo->GetPropertyValueInContainer(magazine->row) != before)
             return {false, "native_resident_shot_fixture_loaded_item_required", before};
+        auto* projectile_type = native_guest_item::stock_resident_projectile(receiver, expected_births, direct_contact);
+        if (!projectile_type) return {false, "native_resident_shot_fixture_loaded_item_required", before};
+        const bool aim_for_detonation = !target && env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") &&
+            projectile_type->GetPathName() == STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
+                "Projectile_40mmGrenade_01.Projectile_40mmGrenade_01_C");
 
         auto* action = find<U::UObject>(action_path);
         auto* action_type = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));
@@ -2902,6 +2949,32 @@ namespace silverfish::native_guest_primary_input
                 clear = try_ring(150.0, 50.0) || try_ring(260.0, 135.0) || try_ring(340.0, 180.0);
             if (!clear) return {false, "native_resident_shot_fixture_target_lane_unavailable", before};
         }
+        else if (aim_for_detonation)
+        {
+            const auto facing = position.rotation.GetYaw();
+            constexpr std::array offsets{0., 90., 180., 270.};
+            for (const auto offset : offsets)
+            {
+                const camera_pose::StockCameraPose ground{{-6.0, facing + offset, 0.0}, {}};
+                if (!camera_pose::apply_stock_camera_pose(camera, controller, ground, aim.previous))
+                    return {false, "native_resident_shot_fixture_camera_unavailable", before};
+                aim.changed = true;
+                const auto view = native_guest_item::capture_shot_view(pawn, receiver);
+                if (view.muzzle && view.target && view.eye)
+                {
+                    const auto& from = *view.eye;
+                    const auto& to = *view.target;
+                    const auto distance = std::hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+                    if (distance >= 1000 && distance < range - 100)
+                    {
+                        lane = FixtureLane{*view.muzzle, to};
+                        break;
+                    }
+                }
+                if (!aim.restore()) return {false, "native_resident_shot_fixture_camera_restore", before};
+            }
+            if (!lane) return {false, "native_resident_shot_fixture_ground_impact_unavailable", before};
+        }
         else
         {
             const auto try_sky = [&]() -> std::string_view {
@@ -3010,7 +3083,7 @@ namespace silverfish::native_guest_primary_input
         if (lane)
         {
             if (object_field(pawn, STR("EquipedItem")) != receiver || !current_resident_shooter() ||
-                (expected_births == 1 && !spread.zero(receiver)))
+                (!aim_for_detonation && expected_births == 1 && !spread.zero(receiver)))
                 return {false, "native_resident_shot_fixture_stock_variance_unavailable", before};
             auto* muzzle = object_field(receiver, STR("Arrow_Muzzle"));
             auto* arrow_class = find<U::UClass>(STR("/Script/Engine.ArrowComponent"));
@@ -3043,10 +3116,13 @@ namespace silverfish::native_guest_primary_input
             const auto actual = read_stock_vector(result, args.data(), STR("/Script/CoreUObject.Vector"));
             if (!actual || ((*actual)[0] * dx + (*actual)[1] * dy + (*actual)[2] * dz) / distance < 0.99999)
                 return {false, "native_resident_shot_fixture_stock_muzzle_readback", before};
-            resident_shots.fixture_impact = FixtureImpactWitness{
-                {}, contact, previous_sequence + 1, Clock::now() + flight_window};
-            resident_shots.fixture_flight = {previous_sequence + 1,
-                std::format("target={:.2f},{:.2f},{:.2f}", contact[0], contact[1], contact[2])};
+            if (!aim_for_detonation)
+            {
+                resident_shots.fixture_impact = FixtureImpactWitness{
+                    {}, contact, previous_sequence + 1, Clock::now() + flight_window};
+                resident_shots.fixture_flight = {previous_sequence + 1,
+                    std::format("target={:.2f},{:.2f},{:.2f}", contact[0], contact[1], contact[2])};
+            }
         }
         const auto release = [&] {
             if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())

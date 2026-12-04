@@ -10,7 +10,7 @@ from unittest.mock import patch
 import uuid
 
 from tools.silverfish import (
-    gameplay_snapshot, native_damage_feedback, native_destructibles, native_flare, native_guest_drop_record,
+    gameplay_snapshot, native_anomaly_effects, native_damage_feedback, native_destructibles, native_flare, native_guest_drop_record,
     native_guest_ui, native_host_save,
     native_resident_combat, native_world_loot, runtime,
 )
@@ -1334,6 +1334,15 @@ async def guest_reload_family(shared, fixture, client, identity, family):
                 capacity, capacity - 1, AMMO_BY_PATH[expected["ammunition"]].projectile_count), raw
             record(shared, f"a-{prefix}-fired", identity, sequence=int(sequence), spawned=int(births))
             await witness(shared, f"b-{prefix}-fired", identity)
+            if family == "grenade-launcher":
+                detonation = await witness(shared, f"b-{prefix}-detonated", identity)
+                target = f"{identity['session']}@{identity['visit']}@{detonation['receipt']['sequence']}@{detonation['receipt']['contact']}"
+                replay = await client.gameplay_action(native_resident_combat.CONTACT,
+                    detonation["receipt"]["operation_id"], target)
+                assert replay[native_resident_combat.ContactInput.result_key] == detonation["receipt"], replay
+                projected = client.gameplay.get(native_anomaly_effects.KEY, {}).get("cues", ())
+                assert all(row[0] != detonation["cue"][0] for row in projected), projected
+                record(shared, f"a-{prefix}-detonated", identity, receipt=detonation["receipt"], replay=True)
     finally:
         retry_restore = (b"dock_reload_family_waiting_restore",)
         assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
@@ -1386,6 +1395,30 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
             shot = await wait_for(settled_shot, f"{family} stock shot receipt", timeout=8)
             assert await rounds() == (loaded - 1, predicted["reserve"])
             record(shared, f"b-{prefix}-fired", identity, receipt=shot, spawned=fired["spawned"])
+            if family == "grenade-launcher":
+                def settled_detonation():
+                    visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                    if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
+                        return None
+                    for _, reply in replies.values():
+                        impact = reply.get(native_resident_combat.ContactInput.result_key, {})
+                        if (impact.get("effect") == "detonated"
+                                and impact.get("contact", "").startswith(f"{fired['sequence']}|{guid}|!blast|0|projectilefrag|")):
+                            return impact
+                    return None
+
+                receipt = await wait_for(settled_detonation, "stock HE impact receipt", timeout=8)
+                payload = native_resident_combat.parse_body(native_resident_combat.CONTACT,
+                    receipt["contact"], receipt["sequence"])
+
+                def stock_cue():
+                    origins = worker.last_game.get(native_anomaly_effects.CUE_ORIGINS, {})
+                    return next((row for row in worker.last_game.get(native_anomaly_effects.KEY, ())
+                                 if row[1] == payload[4] and origins.get(row[0]) == pawn
+                                 and math.dist(row[2], payload[5]) < .005), None)
+
+                cue = await wait_for(stock_cue, "host stock HE impact cue", timeout=4)
+                record(shared, f"b-{prefix}-detonated", identity, receipt=receipt, cue=cue)
         await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))

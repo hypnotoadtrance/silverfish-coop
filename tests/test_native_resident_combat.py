@@ -21,6 +21,9 @@ DEFEAT_CONTACT = SKELETAL_CONTACT + "|35.135023,-7.297336"
 PLAYER_CONTACT = CONTACT.replace(TARGET, "player:42")
 SPAWNED_CONTACT = CONTACT.replace(TARGET, "npc:65535")
 PELLETS = f"1|{GUID}|#7|npc:65535|1,2,3|4000.25,0,-10;#2|{TARGET}|1,2,4|4001,0,-10|Spine1"
+
+DETONATION = (f"1|{GUID}|!blast|0|projectilefrag|1,2,3|1,0.8,800,0|5|"
+              "800,0,0,0,0,0,0,0,0,0,500|400,0,0,0,0,0,0,0,0,0,250")
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
@@ -174,6 +177,48 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             combat.parse_reply(receipt.replace(EPOCH, "7" * 32), fields)
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("damaged", "-"), fields)
+
+
+    async def test_projectile_detonation_uses_existing_shot_sequence_and_exact_replay(self):
+        record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),
+                                                AREA, PAWN, "2", DETONATION)).encode("ascii"))
+        self.assertEqual(record.target, f"{SESSION}@{EPOCH}@2@{DETONATION}")
+        payload = combat.parse_body(combat.CONTACT, DETONATION, 2)
+        self.assertEqual(payload[:6], (1, GUID, "!blast", 0, "projectilefrag", (1, 2, 3)))
+        self.assertEqual(payload[-2][::10], (800, 500))
+        self.assertEqual(payload[-1][::10], (400, 250))
+        for malformed in (DETONATION + ",0", DETONATION.replace("!blast|0", "!blast|32"),
+                          DETONATION.replace("projectilefrag", "pipebomb"),
+                          DETONATION.replace("|1,2,3|", "|1,2,nan|"), DETONATION.replace("|5|", "|8|")):
+            with self.subTest(body=malformed), self.assertRaises(ValueError):
+                combat.parse_body(combat.CONTACT, malformed, 2)
+        with self.assertRaises(ValueError):
+            combat.parse_body(combat.CONTACT, DETONATION, 1)
+
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "peer"})
+        bridge = SimpleNamespace(local_bridge=object())
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        worker = combat.HostCombat()
+        local = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", DETONATION, f"op:{OP}"
+        receipt = "\t".join((combat.CONTACT + "-reply", "1", OP, AREA, PAWN, OWNER,
+                             EPOCH, "2", f"op:{OP}", "applied", "detonated")) + "\n"
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(receipt.replace("detonated", "damaged"), local)
+        reply = combat.parse_reply(receipt, local)
+        with (
+            patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+            patch.object(combat.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True),
+            patch.object(combat, "command_with_receipt", new_callable=AsyncMock, return_value=reply) as dispatch,
+        ):
+            result = await worker.apply(host, bridge, "peer", OWNER, OP, record.target, combat.CONTACT)
+            proof = result[combat.ContactInput.result_key]
+            self.assertTrue(record.verifies(proof, OWNER, OP))
+            self.assertEqual(await worker.apply(host, bridge, "peer", OWNER, OP, record.target, combat.CONTACT), result)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await worker.apply(host, bridge, "peer", OWNER, OP, record.target.replace("1,2,3", "1,2,4"), combat.CONTACT)
+            dispatch.assert_awaited_once()
 
     def test_pellet_batch_preserves_stock_impact_order_and_requires_unique_ordinals(self):
         def wire(body):

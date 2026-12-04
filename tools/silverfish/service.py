@@ -2906,14 +2906,16 @@ class Host:
         if self.resident_native_host and current_world and self.last_game.get("state") == "hosting":
             if (walls := self.last_game.get(native_exit_walls.KEY)) is not None:
                 gameplay[native_exit_walls.KEY] = {"map": self.last_game["map"], "epoch": self.zone_epoch, "shapes": walls}
+        member = self.native_recipients().get(character) if self.native_guest else None
         if (character and current_world and self.last_game.get("state") == "hosting"
                 and (cues := self.last_game.get(native_anomaly_effects.KEY))):
-            # World effects are available to authenticated guests during visits
-            # that temporarily suspend their personal stock saves.
-            gameplay[native_anomaly_effects.KEY] = {
-                "map": self.last_game["map"], "epoch": self.zone_epoch, "cues": cues,
-            }
-        member = self.native_recipients().get(character) if self.native_guest else None
+            origins = self.last_game.get(native_anomaly_effects.CUE_ORIGINS)
+            if member and origins:
+                cues = [cue for cue in cues if origins.get(cue[0]) != member["pawn"]]
+            if cues:
+                gameplay[native_anomaly_effects.KEY] = {
+                    "map": self.last_game["map"], "epoch": self.zone_epoch, "cues": cues,
+                }
         if member and member["connected"] and current_world:
             pawn = member["pawn"]
             if reputation := native_stock_reputation.host_frame(self):

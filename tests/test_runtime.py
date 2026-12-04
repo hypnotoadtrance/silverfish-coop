@@ -1068,6 +1068,24 @@ class GameplayStatusTests(unittest.TestCase):
         legacy = bridge._parse_status(frame + "native-anomaly-capture\t0\t0\t0\t0\t3\n")
         self.assertEqual((legacy["native_canister_capture"], legacy["native_fuel_drum_capture"]), (3, 0))
 
+
+    def test_projectile_explosion_cue_origin_uses_the_current_pawn(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        pawn = f"Player_FP_C {area}.CrossRoads_P:PersistentLevel.Player_FP_C_2"
+        frame = f"schema\t1\nseq\t20\nsession\thost\thosting\t{area}\t1\t1\n"
+        cue = "native-anomaly-cue\t1\tprojectilefrag\t10\t20\t30\t1\t0.8"
+        legacy = cue.replace("\t1\tprojectilefrag", "\t2\tpipebomb")
+        status = bridge._parse_status(f"{frame}{cue}\t{pawn}\n{legacy}\n")
+        self.assertEqual(status[runtime.native_anomaly_effects.KEY], [
+            [1, "projectilefrag", [10, 20, 30], 1, .8],
+            [2, "pipebomb", [10, 20, 30], 1, .8],
+        ])
+        self.assertEqual(status[runtime.native_anomaly_effects.CUE_ORIGINS], {1: pawn})
+        invalid = bridge._parse_status(f"{frame}{cue}\t{pawn.replace('CrossRoads_P', 'Depot_P')}\n{legacy}\t{pawn}\n")
+        self.assertFalse(invalid.get(runtime.native_anomaly_effects.KEY))
+        self.assertNotIn(runtime.native_anomaly_effects.CUE_ORIGINS, invalid)
+
     def test_transition_cover_and_cue_are_independent_bridge_receipts(self):
         bridge = runtime.Bridge(Path("unused"), None)
         destination = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"

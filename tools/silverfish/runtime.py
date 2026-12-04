@@ -20,7 +20,7 @@ import tempfile
 import time
 import uuid
 
-from .content_paths import asset_name, item_class_name
+from .content_paths import asset_name, item_class_name, named_actor
 from .guest_request_scope import mark_effect
 from .native_gold import GoldRequest, INVENTORY_ENTRIES, valid_guid
 from . import native_finite_shop, native_resident_barter, native_resident_barter_guest, native_rest, native_rewards, native_shop_view
@@ -3921,12 +3921,16 @@ class Bridge:
                             and collision in {"0", "1"} and role in {"0", "1", "3"}):
                         placed[path] = {"kind": kind, "location": [_finite(axis) for axis in (x, y, z)],
                                         "collision": collision == "1", "role": int(role)}
-                elif fields[0] == "native-anomaly-cue" and len(fields) in {7, 8, 15} and data.get("state") == "hosting":
+                elif fields[0] == "native-anomaly-cue" and len(fields) in {7, 8, 9, 15} and data.get("state") == "hosting":
                     cues = data.setdefault(native_anomaly_effects.KEY, [])
                     serial, kind, *components = fields[1:]
                     location = [_finite(axis) for axis in components[:3]]
                     scale = _finite(components[3])
                     volume = _finite(components[4]) if len(components) >= 5 else 1
+                    origin = components.pop() if len(fields) == 9 else None
+                    if origin is not None and (kind not in native_anomaly_effects.PROJECTILE_CUES
+                                               or not named_actor(data.get("map"), origin, "Player_FP_C")):
+                        continue
                     shape = [_finite(axis) for axis in components[5:]]
                     valid_shape = (native_anomaly_effects.valid_glass_shape(shape)
                                    if kind == native_anomaly_effects.GLASS_THREAD else not shape)
@@ -3934,7 +3938,10 @@ class Bridge:
                             and 0 < len(serial) <= 15 and 0 < int(serial) and kind in native_anomaly_effects.KINDS
                             and None not in location and scale is not None and 0 < scale <= 10
                             and volume is not None and 0 <= volume <= 10):
-                        cues.append([int(serial), kind, location, scale, volume, *([shape] if shape else [])])
+                        cue_id = int(serial)
+                        cues.append([cue_id, kind, location, scale, volume, *([shape] if shape else [])])
+                        if origin:
+                            data.setdefault(native_anomaly_effects.CUE_ORIGINS, {})[cue_id] = origin
                 elif fields[0] == "native-wandering-teleport-capture" and len(fields) == 2 and data.get("state") == "hosting":
                     captured = int(fields[1])
                     if captured >= 0:

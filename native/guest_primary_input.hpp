@@ -28,6 +28,7 @@ namespace silverfish::native_guest_primary_input
         WeaponRecordKind kind;
     };
 
+    void observe_projectile_detonation(RC::Unreal::AActor* projectile, std::string_view payload);
     bool can_queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::uint64_t queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string& body);
 

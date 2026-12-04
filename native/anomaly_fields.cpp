@@ -657,7 +657,7 @@ namespace
         std::optional<silverfish::stock_explosion_cue::GlassShape> glass;
     };
 
-    void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast);
+    void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast, std::string_view origin = {});
 
     struct DrumBreak
     {
@@ -2726,6 +2726,18 @@ namespace silverfish::native_anomaly_fields
         for (const auto& cue : stock_explosions)
             if (cue.world.Get() == world && now < cue.expires) rows.append(cue.row);
         return rows;
+    }
+
+    std::string_view settle_projectile_detonation(U::UWorld* world, U::UObject* pawn, U::UClass* projectile,
+        std::string_view body)
+    {
+        if (!U::IsInGameThreadRaw() || !resident_listen_world(world) || !reflected::live_actor(pawn, world) ||
+            !explosion_authority(pawn, world) || !firearm_projectile_type(projectile))
+            return "native_weapon_contact_payload";
+
+        const auto payload = parse_projectile_explosion(body);
+        if (!payload) return "native_weapon_contact_payload";
+        return apply_projectile_explosion(world, static_cast<U::AActor*>(pawn), *payload);
     }
 
     bool apply_ordinary_stock_explosion(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)

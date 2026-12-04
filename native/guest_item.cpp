@@ -6135,8 +6135,7 @@ silverfish::native_guest_item::DetachedShot silverfish::native_guest_item::debit
             inventory.ammo->GetPropertyValueInContainer(inventory.item) == value;
     };
     if (commit(after))
-        return {true, "fired", before, after,
-            resident_direct_projectile(round->projectile) ? round->projectile : nullptr, round->ammo->projectile_count};
+        return {true, "fired", before, after, round->projectile, round->ammo->projectile_count};
     return {false, commit(before) ? "native_weapon_shot_debit_rolled_back" : "mutation_unverified_guest_weapon_shot"};
 }
 

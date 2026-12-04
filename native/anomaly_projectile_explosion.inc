@@ -1,0 +1,211 @@
+    constexpr auto damage_struct = STR("/Game/Classes/Libraries/Structs/Damage_Struct.Damage_Struct");
+
+    struct ProjectileExplosion
+    {
+        StockExplosion cue{};
+        // The stock Damage_Struct stores eleven consecutive doubles.
+        std::array<double, 11> radius{}, maximum{};
+        double impulse{}, panic{};
+        unsigned flags{};
+    };
+
+    struct ProjectileExplosionFields
+    {
+        U::FStructProperty *radius{}, *maximum{};
+        U::FObjectProperty *particle{}, *sound{}, *attenuation{};
+        U::FDoubleProperty *scale{}, *volume{}, *impulse{}, *panic{};
+        std::array<U::FBoolProperty*, 3> flags{};
+
+        bool bind(U::UClass* type)
+        {
+            const auto* damage = reflected::find<U::UScriptStruct>(damage_struct);
+            radius = reflected::field<U::FStructProperty>(type, STR("Dmg Radius"));
+            maximum = reflected::field<U::FStructProperty>(type, STR("Dmg Max"));
+            particle = reflected::field<U::FObjectProperty>(type, STR("PFX"));
+            sound = reflected::field<U::FObjectProperty>(type, STR("SFX"));
+            attenuation = reflected::field<U::FObjectProperty>(type, STR("Attenuation Settings"));
+            scale = reflected::field<U::FDoubleProperty>(type, STR("PFX Scale"));
+            volume = reflected::field<U::FDoubleProperty>(type, STR("SFX Vol"));
+            impulse = reflected::field<U::FDoubleProperty>(type, STR("ImpulseStrength"));
+            panic = reflected::field<U::FDoubleProperty>(type, STR("PanicChance"));
+            flags = {reflected::field<U::FBoolProperty>(type, STR("Breach Dmg")),
+                reflected::field<U::FBoolProperty>(type, STR("IgnoreCover")),
+                reflected::field<U::FBoolProperty>(type, STR("Spawn_ScorchMark"))};
+            const auto valid_damage = [damage](const auto* field) {
+                return damage && field && field->GetSize() == sizeof(ProjectileExplosion::radius) &&
+                    field->GetStruct().Get() == damage;
+            };
+            return valid_damage(radius) && valid_damage(maximum) && particle && sound && attenuation &&
+                scale && volume && impulse && panic && std::ranges::all_of(flags, [](auto* flag) { return flag != nullptr; });
+        }
+    };
+
+    bool valid_projectile_explosion(const ProjectileExplosion& payload)
+    {
+        const auto bounded_damage = [](double value) { return value >= 0 && value <= 100000; };
+        return valid_stock_explosion(payload.cue) && payload.cue.media->kind.starts_with("projectile") &&
+            std::ranges::all_of(payload.radius, bounded_damage) && std::ranges::all_of(payload.maximum, bounded_damage) &&
+            payload.impulse >= 0 && payload.impulse <= 100000 && payload.panic >= 0 && payload.panic <= 100 && payload.flags <= 7;
+    }
+
+    template <std::size_t N>
+    bool read_projectile_vector(std::string_view text, std::array<double, N>& values)
+    {
+        if (text.empty() || text.back() == ',') return false;
+        for (auto& value : values)
+            if (!parse_drum_number(drum_column(text, ','), value)) return false;
+        return text.empty();
+    }
+
+    std::optional<ProjectileExplosion> parse_projectile_explosion(std::string_view body)
+    {
+        if (body.empty() || body.back() == '|') return {};
+        ProjectileExplosion payload;
+        payload.cue.media = blast_media::find(drum_column(body, '|'));
+        std::array<double, 4> presentation;
+        if (!read_projectile_vector(drum_column(body, '|'), payload.cue.point) ||
+            !read_projectile_vector(drum_column(body, '|'), presentation) ||
+            !parse_drum_number(drum_column(body, '|'), payload.flags) ||
+            !read_projectile_vector(drum_column(body, '|'), payload.radius) ||
+            !read_projectile_vector(body, payload.maximum)) return {};
+        payload.cue.scale = presentation[0];
+        payload.cue.volume = presentation[1];
+        payload.impulse = presentation[2];
+        payload.panic = presentation[3];
+        return valid_projectile_explosion(payload) ? std::optional{payload} : std::nullopt;
+    }
+
+    void capture_guest_projectile_blast(U::AActor* explosion, U::UWorld* world)
+    {
+        auto* source = single_explosion_source(explosion);
+        if (!projectile_blast_source(explosion, source, world)) return;
+        const auto cue = read_projectile_blast(explosion);
+        if (!cue) return;
+
+        ProjectileExplosionFields fields;
+        if (!fields.bind(explosion->GetClassPrivate())) return;
+        ProjectileExplosion payload{*cue};
+        std::memcpy(payload.radius.data(), fields.radius->ContainerPtrToValuePtr<void>(explosion), sizeof(payload.radius));
+        std::memcpy(payload.maximum.data(), fields.maximum->ContainerPtrToValuePtr<void>(explosion), sizeof(payload.maximum));
+        payload.impulse = fields.impulse->GetPropertyValueInContainer(explosion);
+        payload.panic = fields.panic->GetPropertyValueInContainer(explosion);
+        for (std::size_t i = 0; i < fields.flags.size(); ++i)
+            if (fields.flags[i]->GetPropertyValueInContainer(explosion)) payload.flags |= 1u << i;
+        if (!valid_projectile_explosion(payload)) return;
+
+        const auto& point = cue->point;
+        auto body = std::format("{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f},{:.4f}|{}",
+            cue->media->kind, point[0], point[1], point[2], cue->scale, cue->volume, payload.impulse, payload.panic, payload.flags);
+        for (const auto& group : {payload.radius, payload.maximum})
+        {
+            body.push_back('|');
+            for (std::size_t i = 0; i < group.size(); ++i)
+            {
+                if (i) body.push_back(',');
+                std::format_to(std::back_inserter(body), "{:.4f}", group[i]);
+            }
+        }
+        silverfish::native_guest_primary_input::observe_projectile_detonation(source, body);
+    }
+
+    U::UObject* mounted_projectile_media(const U::TCHAR* path, const U::TCHAR* type)
+    {
+        if (auto* loaded = reflected::find(path); reflected::exact(loaded, type)) return loaded;
+        auto* object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        if (!reflected::exact(object, STR("/Script/AssetRegistry.AssetRegistryImpl"))) return nullptr;
+        auto* registry = static_cast<U::UAssetRegistry*>(object);
+        auto record = registry->GetAssetByObjectPath(U::FName{path, U::FNAME_Add});
+        auto* loaded = record.PackageName().IsNone() ? nullptr : U::UAssetRegistryHelpers::GetAsset(record);
+        return reflected::exact(loaded, type) && loaded->GetPathName() == path ? loaded : nullptr;
+    }
+
+    std::string_view apply_projectile_explosion(U::UWorld* world, U::AActor* shooter, const ProjectileExplosion& payload)
+    {
+        const auto& cue = payload.cue;
+        auto* type = reflected::find<U::UClass>(explosion_class);
+        ProjectileExplosionFields fields;
+        auto* instigator = reflected::field<U::FObjectProperty>(type, STR("Instigator"));
+        auto* ignored = reflected::field<U::FArrayProperty>(type, STR("Actors to Ignore"));
+        auto* ignored_actor = ignored ? U::CastField<U::FObjectProperty>(ignored->GetInner()) : nullptr;
+        constexpr auto actor_path = STR("/Script/Engine.Actor");
+        auto* actor_type = reflected::find<U::UClass>(actor_path);
+        if (!type || !actor_type || !instigator || !shooter->IsA(instigator->GetPropertyClass().Get()) ||
+            !ignored_actor || ignored_actor->GetPropertyClass().Get() != actor_type || !fields.bind(type))
+            return "native_weapon_contact_explosion_schema";
+
+        auto* particle = mounted_projectile_media(cue.media->particle, drum_particle_type);
+        auto* sound = mounted_projectile_media(cue.media->sound, cue.media->sound_class);
+        auto* attenuation = mounted_projectile_media(cue.media->falloff, STR("/Script/Engine.SoundAttenuation"));
+        if (!particle || !sound || !attenuation || !particle->IsA(fields.particle->GetPropertyClass().Get()) ||
+            !sound->IsA(fields.sound->GetPropertyClass().Get()) || !attenuation->IsA(fields.attenuation->GetPropertyClass().Get()))
+            return "native_weapon_contact_explosion_media";
+        if (!reflected::live_actor(shooter, world) || !resident_listen_world(world))
+            return "native_weapon_contact_explosion_shooter";
+
+        auto* statics = reflected::find(STR("/Script/Engine.Default__GameplayStatics"));
+        reflected::Call spawn{statics, STR("/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass"), 7, 0x90, true};
+        reflected::Call finish{statics, STR("/Script/Engine.GameplayStatics:FinishSpawningActor"), 4, 0x80, true};
+        auto* actor_class = spawn.param<U::FClassProperty>(STR("ActorClass"), 8, sizeof(void*));
+        constexpr auto transform = STR("/Script/CoreUObject.Transform");
+        constexpr auto object_path = STR("/Script/CoreUObject.Object");
+        if (!actor_class || actor_class->GetMetaClass().Get() != actor_type ||
+            !spawn.object(STR("WorldContextObject"), 0, object_path) ||
+            !spawn.structure(STR("SpawnTransform"), 0x10, 0x60, transform) ||
+            !spawn.param<U::FEnumProperty>(STR("CollisionHandlingOverride"), 0x70, 1) ||
+            !spawn.object(STR("Owner"), 0x78, actor_path) ||
+            !spawn.param<U::FEnumProperty>(STR("TransformScaleMethod"), 0x80, 1) ||
+            !spawn.object(STR("ReturnValue"), 0x88, actor_path, true) ||
+            !finish.object(STR("Actor"), 0, actor_path) ||
+            !finish.structure(STR("SpawnTransform"), 0x10, 0x60, transform) ||
+            !finish.param<U::FEnumProperty>(STR("TransformScaleMethod"), 0x70, 1) ||
+            !finish.object(STR("ReturnValue"), 0x78, actor_path, true))
+            return "native_weapon_contact_explosion_spawn_schema";
+
+        const auto& point = cue.point;
+        U::FTransform_As500Plus pose;
+        pose = U::FTransform{U::FQuat(0, 0, 0, 1), U::FVector{point[0], point[1], point[2]}, U::FVector(1, 1, 1)};
+        static_assert(sizeof(pose) == 0x60);
+        spawn.copy_at(0, shooter);
+        spawn.copy_at(8, type);
+        spawn.copy_at(0x10, pose);
+        spawn.copy_at(0x70, std::uint8_t{1}); // Always spawn at the reported blast point.
+        spawn.copy_at(0x80, std::uint8_t{1});
+        spawn.invoke(statics);
+
+        auto* actor = U::Cast<U::AActor>(spawn.output(0x88));
+        if (!actor) return "native_weapon_contact_explosion_spawn";
+        if (!reflected::live_actor(actor, world) || actor->GetClassPrivate() != type ||
+            reflected::flag(actor, STR("bReplicates")) != false || !explosion_authority(actor, world))
+        {
+            if (reflected::live_actor(actor, world)) actor->K2_DestroyActor();
+            return "native_weapon_contact_explosion_spawn";
+        }
+
+        actor->SetFlags(U::RF_Transient);
+        std::memcpy(fields.radius->ContainerPtrToValuePtr<void>(actor), payload.radius.data(), sizeof(payload.radius));
+        std::memcpy(fields.maximum->ContainerPtrToValuePtr<void>(actor), payload.maximum.data(), sizeof(payload.maximum));
+        fields.particle->SetObjectPropertyValue(fields.particle->ContainerPtrToValuePtr<void>(actor), particle);
+        fields.sound->SetObjectPropertyValue(fields.sound->ContainerPtrToValuePtr<void>(actor), sound);
+        fields.attenuation->SetObjectPropertyValue(fields.attenuation->ContainerPtrToValuePtr<void>(actor), attenuation);
+        fields.scale->SetPropertyValueInContainer(actor, cue.scale);
+        fields.volume->SetPropertyValueInContainer(actor, cue.volume);
+        fields.impulse->SetPropertyValueInContainer(actor, payload.impulse);
+        fields.panic->SetPropertyValueInContainer(actor, payload.panic);
+        for (std::size_t i = 0; i < fields.flags.size(); ++i)
+            fields.flags[i]->SetPropertyValueInContainer(actor, (payload.flags & (1u << i)) != 0);
+        instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(actor), shooter);
+        // The shooting client already ran this blast locally, including self damage.
+        U::FScriptArrayHelper exclusions(ignored, ignored->ContainerPtrToValuePtr<void>(actor));
+        ignored_actor->SetObjectPropertyValue(exclusions.GetRawPtr(exclusions.AddValue()), shooter);
+        const auto origin = RC::to_utf8_string(shooter->GetFullName());
+
+        finish.copy_at(0, actor);
+        finish.copy_at(0x10, pose);
+        finish.copy_at(0x70, std::uint8_t{1});
+        finish.invoke(statics);
+        if (finish.output(0x78) != actor) return "mutation_unverified_projectile_explosion";
+
+        queue_stock_explosion(world, cue, origin);
+        return "detonated";
+    }
+

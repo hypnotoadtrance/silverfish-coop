@@ -173,13 +173,23 @@
         return close_explosion_point({point.X(), point.Y(), point.Z()}, location);
     }
 
-    bool capture_resident_projectile_blast(U::AActor* explosion, U::AActor* source, U::UWorld* world)
+    bool firearm_projectile_type(U::UClass* type)
     {
-        constexpr auto firearm_projectile_class = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
+        constexpr auto projectile_class = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
             "Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C");
-        auto* base = reflected::find<U::UClass>(firearm_projectile_class);
-        if (!base || !source->IsA(base) || source->HasAnyFlags(U::RF_WasLoaded) ||
-            object(source, STR("Instigator")) != object(explosion, STR("Instigator"))) return false;
+        auto* base = reflected::find<U::UClass>(projectile_class);
+        return type && base && type->IsChildOf(base);
+    }
+
+    bool projectile_blast_source(U::AActor* explosion, U::AActor* source, U::UWorld* world)
+    {
+        return explosion_authority(source, world) && !source->HasAnyFlags(U::RF_WasLoaded) &&
+            firearm_projectile_type(source->GetClassPrivate()) &&
+            object(source, STR("Instigator")) == object(explosion, STR("Instigator"));
+    }
+
+    std::optional<StockExplosion> read_projectile_blast(U::AActor* explosion)
+    {
 
         // The stock payload supplies its projectile as the single ignored
         // actor. Its impact can be offset from the projectile's current root.
@@ -189,24 +199,30 @@
         const auto media = std::ranges::find_if(blast_media::projectile_profiles, [&](const auto& profile) {
             return matching_explosion_media(profile, particle, sound, attenuation);
         });
-        if (media == blast_media::projectile_profiles.end()) return false;
-        const auto blast = read_explosion(explosion, &*media);
-        if (!blast) return false;
-        queue_stock_explosion(world, *blast);
-        return true;
+        return media != blast_media::projectile_profiles.end() ? read_explosion(explosion, &*media) : std::nullopt;
     }
+
+    U::AActor* single_explosion_source(U::AActor* explosion)
+    {
+        auto* ignored = property<U::FArrayProperty>(explosion, STR("Actors to Ignore"));
+        auto* entry = ignored ? U::CastField<U::FObjectProperty>(ignored->GetInner()) : nullptr;
+        if (!entry || entry->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return nullptr;
+        U::FScriptArrayHelper sources(ignored, ignored->ContainerPtrToValuePtr<void>(explosion));
+        return sources.Num() == 1 ? U::Cast<U::AActor>(entry->GetObjectPropertyValue(sources.GetRawPtr(0))) : nullptr;
+    }
+
+#include "anomaly_projectile_explosion.inc"
 
     bool capture_resident_sourced_blast(U::AActor* explosion, U::UWorld* world)
     {
-        if (!silverfish::native_host_resume::ordinary_active()) return false;
-        auto* ignored = property<U::FArrayProperty>(explosion, STR("Actors to Ignore"));
-        auto* entry = ignored ? U::CastField<U::FObjectProperty>(ignored->GetInner()) : nullptr;
-        if (!entry || entry->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return false;
-        U::FScriptArrayHelper sources(ignored, ignored->ContainerPtrToValuePtr<void>(explosion));
-        if (sources.Num() != 1) return false;
-        auto* source = U::Cast<U::AActor>(entry->GetObjectPropertyValue(sources.GetRawPtr(0)));
+        auto* source = single_explosion_source(explosion);
         if (!explosion_authority(source, world)) return false;
-        if (capture_resident_projectile_blast(explosion, source, world)) return true;
+        if (projectile_blast_source(explosion, source, world))
+            if (const auto blast = read_projectile_blast(explosion))
+            {
+                queue_stock_explosion(world, *blast);
+                return true;
+            }
         if (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true) return false;
         const auto path = source->GetClassPrivate()->GetPathName();
         const auto vortex = path == vortex_class;
@@ -243,11 +259,17 @@
 
     void capture_stock_explosion(Iteration& call, U::AActor* actor)
     {
-        if (!actor || !U::IsInGameThreadRaw() || guest_session || call.OriginalFunctionCallPrevented()) return;
+        if (!actor || !U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented()) return;
         auto* type = actor->GetClassPrivate();
         if (!type || type->GetFName() != drum_explosion_name || !reflected::exact(actor, explosion_class)) return;
         auto* world = actor->GetWorld();
-        if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
+        if (!explosion_authority(actor, world)) return;
+        if (silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
+        {
+            capture_guest_projectile_blast(actor, world);
+            return;
+        }
+        if (guest_session || !resident_listen_world(world)) return;
         if (capture_resident_observer_blast(actor, world)) return;
         if (capture_resident_sourced_blast(actor, world)) return;
         ExplosionCall* source{};
@@ -437,7 +459,7 @@
             remember_explosion_call(call, origin, world, blast.media, ExplosionSource::fixed_library, blast);
     }
 
-    void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast)
+    void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast, std::string_view origin)
     {
         if (!valid_stock_explosion(blast) || stock_explosion_serial == drum_revision_limit || !resident_listen_world(world))
             return;
@@ -461,6 +483,7 @@
             if (tail <= 0 || static_cast<std::size_t>(tail) >= row.size()) return;
             payload.append(row.data(), static_cast<std::size_t>(tail));
         }
+        if (!origin.empty()) payload.append("\t").append(origin);
         payload.push_back('\n');
         *slot = {world, serial, now + std::chrono::milliseconds(1250), std::move(payload)};
     }

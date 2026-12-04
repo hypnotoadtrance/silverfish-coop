@@ -4072,7 +4072,7 @@ namespace
         NativeCommand action;
         std::string shot_status;
         int projectile_count{};
-        std::uint32_t contact_ordinals{};
+        std::uint32_t contact_ordinals{}, detonation_ordinals{};
         std::vector<ResidentContactReceipt> contacts;
     };
     thread_local std::deque<ResidentShotReceipt> resident_shot_receipts;
@@ -7340,13 +7340,36 @@ namespace
                 : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
         if (recovering) return {std::string{combat_receipt_unavailable}};
 
-        const bool pellets = impacts.starts_with('#');
-        if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit ||
-            pellets != (shot.projectile_count > 1))
+        if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit)
             return {"native_weapon_contact_projectile_count"};
         auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(shot.projectile.Get());
         if (!projectile) return {"native_weapon_contact_payload"};
 
+        constexpr std::string_view detonation = "!blast|";
+        if (impacts.starts_with(detonation))
+        {
+            impacts.remove_prefix(detonation.size());
+            const auto divider = impacts.find('|');
+            if (divider == impacts.npos) return {"native_weapon_contact_payload"};
+            const auto ordinal = title_number<unsigned>(impacts.substr(0, divider));
+            if (!ordinal || *ordinal >= static_cast<unsigned>(shot.projectile_count))
+                return {"native_weapon_contact_projectile_count"};
+            const auto bit = std::uint32_t{1} << *ordinal;
+            if (shot.detonation_ordinals & bit) return {"native_weapon_contact_operation_conflict"};
+
+            // Claim before entering the engine. The original blast can trigger
+            // other stock callbacks before this command returns.
+            shot.detonation_ordinals |= bit;
+            const auto result = silverfish::native_anomaly_fields::settle_projectile_detonation(
+                guest.host.world, guest.pawn, projectile, impacts.substr(divider + 1));
+            const ResidentShotOutcome outcome = result == "detonated"
+                ? ResidentShotOutcome{"applied", "detonated"} : ResidentShotOutcome{std::string{result}};
+            shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect, sequence});
+            return outcome;
+        }
+
+        const bool pellets = impacts.starts_with('#');
+        if (pellets != (shot.projectile_count > 1)) return {"native_weapon_contact_projectile_count"};
         std::array<ResidentContactGeometry, items::resident_projectile_limit> contacts;
         std::size_t count{};
         std::uint32_t ordinals{};

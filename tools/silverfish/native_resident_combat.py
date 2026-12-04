@@ -4,7 +4,7 @@ from collections import OrderedDict
 import re
 import time
 
-from . import (native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
+from . import (native_anomaly_effects, native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
 from .content_paths import actor_source_map, named_actor
 from .guest_weapon_profiles import AMMO_BY_PATH
@@ -31,6 +31,7 @@ _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
 _MAX_PROJECTILES = 32
+_DETONATION = "!blast"
 _PELLET_ORDINAL = re.compile(r"#(?:0|[1-9][0-9]?)")
 _PELLET_EFFECT = re.compile(rf"pellets:[dkx]{{1,{_MAX_PROJECTILES}}}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
@@ -104,6 +105,8 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
     shot = native_inventory_layout._sequence(firing)
     if not 0 < shot < sequence or not valid_guid(guid):
         raise ValueError("Invalid native projectile contact")
+    if impacts.startswith(_DETONATION + "|"):
+        return shot, guid, _DETONATION, *_parse_detonation(impacts)
     if not impacts.startswith("#"):
         return shot, guid, *_parse_contact_geometry(impacts)
 
@@ -175,6 +178,30 @@ def _check_reload_credits(returned: str, loaded: int, used: set[str]) -> None:
         raise ValueError("Returned ammunition does not match the old magazine")
 
 
+def _parse_detonation(body: str) -> tuple:
+    _, ordinal, cue, center, presentation, flags, radius, maximum = body.split("|")
+    if (not _ROUNDS.fullmatch(ordinal) or int(ordinal) >= _MAX_PROJECTILES
+            or cue not in native_anomaly_effects.PROJECTILE_CUES or flags not in "01234567" or len(flags) != 1):
+        raise ValueError("Invalid stock projectile detonation")
+    values = []
+    for vector, bounds in (
+        (center, ((-1e7, 1e7),) * 3),
+        (presentation, ((0, 10), (0, 10), (0, 100000), (0, 100))),
+        (radius, ((0, 100000),) * 11),
+        (maximum, ((0, 100000),) * 11),
+    ):
+        fields = vector.split(",")
+        if len(fields) != len(bounds) or any(not _POINT.fullmatch(value) for value in fields):
+            raise ValueError("Invalid stock projectile detonation fields")
+        parsed = tuple(map(float, fields))
+        if any(not minimum <= value <= limit for value, (minimum, limit) in zip(parsed, bounds, strict=True)):
+            raise ValueError("Invalid stock projectile detonation bounds")
+        values.append(parsed)
+    if values[1][0] <= 0:
+        raise ValueError("Invalid stock projectile effect scale")
+    return int(ordinal), cue, values[0], values[1], int(flags), values[2], values[3]
+
+
 def _parse_contact_geometry(body: str) -> tuple:
     fields = body.split("|")
     if len(fields) not in (3, 4, 5):
@@ -204,6 +231,8 @@ def _parse_contact_geometry(body: str) -> tuple:
 
 def _contact_effect(body: str, effect: str) -> bool:
     geometry = body.split("|", 2)[-1]
+    if geometry.startswith(_DETONATION + "|"):
+        return effect == "detonated"
     if not geometry.startswith("#"):
         return effect in ("damaged", "defeated")
     return (isinstance(effect, str) and _PELLET_EFFECT.fullmatch(effect) is not None
@@ -273,7 +302,7 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
         if self.quarantined.get(character) == visit:
             raise party.RuleError("native_weapon_shot_verification_required")
-        if action == CONTACT:
+        if action == CONTACT and report[2] != _DETONATION:
             geometry = report[2]
             actors = [row[1] for row in geometry] if isinstance(geometry, tuple) else [geometry]
             # Native settlement resolves a spawned NPC reference to its live owner in this visit's world.
