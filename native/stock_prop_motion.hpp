@@ -12,7 +12,7 @@ namespace silverfish::native_stock_prop_motion
 {
     using Point = std::array<double, 3>;
 
-    enum class RuntimeEffectPhase { active, stopping, spent };
+    enum class RuntimeEffectPhase { active, stopping, spent, landed };
 
     enum class RestingReplicaResult
     {

@@ -999,7 +999,8 @@ namespace silverfish::native_stock_prop_motion
             cached = marker;
         }
         const auto rotation = static_cast<U::AActor*>(marker)->K2_GetActorRotation();
-        for (const auto phase : {RuntimeEffectPhase::active, RuntimeEffectPhase::stopping, RuntimeEffectPhase::spent})
+        for (const auto phase : {RuntimeEffectPhase::active, RuntimeEffectPhase::stopping,
+                                RuntimeEffectPhase::spent, RuntimeEffectPhase::landed})
             if (std::abs(std::remainder(rotation.GetYaw() - static_cast<int>(phase) * 45., 360.)) < .25)
                 return phase;
         return {};

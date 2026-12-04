@@ -1730,6 +1730,11 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
 
     initial = await phase()
     assert initial and max(initial["lights"]) > 0, initial
+    async with asyncio.timeout(3):
+        while not initial["grounded"]:
+            await asyncio.sleep(.05)
+            initial = await phase()
+            assert initial is not None, "Flare disappeared before receiving stock landing state"
     started = time.monotonic()
     record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, **initial)
     peaks, last_seen, fade_seconds, gone = initial["lights"], {"seconds": 0., **initial}, None, False
@@ -1738,6 +1743,7 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
         if sample is None:
             gone = True
             break
+        assert sample["grounded"], sample
         last_seen = {"seconds": elapsed, **sample}
         lights = sample["lights"]
         peaks = tuple(max(peak, level) for peak, level in zip(peaks, lights, strict=True))

@@ -2332,7 +2332,7 @@ namespace silverfish::native_anomaly_fields
         if (host)
         {
             maintain_resident_glass(world);
-            if (U::IsInGameThreadRaw() && resident_listen_world(world)) maintain_projectile_gas(world, true);
+            if (U::IsInGameThreadRaw() && resident_listen_world(world)) maintain_projectile_effects(world, true);
         }
         maintain_resident_pyro_jets(world, host);
     }
@@ -2873,7 +2873,7 @@ namespace silverfish::native_anomaly_fields
         if (!U::IsInGameThreadRaw()) return {};
         maintain_short_bolts(world, pawn);
         maintain_replica_flares(world);
-        if (guest_network_world(world)) maintain_projectile_gas(world, false);
+        if (guest_network_world(world)) maintain_projectile_effects(world, false);
         maintain_resident_observer_guest(world);
         maintain_guest_canisters(world);
         maintain_guest_drum_fire(world, pawn);
@@ -2962,11 +2962,11 @@ namespace silverfish::native_anomaly_fields
             maintain_short_bolts(nullptr, nullptr);
             bolt_births = {};
             resident_burning_flares = {};
-            host_projectile_gas = {};
-            guest_projectile_gas = {};
-            guest_projectile_gas_world.Reset();
-            next_host_projectile_gas = {};
-            next_guest_projectile_gas = {};
+            host_projectile_effects = {};
+            guest_projectile_effects = {};
+            guest_projectile_effect_world.Reset();
+            next_host_projectile_effect = {};
+            next_guest_projectile_effect = {};
         }
         if (!U::IsInGameThreadRaw()) return;
         clear_resident_observer_state();

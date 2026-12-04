@@ -17,19 +17,21 @@
     thread_local std::unordered_map<U::UObject*, ProjectilePropSource> projectile_prop_sources;
 
     constexpr auto projectile_gas_prop = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GasGren_40mm.Prop_GasGren_40mm_C");
+    constexpr auto projectile_flare_prop = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_Flare_40mm.Prop_Flare_40mm_C");
     constexpr auto projectile_gas_cloud = STR("/Game/Classes/Anomalies/PoisonGass_Sphere_BP.PoisonGass_Sphere_BP_C");
-    using ProjectileGasPhase = silverfish::native_stock_prop_motion::RuntimeEffectPhase;
+    using ProjectilePropPhase = silverfish::native_stock_prop_motion::RuntimeEffectPhase;
 
-    struct ProjectileGasState
+    struct ProjectileEffectState
     {
         U::FWeakObjectPtr prop, marker;
-        ProjectileGasPhase phase{ProjectileGasPhase::active};
+        ProjectilePropPhase phase{ProjectilePropPhase::active};
         bool saw_cloud{};
     };
 
-    thread_local std::array<ProjectileGasState, 32> host_projectile_gas, guest_projectile_gas;
-    thread_local U::FWeakObjectPtr guest_projectile_gas_world;
-    thread_local Clock::time_point next_host_projectile_gas{}, next_guest_projectile_gas{};
+    using ProjectileEffects = std::array<ProjectileEffectState, 32>;
+    thread_local ProjectileEffects host_projectile_effects, guest_projectile_effects;
+    thread_local U::FWeakObjectPtr guest_projectile_effect_world;
+    thread_local Clock::time_point next_host_projectile_effect{}, next_guest_projectile_effect{};
 
     bool stock_projectile_gas(U::AActor* actor)
     {
@@ -38,7 +40,14 @@
         return cls && cls->GetFName() == name && cls->GetPathName() == projectile_gas_prop;
     }
 
-    void track_projectile_gas(std::array<ProjectileGasState, 32>& states, U::AActor* actor)
+    bool stock_projectile_flare(U::AActor* actor)
+    {
+        static const U::FName name{STR("Prop_Flare_40mm_C")};
+        auto* cls = actor ? actor->GetClassPrivate() : nullptr;
+        return cls && cls->GetFName() == name && cls->GetPathName() == projectile_flare_prop;
+    }
+
+    void track_projectile_effect(ProjectileEffects& states, U::AActor* actor)
     {
         if (std::ranges::any_of(states, [actor](const auto& state) { return state.prop.Get() == actor; })) return;
         const auto free = std::ranges::find_if(states, [](const auto& state) { return !reflected::live(state.prop.Get()); });
@@ -104,26 +113,40 @@
         return !projectile_gas_mount(actor) || !reflected::live(object(mount, STR("ChildActor")));
     }
 
-    void maintain_projectile_gas(U::UWorld* world, bool host)
+    bool apply_projectile_landing(U::AActor* actor)
+    {
+        const auto landed = reflected::flag(actor, STR("HitGround"));
+        if (landed == true) return true;
+        auto* method = actor->GetFunctionByNameInChain(U::FName{STR("HitSurface"), U::FNAME_Find});
+        if (!landed || !method || method->GetNumParms() || method->GetParmsSize() || method->GetReturnProperty() ||
+            method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static)) return false;
+        const U::FWeakObjectPtr identity{actor};
+        actor->ProcessEvent(method, nullptr);
+        return identity.Get() == actor && reflected::flag(actor, STR("HitGround")) == true;
+    }
+
+    void maintain_projectile_effects(U::UWorld* world, bool host)
     {
         namespace props = silverfish::native_stock_prop_motion;
-        auto& next = host ? next_host_projectile_gas : next_guest_projectile_gas;
+        auto& next = host ? next_host_projectile_effect : next_guest_projectile_effect;
         const auto now = Clock::now();
         if (now < next) return;
         next = now + std::chrono::milliseconds{250};
-        auto& records = host ? host_projectile_gas : guest_projectile_gas;
+        auto& records = host ? host_projectile_effects : guest_projectile_effects;
         auto* connection = host ? nullptr : object(object(world, STR("NetDriver")), STR("ServerConnection"));
-        if (!host && guest_projectile_gas_world.Get() != world && reflected::live(connection))
+        if (!host && guest_projectile_effect_world.Get() != world && reflected::live(connection))
         {
-            guest_projectile_gas_world = world;
-            if (auto* type = reflected::find<U::UClass>(projectile_gas_prop))
-            {
-                std::vector<U::AActor*> existing;
-                U::UGameplayStatics::GetAllActorsOfClass(world, type, existing);
-                for (auto* actor : existing)
-                    if (stock_projectile_gas(actor) && props::runtime_body(world, actor, false))
-                        track_projectile_gas(records, actor);
-            }
+            guest_projectile_effect_world = world;
+            for (const auto* path : {projectile_gas_prop, projectile_flare_prop})
+                if (auto* type = reflected::find<U::UClass>(path))
+                {
+                    std::vector<U::AActor*> existing;
+                    U::UGameplayStatics::GetAllActorsOfClass(world, type, existing);
+                    for (auto* actor : existing)
+                        if (reflected::live(actor) && actor->GetClassPrivate() == type &&
+                            props::runtime_body(world, actor, false))
+                            track_projectile_effect(records, actor);
+                }
         }
         for (auto& record : records)
         {
@@ -132,6 +155,19 @@
             if (!reflected::live_actor(actor, world))
             {
                 record = {};
+                continue;
+            }
+            if (stock_projectile_flare(actor))
+            {
+                // The replica runs its own stock effect graph. Until HitSurface
+                // runs it applies an extra downward force on every tick.
+                if (host)
+                {
+                    if (reflected::flag(actor, STR("HitGround")) == true &&
+                        props::publish_runtime_effect_phase(world, actor, ProjectilePropPhase::landed)) record = {};
+                }
+                else if (props::guest_runtime_effect_phase(world, connection, actor, record.marker) ==
+                    ProjectilePropPhase::landed && apply_projectile_landing(actor)) record = {};
                 continue;
             }
             auto* mount = projectile_gas_mount(actor);
@@ -143,26 +179,26 @@
                 const auto active = reflected::flag(cloud, STR("GasActive"));
                 if (present && active == true) record.saw_cloud = true;
                 if (!record.saw_cloud) continue;
-                const auto phase = !present ? ProjectileGasPhase::spent : active == false
-                    ? ProjectileGasPhase::stopping : ProjectileGasPhase::active;
+                const auto phase = !present ? ProjectilePropPhase::spent : active == false
+                    ? ProjectilePropPhase::stopping : ProjectilePropPhase::active;
                 if (phase > record.phase && props::publish_runtime_effect_phase(world, actor, phase))
                     record.phase = phase;
             }
             else if (const auto phase = props::guest_runtime_effect_phase(world, connection, actor, record.marker);
-                phase && *phase > record.phase)
+                phase && *phase <= ProjectilePropPhase::spent && *phase > record.phase)
             {
-                if (record.phase == ProjectileGasPhase::active && stop_projectile_gas(actor, mount))
-                    record.phase = ProjectileGasPhase::stopping;
-                if (record.phase == ProjectileGasPhase::stopping && *phase == ProjectileGasPhase::spent &&
-                    retire_projectile_gas_cloud(actor, mount)) record.phase = ProjectileGasPhase::spent;
+                if (record.phase == ProjectilePropPhase::active && stop_projectile_gas(actor, mount))
+                    record.phase = ProjectilePropPhase::stopping;
+                if (record.phase == ProjectilePropPhase::stopping && *phase == ProjectilePropPhase::spent &&
+                    retire_projectile_gas_cloud(actor, mount)) record.phase = ProjectilePropPhase::spent;
             }
-            if (record.phase == ProjectileGasPhase::spent) record = {};
+            if (record.phase == ProjectilePropPhase::spent) record = {};
         }
     }
 
     void remember_projectile_prop(U::UWorld* world, U::AActor* prop, U::UObject* shooter)
     {
-        if (stock_projectile_gas(prop)) track_projectile_gas(host_projectile_gas, prop);
+        if (stock_projectile_gas(prop) || stock_projectile_flare(prop)) track_projectile_effect(host_projectile_effects, prop);
         if (!explosion_authority(shooter, world)) return;
         if (projectile_prop_world.Get() != world)
         {
@@ -297,9 +333,10 @@
     {
         namespace props = silverfish::native_stock_prop_motion;
         if (!U::IsInGameThreadRaw() || !reflected::live(actor)) return;
-        if (silverfish::native_guest_join::ordinary_active() && stock_projectile_gas(actor) && guest_network_world(actor->GetWorld()))
+        if (silverfish::native_guest_join::ordinary_active() &&
+            (stock_projectile_gas(actor) || stock_projectile_flare(actor)) && guest_network_world(actor->GetWorld()))
             if (auto* role = property<U::FByteProperty>(actor, STR("Role")); role && role->GetPropertyValueInContainer(actor) == 1)
-                track_projectile_gas(guest_projectile_gas, actor);
+                track_projectile_effect(guest_projectile_effects, actor);
         if (std::ranges::none_of(projectile_payload_graphs, [](const auto& graph) { return graph.frame; })) return;
         auto* world = actor->GetWorld();
         if (!props::eligible_loot_body(world, actor)) return;
@@ -473,17 +510,8 @@
         const U::FWeakObjectPtr spawned{actor};
         auto* mesh = object(actor, STR("PropMesh"));
         const U::FWeakObjectPtr body{mesh};
-        const auto apply_landing = [&]() {
-            const auto landed = reflected::flag(actor, STR("HitGround"));
-            if (!pose.landed || landed == true) return true;
-            auto* method = actor->GetFunctionByNameInChain(U::FName{STR("HitSurface"), U::FNAME_Find});
-            if (!landed || !method || method->GetNumParms() || method->GetParmsSize() || method->GetReturnProperty() ||
-                method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static)) return false;
-            actor->ProcessEvent(method, nullptr);
-            return spawned.Get() == actor && reflected::flag(actor, STR("HitGround")) == true;
-        };
         if (props::eligible_loot_body(world, actor) && mesh && mesh == object(actor, STR("RootComponent")) &&
-            apply_landing() && spawned.Get() == actor && body.Get() == mesh)
+            (!pose.landed || apply_projectile_landing(actor)) && spawned.Get() == actor && body.Get() == mesh)
         {
             silverfish::physics_body::VelocityWriter motion{mesh};
             if (motion.qualified() && motion.apply(pose.velocity, pose.spin) && spawned.Get() == actor &&
