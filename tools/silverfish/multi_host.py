@@ -7,13 +7,14 @@ import time
 from collections.abc import Iterator
 
 from . import link, party
+from .join_admission import ENROLLMENT_PENDING
 from .party_members import PartyMember, PartyMemberError, PartyMembers
 from .runtime import NATIVE_RESIDENT_HOST_STATUS
 from .service import Host, POSITION_MAX_AGE, PROTOCOL, _pawn, guest_arrival_positions
 from .travel import SLATE
 
 
-RETURN_HANDSHAKE_TIMEOUT = 35.0
+NATIVE_HANDSHAKE_TIMEOUT = 35.0
 
 
 class MultiHost(Host):
@@ -23,8 +24,8 @@ class MultiHost(Host):
             raise ValueError("Multi-guest hosting requires staged exact native enrollment and detached saves")
         self.members = PartyMembers(self.store, max_guests=max_guests, enrollment=self.enrollment)
         self.returning_guests: list[str] = []
-        self.return_handshake: tuple[int, float] | None = None
-        self.return_census_floor: int | None = None
+        self.native_handshake: tuple[int, float] | None = None
+        self.handshake_census_floor: int | None = None
         self.return_waiting: int | None = None
         self.return_retried: set[str] = set()
         self.return_retry_request: tuple[int, int, asyncio.Future] | None = None
@@ -35,8 +36,8 @@ class MultiHost(Host):
             self.party["wipe"] is not None or "host" in self.party["pending_spawns"]
         ):
             return True
-        if self.return_census_floor is not None:
-            return self.last_game.get("sequence", 0) <= self.return_census_floor
+        if self.handshake_census_floor is not None:
+            return self.last_game.get("sequence", 0) <= self.handshake_census_floor
         return False
 
     def _update_native_relay(self) -> None:
@@ -46,12 +47,10 @@ class MultiHost(Host):
         pending = self.enrollment.pending
         if pending and not self._return_blocked():
             allowed.add(pending.guest_id)
-            if pending.guest_id not in self.returning_guests:
-                self.return_handshake = None
-            elif self.return_handshake is None or self.return_handshake[0] != pending.id:
-                self.return_handshake = (pending.id, time.monotonic() + RETURN_HANDSHAKE_TIMEOUT)
+            if self.native_handshake is None or self.native_handshake[0] != pending.id:
+                self.native_handshake = (pending.id, time.monotonic() + NATIVE_HANDSHAKE_TIMEOUT)
         else:
-            self.return_handshake = None
+            self.native_handshake = None
         self.relay.restrict_game_routes(allowed)
 
     def admit(self, request: dict) -> dict:
@@ -60,7 +59,8 @@ class MultiHost(Host):
         if self.stopping or self.last_game.get("state") != "hosting":
             return {"accepted": False, "reason": "host_unavailable"}
         if self._return_blocked():
-            return {"accepted": False, "reason": "travel_in_progress"}
+            waiting_for_census = not self.transitioning and not self.returning_guests
+            return {"accepted": False, "reason": ENROLLMENT_PENDING if waiting_for_census else "travel_in_progress"}
         if request["protocol_version"] != PROTOCOL or request["game_build"] != self.game_build:
             return {"accepted": False, "reason": "incompatible_game_or_protocol"}
         if reason := self.restart_admission_refusal(request, capacity=self.members.max_guests):
@@ -78,7 +78,9 @@ class MultiHost(Host):
             admitted = self.members.admit(request["guest_id"], request["credential"], request["character_id"], self.last_game)
         except PartyMemberError as error:
             reason = error.reason
-            if reason not in ("party_full", "slot_cleanup_pending", "guest_or_character_unavailable"):
+            if reason in ("enrollment_in_progress", "slot_cleanup_pending"):
+                reason = ENROLLMENT_PENDING
+            elif reason not in ("party_full", "guest_or_character_unavailable"):
                 reason = "native_roster_unavailable"
             return {"accepted": False, "reason": reason}
         self._update_native_relay()
@@ -202,8 +204,8 @@ class MultiHost(Host):
 
     def begin_zone_guests(self, transport) -> None:
         self.members.begin_travel()
-        self.return_handshake = None
-        self.return_census_floor = None
+        self.native_handshake = None
+        self.handshake_census_floor = None
         self.return_waiting = None
         self.return_retried.clear()
         if transport:
@@ -244,7 +246,7 @@ class MultiHost(Host):
         self.returning_guests = [identifier for identifier in self.returning_guests
                                 if (member := self.members.get(identifier)) is not None and not member.ready]
         if not self.enrollment.pending and not self._return_blocked():
-            self.return_census_floor = None
+            self.handshake_census_floor = None
             for identifier in self.returning_guests:
                 member = self.members.get(identifier)
                 if member.disconnected_at is None and member.binding is None:
@@ -256,21 +258,33 @@ class MultiHost(Host):
         self.awaiting_zone_guest = first.character_id if first else None
         self._update_native_relay()
 
-    async def _expire_return_handshake(self, result, transport) -> None:
-        # Retire the route only when the qualified census still shows no new connection.
-        # A visible native connection must finish or depart before another guest can enroll.
-        reservation, deadline = result.reservation, self.return_handshake
-        if (result.state != "pending" or result.reason != "awaiting_new_connection" or not reservation
-                or reservation.guest_id not in self.returning_guests
-                or deadline is None or deadline[0] != reservation.id or time.monotonic() < deadline[1]):
+    async def _expire_native_handshake(self, result, transport) -> None:
+        reservation, deadline = result.reservation, self.native_handshake
+        now = time.monotonic()
+        if (result.state != "pending" or not reservation or reservation != self.enrollment.pending
+                or deadline is None or deadline[0] != reservation.id or now < deadline[1]
+                or now - self.last_seen > POSITION_MAX_AGE):
             return
         identifier = reservation.guest_id
+        returning = identifier in self.returning_guests
+        if result.reason != "awaiting_new_connection" and (returning or result.reason != "awaiting_new_pawn"):
+            return
+        member = self.members.get(identifier)
+        if member is None:
+            return
         self.enrollment.cancel(reservation.id)
-        self.return_census_floor = self.last_game["sequence"]
-        self.returning_guests.remove(identifier)
-        self.returning_guests.append(identifier)
+        # A new reservation needs a later, clean stock census. A half-open
+        # Unreal connection can outlive the closed control route.
+        self.handshake_census_floor = self.last_game["sequence"]
+        if returning:
+            self.returning_guests.remove(identifier)
+            self.returning_guests.append(identifier)
+        elif not member.entered and member.disconnected_at is None:
+            self.members.disconnect(identifier, intentional=True)
         self._update_native_relay()
-        self.control.event("native_guest_return_timed_out", guest_id=identifier, driver=reservation.driver)
+        event = "native_guest_return_timed_out" if returning else "native_guest_enrollment_timed_out"
+        with contextlib.suppress(OSError):
+            self.control.event(event, guest_id=identifier, driver=reservation.driver, stage=result.reason)
         await transport.abort_guest_route(identifier)
 
     async def _refresh_pending_return(self, result, transport) -> None:
@@ -400,10 +414,12 @@ class MultiHost(Host):
         self.observe_host_frame(bridge.snapshot())
         party.add_player(self.party, "host")
         result = self.members.observe(self.last_game)
+        if self.handshake_census_floor is not None and result.state in ("blocked", "aborted"):
+            self.handshake_census_floor = max(self.handshake_census_floor, self.last_game["sequence"])
         if await self.recover_joining_pawn(bridge, transport, result):
             result = self.members.observe(self.last_game)
         await self._refresh_pending_return(result, transport)
-        await self._expire_return_handshake(result, transport)
+        await self._expire_native_handshake(result, transport)
         if result.state == "bound":
             binding = result.assignment
             self.control.event("native_guest_enrolled", guest_id=binding.guest_id, driver=binding.driver,

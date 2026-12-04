@@ -35,7 +35,7 @@ from .authored_world_view import WORLD_VIEW_ACTORS
 from . import native_map_preflight
 from .control import Control, report_fault, start_background_worker, stop_background_workers
 from .embedded_engine import BRIDGE_ENV, OPT_IN_ENV, EmbeddedEngine, select_save_scope
-from .join_admission import JoinRefused
+from .join_admission import ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
 from .local_bridge import (GUEST_INTERACTION_BROKER, GUEST_INTERACTION_DIALOGUE, GUEST_INTERACTION_MOSBY,
                            GUEST_INTERACTION_SHOP, LocalCommandDeferred, LocalCommandNotSubmitted,
                            LocalCommandReplyUnavailable)
@@ -7089,6 +7089,8 @@ async def open_admission(transport, invite: dict, request: dict, *, timeout: flo
     if queue:
         windows.update(guest_already_connected=14.0, travel_in_progress=25.0, wipe_in_progress=35.0,
                        native_runtime_retiring=NATIVE_RUNTIME_RETIREMENT_WAIT)
+        if not catalogue:
+            windows[ENROLLMENT_PENDING] = ENROLLMENT_WAIT
     retry_interval = .5 if catalogue else .25
     started = time.monotonic()
     retirement_seen = False

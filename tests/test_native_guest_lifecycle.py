@@ -94,7 +94,7 @@ class GuestReturnSnapshotTests(unittest.TestCase):
         host.returning_guests = ["first", "second"]
         host.enrollment = SimpleNamespace(pending=SimpleNamespace(guest_id="first", id=7))
         host.return_waiting = 7
-        host.return_census_floor = None
+        host.handshake_census_floor = None
         host.transitioning = False
         host.party = party.new_party()
         with patch.object(Host, "snapshot_for_guest", side_effect=lambda *_: {"travel_in_progress": False}):
@@ -128,7 +128,7 @@ class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
                                     match_pawns=Mock(return_value={"guest": object(), "guest2": object()})),
             last_game=frame, party=party.new_party(), control=Mock(), stopping=False,
             observe_host_frame=Mock(), recover_joining_pawn=AsyncMock(return_value=False), _refresh_pending_return=AsyncMock(),
-            _expire_return_handshake=AsyncMock(), _retire_expired_guests=AsyncMock(),
+            _expire_native_handshake=AsyncMock(), _retire_expired_guests=AsyncMock(), handshake_census_floor=None,
             _attach_member=AsyncMock(side_effect=error), _reserve_next_return=Mock(),
         )
         bridge = Mock()

@@ -1,16 +1,128 @@
 """Verify that the isolated recovery fixture interrupts real QUIC traffic."""
 
 import asyncio
+from pathlib import Path
 import secrets
+from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 from native_selectable_recovery import drop_guest_datagrams
-from tools.silverfish import link, service
+from test_party_members import connection, snapshot
+from tools.silverfish import link, party, service
+from tools.silverfish.campaign import CampaignStore
+from tools.silverfish.join_admission import ENROLLMENT_PENDING
+from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.travel import OBSERVATORY
 
 
 class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_waiting_guest_enters_after_stalled_enrollment_drains_without_stopping_host(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        bridge = Mock()
+        host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
+                         False, None, max_guests=3, native_backend="cpp", native_events=True, native_guest=True,
+                         verify_native_roster=True, persist_native_guest=True, native_profile=object())
+        game, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+        self.addCleanup(game.close)
+        identity = link.make_server_identity()
+        relay = await link.start_host("127.0.0.1", 0, *game.get_extra_info("sockname"), identity,
+                                     host.admit, host.disconnected, max_game_guests=3,
+                                     on_request=lambda *_: {"ok": True})
+        self.addAsyncCleanup(relay.close)
+        original = connection(1)
+        stalled = dict(connection(2), state="joining", pawn=None)
+        await self.observe_frame(host, bridge, relay, snapshot(1))
+
+        async def prepare_guest(name):
+            guest = await link.start_client()
+            self.addAsyncCleanup(guest.close)
+            request = dict(store.issue_invitation(name, name), protocol_version=service.PROTOCOL,
+                           game_build="recovery-test", runtime_id=guest.runtime_id)
+            return guest, request
+
+        existing, existing_request = await prepare_guest("Existing")
+        pending, pending_request = await prepare_guest("Stalled")
+        waiting, waiting_request = await prepare_guest("Waiting")
+        existing_id, pending_id, waiting_id = [request["guest_id"] for request in
+                                               (existing_request, pending_request, waiting_request)]
+        initial_revision = store.revision
+        invite = dict(zip(("host", "port"), relay.address), certificate=identity.certificate_pem)
+
+        async def connect(guest, request, **kwargs):
+            return await service.open_admission(guest, invite, request, timeout=2, **kwargs)
+
+        # Use the native roster and control link. The fixture supplies the exact
+        # stock pawn attachment instead of launching an Unreal process.
+        async def attach(_bridge, member, observation):
+            host.members.mark_ready(member.guest_id, observation.binding)
+            party.add_player(host.party, member.character_id)
+
+        host._attach_member = attach
+        self.assertTrue((await connect(existing, existing_request))["accepted"])
+        await self.observe_frame(host, bridge, relay, snapshot(2, original))
+        original_binding = host.members.get(existing_id).binding
+        self.assertTrue(host.members.get(existing_id).ready)
+
+        self.assertTrue((await connect(pending, pending_request))["accepted"])
+        reservation, deadline = host.native_handshake
+        blocked = asyncio.Event()
+        reasons = []
+
+        def wait(reason):
+            reasons.append(reason)
+            blocked.set()
+
+        waiting_task = asyncio.create_task(connect(waiting, waiting_request, queue=True, on_wait=wait))
+        try:
+            await asyncio.wait_for(blocked.wait(), 3)
+            self.assertEqual(reasons[0], ENROLLMENT_PENDING)
+            self.assertEqual(host.native_handshake, (reservation, deadline))
+            self.assertIsNone(relay.guest_endpoint(waiting_id))
+
+            frame = snapshot(3, original, stalled, aliases=["guest"])
+            await self.observe_frame(host, bridge, relay, frame)
+            host.native_handshake = reservation, time.monotonic() - 1
+            host.last_seen = time.monotonic() - service.POSITION_MAX_AGE - 1
+            await self.observe_frame(host, bridge, relay, frame)
+            self.assertTrue(relay.connected(pending_id))
+
+            await self.observe_frame(host, bridge, relay, snapshot(4, original, stalled, aliases=["guest"]))
+            self.assertFalse(relay.connected(pending_id))
+            self.assertIsNone(relay.guest_endpoint(pending_id))
+            await self.observe_frame(host, bridge, relay, snapshot(5, original, stalled, aliases=["guest"]))
+            self.assertEqual(host.admit(waiting_request)["reason"], ENROLLMENT_PENDING)
+            self.assertIsNone(host.enrollment.pending)
+            self.assertFalse(waiting_task.done())
+
+            await self.observe_frame(host, bridge, relay, snapshot(6, original))
+            self.assertTrue((await asyncio.wait_for(waiting_task, 3))["accepted"])
+            next_reservation, _ = host.native_handshake
+            host.native_handshake = next_reservation, time.monotonic() - 1
+            fresh = connection(3)
+            await self.observe_frame(host, bridge, relay, snapshot(7, original, fresh))
+            self.assertEqual(host.members.get(waiting_id).binding.connection_id, fresh["id"])
+            self.assertTrue(host.members.get(waiting_id).ready)
+            self.assertEqual(host.members.get(existing_id).binding, original_binding)
+            self.assertIsNone(host.members.get(pending_id))
+            self.assertFalse(host.stopping)
+            self.assertEqual(store.revision, initial_revision)
+            self.assertEqual(await existing.request({"action": "snapshot"}), {"ok": True})
+            host.control.event.assert_any_call("native_guest_enrollment_timed_out", guest_id=pending_id,
+                                               driver="d1", stage="awaiting_new_pawn")
+        finally:
+            if not waiting_task.done():
+                waiting_task.cancel()
+                await asyncio.gather(waiting_task, return_exceptions=True)
+
+    @staticmethod
+    async def observe_frame(host, bridge, relay, frame):
+        bridge.snapshot.return_value = frame
+        await host.observe(bridge, relay)
+
     async def test_guest_packets_expire_live_link_and_new_connection_recovers(self):
         with patch.object(link, "PEER_IDLE_TIMEOUT", 1.0):
             game, _ = await asyncio.get_running_loop().create_datagram_endpoint(

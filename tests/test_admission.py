@@ -3,10 +3,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.campaign import CampaignStore
-from tools.silverfish.join_admission import JoinRefused
+from tools.silverfish.join_admission import ENROLLMENT_PENDING, ENROLLMENT_WAIT, JoinRefused
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.runtime import MAP
 from tools.silverfish.service import NATIVE_RUNTIME_RETIRING, PROTOCOL, Client, Host, open_admission
@@ -52,6 +52,20 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["accepted"])
         self.assertEqual(transport.connect.await_count, 2)
         waiting.assert_called_once_with(NATIVE_RUNTIME_RETIRING)
+
+    async def test_initial_join_uses_a_bounded_enrollment_wait_after_the_generic_roster_window(self):
+        refusal = {"accepted": False, "reason": ENROLLMENT_PENDING}
+        transport = Mock(connect=AsyncMock(return_value=refusal))
+        waiting = Mock()
+        clock = SimpleNamespace(monotonic=Mock(side_effect=[0, 6, ENROLLMENT_WAIT]))
+        scheduler = SimpleNamespace(sleep=AsyncMock())
+        with (patch("tools.silverfish.service.time", clock),
+              patch("tools.silverfish.service.asyncio", scheduler)):
+            result = await open_admission(transport, self.invite, {}, timeout=1, queue=True, on_wait=waiting)
+        self.assertIs(result, refusal)
+        self.assertEqual(transport.connect.await_count, 2)
+        waiting.assert_called_once_with(ENROLLMENT_PENDING)
+        scheduler.sleep.assert_awaited_once()
 
     async def test_disconnected_guest_retention_timeout_is_logged_once_and_keeps_host_running(self):
         control = Mock()
