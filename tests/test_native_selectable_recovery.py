@@ -290,6 +290,12 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.stopping)
 
     async def test_restarted_guest_keeps_its_lease_after_checked_travel(self):
+        await self.check_guest_recovery_after_travel(route_failure=False)
+
+    async def test_failed_socket_refresh_does_not_end_travel_or_displace_the_other_guest(self):
+        await self.check_guest_recovery_after_travel(route_failure=True)
+
+    async def check_guest_recovery_after_travel(self, *, route_failure):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))
         host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
@@ -321,7 +327,8 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
                                       dict(request, runtime_id=peer.runtime_id), timeout=2)
 
         host._attach_member = attach
-        old, observer, fresh = await client(), await client(), await client()
+        old, observer = await client(), await client()
+        returning = old if route_failure else await client()
         leaving = dict(store.issue_invitation("Restarting", "Scout"), protocol_version=service.PROTOCOL,
                        game_build="recovery-test")
         staying = dict(store.issue_invitation("Observer", "Pilot"), protocol_version=service.PROTOCOL,
@@ -343,33 +350,51 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
         host.transitioning = True
         host.begin_zone_guests(relay)
-        await old.disconnect()
-        async with asyncio.timeout(3):
-            while member.disconnected_at is None:
-                await asyncio.sleep(.02)
-        self.assertEqual((await connect(fresh, leaving))["reason"], "travel_in_progress")
+        if not route_failure:
+            await old.disconnect()
+            async with asyncio.timeout(3):
+                while member.disconnected_at is None:
+                    await asyncio.sleep(.02)
+            self.assertEqual((await connect(returning, leaving))["reason"], "travel_in_progress")
 
         def arrival(sequence, *rows):
             return snapshot(sequence, *rows, driver="d2", map_name=OBSERVATORY)
 
         await self.observe_frame(host, bridge, relay, arrival(4))
-        await host.reopen_zone_guests(relay, roles, {}, committed=committed)
+        if route_failure:
+            create_route = relay._create_game_route
+            observer_endpoint = relay.guest_endpoint(staying["guest_id"])
+
+            async def fail_returning_guest(guest_id):
+                if guest_id == leaving["guest_id"]:
+                    raise OSError("fixture could not bind the returning guest’s socket")
+                return await create_route(guest_id)
+
+            with patch.object(relay, "_create_game_route", new=fail_returning_guest), self.assertLogs("tools.silverfish.link"):
+                await host.reopen_zone_guests(relay, roles, {}, committed=committed)
+            self.assertIsNone(relay.guest_endpoint(leaving["guest_id"]))
+            self.assertIsNotNone(member.disconnected_at)
+            self.assertNotEqual(relay.guest_endpoint(staying["guest_id"]), observer_endpoint)
+            await returning.disconnect()
+        else:
+            await host.reopen_zone_guests(relay, roles, {}, committed=committed)
         host.zone_epoch = "b" * 32
         host.transitioning = False
         await self.observe_frame(host, bridge, relay, arrival(5))
         self.assertEqual(host.enrollment.pending.guest_id, staying["guest_id"])
-        self.assertEqual((await connect(fresh, leaving))["reason"], service.NATIVE_RUNTIME_RETIRING)
+        wait_reason = ENROLLMENT_PENDING if route_failure else service.NATIVE_RUNTIME_RETIRING
+        self.assertEqual((await connect(returning, leaving))["reason"], wait_reason)
         self.assertEqual(host.enrollment.pending.guest_id, staying["guest_id"])
         await self.observe_frame(host, bridge, relay, arrival(6, observer_arrival))
 
-        result = await connect(fresh, leaving)
+        result = await connect(returning, leaving)
         self.assertTrue(result["accepted"], result)
         self.assertTrue(result["resumed"])
-        self.assertEqual(relay.guest_runtime_id(leaving["guest_id"]), fresh.runtime_id)
+        self.assertEqual(relay.guest_runtime_id(leaving["guest_id"]), returning.runtime_id)
         self.assertEqual(result["zone_epoch"], host.zone_epoch)
         await self.observe_frame(host, bridge, relay, arrival(7, observer_arrival, returned))
         self.assertEqual(member.lease_id, lease)
-        self.assertEqual(member.runtime_id, fresh.runtime_id)
+        self.assertEqual(member.runtime_id, returning.runtime_id)
         self.assertTrue(member.ready)
         self.assertEqual((member.binding.driver, member.binding.connection_id), ("d2", returned["id"]))
         self.assertEqual(restored[member.character_id]["native_guest_save"], committed[member.character_id])

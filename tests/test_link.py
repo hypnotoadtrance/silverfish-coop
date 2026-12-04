@@ -1039,26 +1039,25 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
         previous_routes = {guest: self.host.guest_endpoint(guest) for guest in (first, second)}
         create_route = self.host._create_game_route
-        attempted_routes = []
 
-        async def fail_after_one(guest):
-            if attempted_routes:
+        async def fail_second(guest):
+            if guest == second:
                 raise OSError("fixture could not allocate a second relay")
-            route = await create_route(guest)
-            attempted_routes.append(route)
-            return route
+            return await create_route(guest)
 
-        with patch.object(self.host, "_create_game_route", new=fail_after_one):
-            with self.assertRaisesRegex(LinkError, "could not refresh the Unreal relay route"):
-                await self.host.refresh_game_routes()
-        self.assertEqual(len(attempted_routes), 1)
-        self.assertTrue(attempted_routes[0].is_closing())
-        self.assertEqual({guest: self.host.guest_endpoint(guest) for guest in (first, second)}, previous_routes)
-        await exchange_both()
-
-        await self.host.refresh_game_routes()
+        with patch.object(self.host, "_create_game_route", new=fail_second), self.assertLogs("tools.silverfish.link"):
+            await self.host.refresh_game_routes()
+        self.assertEqual(await asyncio.wait_for(self.disconnected.get(), 3), second)
+        self.assertTrue(self.host.connected(first))
+        self.assertNotIn(self.host.guest_endpoint(first), previous_routes.values())
+        self.assertFalse(self.host.connected(second))
+        self.assertIsNone(self.host.guest_endpoint(second))
+        self.assertEqual(await self.client.request({"guest_id": second}), {
+            "authenticated_guest": first, "claimed_guest": second,
+        })
+        await second_client.disconnect()
+        self.assertTrue((await self.connect_guest(second_request, client=second_client))["accepted"])
         refreshed_routes = {guest: self.host.guest_endpoint(guest) for guest in (first, second)}
-        self.assertFalse(set(refreshed_routes.values()) & set(previous_routes.values()))
         await exchange_both()
         await self.client.disconnect()
         self.assertEqual(await asyncio.wait_for(self.disconnected.get(), 3), first)

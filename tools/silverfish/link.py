@@ -1851,35 +1851,45 @@ class HostLink:
             prior.transport.close()
 
     async def refresh_game_routes(self) -> None:
-        """Rebuild Unreal relay routes after hard travel without closing the QUIC link.
+        """Rebuild Unreal relay routes after the new listener is ready.
 
-        Call once the new Unreal listener is ready. Reconnects alone continue to
-        reuse existing routes. A reserved guest gets a fresh route on readmission.
+        Keep each successful guest's control link. A guest without a new socket
+        reconnects through the usual admission and retained character lease.
         """
         async with self._lock:
             if self._closed:
                 raise LinkError("host link is closed")
             refreshed: dict[str, _GameRoute] = {}
+            failed: list[tuple[str, _HostProtocol]] = []
             try:
-                for guest_id in self._protocols:
+                for guest_id, protocol in self._protocols.items():
                     if self.connected(guest_id):
                         prior = self._guest_routes[guest_id]
-                        refreshed[guest_id] = _GameRoute(await self._create_game_route(guest_id), prior.runtime_id)
+                        try:
+                            endpoint = await self._create_game_route(guest_id)
+                        except OSError:
+                            failed.append((guest_id, protocol))
+                        else:
+                            refreshed[guest_id] = _GameRoute(endpoint, prior.runtime_id)
                 if self._closed:
                     raise LinkError("host link is closed")
                 for guest_id in tuple(refreshed):
                     if not self.connected(guest_id):
                         refreshed.pop(guest_id).transport.close()
-            except BaseException as error:
+            except BaseException:
                 for route in refreshed.values():
                     route.transport.close()
-                if isinstance(error, OSError) and not isinstance(error, LinkError):
-                    raise LinkError("could not refresh the Unreal relay route") from None
                 raise
 
             old_routes, self._guest_routes = self._guest_routes, refreshed
             for route in old_routes.values():
                 route.transport.close()
+            # Close every failed peer before invoking callbacks that can await.
+            for guest_id, protocol in failed:
+                _LOG.warning("Could not reopen the Unreal relay for guest %s after travel", guest_id)
+                protocol.close(error_code=_APP_ERROR, reason_phrase="game route unavailable after travel")
+            for _, protocol in failed:
+                await self._release_locked(protocol)
 
     def _spawn(self, callback: Callable[..., Coroutine[Any, Any, None]], *args: Any) -> None:
         # aioquic can deliver termination events after the server has closed.
