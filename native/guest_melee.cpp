@@ -867,6 +867,9 @@ namespace
         std::vector<PipeFence> fences;
         std::deque<melee::ResidentContact> pending;
         std::deque<DeferredNpcContact> awaiting_npcs;
+#ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
+        U::FWeakObjectPtr fixture_hidden_npc;
+#endif
 
         bool current() const
         {
@@ -888,6 +891,14 @@ namespace
     constexpr std::size_t resident_contact_limit = 32;
     constexpr auto npc_reference_timeout = std::chrono::seconds{3};
 
+    std::string shared_contact_identity(U::UObject* target)
+    {
+#ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
+        if (target && resident_contacts.fixture_hidden_npc.Get() == target) return {};
+#endif
+        return guest_item::shared_contact_identity(target);
+    }
+
     bool resident_contact_room()
     {
         return resident_contacts.pending.size() < resident_contact_limit &&
@@ -908,7 +919,7 @@ namespace
             }
             if (resident_contact_room())
             {
-                auto identity = guest_item::shared_contact_identity(target);
+                auto identity = shared_contact_identity(target);
                 if (!identity.empty())
                 {
                     // Assign the sequence when queued for relay so earlier unresolved
@@ -1667,7 +1678,7 @@ namespace
             }
             identity = selected->runtime_reference ? std::format("runtime:{}", selected->runtime_reference)
                                                    : melee::player_contact_identity(receiver);
-            if (identity.empty()) identity = guest_item::shared_contact_identity(receiver);
+            if (identity.empty()) identity = shared_contact_identity(receiver);
             if (resident && (identity.empty() || std::ranges::any_of(resident_contacts.awaiting_npcs,
                     [receiver](const auto& entry) { return entry.target.Get() == receiver; })) &&
                 silverfish::campaign_npc::is_spawned_stock_npc(receiver))
@@ -2898,6 +2909,28 @@ void melee::retire_ordinary_contacts()
 {
     if (U::IsInGameThreadRaw() && !resident_contacts.visit.empty()) resident_contacts = {};
 }
+
+#ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
+bool melee::hold_fixture_npc_identity(U::UObject* target)
+{
+    if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
+        !env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_MELEE_PROOF") || !resident_contacts.current() ||
+        !silverfish::campaign_npc::is_spawned_stock_npc(target) ||
+        !guest_item::shared_contact_identity(target).starts_with("npc:")) return false;
+    resident_contacts.fixture_hidden_npc = target;
+    return true;
+}
+
+bool melee::release_fixture_npc_identity(U::UObject* target, bool require_contact)
+{
+    if (!U::IsInGameThreadRaw() || !target || resident_contacts.fixture_hidden_npc.Get() != target) return false;
+    const bool observed = std::ranges::any_of(resident_contacts.awaiting_npcs, [target](const auto& pending) {
+        return pending.target.Get() == target && pending.contact.identity.empty();
+    });
+    if (observed || !require_contact) resident_contacts.fixture_hidden_npc = U::FWeakObjectPtr{};
+    return observed;
+}
+#endif
 
 melee::MeleeContactResult melee::apply_ordinary_contact(U::UObject* pawn, U::UObject* detached,
     U::UObject* canonical, std::string_view guid, const MeleeContact& contact)

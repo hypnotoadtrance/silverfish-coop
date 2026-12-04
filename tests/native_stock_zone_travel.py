@@ -71,6 +71,7 @@ STOCK_FLAYER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF"
 STOCK_NPC_IDENTITY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_IDENTITY_PROOF"
 STOCK_NPC_BARTER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_NPC_BARTER_PROOF"
 STOCK_SPAWNED_NPC_SHOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF"
+STOCK_SPAWNED_NPC_MELEE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_MELEE_PROOF"
 STOCK_REST_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_REST_PROOF"
 STOCK_INVENTORY_DROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF"
 STOCK_SCRIPTED_TRAVEL_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_SCRIPTED_TRAVEL_PROOF"
@@ -5602,6 +5603,9 @@ async def prove_guest_npc_identity(shared, fixture, identity, client=None, *, ba
     if client is not None:
         from ._native_stock_door_live_fixture import run_optional
 
+        if identity["map"] == OBSERVATORY and os.environ.get(STOCK_SPAWNED_NPC_MELEE_FLAG) == "1":
+            await run_optional(shared, identity, "a", prove_guest_melee_npc_identity(shared, fixture, client, identity, key),
+                               name="npc-melee", area=identity["map"], timeout=30)
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "a", prove_guest_npc_ballistic(shared, fixture, client, identity, key, fatal=not buckshot),
                            name="npc-ballistic", area=identity["map"], requires="shot-contact" if identity["map"] == OBSERVATORY else None)
@@ -5640,6 +5644,9 @@ async def prove_host_npc_identity(shared, fixture, identity, checkpoint, engine,
     if host is not None:
         from ._native_stock_door_live_fixture import run_optional
 
+        if identity["map"] == OBSERVATORY and os.environ.get(STOCK_SPAWNED_NPC_MELEE_FLAG) == "1":
+            await run_optional(shared, identity, "b", prove_host_melee_npc_identity(shared, fixture, host, identity, pawn, key),
+                               name="npc-melee", area=identity["map"], timeout=30)
         buckshot = os.environ.get("SILVERFISH_COOP_NATIVE_STOCK_BUCKSHOT_PROOF") == "1"
         await run_optional(shared, identity, "b", prove_host_npc_ballistic(shared, fixture, host, identity, pawn, key, fatal=not buckshot, weapon=weapon),
                            name="npc-ballistic", area=identity["map"], requires="shot-contact" if identity["map"] == OBSERVATORY else None)
@@ -7283,6 +7290,7 @@ async def _stock_melee_fixture(fixture, action, argument, tag, columns):
                            or action == 89 and latest == b"stock_melee_waiting_guest_equipped"
                            or action == 90 and latest.startswith(b"stock_melee_waiting_guest_approach")
                            or action == 91 and latest == b"stock_melee_waiting_host_stow"
+                           or action == 91 and latest == b"stock_melee_waiting_npc_contact"
                            or action == 92 and latest.startswith(b"stock_melee_waiting_cleanup_selection\t"))
                 if not waiting:
                     break
@@ -7302,6 +7310,110 @@ async def _stock_melee_cleanup(fixture, owner, guid, original):
         if original is None:
             raise
         original.add_note(f"Stock melee cleanup also reported {error}")
+
+
+async def prove_guest_melee_npc_identity(shared, fixture, client, identity, key):
+    match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
+    owner = f"local|npc:{key}"
+    start = await message(shared / "b-stock-npc-melee-staged.json", match, timeout=10)
+    guid, target = start["guid"], start["target"]
+    staged = await _stock_melee_fixture(fixture, 89, owner, "stock-melee-guest-staged", 3)
+    assert staged == [guid, target], staged
+    failure = None
+    try:
+        since = time.time()
+        for lane in range(4):
+            approach = await message(shared / f"b-stock-npc-melee-approach-{lane}.json", match, timeout=8)
+
+            def positioned():
+                point = client.last_game.get("pawns", {}).get("local", {}).get("location")
+                return point and math.dist(point, approach["position"]) < 35
+
+            await wait_for(positioned, "the guest to reach the spawned NPC", timeout=6)
+            used = await _stock_melee_fixture(fixture, 90, owner, "stock-melee-guest-attempt", 5)
+            assert used[:2] == [guid, target] and used[2] in ("tapped", "blocked"), used
+            runtime.write_json(shared / f"a-stock-npc-melee-attempt-{lane}.json",
+                               {**identity, "key": key, "result": used[2], "detail": used[3]})
+            if used[2] == "tapped":
+                break
+        else:
+            raise AssertionError(f"No stock melee sweep hit the exact spawned NPC: {used!r}")
+        pending = await _stock_melee_fixture(fixture, 91, owner, "stock-melee-npc-contact-deferred", 3)
+        assert pending == [guid, target], pending
+        event = await wait_for(lambda: next((row for row in worker_events(client.control)
+                                            if row.get("event") == "native_melee_contact_relayed"
+                                            and row.get("time_unix", 0) >= since), None),
+                               "the deferred stock melee relay", timeout=8)
+        runtime.write_json(shared / "a-stock-npc-melee-relayed.json", {
+            **identity, "key": key, "sequence": event["sequence"], "operation_id": event["operation_id"],
+        })
+        applied = await message(shared / "b-stock-npc-melee-applied.json", match, timeout=10)
+        proof = applied["contact"]
+        request = f"{identity['session']}@{identity['visit']}@{proof['sequence']}@{proof['contact']}"
+        replay = await client.gameplay_action(native_resident_combat.MELEE, proof["operation_id"], request)
+        assert replay[native_resident_combat.MeleeContactInput.result_key] == proof, replay
+        runtime.write_json(shared / "a-stock-npc-melee-replayed.json", {**identity, "key": key, "contact": proof})
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        await _stock_melee_cleanup(fixture, owner, guid, failure)
+    runtime.write_json(shared / "a-stock-npc-melee-cleaned.json", {**identity, "key": key, "guid": guid})
+
+
+async def prove_host_melee_npc_identity(shared, fixture, host, identity, pawn, key):
+    match = lambda row: quick_slot_match(identity, row) and row.get("key") == key
+    character = identity["character"]
+    owner = f"{host.last_game['save_scope']}|{character}|{pawn}|npc:{key}"
+    guid, target, health, *position = await _stock_melee_fixture(fixture, 88, owner, "stock-melee-host-staged", 7)
+    before = float(health)
+    assert target.startswith("npc:") and before > 0
+
+    async def readback():
+        row = await _stock_melee_fixture(fixture, 91, owner, "stock-melee-host-readback", 8)
+        assert row[:2] == [guid, target] and float(row[2]) == before, row
+        return float(row[3]), row[6] == "1"
+
+    failure = None
+    try:
+        runtime.write_json(shared / "b-stock-npc-melee-staged.json", {**identity, "key": key, "guid": guid, "target": target})
+        async with asyncio.timeout(8):
+            while not (await readback())[1]:
+                await asyncio.sleep(.12)
+        for lane in range(4):
+            if lane:
+                new_guid, new_target, new_health, *position = await _stock_melee_fixture(
+                    fixture, 88, owner, "stock-melee-host-staged", 7)
+                assert (new_guid, new_target, float(new_health)) == (guid, target, before)
+            runtime.write_json(shared / f"b-stock-npc-melee-approach-{lane}.json",
+                               {**identity, "key": key, "position": list(map(float, position))})
+            attempt = await message(shared / f"a-stock-npc-melee-attempt-{lane}.json", match, timeout=8)
+            if attempt["result"] == "tapped":
+                break
+        else:
+            raise AssertionError(f"Guest's stock sweeps were blocked: {attempt!r}")
+        event = await message(shared / "a-stock-npc-melee-relayed.json", match, timeout=10)
+        visit, receipts = host.resident_combat.melee_completed[character]
+        assert (visit.session, visit.epoch, visit.area, visit.pawn) == (identity["session"], identity["visit"], OBSERVATORY, pawn)
+        _, result = receipts[event["sequence"]]
+        contact = result[native_resident_combat.MeleeContactInput.result_key]
+        assert contact["operation_id"] == event["operation_id"] and contact["contact"].startswith(f"{guid}|{target};"), contact
+        assert contact["effect"] == "hit", contact
+        after, _ = await readback()
+        assert 0 < after < before, (before, after, contact)
+        runtime.write_json(shared / "b-stock-npc-melee-applied.json", {**identity, "key": key, "contact": contact})
+        repeated = await message(shared / "a-stock-npc-melee-replayed.json", match, timeout=8)
+        assert repeated["contact"] == contact and (await readback())[0] == after, repeated
+        cleaned = await message(shared / "a-stock-npc-melee-cleaned.json", match, timeout=8)
+        assert cleaned["guid"] == guid, cleaned
+        runtime.write_json(shared / "b-stock-npc-melee-proof.json", {
+            **identity, "key": key, "verified": True, "deferred": True, "before": before, "after": after, "contact": contact,
+        })
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        await _stock_melee_cleanup(fixture, owner, guid, failure)
 
 
 async def prove_guest_melee_contact(shared, fixture, client, identity):

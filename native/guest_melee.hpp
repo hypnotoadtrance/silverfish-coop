@@ -62,6 +62,10 @@ namespace silverfish::native_guest_melee
     std::optional<ResidentContact> observe_ordinary_contact(const session_observation::Snapshot& snapshot);
     void consume_ordinary_contact(std::uint64_t sequence);
     void retire_ordinary_contacts();
+#ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
+    bool hold_fixture_npc_identity(RC::Unreal::UObject* target);
+    bool release_fixture_npc_identity(RC::Unreal::UObject* target, bool require_contact = true);
+#endif
     // The caller authenticates the visit and owns operation deduplication.
     MeleeContactResult apply_ordinary_contact(RC::Unreal::UObject* pawn, RC::Unreal::UObject* detached,
         RC::Unreal::UObject* canonical, std::string_view guid, const MeleeContact& contact);
