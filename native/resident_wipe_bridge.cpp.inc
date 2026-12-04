@@ -571,9 +571,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
                 return wipe_error("native_wipe_roster_locked");
             if (!draft.placements.empty()) return {"recovered", "-", wipe_recovery_receipt(draft)};
             if (draft.inventory_committed) return wipe_error("mutation_unverified_native_wipe_recovery");
-            if (!party_view::downed(target) || (draft.route && draft.route->source != draft.route->destination &&
-                std::ranges::any_of(draft.seats, [](const auto& seat) { return bool(seat.plan); })))
-                return wipe_error("native_wipe_roster_locked");
+            if (!party_view::downed(target)) return wipe_error("native_wipe_roster_locked");
             const auto seat = std::ranges::find(draft.seats, argument, &ResidentWipeSeat::owner);
             if (seat != draft.seats.end())
             {

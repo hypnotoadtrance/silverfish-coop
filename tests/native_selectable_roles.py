@@ -393,9 +393,11 @@ async def observe_host(work, engine, host, pause_exit):
         **admission,
     })
     if options.get(COLD_RESTART) is True:
-        from ._native_selectable_recovery_fixture import cold_host, cold_wipe_host
+        from ._native_selectable_recovery_fixture import cold_host, cold_travel_wipe_host, cold_wipe_host
 
         prove = cold_wipe_host if options.get("cold_wipe") is True else cold_host
+        if options.get("cold_wipe_travel") is True:
+            prove = cold_travel_wipe_host
         selection = {}
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True
@@ -541,9 +543,11 @@ async def observe_guest(client, pause_exit):
         })
         return
     if options.get(COLD_RESTART) is True:
-        from ._native_selectable_recovery_fixture import cold_guest, cold_wipe_guest
+        from ._native_selectable_recovery_fixture import cold_guest, cold_travel_wipe_guest, cold_wipe_guest
 
         prove = cold_wipe_guest if options.get("cold_wipe") is True else cold_guest
+        if options.get("cold_wipe_travel") is True:
+            prove = cold_travel_wipe_guest
         selection = {}
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True

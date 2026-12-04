@@ -250,6 +250,7 @@ class WipeTravel:
     route: TravelRoute
     epoch: str = field(default_factory=lambda: uuid.uuid4().hex)
     confirmed: set[str] = field(default_factory=set)
+    source_started: bool = False
     vitals: dict[str, float] = field(default_factory=dict)
     placements: dict[str, list[str]] = field(default_factory=dict)
     anchor: list[str] | None = None
@@ -445,8 +446,10 @@ class HostWipe:
                 tuple(self.travel.placements) if self.travel else ())
 
     def accepts_replacement(self, owner):
-        return (owner != "host" and (self.draft is None
-                or owner in self.draft.members and (self.recovery is not None or not self.draft.committing)))
+        draft, travel = self.draft, self.travel
+        return (owner != "host" and (draft is None or owner in draft.members
+                and (self.recovery is not None or not draft.committing
+                     or travel is not None and not travel.source_started)))
 
     def view(self, host, owner):
         draft = self.draft
@@ -570,7 +573,7 @@ class HostWipe:
         draft = self.draft
         if draft is not None and (draft.identifier, draft.epoch) != (identifier, host.zone_epoch):
             return
-        if draft is None or self.travel is None or not draft.planning:
+        if self.travel is None or not self.travel.source_started:
             active = set(host.roles().values())
             expired = set(game_wipe["roster"]) - active
             if expired:
@@ -587,6 +590,9 @@ class HostWipe:
                         game_wipe["roster"] = list(draft.members)
                         return
                     draft.retire(owner)
+                    if self.travel:
+                        draft.committing = False
+                        self.travel.confirmed.discard(owner)
                     self._forget_wipe_member(game_wipe, owner)
             else:
                 for owner in expired:
@@ -663,6 +669,9 @@ class HostWipe:
         if draft:
             # Keep the old partition unavailable while the game thread replaces it.
             draft.discard_partition(owner)
+            if self.travel:
+                draft.committing = False
+                self.travel.confirmed.discard(owner)
         sequence = await self.command(bridge, visit, owner, pawn, identifier, "rebind")
         if not native_resident_party.serial(sequence):
             raise party.RuleError("native_wipe_rebind_unverified")
@@ -694,13 +703,16 @@ class HostWipe:
         roles = host.roles()
         if set(roles.values()) != set(draft.members):
             raise party.RuleError("native_wipe_travel_roster_changed")
+        if host.travel_refusal(travel.route.destination, roles, respawning=True):
+            raise party.RuleError("native_wipe_travel_unavailable")
         if not travel.vitals:
+            # The game thread can commit after the reply deadline. Keep its
+            # bindings and retry the same command once submission starts.
+            travel.source_started = True
             vitals = await self.command(bridge, draft.visit, "host", host_pawn, draft.identifier, "depart")
             if vitals.keys() != draft.members.keys():
                 raise RuntimeError("The wipe departure receipt did not match the confirmed party")
             travel.vitals = vitals
-        if host.travel_refusal(travel.route.destination, roles, respawning=True):
-            raise party.RuleError("native_wipe_travel_unavailable")
         host.transitioning = True
         try:
             result = await host.switch_zone(bridge, transport, travel.route.destination, None, roles,

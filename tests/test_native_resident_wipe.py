@@ -512,8 +512,9 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(worker.view(host, NEAR))
         self.assertNotEqual(worker.signature(), signature)
 
-        # A cross-map guest may already be settling its inventory on the source.
-        worker.travel = wipe.WipeTravel(wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, draft.rules))
+        # An issued source commit keeps its roster while its receipt is uncertain.
+        worker.travel = wipe.WipeTravel(wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, draft.rules),
+                                      source_started=True)
         host.recipients.pop(FAR)
         host.roles.return_value = {"host": "host"}
         worker.retry_at = 0
@@ -622,15 +623,41 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.assert_not_awaited()
         host.switch_zone.assert_not_awaited()
         self.assertEqual(worker.view(host, NEAR)["departure"], [DESTINATION_VISIT, route.wire()])
-        self.assertFalse(worker.accepts_replacement(NEAR))
+        self.assertTrue(worker.accepts_replacement(NEAR))
 
+        # A new pawn can finish the original wipe even after departure was offered.
+        # The previous pawn may already have applied the client-side plan.
+        old_choice = draft.choices[NEAR]
+        old_host_plan = draft.plans["host"]
+        pawn = NEAR_PAWN + "_returning"
+        host.recipients[NEAR]["pawn"] = pawn
+        plan = draft.plans[NEAR]
+        bridge.command.side_effect = ["3", {GUEST_ITEM: "selectable"}, plan, {"host": 100, NEAR: 100}]
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        self.assertEqual(draft.members[NEAR], wipe.Binding(pawn, "3"))
+        self.assertEqual(draft.choices[NEAR], old_choice)
+        self.assertIs(draft.plans["host"], old_host_plan)
+        self.assertEqual(draft.prepared, {"host"})
+        self.assertNotIn("departure", worker.view(host, NEAR))
+        self.assertFalse(worker.travel.source_started)
+        host.switch_zone.assert_not_awaited()
+
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        self.assertEqual(draft.plans[NEAR], plan)
+        worker.action(host, NEAR, wipe.PREPARED, OPERATION, f"{EPOCH}@{IDENTIFIER}@{GUEST_ITEM}")
         with self.assertRaisesRegex(party.RuleError, "scope_unavailable"):
             worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{DESTINATION_VISIT}@{IDENTIFIER}@-")
         worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{EPOCH}@{IDENTIFIER}@-")
         worker.retry_at = 0
         await worker.advance(host, bridge, transport)
-        bridge.command.assert_awaited_once_with(wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "depart", "-",
-                                               timeout=1.5, update_status=False)
+        self.assertFalse(worker.accepts_replacement(NEAR))
+        self.assertTrue(worker.travel.source_started)
+        self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list],
+                         ["rebind", "capture", "prepare", "depart"])
+        bridge.command.assert_awaited_with(wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "depart", "-",
+                                          timeout=1.5, update_status=False)
         host.switch_zone.assert_awaited_once_with(bridge, transport, DESTINATION, None, host.roles(),
                                                   recheck_party=True, wipe_travel=worker.travel)
         self.assertTrue(host.party["players"][NEAR]["downed"])

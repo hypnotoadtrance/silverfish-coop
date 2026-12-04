@@ -519,6 +519,151 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
 
 
+async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
+    from tools.silverfish import native_resident_wipe as wipe
+    from tools.silverfish.travel import CROSSROADS, OBSERVATORY
+    from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
+    from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
+    from ._native_stock_rest_proof_fixture import prove_guest_stock_rest
+    from ._native_stock_zone_travel_fixture import StockZoneFixture
+
+    engine = client.bridge.process
+    fixture = StockZoneFixture(client, pause_exit, "guest")
+    identity = {**identity, "runtime": client.transport.runtime_id, "map": OBSERVATORY}
+    returning = (shared / "b-cold-armed.json").is_file()
+    original_action = client.gameplay_action
+    hold_departure = True
+
+    async def hold_departure_receipt(action, operation, target, **kwargs):
+        if hold_departure and action == wipe.DEPARTED:
+            label = "replacement" if returning else "original"
+            pending = shared / f"a-cold-wipe-departure-{label}.json"
+            if not pending.is_file():
+                runtime.write_json(pending, {**identity, "wipe": client.resident_wipe.key[-1]})
+            raise RuntimeError("fixture withheld the prepared guest's departure receipt")
+        return await original_action(action, operation, target, **kwargs)
+
+    client.gameplay_action = hold_departure_receipt
+    if returning:
+        prior = await message(shared / "b-cold-reserved.json", lambda row: row["session"] == identity["session"], timeout=38)
+        assert prior["guest_pid"] != engine.pid and prior["runtime"] != identity["runtime"]
+        assert client.expected_zone == CROSSROADS and client.zone_epoch == prior["visit"]
+        identity = {**identity, "map": CROSSROADS}
+        fixture.use_resumed_wipe()
+        screen = await _wipe_screen(fixture, enabled=False)
+        before = await _wipe_state(fixture, "local")
+        assert before["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(before)
+        runtime.write_json(shared / "a-cold-wipe-reopened.json", {**identity, "screen": screen, "wipe": prior["wipe"]})
+        hold_departure = False
+    else:
+        runtime.write_json(shared / "a-guest-joined.json", identity)
+        await wait_for(lambda: client.guest_inventory_bootstrap.ready(client), "the guest's initial inventory")
+        await prove_guest_stock_rest(shared, fixture, identity, client)
+        scope = await wait_for(lambda: (scope := client.stock_interaction_scope()) and scope[2] == CROSSROADS and scope,
+                               "the guest's stock Crossroads visit", timeout=45)
+        identity = {**identity, "visit": scope[1], "map": CROSSROADS, "pawn": scope[3]}
+        fixture.reset_wipe_token()
+        stage = await message(shared / "b-cold-wipe-staged.json", lambda row: _matches(identity, row), timeout=26)
+        await _wipe_action(fixture, 104, "|".join(stage["items"]), "stock-party-wipe-guest-seeded", 1)
+        assert set(stage["items"]) <= _wipe_guid_set(await _wipe_state(fixture, "local"))
+        runtime.write_json(shared / "a-cold-wipe-seeded.json", identity)
+        await _wipe_screen(fixture)
+        await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+        await asyncio.Future()
+
+    arrived = await message(shared / "b-cold-restored.json", lambda row: (
+        row["session"], row["source_visit"], row["map"], row["wipe"]
+    ) == (identity["session"], identity["visit"], OBSERVATORY, prior["wipe"]), timeout=55)
+    assert client.zone_epoch == arrived["visit"] and client.expected_zone == OBSERVATORY
+    fixture.reset_wipe_token()
+    after = await _wipe_state(fixture, "local")
+    assert after["health"] == after["maximum"] and not after["downed_gate"]
+    assert _wipe_guid_set(after) == _wipe_guid_set(before), (before, after)
+    runtime.write_json(shared / "a-cold-returned.json", {**identity, "map": OBSERVATORY, "visit": arrived["visit"]})
+    current = lambda: fingerprint(engine.profile)
+    departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
+    assert departure["retirement_confirmed"]
+    runtime.write_json(shared / "a-cold-quit.json", {**identity, "revision": departure["revision"], "pause": pause})
+
+
+async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint):
+    from tools.silverfish.travel import CROSSROADS, OBSERVATORY
+    from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+    from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
+    from ._native_stock_rest_proof_fixture import prove_host_stock_rest
+    from ._native_stock_zone_travel_fixture import StockZoneFixture, assert_checkpoint_unchanged
+
+    pawn = await wait_for(bound, "the initial guest")
+    initial = {**evidence, "map": OBSERVATORY, "character": character}
+    fixture = StockZoneFixture(worker, pause_exit, "host")
+    await prove_host_stock_rest(shared, fixture, initial, pawn, checkpoint, engine, worker)
+    for step in (2, 3):
+        assert await fixture.action(step, pawn) == b"stock_approach_positioned", step
+    async with asyncio.timeout(5):
+        while (crossed := await fixture.action(4, pawn)) == b"zone_fixture_wall_waiting_for_regroup":
+            await asyncio.sleep(.075)
+    assert crossed == b"stock_overlap_entered", crossed
+    await wait_for(lambda: worker.last_game.get("map") == CROSSROADS and worker.zone_epoch != initial["visit"],
+                   "the host's stock Crossroads visit", timeout=39)
+    pawn = await wait_for(bound, "the guest's bound Crossroads pawn", timeout=30)
+    source = {**initial, "map": CROSSROADS, "visit": worker.zone_epoch}
+    fixture.reset_wipe_token()
+    revision = checkpoint(engine)["revision"]
+    files = fingerprint(engine.profile, engine.session_directory)
+    host_items, guest_items = ([uuid.uuid4().hex.upper() for _ in range(2)] for _ in range(2))
+    staged = await _wipe_action(fixture, 104, "|".join(("travel", pawn, *host_items, *guest_items)),
+                                "stock-party-wipe-travel-staged", 8)
+    assert staged[:2] == [CROSSROADS, OBSERVATORY]
+    runtime.write_json(shared / "b-cold-wipe-staged.json", {**source, "items": guest_items})
+    await message(shared / "a-cold-wipe-seeded.json", lambda row: _matches(source, row), timeout=25)
+    original = _wipe_guid_set(await _wipe_state(fixture, pawn))
+    await _wipe_action(fixture, 101, pawn, "stock-party-fatal-fired", 5)
+    await wait_for(lambda: worker.party["players"][character]["downed"], "the guest's fatal hit")
+    await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2)
+    await _wipe_screen(fixture)
+    await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+    held = await message(shared / "a-cold-wipe-departure-original.json", lambda row: _matches(source, row), timeout=23)
+    draft, travel = worker.resident_wipe.draft, worker.resident_wipe.travel
+    assert draft.identifier == held["wipe"] and draft.can_commit and draft.committing
+    assert not travel.confirmed and not travel.source_started
+    assert_checkpoint_unchanged(engine, checkpoint, revision, files)
+    member, = (entry for entry in worker.members.members if entry.character_id == character)
+    relay, lease = worker.relay, member.lease_id
+    armed = {**source, "guest_pid": held["pid"], "runtime": held["runtime"], "wipe": draft.identifier,
+             "items": guest_items, "old_guest_pawn": pawn, "revision": revision}
+    runtime.write_json(shared / "b-cold-armed.json", armed)
+    await wait_for(lambda: member.disconnected_at is not None, "the returning guest's lease", timeout=36)
+    assert worker.resident_wipe.draft is draft and worker.zone_epoch == source["visit"]
+    runtime.write_json(shared / "b-cold-reserved.json", armed)
+    reopened = await message(shared / "a-cold-wipe-reopened.json", lambda row: _matches(source, row), timeout=55)
+    assert reopened["wipe"] == draft.identifier and reopened["pid"] != armed["guest_pid"]
+    assert draft.members[character].pawn != pawn and draft.choices[character][1] == ()
+
+    await wait_for(lambda: worker.resident_wipe.draft is None and worker.zone_epoch == travel.epoch,
+                   "both players fully recovered on the Observatory map", timeout=48)
+    new_pawn = await wait_for(bound, "the guest's Observatory pawn")
+    assert worker.relay is relay and worker.members.get(member.guest_id).lease_id == lease
+    assert worker.last_game["map"] == OBSERVATORY and worker.last_game["state"] == "hosting"
+    receipt, = [row for row in worker_events(worker.control)
+                if row.get("event") == "native_resident_wipe_recovered" and row.get("wipe_id") == draft.identifier]
+    assert receipt["travelled"] and receipt["confirmed"] == 2
+    fixture.reset_wipe_token()
+    local, guest = await _wipe_state(fixture, "local"), await _wipe_state(fixture, new_pawn)
+    assert all(row["health"] == row["maximum"] and not row["downed_gate"] for row in (local, guest))
+    assert _wipe_guid_set(guest) == original and set(host_items) <= _wipe_guid_set(local)
+    settled = checkpoint(engine)
+    assert settled["revision"] == travel.source_revision + 1 == revision + 2
+    assert settled["world"]["map"] == OBSERVATORY
+    await _wipe_action(fixture, 104, "restore-travel|" + draft.identifier, "stock-party-wipe-rules-restored", 1)
+    runtime.write_json(shared / "b-cold-restored.json", {
+        **armed, "map": OBSERVATORY, "visit": travel.epoch, "source_visit": source["visit"],
+        "verified": True, "save_unchanged": False, "no_extra_save": True, "host_stayed_in_world": True,
+        "new_guest_pid": reopened["pid"], "new_guest_pawn": new_pawn, "same_wipe_recovered": True,
+        "recovered_cross_map": True, "departure_confirmed_after_rejoin": True,
+    })
+    await message(shared / "a-cold-quit.json", lambda row: _matches(source, row), timeout=28)
+
+
 async def cold_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
     from ._native_stock_zone_travel_fixture import (
