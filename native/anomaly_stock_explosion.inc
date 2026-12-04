@@ -2,8 +2,6 @@
     constexpr auto explosion_class = STR("/Game/Classes/Actors/ExplosionActor_BP.ExplosionActor_BP_C");
     constexpr auto grenade_projectile_class =
         STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/GrenadeProjectile_Master_BP.GrenadeProjectile_Master_BP_C");
-    constexpr auto flash_bang_class =
-        STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/FlashBang_Projectile_BP.FlashBang_Projectile_BP_C");
     constexpr auto game_effects_class = STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C");
     constexpr std::size_t stock_explosion_limit = 12;
 
@@ -204,6 +202,13 @@
         return media != blast_media::projectile_profiles.end() ? read_explosion(explosion, &*media) : std::nullopt;
     }
 
+    std::optional<StockExplosion> read_grenade_blast(U::AActor* explosion)
+    {
+        for (const auto kind : {"pipebomb", "flashbang", "grenadehe", "powerbox"})
+            if (auto blast = read_explosion(explosion, blast_media::find(kind))) return blast;
+        return read_projectile_blast(explosion);
+    }
+
     U::AActor* single_explosion_source(U::AActor* explosion)
     {
         auto* ignored = property<U::FArrayProperty>(explosion, STR("Actors to Ignore"));
@@ -283,7 +288,8 @@
             const bool placed_mine = candidate.kind == ExplosionSource::placed_mine;
             if (!explosion_authority(origin, placed_mine ? origin->GetWorld() : world) ||
                 (placed_mine && destructible_world(origin) != world)) continue;
-            auto sampled = read_explosion(actor, candidate.expected);
+            auto sampled = candidate.kind == ExplosionSource::grenade
+                ? read_grenade_blast(actor) : read_explosion(actor, candidate.expected);
             if (!sampled) continue;
             if (candidate.kind == ExplosionSource::grenade || placed_mine)
             {
@@ -343,15 +349,14 @@
         }
         else if (name == stock_detonate)
         {
-            if (function->GetNumParms() || function->GetParmsSize() || actor->HasAnyFlags(U::RF_WasLoaded) ||
-                (owner != type && owner->GetPathName() != grenade_projectile_class)) return;
-            const auto path = type->GetPathName();
+            if (function->GetNumParms() || function->GetParmsSize() ||
+                actor->HasAnyFlags(U::RF_WasLoaded) || function->HasAnyFunctionFlags(U::FUNC_Static)) return;
             auto* base = reflected::find<U::UClass>(grenade_projectile_class);
-            if (!base || type == base || !type->IsChildOf(base)) return;
-            // All derived projectiles can use the stock blast if their actual
-            // explosion advertises the same authored particles and sound.
-            media = blast_media::find(path == flash_bang_class ? "flashbang" : "pipebomb");
-            if (!media) return;
+            auto* declaring_class = U::Cast<U::UClass>(owner);
+            // A mounted variant can inherit Detonate from another cooked grenade.
+            // Bind the exact graph and sample the stock media its explosion uses.
+            if (!base || !declaring_class || type == base || !declaring_class->IsChildOf(base) ||
+                !type->IsChildOf(declaring_class)) return;
             kind = ExplosionSource::grenade;
         }
         else

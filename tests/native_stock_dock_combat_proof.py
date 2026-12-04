@@ -219,6 +219,42 @@ async def host_flare(shared, fixture, engine, host, identity, pawn, checkpoint):
            host_position=position, guest_position=guest["position"], checkpoint_unchanged=True, reply_recovered=True)
 
 
+async def dock_throwable_blast(shared, fixture, identity, kind, *, client=None):
+    prefix = f"stock-dock-throwable-{kind}"
+    if client is None:
+        raw = await fixture_reply(fixture, 194, f"throwable-blast|{kind}")
+        tag, projectile, *location = raw.decode("ascii").split("\t")
+        assert tag == "stock-dock-throwable-blast" and len(location) == 3, raw
+        record(shared, f"b-{prefix}-staged", identity, projectile=projectile, point=list(map(float, location)))
+        guest = await witness(shared, f"a-{prefix}-cue", identity, timeout=12)
+        assert guest["kind"] == kind and guest["shape"] == 0, guest
+        return
+
+    command = client.bridge.command
+    cue = asyncio.Event()
+    applied = []
+
+    async def observe(name, *args, **kwargs):
+        result = await command(name, *args, **kwargs)
+        if name == native_anomaly_effects.RESIDENT_STOCK_EXPLOSION:
+            serial, media, x, y, z, scale, volume, *shape = args[-1].split("|")
+            if media == kind and result.get(native_anomaly_effects.STOCK_EXPLOSION_VIEW) == {
+                    "map": DOCK, "epoch": identity["visit"]}:
+                applied.append({"kind": media, "serial": int(serial), "point": list(map(float, (x, y, z))),
+                                "scale": float(scale), "volume": float(volume), "shape": len(shape)})
+                cue.set()
+        return result
+
+    with patch.object(client.bridge, "command", observe):
+        staged = await witness(shared, f"b-{prefix}-staged", identity, timeout=12)
+        async with asyncio.timeout(8):
+            await cue.wait()
+        await asyncio.sleep(.35)
+        proof, = applied
+        assert math.dist(staged["point"], proof["point"]) < 1200 and proof["scale"] > 0 and proof["volume"] > 0, proof
+        record(shared, f"a-{prefix}-cue", identity, **proof)
+
+
 async def read_worker(fixture):
     raw = await fixture_reply(fixture, 194, "sample", retry=(b"dock_fixture_waiting_",))
     row = raw.decode("utf-8").split("\t")
@@ -1925,6 +1961,11 @@ async def guest(shared, fixture, client, identity, role_frame):
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "a", guest_flare(shared, fixture, client, current),
                            name="dock-flare", area=DOCK, timeout=45)
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_throwable_blasts") is True:
+        for kind in ("grenadehe", "flashbang"):
+            await run_optional(shared, current, "a", dock_throwable_blast(
+                shared, fixture, current, kind, client=client),
+                name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
     shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
@@ -1980,6 +2021,10 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
     if os.environ.get(FLARE_FLAG) == "1":
         await run_optional(shared, current, "b", host_flare(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                            name="dock-flare", area=DOCK, timeout=45)
+    if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_throwable_blasts") is True:
+        for kind in ("grenadehe", "flashbang"):
+            await run_optional(shared, current, "b", dock_throwable_blast(shared, fixture, current, kind),
+                               name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
     shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
     fight = host_shotgun if shotgun else host_fight
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),

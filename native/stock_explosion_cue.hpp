@@ -62,6 +62,8 @@ namespace silverfish::stock_explosion_cue
         Media{"canister", frag, pop},
         Media{"pipebomb", frag, grenade},
         Media{"flashbang", flash, pop},
+        Media{"grenadehe", STR("/Game/Assets/PFX/FX_Blast_HEGrenade.FX_Blast_HEGrenade"),
+            STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_HENade.MS_Blast_HENade")},
         Media{"fixedtank", frag, grenade},
         Media{"powerbox", STR("/Game/Assets/PFX/FX_Blast_PulseGrenade_Converted.FX_Blast_PulseGrenade_Converted"),
             STR("/Game/Assets/Sounds/MetaSounds/MS_ElectricBlast.MS_ElectricBlast")},

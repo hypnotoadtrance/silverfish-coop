@@ -1331,6 +1331,44 @@ namespace
             location.X(), location.Y(), location.Z());
     }
 
+    std::string dock_throwable_blast_fixture(U::UWorld* world, U::AActor* pawn, std::string_view kind)
+    {
+        constexpr auto he = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/"
+            "HE_Nade_Projectile_BP.HE_Nade_Projectile_BP_C");
+        constexpr auto flash = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/"
+            "FlashBang_Projectile_BP.FlashBang_Projectile_BP_C");
+        if (kind != "grenadehe" && kind != "flashbang") return "dock_throwable_blast_unknown_kind";
+        const auto* path = kind == "grenadehe" ? he : flash;
+        const std::wstring_view class_path{path};
+        const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
+        auto* type = load_fixture_item_class(path, asset.c_str());
+        CrateFixtureFloor floor;
+        if (!type || !floor.qualified()) return "dock_throwable_blast_schema";
+        const auto origin = pawn->K2_GetActorLocation();
+        constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
+            std::array{0., 1.}, std::array{0., -1.}};
+        for (const auto& direction : directions)
+        {
+            const auto x = origin.X() + 2700 * direction[0], y = origin.Y() + 2700 * direction[1];
+            const auto height = floor.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 210, origin.Z() - 700);
+            if (!height) continue;
+            const auto point = U::FVector{x, y, *height + 25};
+            auto* grenade = stock_weather_spawn(world, pawn, type, point, 1, [pawn](U::AActor* actor) {
+                auto* fuse = field<U::FFloatProperty>(actor, STR("FuseTime"));
+                auto* instigator = field<U::FObjectProperty>(actor, STR("Instigator"));
+                if (!fuse || !instigator || !pawn->IsA(instigator->GetPropertyClass().Get())) return false;
+                fuse->SetPropertyValueInContainer(actor, 1.25f);
+                instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(actor), pawn);
+                actor->SetFlags(U::RF_Transient);
+                return true;
+            });
+            if (!grenade) return "dock_throwable_blast_spawn_failed";
+            return std::format("stock-dock-throwable-blast\t{}\t{:.3f}\t{:.3f}\t{:.3f}",
+                RC::to_utf8_string(grenade->GetPathName()), point.X(), point.Y(), point.Z());
+        }
+        return "dock_throwable_blast_no_floor";
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1351,6 +1389,8 @@ namespace
             !exact(save, stock_merchant_save) || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
             object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
             return "dock_fixture_wrong_seat";
+        if (request.action == 194 && host && verb == "throwable-blast")
+            return dock_throwable_blast_fixture(world, pawn, argument);
         if (request.action == 194 && host && verb.starts_with("blast-"))
             return dock_blast_fixture(seat, world, pawn, verb, argument);
         if (payload)
