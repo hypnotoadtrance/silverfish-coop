@@ -185,9 +185,10 @@
         constexpr auto offset = sizeof(U::FName);
         std::array<double, 3> vector{};
         reflected::Call read{body, method, 2, offset + sizeof(vector)};
-        if (!read.param<U::FNameProperty>(STR("BoneName"), 0, offset) ||
-            !read.structure(STR("ReturnValue"), offset, sizeof(vector), drum_vector_type)) return {};
-        read.copy_at(0, U::FName{});
+        auto* result = read.param<U::FStructProperty>(STR("ReturnValue"), offset, sizeof(vector), true);
+        if (!result || result->GetStruct().Get() != reflected::find<U::UScriptStruct>(drum_vector_type) ||
+            !read.param<U::FNameProperty>(STR("BoneName"), 0, offset)) return {};
+        read.copy_at(0, U::FName{STR("None"), U::FNAME_Find});
         read.invoke(body);
         std::memcpy(vector.data(), read.data.data() + offset, sizeof(vector));
         return vector;
