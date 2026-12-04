@@ -428,10 +428,8 @@ class NativeTitleForms:
         try:
             await asyncio.to_thread(_remove_empty_scope, visit.directory)
             character = receipt.character if receipt is not None else None
-            page = await self._join.resume_creator(self._generation, visit.attempt, character)
-            if receipt is None or receipt.stage == "failed":
-                page = Page(page.name, page.heading, page.choices, page.fields,
-                            "Character creation could not be completed.", page.focus)
+            page = await self._join.resume_creator(self._generation, visit.attempt, character,
+                                                   failed=receipt is None or receipt.stage == "failed")
             await self._present(0, page)
         except (OSError, TypeError, ValueError, RuntimeError):
             await self._back()

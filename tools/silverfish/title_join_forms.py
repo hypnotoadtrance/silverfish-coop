@@ -183,7 +183,8 @@ class JoinForms:
         return self._show("join-catalogue", "Choose a character", (*choices, _BACK), note=note,
                           focus=focus or choices[0].key)
 
-    async def resume_creator(self, generation: str, attempt: str, character: GuestCharacter | None) -> Page:
+    async def resume_creator(self, generation: str, attempt: str, character: GuestCharacter | None, *,
+                             failed: bool = False) -> Page:
         """Restore the same authenticated draft when the stock editor returns."""
         if not self._creator_active or self._catalogue is None or generation != self._generation():
             raise _DraftError("title_join_stale_creator")
@@ -193,7 +194,8 @@ class JoinForms:
         if self._steam_route_closed():
             return await self._recover_closed_lobby()
         if character is None:
-            return self._catalogue_page(focus="new-character")
+            note = "Character creation could not be completed." if failed else ""
+            return self._catalogue_page(note, focus="new-character")
         return await self._create_character(attempt, character)
 
     async def _create_character(self, attempt, character):
@@ -234,7 +236,7 @@ class JoinForms:
         try:
             self._lobbies = await self._steam.public_lobbies()
         except (OSError, RuntimeError, ValueError):
-            return self._lobby_page("Could not load public lobbies.")
+            return self._lobby_page(note or "Could not load public lobbies.")
         self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
         for index, row in enumerate(self._lobbies):
             if row.lobby == previous_lobby:

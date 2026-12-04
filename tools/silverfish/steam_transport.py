@@ -31,7 +31,8 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):({_FINGERPRINT.pattern})")
 _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
-_ROSTER_DEPARTURE = 0x02 | 0x04 | 0x08 | 0x10  # Left, disconnected, kicked, banned.
+_ROSTER_EXIT = 0x02 | 0x08 | 0x10  # Left, kicked, banned.
+_ROSTER_DEPARTURE = _ROSTER_EXIT | 0x04  # Also disconnected.
 _MAGIC = b"SFQ1"
 _MAX_PACKET = 4096 - _HEADER.size
 _MAX_MEMBERS = 5
@@ -463,7 +464,7 @@ class SteamTransport:
             and (self._host is not None or peer == self._owner)
         )
 
-    def _refresh_roster(self, *, departed: int | None = None) -> None:
+    def _refresh_roster(self, *, departed: int | None = None, explicit_exit: bool = False) -> None:
         if self.lobby is None or self._owner is None:
             return
         owner = self.api.lobby_owner(self.lobby)
@@ -472,6 +473,10 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
+        if explicit_exit and departed == self._owner and self.api.local_id in members and departed not in members:
+            # The chat update can confirm departure before Steam promotes another owner.
+            self.leave()
+            return
         if (owner not in members or self.api.local_id not in members
                 or len(members) > _MAX_MEMBERS or not all(map(_steam_id, members))):
             # Suspend forwarding until Steam returns a complete roster. Keep the
@@ -699,7 +704,8 @@ class SteamTransport:
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
-                self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None)
+                self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
+                                     explicit_exit=bool(change & _ROSTER_EXIT))
         elif callback == _CALLBACK_SESSION_REQUEST:
             self._refresh_roster()
             peer = self.api.callback_peer(data)

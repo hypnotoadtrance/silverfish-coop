@@ -13,11 +13,12 @@ import zlib
 
 from tools.silverfish import (
     direct_ip, embedded_startup, interaction_timing, link, native_title_entry, runtime, service, steam_browser,
-    steam_network_report, steam_session,
+    steam_network_report, steam_session, steamworks,
 )
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.multi_host import MultiHost
+from tools.silverfish.native_title_forms import Action, GuestCreatorStatus, NativeTitleForms
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
     _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _HOST_NAME, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
@@ -1007,6 +1008,73 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest._route)
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)
+
+    async def test_native_character_creator_reports_closed_host_and_accepts_a_fresh_invite(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="invite")
+        settings = Mock(spec=TitleJoinSettings)
+        settings.connect_native = AsyncMock(return_value=NativeJoinCatalog("c" * 32, (), None, "Fixture Guest"))
+        settings.create_native = AsyncMock()
+        saved = self.directory / "private-profile" / "Saved"
+        saved.mkdir(parents=True)
+        wire = Mock(lease=7)
+        wire.action.return_value = None
+        controller = NativeTitleForms(wire, Mock(), saved, settings=settings, steam=guest.title_join)
+        self.addAsyncCleanup(controller.close)
+        handoff = Mock()
+        await controller.offer("a" * 32, ("host", "join"), {})
+
+        async def receive_invite():
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+            await self.ready(guest.title_join.poll_invite)
+            await controller.service(handoff)
+            await controller._task
+            await controller.service(handoff)
+            return wire.reply.call_args.args[-1]
+
+        async def finish_editor(serial, new_generation, before_return=None):
+            await controller._handle(Action(serial, "join-catalogue", "new-character", {}), handoff)
+            attempt = controller.creator_attempt
+            self.assertIsNotNone(attempt)
+            if before_return is not None:
+                before_return()
+            await controller.offer(new_generation, ("host", "join"), {})
+            wire.creator_status.return_value = GuestCreatorStatus(attempt, "failed", "", "", 1)
+            await controller.service(handoff)
+            await controller._task
+            await controller.service(handoff)
+            return wire.reply.call_args.args[-1]
+
+        catalogue = await receive_invite()
+        self.assertEqual(catalogue.name, "join-catalogue")
+        rejected = await finish_editor(1, "b" * 32)
+        self.assertEqual((rejected.name, rejected.focus, rejected.note),
+                         ("join-catalogue", "new-character", "Character creation could not be completed."))
+        def close_host():
+            # A stale exit callback still reporting the host in the roster must preserve the route.
+            departure = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
+            guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+            self.assertEqual(guest.transport.lobby, LOBBY)
+            host.transport.leave()
+            self.assertEqual(guest_api.lobby_owner(LOBBY), HOST)
+            disconnect = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 4)
+            guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, disconnect, 0)
+            self.assertEqual(guest.transport.lobby, LOBBY)
+            guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+            self.assertIsNone(guest.transport.lobby)
+
+        closed = await finish_editor(2, "d" * 32, close_host)
+        self.assertEqual((closed.name, closed.focus, closed.note),
+                         ("join-steam-unavailable", "back", "This Steam lobby is no longer available."))
+        self.assertIsNone(guest._route)
+        settings.create_native.assert_not_awaited()
+        handoff.queue_form.assert_not_called()
+
+        await host.transport.host(32125, fingerprint="f" * 64, access="invite")
+        reopened = await receive_invite()
+        self.assertEqual((reopened.name, reopened.fields), ("join-catalogue", ()))
+        self.assertEqual(settings.connect_native.await_args.args[-2:], ("", "f" * 64))
 
     async def test_pause_invite_runs_real_password_and_pinned_quic_enrollment_over_the_tunnel(self):
         host_api, host, host_bridge = await self.start(HOST)

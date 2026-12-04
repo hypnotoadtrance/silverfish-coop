@@ -8,7 +8,7 @@ Close the game on both PCs. Download the same `Silverfish-Coop-RC-*.zip` for bot
 
 Trial setup defaults to listening on all IPv4 interfaces on UDP port 7777. The host can select an interface address and port in **Host** settings. For LAN play, use the host PC's LAN address and allow inbound UDP on the chosen port. Across networks, use an address the guest can reach on that port. Use `127.0.0.1` when both players run on the same PC.
 
-In the co-op menus, **Tab** and **Shift+Tab** cycle through enabled controls. The arrow keys move by row or column. Turn on **Require password** or **Use password** to include its field in navigation.
+In the co-op menus, **Tab** and **Shift+Tab** cycle through enabled controls. The arrow keys move by row or column. When hosting, turn on **Require password** to include its field in navigation.
 
 ## Stage the development build
 
@@ -53,9 +53,9 @@ Open **Multiplayer → Host Game → Manage Saves** on the host PC. Select a cam
 
 ## Join from the co-op title
 
-Choose **Multiplayer** and **Join by Direct IP**. Enter the host's numeric IP and UDP port. Select **Use password** if the host gave you one, then choose **Connect**. Select a saved character or choose **Create Character**. Confirm the selected character to join.
+Choose **Multiplayer** and **Join by Direct IP**. Enter the host's numeric IP and UDP port, then choose **Connect**. Enter a password if the host requires one. Select a saved character or choose **New Character**. Confirm the selected character to join.
 
-If the Join form rejects an entry, it puts focus on the field that needs correction. Turning off **Use password** clears the password field and returns focus to its checkbox if the field was active.
+If the Join form rejects an entry, it puts focus on the field that needs correction.
 
 The game asks you to confirm trust on a first connection or when a known host’s identity changes. Once accepted, the connection remains encrypted. The default resident co-op workspace is `%LOCALAPPDATA%\SilverfishCoop\Resident`. Each loaded host campaign has its own character list.
 
@@ -66,7 +66,7 @@ The game asks you to confirm trust on a first connection or when a known host’
 3. Once the campaign is ready, open the pause menu and select **Invite Steam Friends** to open the Steam overlay. If the overlay is disabled, friends can still use **Join Game** for Friends Only and Public lobbies. Enable the overlay to send invites.
 4. On the guest, accept the invite, use **Join Game**, or select a lobby from the public list. Steam starts connecting automatically. Enter the host password for a protected lobby. An open lobby goes straight to character selection.
 
-The public list shows the host’s mod version. Incompatible or unknown builds are identified before the character picker opens. Selecting a lobby from an expired list refreshes the results and continues if the same lobby and host are still listed. If the host identity changes, the browser asks you to select the refreshed row again. If Steam cannot join, the browser refreshes. From character confirmation, **Back** returns focus to the selected character. From the character list, **Back** refreshes the Public list and focuses the previous lobby if it is still available. If the lobby closes during character selection or confirmation, the browser refreshes and clears that selection. Both Steam and Direct IP require the same packaged release and compatible game files and protocol.
+The public list shows the host’s mod version. If a lobby uses an incompatible build, the game explains the mismatch before opening the character picker. Selecting a lobby from an expired list refreshes the results and continues if the same lobby and host are still listed. If the host identity changes, the browser asks you to select the refreshed row again. If Steam cannot join, the browser refreshes. From character confirmation, **Back** returns focus to the selected character. From the character list, **Back** refreshes the Public list and focuses the previous lobby if it is still available. If the lobby closes while you are creating a character, return to the title and follow a fresh invite or select the reopened Public lobby. Both Steam and Direct IP require the same packaged release and compatible game files and protocol.
 
 Steam relay carries the connection without a publicly reachable UDP port. The host remains the authority for the same campaign and character roster. The lobby ends when the host closes the campaign. Direct IP remains available through the title menu.
 
