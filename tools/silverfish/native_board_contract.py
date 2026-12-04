@@ -231,6 +231,13 @@ class GuestInventoryReceipts:
         self.delivered = set()
         self.next_attempt = 0.
 
+    def _binding(self):
+        scope = self.client.stock_interaction_scope()
+        save = self.client.last_game.get("save_scope")
+        if scope and isinstance(save, str) and VISIT_ID.fullmatch(save):
+            return (*scope, save)
+        return None
+
     def _ticket(self, scope):
         frame = self.client.gameplay.get(INVENTORY_KEY)
         if (not isinstance(frame, dict) or not scope
@@ -243,14 +250,14 @@ class GuestInventoryReceipts:
         return None
 
     def acknowledge(self):
-        scope = self.client.stock_interaction_scope()
+        scope = self._binding()
         if self.scope == scope and (current := self._ticket(scope)) and current[0] in self.delivered:
             return current[0]
         return None
 
     async def poll(self, active):
         client = self.client
-        scope = client.stock_interaction_scope() if active else None
+        scope = self._binding() if active else None
         if not scope:
             return
         if self.scope != scope:
@@ -261,10 +268,9 @@ class GuestInventoryReceipts:
         current = self._ticket(scope)
         if not current or current[0] in self.delivered:
             return
-        save = client.last_game.get("save_scope")
-        if not isinstance(save, str) or not VISIT_ID.fullmatch(save) or time.monotonic() < self.next_attempt:
+        if time.monotonic() < self.next_attempt:
             return
-        session, visit, area, pawn = scope
+        session, visit, area, pawn, save = scope
         ticket, count = current
         index = self.progress[1] if self.progress and self.progress[0] == ticket else 0
         try:
@@ -274,20 +280,22 @@ class GuestInventoryReceipts:
                     or not isinstance(page.get("row"), list) or len(page["row"]) != 5):
                 raise ValueError("The stock board inventory page did not match the request")
             kind, guid, path, ammo, text = _inventory_row(*page["row"])
-            if client.stock_interaction_scope() != scope or client.last_game.get("save_scope") != save:
+            if self._binding() != scope or self._ticket(scope) != current:
                 return
             body = () if kind == "remove" else (text,)
             await client.bridge.command(native_shop_view.PROJECT_ITEM, session, visit, area, save, pawn,
                 kind, guid, path, "1", str(ammo), *body, timeout=2, update_status=False)
         except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-            self.next_attempt = time.monotonic() + 1.
-            client.control.event("native_board_inventory_deferred", index=index, reason=str(error))
+            if self._binding() == scope and self._ticket(scope) == current:
+                self.next_attempt = time.monotonic() + 1.
+                client.control.event("native_board_inventory_deferred", index=index, reason=str(error))
+            return
+        if self._binding() != scope or self._ticket(scope) != current:
             return
         if index + 1 == count:
             self.delivered.add(ticket)
             self.progress = None
-            if client.stock_interaction_scope() == scope:
-                client.guest_ui.queue_stock_inventory(client)
+            client.guest_ui.queue_stock_inventory(client)
         else:
             self.progress = (ticket, index + 1)
 

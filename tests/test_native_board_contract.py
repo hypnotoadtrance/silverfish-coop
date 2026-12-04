@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_quest, native_rewards, party, runtime
+from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_dead_drop, native_quest, native_rewards, party, runtime
 from tools.silverfish import native_mosby_tape, native_prototype_drill
 from tools.silverfish.local_bridge import (
     LocalBridge, LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable,
@@ -205,6 +205,46 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempted, ("receive", reward_guid, bandage, "1", "0", "(Reward=1)"))
         self.assertEqual(retry, attempted)
         client.guest_ui.queue_stock_inventory.assert_called_once_with(client)
+
+    async def test_dead_drop_delivery_restarts_when_the_guest_save_changes_during_projection(self):
+        session, save, replacement = ("73" * 16, "45" * 16, "67" * 16)
+        scope = session, VISIT, BLACK_MARKET, PAWN
+        ticket, reward = "32" * 16, "21" * 16
+        bag = native_dead_drop.CROSSROADS_DROP.class_path
+        armor = "/Game/Classes/Items/WorkshopArmor.WorkshopArmor_C"
+        rows = [["remove", GUID, bag, 0, "-"], ["receive", reward, armor, 0, "(Ammo=0)"]]
+        frame = {"ticket": ticket, "count": len(rows), "epoch": VISIT, "character": "guest", "map": BLACK_MARKET}
+
+        for changed_page in range(len(rows)):
+            with self.subTest(changed_page=changed_page):
+                async def page(action, requested, target):
+                    self.assertEqual((action, requested), (board.INVENTORY_PAGE, ticket))
+                    index = int(target.rsplit("@", 1)[1])
+                    return {board.INVENTORY_KEY: {"ticket": ticket, "index": index, "row": rows[index]}}
+
+                async def project(*args, **options):
+                    if args[4] == save and args[7] == rows[changed_page][1]:
+                        client.last_game["save_scope"] = replacement
+
+                command = AsyncMock(side_effect=project)
+                client = SimpleNamespace(stock_interaction_scope=lambda: scope, last_game={"save_scope": save},
+                                         gameplay_action=page, bridge=SimpleNamespace(command=command),
+                                         invite={"character_id": "guest"}, gameplay={board.INVENTORY_KEY: frame},
+                                         control=Mock(), guest_ui=Mock())
+                inventory = board.GuestInventoryReceipts(client)
+                for _ in range(changed_page + 1):
+                    await inventory.poll(True)
+
+                self.assertIsNone(inventory.acknowledge())
+                client.guest_ui.queue_stock_inventory.assert_not_called()
+                await inventory.poll(True)
+                self.assertIsNone(inventory.acknowledge())
+                await inventory.poll(True)
+                self.assertEqual(inventory.acknowledge(), ticket)
+                self.assertEqual([(call.args[4], call.args[6], call.args[7]) for call in command.await_args_list],
+                                 [(save, row[0], row[1]) for row in rows[:changed_page + 1]] +
+                                 [(replacement, row[0], row[1]) for row in rows])
+                client.guest_ui.queue_stock_inventory.assert_called_once_with(client)
 
     async def test_scientist_board_uses_the_same_loss_recovery_for_both_stock_rewards(self):
         source = native_mosby_tape.BOARD
