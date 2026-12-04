@@ -45,6 +45,7 @@ COLD_RESTART = "cold_guest_restart"
 UNREACHABLE_HOST = "unreachable_host"
 HOST_WORKER_FAILURE = "host_worker_failure"
 HOST_CHECKPOINT_RECOVERY = "host_checkpoint_recovery"
+PAUSE_OFFER_RECOVERY = "pause_offer_recovery"
 
 
 def context(work):
@@ -299,7 +300,8 @@ async def observe_host(work, engine, host, pause_exit):
             runtime.write_json(fault, {**evidence, "fingerprint": {path: list(value) for path, value in current().items()}})
             host.native_checkpoint_unsafe = host.stopping = True
             return
-        final, pause = await stock_pause_exit(host, pause_exit, "save_and_quit", current(), current)
+        retire = label == "second" and runtime.read_json(shared / SETTINGS).get(PAUSE_OFFER_RECOVERY) is True
+        final, pause = await stock_pause_exit(host, pause_exit, "save_and_quit", current(), current, retire_offer=retire)
         committed = checkpoint(engine)
         assert committed["revision"] == final["revision"] > before["revision"], final
         runtime.write_json(shared / f"a-host-{label}.json", {
@@ -512,7 +514,8 @@ async def observe_guest(client, pause_exit):
                 shared, StockZoneFixture(client, pause_exit, "guest"), identity),
                 name="active-launcher-effects", area=OBSERVATORY, timeout=232)
         current = lambda: fingerprint(engine.profile)
-        departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest")
+        departure, pause = await stock_pause_exit(client, pause_exit, "quit_to_menu", current(), current, role="guest",
+                                                 retire_offer=options.get(PAUSE_OFFER_RECOVERY) is True)
         assert departure["retirement_confirmed"] is True, departure
         runtime.write_json(shared / "a-saved-guest-quit.json", {**identity, "pause": pause, "revision": departure["revision"]})
         return

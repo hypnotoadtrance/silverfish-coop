@@ -16,6 +16,7 @@ class PauseExitTests(unittest.IsolatedAsyncioTestCase):
         self.directory.mkdir(parents=True)
         self.control = SimpleNamespace(run=run, event=Mock())
         self.memory = Mock(has_pause_exit=True)
+        self.memory.offer_pause_exit.return_value = 1
         self.memory.take_pause_exit.return_value = None
         self.bridge = SimpleNamespace(directory=self.directory, local_bridge=self.memory)
         engine = SimpleNamespace(bridge=self.bridge, session_directory=run.parent, poll=lambda: None)
@@ -78,6 +79,23 @@ class PauseExitTests(unittest.IsolatedAsyncioTestCase):
         await self.pause.poll(self.scope, self.finish)
         self.memory.take_pause_exit.assert_called_once_with(token.encode(), 1)
         self.memory.offer_pause_exit.assert_called_once()
+        self.finish.assert_awaited_once()
+
+    async def test_renewal_replaces_a_token_retired_by_the_game_with_the_same_worker_scope(self):
+        await self.pause.poll(self.scope, self.finish)
+        first = self.pause.active_token()
+        self.memory.offer_pause_exit.side_effect = [pause.OFFER_RETIRED, 1]
+        self.now += pause.OFFER_SECONDS - 2
+        await self.pause.poll(self.scope, self.finish)
+        self.memory.offer_pause_exit.side_effect = None
+        second = self.pause.active_token()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.memory.offer_pause_exit.call_args_list[-2:],
+                         [call(first.encode(), 1), call(second.encode(), 1)])
+        self.memory.take_pause_exit.side_effect = [(1, "quit_to_menu"), None]
+        await self.pause.poll(self.scope, self.finish)
+        await self.pause.poll(self.scope, self.finish)
+        self.memory.take_pause_exit.assert_called_with(second.encode(), 1)
         self.finish.assert_awaited_once()
 
 

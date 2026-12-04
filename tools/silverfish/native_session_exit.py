@@ -17,6 +17,7 @@ HOST_CHECKPOINT_UNSAFE = "native_checkpoint_unsafe"
 HOST_RECOVERY_REASONS = frozenset((HOST_RETURNED_TO_TITLE, HOST_SESSION_FAILED, HOST_CHECKPOINT_UNSAFE))
 RECOVERY_REASONS = HOST_RECOVERY_REASONS | {HOST_INTERRUPTED, HOST_UNREACHABLE}
 OFFER_SECONDS = 5
+OFFER_RETIRED = -1
 
 
 class PauseExit:
@@ -57,7 +58,11 @@ class PauseExit:
                 self.close()
                 self._scope, self._token = scope, uuid.uuid4().hex
             if now + 2 >= self._expires:
-                if self._local.offer_pause_exit(self._token.encode("ascii"), self._role):
+                result = self._local.offer_pause_exit(self._token.encode("ascii"), self._role)
+                if result == OFFER_RETIRED:
+                    self._token, self._expires = uuid.uuid4().hex, 0
+                    result = self._local.offer_pause_exit(self._token.encode("ascii"), self._role)
+                if result == 1:
                     self._expires = now + OFFER_SECONDS
             return
 

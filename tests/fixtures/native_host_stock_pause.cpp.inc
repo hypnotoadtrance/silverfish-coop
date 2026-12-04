@@ -8,7 +8,7 @@ namespace
     constexpr auto fixture_cancel =
         STR("BndEvt__ConfirmationScreen_Button_Cancel_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
 
-    enum class PauseAction : unsigned { open = 1, running, prompt, cancel, confirm, save };
+    enum class PauseAction : unsigned { open = 1, running, prompt, cancel, confirm, save, retire_offer };
 
     struct PauseFixtureRequest
     {
@@ -92,6 +92,13 @@ namespace
             return "pause_lease_unavailable";
         const auto seat = native_scene->seat;
         ObjectArray stack(seat.controller.Get(), STR("MenuStack"));
+        if (request.action == PauseAction::retire_offer)
+        {
+            if (stack.size() != 0) return "pause_retire_stack_not_empty";
+            clear_native_scene(lease->role);
+            std::lock_guard lock(offer_mutex);
+            return retired_offer_token == lease->token ? "offer_retired" : "pause_offer_not_retired";
+        }
         if (request.action == PauseAction::open)
         {
             if (stack.size() != 0) return "pause_open_stack_not_empty";
@@ -175,7 +182,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishHostPauseFixtureSubmitV
 {
     if (!pause_fixture_enabled() || !installed.load(std::memory_order_acquire) || !token ||
         strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32}) ||
-        action < static_cast<unsigned>(PauseAction::open) || action > static_cast<unsigned>(PauseAction::save))
+        action < static_cast<unsigned>(PauseAction::open) || action > static_cast<unsigned>(PauseAction::retire_offer))
         return 0;
     std::lock_guard lock(pause_fixture_mutex);
     if (pause_fixture_request || pause_fixture_busy) return 0;

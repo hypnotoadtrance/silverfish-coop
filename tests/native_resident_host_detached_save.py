@@ -192,7 +192,7 @@ def worker_events(control, *, since=None):
             and (since is None or row.get("time_unix", 0) >= since)]
 
 
-async def stock_pause_exit(host, pause_exit, action, before, current, *, role="host"):
+async def stock_pause_exit(host, pause_exit, action, before, current, *, role="host", retire_offer=False):
     """Drive exact stock widgets, then await the ordinary checkpoint worker's receipt."""
     assert pause_exit is not None and (role, action) in {
         ("host", "save_and_quit"), ("host", "quit_to_menu"), ("guest", "quit_to_menu"),
@@ -204,11 +204,15 @@ async def stock_pause_exit(host, pause_exit, action, before, current, *, role="h
     result = library.SilverfishHostPauseFixtureResultV1
     result.argtypes, result.restype = [ctypes.c_uint64], ctypes.c_char_p
 
+    retired = None
+    steps = []
+
     async def perform(step, receipt):
         def ready():
             armed = host.last_game.get("stock_pause_exit", {})
+            token = pause_exit.active_token()
             if (armed.get("role"), armed.get("state"), armed.get("press")) == (role, "armed", 0):
-                return pause_exit.active_token()
+                return token if token != retired else None
             return None
 
         token = await wait_for(ready, "the stock Pause lease", timeout=8)
@@ -216,27 +220,34 @@ async def stock_pause_exit(host, pause_exit, action, before, current, *, role="h
         assert serial, f"The private Pause fixture refused {receipt}"
         actual = await wait_for(lambda: result(serial), f"the exact stock Pause {receipt}", timeout=6)
         assert actual == receipt.encode("ascii"), (receipt, actual)
-        return receipt
+        steps.append(receipt)
+        return token
 
     def stock_event():
         events = [row for row in worker_events(host.control) if row.get("event") == "stock_pause_exit"]
         assert len(events) <= 1, events
         return events[0] if events else None
 
-    steps = [await perform(1, "opened")]
+    if retire_offer:
+        retired = await perform(7, "offer_retired")
+        assert current() == before and stock_event() is None
+    await perform(1, "opened")
     if role == "host":
-        steps.append(await perform(2, "running"))
+        await perform(2, "running")
     if role == "guest":
         assert current() == before and stock_event() is None
-        steps.extend((await perform(3, "prompted"), await perform(5, "quit_confirmed")))
+        await perform(3, "prompted")
+        await perform(5, "quit_confirmed")
     elif action == "save_and_quit":
         assert current() == before and stock_event() is None
-        steps.append(await perform(6, "save_pressed"))
+        await perform(6, "save_pressed")
     else:
-        steps.extend((await perform(3, "prompted"), await perform(4, "cancelled"), await perform(2, "running")))
+        await perform(3, "prompted")
+        await perform(4, "cancelled")
+        await perform(2, "running")
         assert not host.stopping and current() == before and stock_event() is None
-        steps.append(await perform(3, "prompted"))
-        steps.append(await perform(5, "quit_confirmed"))
+        await perform(3, "prompted")
+        await perform(5, "quit_confirmed")
     event = await wait_for(stock_event, "the stock Pause end-session event", timeout=18)
     assert (event["generation"], event["reason"], event["result"]) == (host.control.generation, action, "ok"), event
     assert re.fullmatch(r"[0-9a-f]{32}", event["operation_id"]), event

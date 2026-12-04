@@ -474,8 +474,8 @@ class LocalBridge(LocalStatus):
     def has_pause_exit(self) -> bool:
         return self._pause_offer is not None and self._pause_take is not None
 
-    def offer_pause_exit(self, token: bytes | None, role: int) -> bool:
-        return bool(self.has_pause_exit and self._pause_offer(token, role))
+    def offer_pause_exit(self, token: bytes | None, role: int) -> int:
+        return self._pause_offer(token, role) if self.has_pause_exit else 0
 
     def take_pause_exit(self, token: bytes, role: int) -> tuple[int, str] | None:
         if not self.has_pause_exit:

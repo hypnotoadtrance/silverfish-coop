@@ -97,6 +97,7 @@ namespace
 
     std::mutex offer_mutex;
     Offer offer;
+    std::string retired_offer_token;
     struct SteamOffer
     {
         std::string token;
@@ -115,6 +116,14 @@ namespace
         return !offer.token.empty() && Clock::now() < offer.expires;
     }
 
+    // Caller holds offer_mutex. Keep the old token invalid across worker renewals.
+    void retire_bound_offer()
+    {
+        retired_offer_token = std::move(offer.token);
+        offer = {};
+        steam_offer = {};
+    }
+
     // Caller holds offer_mutex. The existing host Pause lease owns this action.
     bool active_steam_offer(std::string_view token)
     {
@@ -127,7 +136,11 @@ namespace
         std::lock_guard lock(offer_mutex);
         if (!active_offer() || offer.role != lease.role) return {};
         lease.token = offer.token;
-        if (binding && binding->token == lease.token && *binding != lease) return {};
+        if (binding && binding->token == lease.token && *binding != lease)
+        {
+            retire_bound_offer();
+            return {};
+        }
         if (!binding || *binding != lease) binding = std::move(lease);
         bound = true;
         return ExitInput::PauseOffer{offer.token, offer.press};
@@ -598,7 +611,7 @@ namespace
         {
             bound = false;
             std::lock_guard lock(offer_mutex);
-            if (offer.role == role && offer.token == binding->token) offer = {};
+            if (offer.role == role && offer.token == binding->token) retire_bound_offer();
             if (role == Role::host && steam_offer.token == binding->token) steam_offer = {};
         }
         if (pending && pending->lease.native_scene == scene) pending.reset();
@@ -749,6 +762,7 @@ extern "C" __declspec(dllexport) int SilverfishPauseOfferV1(const char* token, u
     if (!installed.load(std::memory_order_acquire) ||
         (role != static_cast<unsigned>(Role::host) && role != static_cast<unsigned>(Role::client)) ||
         !token || strnlen_s(token, 33) != 32 || !exact_token(std::string_view{token, 32})) return 0;
+    if (retired_offer_token == token) return -1;
     const auto seat = static_cast<Role>(role);
     if (offer.token != token || offer.role != seat)
     {
@@ -875,5 +889,6 @@ namespace silverfish::native_session_exit_input
         std::lock_guard lock(offer_mutex);
         offer = {};
         steam_offer = {};
+        retired_offer_token.clear();
     }
 }
