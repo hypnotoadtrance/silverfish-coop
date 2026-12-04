@@ -1127,12 +1127,15 @@ namespace
             CrateFixtureFloor floor;
             if (!type || !floor.qualified()) return "dock_payload_fixture_launch_schema";
             const auto origin = pawn->K2_GetActorLocation();
+            const bool rejoin = session::world_package(world) != dock_combat_map;
+            const double distance = rejoin ? (flare ? -3200. : 3200.) : 900.;
             constexpr std::array directions{std::array{1., 0.}, std::array{-1., 0.},
                 std::array{0., 1.}, std::array{0., -1.}};
             for (const auto& direction : directions)
             {
-                const auto x = origin.X() + 900 * direction[0], y = origin.Y() + 900 * direction[1];
-                const auto height = floor.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 280, origin.Z() - 460);
+                const auto x = origin.X() + distance * direction[0], y = origin.Y() + distance * direction[1];
+                const auto lower = rejoin ? 1100. : 460.;
+                const auto height = floor.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 280, origin.Z() - lower);
                 if (!height) continue;
                 auto* shot = stock_weather_spawn(world, pawn, type, U::FVector{x, y, *height + 250}, 1,
                     [pawn](U::AActor* actor) {

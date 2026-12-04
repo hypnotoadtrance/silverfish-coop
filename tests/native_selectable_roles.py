@@ -187,22 +187,24 @@ async def observe_saved_arrival_on_host(shared, engine, host, pause_exit, identi
         return all(row.get(key) == attempt[key] for key in ("session", "visit", "map", "character"))
 
     try:
-        attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
-    except AssertionError as error:
-        attempt[SAVED_ARRIVAL] = {"error": str(error)}
-    try:
+        if active_effects:
+            assert gas_ready_at is None, "Select one launcher rejoin scenario per campaign"
+            await stage_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
+            attempt[ACTIVE_LAUNCHER_EFFECTS] = True
+            attempt["launcher_effects_started_at"] = time.monotonic()
+        try:
+            attempt[SAVED_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn, origin=previous["position"])
+        except AssertionError as error:
+            attempt[SAVED_ARRIVAL] = {"error": str(error)}
         if gas_ready_at is not None:
             # The stock canister stops venting after 80 seconds and removes
             # its child ten seconds later. Let that happen with no guest.
             await asyncio.sleep(max(0., gas_ready_at - time.monotonic()))
             attempt[SPENT_LAUNCHER_GAS] = True
         if active_effects:
-            assert gas_ready_at is None, "Select one launcher rejoin scenario per campaign"
-            await stage_active_launcher_effects(StockZoneFixture(host, pause_exit, "host"))
-            attempt[ACTIVE_LAUNCHER_EFFECTS] = True
-            attempt["launcher_effects_started_at"] = time.monotonic()
             # A fresh local fuse must differ from the host's by more than the fade duration.
-            await asyncio.sleep(8.)
+            elapsed = time.monotonic() - attempt["launcher_effects_started_at"]
+            await asyncio.sleep(max(0., 8. - elapsed))
         runtime.write_json(shared / "b-saved-guest-ready.json", attempt)
         await message(shared / "a-saved-guest-joined.json", matches, timeout=52)
         returning = await wait_for(bound, "the restored character's new stock binding", timeout=20)
