@@ -1,7 +1,9 @@
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+from tools.silverfish import native_destructibles, service
 from tools.silverfish.native_destructibles import Playback, RESIDENT_COMMAND, resident_reply, valid_roster
 from tools.silverfish.travel import OBSERVATORY
 
@@ -47,6 +49,68 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         await view.project_resident(client, frame, visit)
         self.assertEqual(command.await_count, 3)
         self.assertEqual(command.await_args.args[-1], level)
+
+    async def test_late_guest_gets_broken_streamed_room_after_host_streams_it_out(self):
+        host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
+                            "build", None, "127.0.0.1", 0, False, None,
+                            native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+        host.roles = lambda: {"host": "host", "guest": "late-scout"}
+        pawn = "Player_FP_C guest"
+        host.native_recipients = lambda: {"late-scout": {"connected": True, "pawn": pawn}}
+        host.game_link_connected = Mock(return_value=True)
+        transport = Mock(spec=service.link.HostLink)
+        room = "/CoopPack/Maps/Warehouse.Warehouse:PersistentLevel"
+        plank = room + ".Plank_C_1"
+        persistent = "Plank_C_1"
+        key = native_destructibles.KEY
+        world = {"state": "hosting", "map": OBSERVATORY, service.NATIVE_RESIDENT_HOST_STATUS: True}
+
+        def observe(roster):
+            host.last_seen = time.monotonic()
+            host.last_game = {**world, **({key: roster} if roster is not None else {})}
+            host.publish_gameplay_change(transport)
+
+        observe([room, plank, persistent])
+        observe([room, persistent])
+        observe([persistent])
+        after_unload = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(after_unload["actors"], [room, persistent])
+
+        observe(None)
+        save = "d" * 32
+        visit = host.control.generation, host.zone_epoch, OBSERVATORY, pawn
+        command = AsyncMock(return_value={"native_destructible_view": {"map": OBSERVATORY, "epoch": host.zone_epoch}})
+        guest = SimpleNamespace(last_game={"save_scope": save}, bridge=SimpleNamespace(command=command),
+                                stock_interaction_scope=lambda: visit)
+        playback = Playback()
+        frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(frame["actors"], [room, persistent])
+        await playback.project_resident(guest, frame, visit)
+        command.assert_awaited_once_with(RESIDENT_COMMAND, OBSERVATORY, *visit[:2], save, pawn,
+                                         f"{room}|{persistent}", timeout=1.5, update_status=False)
+
+        observe([room, plank, persistent])
+        frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(frame["actors"], [room, plank, persistent])
+        await playback.project_resident(guest, frame, visit)
+        self.assertEqual(command.await_args.args[-1], f"{room}|{plank}|{persistent}")
+
+        host.zone_epoch = "f" * 32
+        observe([persistent])
+        frame = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
+        self.assertEqual(frame["actors"], [persistent])
+
+    def test_streamed_history_never_publishes_partial_coverage_to_fit_the_roster(self):
+        census = native_destructibles.HostRoster()
+        epoch = "a" * 32
+        game = {"map": OBSERVATORY}
+        room = "/CoopPack/Maps/Dock.RedDock:PersistentLevel"
+        initial = [room, room + ".Plank_C_1"]
+        stock = [f"Plank_C_{i:03}" for i in range(511)]
+        key = native_destructibles.KEY
+        self.assertEqual(census.observe({**game, key: initial}, epoch), initial)
+        self.assertEqual(census.observe({**game, key: stock}, epoch), stock)
+        self.assertTrue(valid_roster(stock))
 
     def test_bound_resident_receipt_rejects_stale_epoch_and_error(self):
         nonce, session, epoch, save = ("a" * 32, "b" * 32, "c" * 32, "d" * 32)

@@ -507,6 +507,7 @@ class Host:
         self.native_requests = NativeRequestQueue(self.native_request_peers)
         self.native_request_ready = asyncio.Event()
         self.stock_doors = native_stock_door.Interactions()
+        self.destructible_roster = native_destructibles.HostRoster()
         self.gameplay_change_scope = None
         self.gameplay_change_state = None
         self.gameplay_change_avatar_rows = {}
@@ -3009,10 +3010,11 @@ class Host:
                 burning = {path: fixed_rows[path]["burning"] for path in fixed if "burning" in fixed_rows[path]}
                 if burning:
                     frame["burning"] = burning
-            if native_destructibles.KEY in self.last_game:
+            breakables = (self.destructible_roster.observe(self.last_game, self.zone_epoch) if self.resident_native_host
+                          else self.last_game.get(native_destructibles.KEY))
+            if breakables is not None:
                 gameplay[native_destructibles.KEY] = {
-                    "map": self.last_game["map"], "epoch": self.zone_epoch,
-                    "actors": self.last_game[native_destructibles.KEY],
+                    "map": self.last_game["map"], "epoch": self.zone_epoch, "actors": breakables,
                 }
             if (acid_pools := self.last_game.get(native_anomaly_effects.ACID_POOLS)) is not None:
                 gameplay[native_anomaly_effects.ACID_POOLS] = {
@@ -6391,10 +6393,12 @@ class Host:
             self.gameplay_change_world_rosters: dict[str, tuple[str, ...]] = {}
         if (placements := game.get(native_loose_pickup.QUEST_SOURCES)) is not None:
             self.gameplay_change_quest_sources = placements.keys()
-        for key in (native_destructibles.KEY, native_anomaly_effects.ACID_POOLS):
-            # Stock publishes an empty list when the last actor goes away.
-            # Missing observations hold the last roster until a complete sample.
-            if (rows := game.get(key)) is not None:
+        breakables = (self.destructible_roster.observe(game, epoch) if self.resident_native_host
+                      else game.get(native_destructibles.KEY))
+        for key, rows in ((native_destructibles.KEY, breakables),
+                          (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS))):
+            # A missing observation leaves the last roster in place.
+            if rows is not None:
                 self.gameplay_change_world_rosters[key] = tuple(rows)
         # A missing census preserves the last observed set. Only visibility edges
         # need an early snapshot. Motion continues on its normal cadences.

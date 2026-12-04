@@ -34,6 +34,44 @@ def valid_roster(ids):
     return True
 
 
+class HostRoster:
+    """Keep the last observed contents of each streamed level for this visit."""
+
+    def __init__(self):
+        self.scope = None
+        self.observed = None
+        self.rows = None
+
+    def observe(self, game, epoch):
+        scope = game["map"], epoch
+        if self.scope != scope:
+            self.scope = scope
+            self.observed = self.rows = None
+        incoming = game.get(KEY)
+        if incoming == self.observed or not valid_roster(incoming):
+            return self.rows
+        self.observed = list(incoming)
+        rows = list(incoming)
+        if self.rows is not None:
+            # A level marker is an observation even when no intact actors remain.
+            scopes = {actor for actor in incoming if actor.endswith(":PersistentLevel")}
+            unsampled = {}
+            for actor in self.rows:
+                if actor.startswith("/"):
+                    level = actor.partition(":PersistentLevel")[0] + ":PersistentLevel"
+                    if level not in scopes:
+                        unsampled.setdefault(level, []).append(actor)
+            size = sum(len(actor) + 1 for actor in rows)
+            for group in unsampled.values():
+                group_size = sum(len(actor) + 1 for actor in group)
+                if len(rows) + len(group) <= _MAX_ACTORS and size + group_size <= MAX_ROSTER_BYTES + 1:
+                    rows.extend(group)
+                    size += group_size
+            rows.sort()
+        self.rows = rows
+        return rows
+
+
 def resident_reply(raw, fields):
     row = raw.rstrip("\n").split("\t")
     if len(row) != 6 or row[:5] != [RESIDENT_REPLY, "1", fields[0], fields[2], fields[4]]:
