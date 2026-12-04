@@ -519,7 +519,7 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
 
 
-async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settled=False):
+async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settled=False, expired=False):
     from tools.silverfish import native_resident_wipe as wipe
     from tools.silverfish.travel import CROSSROADS, OBSERVATORY
     from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
@@ -548,15 +548,17 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settle
     if returning:
         prior = await message(shared / "b-cold-reserved.json", lambda row: row["session"] == identity["session"], timeout=38)
         assert prior["guest_pid"] != engine.pid and prior["runtime"] != identity["runtime"]
-        assert client.expected_zone == CROSSROADS and client.zone_epoch == prior["visit"]
-        identity = {**identity, "map": CROSSROADS}
         fixture.use_resumed_wipe()
+        assert client.expected_zone == (OBSERVATORY if expired else CROSSROADS)
+        assert (client.zone_epoch != prior["visit"]) == expired
+        actual_visit = client.zone_epoch
+        identity = {**identity, "map": CROSSROADS, "visit": prior["visit"]}
         screen = None
         if settled:
             async with asyncio.timeout(15):
                 while True:
                     before = await _wipe_state(fixture, "local")
-                    if before["downed_gate"] and _wipe_guid_set(before) == {prior["items"][0]}:
+                    if before["downed_gate"] != expired and _wipe_guid_set(before) == {prior["items"][0]}:
                         break
                     await asyncio.sleep(.1)
             assert client.gameplay.get(wipe.FRAME) is None
@@ -564,7 +566,9 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settle
             screen = await _wipe_screen(fixture, enabled=False)
             before = await _wipe_state(fixture, "local")
             assert before["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(before)
-        runtime.write_json(shared / "a-cold-wipe-reopened.json", {**identity, "screen": screen, "wipe": prior["wipe"]})
+        runtime.write_json(shared / "a-cold-wipe-reopened.json", {
+            **identity, "screen": screen, "wipe": prior["wipe"], "joined_visit": actual_visit,
+        })
         hold_departure = False
     else:
         runtime.write_json(shared / "a-guest-joined.json", identity)
@@ -600,7 +604,7 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settle
     runtime.write_json(shared / "a-cold-quit.json", {**identity, "revision": departure["revision"], "pause": pause})
 
 
-async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint, *, settled=False):
+async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint, *, settled=False, expired=False):
     from tools.silverfish import native_resident_wipe as wipe
     from tools.silverfish.local_bridge import LocalCommandNotSubmitted
     from tools.silverfish.travel import CROSSROADS, OBSERVATORY
@@ -639,7 +643,7 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2)
     await _wipe_screen(fixture)
     arm_file = shared / "b-cold-wipe-native-travel-blocked.json"
-    acknowledged = shared / "a-cold-wipe-reopened.json"
+    acknowledged = shared / ("b-cold-expired.json" if expired else "a-cold-wipe-reopened.json")
     original_command = engine.bridge.command
 
     async def hold_travel(command, *args, **kwargs):
@@ -672,29 +676,49 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     relay, lease = worker.relay, member.lease_id
     armed = {**source, "guest_pid": held["pid"], "runtime": held["runtime"], "wipe": draft.identifier,
              "items": guest_items, "old_guest_pawn": pawn, "revision": revision}
+    original_grace = worker.members.grace_seconds
+    if expired:
+        worker.members.grace_seconds = 2.0
     runtime.write_json(shared / "b-cold-armed.json", armed)
     await wait_for(lambda: member.disconnected_at is not None, "the returning guest's lease", timeout=36)
+    worker.members.grace_seconds = original_grace
     assert worker.resident_wipe.draft is draft and worker.zone_epoch == source["visit"]
     runtime.write_json(shared / "b-cold-reserved.json", armed)
-    reopened = await message(shared / "a-cold-wipe-reopened.json", lambda row: _matches(source, row), timeout=55)
-    assert reopened["wipe"] == draft.identifier and reopened["pid"] != armed["guest_pid"]
-    assert draft.members[character].pawn != pawn
+    if expired:
+        await wait_for(lambda: worker.members.get(member.guest_id) is None, "the expired Unreal connection")
+        assert character not in worker.roles().values()
+        runtime.write_json(acknowledged, armed)
+    else:
+        reopened = await message(shared / "a-cold-wipe-reopened.json", lambda row: _matches(source, row), timeout=55)
+        assert draft.members[character].pawn != pawn
     assert draft.choices[character][1] == ((guest_items[0],) if settled else ())
 
     await wait_for(lambda: worker.resident_wipe.draft is None and worker.zone_epoch == travel.epoch,
-                   "both players fully recovered on the Observatory map", timeout=48)
-    new_pawn = await wait_for(bound, "the guest's Observatory pawn")
-    assert worker.relay is relay and worker.members.get(member.guest_id).lease_id == lease
+                   "the party fully recovered on the Observatory map", timeout=48)
+    assert worker.relay is relay
     assert worker.last_game["map"] == OBSERVATORY and worker.last_game["state"] == "hosting"
     receipt, = [row for row in worker_events(worker.control)
                 if row.get("event") == "native_resident_wipe_recovered" and row.get("wipe_id") == draft.identifier]
     assert receipt["travelled"] and receipt["confirmed"] == 2
     fixture.reset_wipe_token()
-    local, guest = await _wipe_state(fixture, "local"), await _wipe_state(fixture, new_pawn)
-    assert all(row["health"] == row["maximum"] and not row["downed_gate"] for row in (local, guest))
+    local = await _wipe_state(fixture, "local")
+    assert local["health"] == local["maximum"] and not local["downed_gate"]
     destination_checkpoint = checkpoint(engine)
     assert destination_checkpoint["revision"] == travel.source_revision + 1 == revision + 2
     assert destination_checkpoint["world"]["map"] == OBSERVATORY
+    if expired:
+        assert worker.roles() == {"host": "host"} and worker.last_game["remote_clients"] == 0
+        assert character_state(destination_checkpoint, character)["native_guest_save"] == saved
+        runtime.write_json(shared / "b-cold-travel-complete.json", {
+            **armed, "without_guest": True, "revision": destination_checkpoint["revision"],
+        })
+        reopened = await message(shared / "a-cold-wipe-reopened.json", lambda row: _matches(source, row), timeout=45)
+    assert reopened["wipe"] == draft.identifier and reopened["pid"] != armed["guest_pid"]
+    assert reopened["joined_visit"] == (travel.epoch if expired else source["visit"])
+    new_pawn = await wait_for(bound, "the guest's Observatory pawn")
+    assert (worker.members.get(member.guest_id).lease_id != lease) == expired
+    guest = await _wipe_state(fixture, new_pawn)
+    assert guest["health"] == guest["maximum"] and not guest["downed_gate"]
     if settled:
         assert _wipe_guid_set(guest) == {guest_items[0]} and _wipe_guid_set(local) == {host_items[0]}
         assert travel.generations[character] == saved
@@ -711,6 +735,7 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
         "new_guest_pid": reopened["pid"], "new_guest_pawn": new_pawn, "same_wipe_recovered": True,
         "recovered_cross_map": True, "departure_confirmed_after_rejoin": not settled,
         "recovered_source_checkpoint": settled, "preserved_bone_piles": settled,
+        "expired_guest_restored_after_travel": expired,
     })
     await message(shared / "a-cold-quit.json", lambda row: _matches(source, row), timeout=28)
 

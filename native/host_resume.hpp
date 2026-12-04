@@ -76,7 +76,7 @@ namespace silverfish::native_host_resume
     // The wipe owner has verified its downed roster and settled stock recovery inventory.
     native_save_scope::TitleResult change_ordinary_recovery(RC::Unreal::UWorld* world, std::string_view id,
         std::string_view wipe_id, const native_stock_rest::RecoveryRoute& route, std::string_view host_generation,
-        std::span<const native_host_guest_save::TravelSave> guests);
+        std::span<const native_host_guest_save::TravelSave> guests, std::span<const std::string_view> absent);
     native_save_scope::TitleResult adopt_creator_host(RC::Unreal::UWorld* world,
         const native_stock_creator::Observation& observed);
     bool accept_ordinary_load(RC::Unreal::UWorld* source, std::wstring_view map, bool listen, bool remote);

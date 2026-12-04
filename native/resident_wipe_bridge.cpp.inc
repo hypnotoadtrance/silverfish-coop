@@ -416,8 +416,9 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         namespace save = silverfish::native_save_scope;
         namespace guests = silverfish::native_host_guest_save;
         const auto refusal = [](std::string_view error) { return save::TitleResult{false, false, error}; };
-        constexpr std::size_t first_guest = 7;
+        constexpr std::size_t first_guest = 8;
         std::array<guests::TravelSave, 4> saves;
+        std::array<std::string_view, saves.size()> absent_guests;
         if (!resident_party_enabled() || !resident_wipe || !world || fields.count < first_guest ||
             fields.count > first_guest + 2 * saves.size() || (fields.count - first_guest) % 2)
             return refusal("native_wipe_travel_unavailable");
@@ -427,8 +428,28 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             wipe.route->destination != value[4] || wipe.identifier != value[5] ||
             wipe.departure_vitals.size() != (fields.count - first_guest) / 2 + 1 || !stock_generation(value[6]))
             return refusal("native_wipe_travel_source_changed");
+        std::size_t absent_count = 0;
+        if (auto owners = value[7]; owners != "-")
+        {
+            while (true)
+            {
+                const auto separator = owners.find(',');
+                const auto owner = owners.substr(0, separator);
+                if (owner.size() != 36 || absent_count == absent_guests.size() ||
+                    std::ranges::find(std::span{absent_guests}.first(absent_count), owner) !=
+                        std::span{absent_guests}.first(absent_count).end() ||
+                    std::ranges::find(wipe.departure_vitals, owner, &std::pair<std::string, double>::first) ==
+                        wipe.departure_vitals.end())
+                    return refusal("native_wipe_travel_source_changed");
+                absent_guests[absent_count++] = owner;
+                if (separator == owners.npos) break;
+                owners.remove_prefix(separator + 1);
+            }
+        }
+        const auto absent = std::span{absent_guests}.first(absent_count);
         const auto visit = unsigned_field(wipe.visit);
         if (!visit || !*visit || std::ranges::any_of(wipe.seats, [&](const ResidentWipeSeat& seat) {
+            if (std::ranges::find(absent, seat.owner) != absent.end()) return false;
             auto* pawn = static_cast<RC::Unreal::AActor*>(seat.pawn.Get());
             if (!pawn) return true;
             const auto target = resident_party_host_target(world, wipe.map, wipe.scope, wipe.visit,
@@ -445,6 +466,8 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         {
             const auto field = first_guest + 2 * index;
             if (value[field] == "host" || !stock_generation(value[field + 1]) ||
+                std::ranges::find(std::span{saves}.first(index), value[field], &guests::TravelSave::character) !=
+                    std::span{saves}.first(index).end() ||
                 std::ranges::find(wipe.departure_vitals, value[field],
                     &std::pair<std::string, double>::first) == wipe.departure_vitals.end())
                 return refusal("native_wipe_travel_source_changed");
@@ -452,7 +475,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         }
         if (!wipe_chooser::clear_chooser(world)) return refusal("native_wipe_chooser_close_unverified");
         return host::change_ordinary_recovery(world, wipe.scope, wipe.identifier, *wipe.route,
-            value[6], std::span{saves}.first(count));
+            value[6], std::span{saves}.first(count), absent);
     }
 
     WipeReply arrive_resident_wipe(const party_view::Target& target, std::string_view identifier, std::string_view owner,

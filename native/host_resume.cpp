@@ -415,13 +415,14 @@ namespace
     }
 
     bool ordinary_travel_checkpoint(const session::HostRoster& roster, std::string_view generation,
-        std::span<const guests::TravelSave> members, bool allow_rebound = false)
+        std::span<const guests::TravelSave> members, bool allow_rebound = false,
+        std::span<const std::string_view> absent = {})
     {
         const auto& checkpoint = ordinary->checkpoint;
         return checkpoint && checkpoint->world.Get() == roster.world && checkpoint->pawn.Get() == roster.pawn &&
             checkpoint->driver.Get() == roster.driver &&
             checkpoint->receipt.map == ordinary->map && checkpoint->receipt.slot == generation &&
-            guests::travel_checkpoint_matches(roster, ordinary->save.Get(), ordinary->id, members, allow_rebound);
+            guests::travel_checkpoint_matches(roster, ordinary->save.Get(), ordinary->id, members, allow_rebound, absent);
     }
 
     save::TitleResult start_ordinary_travel(const session::HostRoster& roster, std::string_view destination,
@@ -924,7 +925,8 @@ save::TitleResult resume::change_ordinary_matrix(U::UWorld* world, std::string_v
 }
 
 save::TitleResult resume::change_ordinary_recovery(U::UWorld* world, std::string_view id, std::string_view wipe_id,
-    const rest::RecoveryRoute& route, std::string_view host_generation, std::span<const guests::TravelSave> members)
+    const rest::RecoveryRoute& route, std::string_view host_generation, std::span<const guests::TravelSave> members,
+    std::span<const std::string_view> absent)
 {
     if (!ordinary_travel_scope(world, id, route.source) || wipe_id.size() != 32 ||
         wipe_id.find_first_not_of('0') == wipe_id.npos || !std::ranges::all_of(wipe_id, [](char c) {
@@ -934,7 +936,7 @@ save::TitleResult resume::change_ordinary_recovery(U::UWorld* world, std::string
         return refused("wipe_recovery_route_unavailable");
 
     auto seat = observe_ordinary_host(world, route.source);
-    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members, true))
+    if (!seat || !ordinary_travel_checkpoint(seat->roster, host_generation, members, true, absent))
         return refused("wipe_recovery_checkpoint_changed");
     OrdinaryObservation departure{session::Phase::hosting, ordinary->id, ordinary->generation, route.source, ordinary->port};
     departure.connection = std::move(seat->connection);

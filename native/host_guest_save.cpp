@@ -404,10 +404,11 @@ U::UObject* guest::find_live(const session::HostRoster& roster, U::UObject* stoc
 }
 
 bool guest::travel_checkpoint_matches(const session::HostRoster& roster, U::UObject* stock,
-    std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound)
+    std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound,
+    std::span<const std::string_view> absent)
 {
     auto* instance = exact_host(roster, stock, scope);
-    if (!instance || guests.size() != roster.guests.size()) return false;
+    if (!instance || guests.size() != roster.guests.size() + absent.size()) return false;
     if (!campaign) return guests.empty();
     if (!exact_campaign(instance, stock, scope) || guests.size() != campaign->guests.size()) return false;
     // Wipe recovery separately checks each replacement against its settled
@@ -415,7 +416,10 @@ bool guest::travel_checkpoint_matches(const session::HostRoster& roster, U::UObj
     return std::ranges::all_of(campaign->guests, [&](const Entry& owner) {
         const auto record = std::ranges::find(guests, owner.character, &TravelSave::character);
         const auto& frame = owner.frame;
-        return record != guests.end() && binding_live(owner, roster) && frame && frame->captured &&
+        const bool expected_absent = std::ranges::find(absent, owner.character) != absent.end();
+        const bool owned = expected_absent ? !owner.bound && owner.retained && owner.world.Get() == roster.world
+                                           : binding_live(owner, roster);
+        return record != guests.end() && owned && owner.detached.Get() && frame && frame->captured &&
             frame->map == roster.map && (frame->pawn == owner.pawn_name || (allow_rebound && owner.rebound)) &&
             frame->slot == record->generation;
     });

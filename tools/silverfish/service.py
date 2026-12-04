@@ -981,7 +981,8 @@ class Host:
     async def checkpoint_native(self, bridge: Bridge, proposed_party: dict | None = None, *,
                                 unleased_states: dict | None = None,
                                 require_guest_frames: frozenset[str] = frozenset(),
-                                dig_token: str | None = None, typed_inventory: bool = False) -> int:
+                                dig_token: str | None = None, typed_inventory: bool = False,
+                                retain_guest_saves: frozenset[str] = frozenset()) -> int:
         # The live claim may already have copied the items while its ledger receipt is pending.
         if self.resident_bags.pending:
             raise party.RuleError(native_resident_bags.PENDING)
@@ -1085,7 +1086,7 @@ class Host:
         if pending_guests:
             arguments = []
             holds = getattr(self, "smg_holds", None)
-            for character in sorted(pending_guests):
+            for character in sorted(pending_guests - retain_guest_saves):
                 if holds is not None and (character in holds.strokes or holds.lock.locked()):
                     continue
                 self.pending_guest_saves.pop(character)
@@ -1560,7 +1561,7 @@ class Host:
             recheck_party = True
         if wipe_travel and (not resident_travel or wipe_travel is not self.resident_wipe.travel
                             or not self.resident_wipe.draft or destination != wipe_travel.route.destination
-                            or wipe_travel.vitals.keys() != set(roles.values()) or not recheck_party):
+                            or not set(roles.values()) <= wipe_travel.vitals.keys() or not recheck_party):
             return {"ok": False, "error": "native_wipe_travel_unavailable"}
         if resident_travel and not (wipe_travel or scripted or resident_dream or resident_matrix) and (authored_plan is None
                                                    or exit_crossing is None or not recheck_party):
@@ -1589,7 +1590,9 @@ class Host:
                     return {"ok": False, "error": "wipe_recovery_checkpoint_changed"}
             else:
                 source_party = self.resident_wipe.checkpoint_party(self, wipe_travel)
-                source_revision = await self.checkpoint_native(bridge, source_party, require_guest_frames=required)
+                required = frozenset(wipe_travel.vitals) - {"host"}
+                source_revision = await self.checkpoint_native(bridge, source_party, require_guest_frames=required,
+                                                               retain_guest_saves=required)
                 wipe_travel.source_revision = source_revision
         elif self.world_flush_supported and not source_flushed:
             await self.flush_native_world(bridge)
@@ -1653,7 +1656,9 @@ class Host:
             if not departure_proof or not self.native_profile:
                 return {"ok": False, "error": "native_roster_unavailable"}
             try:
-                host_slot, committed_guests = self.committed_travel_departure(source_revision, current, characters)
+                checkpoint_owners = (tuple(owner for owner in wipe_travel.vitals if owner != "host")
+                                     if wipe_travel else characters)
+                host_slot, committed_guests = self.committed_travel_departure(source_revision, current, checkpoint_owners)
             except RuntimeError:
                 if not wipe_travel:
                     raise
@@ -1662,6 +1667,8 @@ class Host:
             source_guest_pawns = dict(zip(characters, exact_guests[3::4], strict=True))
             if wipe_travel:
                 wipe_travel.generations = committed_guests
+                source_guest_pawns = {owner: binding.pawn for owner, binding in self.resident_wipe.draft.members.items()
+                                      if owner != "host"}
 
         def defer_departure(reason: str) -> dict:
             if scripted or resident_dream or resident_matrix:
@@ -1703,7 +1710,9 @@ class Host:
             if resident_travel:
                 if wipe_travel:
                     command = native_resident_wipe.TRAVEL
-                    departure_args = [self.native_profile.id, current, destination, self.resident_wipe.draft.identifier, host_slot]
+                    absent = ",".join(sorted(committed_guests.keys() - set(characters))) or "-"
+                    departure_args = [self.native_profile.id, current, destination, self.resident_wipe.draft.identifier,
+                                      host_slot, absent]
                 elif scripted:
                     command = resident_transport.TRAVEL
                     departure_args = scripted.arguments(self.native_profile.id, host_slot)
@@ -1869,8 +1878,10 @@ class Host:
                 self.party = candidate
             if resident_travel:
                 stage = "guest_rejoin"
+                return_generations = ({character: committed_guests[character] for character in characters}
+                                      if wipe_travel else committed_guests)
                 await self.reopen_travel_roster(
-                    bridge, transport, roles, guests, observed, source_driver, committed=committed_guests,
+                    bridge, transport, roles, guests, observed, source_driver, committed=return_generations,
                 )
                 self.zone_epoch = wipe_travel.epoch if wipe_travel else uuid.uuid4().hex
                 self.zone_fade_from = current if resident_guest_loading else None

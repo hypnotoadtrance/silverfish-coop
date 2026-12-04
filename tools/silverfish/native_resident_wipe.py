@@ -599,6 +599,10 @@ class HostWipe:
             else:
                 for owner in expired:
                     self._forget_wipe_member(game_wipe, owner)
+        settled = bool(self.travel and self.travel.vitals)
+        if settled:
+            active = set(host.roles().values())
+            game_wipe["roster"] = [owner for owner in game_wipe["roster"] if owner in active]
         members = {}
         for owner in game_wipe["roster"]:
             injury, pawn = owners.get(owner), pawns.get(owner)
@@ -630,7 +634,10 @@ class HostWipe:
                 self.travel = WipeTravel(inspected)
             self.draft = Draft(identifier, visit, host.zone_epoch, members, rules)
         draft = self.draft
-        if (draft.identifier, draft.epoch, draft.members) != (identifier, host.zone_epoch, members):
+        expected = draft.members
+        if settled:
+            expected = {owner: binding for owner, binding in expected.items() if owner in active}
+        if (draft.identifier, draft.epoch, expected) != (identifier, host.zone_epoch, members):
             return
         for owner, binding in members.items():
             if owner not in draft.manifests:
@@ -705,7 +712,9 @@ class HostWipe:
     async def _depart(self, host, bridge, transport, draft, host_pawn):
         travel = self.travel
         roles = host.roles()
-        if set(roles.values()) != set(draft.members):
+        actors = set(roles.values())
+        allowed = set(draft.members)
+        if not actors <= allowed or (not travel.vitals and actors != allowed):
             raise party.RuleError("native_wipe_travel_roster_changed")
         if host.travel_refusal(travel.route.destination, roles, respawning=True):
             raise party.RuleError("native_wipe_travel_unavailable")

@@ -689,6 +689,18 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_count, 5)
         self.assertEqual(host.switch_zone.await_count, 2)
 
+        host.roles.return_value = {"host": "host"}
+        host.recipients.clear()
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        host.switch_zone.assert_awaited_with(bridge, transport, DESTINATION, None, {"host": "host"},
+                                            recheck_party=True, wipe_travel=settled)
+        self.assertEqual(bridge.command.await_count, 5)
+        self.assertEqual(host.party["wipe"]["roster"], ["host"])
+        self.assertEqual(draft.members[NEAR], wipe.Binding(replacement, "4"))
+        self.assertIs(settled.generations, generations)
+        self.assertIn(NEAR, worker.checkpoint_party(host, settled)["players"])
+
     async def test_cross_map_expiry_before_source_settlement_retires_only_the_missing_guest(self):
         host = PartyHost()
         host.recipients.clear()

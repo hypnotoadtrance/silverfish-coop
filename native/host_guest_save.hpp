@@ -51,7 +51,8 @@ namespace silverfish::native_host_guest_save
     RC::Unreal::UObject* find_live(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock,
         std::string_view scope, std::string_view character, std::string_view pawn);
     bool travel_checkpoint_matches(const session_observation::HostRoster& roster, RC::Unreal::UObject* stock,
-        std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound = false);
+        std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound = false,
+        std::span<const std::string_view> absent = {});
     bool retire_travel_source(const session_observation::HostRoster& destination, RC::Unreal::UObject* stock,
         std::string_view scope, std::string_view source);
     struct LiveGuest

@@ -401,6 +401,8 @@ async def observe_host(work, engine, host, pause_exit):
         selection = {}
         if options.get("cold_wipe_travel_settled") is True:
             selection["settled"] = True
+        if options.get("cold_wipe_travel_expired") is True:
+            selection["expired"] = True
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True
         if options.get("cold_wipe_settled") is True:
@@ -509,7 +511,8 @@ async def observe_guest(client, pause_exit):
     frame = await wait_for(lambda: client.last_game if client.last_game.get("state") == "connected" else None,
                            "the authenticated native guest world", timeout=30)
     options = runtime.read_json(shared / SETTINGS)
-    resumed_cross_map = options.get("cold_wipe_travel") is True and (shared / "b-cold-armed.json").is_file()
+    resumed_cross_map = (options.get("cold_wipe_travel") is True and not options.get("cold_wipe_travel_expired")
+                         and (shared / "b-cold-armed.json").is_file())
     sequence = role_frame(frame, "guest", client.bridge, area=CROSSROADS if resumed_cross_map else OBSERVATORY)
     assert (frame["state"], frame["mode"], frame["server_connection"]) == ("connected", "client", True), frame
     character = client.invite["character_id"]
@@ -554,6 +557,8 @@ async def observe_guest(client, pause_exit):
         selection = {}
         if options.get("cold_wipe_travel_settled") is True:
             selection["settled"] = True
+        if options.get("cold_wipe_travel_expired") is True:
+            selection["expired"] = True
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True
         if options.get("cold_wipe_settled") is True:
