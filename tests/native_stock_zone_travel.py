@@ -4173,7 +4173,8 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert partial.get("partial") is True and partial["rows"].get(stock) == frame["rows"][stock], partial
     assert MOUNTED_JOURNAL_QUEST not in partial["rows"], partial
     assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
-    assert await fixture.action(74, "mounted-mount") == b"stock-mounted-journal-mounted"
+    mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
+    assert await fixture.action(74, mount) == b"stock-mounted-journal-mounted"
     step, final = seeded["steps"]
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
@@ -4328,10 +4329,12 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
 
 async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_unchanged, stock_balances, guest_backpack,
                                      seed_guest_stack):
-    seed = (await fixture.action(72, "mounted-seed")).decode("ascii").split("\t")
+    settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
+    voucher = settings.get("mounted_voucher_turnin") is True
+    seed = (await fixture.action(72, "mounted-seed-deposit" if voucher else "mounted-seed")).decode("ascii").split("\t")
     assert len(seed) == 3 and seed[0] == "stock-mounted-journal-seeded", seed
     match = lambda row: quick_slot_match(identity, row)
-    runtime.write_json(shared / "b-mounted-journal-seeded.json", {**identity, "steps": list(map(int, seed[1:]))})
+    runtime.write_json(shared / "b-mounted-journal-seeded.json", {**identity, "steps": list(map(int, seed[1:])), "deposit": voucher})
     await message(shared / "a-mounted-journal-projected.json", match, timeout=22)
     assert await fixture.action(72, "mounted-retire") == b"stock-mounted-journal-absent"
     runtime.write_json(shared / "b-mounted-journal-retired.json", identity)
@@ -4341,8 +4344,6 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     try:
         await message(shared / "a-mounted-board-proof.json", match, timeout=34)
         host_xp, guest_xp, shared_cash = await stock_balances()
-        settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
-        voucher = settings.get("mounted_voucher_turnin") is True
         debt = None
         if voucher:
             tag, value = (await fixture.action(72, "voucher-debt")).decode("ascii").split("\t")
