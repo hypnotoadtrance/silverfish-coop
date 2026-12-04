@@ -123,6 +123,59 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         bridge.snapshot.return_value = frame
         await host.observe(bridge, relay)
 
+    async def test_game_link_loss_cancels_an_offered_departure_during_reconnect_grace(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
+                         False, None, max_guests=3, native_backend="cpp", native_events=True, native_guest=True,
+                         verify_native_roster=True, persist_native_guest=True, native_profile=object())
+        game, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+        self.addCleanup(game.close)
+        identity = link.make_server_identity()
+        relay = await link.start_host("127.0.0.1", 0, *game.get_extra_info("sockname"), identity,
+                                     host.admit, host.disconnected, max_game_guests=3)
+        self.addAsyncCleanup(relay.close)
+        guest = await link.start_client()
+        self.addAsyncCleanup(guest.close)
+        request = dict(store.issue_invitation("Guest", "Scout"), protocol_version=service.PROTOCOL,
+                       game_build="recovery-test", runtime_id=guest.runtime_id)
+        peer = request["guest_id"]
+        bridge = Mock()
+        await self.observe_frame(host, bridge, relay, snapshot(1))
+        self.assertTrue((await guest.connect(*relay.address, identity.certificate_pem, request))["accepted"])
+
+        async def attach(_bridge, member, observation):
+            host.members.mark_ready(member.guest_id, observation.binding)
+            party.add_player(host.party, member.character_id)
+
+        host._attach_member = attach
+        await self.observe_frame(host, bridge, relay, snapshot(2, connection(1)))
+        original_roles = host.roles()
+        self.assertIn(request["character_id"], original_roles.values())
+        original_revision = store.revision
+
+        with patch.object(service, "_DEPARTURE_SETTLE_SECONDS", 15):
+            departure = asyncio.create_task(host.settle_checkpoint_reports(bridge, relay, original_roles))
+            try:
+                await asyncio.sleep(0)
+                self.assertIsNotNone(host.departure_reports)
+                self.assertFalse(departure.done())
+                await guest.disconnect()
+                self.assertFalse(await asyncio.wait_for(departure, 2))
+            finally:
+                if not departure.done():
+                    departure.cancel()
+                    await asyncio.gather(departure, return_exceptions=True)
+
+        self.assertFalse(relay.connected(peer))
+        self.assertIsNotNone(host.members.get(peer).disconnected_at)
+        self.assertEqual(host.roles(), original_roles)
+        self.assertEqual(store.revision, original_revision)
+        self.assertFalse(host.stopping or host.transitioning)
+        host.control.event.assert_any_call("native_departure_reports_checked", epoch=host.zone_epoch,
+                                           kind="exit", awaiting=1, interrupted=True)
+
     async def test_guest_packets_expire_live_link_and_new_connection_recovers(self):
         with patch.object(link, "PEER_IDLE_TIMEOUT", 1.0):
             game, _ = await asyncio.get_running_loop().create_datagram_endpoint(

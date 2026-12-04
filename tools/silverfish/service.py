@@ -370,9 +370,18 @@ class NativeRequestQueue:
         return len(self._pending)
 
 
+@dataclass
+class DepartureReports:
+    epoch: str
+    nonce: str
+    participants: frozenset[str]
+    pending: set[str]
+    interrupted: bool = False
+
+
 class Host:
     map_preflight: native_map_preflight.Preflight | None = None
-    departure_reports: tuple[str, str, set[str]] | None = None
+    departure_reports: DepartureReports | None = None
 
     def __init__(self, store: CampaignStore, control: Control, game_build: str, identity,
                  bind: str, port: int, fixtures: bool, death_rules: dict | None, *,
@@ -708,6 +717,7 @@ class Host:
             return
         if self.guest["disconnected"] is not None:
             return
+        self.interrupt_departure_reports(self.guest["character_id"])
         if self.consume_guest_leave(guest_id):
             self.store.disconnect(self.guest["lease_id"], grace_seconds=0)
             self.guest["disconnected"] = time.monotonic() - DEFAULT_RECONNECT_GRACE
@@ -1970,24 +1980,33 @@ class Host:
                                reason=placement.split(":", 1)[1])
         return snapshot
 
+    def interrupt_departure_reports(self, character: str) -> None:
+        departure = self.departure_reports
+        if departure and character in departure.participants:
+            # Reconnect grace preserves the character's role. It cannot preserve an
+            # in-flight departure offer that belonged to the lost connection.
+            departure.interrupted = True
+            self.native_request_ready.set()
+
     async def settle_checkpoint_reports(self, bridge: Bridge, transport, roles: dict[str, str], *,
                                         kind: str = "exit") -> bool:
-        pending = set(roles.values()) - {"host"}
-        if not pending or not isinstance(transport, link.HostLink):
+        participants = frozenset(roles.values()) - {"host"}
+        if not participants or not isinstance(transport, link.HostLink):
             return True
         source = self.native_request_visit()
         epoch = source[0]
         if not party.REQUEST_ID.fullmatch(epoch):
             return False
-        nonce = uuid.uuid4().hex
-        self.departure_reports = epoch, nonce, pending
+        departure = DepartureReports(epoch, uuid.uuid4().hex, participants, set(participants))
+        self.departure_reports = departure
         deadline = time.monotonic() + _DEPARTURE_SETTLE_SECONDS
         try:
             transport.send_gameplay_change(epoch)
-            while not self.stopping and not self.native_checkpoint_unsafe and self.native_request_visit() == source:
+            while (not departure.interrupted and not self.stopping and not self.native_checkpoint_unsafe
+                   and self.native_request_visit() == source):
                 queued = not self.native_requests.empty()
                 remaining = deadline - time.monotonic()
-                if not queued and (not pending or remaining <= 0):
+                if not queued and (not departure.pending or remaining <= 0):
                     return self.roles() == roles
                 if remaining <= 0:
                     return False
@@ -2003,7 +2022,8 @@ class Host:
         finally:
             self.departure_reports = None
             with contextlib.suppress(OSError):
-                self.control.event("native_departure_reports_checked", epoch=epoch, kind=kind, awaiting=len(pending))
+                self.control.event("native_departure_reports_checked", epoch=epoch, kind=kind,
+                                   awaiting=len(departure.pending), interrupted=departure.interrupted)
 
     async def qualify_discovered_destination(self, bridge: Bridge, destination: str, roles: dict[str, str]) -> dict | None:
         source = self.native_request_visit()
@@ -3018,10 +3038,9 @@ class Host:
         reply["gameplay"] = gameplay
         if self.map_preflight and (challenge := self.map_preflight.offer(character)):
             reply[native_map_preflight.CHALLENGE] = challenge
-        if self.departure_reports:
-            epoch, nonce, pending = self.departure_reports
-            if epoch == self.zone_epoch and character in pending:
-                reply[_DEPARTURE_OFFER] = nonce
+        departure = self.departure_reports
+        if departure and not departure.interrupted and departure.epoch == self.zone_epoch and character in departure.pending:
+            reply[_DEPARTURE_OFFER] = departure.nonce
         return reply
 
     def scoped_guest_sprints(self, reports, members, leases):
@@ -3138,12 +3157,11 @@ class Host:
             gameplay_snapshot.PLACEMENT_UPDATES, gameplay_snapshot.DROP_UPDATES, gameplay_snapshot.FIELD_UPDATES,
             native_map_preflight.VOTE, _DEPARTURE_READY,
         }:
-            if _DEPARTURE_READY in request and (departure := getattr(self, "departure_reports", None)):
-                epoch, nonce, pending = departure
-                if (epoch == self.zone_epoch == request.get("zone_epoch")
-                        and request.get(_DEPARTURE_READY) == nonce and character in pending):
-                    pending.remove(character)
-                    self.native_request_ready.set()
+            departure = self.departure_reports
+            if (departure and not departure.interrupted and departure.epoch == self.zone_epoch == request.get("zone_epoch")
+                    and request.get(_DEPARTURE_READY) == departure.nonce and character in departure.pending):
+                departure.pending.remove(character)
+                self.native_request_ready.set()
             if self.map_preflight:
                 self.map_preflight.receive(character, request.get("zone_epoch"), request.get(native_map_preflight.VOTE))
             look_ack = None

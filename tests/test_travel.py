@@ -421,7 +421,8 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         departure = asyncio.create_task(host.settle_checkpoint_reports(bridge, transport, host.roles()))
         self.addAsyncCleanup(self.cancel_departure, departure)
         await asyncio.wait_for(offered.wait(), .5)
-        epoch, nonce, pending = host.departure_reports
+        report = host.departure_reports
+        epoch, nonce, pending = report.epoch, report.nonce, report.pending
         self.assertFalse(host.transitioning or departure.done())
         ready = {"action": "snapshot", "zone_epoch": epoch, "native_departure_ready": nonce}
         self.assertEqual(host.guest_request("unknown", ready), {"ok": False, "error": "guest_not_active"})
@@ -436,7 +437,8 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         host.guest_request("peer", ready)
         self.assertTrue(await asyncio.wait_for(departure, .5))
         self.assertIsNone(host.departure_reports)
-        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=epoch, kind="exit", awaiting=0)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=epoch, kind="exit",
+                                                   awaiting=0, interrupted=False)
 
     async def test_departure_times_out_with_the_source_intact(self):
         host, bridge, _, _, _, _ = self.resident_crossing()
@@ -448,7 +450,53 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await host.settle_checkpoint_reports(bridge, transport, host.roles()))
         self.assertFalse(host.transitioning)
         self.assertIsNone(host.departure_reports)
-        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch, kind="exit", awaiting=1)
+        host.control.event.assert_called_once_with("native_departure_reports_checked", epoch=host.zone_epoch,
+                                                   kind="exit", awaiting=1, interrupted=False)
+
+    async def test_stock_exit_requires_new_readiness_after_a_guest_reconnects(self):
+        host, bridge, route, _, guest_frame, _ = self.resident_crossing()
+        character = guest_frame["character_id"]
+        del host.roles
+        host.native_checkpoint_unsafe = False
+        host.native_request_ready = asyncio.Event()
+        host.native_requests = asyncio.Queue()
+        host.guest_pawn = "Player_FP_C guest-pawn"
+        host.guest = {"guest_id": "peer", "character_id": character, "lease_id": "lease",
+                      "entered": True, "disconnected": None}
+        host.consume_guest_leave = Mock(return_value=False)
+        host.snapshot_for_guest = Mock(return_value={"ok": True})
+        host.switch_zone = AsyncMock(return_value={"ok": True})
+        transport = HostLink(("127.0.0.1", 17000), Mock(), None)
+        offered = asyncio.Event()
+        transport.send_gameplay_change = Mock(side_effect=lambda _: offered.set())
+        original_roles = host.roles()
+
+        async def start_exit():
+            offered.clear()
+            departure = asyncio.create_task(host.travel_authored(bridge, transport, route, exit_crossing=17))
+            self.addAsyncCleanup(self.cancel_departure, departure)
+            await asyncio.wait_for(offered.wait(), .5)
+            report = host.departure_reports
+            return departure, {"action": "snapshot", "zone_epoch": report.epoch, "native_departure_ready": report.nonce}
+
+        interrupted, old_ready = await start_exit()
+        host.disconnected("peer")
+        self.assertEqual(host.roles(), original_roles)
+        host.guest["disconnected"] = None
+        host.guest_request("peer", old_ready)
+        self.assertEqual(await asyncio.wait_for(interrupted, .5),
+                         {"ok": False, "error": "native_departure_reports_pending"})
+        host.switch_zone.assert_not_awaited()
+        self.assertFalse(host.transitioning or host.stopping)
+        self.assertIsNone(host.departure_reports)
+
+        retry, new_ready = await start_exit()
+        host.guest_request("peer", old_ready)
+        self.assertNotEqual(new_ready["native_departure_ready"], old_ready["native_departure_ready"])
+        self.assertEqual(host.departure_reports.pending, {character})
+        host.guest_request("peer", new_ready)
+        self.assertEqual(await asyncio.wait_for(retry, .5), {"ok": True})
+        host.switch_zone.assert_awaited_once()
 
     @staticmethod
     async def cancel_departure(task):

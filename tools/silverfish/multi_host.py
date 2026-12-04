@@ -103,6 +103,8 @@ class MultiHost(Host):
             return
         intentional = self.consume_guest_leave(guest_id)
         member = self.members.disconnect(guest_id, intentional=intentional)
+        if member:
+            self.interrupt_departure_reports(member.character_id)
         if member and not intentional:
             if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and member.binding:
                 self.queue_resident_guest_departure(member.character_id, member.binding.pawn)
