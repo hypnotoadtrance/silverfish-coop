@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_stock_door as doors, native_stock_switch as switches, runtime, service
+from tools.silverfish import gameplay_snapshot, native_stock_door as doors, native_stock_switch as switches, runtime, service
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 
 
@@ -170,6 +170,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             last_game=game, stock_interaction_scope=lambda: ("session", "visit", frame["map"], "pawn"),
             next_resident_door_projection=0, next_resident_switch_projection=0, next_projection=0,
             project_resident_stock_doors=AsyncMock(),
+            gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
             bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),
             needs_travel=False, server_transitioning=False, viewer_role="guest", gameplay_seen=float("-inf"),
