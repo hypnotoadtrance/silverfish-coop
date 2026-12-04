@@ -7892,10 +7892,6 @@ class Client:
                     await native_stock_switch.apply_interaction(self, reply.get(native_stock_switch.KEY), target.split("@", 1)[1])
                 except (OSError, RuntimeError, TimeoutError) as error:
                     self.control.event("native_stock_switch_projection_deferred", reason=str(error))
-        if (action == "native-quest-turnin" and area == native_resident_scientist.SCIENTIST_SHOP
-                and (self.host_session, self.zone_epoch) == (session, epoch)
-                and (award := reply.pop(native_resident_scientist.AWARD_KEY, None))):
-            self.resident_scientist.record(self.stock_interaction_scope(), reply.get("objective_owner"), award)
         cue = reply.pop(native_pickup_audio.KEY, None)
         if action == native_authored_pickup.ACTION and (
                 authored_visit is None or self.stock_interaction_scope() != authored_visit):

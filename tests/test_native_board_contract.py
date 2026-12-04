@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_board_contract as board, native_broker, native_computer_board, native_quest, native_rewards, party, runtime
+from tools.silverfish import native_mosby_tape, native_prototype_drill
 from tools.silverfish.local_bridge import (
     LocalBridge, LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable,
 )
@@ -204,6 +205,46 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempted, ("receive", reward_guid, bandage, "1", "0", "(Reward=1)"))
         self.assertEqual(retry, attempted)
         client.guest_ui.queue_stock_inventory.assert_called_once_with(client)
+
+    async def test_scientist_board_uses_the_same_loss_recovery_for_both_stock_rewards(self):
+        source = native_mosby_tape.BOARD
+        cases = ((native_mosby_tape.MOSBY_QUEST, native_mosby_tape.READINGS_CLASS, native_mosby_tape.ARMOR_CLASS, 7500),
+                 (native_prototype_drill.QUEST_ID, "/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C",
+                  native_prototype_drill.ARMOR_CLASS, 10000))
+        for quest, objective, armor, cash in cases:
+            with self.subTest(quest=quest):
+                host = self.host()
+                host.resident_native_host = True
+                host.allowed_maps = {SCIENTIST_SHOP}
+                host.last_game["map"] = SCIENTIST_SHOP
+                inspected = result(quest, "turnin", "inspect", 2, -10, cash=cash, xp=3, guid=GUID,
+                                   board_name=source, raw_units=0, rewards=armor, area=SCIENTIST_SHOP)
+                ack = (board.MENU_REPLY, "1", VISIT, "hosting", SCIENTIST_SHOP, "accepted", "applied")
+                receipt = (board.COMMAND, "turnin", "apply", SCIENTIST_SHOP, PAWN, source, quest, "applied",
+                           "2", "-10", "-10", "17", str(17 + cash), "3", "6", str(cash), "3",
+                           GUID, "0", "0", GUID, "-", armor, "-")
+                reward_guid = "72" * 16
+                debit = (board.INVENTORY_TAG, "remove", GUID, objective, "0", "-")
+                grant = (board.INVENTORY_TAG, "receive", reward_guid, armor, "0", "(Ammo=0)")
+                request = (VISIT, board.COMMAND, "turnin", "recover", PAWN, source, quest, "2", "-10", "0")
+                raw = "\n".join("\t".join(row) for row in (ack, receipt, debit, grant)) + "\n"
+                applied = runtime.Bridge._local_board_menu_reply(raw, request)
+                with self.assertRaises(RuntimeError):
+                    wrong_reward = raw.replace(f"{armor}\t0\t(Ammo=0)", f"{objective}\t0\t(Ammo=0)")
+                    runtime.Bridge._local_board_menu_reply(wrong_reward, request)
+                already = result(quest, "turnin", "inspect", -10, None, board_name=source, area=SCIENTIST_SHOP)
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=[inspected, applied, already]))
+                target = board.menu_target(VISIT, source, quest)
+                with patch.object(board.native_inventory, "retain_guest_save", new_callable=AsyncMock, return_value=True):
+                    await native_quest.action(host, bridge, "guest", "native-quest-turnin", target)
+                    frame = host.board_inventory.frame(host, "guest", PAWN)
+                    self.assertEqual(frame["count"], 2)
+                    self.assertIsNone(host.board_inventory.frame(host, "offline", PAWN))
+                    repeated = await native_quest.action(host, bridge, "guest", "native-quest-turnin", target)
+                    self.assertEqual(repeated["effect"], "native_quest_already_settled")
+                self.assertEqual(host.board_inventory.frame(host, "guest", PAWN), frame)
+                host.board_inventory.acknowledge(host, "guest", PAWN, frame["ticket"])
+                self.assertIsNone(host.board_inventory.frame(host, "guest", PAWN))
 
     async def test_unregistered_collection_uses_selected_stock_recipe_then_replays_once(self):
         self.assertNotIn(EYE, native_computer_board.CONTRACTS)

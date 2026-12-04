@@ -4870,9 +4870,7 @@ class Bridge:
                 raise RuntimeError("The stock board action receipt did not match the request")
             try:
                 proof = native_board_contract.parse(row)
-                if len(rows) == 3 and rows[2][0] == native_resident_scientist.AWARD_TAG:
-                    proof[native_resident_scientist.AWARD_KEY] = native_resident_scientist.parse_award(rows[2], proof)
-                elif len(rows) > 2:
+                if len(rows) > 2:
                     proof[native_board_contract.INVENTORY_KEY] = native_board_contract.parse_inventory(rows[2:], proof)
             except ValueError as error:
                 raise RuntimeError("The stock board action receipt was malformed") from error

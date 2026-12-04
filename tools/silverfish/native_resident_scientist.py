@@ -1,30 +1,15 @@
-"""Share stock Mosby dialogue progress and reconcile the exact Scientist hand-in."""
+"""Share stock Mosby dialogue and tape-station progress."""
 
-from dataclasses import dataclass
 import re
 import time
 import uuid
 
-from . import native_finite_shop, native_shop_view, party
-from .native_gold import valid_guid
+from . import party
 from .travel import SCIENTIST_SHOP
 
 
 ACTION = "native-resident-scientist-progress"
 KEY = "native_resident_scientist_progress"
-AWARD_TAG = "native-board-scientist-award"
-AWARD_KEY = "native_scientist_award"
-BOARD = f"BountyBoard_BP_C {SCIENTIST_SHOP}.Shop_Scientist_01:PersistentLevel.BountyBoard_BP_C_2"
-RECIPES = {
-    "Clt_Tape_StoneMaze_01": (
-        "/Game/Classes/Items/DataTapes/DataTape_StoneMaze_01.DataTape_StoneMaze_01_C",
-        "/Game/Classes/Armor_Items/Armor_HazOp.Armor_HazOp_C",
-    ),
-    "Clt_DrillHead": (
-        "/Game/Classes/Items/Artifacts/Art_DrillHead.Art_DrillHead_C",
-        "/Game/Classes/Armor_Items/Armor_HazzardSuit.Armor_HazzardSuit_C",
-    ),
-}
 _SCOPE = re.compile(r"[0-9a-f]{32}")
 _AMMO = re.compile(r"0|[1-9][0-9]{0,9}")
 
@@ -62,23 +47,6 @@ def parse_reply(raw, request):
     return {KEY: parse_progress(rows[1][1:])}
 
 
-def parse_award(row, proof):
-    if len(row) != 7:
-        raise ValueError("Invalid stock Scientist award row")
-    tag, quest, objective, units, guid, item_class, text = row
-    recipe = RECIPES.get(quest)
-    if (tag != AWARD_TAG or not recipe or proof.get("board") != BOARD or proof.get("quest") != quest
-            or proof.get("mode") != "apply" or proof.get("state") != "applied" or proof.get("verb") != "turnin"
-            or not valid_guid(objective) or not valid_guid(guid) or objective == guid
-            or not (_AMMO.fullmatch(units) or units == "-1")
-            or int(units) > 2**31 - 1 or proof.get("guid") != objective or proof.get("units") != int(units)
-            or proof.get("remaining") != 0 or proof.get("consumed") != objective or item_class != recipe[1]
-            or proof.get("item_rewards") != [item_class]):
-        raise ValueError("The Scientist award did not match the stock deposit")
-    item = native_finite_shop.parse_purchased_row(("", guid, item_class, text))
-    return {"quest": quest, "objective": objective, "ammo": int(units), "item": item}
-
-
 async def settle(host, bridge, character, target):
     fields = target.split("@") if isinstance(target, str) and len(target) <= 48 else []
     if len(fields) != 4 or not _token(fields[0]) or fields[0] != host.zone_epoch:
@@ -101,46 +69,11 @@ async def settle(host, bridge, character, target):
     return result
 
 
-@dataclass(frozen=True)
-class Award:
-    scope: tuple
-    data: dict
-    expires: float
-
-
 class GuestScientist:
     def __init__(self, client):
         self.client = client
         self.reported = None
-        self.pending = {}
         self.next_check = 0.
-
-    def record(self, scope, owner, award):
-        if (scope is not None and scope[2] == SCIENTIST_SHOP and isinstance(award, dict)
-                and owner == self.client.invite["character_id"] and award.get("quest") in RECIPES):
-            self.pending[award["quest"]] = Award(scope, award, time.monotonic() + 12)
-            self.next_check = 0.
-
-    async def _apply_award(self, scope, award):
-        client = self.client
-        session, visit, area, pawn = scope
-        save = client.last_game.get("save_scope")
-        if not _token(save) or client.stock_interaction_scope() != scope:
-            return False
-        data = award.data
-        objective_class, armor_class = RECIPES[data["quest"]]
-        item = data["item"]
-        if (not valid_guid(data["objective"]) or not valid_guid(item["guid"]) or data["objective"] == item["guid"]
-                or item["class_path"] != armor_class or type(data["ammo"]) is not int or not -1 <= data["ammo"] < 2**31):
-            raise ValueError("The Scientist award is invalid")
-        apply = client.bridge.command
-        await apply(native_shop_view.PROJECT_ITEM, session, visit, area, save, pawn, "remove", data["objective"],
-                    objective_class, "1", str(data["ammo"]), timeout=2)
-        if client.stock_interaction_scope() != scope:
-            return False
-        await apply(native_shop_view.PROJECT_ITEM, session, visit, area, save, pawn, "receive", item["guid"],
-                    armor_class, "1", "0", item["text"], timeout=2)
-        return client.stock_interaction_scope() == scope
 
     async def poll(self, active):
         client = self.client
@@ -149,18 +82,11 @@ class GuestScientist:
         scope = client.stock_interaction_scope() if active else None
         if not scope or scope[2] != SCIENTIST_SHOP:
             self.reported = None
-            self.pending.clear()
             return
         now = time.monotonic()
         if now < self.next_check:
             return
         self.next_check = now + .4
-        for quest, award in tuple(self.pending.items()):
-            try:
-                if award.scope != scope or award.expires <= now or await self._apply_award(scope, award):
-                    self.pending.pop(quest, None)
-            except (OSError, RuntimeError, ValueError, TimeoutError) as error:
-                client.control.event("native_scientist_award_deferred", quest=quest, reason=str(error))
         local = client.last_game.get(KEY)
         shared = client.gameplay.get("host_world", {}).get(KEY)
         if not isinstance(local, (list, tuple)) or not isinstance(shared, (list, tuple)):

@@ -1078,7 +1078,6 @@ namespace
         int cash_before{}, cash_after{}, xp_before{}, xp_after{}, cash{}, xp{};
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
-        std::optional<silverfish::loot_escrow::StockRow> scientist_award;
         std::vector<silverfish::loot_escrow::StockRow> guest_awards, guest_remainders;
         bool guest_deposits{};
 
@@ -1159,13 +1158,9 @@ namespace
                 else if (scientist && result.awards.size() != 1) error = "mutation_unverified_scientist_stock_award";
                 else
                 {
-                    if (scientist) proof.scientist_award = std::move(result.awards.front());
-                    else
-                    {
-                        proof.guest_deposits = true;
-                        proof.guest_awards = std::move(result.awards);
-                        proof.guest_remainders = std::move(result.remainders);
-                    }
+                    proof.guest_deposits = true;
+                    proof.guest_awards = std::move(result.awards);
+                    proof.guest_remainders = std::move(result.remainders);
                     for (std::size_t index = 0; index < deposits.size(); ++index)
                     {
                         auto& part = deposits[index];
@@ -1406,13 +1401,6 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
 
     const auto result = [&](const Outcome& proof, std::string message) {
         auto rows = proof.wire(host.map, pawn, board, quest, verb, mode);
-        if (proof.scientist_award && proof.deposits.size() == 1)
-        {
-            const auto& award = *proof.scientist_award;
-            const auto& deposit = proof.deposits.front();
-            rows.append(std::format("native-board-scientist-award\t{}\t{}\t{}\t{}\t{}\t{}\n", quest,
-                guid_text(deposit.item.guid), deposit.item.units, award.guid, award.class_path, award.text));
-        }
         if (proof.guest_deposits)
         {
             for (const auto& deposit : proof.deposits)

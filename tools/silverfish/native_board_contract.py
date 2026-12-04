@@ -550,8 +550,6 @@ async def dialogue_turnin(host, bridge, guest_id, character, operation, target):
 
 
 async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None):
-    from . import native_resident_scientist
-
     if verb not in {"start", "turnin"} or not quest_id(quest):
         raise party.RuleError("native_board_contract_arguments")
     require_visit(host, visit)
@@ -569,9 +567,6 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             prior = host.party.get("native_quests", {}).get(quest, {})
             if turning_in and command != DIALOGUE_COMMAND and prior.get("step") == COMPLETE:
                 present = {"effect": "native_quest_already_settled", **prior}
-                projection = getattr(host, "scientist_awards", {}).get((actor, quest))
-                if projection and projection[0] == (host.zone_epoch, pawn, board):
-                    present[native_resident_scientist.AWARD_KEY] = projection[1]
             return present
         if (before["state"] != "qualified" or before["expected_step"] is None
                 or (before["expected_step"] == COMPLETE) != turning_in
@@ -612,15 +607,9 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
         host.native_checkpoint_unsafe = False
         host.control.event("native_board_contract_applied", board=board, **record,
                            bridge_reply_bytes=result.get("bridge_reply_bytes"))
-        answer = {"effect": "native_quest_changed", **record}
-        if award := result.get(native_resident_scientist.AWARD_KEY):
-            if not hasattr(host, "scientist_awards"):
-                host.scientist_awards = {}
-            host.scientist_awards[(actor, quest)] = ((host.zone_epoch, pawn, board), award)
-            answer[native_resident_scientist.AWARD_KEY] = award
         if actor != "host" and (operations := result.get(INVENTORY_KEY)):
             host.board_inventory.record(host.zone_epoch, actor, area, pawn, operations)
-        return answer
+        return {"effect": "native_quest_changed", **record}
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:
             host.stopping = True

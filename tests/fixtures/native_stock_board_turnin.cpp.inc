@@ -532,17 +532,26 @@ namespace
             {
                 auto* rewards = field<U::FArrayProperty>(schema, STR("Reward_Items_32_2B334D5F4DBA7AA760BF33A8E93A4C0A"));
                 auto* reward_type = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
+                auto* objectives = field<U::FArrayProperty>(schema, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+                auto* objective_type = objectives ? U::CastField<U::FClassProperty>(objectives->GetInner()) : nullptr;
+                auto* consume = field<U::FBoolProperty>(schema, STR("ObjectiveItemsAreConsumed_61_4669760345DABF3B531CBF8AFABA6333"));
+                auto* ammunition = find<U::UClass>(STR("/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C"));
                 auto* voucher = load_fixture_item_class(
                     STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_3Mil.Item_DebtVoucher_3Mil_C"),
                     STR("/Game/Classes/Items/Key_Items/Item_DebtVoucher_3Mil.Item_DebtVoucher_3Mil"));
                 auto* bandage = load_fixture_item_class(fixture_bandage_class,
                     STR("/Game/Classes/Items/Item_Bandage.Item_Bandage"));
-                if (!reward_type || !voucher || !bandage) return "stock_mounted_voucher_schema_unavailable";
+                if (!reward_type || !voucher || !bandage || !objective_type || !consume || !ammunition)
+                    return "stock_mounted_voucher_schema_unavailable";
                 U::FScriptArrayHelper rows(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
-                if (rows.Num() != 0) return "stock_mounted_voucher_reward_unavailable";
+                U::FScriptArrayHelper required(objectives, objectives->ContainerPtrToValuePtr<void>(entry));
+                if (rows.Num() != 0 || required.Num() != 0) return "stock_mounted_voucher_reward_unavailable";
                 rows.AddValues(2);
                 reward_type->SetObjectPropertyValue(rows.GetRawPtr(0), voucher);
                 reward_type->SetObjectPropertyValue(rows.GetRawPtr(1), bandage);
+                required.AddValues(1);
+                objective_type->SetObjectPropertyValue(required.GetRawPtr(0), ammunition);
+                consume->SetPropertyValueInContainer(entry, true);
             }
             step->SetPropertyValueInContainer(entry, end);
             return std::format("stock-mounted-journal-finished\t{}\t{}\t{}", end,
