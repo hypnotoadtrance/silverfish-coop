@@ -66,6 +66,39 @@ namespace silverfish::stock_explosion_cue
         Media{"fixedfire", frag, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Firey.MS_Blast_Firey")},
     };
 
+    inline constexpr auto projectile_falloff =
+        STR("/Game/Assets/Sounds/SoundClasses/Weapon_ShortRange_Attenuation.Weapon_ShortRange_Attenuation");
+    inline constexpr auto frag_round =
+        STR("/Game/Assets/Sounds/CUEs/Blast_Cues/FragRound_Cue.FragRound_Cue");
+    inline constexpr auto frag_particle = STR("/Game/Assets/PFX/NI_FragBullet.NI_FragBullet");
+    inline constexpr auto plasma_impact = STR("/Game/Assets/PFX/NI_PlazImpact.NI_PlazImpact");
+
+    inline constexpr auto fireball = STR("/Game/Assets/PFX/FX_Blast_FireBall_Converted.FX_Blast_FireBall_Converted");
+
+    // Match the effect authored on the spawned stock explosion. Different
+    // projectile classes and mounted content can use the same assets.
+    inline constexpr std::array projectile_profiles{
+        Media{"projectilefrag", frag, grenade},
+        Media{"projectilelightning", STR("/Game/Assets/PFX/FX_Blast_FlashBang.FX_Blast_FlashBang"),
+            STR("/Game/Assets/Sounds/MetaSounds/MS_LightningStrike.MS_LightningStrike")},
+        Media{"projectilethermo", fireball, STR("/Game/Assets/Sounds/MetaSounds/MS_Thermoberic.MS_Thermoberic")},
+        Media{"projectilefireball", fireball, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_Molotov.MS_Blast_Molotov")},
+        Media{"projectileartillery", frag, STR("/Game/Assets/Sounds/MetaSounds/MS_Blast_HENade.MS_Blast_HENade")},
+        Media{"projectilecluster", STR("/Game/Assets/PFX/NI_WaterSplash_Flat.NI_WaterSplash_Flat"),
+            STR("/Game/Assets/Sounds/MetaSounds/MS_GrenadeLauncher.MS_GrenadeLauncher")},
+        Media{"projectilefragrocket", STR("/Game/Assets/PFX/FX_Blast_FragRocket.FX_Blast_FragRocket"), pop},
+        Media{"projectileplasma", plasma_impact,
+            STR("/Game/Assets/Sounds/CUEs/Blast_Cues/PlasmaImpact_Cue.PlasmaImpact_Cue"), attenuation, sound_cue},
+        Media{"projectilepayload", frag_particle, frag_round, attenuation, sound_cue},
+        Media{"projectilefraground", frag_particle,
+            frag_round, projectile_falloff, sound_cue, 8100},
+        Media{"projectileairburst", plasma_impact, frag_round, projectile_falloff, sound_cue, 8100},
+        Media{"projectilefragshell", STR("/Game/Assets/PFX/NI_FragBullet_Shell.NI_FragBullet_Shell"),
+            pop, projectile_falloff, meta_sound, 8100},
+        Media{"projectilepulseround", STR("/Game/Assets/PFX/NI_FragBullet_Nuke.NI_FragBullet_Nuke"),
+            STR("/Game/Assets/Sounds/CUEs/Blast_Cues/NukeRound_Cue.NukeRound_Cue"), projectile_falloff, sound_cue, 8100},
+    };
+
     inline constexpr auto prop_attenuation =
         STR("/Game/Assets/Sounds/SoundClasses/Default_Attenuation.Default_Attenuation");
     inline constexpr auto wood_break_sound =
@@ -91,6 +124,8 @@ namespace silverfish::stock_explosion_cue
     constexpr const Media* find(std::string_view kind)
     {
         for (const auto& profile : profiles)
+            if (profile.kind == kind) return &profile;
+        for (const auto& profile : projectile_profiles)
             if (profile.kind == kind) return &profile;
         for (const auto& profile : prop_breaks)
             if (profile.kind == kind) return &profile;

@@ -38,17 +38,16 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         fixed = [11, "powerbox", [30, 10, 10], 1, 1]
         bottle = [13, "bottle", [20, 30, 40], 1, 1]
         invalid_bottle = [14, "bottle", [20, 30, 40], 1, .5]
-        frame = {"map": area, "epoch": epoch,
-                 "cues": [vortex, malformed, blast, grenade, fixed, electrode, invalid_bottle, bottle, bottle]}
+        rocket = [15, "projectilefragrocket", [40, 60, 80], 1.4, 1.3]
+        unknown = [16, "projectileunknown", [40, 60, 80], 1.4, 1.3]
+        frame = {"map": area, "epoch": epoch, "cues": [
+            vortex, malformed, blast, grenade, fixed, electrode, invalid_bottle, bottle, bottle, rocket, unknown,
+        ]}
         playback = ResidentStockExplosionPlayback()
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
             await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
-            await playback.project(client, frame, visit)
+            for _ in range(8):
+                await playback.project(client, frame, visit)
         self.assertEqual(client.bridge.command.await_args_list, [
             call(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
                  timeout=.35, update_status=False, skip_if_busy=True)
@@ -59,6 +58,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
                 "11|powerbox|30.000|10.000|10.000|1.00000|1.00000",
                 "12|electrode|0.000|10.000|20.000|1.00000|1.00000",
                 "13|bottle|20.000|30.000|40.000|1.00000|1.00000",
+                "15|projectilefragrocket|40.000|60.000|80.000|1.40000|1.30000",
             )
         ])
 

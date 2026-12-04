@@ -173,7 +173,30 @@
         return close_explosion_point({point.X(), point.Y(), point.Z()}, location);
     }
 
-    bool capture_resident_trap_blast(U::AActor* explosion, U::UWorld* world)
+    bool capture_resident_projectile_blast(U::AActor* explosion, U::AActor* source, U::UWorld* world)
+    {
+        constexpr auto firearm_projectile_class = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
+            "Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C");
+        auto* base = reflected::find<U::UClass>(firearm_projectile_class);
+        if (!base || !source->IsA(base) || source->HasAnyFlags(U::RF_WasLoaded) ||
+            object(source, STR("Instigator")) != object(explosion, STR("Instigator"))) return false;
+
+        // The stock payload supplies its projectile as the single ignored
+        // actor. Its impact can be offset from the projectile's current root.
+        auto* particle = object(explosion, STR("PFX"));
+        auto* sound = object(explosion, STR("SFX"));
+        auto* attenuation = object(explosion, STR("Attenuation Settings"));
+        const auto media = std::ranges::find_if(blast_media::projectile_profiles, [&](const auto& profile) {
+            return matching_explosion_media(profile, particle, sound, attenuation);
+        });
+        if (media == blast_media::projectile_profiles.end()) return false;
+        const auto blast = read_explosion(explosion, &*media);
+        if (!blast) return false;
+        queue_stock_explosion(world, *blast);
+        return true;
+    }
+
+    bool capture_resident_sourced_blast(U::AActor* explosion, U::UWorld* world)
     {
         if (!silverfish::native_host_resume::ordinary_active()) return false;
         auto* ignored = property<U::FArrayProperty>(explosion, STR("Actors to Ignore"));
@@ -182,8 +205,9 @@
         U::FScriptArrayHelper sources(ignored, ignored->ContainerPtrToValuePtr<void>(explosion));
         if (sources.Num() != 1) return false;
         auto* source = U::Cast<U::AActor>(entry->GetObjectPropertyValue(sources.GetRawPtr(0)));
-        if (!explosion_authority(source, world) ||
-            (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true)) return false;
+        if (!explosion_authority(source, world)) return false;
+        if (capture_resident_projectile_blast(explosion, source, world)) return true;
+        if (!source->HasAnyFlags(U::RF_WasLoaded) && reflected::flag(source, STR("bReplicates")) != true) return false;
         const auto path = source->GetClassPrivate()->GetPathName();
         const auto vortex = path == vortex_class;
         const auto* media = vortex ? blast_media::find("vortex") :
@@ -225,7 +249,7 @@
         auto* world = actor->GetWorld();
         if (!resident_listen_world(world) || !explosion_authority(actor, world)) return;
         if (capture_resident_observer_blast(actor, world)) return;
-        if (capture_resident_trap_blast(actor, world)) return;
+        if (capture_resident_sourced_blast(actor, world)) return;
         ExplosionCall* source{};
         std::optional<StockExplosion> blast;
         for (auto& candidate : explosion_calls)
