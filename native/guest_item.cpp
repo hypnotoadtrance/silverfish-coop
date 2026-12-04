@@ -1388,7 +1388,8 @@ namespace
         auto* base = find<Unreal::UClass>(weapon_base_path);
         if (!live(weapon) || !base || weapon == base || !weapon->IsChildOf(base) || stock_firearm(weapon)) return {};
         auto* defaults = weapon->GetClassDefaultObject().Get();
-        if (!live(defaults) || defaults->GetClassPrivate() != weapon ||
+        constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+        if (!defaults || defaults->IsUnreachable() || defaults->HasAnyFlags(destroyed) || defaults->GetClassPrivate() != weapon ||
             !defaults->HasAnyFlags(Unreal::RF_ClassDefaultObject)) return {};
 
         static const std::array inherited{
