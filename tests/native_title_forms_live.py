@@ -50,6 +50,8 @@ class Catalog:
 
 
 class Steam:
+    version = "fixture-build"
+
     def __init__(self):
         self.invited = False
         self.route = None
