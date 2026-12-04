@@ -223,7 +223,10 @@
                 const auto active = reflected::flag(cloud, STR("GasActive"));
                 if (present && active == true) record.saw_cloud = true;
                 if (!record.saw_cloud) continue;
-                const auto phase = !present ? ProjectilePropPhase::spent : active == false
+                // The stock power-off stops the emitters immediately. GasActive
+                // stays true until the cloud finishes its own shutdown delay.
+                const bool stopping = active == false || reflected::flag(cloud, STR("Powered")) == false;
+                const auto phase = !present ? ProjectilePropPhase::spent : stopping
                     ? ProjectilePropPhase::stopping : ProjectilePropPhase::active;
                 if (phase > record.phase && props::publish_runtime_effect_phase(world, actor, phase))
                     record.phase = phase;

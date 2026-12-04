@@ -1842,18 +1842,22 @@ async def observe_active_launcher_effects(shared, fixture, identity, *, host=Fal
             return await fixture_reply(fixture, 194, f"payload-{verb}|{kind}")
 
     async def finish_gas():
-        saw_inactive = False
+        inactive_at = None
         async with asyncio.timeout(105):
             while (raw := await action("phase", "gas")) != b"stock-dock-gas-retired":
                 if raw == b"stock-dock-gas-inactive":
-                    saw_inactive = True
+                    if inactive_at is None:
+                        inactive_at = time.monotonic()
                 else:
-                    assert raw == b"stock-dock-gas-active" and not saw_inactive, raw
+                    assert raw == b"stock-dock-gas-active" and inactive_at is None, raw
                 await asyncio.sleep(.1)
+        retired_at = time.monotonic()
         async with probe:
             spent = await read_launcher_payload(fixture, "gas")
+        record(shared, f"{side}-{prefix}-gas-retired", identity,
+               inactive_at=inactive_at, retired_at=retired_at, **spent)
         assert spent["reference"] == gas["reference"], (gas, spent)
-        record(shared, f"{side}-{prefix}-gas-retired", identity, inactive_sampled=saw_inactive, **spent)
+        assert inactive_at is not None and retired_at - inactive_at > 1, (inactive_at, retired_at)
 
     async def flare_action(verb):
         return await action(verb, "flare")
