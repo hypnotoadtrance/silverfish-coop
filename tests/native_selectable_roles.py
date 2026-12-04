@@ -399,6 +399,8 @@ async def observe_host(work, engine, host, pause_exit):
         if options.get("cold_wipe_travel") is True:
             prove = cold_travel_wipe_host
         selection = {}
+        if options.get("cold_wipe_travel_settled") is True:
+            selection["settled"] = True
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True
         if options.get("cold_wipe_settled") is True:
@@ -550,6 +552,8 @@ async def observe_guest(client, pause_exit):
         if options.get("cold_wipe_travel") is True:
             prove = cold_travel_wipe_guest
         selection = {}
+        if options.get("cold_wipe_travel_settled") is True:
+            selection["settled"] = True
         if options.get("cold_wipe_prepared") is True:
             selection["prepared"] = True
         if options.get("cold_wipe_settled") is True:

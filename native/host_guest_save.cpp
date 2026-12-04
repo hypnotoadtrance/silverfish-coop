@@ -404,18 +404,20 @@ U::UObject* guest::find_live(const session::HostRoster& roster, U::UObject* stoc
 }
 
 bool guest::travel_checkpoint_matches(const session::HostRoster& roster, U::UObject* stock,
-    std::string_view scope, std::span<const TravelSave> guests)
+    std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound)
 {
     auto* instance = exact_host(roster, stock, scope);
     if (!instance || guests.size() != roster.guests.size()) return false;
     if (!campaign) return guests.empty();
     if (!exact_campaign(instance, stock, scope) || guests.size() != campaign->guests.size()) return false;
-    // A committed source inventory must cover every exact outgoing pawn.
+    // Wipe recovery separately checks each replacement against its settled
+    // SaveGame. The frame can still identify the pawn that wrote that generation.
     return std::ranges::all_of(campaign->guests, [&](const Entry& owner) {
         const auto record = std::ranges::find(guests, owner.character, &TravelSave::character);
         const auto& frame = owner.frame;
         return record != guests.end() && binding_live(owner, roster) && frame && frame->captured &&
-            frame->map == roster.map && frame->pawn == owner.pawn_name && frame->slot == record->generation;
+            frame->map == roster.map && (frame->pawn == owner.pawn_name || (allow_rebound && owner.rebound)) &&
+            frame->slot == record->generation;
     });
 }
 

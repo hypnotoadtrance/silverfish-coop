@@ -652,8 +652,9 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         worker.action(host, NEAR, wipe.DEPARTED, OPERATION, f"{EPOCH}@{IDENTIFIER}@-")
         worker.retry_at = 0
         await worker.advance(host, bridge, transport)
-        self.assertFalse(worker.accepts_replacement(NEAR))
+        self.assertTrue(worker.accepts_replacement(NEAR))
         self.assertTrue(worker.travel.source_started)
+        self.assertIsNone(worker.view(host, NEAR))
         self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list],
                          ["rebind", "capture", "prepare", "depart"])
         bridge.command.assert_awaited_with(wipe.HOST, *visit, "host", HOST_PAWN, IDENTIFIER, "depart", "-",
@@ -664,6 +665,29 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         candidate = worker.checkpoint_party(host, worker.travel)
         self.assertFalse(candidate["players"][NEAR]["downed"])
         self.assertIsNone(candidate["wipe"])
+
+        # A second loss after the source checkpoint changes only the pawn.
+        settled = worker.travel
+        settled.source_revision = 42
+        settled.generations = generations = {NEAR: {"slot": "already-captured"}}
+        replacement = pawn + "_again"
+        host.recipients[NEAR]["pawn"] = replacement
+        bridge.command.side_effect = ["4"]
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        self.assertEqual(draft.members[NEAR], wipe.Binding(replacement, "4"))
+        self.assertIs(draft.plans[NEAR], plan)
+        self.assertEqual(draft.choices[NEAR], old_choice)
+        self.assertEqual(settled.confirmed, {NEAR})
+        self.assertEqual(settled.source_revision, 42)
+        self.assertIs(settled.generations, generations)
+        self.assertIsNone(worker.view(host, NEAR))
+        bridge.command.assert_awaited_with(wipe.HOST, *visit, NEAR, replacement, IDENTIFIER, "rebind-settled", "-",
+                                          timeout=1.5, update_status=False)
+        worker.retry_at = 0
+        await worker.advance(host, bridge, transport)
+        self.assertEqual(bridge.command.await_count, 5)
+        self.assertEqual(host.switch_zone.await_count, 2)
 
     async def test_cross_map_expiry_before_source_settlement_retires_only_the_missing_guest(self):
         host = PartyHost()

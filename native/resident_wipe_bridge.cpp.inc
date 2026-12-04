@@ -534,10 +534,11 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             }
             return wipe_error("native_wipe_settled_save_unavailable");
         }
-        const bool rebind = verb == "rebind";
+        const bool settled_rebind = verb == "rebind-settled";
+        const bool rebind = verb == "rebind" || settled_rebind;
         if (rebind && (target.seat != party_view::Seat::host_guest || argument != "-"))
             return wipe_error("native_wipe_rebind_owner_unavailable");
-        const bool binding_start = verb == "capture" || verb == "inspect" || rebind;
+        const bool binding_start = verb == "capture" || verb == "inspect" || verb == "rebind";
         if (resident_wipe && !resident_wipe->matches(target, wipe))
         {
             if (resident_wipe->world.Get() == target.world && resident_wipe->scope == target.scope &&
@@ -583,18 +584,33 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (rebind)
         {
             auto& draft = *resident_wipe;
-            if (draft.inventory_committed)
+            if (draft.inventory_committed != settled_rebind)
                 return wipe_error("native_wipe_roster_locked");
+            const auto prior = std::ranges::find(draft.seats, owner, &ResidentWipeSeat::owner);
+            const auto vitals = std::ranges::find(draft.departure_vitals, owner, &std::pair<std::string, double>::first);
+            if (settled_rebind && (!draft.route || draft.route->source == draft.route->destination ||
+                vitals == draft.departure_vitals.end() || prior == draft.seats.end() || prior->save.Get() != target.save))
+                return wipe_error("native_wipe_settled_save_unavailable");
             const auto visit = unsigned_field(target.visit);
             if (!visit || *visit <= 0 || *visit >= (1ll << 53)) return wipe_error("native_wipe_rebind_visit");
             const auto carried = death::carry_resident_casualty(target.world, target.pawn, target.save, *visit, owner);
             if (!carried) return wipe_error("native_wipe_rebind_casualty_unavailable");
             const auto error = apply_resident_party(target, *visit, *carried, party_view::State::downed, 0.);
             if (!error.empty()) return wipe_error(error);
-            if (!death::restore_carried_resident_health(target.world, target.pawn, target.save, *visit, *carried))
+            if (settled_rebind)
+            {
+                const auto ready = wipe_rest::prepare_recovery_departure(target, true);
+                if (ready.outcome != wipe_rest::Outcome::inspected || ready.health != vitals->second)
+                    return wipe_error("native_wipe_rebind_health_unverified");
+                const auto recovered = wipe_rest::prepare_recovery_departure(target);
+                if (recovered.outcome != wipe_rest::Outcome::applied || recovered.health != vitals->second)
+                    return wipe_error("mutation_unverified_native_wipe_rebind");
+                // Keep the settled partition and saved generation on the original SaveGame.
+                prior->pawn = target.pawn;
+            }
+            else if (!death::restore_carried_resident_health(target.world, target.pawn, target.save, *visit, *carried))
                 return wipe_error("native_wipe_rebind_health_unverified");
-            const auto prior = std::ranges::find(draft.seats, owner, &ResidentWipeSeat::owner);
-            if (prior != draft.seats.end() && (prior->pawn.Get() != target.pawn || prior->save.Get() != target.save))
+            else if (prior != draft.seats.end() && (prior->pawn.Get() != target.pawn || prior->save.Get() != target.save))
             {
                 if (!release_uncommitted_wipe_bag(draft, *prior)) return wipe_error("native_wipe_bag_release_unavailable");
                 draft.seats.erase(prior);

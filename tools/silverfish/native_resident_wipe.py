@@ -102,7 +102,7 @@ def parse_reply(raw, request):
         row = lines[1].split("\t")
         if len(row) == 2 and native_resident_party.serial(row[0]):
             return row[0], selected_guids(row[1])
-    if verb == "rebind" and request[1] == HOST and outcome == "rebound" and len(lines) == 2:
+    if verb in ("rebind", "rebind-settled") and request[1] == HOST and outcome == "rebound" and len(lines) == 2:
         if native_resident_party.serial(lines[1]):
             return lines[1]
     if verb in ("recover", "retire") and request[1] == HOST and outcome == "recovered":
@@ -320,14 +320,15 @@ class Draft:
             raise party.RuleError("native_wipe_inventory_changed")
 
     def rebind(self, owner, binding, manifest):
-        if owner == "host" or owner not in self.members or self.committing:
+        if owner == "host" or owner not in self.members or (manifest is None) != self.committing:
             raise party.RuleError("native_wipe_roster_locked")
-        manifest = self.checked_manifest(manifest)
         if binding.pawn in (member.pawn for actor, member in self.members.items() if actor != owner):
             raise party.RuleError("native_wipe_invalid_roster")
-        if self.manifests.get(owner) != manifest:
-            self.choices.pop(owner, None)
-        self.manifests[owner] = manifest
+        if manifest is not None:
+            manifest = self.checked_manifest(manifest)
+            if self.manifests.get(owner) != manifest:
+                self.choices.pop(owner, None)
+            self.manifests[owner] = manifest
         self.members = MappingProxyType({**self.members, owner: binding})
 
     def discard_partition(self, owner):
@@ -449,7 +450,7 @@ class HostWipe:
         draft, travel = self.draft, self.travel
         return (owner != "host" and (draft is None or owner in draft.members
                 and (self.recovery is not None or not draft.committing
-                     or travel is not None and not travel.source_started)))
+                     or travel is not None and (not travel.source_started or bool(travel.vitals)))))
 
     def view(self, host, owner):
         draft = self.draft
@@ -463,7 +464,8 @@ class HostWipe:
             return {"id": draft.identifier, "session": host.control.generation,
                     "epoch": travel.epoch, "map": travel.route.destination,
                     "arrival": [draft.epoch, draft.visit[0], travel.anchor, travel.placements[owner]]}
-        if draft.visit != native_resident_party.HostRecovery.current(host) or draft.epoch != host.zone_epoch:
+        if (travel and travel.vitals or draft.visit != native_resident_party.HostRecovery.current(host)
+                or draft.epoch != host.zone_epoch):
             return None
         game_wipe = host.party["wipe"]
         if not game_wipe or owner not in game_wipe["roster"]:
@@ -666,16 +668,18 @@ class HostWipe:
 
     async def _rebind_guest(self, host, bridge, visit, identifier, owner, pawn):
         draft, epoch = self.draft, host.zone_epoch
-        if draft:
+        settled = bool(self.travel and self.travel.vitals)
+        if draft and not settled:
             # Keep the old partition unavailable while the game thread replaces it.
             draft.discard_partition(owner)
             if self.travel:
                 draft.committing = False
                 self.travel.confirmed.discard(owner)
-        sequence = await self.command(bridge, visit, owner, pawn, identifier, "rebind")
+        verb = "rebind-settled" if settled else "rebind"
+        sequence = await self.command(bridge, visit, owner, pawn, identifier, verb)
         if not native_resident_party.serial(sequence):
             raise party.RuleError("native_wipe_rebind_unverified")
-        manifest = await self.command(bridge, visit, owner, pawn, identifier, "capture") if draft else None
+        manifest = await self.command(bridge, visit, owner, pawn, identifier, "capture") if draft and not settled else None
         game_wipe = host.party["wipe"]
         current = native_resident_party.HostRecovery
         if (current.current(host) != visit or host.zone_epoch != epoch or self.draft is not draft

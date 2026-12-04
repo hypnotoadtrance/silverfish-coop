@@ -477,7 +477,9 @@ namespace
             return "stock_party_wipe_travel_seed_unverified";
 
         auto staged = *route;
-        staged.rules = {false, false, false, route->rules.keep_slots};
+        staged.rules = fields[0] == "travel-extract"
+            ? wipe_test::RecoveryRules{true, true, false, 1}
+            : wipe_test::RecoveryRules{false, false, false, route->rules.keep_slots};
         if (staged.rules != route->rules) schema.write(save, staged.rules);
         if (wipe_test::inspect_recovery_route(observation) != staged)
         {
@@ -561,7 +563,7 @@ namespace
                 field = argument.substr(0, split);
                 if (split != argument.npos) argument.remove_prefix(split + 1);
             }
-            if (fields[0] == "travel")
+            if (fields[0] == "travel" || fields[0] == "travel-extract")
                 return stock_party_wipe_travel_setup(*observation, world, pawn, save, fields);
         }
 

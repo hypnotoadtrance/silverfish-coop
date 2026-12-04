@@ -519,7 +519,7 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
     await message(shared / "a-cold-quit.json", lambda row: _matches(current, row), timeout=30)
 
 
-async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
+async def cold_travel_wipe_guest(shared, client, pause_exit, identity, *, settled=False):
     from tools.silverfish import native_resident_wipe as wipe
     from tools.silverfish.travel import CROSSROADS, OBSERVATORY
     from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
@@ -532,15 +532,16 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
     identity = {**identity, "runtime": client.transport.runtime_id, "map": OBSERVATORY}
     returning = (shared / "b-cold-armed.json").is_file()
     original_action = client.gameplay_action
-    hold_departure = True
+    hold_departure = not settled
 
     async def hold_departure_receipt(action, operation, target, **kwargs):
-        if hold_departure and action == wipe.DEPARTED:
+        if action == wipe.DEPARTED and (not returning or hold_departure):
             label = "replacement" if returning else "original"
             pending = shared / f"a-cold-wipe-departure-{label}.json"
             if not pending.is_file():
                 runtime.write_json(pending, {**identity, "wipe": client.resident_wipe.key[-1]})
-            raise RuntimeError("fixture withheld the prepared guest's departure receipt")
+            if hold_departure:
+                raise RuntimeError("fixture withheld the prepared guest's departure receipt")
         return await original_action(action, operation, target, **kwargs)
 
     client.gameplay_action = hold_departure_receipt
@@ -550,9 +551,17 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
         assert client.expected_zone == CROSSROADS and client.zone_epoch == prior["visit"]
         identity = {**identity, "map": CROSSROADS}
         fixture.use_resumed_wipe()
-        screen = await _wipe_screen(fixture, enabled=False)
-        before = await _wipe_state(fixture, "local")
-        assert before["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(before)
+        screen = None
+        if settled:
+            async def settled_inventory():
+                row = await _wipe_state(fixture, "local")
+                return row if row["downed_gate"] and _wipe_guid_set(row) == {prior["items"][0]} else None
+            before = await wait_for(settled_inventory, "the returning guest's settled inventory and source posture")
+            assert client.gameplay.get(wipe.FRAME) is None
+        else:
+            screen = await _wipe_screen(fixture, enabled=False)
+            before = await _wipe_state(fixture, "local")
+            assert before["downed_gate"] and set(prior["items"]) <= _wipe_guid_set(before)
         runtime.write_json(shared / "a-cold-wipe-reopened.json", {**identity, "screen": screen, "wipe": prior["wipe"]})
         hold_departure = False
     else:
@@ -568,7 +577,10 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
         assert set(stage["items"]) <= _wipe_guid_set(await _wipe_state(fixture, "local"))
         runtime.write_json(shared / "a-cold-wipe-seeded.json", identity)
         await _wipe_screen(fixture)
-        await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+        chosen = stage["items"][0] if settled else "-"
+        if settled:
+            assert await _wipe_action(fixture, 107, chosen, "stock-party-wipe-selected", 2) == [chosen]
+        assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [chosen]
         await asyncio.Future()
 
     arrived = await message(shared / "b-cold-restored.json", lambda row: (
@@ -586,9 +598,11 @@ async def cold_travel_wipe_guest(shared, client, pause_exit, identity):
     runtime.write_json(shared / "a-cold-quit.json", {**identity, "revision": departure["revision"], "pause": pause})
 
 
-async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint):
+async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, character, bound, checkpoint, *, settled=False):
+    from tools.silverfish import native_resident_wipe as wipe
+    from tools.silverfish.local_bridge import LocalCommandNotSubmitted
     from tools.silverfish.travel import CROSSROADS, OBSERVATORY
-    from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
+    from ._native_resident_host_detached_save_fixture import character_state, fingerprint, message, wait_for, worker_events
     from ._native_stock_party_proof_fixture import _wipe_action, _wipe_guid_set, _wipe_screen, _wipe_state
     from ._native_stock_rest_proof_fixture import prove_host_stock_rest
     from ._native_stock_zone_travel_fixture import StockZoneFixture, assert_checkpoint_unchanged
@@ -611,7 +625,8 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     revision = checkpoint(engine)["revision"]
     files = fingerprint(engine.profile, engine.session_directory)
     host_items, guest_items = ([uuid.uuid4().hex.upper() for _ in range(2)] for _ in range(2))
-    staged = await _wipe_action(fixture, 104, "|".join(("travel", pawn, *host_items, *guest_items)),
+    mode = "travel-extract" if settled else "travel"
+    staged = await _wipe_action(fixture, 104, "|".join((mode, pawn, *host_items, *guest_items)),
                                 "stock-party-wipe-travel-staged", 8)
     assert staged[:2] == [CROSSROADS, OBSERVATORY]
     runtime.write_json(shared / "b-cold-wipe-staged.json", {**source, "items": guest_items})
@@ -621,12 +636,36 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     await wait_for(lambda: worker.party["players"][character]["downed"], "the guest's fatal hit")
     await _wipe_action(fixture, 105, "local", "stock-party-wipe-host-fatal", 2)
     await _wipe_screen(fixture)
-    await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2)
+    arm_file = shared / "b-cold-wipe-native-travel-blocked.json"
+    acknowledged = shared / "a-cold-wipe-reopened.json"
+    original_command = engine.bridge.command
+
+    async def hold_travel(command, *args, **kwargs):
+        if command == wipe.TRAVEL and not acknowledged.is_file():
+            if not arm_file.is_file():
+                travel = worker.resident_wipe.travel
+                runtime.write_json(arm_file, {**source, "source_revision": travel.source_revision,
+                                              "wipe": worker.resident_wipe.draft.identifier})
+            raise LocalCommandNotSubmitted("fixture held travel after the source checkpoint")
+        return await original_command(command, *args, **kwargs)
+
+    if settled:
+        engine.bridge.command = hold_travel
+        assert await _wipe_action(fixture, 107, host_items[0], "stock-party-wipe-selected", 2) == [host_items[0]]
+    chosen = host_items[0] if settled else "-"
+    assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [chosen]
     held = await message(shared / "a-cold-wipe-departure-original.json", lambda row: _matches(source, row), timeout=23)
     draft, travel = worker.resident_wipe.draft, worker.resident_wipe.travel
     assert draft.identifier == held["wipe"] and draft.can_commit and draft.committing
-    assert not travel.confirmed and not travel.source_started
-    assert_checkpoint_unchanged(engine, checkpoint, revision, files)
+    if settled:
+        issued = await message(arm_file, lambda row: _matches(source, row), timeout=20)
+        assert travel.confirmed == {character} and travel.source_started and set(travel.vitals) == {"host", character}
+        source_checkpoint = checkpoint(engine)
+        assert travel.source_revision == issued["source_revision"] == source_checkpoint["revision"] == revision + 1
+        saved = character_state(source_checkpoint, character)["native_guest_save"]
+    else:
+        assert not travel.confirmed and not travel.source_started
+        assert_checkpoint_unchanged(engine, checkpoint, revision, files)
     member, = (entry for entry in worker.members.members if entry.character_id == character)
     relay, lease = worker.relay, member.lease_id
     armed = {**source, "guest_pid": held["pid"], "runtime": held["runtime"], "wipe": draft.identifier,
@@ -637,7 +676,8 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     runtime.write_json(shared / "b-cold-reserved.json", armed)
     reopened = await message(shared / "a-cold-wipe-reopened.json", lambda row: _matches(source, row), timeout=55)
     assert reopened["wipe"] == draft.identifier and reopened["pid"] != armed["guest_pid"]
-    assert draft.members[character].pawn != pawn and draft.choices[character][1] == ()
+    assert draft.members[character].pawn != pawn
+    assert draft.choices[character][1] == ((guest_items[0],) if settled else ())
 
     await wait_for(lambda: worker.resident_wipe.draft is None and worker.zone_epoch == travel.epoch,
                    "both players fully recovered on the Observatory map", timeout=48)
@@ -650,16 +690,25 @@ async def cold_travel_wipe_host(shared, engine, worker, pause_exit, evidence, ch
     fixture.reset_wipe_token()
     local, guest = await _wipe_state(fixture, "local"), await _wipe_state(fixture, new_pawn)
     assert all(row["health"] == row["maximum"] and not row["downed_gate"] for row in (local, guest))
-    assert _wipe_guid_set(guest) == original and set(host_items) <= _wipe_guid_set(local)
-    settled = checkpoint(engine)
-    assert settled["revision"] == travel.source_revision + 1 == revision + 2
-    assert settled["world"]["map"] == OBSERVATORY
+    destination_checkpoint = checkpoint(engine)
+    assert destination_checkpoint["revision"] == travel.source_revision + 1 == revision + 2
+    assert destination_checkpoint["world"]["map"] == OBSERVATORY
+    if settled:
+        assert _wipe_guid_set(guest) == {guest_items[0]} and _wipe_guid_set(local) == {host_items[0]}
+        assert travel.generations[character] == saved
+        for owner, dropped in (("host", host_items[1]), (character, guest_items[1])):
+            bag = worker.party["native_backpacks"][draft.bag_id(owner)]
+            assert bag["owner_id"] == owner and not bag["claimed"] and dropped in draft.plans[owner].dropped
+            assert bag == source_checkpoint["world"]["party"]["native_backpacks"][draft.bag_id(owner)]
+    else:
+        assert _wipe_guid_set(guest) == original and set(host_items) <= _wipe_guid_set(local)
     await _wipe_action(fixture, 104, "restore-travel|" + draft.identifier, "stock-party-wipe-rules-restored", 1)
     runtime.write_json(shared / "b-cold-restored.json", {
         **armed, "map": OBSERVATORY, "visit": travel.epoch, "source_visit": source["visit"],
         "verified": True, "save_unchanged": False, "no_extra_save": True, "host_stayed_in_world": True,
         "new_guest_pid": reopened["pid"], "new_guest_pawn": new_pawn, "same_wipe_recovered": True,
-        "recovered_cross_map": True, "departure_confirmed_after_rejoin": True,
+        "recovered_cross_map": True, "departure_confirmed_after_rejoin": not settled,
+        "recovered_source_checkpoint": settled, "preserved_bone_piles": settled,
     })
     await message(shared / "a-cold-quit.json", lambda row: _matches(source, row), timeout=28)
 
