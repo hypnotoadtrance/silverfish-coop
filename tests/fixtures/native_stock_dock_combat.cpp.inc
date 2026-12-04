@@ -1048,6 +1048,31 @@ namespace
             value, bool_field(worker, STR("Alive"), true) ? 1 : 0, attributed ? 1 : 0, speed, displacement);
     }
 
+    std::optional<bool> dock_gas_overlap(U::UObject* sphere, U::AActor* worker)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        auto* character = find<U::UClass>(STR("/Script/Engine.Character"));
+        reflection::Call read{sphere, STR("/Script/Engine.PrimitiveComponent:GetOverlappingActors"), 2, 0x18};
+        auto* out = read.param<U::FArrayProperty>(STR("OverlappingActors"), 0, 0x10);
+        auto* inner = out ? U::CastField<U::FObjectProperty>(out->GetInner()) : nullptr;
+        auto* filter = read.param<U::FClassProperty>(STR("ClassFilter"), 0x10, sizeof(void*));
+        if (!character || !inner || !filter || !out->HasAnyPropertyFlags(U::CPF_OutParm) ||
+            inner->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/Engine.Actor"))) return {};
+        out->InitializeValue_InContainer(read.data.data());
+        filter->SetObjectPropertyValue(filter->ContainerPtrToValuePtr<void>(read.data.data()), character);
+        read.invoke(sphere);
+        U::FScriptArrayHelper hits(out, out->ContainerPtrToValuePtr<void>(read.data.data()));
+        bool found{};
+        for (int i = 0; i < hits.Num(); ++i)
+            if (inner->GetObjectPropertyValue(hits.GetRawPtr(i)) == worker)
+            {
+                found = true;
+                break;
+            }
+        out->DestroyValue_InContainer(read.data.data());
+        return found;
+    }
+
     std::string dock_launcher_payload(const Seat& seat, U::AActor* pawn, std::string_view verb,
         std::string_view kind, bool host)
     {
@@ -1162,6 +1187,26 @@ namespace
             simulate.invoke(mesh);
             const auto point = child->K2_GetActorLocation();
             return std::format("stock-dock-gas-anchor\t{:.4f},{:.4f},{:.4f}", point.X(), point.Y(), point.Z());
+        }
+        if (!flare && host && verb == "payload-gas-worker")
+        {
+            auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);
+            auto* worker = U::Cast<U::AActor>(dock_blast.worker.Get());
+            auto* cloud = object_field(object_field(child, STR("PoisonGass_Sphere_BP")), STR("ChildActor"));
+            auto* sphere = object_field(cloud, STR("Sphere"));
+            auto* health = field<U::FDoubleProperty>(worker, STR("Health"));
+            const auto center = zone_fixture_vector(sphere, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            if (!child || adopted != child || dock_blast.world.Get() != world || !stock_actor(worker, world, 3) ||
+                !cloud || !health || !center) return "dock_payload_fixture_worker_sample_unavailable";
+            const auto overlap = dock_gas_overlap(sphere, worker);
+            const auto at = worker->K2_GetActorLocation();
+            const auto& [x, y, z] = *center;
+            auto* attacker = object_field(worker, STR("LastDamagedMe"));
+            return std::format("stock-dock-gas-worker\t{:.6f}\t{}\t{}\t{}\t{:.4f}\t{}",
+                health->GetPropertyValueInContainer(worker), bool_field(worker, STR("Alive"), true),
+                attacker == dock_blast.shooter.Get(), overlap ? (*overlap ? "overlap" : "outside") : "schema-unavailable",
+                std::hypot(at.X() - x, at.Y() - y, at.Z() - z),
+                live(attacker) ? RC::to_utf8_string(attacker->GetPathName()) : "-");
         }
         if (!flare && host && verb == "payload-expose")
         {

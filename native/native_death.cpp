@@ -1841,7 +1841,7 @@ namespace
         auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
         if (resident)
         {
-            if (!resident_target(world, context)) return;
+            if (resident_death_scope.allow_friendly_fire || !resident_target(world, context)) return;
         }
         else if (!ready() || death_scope.allow_friendly_fire || !death_scope.local.address || death_scope.generation != generation ||
             Clock::now() >= death_scope.expires || !includes_pawn(death_scope, context)) return;
@@ -1852,23 +1852,12 @@ namespace
         }
         if (!parameters)
         {
-            if (!resident || !resident_death_scope.allow_friendly_fire) warn_missing_damage_frame();
+            warn_missing_damage_frame();
             return;
         }
 
         const auto& schema = resident ? resident_death_scope.friendly_fire : death_scope.friendly_fire;
-        auto* source = schema.instigator->ContainerPtrToValuePtr<void>(parameters);
-        auto* attacker = schema.instigator->GetObjectPropertyValue(source);
-        if (resident)
-        {
-            auto* shooter = silverfish::native_anomaly_fields::projectile_prop_shooter(world, attacker);
-            if (shooter && shooter->IsA(schema.instigator->GetPropertyClass().Get()))
-            {
-                schema.instigator->SetObjectPropertyValue(source, shooter);
-                attacker = shooter;
-            }
-            if (resident_death_scope.allow_friendly_fire) return;
-        }
+        auto* attacker = schema.instigator->GetObjectPropertyValue(schema.instigator->ContainerPtrToValuePtr<void>(parameters));
         if (attacker == context) return;
         if (resident ? !resident_target(world, attacker) : !includes_pawn(death_scope, attacker) || !qualified_roster(death_scope))
             return;
@@ -1894,6 +1883,32 @@ namespace
         }
     }
 
+    bool projectile_prop_damage_call(Unreal::UFunction* callee)
+    {
+        static const Unreal::FName deal_damage{STR("DealDamage")};
+        return callee && resident_death_scope.world.Get() && callee->GetFName() == deal_damage;
+    }
+
+    void attribute_projectile_prop_damage(Unreal::UObject* context, Unreal::UFunction* callee,
+                                         void* parameters, Unreal::FFrame* frame)
+    {
+        if (frame) parameters = frame->Object() == context ? frame->Locals() : nullptr;
+        if (!parameters || !live_object(context) || callee->GetReturnProperty() ||
+            callee->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net | Unreal::FUNC_Static)) return;
+        auto* instigator = damage_argument<Unreal::FObjectProperty>(callee, STR("Instigator"), false);
+        if (!instigator || instigator->HasAnyPropertyFlags(Unreal::CPF_ReferenceParm) ||
+            instigator->GetOffset_Internal() < 0 ||
+            instigator->GetOffset_Internal() + instigator->GetSize() > callee->GetParmsSize()) return;
+        auto* world = static_cast<Unreal::UWorld*>(resident_death_scope.world.Get());
+        auto* argument = instigator->ContainerPtrToValuePtr<void>(parameters);
+        auto* shooter = silverfish::native_anomaly_fields::projectile_prop_shooter(world,
+            instigator->GetObjectPropertyValue(argument));
+        if (!shooter || !shooter->IsA(instigator->GetPropertyClass().Get()) || !resident_visit_current(world)) return;
+        auto* receiver = Unreal::Cast<Unreal::AActor>(context);
+        if (receiver && silverfish::native_zone::visible_actor_level(receiver, world))
+            instigator->SetObjectPropertyValue(argument, shooter);
+    }
+
     void intercept_call(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* callee,
                         void* parameters, Unreal::FFrame* frame = nullptr)
     {
@@ -1903,6 +1918,8 @@ namespace
             return;
         }
         if (intercept_client_damage(iteration, context, callee, parameters, frame)) return;
+        if (!iteration.OriginalFunctionCallPrevented() && projectile_prop_damage_call(callee))
+            attribute_projectile_prop_damage(context, callee, parameters, frame);
         if (callee && callee == resident_death_scope.friendly_fire.damage)
         {
             intercept_friendly_fire(iteration, context, parameters, frame, true);
@@ -1927,7 +1944,8 @@ namespace
         if (context && callee && (callee == probe.die || callee == death_scope.die || callee == resident_death_scope.die ||
                                   callee == client_damage_scope.offhand ||
                                   callee == death_scope.friendly_fire.damage ||
-                                  callee == resident_death_scope.friendly_fire.damage || client_damage_scope.accepts(callee)))
+                                  callee == resident_death_scope.friendly_fire.damage || client_damage_scope.accepts(callee) ||
+                                  projectile_prop_damage_call(callee)))
         {
             // ProcessLocalScriptFunction receives the prepared callee frame on
             // UE 5.4. The caller has already consumed the argument expressions.

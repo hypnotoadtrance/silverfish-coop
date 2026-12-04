@@ -1497,15 +1497,21 @@ async def check_gas_damage(shared, fixture, engine, worker, identity, prefix, re
         exposed = False
         entered = await fixture_reply(fixture, 194, f"blast-enter-gas|{point}")
         assert entered == b"stock-dock-gas-worker-entered", entered
-        async with asyncio.timeout(8):
-            while True:
-                worker_outcome = await fixture_reply(fixture, 194, "blast-result")
-                tag, health, alive, credit, _, _ = worker_outcome.split(b"\t")
-                assert tag == b"stock-dock-blast-result", worker_outcome
-                if credit == b"1" and float(health) < float(npc_before):
-                    return {"npc_before": float(npc_before), "npc_health": float(health),
-                            "npc_alive": alive == b"1", "npc_credit": True}
-                await asyncio.sleep(.2)
+        sample = {}
+        try:
+            async with asyncio.timeout(8):
+                while True:
+                    raw = await fixture_reply(fixture, 194, f"payload-gas-worker|gas|{reference}")
+                    tag, health, alive, credit, overlap, distance, attacker = raw.decode("utf-8").split("\t")
+                    assert tag == "stock-dock-gas-worker", raw
+                    sample = {"npc_before": float(npc_before), "npc_health": float(health), "npc_alive": alive == "true",
+                              "npc_credit": credit == "true", "overlap": overlap, "distance_cm": float(distance),
+                              "last_damaged_by": attacker}
+                    if sample["npc_credit"] and sample["npc_health"] < sample["npc_before"]:
+                        return sample
+                    await asyncio.sleep(.25)
+        except TimeoutError as error:
+            raise AssertionError(f"The stock gas damage did not reach the expected worker outcome: {sample}") from error
     finally:
         try:
             if exposed:
