@@ -379,7 +379,7 @@ namespace silverfish::stock_power_fixture
     bool qualified(const power::Seat& seat, std::string_view name = {})
     {
         const auto* world = name == warehouse_latch ? STR("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P.CrossRoads_P")
-            : name == warehouse_circuit ? STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P")
+            : name == warehouse_circuit || name.starts_with("Prop_Radio01_C ") ? STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P")
             : STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P.Observitory_P");
         return env_flag(power_proof) && fixture_enabled() && available() && native_stock_door::qualified_seat(seat) &&
             standing(seat.pawn) && seat.world->GetPathName() == world;
@@ -478,8 +478,13 @@ namespace silverfish::stock_power_fixture
         std::string_view reason;
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
-        if (sample_media) return "stock-media-file\t" + state->media;
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (sample_media)
+        {
+            auto* player = object_field(actor, name.starts_with("Prop_Radio01_C ") ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
+            auto playing = silverfish::weather_reflection::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsPlaying"));
+            return playing == true && !state->media.empty() ? "stock-media-file\t" + state->media : "stock-media-not-playing";
+        }
         if (name == warehouse_latch)
         {
             auto* door = object_field(actor, STR("Door"));
@@ -650,7 +655,8 @@ namespace silverfish::stock_power_fixture
             outcome = invoke(pawn, box, target, power_proof);
             if (!missed(outcome))
             {
-                if (name == warehouse_latch || streamed_lever(name) || perdition_power(name))
+                if (name == warehouse_latch || streamed_lever(name) || perdition_power(name) ||
+                    name.starts_with("Prop_Radio01_C "))
                     pawn->K2_TeleportTo(original, facing);
                 return std::string(outcome);
             }

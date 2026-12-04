@@ -2189,7 +2189,7 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint, 
     stock = await fixture.action(28, actor)
     assert stock in (b"power\t0\tnone", b"power\t1\tnone"), stock
     state = stock.split(b"\t")[1] == b"1"
-    verify_media = label == "power"
+    verify_media = label in ("power", "warehouse-radio")
     runtime.write_json(shared / f"b-stock-{label}-placed.json",
                        {**identity, "actor": actor, "state": state, "verify_media": verify_media})
     changed = await message(shared / f"a-stock-{label}-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)

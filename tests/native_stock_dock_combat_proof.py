@@ -35,6 +35,7 @@ RECONCILIATION_SHOT = 2
 DOCK = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
 WORKER = f"{DOCK}.Tut_Dock_P:PersistentLevel.NPC_Survivor_Worker_C_2"
 WAREHOUSE_CIRCUIT = f"CircutBox_BP_C {DOCK}.Tut_Dock_P:PersistentLevel.CircutBox_BP_C_1"
+WAREHOUSE_RADIO = f"Prop_Radio01_C {DOCK}.Tut_Dock_P:PersistentLevel.Prop_Radio01_C_3"
 WAREHOUSE_PLANK = "Dest_WoodPlank_BP_C_1"
 POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 SHOTGUN_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_SHOTGUN_PROOF"
@@ -2170,8 +2171,12 @@ async def guest(shared, fixture, client, identity, role_frame):
         record(shared, "a-stock-dock-combat-outcome", identity, verified=False, reason="entry-approach")
         return identity
     if os.environ.get(POWER_FLAG) == "1":
+        from ._native_stock_zone_travel_fixture import prove_guest_power
+
         await run_optional(shared, current, "a", warehouse_switch(shared, fixture, current, host=False),
                            name="warehouse-circuit", area=DOCK, timeout=35)
+        await run_optional(shared, current, "a", prove_guest_power(
+            shared, fixture, client, current, label="warehouse-radio"), name="warehouse-radio", area=DOCK, timeout=38)
     if os.environ.get(DEBRIS_FLAG) == "1":
         await run_optional(shared, current, "a", guest_warehouse_roster(shared, fixture, client, current),
                            name="warehouse-debris", area=DOCK, timeout=40)
@@ -2238,8 +2243,13 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         return pawn
     current, current_pawn = arrived
     if os.environ.get(POWER_FLAG) == "1":
+        from ._native_stock_zone_travel_fixture import prove_host_power
+
         await run_optional(shared, current, "b", warehouse_switch(shared, fixture, current, host=True),
                            name="warehouse-circuit", area=DOCK, timeout=35)
+        await run_optional(shared, current, "b", prove_host_power(
+            shared, fixture, engine, worker, current, checkpoint, label="warehouse-radio", actor=WAREHOUSE_RADIO),
+            name="warehouse-radio", area=DOCK, timeout=38)
     if os.environ.get(DEBRIS_FLAG) == "1":
         await run_optional(shared, current, "b", host_warehouse_roster(shared, fixture, engine, worker, current, checkpoint),
                            name="warehouse-debris", area=DOCK, timeout=40)
