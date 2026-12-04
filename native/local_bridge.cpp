@@ -260,7 +260,8 @@ namespace
         resident_door_dispatch, resident_door_project, resident_door_preview_cancel, resident_lockpick, resident_lockpick_project,
         resident_equipment_select, resident_weapon_reload, resident_inventory_layout,
         resident_personal_consumable, resident_cooked_meal, resident_passive_tick,
-        resident_weapon_shot, resident_weapon_contact, resident_weapon_reload_result, resident_melee_contact, resident_dig_contact, resident_throwable,
+        resident_weapon_shot, resident_weapon_contact, resident_weapon_prop_ack, resident_weapon_reload_result,
+        resident_melee_contact, resident_dig_contact, resident_throwable,
         resident_power_report, resident_power_project, resident_power_release, resident_ladder_apply,
         resident_breakables_project, resident_acid_project, resident_fixed_project, resident_drum_fire_project,
         resident_mobile_canisters_project, resident_stock_explosion_play, resident_electrodes_project, resident_angler_project,
@@ -657,6 +658,7 @@ namespace
                 if (action == drum_fire_action) return NativeCommand::resident_drum_fire_project;
                 if (action == canisters_action) return NativeCommand::resident_mobile_canisters_project;
                 if (action == stock_explosion_action) return NativeCommand::resident_stock_explosion_play;
+                if (action == "native-resident-weapon-prop-ack") return NativeCommand::resident_weapon_prop_ack;
                 if (action == electrodes_action) return NativeCommand::resident_electrodes_project;
                 if (action == angler_action) return NativeCommand::resident_angler_project;
                 if (action == jammer_action) return NativeCommand::resident_jammer_project;
@@ -4074,6 +4076,7 @@ namespace
         int projectile_count{};
         std::uint32_t contact_ordinals{}, detonation_ordinals{};
         std::vector<ResidentContactReceipt> contacts;
+        std::array<std::uint8_t, silverfish::native_guest_item::resident_projectile_limit> prop_ordinals{};
     };
     thread_local std::deque<ResidentShotReceipt> resident_shot_receipts;
 
@@ -7345,6 +7348,33 @@ namespace
         auto* projectile = RC::Unreal::Cast<RC::Unreal::UClass>(shot.projectile.Get());
         if (!projectile) return {"native_weapon_contact_payload"};
 
+        constexpr std::string_view prop = "!prop|";
+        if (impacts.starts_with(prop))
+        {
+            impacts.remove_prefix(prop.size());
+            const auto separator = impacts.find('|');
+            if (separator == impacts.npos) return {"native_weapon_contact_prop_fields"};
+            const auto ordinal = title_number<unsigned>(impacts.substr(0, separator));
+            impacts.remove_prefix(separator + 1);
+            const auto next = impacts.find('|');
+            if (next == impacts.npos) return {"native_weapon_contact_prop_fields"};
+            const auto child = title_number<unsigned>(impacts.substr(0, next));
+            if (!ordinal || *ordinal >= static_cast<unsigned>(shot.projectile_count) || !child ||
+                *child >= silverfish::native_guest_primary_input::projectile_prop_limit)
+                return {"native_weapon_contact_prop_fields"};
+            auto& known = shot.prop_ordinals[*ordinal];
+            const auto bit = static_cast<std::uint8_t>(1u << *child);
+            if (known & bit) return {"native_weapon_contact_operation_conflict"};
+            known |= bit;
+            const auto reference = silverfish::native_anomaly_fields::settle_projectile_prop(guest.host.world,
+                guest.pawn, projectile, silverfish::native_save_scope::selected_id(), impacts.substr(next + 1));
+            const ResidentShotOutcome outcome = reference
+                ? ResidentShotOutcome{"applied", std::format("prop:{}", reference)}
+                : ResidentShotOutcome{"native_weapon_contact_prop_unavailable"};
+            shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect, sequence});
+            return outcome;
+        }
+
         constexpr std::string_view detonation = "!blast|";
         if (impacts.starts_with(detonation))
         {
@@ -7567,6 +7597,21 @@ namespace
         append_loot_columns(output, {"native-resident-stock-switch-reply", "1", fields[0], phase, area,
             std::to_string(sequence), pawn, error.empty() ? "accepted" : "error", error});
         output.append(rows);
+        publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
+    }
+
+    void dispatch_projectile_prop_ack(std::int64_t ticket, std::span<const std::string_view> fields,
+        RC::Unreal::UEngine* engine)
+    {
+        if (!claim_native_command(ticket, NativeCommand::resident_weapon_prop_ack, fields.size() == 6)) return;
+        auto* world = silverfish::native_title_startup::command_world(engine);
+        const auto sequence = title_number<std::uint64_t>(fields[4]);
+        const auto reference = title_number<unsigned>(fields[5]);
+        const bool accepted = sequence && reference && silverfish::native_guest_primary_input::acknowledge_projectile_prop(
+            world, fields[2], fields[3], *sequence, *reference);
+        std::string output;
+        append_loot_columns(output, {"native-resident-weapon-prop-ack-reply", "1", fields[0], fields[2],
+            fields[3], fields[4], fields[5], accepted ? "accepted" : "error"});
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
@@ -9779,6 +9824,8 @@ namespace
             dispatch_resident_sealed_package(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_tape_project)
             dispatch_resident_tape_project(ticket, fields, *snapshot, engine);
+        else if (action == NativeCommand::resident_weapon_prop_ack)
+            dispatch_projectile_prop_ack(ticket, fields, engine);
         else if (action == NativeCommand::resident_tape_notice)
             dispatch_resident_tape_notice(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::resident_cash_popup)
@@ -10744,6 +10791,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
     const bool resident_lockpick = native_action == NativeCommand::resident_lockpick;
     const bool resident_lockpick_project = native_action == NativeCommand::resident_lockpick_project;
     const bool resident_select = native_action == NativeCommand::resident_equipment_select;
+    const bool projectile_prop_ack = native_action == NativeCommand::resident_weapon_prop_ack;
     const bool resident_reload = native_action == NativeCommand::resident_weapon_reload;
     const bool resident_layout = native_action == NativeCommand::resident_inventory_layout;
     const bool resident_consumable = native_action == NativeCommand::resident_personal_consumable ||
@@ -10817,7 +10865,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
                           && !reload_fixture && !reload_project && !inventory_apply && !door_project && !door_preview_cancel &&
                           !resident_lockpick_project && !resident_loot
                           && !power_project && !power_release && !world_roster_project && !resident_weather && !resident_spatial_cues &&
-                          !resident_avatar &&
+                          !resident_avatar && !projectile_prop_ack &&
                           !resident_quest && !resident_shop_view &&
                           !resident_shop_item && !resident_ammo_guest && !resident_wallet_sync && !resident_barter_view && !sewer_guest &&
                           !resident_reputation && !guest_carry_arm && !guest_carry_refuse && !mindcore_lease && !tape_project && !tape_notice && !cash_popup &&
@@ -10846,6 +10894,7 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_lockpick_project && (parsed->count < 5 || parsed->count > 7)) ||
             (resident_select && parsed->count != 6) ||
             (resident_reload && parsed->count != 7 && parsed->count != 8) ||
+            (projectile_prop_ack && parsed->count != 6) ||
             ((resident_layout || resident_consumable) && parsed->count != 6) ||
             (resident_combat && parsed->count != (native_action == NativeCommand::resident_throwable ? 9 : 8)) ||
             (power_report && parsed->count != 6) || (power_release && parsed->count != 5) ||

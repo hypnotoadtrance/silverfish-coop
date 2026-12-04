@@ -29,6 +29,10 @@ namespace silverfish::native_guest_primary_input
     };
 
     void observe_projectile_detonation(RC::Unreal::AActor* projectile, std::string_view payload);
+    inline constexpr unsigned projectile_prop_limit = 4;
+    void observe_projectile_prop(RC::Unreal::AActor* projectile, RC::Unreal::AActor* actor);
+    bool acknowledge_projectile_prop(RC::Unreal::UWorld* world, std::string_view session,
+        std::string_view visit, std::uint64_t sequence, unsigned reference);
     bool can_queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save);
     std::uint64_t queue_local_reload(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string& body);
 

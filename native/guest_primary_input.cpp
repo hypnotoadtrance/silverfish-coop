@@ -1,4 +1,5 @@
 #include "guest_primary_input.hpp"
+#include "anomaly_fields.hpp"
 #include "campaign_npc.hpp"
 #include "content_paths.hpp"
 #include "host_dig.hpp"
@@ -12,6 +13,7 @@
 #include "local_bridge.hpp"
 #include "loot_crate_input.hpp"
 #include "stock_recoil.hpp"
+#include "stock_prop_motion.hpp"
 #include "resident_avatar_equipment.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
@@ -1515,6 +1517,7 @@ namespace
         U::FWeakObjectPtr actor;
         std::optional<ResidentImpact> impact;
         std::string detonation;
+        std::array<U::FWeakObjectPtr, silverfish::native_guest_primary_input::projectile_prop_limit> props{};
     };
 
     struct StockShot
@@ -1539,6 +1542,17 @@ namespace
         Clock::time_point expires;
         int ordinal;
         bool direct_contact{}, detonated{};
+        unsigned num_props{};
+    };
+
+    struct ProjectileProp
+    {
+        U::FWeakObjectPtr actor;
+        Guid guid;
+        std::uint64_t shot, report{};
+        int ordinal;
+        unsigned child, reference{};
+        Clock::time_point next_check{};
     };
 
     struct LocalNpcContact
@@ -1589,6 +1603,7 @@ namespace
         std::optional<StockShot> active;
         std::optional<StockImpactCall> contact;
         std::deque<PendingImpact> impacts;
+        std::deque<ProjectileProp> props;
         std::deque<ShotRecord> records;
         std::optional<FixtureImpactWitness> fixture_impact;
         std::pair<std::uint64_t, std::string> fixture_flight;
@@ -1680,6 +1695,62 @@ namespace
             std::format("{}|{}|!blast|{}|{}", shot, shot_guid(guid),
                 ordinal == single_projectile_ordinal ? 0 : ordinal, payload), WeaponRecordKind::contact});
         return true;
+    }
+
+    void record_projectile_prop(U::UObject* actor, const Guid& guid,
+        std::uint64_t shot, int ordinal, unsigned child)
+    {
+        auto& props = resident_shots.props;
+        if (props.size() >= resident_pending_projectile_limit ||
+            std::ranges::any_of(props, [actor](const auto& prop) { return prop.actor.Get() == actor; })) return;
+        props.push_back({actor, guid, shot, 0, ordinal == single_projectile_ordinal ? 0 : ordinal, child});
+    }
+
+    void update_projectile_props(U::UWorld* world, Clock::time_point now)
+    {
+        namespace motion = silverfish::native_stock_prop_motion;
+        auto& current = resident_shots;
+        if (current.props.empty()) return;
+        std::vector<U::FWeakObjectPtr> retired;
+        for (auto it = current.props.begin(); it != current.props.end();)
+        {
+            auto& prop = *it;
+            auto* actor = U::Cast<U::AActor>(prop.actor.Get());
+            if (!live(actor) || actor->GetWorld() != world)
+            {
+                it = current.props.erase(it);
+                continue;
+            }
+            if (!prop.report && now >= prop.next_check && current.records.size() < resident_shot_limit &&
+                resident_shot_sequence < max_sequence)
+            {
+                prop.next_check = now + std::chrono::milliseconds{50};
+                const auto payload = silverfish::native_anomaly_fields::sample_projectile_prop(world, actor);
+                if (!payload.empty())
+                {
+                    prop.report = ++resident_shot_sequence;
+                    current.records.push_back({prop.report, std::format("{}|{}|!prop|{}|{}|{}",
+                        prop.shot, shot_guid(prop.guid), prop.ordinal, prop.child, payload), WeaponRecordKind::contact});
+                }
+            }
+            if (prop.reference && now >= prop.next_check)
+            {
+                prop.next_check = now + std::chrono::milliseconds{50};
+                auto* replica = motion::resolve_guest_runtime_reference(world, current.seat.server.Get(), prop.reference);
+                if (replica && replica->GetClassPrivate() == actor->GetClassPrivate())
+                {
+                    retired.emplace_back(prop.actor);
+                    it = current.props.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        for (const auto& retained : retired)
+        {
+            auto* actor = U::Cast<U::AActor>(retained.Get());
+            if (current_resident_shooter() && live(actor) && actor->GetWorld() == world) actor->K2_DestroyActor();
+        }
     }
 
     void freeze_contact_batch(std::deque<ShotRecord>& records)
@@ -2155,7 +2226,6 @@ namespace
             if (report && npc)
                 contact = StockImpactCall{projectile, function, frame, source, 0, *npc, report, !impact->bone.empty()};
             shot->direct_contact = false;
-            if (shot->detonated) impacts.erase(shot);
         }
     }
 
@@ -2385,9 +2455,12 @@ namespace
             const bool detonated = !birth.detonation.empty();
             if (detonated) queue_resident_detonation(serial, shot.guid, reported_ordinal, birth.detonation);
             const bool direct = shot.direct_contact && !birth.impact;
-            if ((!direct && detonated) || !birth.actor.Get()) continue;
+            unsigned child{};
+            for (const auto& prop : birth.props)
+                if (auto* actor = prop.Get()) record_projectile_prop(actor, shot.guid, serial, reported_ordinal, child++);
+            if (!birth.actor.Get()) continue;
             if (pending.size() == resident_pending_projectile_limit) pending.pop_front();
-            pending.push_back({birth.actor, shot.guid, serial, shot.projectile_expires, reported_ordinal, direct, detonated});
+            pending.push_back({birth.actor, shot.guid, serial, shot.projectile_expires, reported_ordinal, direct, detonated, child});
         }
     }
 
@@ -2715,6 +2788,7 @@ namespace silverfish::native_guest_primary_input
         // Geometry is already queued if a stock impact never reaches its matching post callback.
         current.contact.reset();
         const auto now = Clock::now();
+        update_projectile_props(snapshot.world, now);
         if (auto& witness = current.fixture_impact; witness && (witness->saw_impact || now >= witness->expires))
         {
             if (!witness->saw_impact)
@@ -2771,8 +2845,47 @@ namespace silverfish::native_guest_primary_input
             !queue_resident_detonation(recorded->shot, recorded->guid, recorded->ordinal, payload)) return;
         if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == recorded->shot)
             witness->saw_impact = true;
-        if (recorded->direct_contact) recorded->detonated = true;
-        else pending.erase(recorded);
+        recorded->detonated = true;
+    }
+
+    void observe_projectile_prop(U::AActor* projectile, U::AActor* actor)
+    {
+        if (!projectile || !actor || !U::IsInGameThreadRaw() || !current_resident_shooter() ||
+            actor->GetWorld() != resident_shots.seat.world.Get() ||
+            object_field(projectile, STR("Instigator")) != resident_shots.seat.pawn.Get()) return;
+        if (auto& active = resident_shots.active; active)
+        {
+            const auto birth = std::ranges::find_if(active->projectiles, [projectile](const auto& entry) {
+                return entry.actor.Get() == projectile;
+            });
+            if (birth != active->projectiles.end())
+            {
+                if (std::ranges::none_of(birth->props, [actor](const auto& prop) { return prop.Get() == actor; }))
+                    if (const auto slot = std::ranges::find_if(birth->props, [](const auto& prop) { return !prop.Get(); });
+                        slot != birth->props.end()) *slot = actor;
+                return;
+            }
+        }
+        const auto now = Clock::now();
+        const auto recorded = std::ranges::find_if(resident_shots.impacts, [=](const auto& entry) {
+            return entry.expires > now && entry.projectile.Get() == projectile;
+        });
+        if (recorded != resident_shots.impacts.end() && recorded->num_props < projectile_prop_limit)
+            record_projectile_prop(actor, recorded->guid, recorded->shot, recorded->ordinal, recorded->num_props++);
+    }
+
+    bool acknowledge_projectile_prop(U::UWorld* world, std::string_view session, std::string_view visit,
+        std::uint64_t sequence, unsigned reference)
+    {
+        auto& current = resident_shots;
+        if (!U::IsInGameThreadRaw() || !sequence || !reference || reference > 65535 ||
+            current.seat.world.Get() != world || current.session != session || current.visit != visit ||
+            !current_resident_shooter()) return false;
+        const auto found = std::ranges::find(current.props, sequence, &ProjectileProp::report);
+        if (found == current.props.end()) return true;
+        if (found->reference && found->reference != reference) return false;
+        found->reference = reference;
+        return true;
     }
 
     void retire_resident_shots()
@@ -2831,7 +2944,8 @@ namespace silverfish::native_guest_primary_input
         const bool aim_for_detonation = !target && env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF") &&
             (projectile_name == U::FName{STR("Projectile_40mmGrenade_01_C")} ||
              projectile_name == U::FName{STR("Projectile_40mm_Thermo_C")} ||
-             projectile_name == U::FName{STR("Projectile_40mm_Flare_C")});
+             projectile_name == U::FName{STR("Projectile_40mm_Flare_C")} ||
+             projectile_name == U::FName{STR("Projectile_40mm_Gas_C")});
 
         auto* action = find<U::UObject>(action_path);
         auto* action_type = find<U::UClass>(STR("/Script/EnhancedInput.InputAction"));

@@ -397,24 +397,25 @@ namespace
         references = {};
     }
 
-    bool publish_reference(U::UWorld* world, U::UObject* actor)
+    unsigned publish_reference(U::UWorld* world, U::UObject* actor)
     {
-        if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit) return false;
-        if (std::ranges::any_of(references.entries, [actor](const auto& item) { return item.second.actor.Get() == actor; }))
-            return true;
+        const auto existing = std::ranges::find_if(references.entries,
+            [actor](const auto& item) { return item.second.actor.Get() == actor; });
+        if (existing != references.entries.end()) return existing->first;
+        if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit) return 0;
         const auto reference = ++reference_serial;
         const U::FWeakObjectPtr source{actor};
         auto* marker = silverfish::native_stock_actor_reference::spawn(
             world, static_cast<U::AActor*>(actor), runtime_reference_height + reference);
-        if (!marker) return false;
+        if (!marker) return 0;
         if (source.Get() == actor && silverfish::native_stock_actor_reference::publish(marker) &&
             marker_reference(marker, find<U::UClass>(marker_type), world, actor, true) == reference)
         {
             references.entries.emplace(reference, RuntimeReferences::Entry{actor, marker});
-            return true;
+            return reference;
         }
         retire_marker(marker, world);
-        return false;
+        return 0;
     }
 
     unsigned grip_reference(U::UObject* marker, U::UWorld* world, bool host)
@@ -851,32 +852,49 @@ namespace silverfish::native_stock_prop_motion
             ? prop_root(actor, world, host) : nullptr;
     }
 
-    unsigned guest_runtime_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
+    std::pair<unsigned, U::AActor*> find_guest_runtime(U::UWorld* world, U::UObject* connection,
+        U::UObject* actor, unsigned wanted)
     {
         auto* driver = object_field(world, STR("NetDriver"));
-        if (!runtime_body(world, actor, false) || !live(connection) || !live(driver) ||
+        if (!live(connection) || !live(driver) ||
             object_field(driver, STR("ServerConnection")) != connection ||
-            object_field(connection, STR("Driver")) != driver) return 0;
+            object_field(connection, STR("Driver")) != driver) return {};
         auto* channels = member<U::FArrayProperty>(connection, STR("OpenChannels"));
         auto* channel = channels ? U::CastField<U::FObjectProperty>(channels->GetInner()) : nullptr;
         auto* channel_class = find<U::UClass>(STR("/Script/Engine.Channel"));
         auto* actor_channel = find<U::UClass>(STR("/Script/Engine.ActorChannel"));
         auto* type = find<U::UClass>(marker_type);
         if (!type || !actor_channel || !channel_class || !channel || channel->GetArrayDim() != 1 ||
-            channel->GetPropertyClass().Get() != channel_class) return 0;
+            channel->GetPropertyClass().Get() != channel_class) return {};
         U::FScriptArrayHelper rows(channels, channels->ContainerPtrToValuePtr<void>(connection));
-        if (rows.Num() < 0 || rows.Num() > 8192) return 0;
-        unsigned reference{};
+        if (rows.Num() < 0 || rows.Num() > 8192) return {};
+        std::pair<unsigned, U::AActor*> match{};
         for (int index = 0; index < rows.Num(); ++index)
         {
             auto* entry = channel->GetObjectPropertyValue(rows.GetRawPtr(index));
             if (!live(entry) || entry->GetClassPrivate() != actor_channel ||
                 object_field(entry, STR("Connection")) != connection) continue;
-            const auto matched = marker_reference(object_field(entry, STR("Actor")), type, world, actor, false);
-            if (matched && reference && reference != matched) return 0;
-            if (matched) reference = matched;
+            auto* marker = object_field(entry, STR("Actor"));
+            if (!live(marker) || marker->GetClassPrivate() != type) continue;
+            auto* owner = actor ? actor : object_field(marker, STR("Owner"));
+            const auto reference = marker_reference(marker, type, world, owner, false);
+            if (!reference || (wanted && wanted != reference)) continue;
+            if (match.first && (match.first != reference || match.second != owner)) return {};
+            match = {reference, U::Cast<U::AActor>(owner)};
         }
-        return reference;
+        return match;
+    }
+
+    unsigned guest_runtime_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
+    {
+        return runtime_body(world, actor, false) ? find_guest_runtime(world, connection, actor, 0).first : 0;
+    }
+
+    U::AActor* resolve_guest_runtime_reference(U::UWorld* world, U::UObject* connection, unsigned reference)
+    {
+        if (!U::IsInGameThreadRaw() || !reference || reference > reference_limit) return nullptr;
+        auto [id, actor] = find_guest_runtime(world, connection, nullptr, reference);
+        return id == reference && runtime_body(world, actor, false) ? actor : nullptr;
     }
 
     U::AActor* resolve_runtime_reference(U::UWorld* world, std::string_view scope, unsigned reference)
@@ -991,11 +1009,17 @@ namespace silverfish::native_stock_prop_motion
             references.entries.size() < runtime_capacity && reference_serial < reference_limit;
     }
 
+    unsigned publish_runtime_prop(U::UWorld* world, U::UObject* actor, std::string_view scope)
+    {
+        if (can_publish_adopted_loot(world, scope) && eligible_loot_body(world, actor) &&
+            ((flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true) ||
+             publish_rigid_motion(actor))) return publish_reference(world, actor);
+        return 0;
+    }
+
     bool publish_adopted_loot(U::UWorld* world, U::UObject* actor, std::string_view scope)
     {
-        return can_publish_adopted_loot(world, scope) && eligible_loot_body(world, actor) &&
-            ((flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true) ||
-             publish_rigid_motion(actor)) && publish_reference(world, actor);
+        return publish_runtime_prop(world, actor, scope) != 0;
     }
 
     bool ordinary_host_holds_item(U::UWorld* world, U::UObject* actor, U::UObject* save)

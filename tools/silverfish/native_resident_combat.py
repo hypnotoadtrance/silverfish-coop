@@ -6,7 +6,7 @@ import time
 
 from . import (native_anomaly_effects, native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
-from .content_paths import actor_source_map, named_actor
+from .content_paths import actor_source_map, item_class_name, named_actor
 from .guest_weapon_profiles import AMMO_BY_PATH
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
@@ -19,7 +19,8 @@ DIG = "native-resident-dig-contact"
 RELOAD = "native-resident-weapon-reload-result"
 ACTIONS = (SHOT, CONTACT, MELEE, DIG, RELOAD)
 RECOVER_SUFFIX = "-recover"
-LOCAL_COMMANDS = (*ACTIONS, *(action + RECOVER_SUFFIX for action in ACTIONS))
+PROP_ACK = "native-resident-weapon-prop-ack"
+LOCAL_COMMANDS = (*ACTIONS, *(action + RECOVER_SUFFIX for action in ACTIONS), PROP_ACK)
 INPUTS = tuple(action.encode("ascii") + b"\t" for action in ACTIONS)
 MAX_BODY = 640
 MAX_MELEE_BODY = 768
@@ -32,6 +33,9 @@ _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
 _MAX_PROJECTILES = 32
 _DETONATION = "!blast"
+_PROP = "!prop"
+_MAX_PROPS_PER_PROJECTILE = 4
+_PROP_EFFECT = re.compile(r"prop:([1-9][0-9]{0,4})")
 _PELLET_ORDINAL = re.compile(r"#(?:0|[1-9][0-9]?)")
 _PELLET_EFFECT = re.compile(rf"pellets:[dkx]{{1,{_MAX_PROJECTILES}}}")
 _REFUSAL = re.compile(r"(?:native_weapon_(?:shot|contact|reload)_|native_melee_|reported_contact_|stock_guest_dig_|mutation_unverified_)[a-z0-9_]{1,88}")
@@ -50,6 +54,12 @@ class ContactInput(native_inventory_layout.PersonalInput):
 
     def verifies(self, proof, character, operation):
         return super().verifies(proof, character, operation) and _contact_effect(self.body, proof.get("effect"))
+
+
+class ProjectilePropInput(ContactInput):
+    async def project(self, client, proof):
+        _, reference = proof["effect"].split(":", 1)
+        await client.bridge.command(PROP_ACK, *self.scope[:2], str(self.sequence), reference, timeout=.75)
 
 
 class MeleeContactInput(native_inventory_layout.PersonalInput):
@@ -107,6 +117,8 @@ def parse_body(action: str, body: str, sequence: int) -> tuple:
         raise ValueError("Invalid native projectile contact")
     if impacts.startswith(_DETONATION + "|"):
         return shot, guid, _DETONATION, *_parse_detonation(impacts)
+    if impacts.startswith(_PROP + "|"):
+        return shot, guid, _PROP, *_parse_projectile_prop(impacts)
     if not impacts.startswith("#"):
         return shot, guid, *_parse_contact_geometry(impacts)
 
@@ -178,28 +190,46 @@ def _check_reload_credits(returned: str, loaded: int, used: set[str]) -> None:
         raise ValueError("Returned ammunition does not match the old magazine")
 
 
+def _contact_vectors(rows):
+    values = []
+    for vector, bounds in rows:
+        fields = vector.split(",")
+        if len(fields) != len(bounds) or any(not _POINT.fullmatch(value) for value in fields):
+            raise ValueError("Invalid stock projectile vector")
+        parsed = tuple(map(float, fields))
+        if any(not minimum <= value <= limit for value, (minimum, limit) in zip(parsed, bounds, strict=True)):
+            raise ValueError("Invalid stock projectile vector bounds")
+        values.append(parsed)
+    return values
+
+
 def _parse_detonation(body: str) -> tuple:
     _, ordinal, cue, center, presentation, flags, radius, maximum = body.split("|")
     if (not _ROUNDS.fullmatch(ordinal) or int(ordinal) >= _MAX_PROJECTILES
             or cue not in native_anomaly_effects.PROJECTILE_CUES or flags not in "01234567" or len(flags) != 1):
         raise ValueError("Invalid stock projectile detonation")
-    values = []
-    for vector, bounds in (
+    values = _contact_vectors((
         (center, ((-1e7, 1e7),) * 3),
         (presentation, ((0, 10), (0, 10), (0, 100000), (0, 100))),
         (radius, ((0, 100000),) * 11),
         (maximum, ((0, 100000),) * 11),
-    ):
-        fields = vector.split(",")
-        if len(fields) != len(bounds) or any(not _POINT.fullmatch(value) for value in fields):
-            raise ValueError("Invalid stock projectile detonation fields")
-        parsed = tuple(map(float, fields))
-        if any(not minimum <= value <= limit for value, (minimum, limit) in zip(parsed, bounds, strict=True)):
-            raise ValueError("Invalid stock projectile detonation bounds")
-        values.append(parsed)
+    ))
     if values[1][0] <= 0:
         raise ValueError("Invalid stock projectile effect scale")
     return int(ordinal), cue, values[0], values[1], int(flags), values[2], values[3]
+
+
+def _parse_projectile_prop(body: str) -> tuple:
+    _, ordinal, child, path, point, rotation, scale, velocity, spin, landed = body.split("|")
+    if (not _ROUNDS.fullmatch(ordinal) or int(ordinal) >= _MAX_PROJECTILES
+            or not _ROUNDS.fullmatch(child) or int(child) >= _MAX_PROPS_PER_PROJECTILE
+            or not item_class_name(path) or landed not in ("0", "1")):
+        raise ValueError("Invalid stock projectile prop")
+    pose = _contact_vectors((
+        (point, ((-1e7, 1e7),) * 3), (rotation, ((-360, 360),) * 3), (scale, ((.05, 8),) * 3),
+        (velocity, ((-24000, 24000),) * 3), (spin, ((-24000, 24000),) * 3),
+    ))
+    return int(ordinal), int(child), path, *pose, landed == "1"
 
 
 def _parse_contact_geometry(body: str) -> tuple:
@@ -233,6 +263,9 @@ def _contact_effect(body: str, effect: str) -> bool:
     geometry = body.split("|", 2)[-1]
     if geometry.startswith(_DETONATION + "|"):
         return effect == "detonated"
+    if geometry.startswith(_PROP + "|"):
+        match = _PROP_EFFECT.fullmatch(effect) if isinstance(effect, str) else None
+        return match is not None and int(match[1]) <= 65535
     if not geometry.startswith("#"):
         return effect in ("damaged", "defeated")
     return (isinstance(effect, str) and _PELLET_EFFECT.fullmatch(effect) is not None
@@ -244,10 +277,11 @@ def parse_input(record: bytes) -> native_inventory_layout.PersonalInput | None:
         if fields := native_inventory_layout.scoped_input(record, prefix,
                 record_limit=MAX_RELOAD_BODY + 1024 if action == RELOAD else native_inventory_layout.INPUT_LIMIT):
             try:
-                parse_body(action, fields[2], fields[1])
+                report = parse_body(action, fields[2], fields[1])
             except ValueError:
                 return None
-            return _REPORT[action](*fields)
+            record = ProjectilePropInput if action == CONTACT and report[2] == _PROP else _REPORT[action]
+            return record(*fields)
     return None
 
 
@@ -257,6 +291,10 @@ class ShotReceiptError(LocalCommandReplyUnavailable):
 
 def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     row = raw[:-1].split("\t") if len(raw) <= 1100 and raw.endswith("\n") and raw.isascii() else ()
+    if len(fields) == 6 and fields[1] == PROP_ACK:
+        if tuple(row) != (PROP_ACK + "-reply", "1", fields[0], *fields[2:], "accepted"):
+            raise ShotReceiptError("The projectile prop acknowledgment did not match the guest visit")
+        return {"status": "accepted"}
     if len(row) != 11 or len(fields) != 8:
         raise ShotReceiptError("Invalid native stock shot receipt")
     tag, schema, nonce, area, pawn, character, visit, sequence, operation, status, effect = row
@@ -302,7 +340,7 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
         if self.quarantined.get(character) == visit:
             raise party.RuleError("native_weapon_shot_verification_required")
-        if action == CONTACT and report[2] != _DETONATION:
+        if action == CONTACT and report[2] not in (_DETONATION, _PROP):
             geometry = report[2]
             actors = [row[1] for row in geometry] if isinstance(geometry, tuple) else [geometry]
             # Native settlement resolves a spawned NPC reference to its live owner in this visit's world.

@@ -24,6 +24,8 @@ PELLETS = f"1|{GUID}|#7|npc:65535|1,2,3|4000.25,0,-10;#2|{TARGET}|1,2,4|4001,0,-
 
 DETONATION = (f"1|{GUID}|!blast|0|projectilefrag|1,2,3|1,0.8,800,0|5|"
               "800,0,0,0,0,0,0,0,0,0,500|400,0,0,0,0,0,0,0,0,0,250")
+PAYLOAD_CLASS = "/Game/Assets/StaticMeshes/Mesh_Props/Prop_GasGren_40mm.Prop_GasGren_40mm_C"
+PROP_CONTACT = f"1|{GUID}|!prop|0|0|{PAYLOAD_CLASS}|1,2,3|10,20,30|1,1,1|4.5,5,6|0,0,0|0"
 MELEE_CONTACT = f"{GUID}|{TARGET};Mesh;0;0;8;1;0;0;750;0;" + ";".join(["0"] * 10 + ["12", "spine_02"])
 DIG_CONTACT = f"{GUID}|contact:1.0000,2.0000,-3.0000,0.000000,0.000000,1.000000:/Game/Physics/Dirt.Dirt"
 
@@ -178,6 +180,32 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("damaged", "-"), fields)
 
+    async def test_projectile_prop_report_and_ack_use_the_exact_receipt_identity(self):
+        record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),
+                                                AREA, PAWN, "2", PROP_CONTACT)).encode("ascii"))
+        self.assertIsInstance(record, combat.ProjectilePropInput)
+        self.assertEqual(combat.parse_body(combat.CONTACT, record.body, 2)[:7],
+                         (1, GUID, "!prop", 0, 0, PAYLOAD_CLASS, (1, 2, 3)))
+        for malformed in (PROP_CONTACT.replace("!prop|0|0", "!prop|0|4"),
+                          PROP_CONTACT.replace("4.5,5,6", "24001,5,6"),
+                          PROP_CONTACT.replace(PAYLOAD_CLASS, "/Script/Engine.Actor")):
+            with self.subTest(body=malformed), self.assertRaises(ValueError):
+                combat.parse_body(combat.CONTACT, malformed, 2)
+
+        fields = OP, combat.CONTACT, PAWN, OWNER, EPOCH, "2", PROP_CONTACT, f"op:{OP}"
+        receipt = (combat.CONTACT + f"-reply\t1\t{OP}\t{AREA}\t{PAWN}\t{OWNER}\t{EPOCH}\t2\top:{OP}"
+                   "\tapplied\tprop:19\n")
+        proof = combat.parse_reply(receipt, fields)
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(receipt.replace("prop:19", "prop:65536"), fields)
+        client = SimpleNamespace(bridge=SimpleNamespace(command=AsyncMock()))
+        await record.project(client, proof)
+        client.bridge.command.assert_awaited_once_with(combat.PROP_ACK, SESSION, EPOCH, "2", "19", timeout=.75)
+        ack = OP, combat.PROP_ACK, SESSION, EPOCH, "2", "19"
+        ack_reply = "\t".join((combat.PROP_ACK + "-reply", "1", OP, *ack[2:], "accepted")) + "\n"
+        self.assertEqual(combat.parse_reply(ack_reply, ack), {"status": "accepted"})
+        with self.assertRaises(combat.ShotReceiptError):
+            combat.parse_reply(ack_reply.replace("\t19\t", "\t18\t"), ack)
 
     async def test_projectile_detonation_uses_existing_shot_sequence_and_exact_replay(self):
         record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),

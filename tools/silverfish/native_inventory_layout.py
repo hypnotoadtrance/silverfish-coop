@@ -428,9 +428,9 @@ class GuestPersonalActions:
             client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
                                  operation_id=operation)
             return True
-        if record.action == "native-resident-sealed-package":
+        if project := getattr(record, "project", None):
             try:
-                await record.project(client, proof)
+                await project(client, proof)
             except (OSError, RuntimeError, ValueError):
                 return True
         if record.affects_health:

@@ -1,10 +1,12 @@
 #include "anomaly_fields.hpp"
 
+#include "content_paths.hpp"
 #include "guest_drop_projection.hpp"
 #include "guest_join.hpp"
 #include "guest_primary_input.hpp"
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
+#include "physics_body_velocity.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
 #include "stock_enemy_drops.hpp"
@@ -2740,6 +2742,19 @@ namespace silverfish::native_anomaly_fields
         return apply_projectile_explosion(world, static_cast<U::AActor*>(pawn), *payload);
     }
 
+    std::string sample_projectile_prop(U::UWorld* world, U::AActor* actor)
+    {
+        return U::IsInGameThreadRaw() && guest_network_world(world) ? read_projectile_prop(world, actor) : std::string{};
+    }
+
+    unsigned settle_projectile_prop(U::UWorld* world, U::UObject* pawn, U::UClass* projectile,
+        std::string_view scope, std::string_view payload)
+    {
+        if (!U::IsInGameThreadRaw() || !resident_listen_world(world) || !reflected::live_actor(pawn, world) ||
+            !explosion_authority(pawn, world) || !firearm_projectile_type(projectile)) return 0;
+        return adopt_projectile_prop(world, static_cast<U::AActor*>(pawn), scope, payload);
+    }
+
     bool apply_ordinary_stock_explosion(U::UWorld* world, U::UObject* pawn, std::string_view visit, std::string_view frame)
     {
         auto* actor = U::Cast<U::AActor>(pawn);
@@ -3269,7 +3284,7 @@ namespace silverfish::native_anomaly_fields
                     prepare_resident_lingering(actor);
                     observe_resident_glass(actor, false);
                     observe_resident_pyro_jet(actor, false);
-                    capture_host_projectile_prop(actor);
+                    capture_projectile_prop(actor);
                 }
                 capture_lingering(call, actor);
                 capture_drum_fire(call, actor);

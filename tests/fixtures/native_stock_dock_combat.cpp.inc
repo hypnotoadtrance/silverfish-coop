@@ -413,7 +413,8 @@ namespace
         namespace profiles = silverfish::guest_weapon_profiles;
         const profiles::StockAmmo* alternate = kind == "grenade-launcher-buckshot" ? &profiles::forty_mm_buckshot :
             kind == "grenade-launcher-thermo" ? &profiles::forty_mm_thermo :
-            kind == "grenade-launcher-flare" ? &profiles::forty_mm_flare : nullptr;
+            kind == "grenade-launcher-flare" ? &profiles::forty_mm_flare :
+            kind == "grenade-launcher-gas" ? &profiles::forty_mm_gas : nullptr;
         const auto* unlisted = kind == "stock-pdw900" ? STR("/Game/Classes/Weapons/Wep_PDW900.Wep_PDW900_C") :
             kind == "stock-338-pistol" ? STR("/Game/Classes/Weapons/Wep_338Pistol.Wep_338Pistol_C") : nullptr;
         if (alternate) kind = "grenade-launcher";
@@ -1032,6 +1033,16 @@ namespace
     {
         namespace profiles = silverfish::guest_weapon_profiles;
         namespace props = silverfish::native_stock_prop_motion;
+        const auto split = kind.find('|');
+        unsigned reference{};
+        if (split != kind.npos)
+        {
+            const auto encoded = kind.substr(split + 1);
+            const auto [end, error] = std::from_chars(encoded.data(), encoded.data() + encoded.size(), reference);
+            if (error != std::errc{} || end != encoded.data() + encoded.size() || !reference)
+                return "dock_payload_fixture_bad_reference";
+            kind = kind.substr(0, split);
+        }
         if (!stock_reload_fixture_enabled() || (kind != "flare" && kind != "gas"))
             return "dock_payload_fixture_scope";
         const bool flare = kind == "flare";
@@ -1089,12 +1100,25 @@ namespace
         std::vector<U::AActor*> actors;
         if (type) U::UGameplayStatics::GetAllActorsOfClass(world, type, actors);
         U::AActor* child{};
+        unsigned predicted{};
         for (auto* actor : actors)
         {
-            if (!stock_actor(actor, world, host ? 3 : 1) || actor->GetClassPrivate() != type ||
-                actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+            if (!live(actor) || actor->GetClassPrivate() != type || actor->HasAnyFlags(U::RF_WasLoaded)) continue;
+            if (!host && stock_actor(actor, world, 3)) ++predicted;
+            if (!stock_actor(actor, world, host ? 3 : 1)) continue;
             if (child) return "dock_payload_fixture_duplicate";
             child = actor;
+        }
+        if (verb == "payload-local")
+            return !host && predicted == 1 && !child ? "stock-dock-payload-local" : "dock_payload_fixture_waiting_prediction";
+        if (verb == "payload-absent")
+            return !child && !predicted ? "stock-dock-payload-absent" : "dock_payload_fixture_unexpected_actor";
+        if (verb == "payload-clear-adopted" && host)
+        {
+            auto* adopted = props::resolve_runtime_reference(world, silverfish::native_save_scope::selected_id(), reference);
+            if (!child || adopted != child) return "dock_payload_fixture_wrong_adoption";
+            child->K2_DestroyActor();
+            return "stock-dock-payload-cleared";
         }
         if (verb == "payload-clear" && host)
         {
@@ -1106,18 +1130,20 @@ namespace
             return "stock-dock-payload-cleared";
         }
         if (verb == "payload-gone") return child ? "dock_payload_fixture_waiting_retirement" : "stock-dock-payload-gone";
-        if (verb != "payload-read") return "dock_payload_fixture_unknown_action";
+        if (verb != "payload-read" && verb != "payload-handoff") return "dock_payload_fixture_unknown_action";
         if (!child) return "dock_payload_fixture_waiting_child";
         if (!props::runtime_body(world, child, host))
             return std::format("dock_payload_fixture_waiting_channel\t{}\t{}\t{}",
                 RC::to_utf8_string(child->GetPathName()),
                 bool_field(child, STR("bReplicates"), true), bool_field(child, STR("bReplicateMovement"), true));
-        const auto reference = host ? 0 : props::guest_runtime_reference(world, seat.connection.Get(), child);
-        if (!host && !reference) return "dock_payload_fixture_waiting_reference";
+        const auto id = host ? 0 : props::guest_runtime_reference(world, seat.connection.Get(), child);
+        if (!host && !id) return "dock_payload_fixture_waiting_reference";
+        if (verb == "payload-handoff" && (host || predicted || reference != id))
+            return "dock_payload_fixture_waiting_handoff";
         auto* effect = object_field(child, flare ? STR("PointLight") : STR("NI_PoisonGass_Jet"));
         if (!live(effect) || effect->GetOuterPrivate() != child) return "dock_payload_fixture_effect_missing";
         const auto location = child->K2_GetActorLocation();
-        return std::format("stock-dock-payload\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", kind, reference,
+        return std::format("stock-dock-payload\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}", kind, id,
             location.X(), location.Y(), location.Z());
     }
 

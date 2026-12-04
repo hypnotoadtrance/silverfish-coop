@@ -17,7 +17,9 @@ from tools.silverfish import (
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.content_paths import named_actor
 from tools.silverfish.embedded_engine import _current_startup
-from tools.silverfish.guest_weapon_profiles import AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT, FORTY_MM_FLARE, FORTY_MM_THERMO
+from tools.silverfish.guest_weapon_profiles import (
+    AMMO_BY_PATH, FIREARMS, FORTY_MM_BUCKSHOT, FORTY_MM_FLARE, FORTY_MM_GAS, FORTY_MM_THERMO,
+)
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -41,9 +43,11 @@ UNLISTED_FIREARMS = {
 }
 ALTERNATE_LAUNCHER_AMMO = {"grenade-launcher-buckshot": FORTY_MM_BUCKSHOT,
                            "grenade-launcher-thermo": FORTY_MM_THERMO,
-                           "grenade-launcher-flare": FORTY_MM_FLARE}
+                           "grenade-launcher-flare": FORTY_MM_FLARE,
+                           "grenade-launcher-gas": FORTY_MM_GAS}
 SCRIPTED_BLASTS = {"grenade-launcher": "projectilefrag", "grenade-launcher-thermo": "projectilethermo",
                    "grenade-launcher-flare": "projectileflare"}
+PERSISTENT_PAYLOADS = {"grenade-launcher-flare": "flare", "grenade-launcher-gas": "gas"}
 RELOAD_FAMILIES = ("anti-materiel-rifle", "mp28", "break-action-50", "grenade-launcher", *ALTERNATE_LAUNCHER_AMMO,
                    *UNLISTED_FIREARMS)
 FLARE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DOCK_FLARE_PROOF"
@@ -1343,6 +1347,28 @@ async def guest_reload_family(shared, fixture, client, identity, family):
 
         if family == "grenade-launcher-buckshot" or family in UNLISTED_FIREARMS:
             await fire()
+        if family == "grenade-launcher-gas":
+            report_ready, release = asyncio.Event(), asyncio.Event()
+
+            async def hold_prop(report, *args, **kwargs):
+                if report.get("action") == native_resident_combat.CONTACT:
+                    parts = report["target"].split("@", 3)[-1].split("|", 3)
+                    if parts[1:3] == [guid, "!prop"]:
+                        report_ready.set()
+                        await release.wait()
+                return await request(report, *args, **kwargs)
+
+            try:
+                with patch.object(client.transport, "request", hold_prop):
+                    await fire()
+                    async with asyncio.timeout(8):
+                        await report_ready.wait()
+                    seen = await fixture_reply(fixture, 194, "payload-local|gas")
+                    assert seen == b"stock-dock-payload-local", seen
+                    record(shared, f"a-{prefix}-predicted-payload", identity)
+                    await witness(shared, f"b-{prefix}-payload-absent", identity)
+            finally:
+                release.set()
         if cue_kind := SCRIPTED_BLASTS.get(family):
             impact_received, release_impact = asyncio.Event(), asyncio.Event()
             captured = {}
@@ -1377,6 +1403,20 @@ async def guest_reload_family(shared, fixture, client, identity, family):
             projected = client.gameplay.get(native_anomaly_effects.KEY, {}).get("cues", ())
             assert all(row[0] != detonation["cue"][0] for row in projected), projected
             record(shared, f"a-{prefix}-detonated", identity, receipt=detonation["receipt"], replay=True)
+        if kind := PERSISTENT_PAYLOADS.get(family):
+            adopted = await witness(shared, f"b-{prefix}-adopted-payload", identity)
+            receipt, reference = adopted["receipt"], adopted["reference"]
+            raw = await fixture_reply(fixture, 194, f"payload-handoff|{kind}|{reference}",
+                                      retry=(b"dock_payload_fixture_waiting_",))
+            assert raw.startswith(f"stock-dock-payload\t{kind}\t{reference}\t".encode("ascii")), raw
+            target = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['contact']}"
+            replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], target)
+            assert replay[native_resident_combat.ContactInput.result_key] == receipt, replay
+            record(shared, f"a-{prefix}-payload-handoff", identity, reference=reference, replay=True)
+            await witness(shared, f"b-{prefix}-payload-retired", identity)
+            gone = await fixture_reply(fixture, 194, f"payload-gone|{kind}",
+                                       retry=(b"dock_payload_fixture_waiting_retirement",))
+            assert gone == b"stock-dock-payload-gone", gone
     finally:
         retry_restore = (b"dock_reload_family_waiting_restore",)
         assert await action("restore", retry=retry_restore) == b"stock-dock-reload-family-selected"
@@ -1491,6 +1531,32 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
                 replayed = await read_blast_targets()
                 assert replayed["health"] == after_targets["health"], (after_targets, replayed)
                 record(shared, f"b-{prefix}-replayed", identity, targets=replayed)
+            if kind := PERSISTENT_PAYLOADS.get(family):
+                if kind == "gas":
+                    await witness(shared, f"a-{prefix}-predicted-payload", identity)
+                    absent = await fixture_reply(fixture, 194, "payload-absent|gas")
+                    assert absent == b"stock-dock-payload-absent", absent
+                    record(shared, f"b-{prefix}-payload-absent", identity)
+
+                def settled_prop():
+                    visit, replies = worker.resident_combat.completed.get(identity["character"], (None, {}))
+                    if not visit or (visit.epoch, visit.pawn) != (identity["visit"], pawn):
+                        return None
+                    expected = f"{fired['sequence']}|{guid}|!prop|0|0|"
+                    return next((event for _, reply in replies.values()
+                                 if (event := reply.get(native_resident_combat.ContactInput.result_key, {}))
+                                 and event.get("contact", "").startswith(expected)), None)
+
+                receipt = await wait_for(settled_prop, f"{family} persistent prop receipt", timeout=8)
+                reference = int(receipt["effect"].removeprefix("prop:"))
+                record(shared, f"b-{prefix}-adopted-payload", identity, reference=reference, receipt=receipt)
+                try:
+                    handoff = await witness(shared, f"a-{prefix}-payload-handoff", identity)
+                    assert handoff["reference"] == reference and handoff["replay"], handoff
+                finally:
+                    cleared = await fixture_reply(fixture, 194, f"payload-clear-adopted|{kind}|{reference}")
+                    assert cleared == b"stock-dock-payload-cleared", cleared
+                    record(shared, f"b-{prefix}-payload-retired", identity)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))
         raise

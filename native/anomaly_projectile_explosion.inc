@@ -83,18 +83,22 @@
         return nullptr;
     }
 
-    void capture_host_projectile_prop(U::AActor* actor)
+    void capture_projectile_prop(U::AActor* actor)
     {
         namespace props = silverfish::native_stock_prop_motion;
-        if (!U::IsInGameThreadRaw() || !silverfish::native_host_resume::ordinary_active() ||
+        if (!U::IsInGameThreadRaw() ||
             std::ranges::none_of(projectile_payload_graphs, [](const auto& graph) { return graph.frame; }) ||
             !reflected::live(actor)) return;
         auto* world = actor->GetWorld();
-        if (resident_listen_world(world) && props::eligible_loot_body(world, actor) &&
-            projectile_child_source(actor, world))
+        if (!props::eligible_loot_body(world, actor)) return;
+        auto* source = projectile_child_source(actor, world);
+        if (!source) return;
+        if (resident_listen_world(world))
             // Publish after the spawning graph has had a chance to set the
             // child's original velocity. Its stock effect and lifetime stay on the actor.
             props::observe_stock_loot_birth(world, actor);
+        else if (guest_network_world(world))
+            silverfish::native_guest_primary_input::observe_projectile_prop(source, actor);
     }
 
     U::AActor* projectile_explosion_source(U::AActor* explosion, U::UWorld* world)
@@ -159,6 +163,119 @@
         for (auto& value : values)
             if (!parse_drum_number(drum_column(text, ','), value)) return false;
         return text.empty();
+    }
+
+    struct ProjectilePropPose
+    {
+        std::array<double, 3> point{}, rotation{}, scale{}, velocity{}, spin{};
+        bool landed{};
+
+        bool valid() const
+        {
+            const auto bounded = [](const auto& axes, double limit) {
+                return std::ranges::all_of(axes, [limit](double value) { return std::abs(value) <= limit; });
+            };
+            return bounded(point, 1e7) && bounded(rotation, 360) && bounded(velocity, 24000) &&
+                bounded(spin, 24000) && std::ranges::all_of(scale, [](double value) { return value >= .05 && value <= 8; });
+        }
+    };
+
+    std::optional<std::array<double, 3>> projectile_prop_velocity(U::UObject* body, const U::TCHAR* method)
+    {
+        constexpr auto offset = sizeof(U::FName);
+        std::array<double, 3> vector{};
+        reflected::Call read{body, method, 2, offset + sizeof(vector)};
+        if (!read.param<U::FNameProperty>(STR("BoneName"), 0, offset) ||
+            !read.structure(STR("ReturnValue"), offset, sizeof(vector), drum_vector_type)) return {};
+        read.copy_at(0, U::FName{});
+        read.invoke(body);
+        std::memcpy(vector.data(), read.data.data() + offset, sizeof(vector));
+        return vector;
+    }
+
+    std::string read_projectile_prop(U::UWorld* world, U::AActor* actor)
+    {
+        if (!silverfish::native_stock_prop_motion::eligible_loot_body(world, actor)) return {};
+        auto record = RC::to_utf8_string(actor->GetClassPrivate()->GetPathName());
+        if (!silverfish::content_paths::item_class(std::string_view{record})) return {};
+        auto* mesh = object(actor, STR("PropMesh"));
+        if (!mesh || mesh != object(actor, STR("RootComponent"))) return {};
+        const U::FWeakObjectPtr source{actor}, body{mesh};
+        const auto linear = projectile_prop_velocity(mesh, STR("/Script/Engine.PrimitiveComponent:GetPhysicsLinearVelocity"));
+        const auto angular = projectile_prop_velocity(body.Get(), STR("/Script/Engine.PrimitiveComponent:GetPhysicsAngularVelocityInDegrees"));
+        if (!linear || !angular || source.Get() != actor || body.Get() != mesh) return {};
+        const auto point = actor->K2_GetActorLocation();
+        const auto rotation = actor->K2_GetActorRotation();
+        const auto scale = actor->GetActorScale3D();
+        const ProjectilePropPose pose{{point.X(), point.Y(), point.Z()},
+            {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()}, {scale.X(), scale.Y(), scale.Z()},
+            *linear, *angular, reflected::flag(actor, STR("HitGround")) == true};
+        if (!pose.valid()) return {};
+        for (const auto& axes : {pose.point, pose.rotation, pose.scale, pose.velocity, pose.spin})
+            std::format_to(std::back_inserter(record), "|{:.4f},{:.4f},{:.4f}", axes[0], axes[1], axes[2]);
+        record.append(pose.landed ? "|1" : "|0");
+        return record;
+    }
+
+    unsigned adopt_projectile_prop(U::UWorld* world, U::AActor* shooter, std::string_view scope, std::string_view row)
+    {
+        namespace props = silverfish::native_stock_prop_motion;
+        const auto path = drum_column(row, '|');
+        ProjectilePropPose pose;
+        if (!silverfish::content_paths::item_class(path) || !props::can_publish_adopted_loot(world, scope)) return 0;
+        for (auto* axes : {&pose.point, &pose.rotation, &pose.scale, &pose.velocity, &pose.spin})
+            if (!read_projectile_vector(drum_column(row, '|'), *axes)) return 0;
+        if (row != "0" && row != "1") return 0;
+        pose.landed = row == "1";
+        if (!pose.valid()) return 0;
+
+        const U::FWeakObjectPtr saved_world{world}, saved_shooter{shooter};
+        const auto wide = RC::to_wstring(path);
+        auto* type = reflected::find<U::UClass>(wide.c_str());
+        if (!type) type = U::Cast<U::UClass>(U::FSoftObjectPath{U::FString{wide.c_str()}}.TryLoad());
+        constexpr auto base_path = STR("/Game/Classes/Actors/PhysicsProp_Master_BP.PhysicsProp_Master_BP_C");
+        auto* base = reflected::find<U::UClass>(base_path);
+        if (!type || !base || type == base || !type->IsChildOf(base) || type->GetPathName() != wide ||
+            saved_world.Get() != world || saved_shooter.Get() != shooter || !reflected::live_actor(shooter, world) ||
+            !props::can_publish_adopted_loot(world, scope)) return 0;
+
+        const auto& p = pose.point;
+        const auto& r = pose.rotation;
+        const auto& s = pose.scale;
+        const U::FTransform transform{U::FRotator(r[0], r[1], r[2]).Quaternion(),
+            U::FVector{p[0], p[1], p[2]}, U::FVector{s[0], s[1], s[2]}};
+        auto* actor = silverfish::native_actor_spawn::stock_deferred(world, type, transform,
+            [](U::AActor* child, const void* context) {
+                auto* pawn = static_cast<const U::FWeakObjectPtr*>(context)->Get();
+                auto* instigator = reflected::field<U::FObjectProperty>(child->GetClassPrivate(), STR("Instigator"));
+                if (!reflected::live(pawn) || !instigator || !pawn->IsA(instigator->GetPropertyClass().Get())) return false;
+                instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(child), pawn);
+                child->SetFlags(U::RF_Transient);
+                return true;
+            }, &saved_shooter);
+        if (!actor) return 0;
+        const U::FWeakObjectPtr spawned{actor};
+        auto* mesh = object(actor, STR("PropMesh"));
+        const U::FWeakObjectPtr body{mesh};
+        const auto apply_landing = [&]() {
+            const auto landed = reflected::flag(actor, STR("HitGround"));
+            if (!pose.landed || landed == true) return true;
+            auto* method = actor->GetFunctionByNameInChain(U::FName{STR("HitSurface"), U::FNAME_Find});
+            if (!landed || !method || method->GetNumParms() || method->GetParmsSize() || method->GetReturnProperty() ||
+                method->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static)) return false;
+            actor->ProcessEvent(method, nullptr);
+            return spawned.Get() == actor && reflected::flag(actor, STR("HitGround")) == true;
+        };
+        if (props::eligible_loot_body(world, actor) && mesh && mesh == object(actor, STR("RootComponent")) &&
+            apply_landing() && spawned.Get() == actor && body.Get() == mesh)
+        {
+            silverfish::physics_body::VelocityWriter motion{mesh};
+            if (motion.qualified() && motion.apply(pose.velocity, pose.spin) && spawned.Get() == actor &&
+                saved_world.Get() == world)
+                if (const auto reference = props::publish_runtime_prop(world, actor, scope)) return reference;
+        }
+        if (spawned.Get() == actor && saved_world.Get() == world && reflected::live_actor(actor, world)) actor->K2_DestroyActor();
+        return 0;
     }
 
     std::optional<ProjectileExplosion> parse_projectile_explosion(std::string_view body)

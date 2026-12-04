@@ -44,8 +44,11 @@ namespace silverfish::native_stock_prop_motion
     bool eligible_loot_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor);
     bool can_publish_adopted_loot(RC::Unreal::UWorld* world, std::string_view scope);
     bool publish_adopted_loot(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, std::string_view scope);
+    unsigned publish_runtime_prop(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, std::string_view scope);
     unsigned guest_runtime_reference(RC::Unreal::UWorld* world, RC::Unreal::UObject* connection,
         RC::Unreal::UObject* actor);
+    RC::Unreal::AActor* resolve_guest_runtime_reference(RC::Unreal::UWorld* world,
+        RC::Unreal::UObject* connection, unsigned reference);
     RC::Unreal::AActor* resolve_runtime_reference(RC::Unreal::UWorld* world, std::string_view scope, unsigned reference);
     RC::Unreal::UObject* runtime_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     RC::Unreal::UObject* authored_item_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
