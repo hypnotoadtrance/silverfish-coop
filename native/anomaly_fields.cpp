@@ -2723,6 +2723,7 @@ namespace silverfish::native_anomaly_fields
     {
         if (U::IsInGameThreadRaw()) retire_finished_flares(world);
         if (!U::IsInGameThreadRaw() || !resident_listen_world(world)) return {};
+        maintain_projectile_gas(world, true);
         std::string rows;
         const auto now = Clock::now();
         for (const auto& cue : stock_explosions)
@@ -2869,6 +2870,7 @@ namespace silverfish::native_anomaly_fields
         if (!U::IsInGameThreadRaw()) return {};
         maintain_short_bolts(world, pawn);
         maintain_replica_flares(world);
+        if (guest_network_world(world)) maintain_projectile_gas(world, false);
         maintain_resident_observer_guest(world);
         maintain_guest_canisters(world);
         maintain_guest_drum_fire(world, pawn);
@@ -2957,6 +2959,11 @@ namespace silverfish::native_anomaly_fields
             maintain_short_bolts(nullptr, nullptr);
             bolt_births = {};
             resident_burning_flares = {};
+            host_projectile_gas = {};
+            guest_projectile_gas = {};
+            guest_projectile_gas_world.Reset();
+            next_host_projectile_gas = {};
+            next_guest_projectile_gas = {};
         }
         if (!U::IsInGameThreadRaw()) return;
         clear_resident_observer_state();

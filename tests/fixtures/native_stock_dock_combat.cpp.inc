@@ -1182,7 +1182,9 @@ namespace
             }
             if (!std::ranges::all_of(levels, [](float level) { return std::isfinite(level) && level >= 0.f; }))
                 return "dock_payload_fixture_flare_phase";
-            return std::format("stock-dock-flare-phase\t{:.4f}\t{:.4f}", levels[0], levels[1]);
+            const auto point = child->K2_GetActorLocation();
+            return std::format("stock-dock-flare-phase\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{:.4f}\t{}",
+                levels[0], levels[1], point.X(), point.Y(), point.Z(), bool_field(child, STR("HitGround"), true));
         }
         if (!flare && verb == "payload-phase")
         {

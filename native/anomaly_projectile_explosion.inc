@@ -16,8 +16,153 @@
     thread_local U::FWeakObjectPtr projectile_prop_world;
     thread_local std::unordered_map<U::UObject*, ProjectilePropSource> projectile_prop_sources;
 
+    constexpr auto projectile_gas_prop = STR("/Game/Assets/StaticMeshes/Mesh_Props/Prop_GasGren_40mm.Prop_GasGren_40mm_C");
+    constexpr auto projectile_gas_cloud = STR("/Game/Classes/Anomalies/PoisonGass_Sphere_BP.PoisonGass_Sphere_BP_C");
+    using ProjectileGasPhase = silverfish::native_stock_prop_motion::RuntimeEffectPhase;
+
+    struct ProjectileGasState
+    {
+        U::FWeakObjectPtr prop, marker;
+        ProjectileGasPhase phase{ProjectileGasPhase::active};
+        bool saw_cloud{};
+    };
+
+    thread_local std::array<ProjectileGasState, 32> host_projectile_gas, guest_projectile_gas;
+    thread_local U::FWeakObjectPtr guest_projectile_gas_world;
+    thread_local Clock::time_point next_host_projectile_gas{}, next_guest_projectile_gas{};
+
+    bool stock_projectile_gas(U::AActor* actor)
+    {
+        static const U::FName name{STR("Prop_GasGren_40mm_C")};
+        auto* cls = actor ? actor->GetClassPrivate() : nullptr;
+        return cls && cls->GetFName() == name && cls->GetPathName() == projectile_gas_prop;
+    }
+
+    void track_projectile_gas(std::array<ProjectileGasState, 32>& states, U::AActor* actor)
+    {
+        if (std::ranges::any_of(states, [actor](const auto& state) { return state.prop.Get() == actor; })) return;
+        const auto free = std::ranges::find_if(states, [](const auto& state) { return !reflected::live(state.prop.Get()); });
+        if (free != states.end()) *free = {actor};
+    }
+
+    U::UObject* projectile_gas_mount(U::AActor* actor)
+    {
+        auto* mount = object(actor, STR("PoisonGass_Sphere_BP"));
+        return reflected::exact(mount, STR("/Script/Engine.ChildActorComponent")) && mount->GetOuterPrivate() == actor
+            ? mount : nullptr;
+    }
+
+    bool stop_projectile_gas(U::AActor* actor, U::UObject* mount)
+    {
+        auto* jet = object(actor, STR("NI_PoisonGass_Jet"));
+        auto* audio = object(actor, STR("Steam01"));
+        if (!reflected::exact(jet, STR("/Script/Niagara.NiagaraComponent")) || jet->GetOuterPrivate() != actor ||
+            !reflected::exact(audio, STR("/Script/Engine.AudioComponent")) || audio->GetOuterPrivate() != actor) return false;
+        constexpr auto fade_path = STR("/Script/Engine.AudioComponent:FadeOut");
+        const auto* fade_function = reflected::find<U::UFunction>(fade_path);
+        const auto bytes = fade_function ? fade_function->GetParmsSize() : 0;
+        if (bytes != 9 && bytes != 12) return false;
+        reflected::Call deactivate{jet, STR("/Script/Engine.ActorComponent:Deactivate"), 0, 0};
+        reflected::Call fade{audio, fade_path, 3, static_cast<std::size_t>(bytes)};
+        auto* curve = fade.param<U::FEnumProperty>(STR("FadeCurve"), 8, 1);
+        if (!deactivate.target || deactivate.target->GetReturnProperty() ||
+            !fade.param<U::FFloatProperty>(STR("FadeOutDuration"), 0, 4) ||
+            !fade.param<U::FFloatProperty>(STR("FadeVolumeLevel"), 4, 4) || !curve ||
+            curve->GetEnum().Get() != reflected::find<U::UEnum>(STR("/Script/Engine.EAudioFaderCurve"))) return false;
+        const U::FWeakObjectPtr parent{actor}, effect{jet}, loop{audio};
+        if (auto* cloud = object(mount, STR("ChildActor")); reflected::live(cloud))
+        {
+            constexpr auto path = STR("/Game/Classes/Anomalies/PoisonGass_Sphere_BP.PoisonGass_Sphere_BP_C:Send_PowerSignal");
+            auto* function = reflected::find<U::UFunction>(path);
+            if (!reflected::exact(cloud, projectile_gas_cloud) || cloud->GetWorld() != actor->GetWorld() || !function ||
+                function->GetOuterPrivate() != cloud->GetClassPrivate() || function->GetNumParms() != 2 ||
+                function->GetParmsSize() != 16 || function->GetReturnProperty() ||
+                function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static)) return false;
+            auto* power = reflected::field<U::FBoolProperty>(function, STR("Powered"));
+            auto* source = reflected::field<U::FObjectProperty>(function, STR("Instigator"));
+            if (!power || power->GetOffset_Internal() != 0 || !power->HasAnyPropertyFlags(U::CPF_Parm) ||
+                !source || source->GetOffset_Internal() != 8 || !source->HasAnyPropertyFlags(U::CPF_Parm) ||
+                source->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return false;
+            alignas(8) std::array<std::byte, 16> arguments{};
+            power->SetPropertyValueInContainer(arguments.data(), false);
+            cloud->ProcessEvent(function, arguments.data());
+        }
+        if (parent.Get() != actor || effect.Get() != jet || loop.Get() != audio) return false;
+        deactivate.invoke(jet);
+        fade.copy_at(0, 1.f);
+        fade.invoke(audio);
+        return true;
+    }
+
+    bool retire_projectile_gas_cloud(U::AActor* actor, U::UObject* mount)
+    {
+        if (!mount) return true;
+        reflected::Call destroy{mount, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
+        if (!destroy.object(STR("Object"), 0, STR("/Script/CoreUObject.Object"))) return false;
+        destroy.copy_at(0, actor);
+        destroy.invoke(mount);
+        return !projectile_gas_mount(actor) || !reflected::live(object(mount, STR("ChildActor")));
+    }
+
+    void maintain_projectile_gas(U::UWorld* world, bool host)
+    {
+        namespace props = silverfish::native_stock_prop_motion;
+        auto& next = host ? next_host_projectile_gas : next_guest_projectile_gas;
+        const auto now = Clock::now();
+        if (now < next) return;
+        next = now + std::chrono::milliseconds{250};
+        auto& records = host ? host_projectile_gas : guest_projectile_gas;
+        auto* connection = host ? nullptr : object(object(world, STR("NetDriver")), STR("ServerConnection"));
+        if (!host && guest_projectile_gas_world.Get() != world && reflected::live(connection))
+        {
+            guest_projectile_gas_world = world;
+            if (auto* type = reflected::find<U::UClass>(projectile_gas_prop))
+            {
+                std::vector<U::AActor*> existing;
+                U::UGameplayStatics::GetAllActorsOfClass(world, type, existing);
+                for (auto* actor : existing)
+                    if (stock_projectile_gas(actor) && props::runtime_body(world, actor, false))
+                        track_projectile_gas(records, actor);
+            }
+        }
+        for (auto& record : records)
+        {
+            auto* actor = U::Cast<U::AActor>(record.prop.Get());
+            if (!actor) continue;
+            if (!reflected::live_actor(actor, world))
+            {
+                record = {};
+                continue;
+            }
+            auto* mount = projectile_gas_mount(actor);
+            if (host)
+            {
+                auto* cloud = object(mount, STR("ChildActor"));
+                const bool present = reflected::exact(cloud, projectile_gas_cloud);
+                if (!present && reflected::live(cloud)) continue;
+                const auto active = reflected::flag(cloud, STR("GasActive"));
+                if (present && active == true) record.saw_cloud = true;
+                if (!record.saw_cloud) continue;
+                const auto phase = !present ? ProjectileGasPhase::spent : active == false
+                    ? ProjectileGasPhase::stopping : ProjectileGasPhase::active;
+                if (phase > record.phase && props::publish_runtime_effect_phase(world, actor, phase))
+                    record.phase = phase;
+            }
+            else if (const auto phase = props::guest_runtime_effect_phase(world, connection, actor, record.marker);
+                phase && *phase > record.phase)
+            {
+                if (record.phase == ProjectileGasPhase::active && stop_projectile_gas(actor, mount))
+                    record.phase = ProjectileGasPhase::stopping;
+                if (record.phase == ProjectileGasPhase::stopping && *phase == ProjectileGasPhase::spent &&
+                    retire_projectile_gas_cloud(actor, mount)) record.phase = ProjectileGasPhase::spent;
+            }
+            if (record.phase == ProjectileGasPhase::spent) record = {};
+        }
+    }
+
     void remember_projectile_prop(U::UWorld* world, U::AActor* prop, U::UObject* shooter)
     {
+        if (stock_projectile_gas(prop)) track_projectile_gas(host_projectile_gas, prop);
         if (!explosion_authority(shooter, world)) return;
         if (projectile_prop_world.Get() != world)
         {
@@ -151,9 +296,11 @@
     void capture_projectile_prop(U::AActor* actor)
     {
         namespace props = silverfish::native_stock_prop_motion;
-        if (!U::IsInGameThreadRaw() ||
-            std::ranges::none_of(projectile_payload_graphs, [](const auto& graph) { return graph.frame; }) ||
-            !reflected::live(actor)) return;
+        if (!U::IsInGameThreadRaw() || !reflected::live(actor)) return;
+        if (silverfish::native_guest_join::ordinary_active() && stock_projectile_gas(actor) && guest_network_world(actor->GetWorld()))
+            if (auto* role = property<U::FByteProperty>(actor, STR("Role")); role && role->GetPropertyValueInContainer(actor) == 1)
+                track_projectile_gas(guest_projectile_gas, actor);
+        if (std::ranges::none_of(projectile_payload_graphs, [](const auto& graph) { return graph.frame; })) return;
         auto* world = actor->GetWorld();
         if (!props::eligible_loot_body(world, actor)) return;
         auto* source = projectile_child_source(actor, world);

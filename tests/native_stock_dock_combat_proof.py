@@ -1720,27 +1720,30 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
         raw = await action("phase")
         if raw == b"stock-dock-payload-gone":
             return None
-        tag, *values = raw.split(b"\t")
-        assert tag == b"stock-dock-flare-phase" and len(values) == 2, raw
-        lights = tuple(map(float, values))
+        fields = raw.split(b"\t")
+        assert len(fields) == 7 and fields[0] == b"stock-dock-flare-phase" and fields[-1] in (b"true", b"false"), raw
+        lights = tuple(map(float, fields[1:3]))
         assert all(math.isfinite(level) and level >= 0 for level in lights), lights
-        return lights
+        position = tuple(map(float, fields[3:6]))
+        assert all(map(math.isfinite, position)), raw
+        return {"lights": lights, "position": position, "grounded": fields[-1] == b"true"}
 
     initial = await phase()
-    assert initial and max(initial) > 0, initial
+    assert initial and max(initial["lights"]) > 0, initial
     started = time.monotonic()
-    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, lights=initial)
-    peaks, last_seen, fade_seconds, gone = initial, 0., None, False
+    record(shared, f"{side}-stock-dock-launcher-flare-burning", identity, **initial)
+    peaks, last_seen, fade_seconds, gone = initial["lights"], {"seconds": 0., **initial}, None, False
     while (elapsed := time.monotonic() - started) < 217:
-        lights = await phase()
-        if lights is None:
+        sample = await phase()
+        if sample is None:
             gone = True
             break
-        last_seen = elapsed
+        last_seen = {"seconds": elapsed, **sample}
+        lights = sample["lights"]
         peaks = tuple(max(peak, level) for peak, level in zip(peaks, lights, strict=True))
         if fade_seconds is None and all(level <= .95 * peak for level, peak in zip(lights, peaks, strict=True)):
             fade_seconds = elapsed
-            record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, seconds=elapsed, lights=lights)
+            record(shared, f"{side}-stock-dock-launcher-flare-fading", identity, **last_seen)
         # Sample the early part for premature retirement, then sample more
         # often around stock's 180 game-second fade.
         await asyncio.sleep(2 if elapsed < 145 else .15)
@@ -1748,7 +1751,8 @@ async def observe_launcher_flare_lifetime(action, shared, identity, side):
            seconds=time.monotonic() - started, fade_seen=fade_seconds is not None,
            last_seen=last_seen, gone=gone)
     peer = "a" if side == "b" else "b"
-    await witness(shared, f"{peer}-stock-dock-launcher-flare-expired", identity, timeout=15)
+    await witness(shared, f"{peer}-stock-dock-launcher-flare-expired", identity,
+                  timeout=max(12, 225 - (time.monotonic() - started)))
     assert gone and fade_seconds is not None, ("Incomplete stock flare fade", last_seen, fade_seconds)
 
 

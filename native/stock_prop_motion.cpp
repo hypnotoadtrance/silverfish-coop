@@ -925,7 +925,7 @@ namespace silverfish::native_stock_prop_motion
     }
 
     std::pair<unsigned, U::AActor*> find_guest_runtime(U::UWorld* world, U::UObject* connection,
-        U::UObject* actor, unsigned wanted)
+        U::UObject* actor, unsigned wanted, U::UObject** matched_marker = nullptr)
     {
         auto* driver = object_field(world, STR("NetDriver"));
         if (!live(connection) || !live(driver) ||
@@ -941,6 +941,7 @@ namespace silverfish::native_stock_prop_motion
         U::FScriptArrayHelper rows(channels, channels->ContainerPtrToValuePtr<void>(connection));
         if (rows.Num() < 0 || rows.Num() > 8192) return {};
         std::pair<unsigned, U::AActor*> match{};
+        U::UObject* matched{};
         for (int index = 0; index < rows.Num(); ++index)
         {
             auto* entry = channel->GetObjectPropertyValue(rows.GetRawPtr(index));
@@ -951,15 +952,57 @@ namespace silverfish::native_stock_prop_motion
             auto* owner = actor ? actor : object_field(marker, STR("Owner"));
             const auto reference = marker_reference(marker, type, world, owner, false);
             if (!reference || (wanted && wanted != reference)) continue;
-            if (match.first && (match.first != reference || match.second != owner)) return {};
+            if (match.first && (match.first != reference || match.second != owner || (matched_marker && matched != marker))) return {};
             match = {reference, U::Cast<U::AActor>(owner)};
+            matched = marker;
         }
+        if (matched_marker) *matched_marker = matched;
         return match;
     }
 
     unsigned guest_runtime_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
     {
         return runtime_body(world, actor, false) ? find_guest_runtime(world, connection, actor, 0).first : 0;
+    }
+
+    bool publish_runtime_effect_phase(U::UWorld* world, U::UObject* actor, RuntimeEffectPhase phase)
+    {
+        if (!reference_scope(world) || !runtime_body(world, actor, true)) return false;
+        const auto entry = std::ranges::find_if(references.entries, [actor](const auto& item) {
+            return item.second.actor.Get() == actor;
+        });
+        if (entry == references.entries.end()) return false;
+        auto* marker = U::Cast<U::AActor>(entry->second.marker.Get());
+        if (marker_reference(marker, find<U::UClass>(marker_type), world, actor, true) != entry->first) return false;
+        const auto point = marker->K2_GetActorLocation();
+        // The marker's Z coordinate retains its runtime reference. Replicated yaw
+        // carries the phase even when a guest first opens the actor channel late.
+        const double yaw = static_cast<int>(phase) * 45.;
+        if (!silverfish::native_actor_pose::set_location_rotation(marker, {point.X(), point.Y(), point.Z()}, {0., yaw, 0.}))
+            return false;
+        engine::invoke_empty(marker, STR("/Script/Engine.Actor:ForceNetUpdate"));
+        return true;
+    }
+
+    std::optional<RuntimeEffectPhase> guest_runtime_effect_phase(U::UWorld* world, U::UObject* connection,
+        U::UObject* actor, U::FWeakObjectPtr& cached)
+    {
+        if (!runtime_body(world, actor, false)) return {};
+        auto* driver = object_field(world, STR("NetDriver"));
+        if (!live(connection) || object_field(driver, STR("ServerConnection")) != connection ||
+            object_field(connection, STR("Driver")) != driver) return {};
+        auto* marker = cached.Get();
+        if (!marker_reference(marker, find<U::UClass>(marker_type), world, actor, false))
+        {
+            marker = nullptr;
+            if (!find_guest_runtime(world, connection, actor, 0, &marker).first) return {};
+            cached = marker;
+        }
+        const auto rotation = static_cast<U::AActor*>(marker)->K2_GetActorRotation();
+        for (const auto phase : {RuntimeEffectPhase::active, RuntimeEffectPhase::stopping, RuntimeEffectPhase::spent})
+            if (std::abs(std::remainder(rotation.GetYaw() - static_cast<int>(phase) * 45., 360.)) < .25)
+                return phase;
+        return {};
     }
 
     U::AActor* resolve_guest_runtime_reference(U::UWorld* world, U::UObject* connection, unsigned reference)

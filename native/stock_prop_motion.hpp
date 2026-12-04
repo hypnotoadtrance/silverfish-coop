@@ -4,13 +4,15 @@
 #include <optional>
 #include <string_view>
 
-namespace RC::Unreal { class AActor; class FName; class UObject; class UWorld; }
+namespace RC::Unreal { class AActor; class FName; class UObject; class UWorld; struct FWeakObjectPtr; }
 
 namespace silverfish::session_observation { struct Snapshot; }
 
 namespace silverfish::native_stock_prop_motion
 {
     using Point = std::array<double, 3>;
+
+    enum class RuntimeEffectPhase { active, stopping, spent };
 
     enum class RestingReplicaResult
     {
@@ -47,6 +49,9 @@ namespace silverfish::native_stock_prop_motion
     unsigned publish_runtime_prop(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, std::string_view scope);
     unsigned guest_runtime_reference(RC::Unreal::UWorld* world, RC::Unreal::UObject* connection,
         RC::Unreal::UObject* actor);
+    bool publish_runtime_effect_phase(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RuntimeEffectPhase phase);
+    std::optional<RuntimeEffectPhase> guest_runtime_effect_phase(RC::Unreal::UWorld* world, RC::Unreal::UObject* connection,
+        RC::Unreal::UObject* actor, RC::Unreal::FWeakObjectPtr& marker);
     RC::Unreal::AActor* resolve_guest_runtime_reference(RC::Unreal::UWorld* world,
         RC::Unreal::UObject* connection, unsigned reference);
     RC::Unreal::AActor* resolve_runtime_reference(RC::Unreal::UWorld* world, std::string_view scope, unsigned reference);
