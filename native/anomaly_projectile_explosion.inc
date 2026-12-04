@@ -77,13 +77,18 @@
 
     void capture_guest_projectile_blast(U::AActor* explosion, U::UWorld* world)
     {
+        const auto trace = [](const auto* stage) {
+            if (std::getenv("SILVERFISH_COOP_HEADLESS") && std::getenv("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF"))
+                RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] Stock projectile blast fixture {}\n"), stage);
+        };
         auto* source = single_explosion_source(explosion);
-        if (!projectile_blast_source(explosion, source, world)) return;
+        if (!projectile_blast_source(explosion, source, world))
+            return trace(source ? STR("source unqualified") : STR("source absent"));
         const auto cue = read_projectile_blast(explosion);
-        if (!cue) return;
+        if (!cue) return trace(STR("media unqualified"));
 
         ProjectileExplosionFields fields;
-        if (!fields.bind(explosion->GetClassPrivate())) return;
+        if (!fields.bind(explosion->GetClassPrivate())) return trace(STR("fields unqualified"));
         ProjectileExplosion payload{*cue};
         std::memcpy(payload.radius.data(), fields.radius->ContainerPtrToValuePtr<void>(explosion), sizeof(payload.radius));
         std::memcpy(payload.maximum.data(), fields.maximum->ContainerPtrToValuePtr<void>(explosion), sizeof(payload.maximum));
@@ -91,8 +96,9 @@
         payload.panic = fields.panic->GetPropertyValueInContainer(explosion);
         for (std::size_t i = 0; i < fields.flags.size(); ++i)
             if (fields.flags[i]->GetPropertyValueInContainer(explosion)) payload.flags |= 1u << i;
-        if (!valid_projectile_explosion(payload)) return;
+        if (!valid_projectile_explosion(payload)) return trace(STR("values unqualified"));
 
+        trace(STR("captured"));
         const auto& point = cue->point;
         auto body = std::format("{}|{:.4f},{:.4f},{:.4f}|{:.4f},{:.4f},{:.4f},{:.4f}|{}",
             cue->media->kind, point[0], point[1], point[2], cue->scale, cue->volume, payload.impulse, payload.panic, payload.flags);

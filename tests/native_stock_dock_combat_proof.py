@@ -1419,11 +1419,13 @@ async def host_reload_family(shared, fixture, engine, worker, identity, pawn, ch
 
                 cue = await wait_for(stock_cue, "host stock HE impact cue", timeout=4)
                 record(shared, f"b-{prefix}-detonated", identity, receipt=receipt, cue=cue)
-        await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
     except (AssertionError, ValueError, OSError) as error:
         record(shared, f"b-{prefix}-failure", identity, error=repr(error))
         raise
     finally:
+        # The guest restores the held slot even when the blast check fails.
+        # Wait for that before clearing the host's detached fixture rows.
+        await witness(shared, f"a-{prefix}-restored", identity, timeout=18)
         assert await action("clear", retry=(b"dock_reload_family_waiting_previous_slot",)) == b"stock-dock-reload-family-cleared"
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == before
     assert worker.zone_epoch == identity["visit"]

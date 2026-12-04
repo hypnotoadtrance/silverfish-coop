@@ -1526,7 +1526,7 @@ namespace
         Guid guid{};
         int before{}, expected_births{}, births{}, depth{}, impact_count{};
         bool owned{true}, direct_contact{};
-        Clock::time_point expires;
+        Clock::time_point expires, projectile_expires;
         std::array<StockShotProjectile, resident_projectile_limit> projectiles{};
         std::array<int, resident_projectile_limit> impact_order{};
     };
@@ -2209,6 +2209,15 @@ namespace
         static const U::FName fire_name{STR("FireWeapon")}, impact_name{STR("CalcDmg")};
         static const U::FName spawn_name{STR("SpawnProjectile")}, recoil_name{STR("ApplyRecoil")};
         const auto name = function->GetFName();
+        if (const auto& witness = resident_shots.fixture_impact;
+            witness && witness->projectile.Get() == receiver && name == U::FName{STR("StopBullet"), U::FNAME_Find} && arguments)
+        {
+            auto* hit = field<U::FBoolProperty>(function, STR("Hit"));
+            if (hit && hit->HasAnyPropertyFlags(U::CPF_Parm))
+                RC::Output::send<RC::LogLevel::Warning>(
+                    STR("[SilverfishCoopNative] Stock projectile fixture stop shot={} hit={}\n"),
+                    witness->sequence, hit->GetPropertyValueInContainer(arguments));
+        }
         static const U::FName primary_name{STR("Use_Item_Primary")};
         if (!resident_shots.session.empty() && name == primary_name && !call.OriginalFunctionCallPrevented())
             observing_blowtorch = silverfish::native_loot_crate_input::begin_blowtorch_use(receiver, function, arguments, source, frame);
@@ -2270,7 +2279,14 @@ namespace
         active.before = before;
         active.expected_births = expected_births;
         active.direct_contact = direct_contact;
-        active.expires = Clock::now() + flight_window;
+        const auto started = Clock::now();
+        active.expires = started + flight_window;
+        auto* defaults = projectile->GetClassDefaultObject().Get();
+        auto* lifetime = field<U::FDoubleProperty>(defaults, STR("Life"));
+        const auto seconds = lifetime ? lifetime->GetPropertyValueInContainer(defaults) : 0.;
+        // The HE launcher can keep its projectile alive for twenty seconds.
+        const auto authored = std::isfinite(seconds) ? std::clamp(seconds + .5, 3., 120.) : 3.;
+        active.projectile_expires = started + std::chrono::milliseconds{static_cast<int>(authored * 1000)};
         resident_shots.active.emplace(std::move(active));
     }
 
@@ -2371,7 +2387,7 @@ namespace
             const bool direct = shot.direct_contact && !birth.impact;
             if ((!direct && detonated) || !birth.actor.Get()) continue;
             if (pending.size() == resident_pending_projectile_limit) pending.pop_front();
-            pending.push_back({birth.actor, shot.guid, serial, shot.expires, reported_ordinal, direct, detonated});
+            pending.push_back({birth.actor, shot.guid, serial, shot.projectile_expires, reported_ordinal, direct, detonated});
         }
     }
 
@@ -2753,6 +2769,8 @@ namespace silverfish::native_guest_primary_input
         });
         if (recorded == pending.end() ||
             !queue_resident_detonation(recorded->shot, recorded->guid, recorded->ordinal, payload)) return;
+        if (auto& witness = resident_shots.fixture_impact; witness && witness->sequence == recorded->shot)
+            witness->saw_impact = true;
         if (recorded->direct_contact) recorded->detonated = true;
         else pending.erase(recorded);
     }
@@ -3116,13 +3134,10 @@ namespace silverfish::native_guest_primary_input
             const auto actual = read_stock_vector(result, args.data(), STR("/Script/CoreUObject.Vector"));
             if (!actual || ((*actual)[0] * dx + (*actual)[1] * dy + (*actual)[2] * dz) / distance < 0.99999)
                 return {false, "native_resident_shot_fixture_stock_muzzle_readback", before};
-            if (!aim_for_detonation)
-            {
-                resident_shots.fixture_impact = FixtureImpactWitness{
-                    {}, contact, previous_sequence + 1, Clock::now() + flight_window};
-                resident_shots.fixture_flight = {previous_sequence + 1,
-                    std::format("target={:.2f},{:.2f},{:.2f}", contact[0], contact[1], contact[2])};
-            }
+            resident_shots.fixture_impact = FixtureImpactWitness{
+                {}, contact, previous_sequence + 1, Clock::now() + flight_window};
+            resident_shots.fixture_flight = {previous_sequence + 1,
+                std::format("target={:.2f},{:.2f},{:.2f}", contact[0], contact[1], contact[2])};
         }
         const auto release = [&] {
             if (resident_shots.seat.pawn.Get() == pawn && current_resident_shooter())
