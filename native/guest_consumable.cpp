@@ -191,39 +191,59 @@ namespace
         if (!resident && (path == bandage_path || std::ranges::any_of(silverfish::native_guest_consumable::consumables,
                 [&](const auto& profile) { return profile.path == path; }))) return nullptr;
 
-        // The stock Blue Mushroom adds a delayed personal time shift and a
-        // construction script that selects its display mesh.
-        const bool direct_child = type->GetSuperClass() == base;
-        const bool blue_mushroom = path == blue_mushroom_path && direct_child;
-        const bool personal_override = blue_mushroom || (path == homebrew_medicine_path && direct_child);
-        const auto exact_override = [type](Unreal::UFunction* function) {
-            return function && function->GetOuterPrivate() == type && function->GetNumParms() == 0 &&
-                function->GetParmsSize() == 0 && !function->GetReturnProperty() &&
-                !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
+        // The resident guest runs the stock menu action locally. The host only
+        // settles its observed debit and personal deltas, so derived Blueprint
+        // effects do not need an item-specific handler there.
+        const auto no_args_script = [](Unreal::UFunction* function) {
+            return live(function) && function->GetNumParms() == 0 && function->GetParmsSize() == 0 &&
+                !function->GetReturnProperty() && !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
         };
+        const auto resident_override = [&](Unreal::UFunction* function) {
+            auto* owner = no_args_script(function) ?
+                Unreal::Cast<Unreal::UClass>(function->GetOuterPrivate()) : nullptr;
+            return live(owner) && owner->IsChildOf(base) && type->IsChildOf(owner);
+        };
+
+        // The legacy scratch preview runs an item itself. Retain its narrower
+        // rules for scripts that were verified to work with the scratch save.
+        const bool direct_child = type->GetSuperClass() == base;
+        const bool legacy_blue_mushroom = !resident && path == blue_mushroom_path && direct_child;
+        const bool legacy_override = legacy_blue_mushroom ||
+            (!resident && path == homebrew_medicine_path && direct_child);
+        const auto direct_override = [&](Unreal::UFunction* function) {
+            return no_args_script(function) && function->GetOuterPrivate() == type;
+        };
+
         constexpr std::array inherited{
-            STR("Use_Item_Primary"), STR("ApplyItemEffects"), STR("ApplyTempEffects"),
-            STR("GetFoodAmmount"),
+            STR("Use_Item_Primary"), STR("ApplyTempEffects"), STR("GetFoodAmmount"),
         };
         for (const auto* name : inherited)
         {
             const Unreal::FName entry{name, Unreal::FNAME_Find};
             auto* stock = base->GetFunctionByNameInChain(entry);
-            if (personal_override && std::wstring_view{name} == STR("ApplyItemEffects"))
-            {
-                if (!stock || !exact_override(type->GetFunctionByNameInChain(entry))) return nullptr;
-                continue;
-            }
             if (!stock || type->GetFunctionByNameInChain(entry) != stock) return nullptr;
         }
-        const Unreal::FName construction{STR("UserConstructionScript"), Unreal::FNAME_Find};
-        if (blue_mushroom)
+
+        const Unreal::FName effect_name{STR("ApplyItemEffects"), Unreal::FNAME_Find};
+        auto* stock_effect = base->GetFunctionByNameInChain(effect_name);
+        auto* effect = type->GetFunctionByNameInChain(effect_name);
+        if (!stock_effect) return nullptr;
+        if (resident)
         {
-            if (!exact_override(type->GetFunctionByNameInChain(construction))) return nullptr;
+            if (!resident_override(effect)) return nullptr;
         }
-        else if (!construction.IsNone() &&
-            type->GetFunctionByNameInChain(construction) != base->GetFunctionByNameInChain(construction))
+        else if (legacy_override ? !direct_override(effect) : effect != stock_effect)
             return nullptr;
+
+        const Unreal::FName construction{STR("UserConstructionScript"), Unreal::FNAME_Find};
+        if (!construction.IsNone())
+        {
+            auto* script = type->GetFunctionByNameInChain(construction);
+            auto* stock_script = base->GetFunctionByNameInChain(construction);
+            if (script != stock_script && !(resident ? resident_override(script) :
+                legacy_blue_mushroom && direct_override(script))) return nullptr;
+            if (legacy_blue_mushroom && script == stock_script) return nullptr;
+        }
         for (const auto* name : {STR("ReceiveTick"), STR("ReceiveEndPlay")})
         {
             const Unreal::FName entry{name, Unreal::FNAME_Find};
@@ -231,14 +251,10 @@ namespace
                 return nullptr;
         }
         const Unreal::FName begin_play{STR("ReceiveBeginPlay"), Unreal::FNAME_Find};
-        const auto valid_begin = [](Unreal::UFunction* function) {
-            return function && function->GetNumParms() == 0 && function->GetParmsSize() == 0 &&
-                !function->GetReturnProperty() && !function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net);
-        };
         // The guest preview runs the inherited initializer when a derived
         // consumable overrides BeginPlay. The host never spawns this actor.
-        if (!valid_begin(base->GetFunctionByNameInChain(begin_play)) ||
-            !valid_begin(type->GetFunctionByNameInChain(begin_play))) return nullptr;
+        if (!no_args_script(base->GetFunctionByNameInChain(begin_play)) ||
+            !no_args_script(type->GetFunctionByNameInChain(begin_play))) return nullptr;
 
         auto* defaults = class_defaults(type);
         auto* timed = field<Unreal::FMapProperty>(defaults, STR("TempEffects/Hours"));
