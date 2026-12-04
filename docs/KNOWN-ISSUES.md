@@ -94,7 +94,9 @@ The cleanup retired superseded stock gameplay paths and old co-op save migration
 
 Stock bounty boards share offers, turn-ins, and follow-ups. Co-op can use matching tables that follow the stock quest format. Runtime-created offers and journal entries can also share their descriptions and progress when they use that format. Keep the same content mods installed on each PC.
 
-On `rc-4386b99`, the native worker discovered the unlisted PDW900 and .338 Pistol through their stock behavior and ammo definitions. Both completed a local R reload and a shot with matching ammo counts in isolated Direct IP. Check the same sequence with an installed stock-compatible content weapon over Steam. Custom ammo definitions and scripted projectile effects remain open. [Firearm verification](NATIVE-INTEGRATION.md#private-package-without-lua)
+On `rc-4386b99`, the native worker discovered the unlisted PDW900 and .338 Pistol through their stock behavior and ammo definitions. Both completed a local R reload and a shot with matching ammo counts in isolated Direct IP. Check the same sequence with an installed stock-compatible content weapon over Steam. [Firearm verification](NATIVE-INTEGRATION.md#private-package-without-lua)
+
+On `rc-c226020`, a stock 40 mm HE round fired by the isolated guest detonated on the host at the guest's impact point. Retest the blast's sound, particles, prop movement, and enemy damage in both directions over Steam. Custom ammo definitions and other scripted payloads remain open. [Detonation verification](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 On `rc-3aee389`, both isolated Direct IP seats traveled through discovered doors from the Observatory to an unlisted stock Shop and back. The guest kept their character and inventory. An earlier attempt in the same run simulated a missing guest package and left the source checkpoint unchanged. Retest a linked door to a custom map over Steam. [Verification history](NATIVE-INTEGRATION.md#private-package-without-lua)
 
