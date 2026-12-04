@@ -227,7 +227,7 @@ async def dock_throwable_blast(shared, fixture, identity, kind, *, client=None):
         assert tag == "stock-dock-throwable-blast" and len(location) == 3, raw
         record(shared, f"b-{prefix}-staged", identity, projectile=projectile, point=list(map(float, location)))
         guest = await witness(shared, f"a-{prefix}-cue", identity, timeout=12)
-        assert guest["kind"] == kind and guest["shape"] == 0, guest
+        assert guest["kind"] == kind, guest
         return
 
     command = client.bridge.command
@@ -237,11 +237,11 @@ async def dock_throwable_blast(shared, fixture, identity, kind, *, client=None):
     async def observe(name, *args, **kwargs):
         result = await command(name, *args, **kwargs)
         if name == native_anomaly_effects.RESIDENT_STOCK_EXPLOSION:
-            serial, media, x, y, z, scale, volume, *shape = args[-1].split("|")
+            serial, media, x, y, z, scale, volume, *details = args[-1].split("|")
             if media == kind and result.get(native_anomaly_effects.STOCK_EXPLOSION_VIEW) == {
                     "map": DOCK, "epoch": identity["visit"]}:
                 applied.append({"kind": media, "serial": int(serial), "point": list(map(float, (x, y, z))),
-                                "scale": float(scale), "volume": float(volume), "shape": len(shape)})
+                                "scale": float(scale), "volume": float(volume), "details": details})
                 cue.set()
         return result
 
@@ -252,6 +252,12 @@ async def dock_throwable_blast(shared, fixture, identity, kind, *, client=None):
         await asyncio.sleep(.35)
         proof, = applied
         assert math.dist(staged["point"], proof["point"]) < 1200 and proof["scale"] > 0 and proof["volume"] > 0, proof
+        expected = [
+            "/Game/Assets/PFX/FX_Blast_HEGrenade.FX_Blast_HEGrenade",
+            "/Game/Assets/Sounds/MetaSounds/MS_Grenade01.MS_Grenade01",
+            "meta", "/Game/Assets/Sounds/SoundClasses/Blast_Attenuation.Blast_Attenuation",
+        ] if kind == "grenadeauthored" else []
+        assert proof["details"] == expected, proof
         record(shared, f"a-{prefix}-cue", identity, **proof)
 
 
@@ -1962,7 +1968,7 @@ async def guest(shared, fixture, client, identity, role_frame):
         await run_optional(shared, current, "a", guest_flare(shared, fixture, client, current),
                            name="dock-flare", area=DOCK, timeout=45)
     if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_throwable_blasts") is True:
-        for kind in ("grenadehe", "flashbang"):
+        for kind in ("grenadehe", "flashbang", "grenadeauthored"):
             await run_optional(shared, current, "a", dock_throwable_blast(
                 shared, fixture, current, kind, client=client),
                 name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
@@ -2022,7 +2028,7 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         await run_optional(shared, current, "b", host_flare(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                            name="dock-flare", area=DOCK, timeout=45)
     if runtime.read_json(shared / SELECTABLE_SETTINGS).get("launcher_throwable_blasts") is True:
-        for kind in ("grenadehe", "flashbang"):
+        for kind in ("grenadehe", "flashbang", "grenadeauthored"):
             await run_optional(shared, current, "b", dock_throwable_blast(shared, fixture, current, kind),
                                name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
     shotgun = os.environ.get(SHOTGUN_FLAG) == "1"

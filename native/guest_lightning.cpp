@@ -401,7 +401,7 @@ namespace
             if (!world || entry.world.Get() == world) retire(entry);
     }
 
-    U::UObject* asset(const U::TCHAR* path, const U::TCHAR* type)
+    U::UObject* asset(const U::TCHAR* path, const U::TCHAR* type, bool verify_cooked_class = false)
     {
         if (auto* loaded = find(path); exact(loaded, type)) return loaded;
         auto* object = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
@@ -409,7 +409,16 @@ namespace
             return nullptr;
         auto* registry = static_cast<U::UAssetRegistry*>(object);
         auto record = registry->GetAssetByObjectPath(U::FName{path, U::FNAME_Add});
-        auto* loaded = record.PackageName().IsNone() ? nullptr : U::UAssetRegistryHelpers::GetAsset(record);
+        if (record.PackageName().IsNone()) return nullptr;
+        if (verify_cooked_class)
+        {
+            const auto* expected = find<U::UClass>(type);
+            const auto* package = expected ? expected->GetOuterPrivate() : nullptr;
+            const auto& cooked_class = record.AssetClassPath();
+            if (!package || cooked_class.GetPackageName() != package->GetFName() ||
+                cooked_class.GetAssetName() != expected->GetFName()) return nullptr;
+        }
+        auto* loaded = U::UAssetRegistryHelpers::GetAsset(record);
         return exact(loaded, type) && loaded->GetPathName() == path ? loaded : nullptr;
     }
 
@@ -813,13 +822,14 @@ void silverfish::stock_explosion_cue::maintain_charges(U::UWorld* world)
         if (charge.world.Get() != world || charge.expires <= now) retire_charge(charge);
 }
 
-unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& media, const Vector& point, double scale, double volume)
+unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& media, const Vector& point,
+    double scale, double volume, bool verify_cooked_class)
 {
     if (!U::IsInGameThreadRaw() || !live(pawn)) return {};
     const U::FWeakObjectPtr seat{pawn};
-    const U::FWeakObjectPtr visual{media.particle ? asset(media.particle, system_class) : nullptr};
-    const U::FWeakObjectPtr sound_asset{asset(media.sound, media.sound_class)};
-    auto* falloff = media.falloff ? asset(media.falloff, STR("/Script/Engine.SoundAttenuation")) : nullptr;
+    const U::FWeakObjectPtr visual{media.particle ? asset(media.particle, system_class, verify_cooked_class) : nullptr};
+    const U::FWeakObjectPtr sound_asset{media.sound ? asset(media.sound, media.sound_class, verify_cooked_class) : nullptr};
+    auto* falloff = media.falloff ? asset(media.falloff, STR("/Script/Engine.SoundAttenuation"), verify_cooked_class) : nullptr;
     if (seat.Get() != pawn) return {};
     auto* world = pawn->GetWorld();
     if (media.kind == "charge" || media.kind == "blast")
@@ -877,6 +887,18 @@ unsigned silverfish::stock_explosion_cue::play(U::AActor* pawn, const Media& med
         }
     if (!media.prop_break && seat.Get() == pawn && play_audio()) played |= native_weapon_cues::Effect::audio;
     return played;
+}
+
+unsigned silverfish::stock_explosion_cue::play_grenade(U::AActor* pawn, const GrenadeMedia& media, const Vector& point,
+    double scale, double volume)
+{
+    const auto particle = RC::to_wstring(media.particle);
+    const auto sound = RC::to_wstring(media.sound);
+    const auto falloff = RC::to_wstring(media.falloff);
+    const Media cue{authored_grenade.kind, media.particle == "-" ? nullptr : particle.c_str(),
+        media.sound == "-" ? nullptr : sound.c_str(), media.falloff == "-" ? nullptr : falloff.c_str(),
+        grenade_sound_class(media.sound_type)};
+    return play(pawn, cue, point, scale, volume, true);
 }
 
 unsigned silverfish::stock_explosion_cue::play_glass(U::AActor* pawn, const Media& media, const Vector& point,

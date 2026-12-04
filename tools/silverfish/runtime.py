@@ -3921,7 +3921,7 @@ class Bridge:
                             and collision in {"0", "1"} and role in {"0", "1", "3"}):
                         placed[path] = {"kind": kind, "location": [_finite(axis) for axis in (x, y, z)],
                                         "collision": collision == "1", "role": int(role)}
-                elif fields[0] == "native-anomaly-cue" and len(fields) in {7, 8, 9, 15} and data.get("state") == "hosting":
+                elif fields[0] == "native-anomaly-cue" and len(fields) in {7, 8, 9, 12, 15} and data.get("state") == "hosting":
                     cues = data.setdefault(native_anomaly_effects.KEY, [])
                     serial, kind, *components = fields[1:]
                     location = [_finite(axis) for axis in components[:3]]
@@ -3931,9 +3931,13 @@ class Bridge:
                     if origin is not None and (kind not in native_anomaly_effects.PROJECTILE_CUES
                                                or not named_actor(data.get("map"), origin, "Player_FP_C")):
                         continue
-                    shape = [_finite(axis) for axis in components[5:]]
-                    valid_shape = (native_anomaly_effects.valid_glass_shape(shape)
-                                   if kind == native_anomaly_effects.GLASS_THREAD else not shape)
+                    if kind == native_anomaly_effects.AUTHORED_GRENADE:
+                        shape = components[5:]
+                        valid_shape = native_anomaly_effects.valid_grenade_media(shape)
+                    else:
+                        shape = [_finite(axis) for axis in components[5:]]
+                        valid_shape = (native_anomaly_effects.valid_glass_shape(shape)
+                                       if kind == native_anomaly_effects.GLASS_THREAD else not shape)
                     if (valid_shape and len(cues) < native_anomaly_effects.MAX_CUES and serial.isascii() and serial.isdecimal()
                             and 0 < len(serial) <= 15 and 0 < int(serial) and kind in native_anomaly_effects.KINDS
                             and None not in location and scale is not None and 0 < scale <= 10

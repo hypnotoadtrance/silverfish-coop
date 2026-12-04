@@ -657,6 +657,7 @@ namespace
         double scale, volume;
         const silverfish::stock_explosion_cue::Media* media{};
         std::optional<silverfish::stock_explosion_cue::GlassShape> glass;
+        std::optional<silverfish::stock_explosion_cue::GrenadeMedia> grenade;
     };
 
     void queue_stock_explosion(U::UWorld* world, const StockExplosion& blast, std::string_view origin = {});
@@ -2773,7 +2774,8 @@ namespace silverfish::native_anomaly_fields
         std::uint32_t serial{};
         StockExplosion cue{};
         if (!parse_drum_number(drum_column(frame, '|'), serial) || !serial || serial > drum_revision_limit) return false;
-        cue.media = blast_media::find(drum_column(frame, '|'));
+        const auto kind = drum_column(frame, '|');
+        cue.media = kind == blast_media::authored_grenade.kind ? &blast_media::authored_grenade : blast_media::find(kind);
         for (auto& axis : cue.point)
             if (!parse_drum_number(drum_column(frame, '|'), axis) || std::abs(axis) > 1e7) return false;
         if (!parse_drum_number(drum_column(frame, '|'), cue.scale) ||
@@ -2787,6 +2789,14 @@ namespace silverfish::native_anomaly_fields
             for (auto& axis : shape.break_point)
                 if (!parse_drum_number(drum_column(frame, '|'), axis)) return false;
         }
+        if (cue.media == &blast_media::authored_grenade)
+        {
+            auto& media = cue.grenade.emplace();
+            media.particle = drum_column(frame, '|');
+            media.sound = drum_column(frame, '|');
+            media.sound_type = drum_column(frame, '|');
+            media.falloff = drum_column(frame, '|');
+        }
         if (!frame.empty() || !valid_stock_explosion(cue)) return false;
         auto& state = guest_stock_explosion;
         if (state.world.Get() != world || state.pawn.Get() != pawn || state.visit != visit)
@@ -2795,8 +2805,9 @@ namespace silverfish::native_anomaly_fields
         const auto origin = actor->K2_GetActorLocation();
         if (std::hypot(cue.point[0] - origin.X(), cue.point[1] - origin.Y(), cue.point[2] - origin.Z()) <= cue.media->range)
         {
-            const auto played = cue.glass ? blast_media::play_glass(actor, *cue.media, cue.point, *cue.glass)
-                                         : blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume);
+            const auto played = cue.grenade ? blast_media::play_grenade(actor, *cue.grenade, cue.point, cue.scale, cue.volume)
+                : cue.glass ? blast_media::play_glass(actor, *cue.media, cue.point, *cue.glass)
+                : blast_media::play(actor, *cue.media, cue.point, cue.scale, cue.volume);
             if (!played) return false;
             if (cue.media->kind == "vortex") animate_resident_vortex(world, cue.point);
         }

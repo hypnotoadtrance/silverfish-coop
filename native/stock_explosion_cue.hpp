@@ -3,6 +3,7 @@
 #include <String/StringType.hpp>
 
 #include <array>
+#include <string>
 #include <string_view>
 
 namespace RC::Unreal { class AActor; class UWorld; }
@@ -18,6 +19,7 @@ namespace silverfish::stock_explosion_cue
     inline constexpr auto attenuation = STR("/Game/Assets/Sounds/SoundClasses/Blast_Attenuation.Blast_Attenuation");
     inline constexpr auto meta_sound = STR("/Script/MetasoundEngine.MetaSoundSource");
     inline constexpr auto sound_cue = STR("/Script/Engine.SoundCue");
+    inline constexpr auto sound_wave = STR("/Script/Engine.SoundWave");
 
     struct Media
     {
@@ -35,6 +37,21 @@ namespace silverfish::stock_explosion_cue
         double length;
         std::array<double, 3> break_point;
     };
+
+    inline constexpr Media authored_grenade{"grenadeauthored", nullptr, nullptr};
+
+    struct GrenadeMedia
+    {
+        std::string particle, sound, sound_type, falloff;
+    };
+
+    constexpr const RC::CharType* grenade_sound_class(std::string_view type)
+    {
+        if (type == "meta") return meta_sound;
+        if (type == "cue") return sound_cue;
+        if (type == "wave") return sound_wave;
+        return nullptr;
+    }
 
     inline constexpr std::array profiles{
         Media{"charge", STR("/Game/Assets/PFX/NI_Starburst_Charge.NI_Starburst_Charge"),
@@ -137,8 +154,11 @@ namespace silverfish::stock_explosion_cue
     }
 
     // Plays stock presentation assets. The gameplay graph runs on the authority.
-    unsigned play(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location, double scale, double volume);
+    unsigned play(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location,
+        double scale, double volume, bool verify_cooked_class = false);
     unsigned play_glass(RC::Unreal::AActor* pawn, const Media& media, const std::array<double, 3>& location,
         const GlassShape& shape);
+    unsigned play_grenade(RC::Unreal::AActor* pawn, const GrenadeMedia& media, const std::array<double, 3>& location,
+        double scale, double volume);
     void maintain_charges(RC::Unreal::UWorld* world);
 }

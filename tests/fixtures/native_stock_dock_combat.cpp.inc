@@ -1337,8 +1337,9 @@ namespace
             "HE_Nade_Projectile_BP.HE_Nade_Projectile_BP_C");
         constexpr auto flash = STR("/Game/Classes/Equipment/Equipment_Assets/Equimpents_Projectiles/"
             "FlashBang_Projectile_BP.FlashBang_Projectile_BP_C");
-        if (kind != "grenadehe" && kind != "flashbang") return "dock_throwable_blast_unknown_kind";
-        const auto* path = kind == "grenadehe" ? he : flash;
+        const bool custom = kind == "grenadeauthored";
+        if (kind != "grenadehe" && kind != "flashbang" && !custom) return "dock_throwable_blast_unknown_kind";
+        const auto* path = kind == "flashbang" ? flash : he;
         const std::wstring_view class_path{path};
         const std::wstring asset{class_path.substr(0, class_path.size() - 2)};
         auto* type = load_fixture_item_class(path, asset.c_str());
@@ -1353,12 +1354,20 @@ namespace
             const auto height = floor.ground(pawn, nullptr, nullptr, x, y, origin.Z() + 210, origin.Z() - 700);
             if (!height) continue;
             const auto point = U::FVector{x, y, *height + 25};
-            auto* grenade = stock_weather_spawn(world, pawn, type, point, 1, [pawn](U::AActor* actor) {
+            auto* grenade = stock_weather_spawn(world, pawn, type, point, 1, [pawn, custom](U::AActor* actor) {
                 auto* fuse = field<U::FFloatProperty>(actor, STR("FuseTime"));
                 auto* instigator = field<U::FObjectProperty>(actor, STR("Instigator"));
                 if (!fuse || !instigator || !pawn->IsA(instigator->GetPropertyClass().Get())) return false;
                 fuse->SetPropertyValueInContainer(actor, 1.25f);
                 instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(actor), pawn);
+                if (custom)
+                {
+                    // An unlisted combination of installed assets exercises the mounted-content path.
+                    auto* sound = find<U::UObject>(STR("/Game/Assets/Sounds/MetaSounds/MS_Grenade01.MS_Grenade01"));
+                    auto* sound_field = field<U::FObjectProperty>(actor, STR("SFX"));
+                    if (!sound || !sound_field || !sound->IsA(sound_field->GetPropertyClass().Get())) return false;
+                    sound_field->SetObjectPropertyValue(sound_field->ContainerPtrToValuePtr<void>(actor), sound);
+                }
                 actor->SetFlags(U::RF_Transient);
                 return true;
             });

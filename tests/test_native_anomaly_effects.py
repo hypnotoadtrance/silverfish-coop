@@ -1,3 +1,4 @@
+from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock, Mock, call, patch
 
@@ -24,6 +25,31 @@ from tools.silverfish.native_weather_view import (
 
 
 class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authored_grenade_handles_cooked_media_and_rejects_malformed_paths(self):
+        area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}})
+        media = ["/ExampleMod/Effects/Pulse.Pulse", "/ExampleMod/Audio/Pop.Pop", "cue", "-"]
+        malformed = ["/ExampleMod/Effects/Pulse.Pulse:Subobject", *media[1:]]
+        base = f"schema\t1\nseq\t20\nsession\thost\thosting\t{area}\t1\t1\n"
+        prefix = "native-anomaly-cue\t{}\tgrenadeauthored\t10\t20\t30\t1\t0.8\t"
+        status = Bridge(Path("unused"), None)._parse_status(
+            base + prefix.format(1) + "\t".join(media) + "\n" + prefix.format(2) + "\t".join(malformed) + "\n")
+        self.assertEqual(status[KEY], [[1, "grenadeauthored", [10, 20, 30], 1, .8, media]])
+        frame = {"map": area, "epoch": epoch, "cues": [
+            [2, "grenadeauthored", [10, 20, 30], 1, .8, malformed], *status[KEY],
+        ]}
+        playback = ResidentStockExplosionPlayback()
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
+            await playback.project(client, frame, visit)
+            await playback.project(client, frame, visit)
+        client.bridge.command.assert_awaited_once_with(
+            RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn,
+            "1|grenadeauthored|10.000|20.000|30.000|1.00000|0.80000|" + "|".join(media),
+            timeout=.35, update_status=False, skip_if_busy=True)
+
     async def test_resident_stock_explosions_accept_one_receipt_per_source_for_the_current_visit(self):
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32

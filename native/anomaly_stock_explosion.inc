@@ -85,11 +85,24 @@
         return point;
     }
 
+    bool valid_grenade_media(const blast_media::GrenadeMedia& media)
+    {
+        const auto path = [](std::string_view value) {
+            return value == "-" || (!value.starts_with("/Script/") && silverfish::content_paths::asset(value));
+        };
+        return (media.particle != "-" || media.sound != "-") &&
+            (media.sound == "-" ? media.sound_type == "-" && media.falloff == "-" :
+                blast_media::grenade_sound_class(media.sound_type) != nullptr) &&
+            path(media.particle) && path(media.sound) && path(media.falloff);
+    }
+
     bool valid_stock_explosion(const StockExplosion& cue)
     {
         if (!cue.media || (cue.media->kind == "glassthread") != cue.glass.has_value() ||
+            (cue.media == &blast_media::authored_grenade) != cue.grenade.has_value() ||
             !(cue.scale > 0 && cue.scale <= 10 && cue.volume >= 0 && cue.volume <= 10) ||
             !std::ranges::all_of(cue.point, [](double axis) { return std::abs(axis) <= 1e7; })) return false;
+        if (cue.grenade) return valid_grenade_media(*cue.grenade);
         if (cue.media->kind == "charge" || cue.media->prop_break) return cue.scale == 1 && cue.volume == 1;
         if (cue.media->kind == "wandering") return cue.scale == 1 && cue.volume == .6;
         if (cue.media->kind.starts_with("observer")) return cue.scale == 2;
@@ -111,17 +124,24 @@
             attenuation->GetPathName() == media.falloff;
     }
 
-    std::optional<StockExplosion> read_explosion(U::AActor* actor, const blast_media::Media* media)
+    std::optional<StockExplosion> read_explosion_values(U::AActor* actor, const blast_media::Media* media,
+        std::optional<blast_media::GrenadeMedia> grenade = {})
     {
-        if (!media || !matching_explosion_media(*media, object(actor, STR("PFX")), object(actor, STR("SFX")),
-            object(actor, STR("Attenuation Settings")))) return {};
         auto* authored_scale = property<U::FDoubleProperty>(actor, STR("PFX Scale"));
         auto* authored_volume = property<U::FDoubleProperty>(actor, STR("SFX Vol"));
         if (!authored_scale || !authored_volume) return {};
         const auto position = actor->K2_GetActorLocation();
         StockExplosion result{{position.X(), position.Y(), position.Z()},
-            authored_scale->GetPropertyValueInContainer(actor), authored_volume->GetPropertyValueInContainer(actor), media};
+            authored_scale->GetPropertyValueInContainer(actor), authored_volume->GetPropertyValueInContainer(actor),
+            media, {}, std::move(grenade)};
         return valid_stock_explosion(result) ? std::optional{result} : std::nullopt;
+    }
+
+    std::optional<StockExplosion> read_explosion(U::AActor* actor, const blast_media::Media* media)
+    {
+        if (!media || !matching_explosion_media(*media, object(actor, STR("PFX")), object(actor, STR("SFX")),
+            object(actor, STR("Attenuation Settings")))) return {};
+        return read_explosion_values(actor, media);
     }
 
     bool capture_fuel_drum_blast(U::AActor* actor, U::UWorld* world)
@@ -206,7 +226,22 @@
     {
         for (const auto kind : {"pipebomb", "flashbang", "grenadehe", "powerbox"})
             if (auto blast = read_explosion(explosion, blast_media::find(kind))) return blast;
-        return read_projectile_blast(explosion);
+        if (auto blast = read_projectile_blast(explosion)) return blast;
+
+        const auto path = [](U::UObject* asset, const U::TCHAR* expected) {
+            if (!asset) return std::string{"-"};
+            return reflected::exact(asset, expected) ? RC::to_utf8_string(asset->GetPathName()) : std::string{};
+        };
+        auto* sound = object(explosion, STR("SFX"));
+        auto* falloff = object(explosion, STR("Attenuation Settings"));
+        const auto* sound_type = !sound ? "-" : reflected::exact(sound, blast_media::meta_sound) ? "meta" :
+            reflected::exact(sound, blast_media::sound_cue) ? "cue" :
+            reflected::exact(sound, blast_media::sound_wave) ? "wave" : nullptr;
+        if (!sound_type) return {};
+        return read_explosion_values(explosion, &blast_media::authored_grenade, blast_media::GrenadeMedia{
+            path(object(explosion, STR("PFX")), drum_particle_type),
+            sound ? RC::to_utf8_string(sound->GetPathName()) : "-", sound_type,
+            path(sound ? falloff : nullptr, STR("/Script/Engine.SoundAttenuation"))});
     }
 
     U::AActor* single_explosion_source(U::AActor* explosion)
@@ -489,6 +524,12 @@
                 s.rotation[0], s.rotation[1], s.rotation[2], s.length, s.break_point[0], s.break_point[1], s.break_point[2]);
             if (tail <= 0 || static_cast<std::size_t>(tail) >= row.size()) return;
             payload.append(row.data(), static_cast<std::size_t>(tail));
+        }
+        if (blast.grenade)
+        {
+            const auto& media = *blast.grenade;
+            payload.append("\t").append(media.particle).append("\t").append(media.sound)
+                .append("\t").append(media.sound_type).append("\t").append(media.falloff);
         }
         if (!origin.empty()) payload.append("\t").append(origin);
         payload.push_back('\n');

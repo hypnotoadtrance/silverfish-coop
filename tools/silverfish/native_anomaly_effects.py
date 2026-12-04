@@ -5,6 +5,7 @@ import math
 import re
 import time
 
+from .content_paths import asset_name
 from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 
@@ -41,6 +42,7 @@ FIXED_EXPLOSIVE_VIEW = "native_fixed_explosive_view"
 MAX_FIXED_ROSTER_BYTES = 28 * 1024
 FIXED_CUES = ("powerbox", "fixedtank", "fixedfire")
 GLASS_THREAD = "glassthread"
+AUTHORED_GRENADE = "grenadeauthored"
 NATIVE_PROP_BREAKS = ("bottle", "ceramic", "platestand", "glass", "paper", "cardboard", "wood", "woodchips")
 OBSERVER_CUES = ("observersparks", "observerred", "observergreen", "observerblue", "observerpurple", "observergold")
 PROJECTILE_CUES = dict.fromkeys((
@@ -50,7 +52,7 @@ PROJECTILE_CUES = dict.fromkeys((
 ), 500100) | dict.fromkeys((
     "projectilefraground", "projectileairburst", "projectilefragshell", "projectilepulseround",
 ), 8100)
-STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", "grenadehe", "electrode", "vortex",
+STOCK_EXPLOSION_CUES = frozenset(("fueldrum", "canister", "pipebomb", "flashbang", "grenadehe", AUTHORED_GRENADE, "electrode", "vortex",
                                  "charge", "blast", "wandering", GLASS_THREAD, *FIXED_CUES, *OBSERVER_CUES,
                                  *NATIVE_PROP_BREAKS, *PROJECTILE_CUES))
 PROP_BREAK_CUES = (*NATIVE_PROP_BREAKS, "woodsplinters")
@@ -58,7 +60,7 @@ OTHER_PROP_BREAKS = PROP_BREAK_CUES[1:]
 FIXED_BREAK_CUES = (*PROP_BREAK_CUES, GLASS_THREAD)
 KINDS = {"charge": 4000, "blast": 500100, "vortex": 500100, "electrode": 8100, "canister": 500100, "wandering": 500100,
          **PROJECTILE_CUES, **dict.fromkeys(FIXED_BREAK_CUES, 8000),
-         **dict.fromkeys(("fueldrum", "pipebomb", "flashbang", "grenadehe", *FIXED_CUES, *OBSERVER_CUES), 500100)}
+         **dict.fromkeys(("fueldrum", "pipebomb", "flashbang", "grenadehe", AUTHORED_GRENADE, *FIXED_CUES, *OBSERVER_CUES), 500100)}
 CUE_EVENTS = {"pipebomb": "native_pipe_bomb_effect_played", "flashbang": "native_flashbang_blast_played",
               "grenadehe": "native_he_grenade_blast_played",
               "vortex": "native_vortex_effect_played", "electrode": "native_electrode_effect_played",
@@ -295,6 +297,18 @@ class MobileCanisterPlayback:
             frame.get("actors"), valid_mobile_canisters)
 
 
+def valid_grenade_media(media):
+    if not isinstance(media, list) or len(media) != 4:
+        return False
+    particle, sound, sound_type, falloff = media
+    return (
+        (particle != "-" or sound != "-")
+        and ((sound_type, falloff) == ("-", "-") if sound == "-" else sound_type in ("meta", "cue", "wave"))
+        and all(path == "-" or (asset_name(path) and not path.startswith("/Script/"))
+                for path in (particle, sound, falloff))
+    )
+
+
 class ResidentStockExplosionPlayback:
     def __init__(self):
         self.lease = None
@@ -331,13 +345,18 @@ class ResidentStockExplosionPlayback:
                 if (not valid_glass_shape(shape) or (scale, volume) != (1, 1)
                         or math.dist(position, shape[4:]) > shape[3] + 2):
                     continue
+            elif kind == AUTHORED_GRENADE:
+                if not valid_grenade_media(shape):
+                    continue
             elif len(row) != 5:
                 continue
             if self.retry and self.retry[0] == serial and time.monotonic() < self.retry[1]:
                 continue
             location = "|".join(f"{axis:.3f}" for axis in position)
             payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
-            if shape:
+            if kind == AUTHORED_GRENADE:
+                payload += "|" + "|".join(shape)
+            elif shape:
                 payload += "|" + "|".join(f"{value:.3f}" for value in shape)
             try:
                 result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
