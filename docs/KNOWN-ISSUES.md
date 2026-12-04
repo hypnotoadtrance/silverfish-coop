@@ -85,7 +85,7 @@ Other development fixes awaiting broader play include door, gate, switch, and lo
 - Ragdolls, Take Ammo, melee Friendly Fire, and ordinary trader stock and barter.
 - Wild mushroom harvesting, Live Frog consumption, pipe bomb throw and explosion, and TV, radio, and candle toggles.
 - Ordinary ladder use on `rc-2e32ecb`.
-- Enemy damage, death, and ragdoll state agreed between host and guest in `rc-2e32ecb` Steam combat. Guest melee against props and players has its own open check. On `rc-62c0ef8`, two stock guest pistol hits broke a placed toolbox and moved a spawned toolbox on the host in isolated Direct IP. Retest guest shots against moving props and breakable bottles over Steam.
+- Enemy damage, death, and ragdoll state agreed between host and guest in `rc-2e32ecb` Steam combat. Guest melee against props and players has its own open check. On `rc-62c0ef8`, two stock guest pistol hits broke a placed toolbox and moved a spawned toolbox on the host in isolated Direct IP. On `rc-f242024`, a guest shot also settled once after the runtime prop reference was deliberately delayed. Retest streamed-room targets, moving props, and breakable bottles over Steam.
 - Individual death-backpack recovery, food restoring guest hunger, and current and lasting guest damage.
 
 ### Completed cleanup pass
