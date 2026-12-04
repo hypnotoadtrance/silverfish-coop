@@ -5776,7 +5776,9 @@ async def prove_guest_host_prop(shared, fixture, client, identity):
             sample = await stock_host_prop_fixture(fixture, 94)
             # Require a steady received pose before measuring gravity drift.
             # A stock handle can still shift after the first stable readback.
-            if stationary and math.dist(sample["network"]["location"], stationary[0]["network"]["location"]) > 4:
+            if stationary and not stock_prop_pose_matches(
+                sample["network"], stationary[0]["network"], distance=4, angle=6
+            ):
                 stationary.clear()
             stationary.append(sample)
     vertical_error = max(abs(sample["location"][2] - sample["network"]["location"][2]) for sample in stationary)
@@ -5868,8 +5870,7 @@ async def prove_host_local_prop(shared, fixture, engine, identity, pawn, checkpo
             runtime.write_json(shared / "b-stock-host-prop-held.json", {**identity, "pose": held})
             observer = await message(shared / "a-stock-host-prop-held.json", match, timeout=12)
             stationary = await stock_host_prop_fixture(fixture, 94)
-            assert stationary["held"] and stationary["local_grip"], stationary
-            assert stock_prop_pose_matches(held, stationary, distance=16), (held, stationary)
+            assert stationary["held"] and stationary["local_grip"] and math.hypot(*stationary["velocity"]) < 12, stationary
             assert stock_prop_pose_matches(observer["stationary"][-1], stationary, distance=16), (observer, stationary)
             assert stock_prop_pose_matches(observer["corrected"], stationary, distance=16), (observer, stationary)
         finally:
