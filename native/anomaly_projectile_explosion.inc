@@ -4,62 +4,80 @@
     {
         U::FFrame* frame{};
         U::FWeakObjectPtr source, world;
-        U::FObjectProperty* spawned{};
     };
 
     thread_local std::array<PayloadGraph, 8> projectile_payload_graphs;
 
-    bool is_projectile_payload_graph(U::UFunction* function)
+    void begin_projectile_payload(Iteration& call, U::UObject* context, U::FFrame& frame)
     {
-        static const U::FName graph_name{STR("ExecuteUbergraph_BP_ExlposivePayload")};
-        return function && function->GetFName() == graph_name;
-    }
-
-    void begin_projectile_payload(Iteration& call, U::UObject* component, U::FFrame& frame)
-    {
+        static const U::FName payload_graph{STR("ExecuteUbergraph_BP_ExlposivePayload")};
         auto* function = frame.Node();
-        if (!is_projectile_payload_graph(function) || !U::IsInGameThreadRaw() ||
-            call.OriginalFunctionCallPrevented() || frame.Object() != component || !frame.Locals() ||
+        if (!function || !function->HasAnyFunctionFlags(U::FUNC_UbergraphFunction) ||
+            !U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented() ||
+            frame.Object() != context || !frame.Locals() || function->GetNumParms() != 1 ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native) ||
             (!silverfish::native_guest_join::ordinary_active() && !silverfish::native_host_resume::ordinary_active()))
             return;
-        constexpr auto component_path = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/ProjectileComponents/"
-            "BP_ExlposivePayload.BP_ExlposivePayload_C");
-        auto* type = reflected::find<U::UClass>(component_path);
-        if (!type || !reflected::live(component) || !component->IsA(type) ||
-            function->GetOuterPrivate() != type || function->GetNumParms() != 1 ||
-            function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native)) return;
-        auto* source = U::Cast<U::AActor>(reflected::owner(component));
-        if (!reflected::live(source) || !firearm_projectile_type(source->GetClassPrivate())) return;
+
+        auto* type = U::Cast<U::UClass>(function->GetOuterPrivate());
+        if (!type || !reflected::live(context) || !context->IsA(type)) return;
+        U::AActor* source{};
+        if (function->GetFName() == payload_graph)
+        {
+            constexpr auto component_path = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/ProjectileComponents/"
+                "BP_ExlposivePayload.BP_ExlposivePayload_C");
+            if (type->GetPathName() != component_path) return;
+            source = U::Cast<U::AActor>(reflected::owner(context));
+            if (!reflected::live(source) || !firearm_projectile_type(source->GetClassPrivate())) return;
+        }
+        else
+        {
+            // Direct projectile graphs use the same deferred actor locals.
+            // Tick and hit graphs without a spawn do not need a scope.
+            if (!firearm_projectile_type(type) ||
+                !reflected::field<U::FObjectProperty>(function, STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue")))
+                return;
+            source = static_cast<U::AActor*>(context);
+        }
         auto* world = source->GetWorld();
         if (!explosion_authority(source, world) || (!resident_listen_world(world) && !guest_network_world(world))) return;
-        auto* spawned = reflected::field<U::FObjectProperty>(function, STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue"));
-        if (!spawned || spawned->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm) ||
-            spawned->GetPropertyClass().Get() != reflected::find<U::UClass>(STR("/Script/Engine.Actor"))) return;
         if (std::ranges::any_of(projectile_payload_graphs, [&frame](const auto& graph) { return graph.frame == &frame; }))
             return;
         const auto slot = std::ranges::find_if(projectile_payload_graphs, [](const auto& graph) { return !graph.frame; });
-        if (slot != projectile_payload_graphs.end()) *slot = {&frame, source, world, spawned};
+        if (slot != projectile_payload_graphs.end()) *slot = {&frame, source, world};
     }
 
     void end_projectile_payload(U::FFrame& frame)
     {
-        if (!is_projectile_payload_graph(frame.Node()) || !U::IsInGameThreadRaw()) return;
+        auto* function = frame.Node();
+        if (!function || !function->HasAnyFunctionFlags(U::FUNC_UbergraphFunction) || !U::IsInGameThreadRaw()) return;
         const auto slot = std::ranges::find_if(projectile_payload_graphs, [&frame](const auto& graph) { return graph.frame == &frame; });
         if (slot != projectile_payload_graphs.end()) *slot = {};
     }
 
     U::AActor* projectile_explosion_source(U::AActor* explosion, U::UWorld* world)
     {
-        // The payload graph owns the deferred child when FinishSpawningActor
-        // enters BeginPlay. The explosion's ignore list is a mutable graph argument.
+        // A graph can spawn more than one child. Bind the exact deferred actor
+        // as it enters BeginPlay. Its ignore list can change during BeginPlay.
+        constexpr std::wstring_view deferred = STR("CallFunc_BeginDeferredActorSpawnFromClass_ReturnValue");
+        auto* actor_type = reflected::find<U::UClass>(STR("/Script/Engine.Actor"));
         for (const auto& graph : projectile_payload_graphs)
         {
             if (!graph.frame || graph.world.Get() != world) continue;
             auto* locals = graph.frame->Locals();
-            if (!locals || graph.spawned->GetObjectPropertyValue(graph.spawned->ContainerPtrToValuePtr<void>(locals)) != explosion)
-                continue;
             auto* source = U::Cast<U::AActor>(graph.source.Get());
-            if (explosion_authority(source, world)) return source;
+            if (!locals || !actor_type || !explosion_authority(source, world)) continue;
+            for (U::TFieldIterator<U::FProperty> member(graph.frame->Node()); member; ++member)
+            {
+                auto* spawned = U::CastField<U::FObjectProperty>(*member);
+                if (!spawned || spawned->GetPropertyClass().Get() != actor_type ||
+                    spawned->HasAnyPropertyFlags(U::CPF_Parm | U::CPF_OutParm | U::CPF_ReturnParm) ||
+                    spawned->GetObjectPropertyValue(spawned->ContainerPtrToValuePtr<void>(locals)) != explosion)
+                    continue;
+                const auto name = spawned->GetFName().ToString();
+                if (name == deferred || (name.starts_with(deferred) && name.size() > deferred.size() &&
+                    name[deferred.size()] == '_')) return source;
+            }
         }
         auto* source = single_explosion_source(explosion);
         return projectile_blast_source(explosion, source, world) ? source : nullptr;

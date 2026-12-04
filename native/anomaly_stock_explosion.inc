@@ -177,8 +177,10 @@
     {
         constexpr auto projectile_class = STR("/Game/Classes/Weapons/Wep_Assets/Projectiles/"
             "Wep_Projectile_Master_BP.Wep_Projectile_Master_BP_C");
-        auto* base = reflected::find<U::UClass>(projectile_class);
-        return type && base && type->IsChildOf(base);
+        static const U::FName base_name{STR("Wep_Projectile_Master_BP_C")};
+        for (auto* parent = type; parent; parent = parent->GetSuperClass())
+            if (parent->GetFName() == base_name) return parent->GetPathName() == projectile_class;
+        return false;
     }
 
     bool projectile_blast_source(U::AActor* explosion, U::AActor* source, U::UWorld* world)
