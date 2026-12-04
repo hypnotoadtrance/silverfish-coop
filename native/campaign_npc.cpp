@@ -1224,9 +1224,9 @@ namespace
         const bool authored = silverfish::campaign_npc::is_authored_stock_character_npc(npc);
         if (!number && !authored && !silverfish::campaign_npc::is_spawned_stock_npc(npc)) return true;
         if (byte_field(marker, STR("Role")) != 1 || !number || !exact_identity_npc(npc, world, Seat::Client)) return false;
-        // A corpse marker can arrive before the owner's stock death property.
-        if ((authored || !bool_field(npc, STR("Alive"), true)) &&
-            corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
+        // Authored characters only use corpse markers. A regular runtime NPC
+        // marker can arrive after the guest has locally defeated its owner.
+        if (authored && corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
         return bind_identity(npc, marker, number, world);
     }
 

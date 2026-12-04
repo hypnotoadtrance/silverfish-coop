@@ -1734,13 +1734,13 @@ namespace
         return trace_shot(pawn, eye, ahead(eye, forward, distance), visibility_trace, std::array{weapon});
     }
 
-    bool available_projectile_target(Unreal::UObject* actor, Unreal::UWorld* world)
+    bool available_projectile_target(Unreal::UObject* actor, Unreal::UWorld* world, bool allow_dead_replica = false)
     {
         auto* target = live(actor) ? Unreal::Cast<Unreal::AActor>(actor) : nullptr;
         if (!target || !silverfish::campaign_npc::is_actor_in_visible_world(target, world)) return false;
         // Characters expose Alive. Stock destructible props only expose Health.
         auto* alive = field<Unreal::FBoolProperty>(target, STR("Alive"));
-        if (alive && !alive->GetPropertyValueInContainer(target)) return false;
+        if (alive && !alive->GetPropertyValueInContainer(target) && !allow_dead_replica) return false;
         static const Unreal::FName player_name{STR("Player_FP_C")};
         for (const Unreal::UStruct* type = target->GetClassPrivate(); type; type = type->GetSuperStruct())
             if (type->GetFName() == player_name && type->GetPathName() == pawn_path) return false;
@@ -8346,7 +8346,9 @@ bool silverfish::native_guest_item::bind_stock_npc_contact_reference(Unreal::UOb
         candidate->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.TargetPoint"))) return false;
     auto* marker = static_cast<Unreal::AActor*>(candidate);
     auto* target = object(marker, STR("Owner"));
-    if (!available_projectile_target(target, marker->GetWorld()) || !campaign_npc::is_spawned_stock_npc(target))
+    auto* role = field<Unreal::FByteProperty>(target, STR("Role"));
+    const bool replicated = role && role->GetPropertyValueInContainer(target) == 1;
+    if (!campaign_npc::is_spawned_stock_npc(target) || !available_projectile_target(target, marker->GetWorld(), replicated))
         return false;
     const auto point = actor_aim_vector(marker, STR("/Script/Engine.Actor:K2_GetActorLocation"));
     if (!point) return false;
