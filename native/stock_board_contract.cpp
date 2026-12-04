@@ -1385,23 +1385,39 @@ board_contract::Result board_contract::catalog(const Snapshot& host, std::string
     if (!catalogued || !unchanged(*room, host, pawn, board)) return refusal("catalog_scope_changed");
     std::ranges::sort(available, {}, &journal::QuestTemplate::id);
     std::vector<std::string> offered;
+    struct OfferFallback { std::size_t index{}, bytes{}; std::string_view display; };
+    std::vector<OfferFallback> fallbacks;
     offered.reserve(available.size());
     // Bound the action reply, including JSON quotes, duplicate metadata keys, and the outer receipt.
     constexpr std::size_t action_budget = 32 * 1024;
     std::size_t encoded_size = 2048 + host.map.size() + pawn.size() + board.size();
     for (const auto& item : available) encoded_size += item.id.size() + 3;
     for (const auto& name : ready) encoded_size += name.size() + 3;
+    const auto metadata_bytes = [](std::string_view id, std::string_view text) {
+        return id.size() + text.size() + 6 +
+            std::ranges::count_if(text, [](char c) { return c == '"' || c == '\\'; });
+    };
     for (auto& entry : available)
     {
         if (!entry.source.empty())
         {
-            const auto metadata = entry.id.size() + entry.source.size() + 6 +
-                std::ranges::count_if(entry.source, [](char c) { return c == '"' || c == '\\'; });
+            const auto [table, display] = journal::split_source(entry.source);
+            const auto required = table.empty() ? display : table;
+            const auto metadata = metadata_bytes(entry.id, required);
             if (encoded_size + metadata > action_budget) continue;
             encoded_size += metadata;
-            entry.id.append("|").append(entry.source);
+            if (!table.empty() && !display.empty())
+                fallbacks.push_back({offered.size(), metadata_bytes(entry.id, display), display});
+            entry.id.append("|").append(required);
         }
         offered.push_back(std::move(entry.id));
+    }
+    // Optional previews must never displace an offer that fits by reference.
+    for (const auto& fallback : fallbacks)
+    {
+        if (encoded_size + fallback.bytes > action_budget) continue;
+        encoded_size += fallback.bytes;
+        offered[fallback.index].append(fallback.display);
     }
     std::ranges::sort(ready);
     if (ready.size() > max_menu) ready.resize(max_menu);

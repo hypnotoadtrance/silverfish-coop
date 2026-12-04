@@ -339,33 +339,44 @@ def parse_catalog(fields):
         return records
 
     area, pawn, board, offers_count, ready_count, offers, ready = fields[1:]
-    available, templates, displays = [], {}, {}
+    available, templates, displays, fallbacks = [], {}, {}, {}
     for entry in entries(offers, offers_count):
         name, separator, source = entry.partition("|")
         available.append(name)
         if separator:
-            sources = displays if source.startswith("~") else templates
-            sources[name] = source
+            if source.startswith("~"):
+                displays[name] = source
+            else:
+                table, marker, preview = source.partition("~")
+                templates[name] = table
+                if marker:
+                    fallbacks[name] = marker + preview
     completed = entries(ready, ready_count)
-    catalog_wire(available, completed, templates, displays)
+    catalog_wire(available, completed, templates, displays, fallbacks=fallbacks)
     return {"map": area, "pawn": pawn, "board": board, "offers": available, "turnins": completed,
-            **({"templates": templates} if templates else {}), **({"displays": displays} if displays else {})}
+            **({"templates": templates} if templates else {}), **({"displays": displays} if displays else {}),
+            **({"fallbacks": fallbacks} if fallbacks else {})}
 
 
-def catalog_wire(offers, turnins, templates, displays=None):
+def catalog_wire(offers, turnins, templates, displays=None, *, fallbacks=None):
     if displays is None:
         displays = {}
+    if fallbacks is None:
+        fallbacks = {}
     if (not isinstance(offers, list) or not isinstance(turnins, list)
             or len(offers) > 128 or len(turnins) > 128 or not all(map(quest_id, offers + turnins))
             or not isinstance(templates, dict) or not templates.keys() <= set(offers)
             or not all(map(table_object_path, templates.values()))
             or not isinstance(displays, dict) or not displays.keys() <= set(offers) or templates.keys() & displays.keys()
-            or not all(map(runtime_source, displays.values()))):
+            or not all(map(runtime_source, displays.values()))
+            or not isinstance(fallbacks, dict) or not fallbacks.keys() <= templates.keys()
+            or not all(map(runtime_source, fallbacks.values()))):
         raise ValueError("Invalid stock board catalog entries")
     if len({name.lower() for name in offers + turnins}) != len(offers) + len(turnins):
         raise ValueError("A board contract cannot be listed twice or be both offered and ready")
     sources = templates | displays
-    return (",".join(f"{name}|{sources[name]}" if name in sources else name for name in offers) or "-",
+    return (",".join(f"{name}|{sources[name]}{fallbacks.get(name, '')}" if name in sources else name
+                     for name in offers) or "-",
             ",".join(turnins) or "-")
 
 

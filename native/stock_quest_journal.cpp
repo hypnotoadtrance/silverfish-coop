@@ -283,13 +283,6 @@ namespace
         return !asset.empty() && std::ranges::all_of(asset, [](char byte) { return alnum(byte) || byte == '_'; });
     }
 
-    std::pair<std::string_view, std::string_view> journal_source(std::string_view source)
-    {
-        const auto text = source.find('~');
-        if (text == source.npos) return {source, {}};
-        return {source.substr(0, text), source.substr(text)};
-    }
-
     U::UDataTable* mounted_table(const QuestMap& quests, std::string_view path)
     {
         auto* table = find<U::UDataTable>(RC::to_wstring(path).c_str());
@@ -402,7 +395,7 @@ namespace
             tracker = source;
             source = {};
         }
-        const auto [path, display] = journal_source(source);
+        const auto [path, display] = journal::split_source(source);
         if ((!path.empty() && !valid_table_path(path)) || display.size() > journal::runtime_row_limit ||
             (source.empty() && tracker.empty() && table_start != text.npos)) return {};
         if (!tracker.empty())
@@ -653,7 +646,7 @@ namespace
                 return {"native_quest_journal_invalid_payload"};
             received.push_back(value->id);
 
-            const auto [path, display_source] = journal_source(value->source);
+            const auto [path, display_source] = journal::split_source(value->source);
             runtime_bytes += display_source.size();
             if (runtime_bytes > journal::runtime_body_limit) return {"native_quest_journal_invalid_payload"};
             if (display_source.empty() || !path.empty())
@@ -833,7 +826,7 @@ void journal::describe_offers(U::FStructProperty* offer_type, std::span<QuestTem
             sources = display_bound ? mounted_quest_tables(quests, stock) : std::vector<LoadedQuestTable>{};
         }
         offer.source = mounted_source(quests, *sources, *key, offer.row, offer_type);
-        if (offer.source.empty() && display_bound) offer.source = capture_runtime_offer(quests, offer.row);
+        if (display_bound) offer.source.append(capture_runtime_offer(quests, offer.row));
     }
 }
 

@@ -301,6 +301,23 @@ namespace
             item->GetObjectPropertyValue(awards.GetRawPtr(0)) == find<U::UClass>(fixture_bandage_class);
     }
 
+    bool check_mounted_offer_preview(U::UObject* widget)
+    {
+        auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
+        auto* property = field<U::FStructProperty>(widget, STR("QuestStruct_Ref"));
+        auto* cash = field<U::FIntProperty>(schema, STR("Reward_Cash_24_CDC8F5D24E1EBE65914E3B88621E50D0"));
+        auto* stock = find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"));
+        const U::FName reference{stock_dialogue_start_name, U::FNAME_Find};
+        RuntimeQuestText text;
+        if (!schema || !property || property->GetStruct().Get() != schema || !cash || !text.bind(schema) ||
+            !stock || stock->GetRowStruct().Get() != schema || reference.IsNone()) return false;
+        const auto* expected = stock->FindRowUnchecked(reference);
+        const auto* entry = property->ContainerPtrToValuePtr<void>(widget);
+        return expected && cash->GetPropertyValueInContainer(entry) == cash->GetPropertyValueInContainer(expected) &&
+            text.read(text.title, text.title->ContainerPtrToValuePtr<void>(entry)) ==
+                text.read(text.title, text.title->ContainerPtrToValuePtr<void>(expected));
+    }
+
     std::string stock_mounted_board_fixture(const Seat& seat, std::string_view action, Role role)
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
@@ -309,21 +326,23 @@ namespace
         auto* schema = find<U::UScriptStruct>(stock_board_quest_schema);
         const bool runtime = action.starts_with("mounted-runtime-board-");
         const auto verb = action.substr(action.find_last_of('-') + 1);
+        const bool preview = role == Role::client && !runtime && verb == "fallback";
         const U::FName name{runtime ? runtime_quest_name : mounted_quest_name, role == Role::host ? U::FNAME_Add : U::FNAME_Find};
         const U::FName reference{runtime ? mounted_child_name : mounted_quest_name, U::FNAME_Find};
         const auto* stock = runtime ? find<U::UDataTable>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT")) : nullptr;
         TurninMap contracts;
         auto* value = board ? contracts.bind<U::FStructProperty>(board, STR("Contracts")) : nullptr;
-        if (!value || !table || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
-            table->GetRowStruct().Get() != schema || !table->FindRowUnchecked(reference) ||
+        if (!value || !schema || name.IsNone() || value->GetStruct().Get() != schema ||
+            (preview ? table != nullptr : !table || table->GetRowStruct().Get() != schema ||
+                !table->FindRowUnchecked(reference)) ||
             (runtime && (!stock || stock->GetRowStruct().Get() != schema || !stock->FindRowUnchecked(name))))
             return "stock_mounted_board_fixture_unavailable";
-        if (role == Role::client && (verb == "pick" || verb == "turnin"))
+        if (role == Role::client && (verb == "pick" || verb == "turnin" || preview))
         {
             if (contracts.row(name)) return "stock_mounted_board_unexpected_local_offer";
             return stock_board_click(seat, board, verb == "turnin",
                 runtime ? "Clt_Brandy" : "SFCoop_MountedQuestFixture", true,
-                runtime ? check_runtime_offer : nullptr);
+                runtime ? check_runtime_offer : preview ? check_mounted_offer_preview : nullptr);
         }
         if (role != Role::host) return "stock_mounted_board_fixture_invalid";
         if (verb == "disable")

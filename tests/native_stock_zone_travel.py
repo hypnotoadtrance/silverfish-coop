@@ -4246,16 +4246,15 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     fallback_view = await fixture.action(74, "mounted-view-fallback")
     assert fallback_view == expected_view, fallback_view
     mount = "mounted-mount-deposit" if seeded.get("deposit") else "mounted-mount"
-    assert await fixture.action(74, mount) == b"stock-mounted-journal-mounted"
     expected = f"{MOUNTED_JOURNAL_QUEST}|{step}|{final}|{MOUNTED_JOURNAL_TABLE}"
-    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
-    assert await fixture.action(74, "mounted-view") == expected_view
     runtime.write_json(shared / "a-mounted-journal-projected.json", {**identity, "row": expected})
     await message(shared / "b-mounted-journal-retired.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
                    MOUNTED_JOURNAL_QUEST + "|" not in client.stock_quest_journal.applied,
                    "guest journal retirement", timeout=10)
-    assert await fixture.action(74, "mounted-view") == b"stock-mounted-journal-absent"
+    async with asyncio.timeout(8):
+        while await fixture.action(74, "mounted-view-fallback") != b"stock-mounted-journal-absent":
+            await asyncio.sleep(.1)
     runtime.write_json(shared / "a-mounted-journal-proof.json", {
         **identity, "verified": True, "row": expected, "stock_projected_without_template": True,
         "mounted_fallback_visible": True, "retired": True,
@@ -4263,13 +4262,19 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     await message(shared / "b-mounted-board-enabled.json", match, timeout=10)
     menu, _ = await open_stock_board(fixture, client, identity, after=prior_menu)
     catalog = await client.gameplay_action(native_board_contract.CATALOG, uuid.uuid4().hex, menu["board"])
-    assert catalog[native_board_contract.CATALOG_KEY]["templates"].get(MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE
-    click = (await fixture.action(74, "mounted-board-pick")).decode("ascii")
+    offered = catalog[native_board_contract.CATALOG_KEY]
+    assert offered["templates"].get(MOUNTED_JOURNAL_QUEST) == MOUNTED_JOURNAL_TABLE
+    assert MOUNTED_JOURNAL_QUEST in offered.get("fallbacks", {}), offered
+    click = (await fixture.action(74, "mounted-board-fallback")).decode("ascii")
     assert click.startswith(f"stock-board-accept-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), click
+    async with asyncio.timeout(8):
+        while await fixture.action(74, "mounted-view-fallback") != expected_view:
+            await asyncio.sleep(.1)
+    assert await fixture.action(74, mount) == b"stock-mounted-journal-mounted"
     await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, expected)
     assert await fixture.action(74, "mounted-view") == f"stock-mounted-journal-visible\t{step}\t{final}".encode("ascii")
     runtime.write_json(shared / "a-mounted-board-proof.json", {
-        **identity, "verified": True, "accepted": click, "row": expected,
+        **identity, "verified": True, "accepted": click, "row": expected, "fallback_without_local_table": True,
     })
     ready = await message(shared / "b-mounted-board-ready.json", match, timeout=12)
     prior_bandages = ()

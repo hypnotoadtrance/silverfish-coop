@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace RC::Unreal { class AActor; class FName; class UClass; class UWorld; class UObject; class UScriptStruct; class FStructProperty; }
@@ -28,6 +29,13 @@ namespace silverfish::native_stock_quest_journal
     inline constexpr std::size_t campaign_flag_limit = dialogue_flag_limit + row_limit;
     inline constexpr std::size_t body_limit = row_limit * (131 + table_path_limit + flag_name_limit) +
         runtime_body_limit + campaign_flag_limit * (flag_name_limit + 15) + note_body_limit;
+
+    inline std::pair<std::string_view, std::string_view> split_source(std::string_view source)
+    {
+        const auto text = source.find('~');
+        if (text == source.npos) return {source, {}};
+        return {source.substr(0, text), source.substr(text)};
+    }
 
     struct Projection
     {
