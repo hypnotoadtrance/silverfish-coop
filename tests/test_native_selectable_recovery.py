@@ -289,6 +289,80 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.revision, revision)
         self.assertFalse(host.stopping)
 
+    async def test_established_stock_exit_does_not_abort_an_identified_join(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        host = MultiHost(store, Mock(generation="1" * 32), "recovery-test", None, "127.0.0.1", 0,
+                         False, None, max_guests=3, native_backend="cpp", native_events=True, native_guest=True,
+                         verify_native_roster=True, persist_native_guest=True, native_profile=object())
+        game, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+            asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+        self.addCleanup(game.close)
+        identity = link.make_server_identity()
+        relay = await link.start_host("127.0.0.1", 0, *game.get_extra_info("sockname"), identity,
+                                     host.admit, host.disconnected, max_game_guests=3,
+                                     on_request=lambda *_: {"ok": True})
+        self.addAsyncCleanup(relay.close)
+        bridge = Mock()
+
+        async def attach(_bridge, member, observation):
+            host.members.mark_ready(member.guest_id, observation.binding)
+            party.add_player(host.party, member.character_id)
+
+        async def join(name):
+            client = await link.start_client()
+            self.addAsyncCleanup(client.close)
+            request = dict(store.issue_invitation(name, name), protocol_version=service.PROTOCOL,
+                           game_build="recovery-test", runtime_id=client.runtime_id)
+            reply = await client.connect(*relay.address, identity.certificate_pem, request, timeout=2)
+            self.assertTrue(reply["accepted"], reply)
+            return client, host.members.get(request["guest_id"])
+
+        host._attach_member = attach
+        first, observer, newcomer, rebound = map(connection, (1, 2, 3, 4))
+        joining = dict(newcomer, state="joining", pawn=None)
+        await self.observe_frame(host, bridge, relay, snapshot(1))
+        first_client, first_member = await join("Rejoining")
+        await self.observe_frame(host, bridge, relay, snapshot(2, first))
+        observer_client, observer_member = await join("Observer")
+        await self.observe_frame(host, bridge, relay, snapshot(3, first, observer))
+        entering_client, entering_member = await join("Entering")
+        lease, observer_binding, revision = first_member.lease_id, observer_member.binding, store.revision
+        original_reservation = host.enrollment.pending
+        original_endpoint = relay.guest_endpoint(entering_member.guest_id)
+        await self.observe_frame(host, bridge, relay, snapshot(4, first, observer, joining))
+        retained = first["pawn"], service._pawn(host.last_game, "guest")
+        host.resident_guest_states[first_member.character_id] = retained
+
+        # The stock connection can disappear first while its QUIC route is still active.
+        departure = snapshot(5, observer, joining, aliases=["guest"])
+        departure[service.NATIVE_RESIDENT_HOST_STATUS] = True
+        await self.observe_frame(host, bridge, relay, departure)
+        self.assertTrue(relay.connected(first_member.guest_id))
+        self.assertTrue(relay.connected(entering_member.guest_id))
+        self.assertEqual(host.enrollment.pending, original_reservation)
+        self.assertEqual(relay.guest_endpoint(entering_member.guest_id), original_endpoint)
+        self.assertFalse(relay._native_route_permitted(first_member.guest_id))
+        self.assertTrue(relay._native_route_permitted(entering_member.guest_id))
+        self.assertEqual(host.returning_guests, [first_member.guest_id])
+        self.assertIsNone(first_member.binding)
+        self.assertEqual(host.pending_guest_saves[first_member.character_id], retained)
+
+        await self.observe_frame(host, bridge, relay, snapshot(6, observer, newcomer))
+        self.assertTrue(entering_member.ready)
+        self.assertEqual(entering_member.binding.connection_id, newcomer["id"])
+        self.assertEqual(host.enrollment.pending.guest_id, first_member.guest_id)
+        await self.observe_frame(host, bridge, relay, snapshot(7, observer, newcomer, rebound))
+        self.assertTrue(first_member.ready)
+        self.assertEqual(first_member.binding.connection_id, rebound["id"])
+        self.assertEqual(first_member.lease_id, lease)
+        self.assertEqual(observer_member.binding, observer_binding)
+        self.assertEqual(host.returning_guests, [])
+        self.assertFalse(host.stopping)
+        self.assertEqual(store.revision, revision)
+        for client in (first_client, observer_client, entering_client):
+            self.assertEqual(await client.request({"action": "snapshot"}), {"ok": True})
+
     async def test_guest_packets_expire_live_link_and_new_connection_recovers(self):
         with patch.object(link, "PEER_IDLE_TIMEOUT", 1.0):
             game, _ = await asyncio.get_running_loop().create_datagram_endpoint(

@@ -37,6 +37,7 @@ class EnrollmentResult:
     reservation: Reservation | None = None
     assignment: Assignment | None = None
     joining: tuple[str, str] | None = None
+    departed: tuple[Assignment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -243,6 +244,7 @@ class RosterEnrollment:
             if binding := self._assignments.get(guest_id):
                 self._retire_absent(binding, current)
         pending = self._pending
+        departed = self._retire_during_join(current, pending)
         known, problem = self._baseline(current)
         if problem:
             return self._abort(problem)
@@ -269,13 +271,39 @@ class RosterEnrollment:
         if connection.controller is None or connection.pawn is None:
             pending.candidate = key, connection
             joining = (connection.name, connection.controller) if connection.controller else None
-            return EnrollmentResult("pending", "awaiting_new_pawn", reservation, joining=joining)
+            return EnrollmentResult("pending", "awaiting_new_pawn", reservation, joining=joining, departed=departed)
 
         binding = Assignment(reservation.guest_id, reservation.character_id, current.driver, key,
                              connection.name, connection.controller, connection.pawn)
         self._assignments[binding.guest_id] = binding
         self._pending = None
-        return EnrollmentResult("bound", "new_connection_verified", reservation, binding)
+        return EnrollmentResult("bound", "new_connection_verified", reservation, binding, departed=departed)
+
+    def _retire_during_join(self, census: _Census, pending: _Pending | None) -> tuple[Assignment, ...]:
+        # A previously observed candidate can still be identified after an
+        # unrelated pawn leaves. A first appearance in the same census as a
+        # departure cannot distinguish the joiner from a replacement connection.
+        if pending is None or pending.candidate is None:
+            return ()
+        key, prior = pending.candidate
+        current = census.connections.get(key)
+        if (current is None or current.name != prior.name
+                or (prior.controller is not None and current.controller != prior.controller)):
+            return ()
+        bindings = tuple(self._assignments.values())
+        if census.connections.keys() - {binding.connection_id for binding in bindings} != {key}:
+            return ()
+        missing = []
+        for binding in bindings:
+            problem = self._binding_problem(census, binding)
+            if problem is None:
+                continue
+            if problem != "known_connection_missing" or self._identity_present(binding, census):
+                return ()
+            missing.append(binding)
+        for binding in missing:
+            self._retire_absent(binding, census)
+        return tuple(missing)
 
     def cancel(self, reservation_id: int) -> EnrollmentResult:
         active = self.pending

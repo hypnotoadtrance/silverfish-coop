@@ -410,15 +410,32 @@ class MultiHost(Host):
         party.add_player(self.party, member.character_id)
         self.control.event("guest_pawn_ready", character_id=member.character_id, role=member.role, pawn=binding.pawn)
 
+    def _schedule_guest_return(self, member: PartyMember, pawn: str) -> None:
+        if self.resident_native_host:
+            self.queue_resident_guest_departure(member.character_id, pawn)
+        if member.disconnected_at is None:
+            member.spawn_near_host = True
+            if member.guest_id not in self.returning_guests:
+                self.returning_guests.append(member.guest_id)
+
+    def _observe_enrollment(self):
+        result = self.members.observe(self.last_game)
+        for binding in result.departed:
+            if member := self.members.get(binding.guest_id):
+                self._schedule_guest_return(member, binding.pawn)
+        if result.departed:
+            self._update_native_relay()
+        return result
+
     async def observe(self, bridge, transport) -> None:
         self.relay = transport
         self.observe_host_frame(bridge.snapshot())
         party.add_player(self.party, "host")
-        result = self.members.observe(self.last_game)
+        result = self._observe_enrollment()
         if self.handshake_census_floor is not None and result.state in ("blocked", "aborted"):
             self.handshake_census_floor = max(self.handshake_census_floor, self.last_game["sequence"])
         if await self.recover_joining_pawn(bridge, transport, result):
-            result = self.members.observe(self.last_game)
+            result = self._observe_enrollment()
         await self._refresh_pending_return(result, transport)
         await self._expire_native_handshake(result, transport)
         if result.state == "bound":
@@ -429,13 +446,8 @@ class MultiHost(Host):
             for member in self.members.members:
                 if member.binding:
                     pawn = member.binding.pawn
-                    departed = self.members.forget_departed(member.guest_id, self.last_game)
-                    if self.resident_native_host and departed.state == "released":
-                        self.queue_resident_guest_departure(member.character_id, pawn)
-                    if departed.state == "released" and member.disconnected_at is None:
-                        member.spawn_near_host = True
-                        if member.guest_id not in self.returning_guests:
-                            self.returning_guests.append(member.guest_id)
+                    if self.members.forget_departed(member.guest_id, self.last_game).state == "released":
+                        self._schedule_guest_return(member, pawn)
         if result.state == "aborted" and result.reservation:
             identifier = result.reservation.guest_id
             self.control.event("native_guest_enrollment_aborted", guest_id=identifier, reason=result.reason)

@@ -124,6 +124,24 @@ class RosterEnrollmentTests(unittest.TestCase):
                 self.assertEqual(aborted.reservation, started.reservation)
                 self.assertFalse(roster.assignments)
 
+    def test_departure_cannot_mask_ambiguous_or_reused_stock_identity(self):
+        for remaining in (
+            (self.second, connection(3)),
+            (dict(self.second, pawn=self.first["pawn"]),),
+        ):
+            with self.subTest(remaining=remaining):
+                self.roster = RosterEnrollment()
+                original = self.enroll_first()
+                pending = self.roster.reserve("second", "char-2", snapshot(2, self.first))
+                joining = dict(self.second, state="joining", pawn=None)
+                self.assertEqual(self.roster.observe(snapshot(3, self.first, joining)).state, "pending")
+
+                result = self.roster.observe(snapshot(4, *remaining))
+
+                self.assertEqual((result.state, result.reservation), ("aborted", pending.reservation))
+                self.assertFalse(result.departed)
+                self.assertEqual(self.roster.assignments, {"first": original})
+
     def test_disconnect_releases_only_the_absent_native_connection(self):
         first_binding = self.enroll_first()
         self.roster.reserve("second", "char-2", snapshot(2, self.first))
