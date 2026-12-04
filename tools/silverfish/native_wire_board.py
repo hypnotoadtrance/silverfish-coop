@@ -7,6 +7,7 @@ import uuid
 
 from . import native_board_contract, native_computer_board, native_flood_jammer, native_mosby_tape, native_subway_valve, native_turret_photo, native_wire_quest, party
 from . import native_prototype_drill
+from .link import ActionTimeout
 from .native_gold import valid_guid
 from .runtime import write_text
 from .travel import BLACK_MARKET, BOROUGH, OBSERVATORY, SCAV_BAR, SCIENTIST_SHOP, SHOPKEEP
@@ -308,7 +309,16 @@ class WireBoardView:
             resident = snapshot.get("native_resident_guest_status") or snapshot.get("native_resident_host_status")
             if projected and (resident or observatory_jammer or quest not in catalog_specialists(area, board)):
                 target = native_board_contract.menu_target(visit, board, quest)
-            result = await action(verb, operation, target)
+            try:
+                result = await action(verb, operation, target)
+            except ActionTimeout:
+                if starting or not snapshot.get("native_resident_guest_status"):
+                    raise
+                if current is not None and not current():
+                    return snapshot
+                # A lost acknowledgement may follow a committed stock payout. Reuse the
+                # exact operation so the menu can close on the host's existing receipt.
+                result = await action(verb, operation, target)
             step = result.get("step")
             valid_step = type(step) is int and (step > 0 if projected and starting else step == (1 if starting else -10))
             if result.get("quest_id") != quest or not valid_step:

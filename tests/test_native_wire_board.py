@@ -264,8 +264,13 @@ class WireBoardTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.return_value = {**frame("visible", 5, 5, "-"), native_board_contract.MENU_REPLY: True}
         self.assertEqual(await press("stock-view", 5, 5, "-"), frame("loading", 5, 5, "-"))
         self.assertEqual(bridge.command.await_args.args, ("native-wire-board-stock-open", "5", area, pawn, "-", quest))
-        action.return_value = {"quest_id": quest, "step": -10}
-        await press("stock-turnin", 6, 5, quest)
+        action.reset_mock(side_effect=True)
+        action.side_effect = [wire.ActionTimeout("settlement reply lost"), {"quest_id": quest, "step": -10}]
+        snapshot = {**frame("redeeming", 6, 5, quest), "native_resident_guest_status": True}
+        bridge.native_wire_board_requests.return_value = [(6, 5, "stock-turnin", area, pawn, board, quest)]
+        await view.sync(snapshot, visit, True, action)
+        self.assertEqual(action.await_count, 2)
+        self.assertEqual(action.await_args_list[0], action.await_args_list[1])
         self.assertEqual(action.await_args.args[0::2], ("native-quest-turnin", native_board_contract.menu_target(visit, board, quest)))
         self.assertEqual(bridge.command.await_args.args, ("native-wire-board-stock-result", "6", area, pawn, quest, "completed"))
         self.assertIsNone(view.stock_open)

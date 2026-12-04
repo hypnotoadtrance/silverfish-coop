@@ -1,7 +1,7 @@
 """Drive stock travel and verify the two seats in their current private saves."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import ctypes
 from hashlib import sha256
@@ -4212,50 +4212,55 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     began = time.time()
     target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
     discarded = None
+    allow_replay = asyncio.Event()
     transport_request = client.transport.request
 
     async def lose_turnin_reply(payload, *args, **options):
         nonlocal discarded
+        matches = payload.get("action") == "native-quest-turnin" and payload.get("target") == target
+        if matches and discarded is not None:
+            assert payload["operation_id"] == discarded
+            await allow_replay.wait()
         result = await transport_request(payload, *args, **options)
-        if (discarded is None and result.get("ok") is True and payload.get("action") == "native-quest-turnin"
-                and payload.get("target") == target):
+        if matches and discarded is None and result.get("ok") is True:
             discarded = payload["operation_id"]
             raise link.ActionTimeout("private lost reply after the stock board payout")
         return result
-
-    if "debt_before" in ready:
-        with patch.object(client.transport, "request", new=lose_turnin_reply):
-            redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
-            await wait_for(lambda: discarded, "the discarded stock settlement reply", timeout=8)
-    else:
-        redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
-    assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
-    await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
-    await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
-    assert await fixture.action(74, "mounted-view-child") == f"stock-mounted-journal-visible\t1\t{final}".encode("ascii")
 
     def completion():
         return next((row for row in worker_events(client.control, since=began)
                      if row.get("event") == "native_wire_board_interaction" and row.get("state") == "completed"
                      and row.get("quest") == MOUNTED_JOURNAL_QUEST), None)
 
-    voucher_debt = None
-    bandage = None
-    if "debt_before" in ready:
-        expected_debt = ready["debt_before"] - 3_000_000
-        async with asyncio.timeout(8):
-            while await fixture.action(74, "voucher-debt") != f"stock-board-voucher-debt\t{expected_debt}".encode():
-                await asyncio.sleep(.1)
-            while True:
-                tag, *bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
-                assert tag == "stock-board-voucher-backpack"
-                if len(bandages) > len(prior_bandages):
-                    break
-                await asyncio.sleep(.1)
-        assert len(bandages) == len(prior_bandages) + 1 and set(prior_bandages) <= set(bandages), bandages
-        (bandage,) = set(bandages) - set(prior_bandages)
-        voucher_debt = [ready["debt_before"], expected_debt]
-    operation = discarded or (await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8))["operation_id"]
+    voucher_debt = bandage = None
+    voucher = "debt_before" in ready
+    with patch.object(client.transport, "request", new=lose_turnin_reply) if voucher else nullcontext():
+        try:
+            redeemed = (await fixture.action(74, "mounted-board-turnin")).decode("ascii")
+            assert redeemed.startswith(f"stock-board-turnin-pressed\t{MOUNTED_JOURNAL_QUEST}\t"), redeemed
+            await verify_guest_quest_row(client, MOUNTED_JOURNAL_QUEST, completed)
+            await verify_guest_quest_row(client, MOUNTED_JOURNAL_FOLLOWUP, followup)
+            assert await fixture.action(74, "mounted-view-child") == f"stock-mounted-journal-visible\t1\t{final}".encode("ascii")
+            if voucher:
+                await wait_for(lambda: discarded, "the discarded stock settlement reply", timeout=8)
+                expected_debt = ready["debt_before"] - 3_000_000
+                async with asyncio.timeout(8):
+                    while await fixture.action(74, "voucher-debt") != f"stock-board-voucher-debt\t{expected_debt}".encode():
+                        await asyncio.sleep(.1)
+                    while True:
+                        tag, *bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
+                        assert tag == "stock-board-voucher-backpack"
+                        if len(bandages) > len(prior_bandages):
+                            break
+                        await asyncio.sleep(.1)
+                assert len(bandages) == len(prior_bandages) + 1 and set(prior_bandages) <= set(bandages), bandages
+                (bandage,) = set(bandages) - set(prior_bandages)
+                assert completion() is None, "Reward delivery must precede the replayed turn-in reply"
+                voucher_debt = [ready["debt_before"], expected_debt]
+        finally:
+            allow_replay.set()
+        operation = (await wait_for(completion, "the mounted parent turn-in acknowledgement", timeout=8))["operation_id"]
+    assert discarded is None or discarded == operation
     replay = await client.gameplay_action("native-quest-turnin", operation, target)
     assert (replay.get("step"), replay.get("cash"), replay.get("xp")) == (
         native_board_contract.COMPLETE, ready["cash"], ready["xp"]), replay
