@@ -431,6 +431,7 @@ async def cold_wipe_host(shared, engine, worker, pause_exit, evidence, character
         assert await _wipe_action(fixture, 107, selection, "stock-party-wipe-selected", 2) == [selection]
         assert await _wipe_action(fixture, 107, "continue", "stock-party-wipe-continue", 2) == [selection]
         pending = await message(shared / "a-cold-wipe-original-prepared.json", lambda row: _matches(current, row), timeout=20)
+        await wait_for(lambda: "host" in draft.prepared, "the host's staged wipe inventory while the guest receipt is held")
         assert draft.confirmed and draft.planning and not draft.committing and draft.prepared == {"host"}
         original_plan = draft.plans[character]
         assert original_plan.bag and original_plan.digest == pending["partition"] and pending["wipe"] == draft.identifier
