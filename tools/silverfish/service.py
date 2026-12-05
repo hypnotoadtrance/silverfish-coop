@@ -2720,7 +2720,8 @@ class Host:
             self.native_checkpoint_unsafe = False
         except (OSError, RuntimeError, ValueError) as error:
             if (resident and not self.stopping and trip and self.last_game.get("map") == trip["source"]
-                    and self.last_game.get("state") == "hosting"):
+                    and self.last_game.get("state") == "hosting"
+                    and str(error) != "mutation_unverified_native_dream_effects"):
                 return {"ok": False, "error": str(error), "pending": True}
             self.stopping = True
             raise
@@ -4357,12 +4358,15 @@ class Host:
                 self.native_guest_position = (self.guest["character_id"], pawn["name"], position, self.last_seen)
 
     async def service_requests(self, bridge: Bridge, transport) -> None:
-        if self.native_checkpoint_unsafe:
-            self.stopping = True
         resident_native = self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True
+        if self.native_checkpoint_unsafe and not (resident_native and self._resident_transport_owns_checkpoint()):
+            self.stopping = True
         for path, request in self.control.requests():
-            if self.stopping:
-                reason = "native_checkpoint_unsafe" if self.native_checkpoint_unsafe else "host_stopping"
+            if self.stopping or self.native_checkpoint_unsafe:
+                if self.stopping:
+                    reason = "native_checkpoint_unsafe" if self.native_checkpoint_unsafe else "host_stopping"
+                else:
+                    reason = "native_transaction_busy"
                 self.control.respond(path, False, error=reason)
                 continue
             action = request.get("action")
@@ -5919,6 +5923,17 @@ class Host:
             if self.last_game is game:
                 self.last_game = projected
 
+    def _resident_transport_owns_checkpoint(self) -> bool:
+        if not self.resident_native_host or self.last_game.get("state") != "hosting":
+            return False
+        area = self.last_game.get("map")
+        if self.resident_matrix_mutating and (trip := native_matrix.pending(self.party)):
+            return self.resident_matrix_mutating == trip["id"] and area == trip["source"]
+        if self.resident_dream_uncommitted and (dream := native_dream.visit(self.party)):
+            return (self.resident_dream_uncommitted == dream["id"] and dream["phase"] == "departing"
+                    and area == dream["source"])
+        return False
+
     async def service_resident_transport(self, bridge, transport) -> None:
         requests = bridge.resident_transport_requests(self.last_game)
         if self.stopping or self.transitioning or self.party["wipe"]:
@@ -6037,6 +6052,16 @@ class Host:
                 # Consume the last stock pulse before this pass drains its input.
                 self.native_request_ready.clear()
             await self.observe(bridge, transport)
+            if self.native_checkpoint_unsafe:
+                # Only the scoped transport can finish its effects and commit this checkpoint.
+                if self._resident_transport_owns_checkpoint():
+                    await self.service_resident_transport(bridge, transport)
+                if self.native_checkpoint_unsafe or self.stopping:
+                    await self.service_requests(bridge, transport)
+                    self.publish_host_status(transport, bridge)
+                    if not self.stopping:
+                        await bridge.wait_for_interaction(.25)
+                    continue
             if self.party.get(native_loot.STATE_KEY):
                 try:
                     await native_loot.retire_runtime_crates(self, bridge)
@@ -6098,7 +6123,8 @@ class Host:
             if not self.stopping:
                 # Leave stock checkpoint inputs in their queues while admitted guest
                 # requests still need the current save and map.
-                if (self.native_requests.empty() and not self.resident_placed_pickups.pending and not buried_pending
+                if (not self.native_checkpoint_unsafe and self.native_requests.empty()
+                        and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge, transport)
                 if (not self.stopping and (self.native_requests.empty() or self.native_checkpoint_unsafe)
@@ -6107,7 +6133,7 @@ class Host:
                     # A transport that already owns the checkpoint guard has to be
                     # able to resume before requests can drain.
                     await self.service_resident_transport(bridge, transport)
-                    if not self.stopping and self.native_requests.empty():
+                    if not self.stopping and not self.native_checkpoint_unsafe and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_requests(bridge, transport)
                 if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending

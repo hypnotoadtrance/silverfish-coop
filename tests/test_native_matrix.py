@@ -1,9 +1,12 @@
 import json
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish import matrix_service, native_matrix, party
+from tools.silverfish.runtime import NATIVE_RESIDENT_HOST_STATUS
+from tools.silverfish.service import Host
 from tools.silverfish.travel import CROSSROADS, DEAD_BRIDGE, EXCHANGE, OBSERVATORY
 
 
@@ -263,7 +266,17 @@ class ResidentMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.native_checkpoint_unsafe)
 
     async def test_charge_timeout_reuses_the_exact_trip_and_stays_hosting(self):
-        host, bridge, request = self.setup_seat()
+        fixture, bridge, request = self.setup_seat()
+        host = object.__new__(Host)
+        vars(host).update(vars(fixture))
+        host.last_game[NATIVE_RESIDENT_HOST_STATUS] = True
+        host.wire_board_enabled = False
+        host.control.requests = Mock(return_value=[("checkpoint", {"action": "checkpoint"})])
+        host.control.respond = Mock()
+        host.observe = AsyncMock()
+        host.publish_host_status = Mock()
+        bridge.process = SimpleNamespace(poll=Mock(return_value=None))
+        bridge.resident_transport_requests = Mock(return_value=[])
         anchor = native_matrix.anchor(host.party, CUBE)
         charge = proof()
         bridge.command.side_effect = [
@@ -280,8 +293,29 @@ class ResidentMatrixTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending["pending"], pending)
         self.assertTrue(host.native_checkpoint_unsafe)
         self.assertFalse(host.stopping)
-        recovered = await matrix_service.resume(host, bridge, None, recovery=True)
-        self.assertTrue(recovered["ok"], recovered)
+        host._resident_transport_retry_at = time.monotonic() + 2
+        checkpoint_count = host.checkpoint_native.await_count
+
+        async def advance_retry(_seconds):
+            self.assertEqual(bridge.wait_for_interaction.await_count, 1)
+            self.assertTrue(host.native_checkpoint_unsafe)
+            self.assertFalse(host.stopping)
+            self.assertEqual(host.checkpoint_native.await_count, checkpoint_count)
+            host._resident_transport_retry_at = 0
+
+        async def recover(inbox, transport):
+            await Host.service_resident_transport(host, inbox, transport)
+            if native_matrix.pending(host.party) is None:
+                self.assertFalse(host.stopping)
+                host.stopping = True
+
+        bridge.wait_for_interaction = AsyncMock(side_effect=advance_retry)
+        host.service_resident_transport = recover
+        await Host.run_resident_host(host, bridge, None)
+        self.assertIsNone(native_matrix.pending(host.party))
+        bridge.wait_for_interaction.assert_awaited_once_with(.25)
+        self.assertIn((("checkpoint", False), {"error": "native_transaction_busy"}),
+                      host.control.respond.call_args_list)
         attempts = [call for call in bridge.command.await_args_list if call.args[4] == "charge"]
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])

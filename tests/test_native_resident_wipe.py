@@ -160,6 +160,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     party={"players": {}}, native_recipients=dict, native_health_readback=None,
                     store=SimpleNamespace(character_names=Mock(return_value={})),
                     resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
+                    _resident_transport_owns_checkpoint=Mock(return_value=False),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
                     native_requests=Mock(empty=Mock(return_value=not unsafe)),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
@@ -185,11 +186,15 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
 
                 await Host.run_resident_host(host, bridge, transport)
 
-                host.service_resident_transport.assert_awaited_once_with(bridge, transport)
                 if unsafe:
+                    host.service_resident_transport.assert_not_awaited()
                     host.service_authored_zone_requests.assert_not_awaited()
+                    bridge.wait_for_interaction.assert_awaited_once_with(.25)
                 else:
+                    host.service_resident_transport.assert_awaited_once_with(bridge, transport)
                     host.service_authored_zone_requests.assert_awaited_once_with(bridge, transport)
+                    bridge.wait_for_interaction.assert_awaited_once_with(
+                        .25, wake_event=host.native_request_ready, wake_if=None)
                 expected = [call.requests(bridge, transport)]
                 if advances:
                     expected.append(call.advance(host, bridge, transport))
@@ -198,7 +203,6 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     worker.advance.assert_not_awaited()
                 expected.append(call.publish(transport, bridge))
                 self.assertEqual(order.mock_calls, expected)
-                bridge.wait_for_interaction.assert_awaited_once_with(.25, wake_event=host.native_request_ready, wake_if=None)
 
     async def test_guest_retries_the_same_continue_after_a_temporary_host_refusal(self):
         client = SimpleNamespace(bridge=SimpleNamespace(input_namespace=BRIDGE))

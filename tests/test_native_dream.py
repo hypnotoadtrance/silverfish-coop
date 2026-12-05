@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish import native_blue, native_dream, party
+from tools.silverfish.runtime import NATIVE_RESIDENT_HOST_STATUS
 from tools.silverfish.service import Host
 from tools.silverfish.travel import (
     BLACK_OCEAN, CROSSROADS, DEAD_BRIDGE, EXCHANGE, NOTHING, OBSERVATORY, PYROCLAST, SLATE, THE_ROOK,
@@ -16,15 +17,18 @@ class ResidentStardustRetryTests(unittest.IsolatedAsyncioTestCase):
         host.party = native_dream.begin(party.new_party(), "AB" * 16, 1, "", OBSERVATORY, "")
         party.add_player(host.party, "host")
         trip = native_dream.visit(host.party)
-        host.last_game = {"state": "hosting", "map": CROSSROADS}
-        host.control = SimpleNamespace(event=Mock())
+        host.last_game = {"state": "hosting", "map": CROSSROADS, NATIVE_RESIDENT_HOST_STATUS: True}
+        host.control = SimpleNamespace(event=Mock(), requests=Mock(return_value=[("checkpoint", {"action": "checkpoint"})]),
+                                       respond=Mock())
         host.stopping = host.transitioning = False
         host.zone_epoch = "e" * 32
         host.roles = Mock(return_value={"host": "host"})
         host.travel_refusal = Mock(return_value=None)
         host.native_checkpoint_unsafe = True
+        host.resident_matrix_mutating = None
         host.resident_dream_uncommitted = "unrelated"
         host.depart_dream = AsyncMock(return_value={"ok": False, "error": "effects_reply_pending", "pending": True})
+        host.checkpoint_native = AsyncMock()
         bridge = SimpleNamespace(resident_transport_requests=Mock(return_value=[]))
         await Host.service_resident_transport(host, bridge, None)
         host.depart_dream.assert_not_called()
@@ -32,10 +36,36 @@ class ResidentStardustRetryTests(unittest.IsolatedAsyncioTestCase):
         host.resident_dream_uncommitted = trip["id"]
         await Host.service_resident_transport(host, bridge, None)
         host.depart_dream.assert_awaited_once_with(bridge, None, recovery=True)
+        await Host.service_requests(host, bridge, None)
         self.assertFalse(host.stopping or host.transitioning)
         self.assertIsNone(host._resident_travel_source)
         self.assertTrue(host.native_checkpoint_unsafe)
+        host.control.respond.assert_called_once_with("checkpoint", False, error="native_transaction_busy")
+        host.checkpoint_native.assert_not_awaited()
         self.assertEqual(native_dream.visit(host.party), trip)
+
+        # The pending visit cannot hold the guard once the native host is in a different world.
+        host.last_game["map"] = OBSERVATORY
+        await Host.service_requests(host, bridge, None)
+        self.assertTrue(host.stopping)
+        host.control.respond.assert_called_with("checkpoint", False, error="native_checkpoint_unsafe")
+        host.checkpoint_native.assert_not_awaited()
+
+    async def test_unverified_stock_effects_still_require_the_last_safe_checkpoint(self):
+        host = object.__new__(Host)
+        host.party = native_dream.begin(party.new_party(), "AB" * 16, 1, "", OBSERVATORY, "")
+        host.last_game = {"state": "hosting", "map": CROSSROADS, NATIVE_RESIDENT_HOST_STATUS: True}
+        host.smg_holds = None
+        host.stopping = False
+        host.stardust_operation = AsyncMock(return_value=(host.last_game, {"quantity": 0, "state": "removed"}))
+        host.commit_dream_effects = AsyncMock(side_effect=RuntimeError("mutation_unverified_native_dream_effects"))
+        host.switch_zone = AsyncMock()
+
+        with self.assertRaisesRegex(RuntimeError, "mutation_unverified_native_dream_effects"):
+            await Host.depart_dream(host, object(), None, recovery=False)
+        self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
+        self.assertFalse(host.resident_dream_presenting)
+        host.switch_zone.assert_not_awaited()
 
 
 class StardustVisitTests(unittest.TestCase):

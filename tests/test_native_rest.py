@@ -122,6 +122,9 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.voice_playback = SimpleNamespace(sync=AsyncMock())
         host.avatar_looks = Mock()
         host.resident_avatar_view = SimpleNamespace(sync=AsyncMock())
+        host.native_recipients = dict
+        host.native_health_readback = None
+        host.store = SimpleNamespace(character_names=Mock(return_value={}))
         host.publish_host_status = Mock()
         host.native_request_ready = object()
         host.party[native_loot.STATE_KEY] = {"runtime crate": {}}
