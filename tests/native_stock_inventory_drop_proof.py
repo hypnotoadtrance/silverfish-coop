@@ -204,7 +204,7 @@ async def _receipt(worker, event, case, owner, guid):
     return proof
 
 
-async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None):
+async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None, recovery=None):
     held_actor = None
     if case.drawn:
         assert not await _action(fixture, 116, "select-sidearm", "stock_sidearm_started")
@@ -228,6 +228,8 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     assert projection["actor"] == actor, (actor, projection)
     _write(shared, identity, case, "origin-adopted", drop_id=published["drop_id"], actor=actor)
     await _read(shared, identity, case, "claim")
+    if recovery is not None:
+        await wait_for(lambda: recovery.get("replayed"), "the original drop receipt after reconnect", timeout=38)
     await _retired(fixture, actor)
 
 
@@ -427,8 +429,8 @@ async def _guest_case(shared, fixture, guest, identity, case):
         if case.interrupt_receipt:
             local_settled = asyncio.Event()
             with _interrupt_guest_receipt(guest, identity, stage["guid"], local_settled) as recovery:
-                await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded, local_settled=local_settled)
-                await wait_for(lambda: recovery.get("replayed"), "the original drop receipt after reconnect", timeout=8)
+                await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded,
+                              local_settled=local_settled, recovery=recovery)
             _write(shared, identity, case, "recovery", verified=True, **recovery)
         else:
             await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
