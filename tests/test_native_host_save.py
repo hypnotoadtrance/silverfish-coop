@@ -4,11 +4,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_host_save, native_resident_bags, native_wire_quest, party
+from tools.silverfish import native_host_save, native_resident_bags, native_resident_scientist, native_wire_quest, party
 from tools.silverfish.authored_loot import CRATES
 from tools.silverfish.campaign import CampaignFormatError, CampaignStore
 from tools.silverfish.service import Host
-from tools.silverfish.travel import BOROUGH, CROSSROADS, OBSERVATORY
+from tools.silverfish.travel import BOROUGH, CROSSROADS, OBSERVATORY, SCIENTIST_SHOP
 
 
 class NativeHostSaveTests(unittest.TestCase):
@@ -231,6 +231,28 @@ class PairedCaptureTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(recorded["unleased_states"])
         self.assertEqual((state["health"], state["native_guest_save"]["character_id"]), (19, guest))
         self.assertFalse(self.host.pending_guest_saves)
+
+    async def test_scientist_arrival_checkpoints_stock_progress(self):
+        profile = self.host.native_profile
+        slot = native_host_save.new_slot()
+        native_host_save.slot_path(profile, slot).write_bytes(b"GVAS" + bytes(32))
+        frame = native_host_save.record(profile, slot, SCIENTIST_SHOP)
+        key = native_resident_scientist.KEY
+        progress = native_resident_scientist.parse_progress(("64", "1", "2"))
+        store_path = self.host.store.path.parent / "scientist"
+
+        with CampaignStore(store_path) as store:
+            host = Host(store, Mock(), "test", None, "127.0.0.1", 0, False, None,
+                        native_backend="cpp", native_events=True, native_guest=True,
+                        native_zones=True, authored_zones=True, native_profile=profile)
+            host.last_game = {"state": "hosting", "map": SCIENTIST_SHOP, key: progress}
+            self.assertEqual(await host.commit_checkpoint(None, native_record=frame), 1)
+            self.assertIs(host.last_game[key], progress)
+
+        with CampaignStore(store_path) as reopened:
+            world = reopened.status()["world"]
+            self.assertEqual(world["map"], SCIENTIST_SHOP)
+            self.assertEqual(world["native_observation"][key], [64, 1, 2])
 
     async def test_checkpoint_pruning_preserves_both_revisions_and_failure_is_deferred(self):
         profile = self.host.native_profile

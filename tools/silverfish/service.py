@@ -805,6 +805,9 @@ class Host:
             raise RuntimeError("Capture the stock host save before checkpointing the new map")
         native = self.native_world_state()
         if native:
+            key = native_resident_scientist.KEY
+            if key in native:
+                native[key] = list(native[key])
             world["native_observation"] = native
         fresh = self.last_game.get("native_fresh_campaign", {})
         if fresh.get("state") == "verified" and "native_start_preset" not in world:
