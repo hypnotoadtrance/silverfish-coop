@@ -516,7 +516,8 @@ namespace
     }
 
     std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference* reference,
-        const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure, double inset = 0.0)
+        const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure, double inset = 0.0,
+        std::optional<float> font_size = {})
     {
         auto* widget = create_widget(controller, find<U::UClass>(button_class), failure);
         if (!widget) return {};
@@ -548,8 +549,9 @@ namespace
                 STR("InBackgroundColor"), linear_color) ||
             !copy_style(inner, reference->inner, STR("ColorAndOpacity"), STR("/Script/UMG.Button:SetColorAndOpacity"),
                 STR("InColorAndOpacity"), linear_color))) return reject("button_colors");
+        if (!font_size && y) font_size = 22.f;
         if (reference && (!copy_style(label, reference->label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct,
-                y ? std::optional{22.0f} : std::nullopt) ||
+                font_size) ||
             !copy_style(label, reference->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
                 STR("InColorAndOpacity"), slate_color))) return reject("button_label_style");
         if (!show(widget, Visibility::visible)) return reject("button_visibility");
@@ -1237,15 +1239,24 @@ bool surface::Surface::activate_stock_quit(const title::Input& input)
         broadcast_pressed(widget, inner);
 }
 
-U::UObject* surface::append_stock_button(U::UObject* controller, U::UObject* anchor, std::string_view label)
+U::UObject* surface::append_stock_button(U::UObject* controller, U::UObject* anchor, std::string_view label,
+    std::optional<float> font_size)
 {
     if (!ready_thread() || !live(controller) || !live(anchor) || label.empty() || !valid_text(label, 128)) return nullptr;
     auto* panel = parent(anchor);
     if (!exact(panel, vertical_class) || panel->GetWorld() != controller->GetWorld()) return nullptr;
     const auto reference = button_style(anchor);
     std::string_view failure;
-    const auto button = mount_button(controller, panel, reference ? &*reference : nullptr, {"", label}, {}, failure);
+    const auto button = mount_button(controller, panel, reference ? &*reference : nullptr, {"", label}, {}, failure, 0., font_size);
     return button ? button->widget.Get() : nullptr;
+}
+
+bool surface::set_stock_button_label(U::UObject* widget, std::string_view label)
+{
+    if (!ready_thread() || !exact(widget, button_class) || label.empty() || !valid_text(label, 128)) return false;
+    auto* label_widget = object(widget, STR("TextBlock_0"));
+    return exact(label_widget, text_class) &&
+        text(label_widget, native_function(label_widget, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), label, true);
 }
 
 bool surface::update_stock_button(U::UObject* widget, std::string_view label, bool enabled)
@@ -1300,6 +1311,7 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
     std::string_view failure;
     auto* view = create_widget(controller, load_wrapper(failure), failure);
     auto* canvas = root(view);
+    auto* tree = object(view, STR("WidgetTree"));
     auto* placeholder = object(view, STR("TextBlock_Notes"));
     if (!exact(canvas, canvas_class) || !exact(placeholder, text_class)) return nullptr;
     const double top = message.empty() ? 0 : 48;
@@ -1320,27 +1332,22 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
         const auto margin = std::min({32., size.x / 12, size.y / 12});
         const auto scale = std::min({1., (size.x - 2 * margin) / width, (size.y - 2 * margin) / height});
         position = {size.x - width * scale - margin, (size.y - height * scale) / 2};
-        auto* tree = object(view, STR("WidgetTree"));
         auto* backdrop = construct_child(tree, border_class);
         if (!backdrop || !cover(backdrop, {.006f, .004f, .002f, .95f}) ||
             !place(attach(canvas, backdrop), {0, 0}, {width, height}, -1) ||
             !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderTransformPivot"), STR("Pivot"), vector_struct, Vec{}) ||
             !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderScale"), STR("Scale"), vector_struct, Vec{scale, scale}))
             return fail();
+        (void)plain_struct_set(view, STR("/Script/UMG.UserWidget:SetColorAndOpacity"), STR("InColorAndOpacity"),
+            linear_color, Color{.83f, .52f, .18f, 1.f});
     }
     if (!plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"),
             vector_struct, Vec{width, height}) ||
-        !position_in_viewport(view, position) ||
-        !show(placeholder, message.empty() ? Visibility::collapsed : Visibility::hit_test_invisible))
+        !position_in_viewport(view, position) || !show(placeholder, Visibility::collapsed))
         return fail();
     if (!message.empty() &&
-        (!text(placeholder, native_function(placeholder, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), message, true) ||
-            !place(object(placeholder, STR("Slot")), {padding, 6}, {content_width, top}, 1))) return fail();
-    if (style && !message.empty() &&
-        (!copy_style(placeholder, style->label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"),
-            STR("InFontInfo"), font_struct, 25.0f) ||
-         !copy_style(placeholder, style->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
-            STR("InColorAndOpacity"), slate_color))) return fail();
+        !label(tree, canvas, style ? style->label : placeholder, message, 20.f, 6, top).empty())
+        return fail();
     std::array<U::UObject*, max_actions> navigation{};
     for (std::size_t i = 0; i < labels.size(); ++i)
     {
@@ -1350,8 +1357,9 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
         buttons[i] = button->widget.Get();
         navigation[i] = button->inner.Get();
     }
+    const std::int32_t z_order = placement == ActionPlacement::right ? 10000 : 31;
     if (!show(view, Visibility::self_hit_test_invisible) ||
-        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{31}) ||
+        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), z_order) ||
         widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) != true) return fail();
     link_navigation(std::span{navigation}.first(labels.size()));
     return view;

@@ -42,9 +42,9 @@
             actor->K2_DestroyActor();
             return nullptr;
         }
-        // Authored enum values on the shipping engine: show-only components and unlit base color.
+        // The stock final-color capture provides opaque pixels for a Slate image.
         *mode->ContainerPtrToValuePtr<std::uint8_t>(capture) = 2;
-        source->SetPropertyValueInContainer(capture, 7);
+        source->SetPropertyValueInContainer(capture, 2);
         fov->SetPropertyValueInContainer(capture, 34.f);
         actor->SetActorEnableCollision(false);
         party_camera.world = world;
@@ -103,6 +103,19 @@
         return std::pair{U::FVector{origin[0], origin[1], origin[2]}, radius};
     }
 
+    bool rotate_party_camera(U::AActor* actor, double pitch, double yaw)
+    {
+        // The shipping Rotator contains doubles. The UE4SS actor helper writes float fields.
+        const std::array<double, 3> rotation{pitch, yaw, 0.};
+        portrait_reflect::Call set{actor, STR("/Script/Engine.Actor:K2_SetActorRotation"), 3, 26};
+        auto* result = set.param<U::FBoolProperty>(STR("ReturnValue"), 25, 1, true);
+        if (!set.structure(STR("NewRotation"), 0, sizeof(rotation), STR("/Script/CoreUObject.Rotator")) ||
+            !set.set_bool(STR("bTeleportPhysics"), 24, true) || !result) return false;
+        set.copy_at(0, rotation);
+        set.invoke(actor);
+        return result->GetPropertyValueInContainer(set.data.data());
+    }
+
     bool refresh_party_portrait(U::UWorld* world, const surface::PartyRow& player, U::UObject* target)
     {
         auto* head = player.head;
@@ -124,12 +137,12 @@
         const double yaw = player.pawn->K2_GetActorRotation().GetYaw() + 18.;
         if (!std::isfinite(yaw)) return false;
         constexpr double to_radians = .0174532925199433;
-        const double distance = std::clamp(static_cast<double>(radius) * 4.5, 62., 200.);
+        const double distance = std::clamp(static_cast<double>(radius) * 3.6, 52., 160.);
         const U::FVector position{center.X() + std::cos(yaw * to_radians) * distance,
             center.Y() + std::sin(yaw * to_radians) * distance, center.Z() + distance * .10};
-        const U::FRotator facing{-5.7, yaw + 180., 0.};
         U::FHitResult hit{};
-        if (!actor->K2_SetActorLocationAndRotation(position, facing, false, hit, true)) return false;
+        if (!actor->K2_SetActorLocation(position, false, hit, true) ||
+            !rotate_party_camera(actor, -5.7, yaw + 180.)) return false;
         texture->SetObjectPropertyValue(texture->ContainerPtrToValuePtr<void>(capture), target);
         return portrait_reflect::invoke_empty(capture, STR("/Script/Engine.SceneCaptureComponent2D:CaptureScene"));
     }

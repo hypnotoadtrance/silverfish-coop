@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -460,7 +461,7 @@ namespace
     {
         U::FWeakObjectPtr menu, anchor, button, panel;
         std::array<U::FWeakObjectPtr, party_back_action + 1> controls;
-        std::optional<std::size_t> pending;
+        std::deque<std::size_t> pending;
     };
     PartyOptions party_options;
 
@@ -505,24 +506,26 @@ namespace
             party_options.anchor = anchor;
         }
         if (!party_options.button.Get())
-            party_options.button = surface::append_stock_button(controller, anchor, "Multiplayer Options");
-        const auto request = std::exchange(party_options.pending, std::nullopt);
-        if (!request) return;
-        const auto action = *request;
-        if (action == party_open_action && !party_options.panel.Get())
+            party_options.button = surface::append_stock_button(controller, anchor, "MULTIPLAYER OPTIONS", 16.f);
+        auto& queue = party_options.pending;
+        if (queue.empty()) return;
+        const auto action = queue.front();
+        queue.pop_front();
+        if (action == party_open_action)
         {
+            if (party_options.panel.Get()) return;
             std::array<std::string_view, party_back_action + 1> labels;
             std::array<U::UObject*, party_back_action + 1> buttons{};
             for (std::size_t i = 0; i < labels.size(); ++i) labels[i] = party_option_label(i);
             party_options.panel = surface::show_stock_actions(controller, "Multiplayer Options", labels, buttons,
-                surface::ActionPlacement::right, anchor);
+                surface::ActionPlacement::right, party_options.button.Get());
             if (!party_options.panel.Get()) return;
             for (std::size_t i = 0; i < buttons.size(); ++i) party_options.controls[i] = buttons[i];
             surface::focus_stock_button(controller, buttons.front());
             return;
         }
         if (!party_options.panel.Get()) return;
-        if (action == party_back_action || action == party_open_action)
+        if (action == party_back_action)
         {
             close_party_options(controller);
             return;
@@ -534,25 +537,26 @@ namespace
             const auto option = party_toggles[action].value;
             preferences.*option = !(preferences.*option);
         }
-        if (!surface::update_stock_button(party_options.controls[action].Get(), party_option_label(action), true))
+        if (!surface::set_stock_button_label(party_options.controls[action].Get(), party_option_label(action)))
             close_party_options(controller);
     }
 
     void observe_party_options_press(U::UObject* widget, U::UFunction* function)
     {
-        if (!native_scene || !party_options.menu.Get() || top_pause(*native_scene) != party_options.menu.Get()) return;
+        if (party_options.pending.size() >= party_back_action + 1 || !native_scene || !party_options.menu.Get() ||
+            top_pause(*native_scene) != party_options.menu.Get()) return;
         auto* controller = native_scene->seat.controller.Get();
         if (widget == party_options.button.Get() &&
             surface::is_stock_button_press(widget, function, controller, party_options.anchor.Get()))
         {
-            party_options.pending = party_open_action;
+            party_options.pending.push_back(party_open_action);
             return;
         }
         auto* panel = party_options.panel.Get();
         for (std::size_t i = 0; panel && i < party_options.controls.size(); ++i)
             if (widget == party_options.controls[i].Get() &&
                 surface::is_stock_action_press(panel, controller, widget, function))
-                party_options.pending = i;
+                party_options.pending.push_back(i);
     }
 
     struct SteamButton
@@ -767,7 +771,7 @@ namespace
         return pause;
     }
 
-    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function)
+    void intercept(Iteration& call, U::UObject* widget, U::UFunction* function, bool party_press)
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw() ||
             !function || call.OriginalFunctionCallPrevented()) return;
@@ -775,7 +779,7 @@ namespace
             (widget == party_options.button.Get() || std::ranges::any_of(party_options.controls,
                 [widget](const auto& control) { return widget == control.Get(); })))
         {
-            observe_party_options_press(widget, function);
+            if (party_press) observe_party_options_press(widget, function);
             return;
         }
         if (widget && steam_button.state != SteamInvite::hidden && widget == steam_button.widget.Get())
@@ -978,11 +982,11 @@ namespace silverfish::native_session_exit_input
         save_event = U::FName{save_name, U::FNAME_Add};
         hooks[0] = Hooks::RegisterProcessEventPreCallback(
             [](Iteration& call, U::UObject* widget, U::UFunction* function, void*) {
-                intercept(call, widget, function);
+                intercept(call, widget, function, true);
             }, {false, false, owner, STR("Route exact stock Pause exit input")});
         hooks[1] = Hooks::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* widget, U::FFrame& frame, void*) {
-                if (widget == frame.Object()) intercept(call, widget, frame.Node());
+                if (widget == frame.Object()) intercept(call, widget, frame.Node(), false);
             }, {false, false, owner, STR("Route exact Blueprint Pause exit input")});
         hooks[2] = Hooks::RegisterEngineTickPreCallback(
             [](Iteration&, U::UEngine*, float, bool) { tick(); },

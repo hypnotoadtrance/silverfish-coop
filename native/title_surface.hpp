@@ -3,6 +3,7 @@
 #include "title_entry.hpp"
 
 #include <array>
+#include <optional>
 #include <memory>
 #include <span>
 #include <utility>
@@ -34,7 +35,8 @@ namespace silverfish::native_title_surface
 
     // Reuse the stock button in a stock menu's vertical panel. The caller owns the menu scope.
     RC::Unreal::UObject* append_stock_button(RC::Unreal::UObject* controller, RC::Unreal::UObject* anchor,
-        std::string_view label);
+        std::string_view label, std::optional<float> font_size = {});
+    bool set_stock_button_label(RC::Unreal::UObject* widget, std::string_view label);
     bool update_stock_button(RC::Unreal::UObject* widget, std::string_view label, bool enabled);
     bool is_stock_button_press(RC::Unreal::UObject* widget, RC::Unreal::UFunction* function,
         RC::Unreal::UObject* controller, RC::Unreal::UObject* anchor);
