@@ -37,7 +37,7 @@
         const auto actor_name = path.find(decal_level_separator) + decal_level_separator.size();
         auto boundary = path.find('.', actor_name);
         U::UObject* surface = silverfish::native_zone::find_level_actor(world, path.substr(0, boundary));
-        // Resolve components under the actor in this world's visible level rather than the global package index.
+        // Resolve each component beneath the exact actor in this world's visible level.
         while (live(surface) && boundary != path.npos)
         {
             const auto start = boundary + 1;
