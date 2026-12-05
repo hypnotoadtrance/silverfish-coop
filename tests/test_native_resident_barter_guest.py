@@ -57,10 +57,11 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.exchange = host.parse_reply(*exchange_reply())
         self.client = SimpleNamespace(
             invite={"character_id": CHARACTER},
-            last_game={"save_scope": SAVE},
+            last_game={"save_scope": SAVE, "map": OBSERVATORY},
             gameplay={"shared_wallet": 100},
             gameplay_seen=time.monotonic(),
             stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PAWN),
+            native_bound_visit_scope=lambda: (SAVE, SESSION, VISIT, PAWN),
             bridge=SimpleNamespace(local_bridge=True, command=AsyncMock(return_value=ACCEPT)),
             control=Mock(),
             gameplay_action=AsyncMock(side_effect=self.respond),
@@ -115,6 +116,38 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.view.sync(self.client, True)
         self.assertIsNone(self.view.task)
         self.client.bridge.command.assert_not_awaited()
+
+    async def test_opening_barter_survives_a_link_drop_on_the_same_pawn(self):
+        scope = self.client.stock_interaction_scope()
+        connected = True
+        entered, dropped = asyncio.Event(), asyncio.Event()
+        self.client.stock_interaction_scope = lambda: scope if connected else None
+
+        async def interrupted(*args):
+            if not entered.is_set():
+                entered.set()
+                await dropped.wait()
+                raise TimeoutError("catalogue reply lost")
+            return await self.respond(*args)
+
+        self.client.gameplay_action.side_effect = interrupted
+        await self.view.sync(self.client, True)
+        task = self.view.task
+        await asyncio.wait_for(entered.wait(), 1)
+        connected = False
+        await self.view.sync(self.client, False)
+        self.assertIs(self.view.task, task)
+        dropped.set()
+        await asyncio.sleep(.4)
+        self.client.gameplay_action.assert_awaited_once()
+        self.client.bridge.command.assert_not_awaited()
+        connected = True
+        self.client.gameplay_seen = time.monotonic()
+        await self.view.sync(self.client, True)
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.client.gameplay_action.await_args_list,
+                         [self.client.gameplay_action.await_args] * 2)
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
 
     async def test_busy_catalog_closes_only_the_current_stock_screen(self):
         self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)
@@ -223,6 +256,44 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.client.gameplay_action.assert_awaited_once()
         self.client.bridge.command.assert_awaited_once()
 
+    async def test_confirmed_trade_recovers_the_same_receipt_after_the_menu_closes_offline(self):
+        await self.open_view()
+        scope = self.client.stock_interaction_scope()
+        connected = True
+        entered, dropped = asyncio.Event(), asyncio.Event()
+        self.client.stock_interaction_scope = lambda: scope if connected else None
+
+        async def interrupted(*args):
+            if not entered.is_set():
+                entered.set()
+                await dropped.wait()
+                raise TimeoutError("committed trade reply lost")
+            return await self.respond(*args)
+
+        self.client.gameplay_action.side_effect = interrupted
+        await self.confirmation()
+        task = self.view.task
+        await asyncio.wait_for(entered.wait(), 1)
+        connected = False
+        del self.client.last_game[guest.SESSION]
+        await self.view.sync(self.client, False)
+        self.assertIs(self.view.task, task)
+        dropped.set()
+        await asyncio.sleep(.4)
+        self.client.gameplay_action.assert_awaited_once()
+        self.client.bridge.command.assert_not_awaited()
+        connected = True
+        await self.view.sync(self.client, True)
+        self.assertTrue(self.view.mutation_pending(scope))
+        await asyncio.wait_for(task, 1)
+        await self.view.sync(self.client, True)
+        self.assertEqual(self.client.gameplay_action.await_args_list,
+                         [self.client.gameplay_action.await_args] * 2)
+        self.client.bridge.command.assert_awaited_once()
+        self.assertEqual(self.client.bridge.command.await_args.args,
+                         (guest.SETTLE, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4", STOCK))
+        self.assertFalse(self.view.mutation_pending(scope))
+
     async def test_stale_trade_cannot_settle_in_a_new_visit(self):
         await self.open_view()
         entered = asyncio.Event()
@@ -235,9 +306,17 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.confirmation()
         await asyncio.wait_for(entered.wait(), 1)
         task = self.view.task
+        self.client.stock_interaction_scope = lambda: None
+        await self.view.sync(self.client, False)
+        self.assertIs(self.view.task, task)
+
+        self.client.native_bound_visit_scope = lambda: (SAVE, SESSION, "9" * 32, PAWN)
+        await self.view.sync(self.client, False)
+        self.assertTrue(task.cancelled())
         self.client.stock_interaction_scope = lambda: (SESSION, "9" * 32, OBSERVATORY, PAWN)
         await self.view.sync(self.client, True)
-        self.assertTrue(task.cancelled())
+        self.assertIsNone(self.view.task)
+        self.client.gameplay_action.assert_awaited_once()
         self.client.bridge.command.assert_not_awaited()
 
     async def test_local_settlement_reply_loss_repaints_from_current_native_status(self):

@@ -206,10 +206,28 @@ def _still_current(client, menu, state):
     return _local_menu(client, row) == menu and row.state == state
 
 
-def _same_visit(client, menu):
-    return (client.stock_interaction_scope() == menu.screen.visit_key
-            and client.last_game.get("save_scope") == menu.save
+def _same_owner(client, menu):
+    return (client.last_game.get("save_scope") == menu.save
             and _character(client.invite.get("character_id")) == menu.character)
+
+
+def _same_visit(client, menu):
+    return client.stock_interaction_scope() == menu.screen.visit_key and _same_owner(client, menu)
+
+
+def _waiting_for_link(client, menu):
+    if client.stock_interaction_scope() is not None or not _same_owner(client, menu):
+        return False
+    local = client.native_bound_visit_scope()
+    screen = menu.screen
+    return (local is not None and local[1:] == (screen.session, screen.visit, screen.pawn)
+            and client.last_game.get("map") == screen.area)
+
+
+def _opening(client, menu):
+    return (_still_current(client, menu, "opening")
+            or client.last_game.get(SESSION) == ScreenState(menu.screen, "opening")
+            and _waiting_for_link(client, menu))
 
 
 async def _project(client, action, menu, *arguments, body=None):
@@ -250,6 +268,8 @@ class GuestBarter:
     async def sync(self, client, active, events=()):
         row = client.last_game.get(SESSION)
         menu = _local_menu(client, row) if active else None
+        if menu is None and self.menu is not None and _waiting_for_link(client, self.menu):
+            return
         closed = menu is not None and any(event == ScreenState(menu.screen, "close") for event in events)
         if menu is not None and self.retired == menu:
             return
@@ -305,7 +325,10 @@ class GuestBarter:
         screen = menu.screen
         operation = uuid.uuid4().hex
         catalog = None
-        while _still_current(client, menu, "opening"):
+        while _opening(client, menu):
+            if not _same_visit(client, menu):
+                await asyncio.sleep(.15)
+                continue
             if catalog is None:
                 try:
                     report = await _proof(client, host.CATALOG, menu, operation, screen.target)
@@ -321,7 +344,7 @@ class GuestBarter:
                 catalog = report, _catalog_body(report), time.monotonic()
             report, body, fetched = catalog
             if not _still_current(client, menu, "opening"):
-                return
+                continue
             now = time.monotonic()
             wallet = client.gameplay.get("shared_wallet")
             fresh = client.gameplay_seen >= self.wallet_after and now - client.gameplay_seen < 3
@@ -343,7 +366,10 @@ class GuestBarter:
             await asyncio.sleep(.15)
 
     async def _close_busy_menu(self, client, menu):
-        while _still_current(client, menu, "opening"):
+        while _opening(client, menu):
+            if not _same_visit(client, menu):
+                await asyncio.sleep(.15)
+                continue
             try:
                 reply = await _project(client, BUSY, menu, "-")
             except (OSError, RuntimeError, ValueError):
@@ -359,7 +385,10 @@ class GuestBarter:
                            confirmation.receive, confirmation.cash))
         body = None
         refusal = None
-        while _same_visit(client, menu):
+        while _same_visit(client, menu) or _waiting_for_link(client, menu):
+            if not _same_visit(client, menu):
+                await asyncio.sleep(.25)
+                continue
             if body is None and refusal is None:
                 try:
                     report = await _proof(client, host.EXCHANGE, menu, operation, target)
@@ -376,7 +405,9 @@ class GuestBarter:
                     self.wallet_after = time.monotonic()
 
             showing = _still_current(client, menu, "confirming")
-            if not _same_visit(client, menu) or (refusal is not None and not showing):
+            if not _same_visit(client, menu):
+                continue
+            if refusal is not None and not showing:
                 return
             fields = (str(confirmation.sequence),)
             try:

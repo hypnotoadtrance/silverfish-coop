@@ -7776,10 +7776,14 @@ class Client:
         return True
 
     def reconnect_pause_scope(self) -> tuple[str, ...] | None:
+        return None if self.transport.connected else self.native_bound_visit_scope()
+
+    def native_bound_visit_scope(self) -> tuple[str, ...] | None:
+        """Identify the stock guest binding while the control link is reattaching."""
         game = self.last_game
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         character = self.invite.get("character_id", "")
-        if (self.stopping or self.transport.connected or self.bridge.resident_guest_native_status is not True
+        if (self.stopping or self.bridge.resident_guest_native_status is not True
                 or self.needs_travel or self.server_transitioning or not self.host_session or not self.zone_epoch
                 or not pawn or game.get("state") != "connected" or game.get("mode") != "client"
                 or game.get("map") != self.expected_zone or game.get("server_connection") is not True
