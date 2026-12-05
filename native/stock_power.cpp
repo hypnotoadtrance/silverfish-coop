@@ -308,12 +308,12 @@ namespace
         return {};
     }
 
-    U::UObject* media_player(const Device& device, std::string_view directory)
+    U::UObject* media_player(U::UObject* actor, std::string_view directory)
     {
-        auto* player = object(device.actor, directory == radio_directory ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
+        auto* player = object(actor, directory == radio_directory ? STR("MediaPlayer") : STR("MediaPlayer_Ref"));
         if (!reflected::exact(player, media_type)) return nullptr;
         if (directory == radio_directory)
-            return player->GetOuterPrivate() == device.actor ? player : nullptr;
+            return player->GetOuterPrivate() == actor ? player : nullptr;
         return player == find(STR("/Game/Assets/Videos/TV_MediaPlayer.TV_MediaPlayer")) ? player : nullptr;
     }
 
@@ -376,7 +376,7 @@ namespace
         auto observed = state(device);
         const auto directory = media_directory(device);
         if (observed.powered && !directory.empty())
-            if (auto* player = media_player(device, directory)) observed.media = playing_file(player, directory);
+            if (auto* player = media_player(device.actor, directory)) observed.media = playing_file(player, directory);
         return observed;
     }
 
@@ -742,10 +742,10 @@ namespace
     struct GuestMedia
     {
         std::string actor, filename;
-        U::FWeakObjectPtr source, level, player;
+        U::FWeakObjectPtr source, level;
         Clock::time_point check_at;
         std::uint64_t version{};
-        unsigned attempts{};
+        unsigned reopen_attempts{};
     };
     struct GuestView
     {
@@ -936,22 +936,19 @@ namespace
         auto& entries = guest.media;
         const auto previous = std::ranges::find(entries, actor, &GuestMedia::actor);
         const auto directory = media_directory(device);
-        auto* player = expected.powered && media_matches_directory(expected.media, directory)
-            ? media_player(device, directory) : nullptr;
-        if (!player)
+        if (!expected.powered || !media_matches_directory(expected.media, directory))
         {
             if (previous != entries.end()) entries.erase(previous);
             return;
         }
-        if (previous != entries.end() && previous->source.Get() == device.actor &&
-            previous->player.Get() == player && previous->filename == expected.media)
+        if (previous != entries.end() && previous->source.Get() == device.actor && previous->filename == expected.media)
         {
             previous->version = version;
             return;
         }
         // The stock TV fires its channel change after a brief static effect.
         const auto delay = device.profile->kind == Kind::television ? 750 : 0;
-        GuestMedia update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(), player,
+        GuestMedia update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(),
             Clock::now() + std::chrono::milliseconds{delay}, version};
         if (previous != entries.end()) *previous = std::move(update);
         else if (entries.size() < max_actors) entries.push_back(std::move(update));
@@ -965,7 +962,7 @@ namespace
         const auto active = [&](const GuestMedia& entry) {
             const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
             auto* actor = entry.source.Get();
-            return live(actor) && live(entry.player.Get()) && visible_level(entry.level.Get(), seat.world) &&
+            return live(actor) && visible_level(entry.level.Get(), seat.world) &&
                 flag(actor, directory == radio_directory ? STR("Powered") : STR("Power")) &&
                 (directory == radio_directory || !live(object(actor, STR("MediaOverride"))));
         };
@@ -975,14 +972,22 @@ namespace
             if (entry.check_at > now) continue;
             entry.check_at = now + std::chrono::seconds{1};
             const auto directory = entry.filename.ends_with(".wav") ? radio_directory : television_directory;
-            auto* player = entry.player.Get();
             if (directory == television_directory && std::ranges::any_of(guest.media, [&](const auto& newer) {
-                return newer.player.Get() == player && (newer.version > entry.version ||
+                // Qualified stock TVs use one shared player, including while it initializes.
+                return !newer.filename.ends_with(".wav") && (newer.version > entry.version ||
                     (newer.version == entry.version && newer.actor < entry.actor));
             })) continue;
-            if (playing_file(player, directory) == entry.filename) entry.attempts = 0;
-            else if (entry.attempts < 2)
-                entry.attempts = open_media_file(player, directory, entry.filename) ? entry.attempts + 1 : 2;
+            auto* player = media_player(entry.source.Get(), directory);
+            if (!player) continue;
+            if (playing_file(player, directory) == entry.filename)
+            {
+                entry.reopen_attempts = 0;
+                continue;
+            }
+            open_media_file(player, directory, entry.filename);
+            // A transient file or player failure must not consume the observation.
+            entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
+            entry.reopen_attempts = std::min(entry.reopen_attempts + 1, 3u);
         }
     }
 
