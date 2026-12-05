@@ -1,9 +1,8 @@
 """Validate the durable ledger for shared native stock inventory drops."""
 
-import math
 import re
 
-from .authored_loot import valid_item_transform
+from .authored_loot import valid_item_transform, valid_position
 from .content_paths import actor_package, item_class_name, named_actor
 from .guest_weapon_profiles import MAX_TAKE_AMMO_ROUNDS, NINE_MM_BALL, STOCK_AMMO
 from .native_guest_consumable import MEALS, MISSING_CONTACT_ENTRY, RESULT as CONSUMABLE_RESULTS
@@ -99,11 +98,6 @@ def parse_stock_action(fields, game):
                 raise ValueError("Invalid local drop item class")
             result["drop_class"] = layout[4]
     return result
-
-
-def valid_position(value) -> bool:
-    return (type(value) is list and len(value) == 3
-            and all(type(axis) in (int, float) and abs(axis) <= 1e7 and math.isfinite(axis) for axis in value))
 
 
 def supported_map(area) -> bool:

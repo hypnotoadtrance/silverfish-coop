@@ -1,6 +1,5 @@
 """Exact stock persistent-level small crates qualified for shared loot."""
 
-import math
 import re
 
 from .authored_container_placements import (ARMOR_FIRST_CLASSES, CLASS_CAPACITIES, CONTAINER_PLACEMENTS,
@@ -637,15 +636,27 @@ def key_unlock_only(container: str, area: str | None) -> bool:
     return area is not None and CRATES.get(container) == area and container.partition(" ")[0] in KEY_UNLOCK_ONLY_CLASSES
 
 
+def _valid_vector(vector: object, limit: int | float) -> bool:
+    if type(vector) is not list or len(vector) != 3:
+        return False
+    for axis in vector:
+        if type(axis) not in (int, float) or not -limit <= axis <= limit:
+            return False
+    return True
+
+
+def valid_position(position: object) -> bool:
+    return _valid_vector(position, 1e7)
+
+
 def valid_item_transform(transform: object) -> bool:
     """Verify a stock loot actor's captured position, rotation, and scale."""
     return (
         type(transform) is dict and transform.keys() == {"position", "rotation", "scale"}
-        and all(type(transform[field]) is list and len(transform[field]) == 3
-                and all(type(axis) in (int, float) and abs(axis) <= limit and math.isfinite(axis)
-                        for axis in transform[field])
-                for field, limit in (("position", 1e7), ("rotation", 360), ("scale", 100)))
-        and all(axis != 0 for axis in transform["scale"])
+        and valid_position(transform["position"])
+        and _valid_vector(transform["rotation"], 360)
+        and _valid_vector(transform["scale"], 100)
+        and 0 not in transform["scale"]
     )
 
 

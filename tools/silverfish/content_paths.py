@@ -53,7 +53,14 @@ def table_object_path(path: object) -> bool:
 
 
 def item_class_name(path: object, limit: int = 256) -> str | None:
-    if isinstance(path, str) and len(path) <= limit and (match := _ITEM.fullmatch(path)):
+    if isinstance(path, str) and len(path) <= limit:
+        return _item_class_name(str.__str__(path))
+    return None
+
+
+@lru_cache(maxsize=2048)
+def _item_class_name(path: str) -> str | None:
+    if match := _ITEM.fullmatch(path):
         return match[1] + "_C"
     return None
 

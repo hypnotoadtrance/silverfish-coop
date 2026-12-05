@@ -286,7 +286,8 @@ def _enemy_items(frame, rolls, area, zone):
                    _display_count(row.get("quantity")))
 
 
-def player_drop_identity(drop_id):
+@lru_cache(maxsize=1024)
+def player_drop_identity(drop_id: str):
     return uuid.uuid5(uuid.NAMESPACE_OID, f"player-drop:{drop_id}").hex
 
 
@@ -663,7 +664,8 @@ class Projection:
                 mode = ("carry-ground" if item.ground_snap else "carry",)
             else:
                 mode = ("ground",) if item.ground_snap else ()
-            pose = (str(axis) for field in ("position", "rotation", "scale") for axis in item.transform[field])
+            transform = item.transform
+            pose = map(str, chain(transform["position"], transform["rotation"], transform["scale"]))
             fields = (identity, item.class_path, *mode, *pose, str(item.stack_count))
             if identity in owned:
                 fields += (owned[identity],)

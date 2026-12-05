@@ -13,8 +13,9 @@ from tools.silverfish import (
 )
 from tools.silverfish.authored_loot import (CRATES, CRATE_NAMES_BY_INDEX, LEGACY_CRATE, OFFICE_DESK,
                                            PLACEMENTS, OVERRIDDEN_PLACEMENTS, SMALL_CABINET, full_name,
-                                           lockable_container, loot_capacity, random_lid)
+                                           lockable_container, loot_capacity, random_lid, valid_item_transform)
 from tools.silverfish.campaign import CampaignFormatError
+from tools.silverfish.content_paths import item_class_name
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.service import Host
 from tools.silverfish.generate_authored_loot_registry import outputs, survey
@@ -265,6 +266,24 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AuthoredCrateRegistryTests(unittest.TestCase):
+    def test_stock_pose_bounds_and_types(self):
+        pose = {"position": [-10_000_000, 0, 10_000_000], "rotation": [-360, 0, 360],
+                "scale": [-100, .01, 100]}
+        self.assertTrue(valid_item_transform(pose))
+        for field, value in (("position", [0, 0, 10_000_001]), ("position", (0, 0, 0)),
+                             ("position", [0, False, 0]), ("position", [0, 0, 10**400]),
+                             ("rotation", [float("nan"), 0, 0]), ("rotation", [0, float("inf"), 0]),
+                             ("scale", [1, -0.0, 1])):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(valid_item_transform({**pose, field: value}))
+
+    def test_cached_item_class_preserves_caller_length_and_cooked_class_checks(self):
+        mounted = f"/Game/{'Q' * 260}/Loaded.Loaded_C"
+        self.assertEqual(item_class_name(mounted, 512), "Loaded_C")
+        self.assertIsNone(item_class_name(mounted))
+        self.assertIsNone(item_class_name(mounted.replace("Loaded_C", "Different_C"), 512))
+        self.assertIsNone(item_class_name({"path": mounted}, 512))
+
     def test_compact_status_indices_match_every_generated_lua_profile(self):
         registry = outputs()["mod/SilverfishCoop/Scripts/authored_loot_registry.lua"]
         recorded = re.findall(r'index = (\d+), map = "([^"]+)",\s+name = "([^"]+)"', registry)
