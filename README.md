@@ -54,7 +54,7 @@ Captured in-game from [build rc-9ce343b](https://github.com/hypnotoadtrance/silv
 
 ### Party HUD and Multiplayer Options
 
-Captured in an isolated Direct IP session on [build rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0). [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
+Captured in an isolated Direct IP session on [build rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0). “Selectable role scout” is the test character’s name. [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
 
 | Party roster and teammate marker | Multiplayer Options in the pause menu |
 | --- | --- |
