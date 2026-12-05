@@ -285,11 +285,7 @@ namespace
 
     bool valid_table_path(std::string_view path)
     {
-        if (path.size() > journal::table_path_limit) return false;
-        const auto dot = path.find('.');
-        if (dot == path.npos || !silverfish::world_path::package(path.substr(0, dot))) return false;
-        const auto asset = path.substr(dot + 1);
-        return !asset.empty() && std::ranges::all_of(asset, [](char byte) { return alnum(byte) || byte == '_'; });
+        return silverfish::content_paths::object_path(path, journal::table_path_limit);
     }
 
     U::UDataTable* mounted_table(const QuestMap& quests, std::string_view path)

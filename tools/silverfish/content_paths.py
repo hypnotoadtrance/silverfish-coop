@@ -6,12 +6,14 @@ import re
 from .native_map_preflight import valid_campaign_package
 
 
-_ITEM = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1_C")
-_ASSET = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1")
+_ASSET_NAME = r"[A-Za-z0-9_-]+"
+_ASSET_DIRECTORY = rf"/(?:{_ASSET_NAME}/)+"
+_ITEM = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1_C")
+_ASSET = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1")
+_TABLE = re.compile(rf"{_ASSET_DIRECTORY}{_ASSET_NAME}\.{_ASSET_NAME}")
 _QUEST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
 _LEVEL_ACTOR = re.compile(r"(/[A-Za-z0-9_/]+)\.([A-Za-z0-9_]+):PersistentLevel\.[A-Za-z0-9_-]+")
 TABLE_OBJECT_PATH_LIMIT = 180
-_TABLE_LEAF = re.compile(r"[A-Za-z0-9_]+")
 
 
 def actor_package(path: object) -> str | None:
@@ -46,10 +48,7 @@ def quest_id(value: object) -> bool:
 
 
 def table_object_path(path: object) -> bool:
-    if not isinstance(path, str) or len(path) > TABLE_OBJECT_PATH_LIMIT:
-        return False
-    package, _, asset = path.partition(".")
-    return valid_campaign_package(package) and _TABLE_LEAF.fullmatch(asset) is not None
+    return isinstance(path, str) and len(path) <= TABLE_OBJECT_PATH_LIMIT and _TABLE.fullmatch(path) is not None
 
 
 def item_class_name(path: object, limit: int = 256) -> str | None:

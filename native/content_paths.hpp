@@ -20,44 +20,53 @@ namespace silverfish::content_paths
     }
 
     template <typename Char>
+    [[nodiscard]] constexpr bool asset_token(Char c)
+    {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-';
+    }
+
+    template <typename Char>
+    [[nodiscard]] constexpr std::basic_string_view<Char> asset_package_leaf(std::basic_string_view<Char> package)
+    {
+        if (package.empty() || package.front() != '/' || package.back() == '/') return {};
+        const auto separator = package.find_last_of('/');
+        if (!separator || std::adjacent_find(package.begin(), package.end(), [](Char a, Char b) {
+                return a == '/' && b == '/';
+            }) != package.end()) return {};
+        if (!std::ranges::all_of(package, [](Char c) { return c == '/' || asset_token(c); })) return {};
+        return package.substr(separator + 1);
+    }
+
+    template <typename Char>
+    [[nodiscard]] constexpr bool object_path(std::basic_string_view<Char> path, std::size_t limit)
+    {
+        if (path.size() < 6 || path.size() > limit) return false;
+        const auto dot = path.find('.');
+        if (dot == path.npos || asset_package_leaf(path.substr(0, dot)).empty()) return false;
+        const auto object = path.substr(dot + 1);
+        return !object.empty() && std::ranges::all_of(object, asset_token<Char>);
+    }
+
+    template <typename Char>
     [[nodiscard]] constexpr bool asset(std::basic_string_view<Char> path, std::size_t limit = 256)
     {
-        if (path.size() < 6 || path.size() > limit || path.front() != '/') return false;
+        if (path.size() < 6 || path.size() > limit) return false;
         const auto dot = path.find('.');
-        if (dot == path.npos || dot + 1 == path.size() || path.find('.', dot + 1) != path.npos) return false;
-        const auto package = path.substr(1, dot - 1);
-        const auto slash = package.find_last_of('/');
-        if (slash == path.npos || package.front() == '/' || package.back() == '/' ||
-            std::adjacent_find(package.begin(), package.end(), [](Char a, Char b) {
-                return a == '/' && b == '/';
-            }) != package.end()) return false;
-        return path.substr(dot + 1) == package.substr(slash + 1) &&
-            std::ranges::all_of(package, [](Char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/';
-            });
+        if (dot == path.npos) return false;
+        const auto leaf = asset_package_leaf(path.substr(0, dot));
+        return !leaf.empty() && path.substr(dot + 1) == leaf;
     }
 
     template <typename Char>
     [[nodiscard]] constexpr bool item_class(std::basic_string_view<Char> path, std::size_t limit = 256)
     {
         constexpr std::string_view suffix = "_C";
-        if (path.size() < 8 || path.size() > limit || path.front() != '/') return false;
-        const auto dot = path.find('.');
-        if (dot == path.npos || dot + suffix.size() + 1 >= path.size() ||
-            path.find('.', dot + 1) != path.npos ||
+        if (path.size() < 8 || path.size() > limit ||
             !std::ranges::equal(path.substr(path.size() - suffix.size()), suffix)) return false;
-        const auto package = path.substr(1, dot - 1);
-        const auto slash = package.find_last_of('/');
-        if (slash == path.npos || package.front() == '/' || package.back() == '/' ||
-            std::adjacent_find(package.begin(), package.end(), [](Char a, Char b) {
-                return a == '/' && b == '/';
-            }) != package.end()) return false;
-        const auto name = package.substr(slash + 1);
-        return path.substr(dot + 1, path.size() - dot - 1 - suffix.size()) == name &&
-            std::ranges::all_of(package, [](Char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                    (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/';
-            });
+        const auto dot = path.find('.');
+        if (dot == path.npos || dot + suffix.size() + 1 >= path.size()) return false;
+        const auto leaf = asset_package_leaf(path.substr(0, dot));
+        return !leaf.empty() && path.substr(dot + 1, path.size() - dot - 1 - suffix.size()) == leaf;
     }
 }

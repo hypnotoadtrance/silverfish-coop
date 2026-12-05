@@ -478,7 +478,7 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                 result(EYE, "turnin", "inspect", 2, -10, followups=invalid)
 
     async def test_mounted_followup_proofs_bind_table_paths_and_reach_the_bridge(self):
-        source = "/ContentPack/QuestData/Followups.MarketFollowups"
+        source = "/Content-Pack/Quest-Data/Followups.Market-Followups"
         entries = ",".join(f"MountedQuestFollowup_{index:02}:1:0:{source}" for index in range(board.MAX_FOLLOWUPS))
         before = result(EYE, "turnin", "inspect", 2, -10, followups=entries)[board.KEY]
         applied = result(EYE, "turnin", "apply", 2, -10, followups=entries)[board.KEY]

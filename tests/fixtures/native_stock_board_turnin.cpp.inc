@@ -219,7 +219,7 @@ namespace
         return std::format("stock-board-balances\t{}\t{}\t{}", *host, *guest, *wallet);
     }
 
-    constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture");
+    constexpr auto mounted_table_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoop-MountedQuestFixture");
     constexpr auto mounted_quest_name = STR("SFCoop_MountedQuestFixture");
     constexpr auto mounted_child_name = STR("SFCoop_MountedQuestFollowup");
     constexpr auto mounted_companion_name = STR("SFCoop_MountedQuestCompanion");
@@ -543,7 +543,7 @@ namespace
             if (table || !definition || stock->GetRowStruct().Get() != schema)
                 return "stock_mounted_journal_source_unavailable";
             table = U::UObjectGlobals::NewObject<U::UDataTable>(stock->GetOuterPrivate(), stock->GetClassPrivate(),
-                U::FName{STR("SFCoopMountedQuestFixture"), U::FNAME_Add}, U::RF_MarkAsRootSet);
+                U::FName{STR("SFCoop-MountedQuestFixture"), U::FNAME_Add}, U::RF_MarkAsRootSet);
             if (!table || table->GetPathName() != mounted_table_path) return "stock_mounted_journal_table_unavailable";
             table->GetRowStruct() = schema;
             table->AddRow(name, definition, schema);

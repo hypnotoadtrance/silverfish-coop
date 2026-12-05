@@ -3635,7 +3635,7 @@ def dialogue_reputation(status):
         return None
     values = dict(entry.split(":", 1) for entry in status[0].split(",") if entry != "-")
     return int(values.get(DIALOGUE_REPUTATION, 0))
-MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
+MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoop-MountedQuestFixture"
 SHADOW_MISSION_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopShadowMissionFixture"
 MISSION_DOCUMENTS = {
     "mission-document": ("QPO_Data_01", "/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"),

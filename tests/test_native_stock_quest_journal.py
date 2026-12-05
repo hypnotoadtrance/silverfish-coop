@@ -164,7 +164,7 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             journal.parse_reply(captured(*over_limit), (NONCE, journal.CAPTURE, OBSERVATORY))
 
     def test_mounted_row_keeps_its_identity_when_using_the_display_fallback(self):
-        table = "/CustomCampaign/Quests/SharedQuests.SharedQuests"
+        table = "/Custom-Campaign/Quest-Data/Shared-Quests.Harbor-Quests"
         fallback = "~2;Hidden Contact;Guide;-;1;Reach the hideout.;0;0"
         mounted = (journal.ROW, "CustomContact", "2", "4", table + fallback)
         records = (*QUESTS, mounted)
@@ -617,12 +617,18 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             journal.parse_photo_reply(wire((*reply[:7], PHOTO_SOURCE[2], *reply[8:])), command)
 
     def test_dialogue_input_and_receipt_bind_the_exact_quest_table_and_visit(self):
-        activation = "CustomContact|/CustomCampaign/Quests/SharedQuests.SharedQuests|1"
+        # A short export can still fit in the full path budget when the package leaf is long.
+        root = "/Custom-Campaign/"
+        package_leaf = "x" * (journal.TABLE_OBJECT_PATH_LIMIT - len(root) - len(".Harbor-Quests"))
+        table = f"{root}{package_leaf}.Harbor-Quests"
+        activation = f"CustomContact|{table}|1"
         fields = (journal.DIALOGUE, *PHOTO_SCOPE, "7", activation)
         record = journal.DialogueInput(PHOTO_SCOPE, 7, activation)
         self.assertEqual(journal.parse_dialogue_input("\t".join(fields).encode()), record)
-        for wrong in ("invalid/" + activation, activation.replace(".SharedQuests", ""), activation[:-1] + "01",
-                      activation[:-1] + "0", activation + "|surplus"):
+        for wrong in ("invalid/" + activation, activation.replace(".Harbor-Quests", ""),
+                      activation.replace(table, table + "x"), activation.replace(".Harbor-Quests", "..Harbor-Quests"),
+                      activation.replace(root, "/../"), activation.replace(root, "//Custom-Campaign/"),
+                      activation[:-1] + "01", activation[:-1] + "0", activation + "|surplus"):
             with self.subTest(wrong=wrong):
                 self.assertIsNone(journal.parse_dialogue_input("\t".join((*fields[:-1], wrong)).encode()))
         command = (NONCE, journal.DIALOGUE, PHOTO_MAP, record.operation(UUID(CHARACTER)), activation, *PHOTO_BINDING)

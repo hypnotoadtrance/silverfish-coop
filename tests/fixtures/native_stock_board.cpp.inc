@@ -514,7 +514,7 @@ namespace
         auto* value = property->ContainerPtrToValuePtr<void>(document);
         auto* table = mounted ? find<U::UObject>(action == "mission-document-stock-id"
             ? STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopShadowMissionFixture")
-            : STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"))
+            : STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoop-MountedQuestFixture"))
             : table_field->GetObjectPropertyValue(table_field->ContainerPtrToValuePtr<void>(value));
         if (!exact(table, STR("/Script/Engine.DataTable")) ||
             !silverfish::native_stock_quest_journal::loaded_template(find<U::UScriptStruct>(stock_board_quest_schema), id,
@@ -543,7 +543,7 @@ namespace
         auto* entry = field<U::FStructProperty>(response, STR("Entry"));
         auto* schema = entry ? entry->GetStruct().Get() : nullptr;
         auto* handle = find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle"));
-        auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"));
+        auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoop-MountedQuestFixture"));
         auto* activate = field<U::FArrayProperty>(schema, redeem
             ? STR("Check_TurnIn_Quests_20_4B851D164A4A4164B7B74D80DE4EED23")
             : STR("Activate_Quests_22_323EA585468EFFDA9A12A188EBDF5022"));
@@ -951,7 +951,7 @@ namespace
                 {
                     if (stock_mounted_journal_fixture(save, "mounted-ensure", role) != "stock-mounted-journal-mounted")
                         return "quest_trigger_fixture_mounted_table_missing";
-                    auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"));
+                    auto* table = find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoop-MountedQuestFixture"));
                     auto* source = field<U::FObjectProperty>(handle, STR("DataTable"));
                     if (!table || !source || !journal::loaded_template(find<U::UScriptStruct>(stock_board_quest_schema),
                         trigger_fixture_quest, RC::to_utf8_string(table->GetPathName())))
