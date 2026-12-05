@@ -5,6 +5,92 @@
     };
     std::array<U::FWeakObjectPtr, anomaly_sector_classes.size()> anomaly_sector_actors;
 
+    struct PyroContactWitness
+    {
+        U::FWeakObjectPtr pawn;
+        U::FVector origin;
+        U::FRotator facing;
+    };
+    std::optional<PyroContactWitness> pyro_contact;
+
+    std::string stock_pyro_contact(const Seat& seat, U::UWorld* world, U::AActor* local,
+                                   std::string_view verb, bool host)
+    {
+        namespace damage = silverfish::fixture::stock_damage;
+        auto* body = U::Cast<U::AActor>(anomaly_sector_actors[2].Get());
+        if (verb == "pyro-restore" && host)
+        {
+            if (!pyro_contact) return "pyro-restored";
+            const auto prior = std::exchange(pyro_contact, std::nullopt);
+            return stock_fixture_restore_guest_pose(seat, U::Cast<U::AActor>(prior->pawn.Get()), prior->origin, prior->facing)
+                ? "pyro-restored" : "pyro_restore_unverified";
+        }
+        if (!stock_actor(body, world, host ? 3 : 1)) return "pyro_body_unavailable";
+        if (verb == "pyro-jet")
+        {
+            auto* sphere = object_field(body, STR("Sphere"));
+            auto* type = find<U::UClass>(STR("/Game/Classes/Anomalies/Fire_Jet_Directed_BP.Fire_Jet_Directed_BP_C"));
+            if (!type || !live(sphere) || sphere->GetOuterPrivate() != body) return "pyro-jet-waiting";
+            std::vector<U::AActor*> jets;
+            U::UGameplayStatics::GetAllActorsOfClass(world, type, jets);
+            for (auto* jet : jets)
+            {
+                if (!stock_actor(jet, world, host ? 3 : 1) || jet->GetClassPrivate() != type ||
+                    object_field(jet, STR("Instigator")) != body ||
+                    object_field(object_field(jet, STR("RootComponent")), STR("AttachParent")) != sphere) continue;
+                auto* particles = object_field(jet, STR("NI_FireMassive"));
+                auto* asset = object_field(particles, STR("Asset"));
+                if (!live(particles) || particles->GetOuterPrivate() != jet ||
+                    !live(asset) || asset->GetPathName() != STR("/Game/Assets/PFX/NI_FireJet_Continuous_2.NI_FireJet_Continuous_2"))
+                    continue;
+                if (party_calls::read_bool(particles, STR("/Script/Engine.ActorComponent:IsActive")) == true &&
+                    (host ? jet->GetActorEnableCollision() : !jet->GetActorEnableCollision() && !jet->IsActorTickEnabled()))
+                    return "pyro-jet-active";
+            }
+            return "pyro-jet-waiting";
+        }
+        if (verb == "pyro-watch" && !host)
+            return damage::start(local) ? "pyro-watching" : "pyro_watch_unavailable";
+        if (verb == "pyro-vitals")
+        {
+            auto* target = host && pyro_contact ? pyro_contact->pawn.Get() : local;
+            auto* actor = damage::find_seat(target);
+            auto* observer = damage::find_seat(local);
+            const auto health = actor ? actor->current_health() : std::nullopt;
+            const auto local_health = observer ? observer->current_health() : std::nullopt;
+            if (!health || !local_health) return "pyro_health_unavailable";
+            return std::format("pyro-vitals\t{:.4f}\t{:.4f}\t{}\t{}",
+                *health, *local_health, RC::to_utf8_string(body->GetPathName()), damage::describe(*actor));
+        }
+        if (verb != "pyro-enter" || !host || pyro_contact) return "pyro_unknown_action";
+        const auto roster = session::observe_host_roster(world, session::world_package(world), seat.controller.Get(), local, 1);
+        if (!roster.roster || roster.roster->guests.size() != 1 ||
+            roster.roster->guests.front().state != session::RosterMemberState::ready) return "pyro_guest_unavailable";
+        auto* guest = roster.roster->guests.front().pawn;
+        if (!stock_actor(guest, world, 3) || !damage::start(local, guest)) return "pyro_watch_unavailable";
+        const auto at = body->K2_GetActorLocation();
+        const auto here = local->K2_GetActorLocation();
+        const auto away = std::atan2(at.Y() - here.Y(), at.X() - here.X());
+        const auto facing = guest->K2_GetActorRotation();
+        const auto origin = guest->K2_GetActorLocation();
+        const auto* watched = damage::find_seat(guest);
+        const auto* spectator = damage::find_seat(local);
+        const auto initial = watched->current_health();
+        const auto host_health = spectator->current_health();
+        CrateFixtureFloor floor;
+        if (!initial || !host_health || !floor.qualified()) return "pyro_setup_unavailable";
+        for (double turn : {0., 1.571, -1.571, 3.142})
+        {
+            const auto x = at.X() + 420. * std::cos(away + turn), y = at.Y() + 420. * std::sin(away + turn);
+            const auto ground = floor.ground(guest, local, body, x, y, at.Z() + 350., at.Z() - 350.);
+            if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + 94.}, facing)) continue;
+            pyro_contact = PyroContactWitness{guest, origin, facing};
+            if (!stock_fixture_publish_guest_pose(seat, guest)) return "pyro_guest_pose_unverified";
+            return std::format("pyro-entered\t{:.4f}\t{:.4f}", *initial, *host_health);
+        }
+        return "pyro_no_clear_contact_lane";
+    }
+
     std::string stock_anomaly_sector(const Seat& seat, std::string_view verb, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -13,6 +99,8 @@
         if (!stock_actor(pawn, world, host ? 3 : 2) ||
             session::world_package(world) != "/Game/Classes/Maps/Maps_OverWorld/Observitory_P")
             return "anomaly_sector_wrong_world";
+        if (verb.starts_with("pyro-")) return stock_pyro_contact(seat, world, pawn, verb, host);
+        if (verb.empty()) return "anomaly_sector_unknown_type";
         const auto kind = verb.back();
         if (kind < '0' || kind >= '0' + anomaly_sector_classes.size()) return "anomaly_sector_unknown_type";
         const std::size_t index = kind - '0';
@@ -52,7 +140,8 @@
         if (!verb.starts_with("sector-spawn-")) return "anomaly_sector_unknown_action";
         auto* field_type = load_simmi_script_class(STR("/Game/Classes/Actors/AnomalyField_BP.AnomalyField_BP_C"));
         const auto origin = pawn->K2_GetActorLocation();
-        auto* spawner = stock_weather_spawn(world, pawn, field_type, U::FVector{origin.X() + 440., origin.Y(), origin.Z() + 70.},
+        const double distance = index == 2 ? 1050. : 440.;
+        auto* spawner = stock_weather_spawn(world, pawn, field_type, U::FVector{origin.X() + distance, origin.Y(), origin.Z() + 70.},
             1, [](U::AActor*) { return true; });
         if (!spawner) return "anomaly_sector_spawn_field_unavailable";
         auto* choices = field<U::FArrayProperty>(spawner, STR("Anomalies"));

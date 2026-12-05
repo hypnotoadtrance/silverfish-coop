@@ -7434,13 +7434,84 @@ async def prove_stock_lingering(shared, fixture, identity, *, engine=None, check
     record("host-proof" if host else "guest-proof", verified=True, checks=checks)
 
 
+async def prove_stock_pyro_contact(fixture, *, engine, wait_phase, record):
+    async def action(verb):
+        return await fixture.action(243, "pyro-" + verb)
+
+    async def await_jet():
+        async with asyncio.timeout(10):
+            while (reply := await action("jet")) == b"pyro-jet-waiting":
+                await asyncio.sleep(.08)
+        assert reply == b"pyro-jet-active", reply
+
+    async def vitals():
+        row = (await action("vitals")).decode("utf8").split("\t")
+        assert len(row) == 5 and row[0] == "pyro-vitals", row
+        return float(row[1]), float(row[2]), row[3], row[4]
+
+    if engine:
+        await wait_phase("pyrogeist", "guest-ready-for-contact")
+        try:
+            entered = (await action("enter")).decode("ascii").split("\t")
+            assert len(entered) == 3 and entered[0] == "pyro-entered", entered
+            before, host_before = map(float, entered[1:])
+            record("pyrogeist", "contact-started")
+            await await_jet()
+            async with asyncio.timeout(9):
+                while True:
+                    health, host_health, source, hits = await vitals()
+                    if health < before:
+                        break
+                    await asyncio.sleep(.08)
+            assert host_health == host_before and 0 < health < before, (health, host_health)
+            assert any(hit.split("|")[:2] == ["DealDamage", source] for hit in hits.split(";")), hits
+            record("pyrogeist", "contact-damage", before=before, after=health, host_health=host_health,
+                   source=source, stock_hits=hits)
+            await wait_phase("pyrogeist", "contact-projected")
+        finally:
+            restored = await action("restore")
+            assert restored == b"pyro-restored", restored
+    else:
+        assert await action("watch") == b"pyro-watching"
+        before_local, *_ = await vitals()
+        record("pyrogeist", "guest-ready-for-contact")
+        await wait_phase("pyrogeist", "contact-started")
+        await await_jet()
+        report = await wait_phase("pyrogeist", "contact-damage")
+        worker = fixture.worker
+        recent = minimum = before_local
+        published = None
+        try:
+            async with asyncio.timeout(9):
+                while True:
+                    health, _, _, hits = await vitals()
+                    recent, minimum = health, min(minimum, health)
+                    view = worker.gameplay.get("native_guest_health", {})
+                    published = view.get("health")
+                    # Stock regeneration can advance the current host value after the first hit.
+                    if (type(published) in (int, float) and math.isclose(health, published, abs_tol=.02)
+                            and 0 < health < before_local - (report["before"] - report["after"]) / 2):
+                        break
+                    await asyncio.sleep(.08)
+        except TimeoutError as error:
+            local = worker.last_game.get("pawns", {}).get("local", {})
+            guard = worker.last_game.get("native_client_damage", {})
+            raise AssertionError(f"Pyrogeist health did not converge. Guest {before_local} -> {minimum}, "
+                                 f"last {recent}, published {published}, observed {local.get('health')}, "
+                                 f"guard {guard}, receipt {worker.guest_ui.health_receipt}, "
+                                 f"projection error {worker.guest_ui.health_error}") from error
+        assert math.isclose(before_local, report["before"], abs_tol=.02) and hits == "-", (before_local, report, hits)
+        record("pyrogeist", "contact-projected", before=before_local, after=health,
+               published=published, stock_hits=hits)
+
+
 async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, engine=None, checkpoint=None):
     async def wait_phase(kind, phase):
         return await message(shared / f"anomaly-map-{kind}-{phase}.json",
-                             lambda row: quick_slot_match(identity, row), timeout=12)
+                             lambda row: quick_slot_match(identity, row), timeout=16)
 
-    def record(kind, phase):
-        runtime.write_json(shared / f"anomaly-map-{kind}-{phase}.json", identity)
+    def record(kind, phase, **witness):
+        runtime.write_json(shared / f"anomaly-map-{kind}-{phase}.json", {**identity, **witness})
 
     async def invoke(kind, action, result, retry=None):
         async with asyncio.timeout(9):
@@ -7459,6 +7530,8 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                 await invoke(index, "publish", b"anomaly-sector-published", b"anomaly_sector_waiting_publication")
                 record(kind, "host-published")
                 await wait_phase(kind, "guest-replica")
+                if kind == "pyrogeist":
+                    await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
             finally:
                 await invoke(index, "clear", b"anomaly-sector-cleared")
         else:
@@ -7470,6 +7543,8 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                 await wait_for(lambda: client.angler_playback.applied,
                                "the Observatory guest's Angler color update", timeout=8)
             record(kind, "guest-replica")
+            if kind == "pyrogeist":
+                await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
     if engine:
         assert_checkpoint_unchanged(engine, checkpoint, revision, baseline)
 
