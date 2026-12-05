@@ -902,6 +902,51 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.command.await_count, 3)
             self.assertFalse(view._quest_placements)
 
+    async def test_full_quest_roster_stays_visible_with_a_busy_game_bridge(self):
+        scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
+        sources = [f"{HANDOFF_LEVEL}.Case_HandOff_01_C_{i}" for i in range(1, pickup._QUEST_LIMIT + 1)]
+        frame = {"map": SMUGGLER, "epoch": EPOCH, "items": dict.fromkeys(sources, HANDOFF)}
+        clock = 100.
+        expires = {}
+        tokens = {}
+        placements = []
+
+        async def command(_action, *_scope, **options):
+            source, _, verb, *args = _scope[5:]
+            clock_step(.05)
+            if verb == "place-quest":
+                placements.append(source)
+                token = len(placements)
+                tokens[token] = source
+                expires[source] = clock + 2.5
+                return {"status": "placed", "lease": token}
+            self.assertEqual(verb, "renew-quests")
+            renewed = []
+            for token in map(int, args[0].split(",")):
+                source = tokens[token]
+                if expires[source] > clock:
+                    expires[source] = clock + 2.5
+                    renewed.append(token)
+            return {"status": "renewed", "leases": renewed}
+
+        def clock_step(delta):
+            nonlocal clock
+            clock += delta
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE},
+                                 gameplay_seen=clock, gameplay={native_loose_pickup.QUEST_FRAME: frame})
+        view = pickup.GuestView()
+        with patch.object(pickup.time, "monotonic", side_effect=lambda: clock):
+            for _ in range(30):
+                client.gameplay_seen = clock
+                await view.project_authored_quests(client, frame, scope)
+                clock_step(.25)
+                if len(expires) == len(sources):
+                    self.assertTrue(all(expiry > clock for expiry in expires.values()))
+        self.assertEqual(len(expires), len(sources))
+        self.assertCountEqual(placements, sources)
+
     async def test_terminal_quest_refusal_does_not_retry_the_same_actor_and_pose(self):
         scope = SESSION, EPOCH, SMUGGLER, HANDOFF_PAWN
         frame = {"map": SMUGGLER, "epoch": EPOCH, "items": {HANDOFF_SOURCE: HANDOFF}}
@@ -1033,7 +1078,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             await view.project_authored_quests(client, empty, scope)
         self.assertEqual([(call.args[6], call.args[8]) for call in bridge.command.await_args_list],
                          [(HANDOFF_SOURCE, "place-quest"), (other, "place-quest"), (HANDOFF_SOURCE, "clear-quest")])
-        self.assertEqual(view._quest_placements, {other: (HANDOFF, 100.)})
+        self.assertEqual(view._quest_placements, {other: (HANDOFF, 100., None)})
 
     async def test_stale_publication_cannot_restore_confirmed_sources(self):
         scope = SESSION, EPOCH, OBSERVATORY, pawn(1)

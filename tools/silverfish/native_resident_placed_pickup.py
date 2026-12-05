@@ -37,6 +37,7 @@ _VIEW_RESULTS = {"apply": _APPLIED, "apply-inventory": _APPLIED,
 _VIEW_LENGTHS = {"apply": 13, "apply-inventory": 13, "apply-auto": 13, "apply-inventory-auto": 13, "retire": 10, "restore": 10, "replenish": 10,
                  "place": 11, "retire-streamed-host": 10,
                  "place-quest": 12, "retire-quest-host": 11, "clear-quest": 11}
+QUEST_RENEW = "renew-quests"
 _REFUSAL = re.compile(r"[a-z][a-z0-9_]{1,127}")
 _QUANTITY = re.compile(r"[1-9][0-9]{0,9}")
 _COUNTER = re.compile(r"0|[1-9][0-9]{0,15}")
@@ -76,6 +77,16 @@ class PickupRefused(party.RuleError):
 
 def _token(value):
     return isinstance(value, str) and value != "0" * 32 and party.REQUEST_ID.fullmatch(value) is not None
+
+
+def _lease_ids(text):
+    if not text:
+        return []
+    values = text.split(",")
+    if (len(values) > _QUEST_LIMIT or any(not _QUANTITY.fullmatch(value) for value in values)
+            or any(int(value) > 0xffffffff for value in values) or len(set(values)) != len(values)):
+        raise PickupReplyError("Invalid native quest placement leases")
+    return list(map(int, values))
 
 
 def source_map(source, class_path):
@@ -162,6 +173,19 @@ def parse_reply(raw, request):
     if len(header) != 6 or tuple(header[:4]) != (REPLY, "1", request[0], action):
         raise PickupReplyError("Unmatched native placed pickup reply")
     status, reason = header[4:]
+    verb = request[9] if action == VIEW and len(request) >= 10 else None
+    if verb == QUEST_RENEW and len(request) == 11:
+        requested = _lease_ids(request[10])
+        if not requested:
+            raise PickupReplyError("Invalid native quest placement renewal request")
+        if status == "error" and len(rows) == 1 and _REFUSAL.fullmatch(reason):
+            raise PickupRefused(reason)
+        if status != "renewed" or reason != "-" or len(rows) != 2 or len(rows[1]) != 2 or rows[1][0] != "leases":
+            raise PickupReplyError("Invalid native quest placement renewal reply")
+        renewed = _lease_ids(rows[1][1])
+        if not set(renewed) <= set(requested):
+            raise PickupReplyError("Unexpected native quest placement lease")
+        return {"status": status, "leases": renewed}
     if action == ACTION and (len(request) == 9 or len(request) == 10 and request[9] == "auto"):
         expected = {"cash_credited"} if request[8] in native_loot.CASH_RANGES else {"claimed", "merged"}
     elif action == VIEW and len(request) >= 10 and len(request) == _VIEW_LENGTHS.get(request[9]):
@@ -174,8 +198,16 @@ def parse_reply(raw, request):
         raise PickupRefused(reason)
     if status not in expected or reason != "-":
         raise PickupReplyError("Invalid native placed pickup outcome")
-    if action == VIEW and len(rows) == 1:
-        return {"status": status}
+    if action == VIEW:
+        if verb == "place-quest":
+            if len(rows) != 2 or len(rows[1]) != 2 or rows[1][0] != "leases":
+                raise PickupReplyError("Missing native quest placement lease")
+            lease = _lease_ids(rows[1][1])
+            if len(lease) != 1:
+                raise PickupReplyError("Invalid native quest placement lease")
+            return {"status": status, "lease": lease[0]}
+        if len(rows) == 1:
+            return {"status": status}
     if action != ACTION or len(rows) < 2 or len(rows) > 3:
         raise PickupReplyError("Incomplete native placed pickup outcome")
     if (status == "merged" and len(rows) != 3) or (status == "cash_credited" and len(rows) != 2):
@@ -672,7 +704,7 @@ class GuestView:
             raise PickupReplyError("Invalid native placed pickup guest outcome")
         if not self._observe(client, scope) or self.scope[-1] != save:
             raise party.RuleError("native_placed_pickup_guest_scope_unavailable")
-        return status
+        return reply.get("lease") if verb == "place-quest" else status
 
     async def project(self, client, frame):
         scope = client.stock_interaction_scope()
@@ -768,20 +800,25 @@ class GuestView:
         for source in self._quest_rejected.keys() - current:
             del self._quest_rejected[source]
         due = []
+        renewals = {}
         for source in tracked:
             attempt = self._quest_attempts.get(source, -float("inf"))
             if now - attempt < _QUEST_RETRY_SECONDS:
                 continue
-            previous, refreshed = self._quest_placements.get(source, (None, -float("inf")))
+            previous, refreshed, lease = self._quest_placements.get(source, (None, -float("inf"), None))
             row = items[source] if source in current else None
             rejected = self._quest_rejected.get(source)
             if rejected and row == rejected[0] and now < rejected[1]:
                 continue
             same = (row is not None and previous is not None and row["class_path"] == previous["class_path"]
                     and row["quest"] == previous["quest"] and same_pose(row["transform"], previous["transform"]))
-            if not same or now - refreshed >= _QUEST_RENEWAL:
+            if same and now - refreshed >= _QUEST_RENEWAL and lease is not None:
+                renewals[lease] = source, previous
+            elif not same or now - refreshed >= _QUEST_RENEWAL:
                 due.append((attempt, source, row, previous))
 
+        if renewals:
+            await self._renew_authored_quests(client, scope, binding, renewals)
         latest_frame, latest_items = frame, items
         for _, source, row, previous in sorted(due)[:_QUEST_BATCH]:
             if (not self._observe(client, scope) or self.scope != binding
@@ -804,9 +841,9 @@ class GuestView:
                 pose = row["transform"]
                 arguments.append(",".join(f"{axis:.6f}" for axis in (*pose["position"], *pose["rotation"], *pose["scale"])))
             try:
-                await self._command(client, scope, source, selected["class_path"],
-                                    "place-quest" if row is not None else "clear-quest", *arguments,
-                                    timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
+                lease = await self._command(client, scope, source, selected["class_path"],
+                                            "place-quest" if row is not None else "clear-quest", *arguments,
+                                            timeout=_QUEST_COMMAND_TIMEOUT, skip_if_busy=True)
             except PickupRefused as error:
                 if not self._observe(client, scope) or self.scope != binding:
                     break
@@ -828,7 +865,23 @@ class GuestView:
                 self._quest_placements.pop(source, None)
                 self._quest_attempts.pop(source, None)
             elif source not in self.confirmed:
-                self._quest_placements[source] = row, time.monotonic()
+                self._quest_placements[source] = row, time.monotonic(), lease
+
+    async def _renew_authored_quests(self, client, scope, binding, renewals):
+        session, epoch, area, pawn, save = binding
+        try:
+            reply = await client.bridge.command(VIEW, session, epoch, save, area, pawn, "-", "-", QUEST_RENEW,
+                                                ",".join(map(str, sorted(renewals))), timeout=_QUEST_COMMAND_TIMEOUT,
+                                                update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if not self._observe(client, scope) or self.scope != binding:
+            return
+        renewed = set(reply["leases"])
+        now = time.monotonic()
+        for lease, (source, row) in renewals.items():
+            self._quest_placements[source] = ((row, now, lease) if lease in renewed
+                                              else (row, -float("inf"), None))
 
     async def retire(self, client, scope, source, class_path):
         if not self._observe(client, scope) or source_map(source, class_path) != scope[2]:

@@ -9304,7 +9304,7 @@ namespace
     }
 
     std::string_view present_placed_pickup(RC::Unreal::UWorld* world,
-        std::span<const std::string_view> fields, std::string_view& error)
+        std::span<const std::string_view> fields, std::string_view& error, std::uint32_t& lease)
     {
         namespace items = silverfish::native_guest_item;
         const auto session = fields[2], visit = fields[3], scope = fields[4], area = fields[5], pawn = fields[6];
@@ -9356,7 +9356,7 @@ namespace
             if (quest_view)
             {
                 error = placed_pickup::present_resident_authored_quest(world, target->pawn, visit, source, class_path,
-                    fields[10], false, &pose);
+                    fields[10], false, &pose, &lease);
                 return error == "placed" ? "placed" : "error";
             }
             return placed_pickup::project_resident_quest_placement(world, target->pawn, visit,
@@ -9397,10 +9397,13 @@ namespace
         std::span<const std::string_view> fields, std::string_view snapshot, RC::Unreal::UEngine* engine)
     {
         const bool claiming = action == NativeCommand::resident_placed_claim;
+        const bool renewing = !claiming && fields.size() == 11 && fields[7] == "-" && fields[8] == "-" &&
+            fields[9] == "renew-quests";
         const bool valid = claiming ? (fields.size() == 9 || (fields.size() == 10 && fields[9] == "auto")) :
             (fields.size() == 10 && (fields[9] == "retire" || fields[9] == "restore" || fields[9] == "replenish" ||
                                     fields[9] == "retire-streamed-host")) ||
-            (fields.size() == 11 && (fields[9] == "place" || fields[9] == "clear-quest" || fields[9] == "retire-quest-host")) ||
+            renewing || (fields.size() == 11 && (fields[9] == "place" || fields[9] == "clear-quest" ||
+                fields[9] == "retire-quest-host")) ||
             (fields.size() == 12 && fields[9] == "place-quest") ||
             (fields.size() == 13 && (fields[9] == "apply" || fields[9] == "apply-inventory" ||
                                     fields[9] == "apply-auto" || fields[9] == "apply-inventory-auto"));
@@ -9411,6 +9414,8 @@ namespace
         escrow::ClaimResult result{};
         int respawn_mode{};
         std::string quest;
+        std::uint32_t lease{};
+        std::vector<std::uint32_t> renewed;
         auto sequence = resident_status_sequence(snapshot);
         if (!world || (claiming && sequence <= 0)) error = "native_placed_pickup_scope_changed";
         else if (claiming)
@@ -9422,7 +9427,40 @@ namespace
                 status = "cash_credited";
             else error = result.status;
         }
-        else status = present_placed_pickup(world, fields, error);
+        else if (renewing)
+        {
+            error = "native_quest_placement_scope_changed";
+            if (const auto target = resident_party_guest_target(world, fields[2], fields[3], fields[5], fields[4], fields[6]))
+            {
+                error = "native_quest_placement_leases_unqualified";
+                std::vector<std::uint32_t> leases;
+                auto raw = fields[10];
+                bool valid_leases = false;
+                while (leases.size() < 32)
+                {
+                    const auto comma = raw.find(',');
+                    const auto token = title_number<std::uint32_t>(raw.substr(0, comma));
+                    if (!token || !*token || (!leases.empty() && *token <= leases.back())) break;
+                    leases.push_back(*token);
+                    if (comma == raw.npos)
+                    {
+                        valid_leases = true;
+                        break;
+                    }
+                    raw.remove_prefix(comma + 1);
+                }
+                if (valid_leases)
+                {
+                    error = "native_quest_placement_scope_changed";
+                    if (auto result = placed_pickup::renew_resident_authored_quests(world, target->pawn, fields[3], leases))
+                    {
+                        renewed = std::move(*result);
+                        status = "renewed";
+                    }
+                }
+            }
+        }
+        else status = present_placed_pickup(world, fields, error, lease);
         append_loot_columns(output, {"native-resident-placed-pickup-reply", "1", fields[0], fields[1],
             status, status == "error" ? error : "-"});
         if (claiming && status == "cash_credited")
@@ -9437,6 +9475,17 @@ namespace
             if (status == "merged")
                 append_loot_columns(output, {"merge", std::to_string(result.amount), std::to_string(result.before),
                     std::to_string(result.after)});
+        }
+        else if (lease || status == "renewed")
+        {
+            std::string text;
+            if (lease) text = std::to_string(lease);
+            for (const auto token : renewed)
+            {
+                if (!text.empty()) text.push_back(',');
+                text.append(std::to_string(token));
+            }
+            append_loot_columns(output, {"leases", text});
         }
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }

@@ -509,6 +509,7 @@ namespace
         DropPose baseline{}, applied{};
         Clock::time_point expires{};
         bool original_hidden{}, original_collision{}, projected{}, retired{};
+        std::uint32_t lease{};
     };
 
     struct ResidentAuthoredQuests
@@ -524,6 +525,7 @@ namespace
         Clock::time_point next_sample{}, next_maintenance{};
         bool indexed{}, overflow{};
     } resident_authored_quests;
+    std::uint32_t resident_quest_lease_serial{};
     constexpr std::size_t resident_authored_quest_candidates = 256;
     constexpr std::size_t resident_authored_quest_rows = 32;
     constexpr std::size_t resident_authored_quest_bytes = 16 * 1024;
@@ -1511,6 +1513,7 @@ namespace
         auto* actor = static_cast<U::AActor*>(entry.actor.Get());
         const U::FWeakObjectPtr witness{actor};
         entry.expires = {};
+        entry.lease = 0;
         // Stock initialization can set these independently. Make the actor inert even after a partial projection.
         if (!hidden_drop(actor)) actor->SetActorHiddenInGame(true);
         if (witness.Get() != actor) return false;
@@ -4501,7 +4504,7 @@ namespace silverfish::native_authored_pickup
 
     std::string_view present_resident_authored_quest(U::UWorld* world, U::UObject* pawn, std::string_view visit,
         std::string_view source, std::string_view class_path, std::string_view quest, bool host,
-        const std::array<double, 9>* pose)
+        const std::array<double, 9>* pose, std::uint32_t* lease)
     {
         auto& state = resident_authored_quests;
         if (!ready() || !quest_placement_enabled() || !resident_authored_quest_scope(world, pawn, host) ||
@@ -4556,6 +4559,8 @@ namespace silverfish::native_authored_pickup
             return "retired";
         }
         if (entry->retired) return "native_quest_placement_retired";
+        if (lease && resident_quest_lease_serial == (std::numeric_limits<std::uint32_t>::max)())
+            return "native_quest_placement_capacity_unavailable";
         if (preview_for(world, item) != resident_previews.end()) return "native_quest_placement_actor_pending";
         auto* actor = static_cast<U::AActor*>(item);
         if (!entry->projected) entry->baseline = read_drop_pose(actor);
@@ -4567,7 +4572,32 @@ namespace silverfish::native_authored_pickup
         }
         entry->applied = *pose;
         entry->expires = Clock::now() + resident_authored_quest_lease;
+        if (lease) *lease = entry->lease = ++resident_quest_lease_serial;
         return "placed";
+    }
+
+    std::optional<std::vector<std::uint32_t>> renew_resident_authored_quests(U::UWorld* world, U::UObject* pawn,
+        std::string_view visit, std::span<const std::uint32_t> leases)
+    {
+        auto& state = resident_authored_quests;
+        if (!ready() || !quest_placement_enabled() || !resident_authored_quest_scope(world, pawn, false) ||
+            state.visit != visit || leases.empty() || leases.size() > resident_authored_quest_rows) return {};
+        const auto now = Clock::now();
+        std::vector<std::uint32_t> renewed;
+        renewed.reserve(leases.size());
+        for (auto& [source, entry] : state.sources)
+        {
+            if (!entry.lease || !entry.projected || entry.retired || now >= entry.expires ||
+                std::ranges::find(leases, entry.lease) == leases.end() || !resident_quest_identity(world, entry, true))
+                continue;
+            auto* actor = static_cast<U::AActor*>(entry.actor.Get());
+            if (!actor || !resident_visible(actor) || !same_placement_pose(read_drop_pose(actor), entry.applied))
+                continue;
+            entry.expires = now + resident_authored_quest_lease;
+            renewed.push_back(entry.lease);
+            if (renewed.size() == leases.size()) break;
+        }
+        return renewed;
     }
 
     bool project_resident_quest_placement(U::UWorld* world, U::UObject* pawn, std::string_view visit,

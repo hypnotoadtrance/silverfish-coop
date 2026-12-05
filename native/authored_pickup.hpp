@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,7 +58,9 @@ namespace silverfish::native_authored_pickup
         std::string_view visit, bool host);
     std::string_view present_resident_authored_quest(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view visit, std::string_view source, std::string_view class_path, std::string_view quest, bool host,
-        const std::array<double, 9>* pose);
+        const std::array<double, 9>* pose, std::uint32_t* lease = nullptr);
+    std::optional<std::vector<std::uint32_t>> renew_resident_authored_quests(RC::Unreal::UWorld* world,
+        RC::Unreal::UObject* pawn, std::string_view visit, std::span<const std::uint32_t> leases);
     std::optional<ResidentSource> resident_nearby_source(RC::Unreal::UWorld* world, RC::Unreal::UObject* screen,
         RC::Unreal::UObject* pawn, const std::array<std::uint32_t, 4>& guid);
     // The caller authenticates the current session/visit and exact host or detached guest save.

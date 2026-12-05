@@ -321,13 +321,33 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
         assert math.dist(baseline, placed["position"]) > 100, (baseline, placed)
         await _quest_position(fixture, target=placed["position"], hidden=False)
         view = client.resident_placed_pickup_view
-        assert QUEST_SOURCE in view._quest_placements
+        _, first_projection, lease = await wait_for(
+            lambda: view._quest_placements.get(QUEST_SOURCE), "the first streamed quest lease", timeout=3,
+        )
+        assert type(lease) is int and lease > 0
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + 3.
+        while clock() < deadline:
+            hidden, collision, mode, *axes = await _action(
+                fixture, 113, "quest-observe", "stock-placed-quest-observed", 7,
+            )
+            assert (hidden, collision, mode) == ("false", "true", "2")
+            assert math.dist(list(map(float, axes)), placed["position"]) < .05
+            assert view._quest_placements[QUEST_SOURCE][2] == lease
+            await asyncio.sleep(.18)
+        assert view._quest_placements[QUEST_SOURCE][1] > first_projection
         await _quest_action(fixture, "unload")
         await _quest_action(fixture, "unloaded")
         _write(shared, "a-quest-unloaded", identity)
         await _read(shared, "b-quest-withdrawn", identity, timeout=18)
         await wait_for(lambda: QUEST_SOURCE not in view._quest_placements,
                        "the acknowledged clear after the guest level unloaded", timeout=12)
+        reply = await client.bridge.command(
+            native_resident_placed_pickup.VIEW, identity["session"], identity["visit"], identity["scope"],
+            OBSERVATORY, identity["pawn"], "-", "-", native_resident_placed_pickup.QUEST_RENEW, str(lease),
+            timeout=1., update_status=False,
+        )
+        assert reply == {"status": "renewed", "leases": []}, reply
         await _quest_action(fixture, "reload")
         await _quest_position(fixture)
         await _quest_action(fixture, "author")
@@ -367,7 +387,8 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
         _write(shared, "a-quest-verified", identity, guid=guid, stored_units=stored_units)
     finally:
         await _quest_action(fixture, "unload")
-    _write(shared, "a-stock-streamed-quest-proof", identity, verified=True, guid=guid, cleared_unloaded=True)
+    _write(shared, "a-stock-streamed-quest-proof", identity, verified=True, guid=guid,
+           cleared_unloaded=True, lease_renewed=True, cleared_lease_rejected=True)
 
 
 async def _retired(fixture, source, class_path, pawn="local", *, settlement=None):
