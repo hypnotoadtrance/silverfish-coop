@@ -1469,14 +1469,15 @@ namespace
             return tail ? "stock-avatar-head-and-tail-detached" : "stock-avatar-head-detached";
         }
         const auto* get_location = STR("/Script/Engine.SceneComponent:K2_GetComponentLocation");
-        const auto head = zone_fixture_vector(view->head, get_location);
+        const auto head = silverfish::resident_avatar_view::head_bounds(view->head);
         const auto neck = zone_fixture_vector(view->head_pivot, get_location);
-        const double distance = head && neck ?
-            std::hypot((*head)[0] - (*neck)[0], (*head)[1] - (*neck)[1], (*head)[2] - (*neck)[2]) : -1.;
-        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{}", id,
+        const double distance = head && neck ? std::hypot(head->center[0] - (*neck)[0],
+            head->center[1] - (*neck)[1], head->center[2] - (*neck)[2]) : -1.;
+        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{:.3f}\t{}", id,
             RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible,
             visible(view->body) && live(object_field(view->body, STR("SkinnedAsset"))), view->owns_body,
-            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance, tail != nullptr);
+            visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance,
+            head ? head->radius : -1.f, tail != nullptr);
     }
 
     bool stock_jammer_fixture_enabled()

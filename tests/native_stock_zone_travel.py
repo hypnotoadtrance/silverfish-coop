@@ -2379,11 +2379,12 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
             while True:
                 latest = (await fixture.action(STOCK_AVATAR_READ_ACTION, str(target))).decode("ascii")
                 if latest.startswith("avatar\t"):
-                    _, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached, neck_distance, tail = latest.split("\t")
+                    (_, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached,
+                     neck_distance, head_radius, tail) = latest.split("\t")
                     assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
-                    if pawn_visible == body_visible == "true" and (
-                        owns_body == "false" or (head_visible == attached == "true" and 0 <= float(neck_distance) <= 30)
-                    ):
+                    aligned = (head_visible == attached == "true" and 1 <= float(head_radius) <= 75
+                               and 0 <= float(neck_distance) <= float(head_radius) + 25)
+                    if pawn_visible == body_visible == "true" and (owns_body == "false" or aligned):
                         if owns_body == "false":
                             assert not detached, latest
                             return
