@@ -7868,8 +7868,9 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
             speed, displacement = map(float, row[2:4])
             role, awake_before, awake = map(int, row[4:])
             local_motion.update(speed=speed, displacement=displacement, role=role, awake_before=awake_before, awake=awake)
-            feedback = await _stock_melee_fixture(fixture, 91, "local|impact-fx", "stock-melee-impact-fx", 5)
-            assert feedback == [guid, target, "1", "0"], feedback
+            feedback = await _stock_melee_fixture(fixture, 91, "local|impact-fx", "stock-melee-impact-fx", 7)
+            assert feedback[:4] == [guid, target, "1", "0"], feedback
+            local_motion.update(impulses=int(feedback[4]), movement_notifications=int(feedback[5]))
             runtime.write_json(shared / "a-stock-melee-before-relay.json", {
                 **identity, **local_motion, "report": record.body,
             })
@@ -8020,8 +8021,8 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         runtime.write_json(shared / "b-stock-melee-applied.json", {**identity, "contact": contact})
         replay = await message(shared / "a-stock-melee-replayed.json", match, timeout=8)
         assert replay["contact"] == contact and (await readback())[0] == after
-        feedback = await _stock_melee_fixture(fixture, 91, f"{owner}|impact-fx", "stock-melee-impact-fx", 5)
-        assert feedback == [guid, target, "1", "1"], feedback
+        feedback = await _stock_melee_fixture(fixture, 91, f"{owner}|impact-fx", "stock-melee-impact-fx", 7)
+        assert feedback[:4] == [guid, target, "1", "1"], feedback
         cleaned = await message(shared / "a-stock-melee-cleaned.json", match, timeout=8)
         assert cleaned["guid"] == guid, cleaned
         cue = await wait_for(lambda: next((row for row in worker_events(host.control)
@@ -8035,6 +8036,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
             "displacement_cm": displacement, "speed_cm_s": speed, "contact": contact, "avatar_clip": cue["clip"],
             "stowed_before_relay": True,
             "stock_impact_fx_after_stow": int(feedback[2]),
+            "stock_impulses": int(feedback[4]),
             "prior_checkpoint_mirror": mirror,
             "read_only_recovery": True,
         })

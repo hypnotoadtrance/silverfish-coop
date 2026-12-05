@@ -46,6 +46,7 @@ namespace
         int awake_before_tap{-1};
         std::size_t next_approach{};
         unsigned impact_fx{}, stowed_impact_fx{};
+        unsigned impulses{}, movement_notifications{};
         bool changed_aim{}, tapped{}, awake_since_tap{};
 
         bool matches(U::UWorld* w, U::UObject* p, U::UObject* s) const
@@ -60,14 +61,28 @@ namespace
     bool watch_stock_melee_impact()
     {
         static const auto hook = Hooks::RegisterProcessEventPostCallback(
-            [](const Iteration& call, U::UObject*, U::UFunction* function, void* arguments) {
+            [](const Iteration& call, U::UObject* receiver, U::UFunction* function, void* arguments) {
                 if (!U::IsInGameThreadRaw()) return;
                 auto& witness = melee_witness;
                 auto* pawn = witness.pawn.Get();
                 auto* prop = witness.prop.Get();
+                if (!pawn || !prop || !function || call.OriginalFunctionCallPrevented()) return;
                 static const U::FName name{STR("MeleeHitFX")};
-                if (!pawn || !prop || !function || !arguments || call.OriginalFunctionCallPrevented() ||
-                    function->GetFName() != name || function->GetPathName() !=
+                static const U::FName impulse{STR("AddImpulseAtLocation")};
+                static const U::FName move{STR("OnRep_ReplicatedMovement")};
+                if (function->GetFName() == impulse && receiver == object_field(prop, STR("PropMesh")) &&
+                    function->GetPathName() == STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"))
+                {
+                    ++witness.impulses;
+                    return;
+                }
+                if (receiver == prop && witness.impulses && function->GetFName() == move &&
+                    function->GetPathName() == STR("/Script/Engine.Actor:OnRep_ReplicatedMovement"))
+                {
+                    ++witness.movement_notifications;
+                    return;
+                }
+                if (!arguments || function->GetFName() != name || function->GetPathName() !=
                         STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:MeleeHitFX")) return;
                 auto* source = field<U::FObjectProperty>(function, STR("Instigator"));
                 auto* hit = field<U::FStructProperty>(function, STR("Hit"));
@@ -433,8 +448,8 @@ namespace
             witness.original_facing = pawn->K2_GetActorRotation();
         }
         if (impact_fx && prop)
-            return std::format("stock-melee-impact-fx\t{}\t{}\t{}\t{}", melee_fixture_guid_text, label,
-                witness.impact_fx, witness.stowed_impact_fx);
+            return std::format("stock-melee-impact-fx\t{}\t{}\t{}\t{}\t{}\t{}", melee_fixture_guid_text, label,
+                witness.impact_fx, witness.stowed_impact_fx, witness.impulses, witness.movement_notifications);
         if (cleanup)
         {
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
