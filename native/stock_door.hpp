@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -31,12 +33,7 @@ namespace silverfish::native_stock_door
         std::uint8_t collision{};
     };
 
-    struct LocalOutcome
-    {
-        std::string actor;
-        Outcome outcome;
-        RC::Unreal::UObject* occurrence{};
-    };
+    inline constexpr std::size_t max_observed_doors = 240;
 
     enum class Stage { refused, pending, settled };
     struct Dispatch
@@ -61,8 +58,9 @@ namespace silverfish::native_stock_door
     void preview_guest(const Seat& seat, RC::Unreal::UObject* knob, const Intent& intent, std::uint64_t sequence);
     void maintain_guest_previews(const Seat& seat);
     void cancel_guest_preview(const Seat& seat, std::uint64_t sequence, std::string_view actor);
-    // Refresh the exact native host lease and take newly settled stock motions.
-    std::vector<LocalOutcome> observe_host(const Seat& seat);
+    // Report settled stock motions and retry earlier observations as the cache frees room.
+    void observe_host(const Seat& seat, std::size_t available,
+        const std::function<bool(std::string_view, RC::Unreal::UObject*, const Outcome&)>& publish);
     bool streamed_actor_visible(const Seat& seat, RC::Unreal::UObject* actor);
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr,
         RC::Unreal::UObject** occurrence = nullptr);

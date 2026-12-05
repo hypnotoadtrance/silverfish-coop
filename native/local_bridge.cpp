@@ -2638,7 +2638,7 @@ namespace
             }
             return &*found;
         }
-        if (rows.size() == 240) return nullptr;
+        if (rows.size() >= door::max_observed_doors) return nullptr;
         auto& row = rows.emplace_back(ResidentDoor{std::string{actor}});
         if (streamed) row.streamed_occurrence = occurrence;
         return &row;
@@ -2670,12 +2670,14 @@ namespace
             return row.actor.starts_with("stream:") && !row.streamed_occurrence.Get();
         });
         if (!seat.server)
-            for (auto& outcome : door::observe_host(seat))
-                if (auto* row = track_resident_door(outcome.actor, outcome.occurrence))
-                {
-                    row->pose = std::move(outcome.outcome);
+            door::observe_host(seat, door::max_observed_doors - resident_doors.doors.size(),
+                [&](std::string_view actor, RC::Unreal::UObject* occurrence, const door::Outcome& pose) {
+                    auto* row = track_resident_door(actor, occurrence);
+                    if (!row) return false;
+                    row->pose = pose;
                     row->version = sequence;
-                }
+                    return true;
+                });
         for (auto& row : resident_doors.doors)
         {
             if (row.actor.starts_with("stream:"))

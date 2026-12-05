@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <exception>
 #include <format>
 #include <ranges>
@@ -379,10 +380,17 @@ namespace
         Door::Outcome goal;
     };
 
+    struct UnpublishedDoor
+    {
+        U::FWeakObjectPtr actor, hinge;
+        Door::Outcome goal;
+    };
+
     struct LocalHost
     {
         U::FWeakObjectPtr world, driver, controller, pawn, save;
         std::array<LocalMotion, 8> motions;
+        std::deque<UnpublishedDoor> unpublished;
 
         Door::Seat seat() const
         {
@@ -408,6 +416,7 @@ namespace
         if (!door || door->arrow != component || door->locked->GetPropertyValueInContainer(actor) ||
             !position_matches(goal.location, goal.open ? door->opened : door->closed)) return;
 
+        std::erase_if(local_host.unpublished, [actor](const auto& change) { return change.actor.Get() == actor; });
         const auto now = Clock::now();
         LocalMotion* slot{};
         for (auto& motion : local_host.motions)
@@ -593,19 +602,47 @@ namespace silverfish::native_stock_door
         return !seat.server && own_seat(seat) && remote_member(seat, pawn, detached_save);
     }
 
-    std::vector<LocalOutcome> observe_host(const Seat& seat)
+    void observe_host(const Seat& seat, std::size_t available,
+        const std::function<bool(std::string_view, U::UObject*, const Outcome&)>& publish)
     {
-        if (!U::IsInGameThreadRaw()) return {};
+        if (!U::IsInGameThreadRaw()) return;
         if (seat.server || !own_seat(seat) || !observe_stock_motion())
         {
             local_host = {};
-            return {};
+            return;
         }
         if (!local_host.matches(seat))
             local_host = {seat.world, seat.driver, seat.controller, seat.pawn, seat.save};
 
+        auto& unpublished = local_host.unpublished;
+        const auto attempts = std::min(unpublished.size(), std::size_t{24});
+        for (std::size_t index{}; available && index < attempts; ++index)
+        {
+            auto change = std::move(unpublished.front());
+            unpublished.pop_front();
+            auto* actor = change.actor.Get();
+            auto* hinge = change.hinge.Get();
+            if (!live(actor) || !live(hinge) || object(actor, STR("Arrow")) != hinge) continue;
+            const auto door = qualify(seat, actor);
+            const auto actual = door ? observe(*door) : std::nullopt;
+            if (!actual)
+            {
+                unpublished.push_back(std::move(change));
+                continue;
+            }
+            auto goal = change.goal;
+            goal.locked = actual->locked;
+            goal.broken = actual->broken;
+            if (!pose_matches(*actual, goal)) continue;
+            if (!publish(actor_key(seat, actor), actor, *actual))
+            {
+                unpublished.push_front(std::move(change));
+                break;
+            }
+            --available;
+        }
+
         const auto now = Clock::now();
-        std::vector<LocalOutcome> outcomes;
         for (auto& motion : local_host.motions)
         {
             auto* actor = motion.actor.Get();
@@ -624,11 +661,14 @@ namespace silverfish::native_stock_door
             if (!current || !pose_matches(*current, motion.goal)) continue;
             if (auto actual = observe(*door))
             {
-                outcomes.push_back({actor_key(seat, actor), *actual, actor});
+                if (!publish(actor_key(seat, actor), actor, *actual))
+                {
+                    if (unpublished.size() == max_observed_doors) unpublished.pop_front();
+                    unpublished.push_back({motion.actor, motion.hinge, *actual});
+                }
                 motion = {};
             }
         }
-        return outcomes;
     }
 
     std::optional<Intent> from_press(const Seat& seat, U::UObject* knob)
