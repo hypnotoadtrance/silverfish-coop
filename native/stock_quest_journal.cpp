@@ -648,7 +648,7 @@ namespace
         received.reserve(rows.size());
         std::size_t runtime_bytes{};
         std::size_t quest_count{};
-        bool used_fallback{};
+        bool deferred_definition{};
         std::vector<journal::DialogueFlag> flags;
         std::vector<std::string> notes;
         std::size_t note_bytes{};
@@ -698,17 +698,18 @@ namespace
                 if (wire_id(key) != value->id || !runtime_text_layout(quests)) continue;
                 PropertyValue definition{quests.row->AllocateAndInitializeValue(), {quests.row}};
                 if (!definition) continue;
+                bool pending_assets{};
                 if (display_source.find('^') != std::string_view::npos)
                 {
-                    if (!write_runtime_offer(quests, definition.get(), display_source, false)) continue;
+                    if (!write_runtime_offer(quests, definition.get(), display_source, false, &pending_assets)) continue;
                 }
                 else
                 {
                     const auto display = decode_runtime_display(display_source);
                     if (!display) return {"native_quest_journal_invalid_payload"};
-                    if (!write_runtime_display(quests, definition.get(), *display)) continue;
+                    if (!write_runtime_display(quests, definition.get(), *display, &pending_assets)) continue;
                 }
-                used_fallback |= !path.empty();
+                deferred_definition |= !path.empty() || pending_assets;
                 requested.push_back({std::move(*value), key, definition.get(), std::move(definition)});
             }
         }
@@ -828,7 +829,7 @@ namespace
                     std::ranges::any_of(next.rows, [&](const auto& row) { return row.id == activation.quest.id; });
             });
         last = std::move(next);
-        return {!used_fallback && last.rows.size() == quest_count ? "applied" : "partial",
+        return {!deferred_definition && last.rows.size() == quest_count ? "applied" : "partial",
             last.rows.size() + last.flags.size() + last.notes.size()};
     }
 }

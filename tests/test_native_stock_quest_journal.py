@@ -189,6 +189,40 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "too much runtime display data"):
             journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))
 
+    async def test_guest_retries_runtime_display_until_local_assets_are_available(self):
+        source = (
+            "~2;Sample Delivery;Guide;/CustomCampaign/Art/Delivery.Delivery;1;Bring the sample.;0;"
+            "1;/CustomCampaign/Items/Sample.Sample_C^1;2;0;0;1;/CustomCampaign/Items/Reward.Reward_C"
+        )
+        runtime_row = (journal.ROW, "RuntimeQuest", "1", "2", source)
+        records = (*QUESTS, runtime_row)
+        host = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        payload = journal._encode(host["rows"], displays=host["displays"])
+
+        async def command(action, visit, area, sent, *, timeout):
+            status = "partial" if journal.time.monotonic() < 11.0 else "applied"
+            return journal.parse_reply(projected(*records, status=status), (NONCE, action, visit, area, sent))
+
+        bridge = Mock(command=AsyncMock(side_effect=command))
+        client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: {**host, "epoch": VISIT}}},
+                                 bridge=bridge, control=Mock())
+        view = journal.GuestView()
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await view.refresh(client)
+        client.control.event.assert_not_called()
+        self.assertIsNone(view.applied)
+        with patch.object(journal.time, "monotonic", return_value=10.5):
+            await view.refresh(client)
+        self.assertEqual(bridge.command.await_count, 1)
+        with patch.object(journal.time, "monotonic", return_value=11.2):
+            await view.refresh(client)
+            await view.refresh(client)
+        self.assertEqual(view.applied, payload)
+        expected = call(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
+        self.assertEqual(bridge.command.await_args_list, [expected, expected])
+
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
         templates = {name: "/CustomCampaign/Quests/SharedQuests.SharedQuests" for name in rows}

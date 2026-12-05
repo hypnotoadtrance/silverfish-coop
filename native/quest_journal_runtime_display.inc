@@ -171,7 +171,8 @@
         return property->Identical(destination, buffer.data());
     }
 
-    U::UObject* local_display_asset(U::FObjectProperty* property, std::string_view path, bool objective)
+    U::UObject* local_display_asset(U::FObjectProperty* property, std::string_view path, bool objective,
+        bool* pending_assets)
     {
         if (path == "-") return nullptr;
         const auto wide = RC::to_wstring(path);
@@ -179,14 +180,20 @@
         {
             auto* type = find<U::UClass>(wide.c_str());
             auto* base = U::CastField<U::FClassProperty>(property)->GetMetaClass().Get();
-            return live(type) && type->IsChildOf(base) && type->GetPathName() == wide ? type : nullptr;
+            if (live(type) && type->IsChildOf(base) && type->GetPathName() == wide) return type;
         }
-        auto* texture = find<U::UObject>(wide.c_str());
-        return live(texture) && texture->GetClassPrivate()->IsChildOf(property->GetPropertyClass().Get()) &&
-            texture->GetPathName() == wide ? texture : nullptr;
+        else
+        {
+            auto* texture = find<U::UObject>(wide.c_str());
+            if (live(texture) && texture->GetClassPrivate()->IsChildOf(property->GetPropertyClass().Get()) &&
+                texture->GetPathName() == wide) return texture;
+        }
+        if (pending_assets) *pending_assets = true;
+        return nullptr;
     }
 
-    bool write_runtime_display(const QuestMap& quests, void* destination, const RuntimeDisplay& display)
+    bool write_runtime_display(const QuestMap& quests, void* destination, const RuntimeDisplay& display,
+        bool* pending_assets)
     {
         const auto& fields = quests.display;
         if (!write_runtime_text(fields[0], fields[0]->ContainerPtrToValuePtr<void>(destination), display.name) ||
@@ -194,7 +201,8 @@
             return false;
         U::CastField<U::FByteProperty>(fields[2])->SetPropertyValueInContainer(destination, static_cast<U::uint8>(display.kind));
         auto* icon = U::CastField<U::FObjectProperty>(fields[3]);
-        icon->SetObjectPropertyValue(icon->ContainerPtrToValuePtr<void>(destination), local_display_asset(icon, display.icon, false));
+        icon->SetObjectPropertyValue(icon->ContainerPtrToValuePtr<void>(destination),
+            local_display_asset(icon, display.icon, false, pending_assets));
         for (const int index : {4, 5, 6})
         {
             auto* array = U::CastField<U::FArrayProperty>(fields[index]);
@@ -210,7 +218,7 @@
                 auto* property = U::CastField<U::FObjectProperty>(array->GetInner());
                 for (const auto& path : index == 5 ? display.images : display.objectives)
                 {
-                    auto* asset = local_display_asset(property, path, index == 6);
+                    auto* asset = local_display_asset(property, path, index == 6, pending_assets);
                     // Keep image indexes aligned with the descriptions. Skip item classes absent on this seat.
                     if (asset || index == 5)
                         property->SetObjectPropertyValue(entries.GetRawPtr(entries.AddValues(1)), asset);
@@ -238,7 +246,8 @@
         return display.size() <= journal::runtime_row_limit ? std::move(display) : std::string{};
     }
 
-    bool write_runtime_offer(const QuestMap& quests, void* prepared_row, std::string_view source, bool for_offer)
+    bool write_runtime_offer(const QuestMap& quests, void* prepared_row, std::string_view source, bool for_offer,
+        bool* pending_assets = nullptr)
     {
         constexpr std::size_t fixed_terms = 5, reward_limit = 8;
         if (!prepared_row || source.size() > journal::runtime_row_limit || !runtime_text_layout(quests)) return false;
@@ -255,7 +264,7 @@
             !cash || *cash < 0 || !xp || *xp < 0 || (terms[4] != "0" && terms[4] != "1")) return false;
         const auto rewards = std::span{terms}.subspan(fixed_terms);
         if (!std::ranges::all_of(rewards, [](auto path) { return display_asset_path(path, true); }) ||
-            !write_runtime_display(quests, prepared_row, *display)) return false;
+            !write_runtime_display(quests, prepared_row, *display, pending_assets)) return false;
         quests.step->SetPropertyValueInContainer(prepared_row, *step);
         quests.final->SetPropertyValueInContainer(prepared_row, *final);
         quests.cash->SetPropertyValueInContainer(prepared_row, *cash);
@@ -264,7 +273,7 @@
         U::FScriptArrayHelper items(quests.rewards, quests.rewards->ContainerPtrToValuePtr<void>(prepared_row));
         items.EmptyValues();
         for (const auto path : rewards)
-            if (auto* item = local_display_asset(quests.reward, path, true))
+            if (auto* item = local_display_asset(quests.reward, path, true, pending_assets))
                 quests.reward->SetObjectPropertyValue(items.GetRawPtr(items.AddValues(1)), item);
         return true;
     }

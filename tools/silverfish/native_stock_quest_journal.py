@@ -406,7 +406,9 @@ def parse_reply(raw, fields, body=None):
             got = set() if encoded == "-" else set(encoded.split(","))
             notes = [entry for entry in wanted if entry.startswith("#")]
             omitted = [entry.split("|", 4) for entry in set(wanted) - got]
-            if ((not omitted and not rows.get("fallbacks")) or notes != rows.get("notes", []) or not got <= set(wanted)
+            # A complete set of runtime rows can still be missing local display assets.
+            if ((not omitted and not (rows.get("fallbacks") or rows.get("displays")))
+                    or notes != rows.get("notes", []) or not got <= set(wanted)
                     or any(fields[0].startswith(("!", "#")) or len(fields) < 4
                            or not (_mounted_source(fields[3]) or runtime_source(fields[3])) for fields in omitted)):
                 raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
