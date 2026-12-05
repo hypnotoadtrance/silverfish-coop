@@ -263,6 +263,39 @@ class ResidentSameMapRedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(native_blue.ledger(self.host.party)["spent"][GUID], "committed")
         self.host.switch_zone.assert_not_awaited()
 
+    async def test_lost_gold_debit_reply_recovers_without_stopping_the_host(self):
+        self.host.party = native_gold.begin(party.load_party(None), GUID, LAB_E206)
+        party.add_player(self.host.party, "host")
+        self.host.allowed_maps = {LAB_E206, GOLD_NEXUS}
+        self.host.native_zones = self.host.resident_native_host = True
+        self.host.stopping = self.host.transitioning = self.host.native_checkpoint_unsafe = False
+        self.host._resident_travel_source = None
+        self.host.resume_gold = Host.resume_gold.__get__(self.host)
+        self.host.resume_blue = AsyncMock()
+        self.bridge.resident_transport_requests = Mock(return_value=())
+        self.host.checked_cube = AsyncMock(side_effect=(
+            LocalCommandReplyUnavailable("lost stock debit receipt"),
+            (self.last_game, {"state": "absent"}),
+        ))
+        self.host.switch_zone = AsyncMock(return_value={"ok": True, "map": GOLD_NEXUS, "revision": 7})
+
+        result = await self.host.resume_gold(self.bridge, None, recovery=False)
+        self.assertEqual(result, {"ok": False, "pending": True, "error": "lost stock debit receipt"})
+        self.assertFalse(self.host.stopping)
+        self.assertEqual(native_gold.ledger(self.host.party)["spent"][GUID], "committed")
+        self.host.switch_zone.assert_not_awaited()
+
+        await Host.service_resident_transport(self.host, self.bridge, None)
+        self.assertFalse(self.host.stopping)
+        self.assertFalse(self.host.transitioning)
+        self.assertIsNone(self.host._resident_travel_source)
+        self.assertEqual([entry.args for entry in self.host.checked_cube.await_args_list],
+                         [(self.bridge, "gold", "debit", GUID)] * 2)
+        self.host.switch_zone.assert_awaited_once_with(
+            self.bridge, None, GOLD_NEXUS, native_gold.ARRIVAL, self.roles, gold_guid=GUID)
+        self.host.control.event.assert_called_once_with(
+            "gold_travel_recovered", guid=GUID, debit="absent", map=GOLD_NEXUS, revision=7)
+
     async def test_native_green_qualifies_same_map_before_committing_draw(self):
         self.host.party = party.load_party(None)
         party.add_player(self.host.party, "host")

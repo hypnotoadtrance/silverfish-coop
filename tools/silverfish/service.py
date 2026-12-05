@@ -2200,7 +2200,12 @@ class Host:
             if (not pending or self.last_game.get("map") != pending["source"]
                     or not self.native_zones or pending["destination"] not in self.allowed_maps):
                 raise RuntimeError("Cannot recover Golden Cube travel from the current campaign map")
-            snapshot, item = await self.checked_cube(bridge, "gold", "debit", pending["guid"])
+            try:
+                snapshot, item = await self.checked_cube(bridge, "gold", "debit", pending["guid"])
+            except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+                if not self.resident_native_host:
+                    raise
+                return {"ok": False, "error": str(error), "pending": True}
             if item["state"] != "removed" and not recovery:
                 raise RuntimeError("The committed Golden Cube could not be removed from the active inventory")
             self.last_game = snapshot
