@@ -801,6 +801,7 @@ namespace
         Clock::time_point position_received{};
         bool seek_pending{};
         unsigned seek_attempts{};
+        Clock::time_point seek_retry_at{};
     };
     struct GuestView
     {
@@ -1025,7 +1026,7 @@ namespace
             reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsReady")) != true) return;
         if (reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:SupportsSeeking")) != true)
         {
-            entry.seek_pending = false;
+            if (now >= entry.seek_retry_at) entry.seek_pending = false;
             return;
         }
         const auto duration = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetDuration"));
@@ -1044,7 +1045,22 @@ namespace
         const auto difference = std::abs(target - position);
         constexpr std::int64_t tolerance_ms = 350;
         const bool close = difference <= tolerance_ms || (loop && *duration - difference <= tolerance_ms);
-        entry.seek_pending = !close && !seek_media(player, target) && ++entry.seek_attempts < 3;
+        if (close)
+        {
+            entry.seek_pending = false;
+            return;
+        }
+        if (now < entry.seek_retry_at) return;
+        if (entry.seek_attempts >= 3)
+        {
+            entry.seek_pending = false;
+            return;
+        }
+        // A stock player may accept an asynchronous seek before its position changes.
+        // Read the position on subsequent checks, then retry once the player has had time to settle.
+        ++entry.seek_attempts;
+        entry.seek_retry_at = now + std::chrono::seconds{2};
+        (void)seek_media(player, target);
     }
 
     void maintain_media(const Power::Seat& seat)
@@ -1082,6 +1098,7 @@ namespace
             {
                 entry.seek_pending = entry.position_ms.has_value();
                 entry.seek_attempts = 0;
+                entry.seek_retry_at = {};
             }
             // A transient file or player failure must not consume the observation.
             entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
