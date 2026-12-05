@@ -12,7 +12,7 @@ namespace silverfish::native_title_forms
 {
     using Values = std::vector<std::pair<std::string, std::string>>;
 
-    struct Choice { std::string key, label, avatar; };
+    struct Choice { std::string key, label, avatar, detail; };
     struct Field { std::string key, label, value; bool password{}; };
 
     struct Page

@@ -8,6 +8,7 @@ class Choice:
     key: str
     label: str
     avatar: str = field(default="", repr=False)
+    detail: str = ""
 
 
 @dataclass(frozen=True, slots=True)

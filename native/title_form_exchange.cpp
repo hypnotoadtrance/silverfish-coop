@@ -158,13 +158,16 @@ namespace
                 page.choices.push_back({std::string{columns[1]}, std::string{columns[2]}});
                 used_keys.push_back(columns[1]);
             }
-            else if (entry.starts_with("avatar\t"))
+            else if (entry.starts_with("avatar\t") || entry.starts_with("detail\t"))
             {
                 std::array<std::string_view, 3> columns;
                 if (!fixed_columns(entry, columns)) return {};
                 const auto row = std::ranges::find(page.choices, columns[1], &forms::Choice::key);
-                if (row == page.choices.end() || !row->avatar.empty() || !line_valid(columns[2], 8500)) return {};
-                row->avatar = columns[2];
+                if (row == page.choices.end()) return {};
+                const bool avatar = columns[0] == "avatar";
+                auto& value = avatar ? row->avatar : row->detail;
+                if (!value.empty() || (!avatar && columns[2].empty()) || !line_valid(columns[2], avatar ? 8500 : 100)) return {};
+                value = columns[2];
             }
             else if (entry.starts_with("field\t"))
             {

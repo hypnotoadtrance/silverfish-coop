@@ -587,9 +587,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.platform.metadata[_HOST_NAME] = "\U0001f642" * 26
         self.platform.metadata[_BUILD_KEY] = f"{host_version}:{'2' * 64}"
         browse = await forms.open("steam-public")
-        label = browse.choices[0].label
-        self.assertTrue(label.endswith(f" · {host_version} · incompatible"))
-        self.assertLessEqual(len(label.encode("utf-8")), 120)
+        row = browse.choices[0]
+        self.assertEqual(row.label, "\U0001f642" * 26)
+        self.assertEqual(row.detail, f"Build {host_version} · Incompatible")
         with patch.object(guest_api, "join_lobby", wraps=guest_api.join_lobby) as enter:
             rejected = await forms.handle(key, {})
             enter.assert_not_called()
@@ -641,7 +641,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
                 browse = await forms.open("steam-public")
                 self.assertEqual(browse.name, "join-steam-public")
-                self.assertEqual(browse.choices[0].label, f"Fixture Host · {VERSION}")
+                self.assertEqual(browse.choices[0].label, "Fixture Host")
+                self.assertEqual(browse.choices[0].detail, f"Build {VERSION}")
                 self.assertIs(await forms.handle(f"lobby-{LOBBY + 1}", {}), browse)
                 self.assertIsNone(guest.transport.lobby)
                 # The same listing can refresh and open without requiring another click.

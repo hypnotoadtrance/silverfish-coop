@@ -573,9 +573,63 @@ namespace
             text(widget, update, STR("ButtonText"), label, false);
     }
 
+    struct WrappedText
+    {
+        std::string text;
+        std::size_t lines = 0;
+    };
+
+    WrappedText wrap_title_text(std::string_view rest, std::size_t line_bytes)
+    {
+        WrappedText result;
+        while (!rest.empty())
+        {
+            const auto remaining = rest.find('\n');
+            const auto line = rest.substr(0, remaining);
+            auto count = std::min(line.size(), line_bytes);
+            if (count < line.size())
+            {
+                if (const auto split = line.find_last_of(" -_.", count - 1);
+                    split != rest.npos && (split >= line_bytes / 2 || (split != 0 && line[split] == ' ')))
+                    count = split + (line[split] != ' ');
+                while (count > 0 && (static_cast<unsigned char>(line[count]) & 0xc0) == 0x80) --count;
+                if (!count) count = line_bytes;
+            }
+            if (result.lines++) result.text += '\n';
+            result.text += line.substr(0, count);
+            rest.remove_prefix(count);
+            if (rest.starts_with('\n') || rest.starts_with(' ')) rest.remove_prefix(1);
+        }
+        return result;
+    }
+
+    struct ButtonLabel
+    {
+        std::string text;
+        double height = row_height;
+        float font_size = 22.f;
+    };
+
+    ButtonLabel format_button_label(const surface::Choice& choice)
+    {
+        const bool avatar = !choice.avatar.empty();
+        if (choice.detail.empty() && choice.label.size() <= (avatar ? 16 : 20))
+            return {std::string{choice.label}};
+        const std::size_t line_bytes = avatar ? 21 : 26;
+        auto label = wrap_title_text(choice.label, line_bytes);
+        if (!choice.detail.empty())
+        {
+            const auto detail = wrap_title_text(choice.detail, line_bytes);
+            label.text += '\n';
+            label.text += detail.text;
+            label.lines += detail.lines;
+        }
+        return {std::move(label.text), std::max(row_height, 19.0 * label.lines + 18.0), 15.f};
+    }
+
     std::optional<Button> mount_button(U::UObject* controller, U::UObject* panel, const Reference* reference,
         const surface::Choice& choice, const std::optional<double>& y, std::string_view& failure, double inset = 0.0,
-        std::optional<float> font_size = {})
+        std::optional<float> font_size = {}, const ButtonLabel* formatted = nullptr)
     {
         auto* widget = create_widget(controller, find<U::UClass>(button_class), failure);
         if (!widget) return {};
@@ -587,7 +641,7 @@ namespace
             failure = "button_parts";
             return {};
         }
-        if (!button_text(widget, choice.label))
+        if (!button_text(widget, formatted ? std::string_view{formatted->text} : choice.label))
         {
             failure = "button_update_text";
             return {};
@@ -599,7 +653,8 @@ namespace
             if (parent(widget) == panel) no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
             return {};
         };
-        if (!slot || (y && !place(slot, {padding + inset, *y}, {content_width - inset, row_height}, 1)))
+        const auto height = formatted ? formatted->height : row_height;
+        if (!slot || (y && !place(slot, {padding + inset, *y}, {content_width - inset, height}, 1)))
             return reject("button_slot");
         if (reference && !copy_style(inner, reference->inner, STR("WidgetStyle"), STR("/Script/UMG.Button:SetStyle"), STR("InStyle"),
                 STR("/Script/SlateCore.ButtonStyle"))) return reject("button_style");
@@ -607,11 +662,13 @@ namespace
                 STR("InBackgroundColor"), linear_color) ||
             !copy_style(inner, reference->inner, STR("ColorAndOpacity"), STR("/Script/UMG.Button:SetColorAndOpacity"),
                 STR("InColorAndOpacity"), linear_color))) return reject("button_colors");
-        if (!font_size && y) font_size = 22.f;
+        if (!font_size && y) font_size = formatted ? formatted->font_size : 22.f;
         if (reference && (!copy_style(label, reference->label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"), STR("InFontInfo"), font_struct,
                 font_size) ||
             !copy_style(label, reference->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
                 STR("InColorAndOpacity"), slate_color))) return reject("button_label_style");
+        if (formatted && formatted->font_size < 22.f)
+            (void)scalar_set<U::FEnumProperty>(widget, STR("/Script/UMG.Widget:SetClipping"), STR("InClipping"), std::uint8_t{1});
         if (!show(widget, Visibility::visible)) return reject("button_visibility");
         return Button{std::string{choice.key}, widget, inner, panel};
     }
@@ -985,11 +1042,17 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     if (page.choices.empty() || page.choices.size() > max_rows || page.fields.size() > max_rows - page.choices.size() ||
         page.heading.empty() ||
         !valid_text(page.heading, 160, true) || !valid_text(page.note, 300, true)) return reject("render_page");
+    std::vector<ButtonLabel> labels;
+    labels.reserve(page.choices.size());
+    double choices_height = 0;
     for (std::size_t i = 0; i < page.choices.size(); ++i)
     {
         const auto& choice = page.choices[i];
         if (choice.key.empty() || choice.label.empty() || !valid_text(choice.key, 96) || !valid_text(choice.label, 120) ||
+            !valid_text(choice.detail, 100) ||
             std::ranges::find(page.choices.first(i), choice.key, &Choice::key) != page.choices.begin() + i) return reject("render_choice");
+        labels.push_back(format_button_label(choice));
+        choices_height += labels.back().height + row_gap;
     }
     for (std::size_t i = 0; i < page.fields.size(); ++i)
     {
@@ -1015,8 +1078,14 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     auto next = std::make_unique<State>();
     next->seat = {input.world, input.controller, seen->viewport, seen->menu, stock_root};
     next->press = callback;
-    const double first = page.note.empty() ? 96 : 152;
-    next->height = first + page.fields.size() * field_row_height + page.choices.size() * (row_height + row_gap) + padding;
+    const auto heading = wrap_title_text(page.heading, 15);
+    // At the stock font's line height, a reserved row per wrapped line keeps
+    // confirmation notes clear of the first button even when the rail scales.
+    const auto note = wrap_title_text(page.note, 27);
+    const double heading_height = 14 + 35 * heading.lines;
+    const double note_height = note.lines ? 10 + 23 * note.lines : 0;
+    const double first = heading_height + note_height + 8;
+    next->height = first + page.fields.size() * field_row_height + choices_height + padding;
     auto* view = create_widget(input.controller, view_class, failure);
     if (!view) return false;
     auto* tree = object(view, STR("WidgetTree"));
@@ -1042,9 +1111,11 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
     next->rail = attach(canvas, rail);
     if (!next->rail.Get() || !place(attach(canvas, divider), {padding, next->height - 7}, {content_width, 2}, 0))
         return fail("render_border_slot");
-    if (const auto reason = label(tree, canvas, reference->label, page.heading, 34, 0, 92); !reason.empty()) return fail(reason);
-    if (!page.note.empty())
-        if (const auto reason = label(tree, canvas, reference->label, page.note, 17, 91, 60); !reason.empty()) return fail(reason);
+    if (const auto reason = label(tree, canvas, reference->label, heading.text, 27, 0, heading_height); !reason.empty())
+        return fail(reason);
+    if (note.lines)
+        if (const auto reason = label(tree, canvas, reference->label, note.text, 15, heading_height, note_height); !reason.empty())
+            return fail(reason);
 
     double y = first;
     next->fields.reserve(page.fields.size());
@@ -1056,15 +1127,16 @@ bool surface::Surface::render(const title::Input& input, const Page& page)
         y += field_row_height;
     }
     next->buttons.reserve(page.choices.size());
-    for (const auto& choice : page.choices)
+    for (std::size_t i = 0; i < page.choices.size(); ++i)
     {
+        const auto& choice = page.choices[i];
         const auto avatar = mount_avatar(input.world, tree, canvas, choice.avatar, y);
         auto button = mount_button(input.controller, canvas, &*reference, choice, y, failure,
-                                   avatar.image.Get() ? avatar_column : 0.0);
+                                   avatar.image.Get() ? avatar_column : 0.0, {}, &labels[i]);
         if (!button) return fail(failure);
         button->avatar = avatar;
         next->buttons.push_back(std::move(*button));
-        y += row_height + row_gap;
+        y += labels[i].height + row_gap;
     }
     if (!next->matches(input)) return fail("render_seat_changed");
     if (const auto reason = next->update_layout(input.controller); !reason.empty()) return fail(reason);

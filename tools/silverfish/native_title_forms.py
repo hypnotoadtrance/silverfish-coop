@@ -86,6 +86,7 @@ def _encode(page):
         raise ValueError("A title form contains invalid control keys")
     rows = [("page", page.name, _line(page.heading, 160), _line(page.note, 300), page.focus)]
     rows.extend(("choice", item.key, _line(item.label, 120)) for item in page.choices)
+    rows.extend(("detail", item.key, _line(item.detail, 100)) for item in page.choices if item.detail)
     rows.extend(("avatar", item.key, image) for item in page.choices
                 if isinstance(image := item.avatar, str) and len(_AVATAR_PREFIX) < len(image) <= 8500
                 and len(image) % 2 == 0 and image.startswith(_AVATAR_PREFIX) and _AVATAR_HEX.fullmatch(image))

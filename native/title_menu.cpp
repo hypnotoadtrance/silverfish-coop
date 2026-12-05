@@ -229,7 +229,7 @@ namespace
         std::vector<surface::Field> fields;
         choices.reserve(model.choices.size());
         fields.reserve(model.fields.size());
-        for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label, choice.avatar});
+        for (const auto& choice : model.choices) choices.push_back({choice.key, choice.label, choice.avatar, choice.detail});
         for (const auto& field : model.fields) fields.push_back({field.key, field.label, field.value, field.password});
         rendering = true;
         const bool mounted = view.render(input, {model.heading, model.note, choices, model.focus, fields});

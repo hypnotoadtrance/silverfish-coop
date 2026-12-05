@@ -179,8 +179,8 @@ class HostForms:
         first = self._campaign_page * _PAGE_SIZE
         self._campaign_choices = {f"{prefix}{entry.campaign_id}-{index}": entry
                                   for index, entry in enumerate(visible, first)}
-        choices = [Choice(key, _clip(_campaign_label(entry), 32) +
-                          (" · Deleted" if entry.deleted else f" · {_clip(entry.saved_at, 19)}"))
+        choices = [Choice(key, _clip(_campaign_label(entry), 32),
+                          detail="Deleted" if entry.deleted else _clip(entry.saved_at, 19))
                    for key, entry in self._campaign_choices.items()]
         if self._catalogue_error:
             choices.append(Choice("retry", "Retry"))
@@ -200,8 +200,8 @@ class HostForms:
     async def _character_list(self, note=""):
         self._character_page, visible, navigation = self._window(self._characters, self._character_page)
         avatars = await character_profile_images(self._profile_avatars, (character.account for character in visible))
-        choices = [Choice("character-" + character.id, f"{_clip(character.name, 56)} · {_clip(character.creator, 56)}",
-                          avatars.get(character.account, ""))
+        choices = [Choice("character-" + character.id, _clip(character.name, 56),
+                          avatars.get(character.account, ""), detail=f"Created by {_clip(character.creator, 56)}")
                    for character in visible]
         if not self._characters:
             note = (note + " " if note else "") + "No guest characters in this save."

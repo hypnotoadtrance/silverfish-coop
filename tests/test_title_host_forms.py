@@ -88,7 +88,7 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(image_cancelled.is_set())
         self.assertEqual(roster.name, "host-characters")
         character = next(choice for choice in roster.choices if choice.key.startswith("character-"))
-        self.assertEqual((character.label, character.avatar), ("Scout · Steam Friend", ""))
+        self.assertEqual((character.label, character.detail, character.avatar), ("Scout", "Created by Steam Friend", ""))
         selected = await forms.handle(character.key, {})
         self.assertEqual(selected.note, "Created by Steam Friend")
 

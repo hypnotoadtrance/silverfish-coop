@@ -158,10 +158,10 @@ class JoinForms:
         return self._show("join-steam-retry", "Join via Steam", (Choice("connect", "Try again"), _BACK),
                           note=note, focus="connect")
 
-    def _paged(self, items, key, label, *, avatar=""):
+    def _paged(self, items, key, label, *, avatar="", detail=lambda _: ""):
         page, offset = self._index, self._index * _PAGE_SIZE
         choices = [
-            Choice(key(item), _bounded_text(label(item), _CHOICE_LABEL_BYTES), avatar)
+            Choice(key(item), _bounded_text(label(item), _CHOICE_LABEL_BYTES), avatar, detail(item))
             for item in items[offset:offset + _PAGE_SIZE]
         ]
         if page:
@@ -220,12 +220,12 @@ class JoinForms:
         return self._catalogue_page()
 
     def _lobby_page(self, note="", *, focus=""):
-        def label(row):
-            version = row.version or "version unknown"
-            suffix = f" · {version}" if row.compatible else f" · {version} · incompatible"
-            return _bounded_text(row.host_name, _CHOICE_LABEL_BYTES - len(suffix.encode("utf-8"))) + suffix
+        def build_label(row):
+            version = f"Build {row.version}" if row.version else "Build unknown"
+            return version if row.compatible else f"{version} · Incompatible"
 
-        choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", label)
+        choices = self._paged(self._lobbies, lambda row: f"lobby-{row.lobby}", lambda row: row.host_name,
+                              detail=build_label)
         return self._show("join-steam-public", "Public Steam Lobbies",
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
                           focus=focus or (choices[0].key if choices else "refresh"))

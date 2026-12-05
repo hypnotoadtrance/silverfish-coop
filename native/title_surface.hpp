@@ -17,6 +17,7 @@ namespace silverfish::native_title_surface
     {
         std::string_view key, label;
         std::string_view avatar{};
+        std::string_view detail{};
     };
 
     struct Field
