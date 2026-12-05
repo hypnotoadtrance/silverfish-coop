@@ -1,5 +1,5 @@
     constexpr std::size_t hud_party_limit = 5;
-    constexpr double hud_width = 274, hud_row = 44, hud_gap = 5;
+    constexpr double hud_left = 24, hud_top = 60, hud_width = 274, hud_row = 44, hud_gap = 5;
     constexpr std::string_view hud_triangle =
         "89504e470d0a1a0a0000000d4948445200000020000000200806000000737a7af40000005b4944415478daedd7b10d"
         "00200c03c15f8cfd4b460a33201c88510ad77f55a41073f07234a001550191341f0037e2e50164c72d0064c66d0064c"
@@ -144,10 +144,9 @@
 
     bool position_party_card(const PartyHudWidgets& row, std::size_t index, double scale)
     {
-        constexpr double left = 24, top = 60;
-        const double y = top + index * ((hud_row + hud_gap) * scale);
+        const double y = hud_top + index * ((hud_row + hud_gap) * scale);
         const auto position = [&](U::UObject* part, double x, double offset, double width, double height, int depth) {
-            return place(object(part, STR("Slot")), {left + x * scale, y + offset * scale},
+            return place(object(part, STR("Slot")), {hud_left + x * scale, y + offset * scale},
                 {width * scale, height * scale}, depth);
         };
         const double inset = row.portrait_ready ? 49 : 12;

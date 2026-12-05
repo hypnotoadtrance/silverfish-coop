@@ -174,6 +174,12 @@ After an unexpected return to title, open the role's `run/status.json` inside th
 
 Use the guest's `stop` action to close that guest instance. Use the host's `checkpoint` and `stop` actions for a saved shutdown.
 
+## Party HUD
+
+The party HUD shows the other connected characters in the top-left corner. Each row shows the character name, a face preview, and current health. A yellow triangle and name appear over visible teammates more than five metres away.
+
+Open **Multiplayer Options** from the Pause menu to change the HUD size or toggle the HUD, party list, portraits, names, health bars, and world markers. These settings apply to your own screen for the current game run.
+
 ## Leave through the stock Pause menu
 
 In a connected co-op guest session, use **Quit to Menu** and confirm. The host saves that character before the guest returns to a fresh co-op title. The host keeps playing. If the connection drops while the Pause menu is still available, **Quit to Menu** ends the local session and returns to title. Rejoining then uses the state available on the host.

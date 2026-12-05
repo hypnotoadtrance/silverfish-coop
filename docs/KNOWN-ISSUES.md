@@ -4,7 +4,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 ## Current priorities
 
-1. The party HUD and **Multiplayer Options** passed an isolated two-player test with portraits, health bars, and the five-metre marker threshold. Verify a larger party, changes in health and membership, wider viewports, and dark portrait lighting. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
+1. The party HUD and **Multiplayer Options** passed an isolated two-player test with portraits, health bars, and the five-metre marker threshold. Four isolated seats also showed three teammate cards and portraits each in Depot. Verify live health and membership changes, wider viewports, and dark portrait lighting. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
 2. Review the co-op menus and interaction feedback against the stock game, including the title, Host, Join, Manage Saves, pause menu, trade, travel, revive, and party wipe.
 3. Measure networking behavior and optimize where the measurements justify it.
 4. Measure host and guest frame pacing and optimize where the measurements justify it.

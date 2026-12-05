@@ -1279,14 +1279,37 @@ U::UObject* surface::show_stock_notice(U::UObject* controller, std::string_view 
     std::string_view failure;
     auto* view = create_widget(controller, load_wrapper(failure), failure);
     if (!view) return nullptr;
-    auto* label = object(view, STR("TextBlock_Notes"));
-    if (!exact(label, text_class) ||
-        !text(label, native_function(label, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), message, true) ||
-        !scalar_set<U::FBoolProperty>(label, STR("/Script/UMG.TextBlock:SetAutoWrapText"), STR("InAutoTextWrap"), true) ||
+    auto* notes = object(view, STR("TextBlock_Notes"));
+    auto* canvas = root(view);
+    auto* tree = object(view, STR("WidgetTree"));
+    auto* plate = construct_child(tree, border_class);
+    if (!exact(canvas, canvas_class) || !exact(notes, text_class) || !plate) return nullptr;
+
+    constexpr Vec size{384, 130};
+    Vec position{hud_left, 138};
+    const auto metrics = viewport_size(controller);
+    if (metrics.size)
+    {
+        const auto extent = *metrics.size;
+        const double margin = std::min({24., extent.x / 12, extent.y / 12});
+        const double scale = std::min({1., (extent.x - 2 * margin) / size.x,
+            (extent.y - 2 * margin) / size.y});
+        position = {margin, extent.y - size.y * scale - margin};
+        if (!plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderTransformPivot"), STR("Pivot"), vector_struct, Vec{}) ||
+            !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderScale"), STR("Scale"), vector_struct, Vec{scale, scale}))
+            return nullptr;
+    }
+    if (!show(notes, Visibility::collapsed) ||
+        !cover(plate, {.010f, .007f, .004f, .90f}) ||
+        !place(attach(canvas, plate), {}, size, 0) ||
+        !label(tree, canvas, notes, message, 18.f, 12, size.y - 24).empty() ||
         !show(view, Visibility::hit_test_invisible) ||
-        !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"), vector_struct, Vec{560, 172}) ||
-        !position_in_viewport(view, Vec{42, 138}) ||
-        !scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{31}))
+        !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"), vector_struct, size) ||
+        !position_in_viewport(view, position))
+        return nullptr;
+    (void)plain_struct_set(view, STR("/Script/UMG.UserWidget:SetColorAndOpacity"), STR("InColorAndOpacity"),
+        linear_color, Color{.83f, .52f, .18f, 1.f});
+    if (!scalar_set<U::FIntProperty>(view, STR("/Script/UMG.UserWidget:AddToViewport"), STR("ZOrder"), std::int32_t{31}))
         return nullptr;
     if (widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) == true) return view;
     remove_stock_notice(view);
