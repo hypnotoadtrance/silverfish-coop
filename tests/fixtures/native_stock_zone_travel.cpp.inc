@@ -1053,12 +1053,20 @@ namespace
         return quick_slot_fixture_enabled() && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF");
     }
 
+    bool stock_board_fixture_enabled();
+
+    bool stock_reserve_fixture_enabled()
+    {
+        // The board turn-in consumes a specific ammo stack from the guest's backpack.
+        return stock_board_fixture_enabled() || stock_reload_fixture_enabled();
+    }
+
     bool stock_inventory_read_fixture_enabled()
     {
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
         if (stock_dock_combat_fixture_enabled()) return true;
 #endif
-        return stock_reload_fixture_enabled();
+        return stock_reserve_fixture_enabled();
     }
 
     U::UClass* load_fixture_item_class(const U::TCHAR* path, const U::TCHAR* asset_path)
@@ -2511,7 +2519,6 @@ namespace
 #endif
 
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
-    bool stock_board_fixture_enabled();
     std::string stock_board_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
     bool stock_board_turnin_fixture_enabled();
     std::string stock_board_turnin_fixture_run(const Seat&, const ZoneFixtureRequest&, Role);
@@ -3153,7 +3160,8 @@ namespace
                 else if (request->action == 132 && lease->role == Role::client && stock_reload_fixture_enabled())
                     result = select_stock_reload_ammo(native_scene->seat, *request);
                 else if ((request->action >= 15 && request->action <= 17 && quick_slot_fixture_enabled()) ||
-                         ((request->action == 22 || request->action == 131) && stock_reload_fixture_enabled()) ||
+                         (request->action == 22 && stock_reserve_fixture_enabled()) ||
+                         (request->action == 131 && stock_reload_fixture_enabled()) ||
                          (request->action == 133 && lease->role == Role::client && stock_inventory_read_fixture_enabled()) ||
                          ((request->action == 23 || request->action == 30 || request->action == 32 ||
                             request->action == seed_bandage || request->action == read_regen || package_seed_action(request->action) ||
@@ -3221,7 +3229,8 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmit
 #endif
 #if defined(SILVERFISH_PRIVATE_STOCK_CRATE) || defined(SILVERFISH_PRIVATE_STOCK_DOOR)
     action_enabled |= action >= 15 && action <= 17 && quick_slot_fixture_enabled();
-    action_enabled |= (action == 22 || (action >= 131 && action <= 132)) && stock_reload_fixture_enabled();
+    action_enabled |= action == 22 && stock_reserve_fixture_enabled();
+    action_enabled |= (action >= 131 && action <= 132) && stock_reload_fixture_enabled();
     action_enabled |= action == 133 && stock_inventory_read_fixture_enabled();
     action_enabled |= action >= 170 && action <= 173 && stock_stash_fixture_enabled();
     action_enabled |= action == 174 && stock_personal_use_fixture_enabled();

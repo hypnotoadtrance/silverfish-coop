@@ -4654,11 +4654,12 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
     assert checkpoint_unchanged(), "The mounted quest chain changed the disk checkpoint"
     runtime.write_json(shared / "b-mounted-board-cleaned.json", identity)
     assert await fixture.action(72, "mounted-runtime-board-enable") == b"stock-mounted-board-enabled"
-    objective = uuid.uuid4().hex.upper()
-    assert await seed_guest_stack(objective) == b"stock_reload_reserve_seeded"
-    balances = await stock_balances()
-    runtime.write_json(shared / "b-runtime-board-enabled.json", {**identity, "objective_guid": objective})
     try:
+        objective = uuid.uuid4().hex.upper()
+        seeded = await seed_guest_stack(objective)
+        assert seeded == b"stock_reload_reserve_seeded", seeded
+        balances = await stock_balances()
+        runtime.write_json(shared / "b-runtime-board-enabled.json", {**identity, "objective_guid": objective})
         await message(shared / "a-runtime-journal-verified.json", match, timeout=32)
         assert await fixture.action(72, "mounted-runtime-finish") == b"stock-runtime-journal-ready"
         turned_in = await message(shared / "a-runtime-turnin-proof.json", match, timeout=50)
