@@ -405,6 +405,36 @@ namespace
         return "stock-mounted-board-enabled";
     }
 
+    bool mount_shadow_mission_tables(U::UDataTable* stock, U::UScriptStruct* schema)
+    {
+        const U::FName id{STR("Photo_DB_Turrets"), U::FNAME_Find};
+        const auto* row = stock->FindRowUnchecked(id);
+        auto* step = field<U::FIntProperty>(schema, STR("Current_Step_40_D0772E7742BFEF4B5AFE66AECB42B01A"));
+        auto* followups = field<U::FArrayProperty>(schema, STR("Add_Quests_OnComplete_66_06ACA8C44193595C2DFAD8A85B7FC8B9"));
+        auto* name = followups ? U::CastField<U::FNameProperty>(followups->GetInner()) : nullptr;
+        if (id.IsNone() || !row || !step || !name) return false;
+        const std::array definitions{
+            std::pair{STR("SFCoopShadowMissionFixture"), mounted_child_name},
+            std::pair{STR("SFCoopDecoyMissionFixture"), mounted_companion_name},
+        };
+        for (const auto& [table_name, followup] : definitions)
+        {
+            auto* table = U::UObjectGlobals::NewObject<U::UDataTable>(stock->GetOuterPrivate(), stock->GetClassPrivate(),
+                U::FName{table_name, U::FNAME_Add}, U::RF_MarkAsRootSet);
+            if (!table) return false;
+            table->GetRowStruct() = schema;
+            table->AddRow(id, row, schema);
+            auto* definition = table->FindRowUnchecked(id);
+            if (!definition) return false;
+            // Both tables match the base quest preview. Only the follow-up differs.
+            step->SetPropertyValueInContainer(definition, 1);
+            U::FScriptArrayHelper children(followups, followups->ContainerPtrToValuePtr<void>(definition));
+            children.EmptyValues();
+            name->SetPropertyValue(children.GetRawPtr(children.AddValues(1)), U::FName{followup, U::FNAME_Find});
+        }
+        return true;
+    }
+
     std::string stock_mounted_journal_fixture(U::UObject* save, std::string_view action, Role role)
     {
         constexpr auto stock_path = STR("/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT");
@@ -415,6 +445,7 @@ namespace
             std::pair{"mounted-retire-dialogue-stock", stock_dialogue_start_name},
             std::pair{"mounted-retire-dialogue-stock-id", STR("Sab_Fuel_01")},
             std::pair{"mounted-retire-document-stock-id", STR("Photo_DB_Turrets")},
+            std::pair{"mounted-complete-document-stock-id", STR("Photo_DB_Turrets")},
             std::pair{"mounted-retire-stock-id-child", runtime_quest_name},
             std::pair{"mounted-view-stock-id-child", runtime_quest_name},
         };
@@ -569,6 +600,7 @@ namespace
                 objective_type->SetObjectPropertyValue(required.GetRawPtr(required.AddValues(1)), ammunition);
                 consume->SetPropertyValueInContainer(mounted, true);
             }
+            if (!mount_shadow_mission_tables(stock, schema)) return "stock_shadow_mission_tables_unavailable";
             if (ensure_table || role == Role::client) return "stock-mounted-journal-mounted";
             auto* entry = active.add(name, row);
             if (!entry) return "stock_mounted_journal_active_unavailable";
@@ -577,6 +609,11 @@ namespace
             return std::format("stock-mounted-journal-seeded\t{}\t{}", 1, final->GetPropertyValueInContainer(entry));
         }
         auto* entry = active.row(name);
+        if (role == Role::host && action == "mounted-complete-document-stock-id" && entry)
+        {
+            step->SetPropertyValueInContainer(entry, -10);
+            return "stock-mounted-document-completed";
+        }
         if (role == Role::host && action.starts_with("mounted-retire") &&
             (action == "mounted-retire" || child || companion || extra != names.end()))
             return active.remove(name, row) ? "stock-mounted-journal-absent" : "stock_mounted_journal_removal_unverified";

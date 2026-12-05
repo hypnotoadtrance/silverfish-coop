@@ -224,6 +224,15 @@ namespace
             });
         }
 
+        bool same_definition(const void* first, const void* second) const
+        {
+            if (!first || !second || !step) return false;
+            // The journal can advance while retaining its original definition.
+            for (auto* property : U::TFieldRange<U::FProperty>(type, U::EFieldIterationFlags::None))
+                if (property != step && !property->Identical_InContainer(first, second)) return false;
+            return true;
+        }
+
         void write_display(void* destination, const void* source, int current, int objective_step,
             const U::FName& tracker) const
         {
@@ -318,7 +327,8 @@ namespace
         for (const auto& source : tables)
         {
             const auto* row = source.table->FindRowUnchecked(key);
-            if (!row || !quests.same_display(row, active) || (offer_type && !offer_type->Identical(row, active))) continue;
+            if (!row || !quests.valid_details(row) ||
+                !(offer_type ? offer_type->Identical(row, active) : quests.same_definition(row, active))) continue;
             if (!result.empty()) return {};
             result = source.path;
         }
@@ -481,15 +491,16 @@ namespace
             auto step = quests.step->GetPropertyValueInContainer(data);
             const auto* stock = table->FindRowUnchecked(key);
             if (!display_bound.has_value()) display_bound = quests.bind_display();
-            const bool needs_template = !stock || (*display_bound && (!quests.same_display(stock, data) ||
-                (step == nullified_quest_step && quests.final->GetPropertyValueInContainer(stock) != final)));
-            if (needs_template)
+            if (*display_bound && !quests.same_definition(stock, data))
             {
-                if (!mounted)
-                    mounted = *display_bound ? mounted_quest_tables(quests, table) : std::vector<LoadedQuestTable>{};
+                if (!mounted) mounted = mounted_quest_tables(quests, table);
                 source = mounted_source(quests, *mounted, key, data);
-                if (source.empty()) append_display(source, data);
-                else mounted_rows.emplace_back(result.size(), data);
+            }
+            if (!source.empty()) mounted_rows.emplace_back(result.size(), data);
+            else if (!stock || (*display_bound && (!quests.same_display(stock, data) ||
+                     (step == nullified_quest_step && quests.final->GetPropertyValueInContainer(stock) != final))))
+            {
+                append_display(source, data);
                 if (source.empty()) continue;
             }
             std::string tracker;
@@ -843,20 +854,10 @@ void journal::resolve_followup_tables(U::FStructProperty* quest_type, std::strin
     if (!quest_type || children.empty()) return;
     QuestMap quests;
     quests.type = quest_type->GetStruct().Get();
+    if (!quests.bind_steps()) return;
     auto* stock = stock_table(quests);
     const auto parent_key = known_name(parent);
-    PropertyValue comparison{nullptr, {quest_type}};
-    if (parent_key && active_parent && quests.bind_steps())
-    {
-        comparison.reset(quest_type->AllocateAndInitializeValue());
-        if (comparison) quest_type->CopyCompleteValue(comparison.get(), active_parent);
-    }
-    const auto same_parent = [&](const void* row) {
-        if (!row || !comparison) return false;
-        // Completion advances the journal step without changing the authored quest definition.
-        quests.step->SetPropertyValueInContainer(comparison.get(), quests.step->GetPropertyValueInContainer(row));
-        return quest_type->Identical(comparison.get(), row);
-    };
+    const auto same_parent = [&](const void* row) { return quests.same_definition(row, active_parent); };
     const bool stock_parent = stock && parent_key && same_parent(stock->FindRowUnchecked(*parent_key));
     const bool needs_mounted = !stock_parent || std::ranges::any_of(children, [&](const auto& child) {
         const auto name = known_name(child.id);

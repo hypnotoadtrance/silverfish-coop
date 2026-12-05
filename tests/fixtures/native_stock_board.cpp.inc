@@ -512,7 +512,9 @@ namespace
             !variance || variance->GetOffset_Internal() != 8 || !variance->HasAnyPropertyFlags(U::CPF_Parm))
             return "mission_document_fixture_schema_unavailable";
         auto* value = property->ContainerPtrToValuePtr<void>(document);
-        auto* table = mounted ? find<U::UObject>(STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"))
+        auto* table = mounted ? find<U::UObject>(action == "mission-document-stock-id"
+            ? STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopShadowMissionFixture")
+            : STR("/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"))
             : table_field->GetObjectPropertyValue(table_field->ContainerPtrToValuePtr<void>(value));
         if (!exact(table, STR("/Script/Engine.DataTable")) ||
             !silverfish::native_stock_quest_journal::loaded_template(find<U::UScriptStruct>(stock_board_quest_schema), id,

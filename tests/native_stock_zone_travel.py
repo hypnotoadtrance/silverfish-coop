@@ -3560,10 +3560,11 @@ def dialogue_reputation(status):
     values = dict(entry.split(":", 1) for entry in status[0].split(",") if entry != "-")
     return int(values.get(DIALOGUE_REPUTATION, 0))
 MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMountedQuestFixture"
+SHADOW_MISSION_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopShadowMissionFixture"
 MISSION_DOCUMENTS = {
     "mission-document": ("QPO_Data_01", "/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"),
     "mission-document-mounted": ("SFCoop_MountedMissionDocument", MOUNTED_JOURNAL_TABLE),
-    "mission-document-stock-id": ("Photo_DB_Turrets", MOUNTED_JOURNAL_TABLE),
+    "mission-document-stock-id": ("Photo_DB_Turrets", SHADOW_MISSION_TABLE),
 }
 JOURNAL_DELTA_ROWS = tuple(f"SFCoop_JournalDelta_{index}" for index in range(8))
 RUNTIME_JOURNAL_QUEST = "Clt_Brandy"
@@ -4976,6 +4977,10 @@ async def prove_guest_mission_documents(shared, fixture, client, identity):
         assert replay[native_stock_quest_journal.DIALOGUE_RESULT]["status"] == "already-applied", replay
     assert not reports, reports
     runtime.write_json(shared / "a-stock-mission-documents.json", {**identity, "verified": True, "replayed": True})
+    completed = await message(shared / "b-stock-shadow-mission-completed.json", match, timeout=12)
+    quest, _ = MISSION_DOCUMENTS["mission-document-stock-id"]
+    await verify_guest_quest_row(client, quest, completed["row"])
+    runtime.write_json(shared / "a-stock-shadow-mission-completed.json", {**identity, "row": completed["row"]})
 
 
 async def prove_guest_journal_delta(shared, client, identity):
@@ -5256,11 +5261,25 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
         return rows
 
     documents = await wait_for(mission_rows, "stock and mounted document assignments in the host journal", timeout=18)
-    for quest, source in MISSION_DOCUMENTS.values():
-        if source == MOUNTED_JOURNAL_TABLE:
+    for action, (quest, source) in MISSION_DOCUMENTS.items():
+        if action != "mission-document":
             assert documents[quest].endswith("|" + source), documents
     runtime.write_json(shared / "b-stock-mission-documents.json", {**identity, "rows": documents})
     await message(shared / "a-stock-mission-documents.json", match, timeout=18)
+    quest, table = MISSION_DOCUMENTS["mission-document-stock-id"]
+    _, _, final, _ = documents[quest].split("|")
+    assert await fixture.action(72, "mounted-complete-document-stock-id") == b"stock-mounted-document-completed"
+
+    def completed_document():
+        frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
+        return (frame and frame["rows"].get(quest) == [-10, int(final)]
+                and frame.get("templates", {}).get(quest) == table)
+
+    await wait_for(completed_document, "the mounted table after the stock document's quest completes", timeout=12)
+    completed = f"{quest}|-10|{final}|{table}"
+    runtime.write_json(shared / "b-stock-shadow-mission-completed.json", {**identity, "row": completed})
+    result = await message(shared / "a-stock-shadow-mission-completed.json", match, timeout=12)
+    assert result["row"] == completed
     await prove_host_journal_delta(shared, fixture, host, identity)
     assert baseline == checkpoint(engine)["revision"]
     quests = {quest: [1, 2] for quest in (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_FOLLOWUP, FUEL_TANK_QUEST)}
