@@ -111,8 +111,13 @@
             row.health_fill = border({.85f, .56f, .18f, 1.f});
             row.name = label(17.f);
             row.pointer_name = label(15.f);
-            if (auto* justification = field<U::FByteProperty>(row.pointer_name.Get(), STR("Justification")))
-                justification->SetPropertyValueInContainer(row.pointer_name.Get(), 1);
+            auto* marker_label = row.pointer_name.Get();
+            if (auto* justification = field<U::FByteProperty>(marker_label, STR("Justification")))
+                justification->SetPropertyValueInContainer(marker_label, 1);
+            (void)plain_struct_set(marker_label, STR("/Script/UMG.TextBlock:SetShadowColorAndOpacity"),
+                STR("InShadowColorAndOpacity"), linear_color, Color{.013f, .008f, .003f, 1.f});
+            (void)plain_struct_set(marker_label, STR("/Script/UMG.TextBlock:SetShadowOffset"),
+                STR("InShadowOffset"), vector_struct, Vec{1.5, 1.5});
             auto* pointer = construct_child(tree, image_class);
             if (!set_image_texture(pointer, triangle) || !attach(canvas, pointer)) return false;
             row.pointer = pointer;
@@ -159,12 +164,15 @@
             position(row.health_fill.Get(), inset, 32, fill, 5, 2);
     }
 
-    bool position_party_pointer(const PartyHudWidgets& row, Vec point, double scale)
+    bool position_party_pointer(const PartyHudWidgets& row, Vec point, Vec viewport, double scale)
     {
+        constexpr double margin = 8.;
+        const double width = std::min(248. * scale, viewport.x - 2 * margin);
+        const double label_x = std::clamp(point.x - width / 2, margin, viewport.x - width - margin);
         return place(object(row.pointer.Get(), STR("Slot")), {point.x - 10 * scale, point.y - 20 * scale},
                    {20 * scale, 20 * scale}, 3) &&
-            place(object(row.pointer_name.Get(), STR("Slot")), {point.x - 95 * scale, point.y - 41 * scale},
-                  {190 * scale, 25 * scale}, 3);
+            place(object(row.pointer_name.Get(), STR("Slot")), {label_x, point.y - 41 * scale},
+                  {width, 25 * scale}, 3);
     }
 
     bool update_party_row(PartyHudWidgets& row, const surface::PartyRow& player, std::size_t index,
@@ -235,12 +243,12 @@
             !position_party_card(row, index, scale)) return false;
 
         auto point = settings.markers && player.marker ? hud_marker_position(controller, *player.marker) : std::nullopt;
-        if (point && (point->x < 16 || point->y < 45 || point->x > viewport.x - 16 || point->y > viewport.y - 8))
+        if (point && (point->x < 16 || point->y < 41 * scale + 8 || point->x > viewport.x - 16 || point->y > viewport.y - 8))
             point.reset();
         if (point && (!row.marker || layout_changed || std::abs(row.marker->x - point->x) > .75 ||
                 std::abs(row.marker->y - point->y) > .75))
         {
-            if (!position_party_pointer(row, *point, scale)) return false;
+            if (!position_party_pointer(row, *point, viewport, scale)) return false;
             row.marker = point;
         }
         else if (!point) row.marker.reset();
