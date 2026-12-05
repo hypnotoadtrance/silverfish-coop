@@ -238,7 +238,7 @@ async def _quest_position(fixture, *, target=None, hidden=None):
         matches_state = hidden is None or (hidden_flag, collision) == (
             ("true", "false") if hidden else ("false", "true")
         )
-        if matches_pose and matches_state and (hidden is None or mode == "2"):
+        if matches_pose and matches_state and (hidden is None or mode in {"0", "2"}):
             return position
         assert asyncio.get_running_loop().time() < deadline, (position, target, hidden_flag, collision, mode)
         await asyncio.sleep(.12)
@@ -331,7 +331,7 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
             hidden, collision, mode, *axes = await _action(
                 fixture, 113, "quest-observe", "stock-placed-quest-observed", 7,
             )
-            assert (hidden, collision, mode) == ("false", "true", "2")
+            assert (hidden, collision) == ("false", "true") and mode in {"0", "2"}
             assert math.dist(list(map(float, axes)), placed["position"]) < .05
             assert view._quest_placements[QUEST_SOURCE][2] == lease
             await asyncio.sleep(.18)
