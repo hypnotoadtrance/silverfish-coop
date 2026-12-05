@@ -856,6 +856,33 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 socket.close.assert_called_once()
                 self.assertEqual(api.closed_channels, [GUEST])
 
+    def test_stale_local_departure_does_not_close_a_recovered_lobby(self):
+        for reentered in (False, True):
+            with self.subTest(reentered=reentered):
+                platform = Platform()
+                api = platform.client(HOST)
+                tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+                self.addCleanup(tunnel.close)
+                tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, ("127.0.0.1", 9123), HOST
+                platform.members.update((HOST, GUEST))
+                left = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
+                with patch.object(relay, "time") as clock:
+                    clock.monotonic.return_value = 10.0
+                    tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, left, 0)
+                    if reentered:
+                        entered = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 1)
+                        tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, entered, 0)
+                    else:
+                        clock.monotonic.return_value += relay._RELAY_ABSENCE_GRACE
+                    platform.members.remove(HOST)
+                    tunnel._refresh_roster()
+                    self.assertEqual(tunnel.lobby, LOBBY)
+                    self.assertFalse(tunnel._allowed(GUEST))
+                    self.assertEqual(api.left, [])
+                    platform.members.add(HOST)
+                    tunnel._refresh_roster()
+                    self.assertTrue(tunnel._allowed(GUEST))
+
     async def test_cancel_after_steam_success_releases_unclaimed_membership(self):
         platform = Platform()
         host_api = platform.client(HOST)

@@ -1339,6 +1339,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         original_marker = self.platform.metadata[_METADATA_KEY]
         unreachable = native_session_exit.HOST_UNREACHABLE
         departures = ((2, "before", False, unreachable), (2, "after", False, unreachable),
+                      (2, "stale-roster", False, unreachable),
                       (2, "title", False, unreachable), (2, "title", True, unreachable),
                       (8, "before", False, unreachable), (16, "after", False, unreachable),
                       (2, "before", False, native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED))
@@ -1353,11 +1354,17 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         guest_api.callbacks.append(callback)
                         await self.ready(lambda: not guest.transport.pending_invites.empty())
                     # Steam's owner lookup can already be unavailable to the ejected guest.
-                    self.platform.members.remove(GUEST)
                     departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, change)
-                    guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, departure, 0))
+                    event = (steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+                    if timing == "stale-roster":
+                        guest_api.callbacks.append(event)
+                        await self.ready(lambda: not guest_api.callbacks)
+                        self.assertEqual(guest.transport.lobby, LOBBY)
+                    self.platform.members.remove(GUEST)
+                    if timing != "stale-roster":
+                        guest_api.callbacks.append(event)
                     await self.ready(lambda: guest.transport.lobby is None)
-                    if timing == "after":
+                    if timing in ("after", "stale-roster"):
                         guest_api.callbacks.append(callback)
                         await self.ready(lambda: not guest.transport.pending_invites.empty())
                     self.assertFalse(guest.title_join.poll_invite())
@@ -1646,9 +1653,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 return 25
 
             with patch.object(host_api, "create_lobby", side_effect=create_lobby) as attempts:
-                self.platform.members.remove(HOST)
                 host_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE,
                                            struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
+                await self.ready(lambda: not host_api.callbacks)
+                self.assertEqual(host.transport.lobby, LOBBY)
+                self.assertEqual(attempts.call_count, 0)
+                self.platform.members.remove(HOST)
                 await self.ready(lambda: host_api.presence == replacement_lobby, timeout=3)
 
             self.assertEqual(attempts.call_count, 2)

@@ -31,6 +31,7 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):({_FINGERPRINT.pattern})")
 _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
+_ROSTER_ENTERED = 0x01
 _ROSTER_LEFT = 0x02
 _ROSTER_DENIED = 0x08 | 0x10  # Kicked or banned.
 _ROSTER_EXIT = _ROSTER_LEFT | _ROSTER_DENIED
@@ -171,6 +172,7 @@ class SteamTransport:
         self.pending_invites: asyncio.Queue[SteamInvite] = asyncio.Queue(maxsize=4)
         self.lobby: int | None = None
         self._guest_lobby_left: int | None = None
+        self._local_lobby_exit: tuple[int, float] | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -440,6 +442,7 @@ class SteamTransport:
     def leave(self) -> None:
         self._generation += 1
         self._guest_lobby_left = None
+        self._local_lobby_exit = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
             if not call.result.done():
@@ -497,15 +500,21 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
+        now = time.monotonic()
         explicit_exit = bool(change & _ROSTER_EXIT)
-        if explicit_exit and departed == self.api.local_id and departed not in members:
-            # Steam's owner API can already be unavailable after a local leave.
-            # Remember the guest route's lobby for an explicit recovery offer.
-            retry = (self.lobby if self._guest is not None and change & _ROSTER_LEFT
-                     and not change & _ROSTER_DENIED else None)
-            self.leave()
-            self._guest_lobby_left = retry
-            return
+        if explicit_exit and departed == self.api.local_id:
+            # A chat update can arrive before membership changes in the roster API.
+            self._local_lobby_exit = change, now + _RELAY_ABSENCE_GRACE
+        if self._local_lobby_exit is not None:
+            local_change, expires = self._local_lobby_exit
+            if now >= expires:
+                self._local_lobby_exit = None
+            elif self.api.local_id not in members:
+                retry = (self.lobby if self._guest is not None and local_change & _ROSTER_LEFT
+                         and not local_change & _ROSTER_DENIED else None)
+                self.leave()
+                self._guest_lobby_left = retry
+                return
         if explicit_exit and departed == self._owner and self.api.local_id in members and departed not in members:
             # The chat update can confirm departure before Steam promotes another owner.
             self.leave()
@@ -521,7 +530,6 @@ class SteamTransport:
         missing.update(peer for peer, _ in self._host_flows if peer not in members)
         for peer in self._missing_relay_peers.keys() - missing:
             del self._missing_relay_peers[peer]
-        now = time.monotonic()
         confirmed = set()
         for peer in missing:
             # A short roster can still contain the host and the local player.
@@ -738,6 +746,8 @@ class SteamTransport:
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
+                if peer == self.api.local_id and change & _ROSTER_ENTERED:
+                    self._local_lobby_exit = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
                                      change=change)
         elif callback == _CALLBACK_SESSION_REQUEST:
