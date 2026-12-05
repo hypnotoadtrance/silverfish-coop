@@ -157,7 +157,9 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     resident_sealed_packages=SimpleNamespace(pending=None, poll_host=AsyncMock()),
                     resident_package_handoff=SimpleNamespace(pending=None, poll=AsyncMock()),
                     resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
-                    party={}, resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
+                    party={"players": {}}, native_recipients=dict, native_health_readback=None,
+                    store=SimpleNamespace(character_names=Mock(return_value={})),
+                    resident_drops=SimpleNamespace(pending={}), service_resident_transport=AsyncMock(),
                     service_native_rest_requests=AsyncMock(), service_authored_zone_requests=AsyncMock(),
                     native_requests=Mock(empty=Mock(return_value=not unsafe)),
                     service_guest_native_batch=AsyncMock(), service_requests=AsyncMock(),
@@ -517,10 +519,12 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                                       source_started=True)
         host.recipients.pop(FAR)
         host.roles.return_value = {"host": "host"}
+        bridge.command.side_effect = TimeoutError("lost commit status reply")
         worker.retry_at = 0
         await worker.advance(host, bridge)
         self.assertEqual(host.party["wipe"]["roster"], ["host", FAR])
-        self.assertEqual(bridge.command.await_count, 3)
+        self.assertEqual(bridge.command.await_count, 4)
+        self.assertEqual(bridge.command.await_args.args[-2:], ("commit-status", "-"))
 
     async def test_expiry_discards_an_uncommitted_plan_or_recovers_the_original_receipt(self):
         for committed in (False, True):
@@ -740,6 +744,64 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list], ["retire", "depart"])
         host.switch_zone.assert_awaited_once_with(bridge, None, DESTINATION, None, {"host": "host"},
                                                   recheck_party=True, wipe_travel=travel)
+
+    async def test_lost_commit_reply_recovers_before_requiring_the_missing_guest_pawn(self):
+        for travels in (False, True):
+            for committed in (False, True):
+                with self.subTest(travels=travels, committed=committed):
+                    host = PartyHost()
+                    host.recipients = {NEAR: host.recipients[NEAR]}
+                    host.roles = Mock(return_value={"host": "host", "guest": NEAR})
+                    host.resident_party = recovery.HostRecovery()
+                    host.travel_refusal = Mock(return_value=None)
+                    host.switch_zone = AsyncMock(return_value={"ok": True})
+                    members = {"host": wipe.Binding(HOST_PAWN, "1"), NEAR: wipe.Binding(NEAR_PAWN, "2")}
+                    host.party["wipe"] = {"id": IDENTIFIER, "roster": list(members)}
+                    worker = wipe.HostWipe()
+                    worker.shown = True
+                    visit = (AREA, SAVE, HOST_VISIT)
+                    rules = wipe.Rules(1, False, False)
+                    worker.draft = draft = wipe.Draft(IDENTIFIER, visit, EPOCH, members, rules)
+                    for owner, item in (("host", HOST_ITEM), (NEAR, GUEST_ITEM)):
+                        host.resident_party.casualties[owner] = recovery.Casualty(
+                            members[owner].pawn, members[owner].fatal, "downed")
+                        host.party["players"][owner].update(downed=True, health=0)
+                        draft.capture(owner, {item: "selectable"})
+                    for owner, item in (("host", HOST_ITEM), (NEAR, GUEST_ITEM)):
+                        draft.confirm(owner, OPERATION, (item,))
+                    for owner, item in (("host", HOST_ITEM), (NEAR, GUEST_ITEM)):
+                        draft.record_partition(owner, wipe.PreparedPartition((item,), (), ()))
+                        draft.prepare(owner, (item,))
+                    vitals = {"host": 100, NEAR: 100}
+                    if travels:
+                        route = wipe.TravelRoute(DESTINATION, ANCHOR[3], False, True, 1, rules)
+                        worker.travel = wipe.WipeTravel(route, DESTINATION_VISIT, confirmed={NEAR})
+                    settled = vitals if travels else (ANCHOR, POSITIONS)
+                    bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+                        TimeoutError("lost commit reply"), TimeoutError("lost status reply"),
+                        settled if committed else None,
+                    ]))
+                    await worker.advance(host, bridge)
+                    self.assertFalse(worker.accepts_replacement(NEAR))
+                    host.recipients.clear()
+                    worker.retry_at = 0
+                    await worker.advance(host, bridge)
+                    self.assertFalse(worker.accepts_replacement(NEAR))
+                    self.assertEqual(host.party["wipe"]["roster"], list(members))
+                    worker.retry_at = 0
+                    await worker.advance(host, bridge)
+                    self.assertEqual([entry.args[-2] for entry in bridge.command.await_args_list],
+                                     ["depart" if travels else "recover", "commit-status", "commit-status"])
+                    self.assertTrue(worker.accepts_replacement(NEAR))
+                    self.assertEqual(draft.choices[NEAR], (OPERATION, (GUEST_ITEM,)))
+                    self.assertEqual(draft.plans.keys(), members.keys())
+                    if travels:
+                        self.assertEqual(worker.travel.vitals, vitals if committed else {})
+                        self.assertEqual(worker.travel.source_started, committed)
+                    else:
+                        self.assertEqual(worker.recovery, settled if committed else None)
+                        self.assertEqual(host.party["players"][NEAR]["downed"], not committed)
+                    host.switch_zone.assert_not_awaited()
 
     async def test_previously_admitted_custom_destination_still_checks_current_wipe_party(self):
         host = PartyHost()
@@ -1054,7 +1116,7 @@ class WipeReceiptTests(unittest.TestCase):
                 wipe.parse_reply("\n".join((header, *broken, "")), request)
 
     def test_host_receipt_only_accepts_exact_id_and_unique_owners(self):
-        for verb, argument in (("recover", "-"), ("retire", NEAR)):
+        for verb, argument in (("recover", "-"), ("retire", NEAR), ("commit-status", "-")):
             with self.subTest(verb=verb):
                 req = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, verb, argument)
                 header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, verb, "recovered", "-"))
@@ -1063,3 +1125,15 @@ class WipeReceiptTests(unittest.TestCase):
                 self.assertEqual(wipe.parse_reply(rows, req), (ANCHOR, {"host": POSITIONS["host"]}))
                 self.assertRaisesRegex(RuntimeError, "invalid owner", wipe.parse_reply, rows + member + "\n", req)
                 self.assertRaisesRegex(RuntimeError, "did not identify", wipe.parse_reply, rows.replace(IDENTIFIER, SAVE), req)
+
+    def test_commit_check_distinguishes_uncommitted_departed_and_unverified(self):
+        req = (OPERATION, wipe.HOST, AREA, SAVE, HOST_VISIT, "host", HOST_PAWN, IDENTIFIER, "commit-status", "-")
+        header = "\t".join((wipe.REPLY, "1", OPERATION, wipe.HOST, IDENTIFIER, "commit-status"))
+        self.assertIsNone(wipe.parse_reply(header + "\tuncommitted\t-\n", req))
+        self.assertEqual(wipe.parse_reply(header + f"\tprepared\t-\nhost\t100\n{NEAR}\t100\n", req),
+                         {"host": 100, NEAR: 100})
+        with self.assertRaisesRegex(RuntimeError, "mutation_unverified"):
+            wipe.parse_reply(header + "\terror\tmutation_unverified_native_wipe_recovery\n", req)
+        with self.assertRaisesRegex(RuntimeError, "incomplete"):
+            guest = (req[0], wipe.GUEST, *req[2:])
+            wipe.parse_reply(header.replace(wipe.HOST, wipe.GUEST) + "\tuncommitted\t-\n", guest)

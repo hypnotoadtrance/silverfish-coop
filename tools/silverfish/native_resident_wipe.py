@@ -82,7 +82,10 @@ def parse_reply(raw, request):
                                           fields[1], fields[2], route[3]], rules)
     if verb == "prepare" and outcome == "planned":
         return parse_partition(lines[1:], request)
-    if verb == "depart" and outcome == "prepared":
+    checking_commit = verb == "commit-status" and request[1] == HOST
+    if checking_commit and outcome == "uncommitted" and len(lines) == 1:
+        return None
+    if (verb == "depart" or checking_commit) and outcome == "prepared":
         return parse_departure(lines[1:])
     if verb in ("arrive", "resume-arrival", "place") and outcome == "placed" and len(lines) == 2:
         values = lines[1].split("\t")
@@ -105,7 +108,7 @@ def parse_reply(raw, request):
     if verb in ("rebind", "rebind-settled") and request[1] == HOST and outcome == "rebound" and len(lines) == 2:
         if native_resident_party.serial(lines[1]):
             return lines[1]
-    if verb in ("recover", "retire") and request[1] == HOST and outcome == "recovered":
+    if (checking_commit or verb in ("recover", "retire") and request[1] == HOST) and outcome == "recovered":
         return parse_recovery(lines[1:])
     if verb in ("show", "ack", "retire", "close", "recover", "settled-place") and outcome == "applied" and len(lines) == 1:
         return True
@@ -575,6 +578,21 @@ class HostWipe:
         draft = self.draft
         if draft is not None and (draft.identifier, draft.epoch) != (identifier, host.zone_epoch):
             return
+        travel = self.travel
+        if draft and (draft.committing if travel is None else travel.source_started and not travel.vitals):
+            # A reply can get lost after the game thread applied the wipe.
+            # Read its result before requiring the original guest pawns.
+            receipt = await self.command(bridge, visit, "host", draft.members["host"].pawn,
+                                         identifier, "commit-status")
+            if receipt is None:
+                draft.committing = False
+                if travel:
+                    travel.source_started = False
+            elif travel:
+                self._accept_departure(draft, receipt)
+            else:
+                self._accept_recovery(host, draft, receipt)
+                return
         if self.travel is None or not self.travel.source_started:
             active = set(host.roles().values())
             expired = set(game_wipe["roster"]) - active
@@ -723,9 +741,7 @@ class HostWipe:
             # bindings and retry the same command once submission starts.
             travel.source_started = True
             vitals = await self.command(bridge, draft.visit, "host", host_pawn, draft.identifier, "depart")
-            if vitals.keys() != draft.members.keys():
-                raise RuntimeError("The wipe departure receipt did not match the confirmed party")
-            travel.vitals = vitals
+            self._accept_departure(draft, vitals)
         host.transitioning = True
         try:
             result = await host.switch_zone(bridge, transport, travel.route.destination, None, roles,
@@ -734,6 +750,11 @@ class HostWipe:
             host.transitioning = False
         if not result["ok"]:
             raise party.RuleError(result["error"])
+
+    def _accept_departure(self, draft, vitals):
+        if not isinstance(vitals, dict) or vitals.keys() != draft.members.keys():
+            raise RuntimeError("The wipe departure receipt did not match the confirmed party")
+        self.travel.vitals = vitals
 
     def checkpoint_party(self, host, travel):
         candidate = party.load_party(host.party)

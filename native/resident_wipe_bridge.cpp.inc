@@ -326,6 +326,14 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             {values[3] == "1", values[4] == "1", values[5] == "1", static_cast<int>(*slots)}};
     }
 
+    WipeReply wipe_departure_receipt(const ResidentWipe& wipe)
+    {
+        std::string body;
+        for (const auto& [character, health] : wipe.departure_vitals)
+            append_loot_columns(body, {character, wipe_decimal(health)});
+        return {"prepared", "-", std::move(body)};
+    }
+
     WipeReply depart_resident_wipe(const party_view::Target& target, std::string_view owner,
         std::string_view session, std::string_view argument)
     {
@@ -334,14 +342,9 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         if (target.seat == party_view::Seat::host_guest)
             return wipe_error("native_wipe_departure_unavailable");
         const bool host = target.seat == party_view::Seat::host;
-        const auto append_vitals = [&] {
-            std::string body;
-            for (const auto& [character, health] : wipe.departure_vitals)
-                append_loot_columns(body, {character, wipe_decimal(health)});
-            return WipeReply{"prepared", "-", std::move(body)};
-        };
         if (!wipe.departure_vitals.empty())
-            return argument == wipe.departure_argument ? append_vitals() : wipe_error("native_wipe_departure_changed");
+            return argument == wipe.departure_argument ? wipe_departure_receipt(wipe) : wipe_error("native_wipe_departure_changed");
+        if (wipe.inventory_committed) return wipe_error("mutation_unverified_native_wipe_departure");
 
         std::optional<guest::RecoveryVisit> guest_visit;
         std::optional<wipe_rest::RecoveryRoute> supplied_route;
@@ -391,7 +394,11 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
             if (!authorized.accepted) return wipe_error(authorized.message);
         }
         const auto committed = wipe_inventory::commit(plans);
-        if (!committed.applied) return wipe_error(committed.reason);
+        if (!committed.applied)
+        {
+            wipe.inventory_committed = committed.reason.starts_with("mutation_unverified_");
+            return wipe_error(committed.reason);
+        }
         wipe.inventory_committed = true;
         for (std::size_t index = 0; index < plans.size(); ++index)
         {
@@ -407,7 +414,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         }
         wipe.departure_vitals = std::move(vitals);
         wipe.departure_argument = argument;
-        return append_vitals();
+        return wipe_departure_receipt(wipe);
     }
 
     silverfish::native_save_scope::TitleResult run_wipe_travel(RC::Unreal::UWorld* world, const NativeFields& fields)
@@ -525,6 +532,17 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
     WipeReply project_resident_wipe(const party_view::Target& target, std::string_view wipe,
         std::string_view owner, std::string_view verb, std::string_view argument, std::string_view session)
     {
+        if (verb == "commit-status")
+        {
+            if (target.seat != party_view::Seat::host || argument != "-" ||
+                !resident_wipe || !resident_wipe->matches(target, wipe))
+                return wipe_error("native_wipe_commit_status_unavailable");
+            const auto& draft = *resident_wipe;
+            if (!draft.placements.empty()) return {"recovered", "-", wipe_recovery_receipt(draft)};
+            if (!draft.departure_vitals.empty()) return wipe_departure_receipt(draft);
+            if (draft.inventory_committed) return wipe_error("mutation_unverified_native_wipe_recovery");
+            return {"uncommitted", "-", {}};
+        }
         if (verb == "arrive" || verb == "resume-arrival" || verb == "place")
             return arrive_resident_wipe(target, wipe, owner, verb, argument, session);
         if (verb == "settled-place")
