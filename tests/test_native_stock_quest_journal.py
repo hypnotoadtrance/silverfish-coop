@@ -396,6 +396,26 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIsNone(journal.parse_dialogue_input(report(path, quest, first, last)))
 
+    def test_spawned_trigger_rewards_bind_to_one_quest_outcome(self):
+        def report(path, before, after, table, rewards):
+            body = f"!step|{path}|MountedQuest|{before}|{after}|{table}|{rewards}"
+            return journal.parse_dialogue_input("\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", body)).encode())
+
+        table = "/QuestMod/Tables/Contracts.Contracts"
+        rewards = "3;2:9;2:5;r;Map_Ready:7"
+        result = report("-", 0, -7, table, rewards)
+        self.assertEqual(result.target, f"{SESSION}@{VISIT}@12@!step|-|MountedQuest|0|-7|{table}|{rewards}")
+        self.assertIsNotNone(report("-", 0, -7, "", "0;-;-;m;-"))
+        self.assertIsNotNone(report("-", 1, 2, "", "-;-;2:-5;a;Map_Ready:7"))
+        self.assertIsNone(report("-", 1, 2, table, rewards))
+        self.assertIsNone(report(f"{OBSERVATORY}.Observitory_P:PersistentLevel.Quest_Trigger_BP_C_1",
+                                 0, -7, table, rewards))
+        for malformed in ("-1;-;-;m;-", "-;-;-;m;-", "03;-;-;m;-", "3;2:1,2:1;-;m;-", "3;-;256:1;m;-",
+                          "3;-;-;x;Map_Ready:7", "3;-;-;m;Player_Xp:7", "3;-;-;m;Map_Ready:7,map_ready:1",
+                          "3;-;-;m;Map_Ready:7;extra", "3;-;-;m;"):
+            with self.subTest(malformed=malformed):
+                self.assertIsNone(report("-", 0, -7, table, malformed))
+
     def test_scripted_aggression_reports_only_the_stock_trigger_identity(self):
         actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.NPC_AgroTrigger_BP_C_1"
 

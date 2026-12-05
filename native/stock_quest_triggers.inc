@@ -36,9 +36,12 @@
     {
         bool present{};
         std::vector<U::FName> flags;
+        journal::DialogueEffects effects;
+        std::vector<journal::DialogueReputation> advantages;
+        FlagUpdate flag_update{FlagUpdate::settle};
     };
 
-    std::optional<TriggerRewards> quest_trigger_rewards(U::AActor* actor)
+    std::optional<TriggerRewards> quest_trigger_rewards(U::AActor* actor, bool announce)
     {
         TriggerRewards result;
         for (const auto* label : {STR("Rep_OnComplete"), STR("Adv_OnComplete")})
@@ -63,6 +66,14 @@
                 if (!entry) return {};
                 const auto name = schema->GetNameByValue(faction->GetPropertyValue(entry));
                 if (name.IsNone() || name.ToString().ends_with(STR("_MAX"))) return {};
+                const auto amount = points->GetPropertyValueInContainer(entry);
+                if (announce && amount)
+                {
+                    auto& output = std::wstring_view{label} == STR("Rep_OnComplete") ?
+                        result.effects.reputation : result.advantages;
+                    if (output.size() >= journal::dialogue_effect_limit) return {};
+                    output.push_back({faction->GetPropertyValue(entry), amount});
+                }
             }
             result.present = true;
         }
@@ -78,8 +89,22 @@
             const auto* entry = rows->GetData(index, names.layout);
             if (!entry) return {};
             const auto name = names.key->GetPropertyValue(entry);
-            if (name.IsNone() || !journal::valid_dialogue_flag(RC::to_utf8_string(name.ToString()))) return {};
+            auto label = RC::to_utf8_string(name.ToString());
+            if (name.IsNone() || !journal::valid_dialogue_flag(label)) return {};
             result.flags.push_back(name);
+            if (announce)
+            {
+                if (result.effects.flags.size() >= journal::dialogue_effect_limit) return {};
+                result.effects.flags.push_back({std::move(label), points->GetPropertyValueInContainer(entry)});
+            }
+        }
+        if (!result.effects.flags.empty())
+        {
+            auto* overwrite = field<U::FBoolProperty>(actor, STR("Overwrite"));
+            auto* decrease = field<U::FBoolProperty>(actor, STR("Force Decrease"));
+            if (!overwrite || !decrease) return {};
+            result.flag_update = !overwrite->GetPropertyValueInContainer(actor) ? FlagUpdate::add :
+                decrease->GetPropertyValueInContainer(actor) ? FlagUpdate::replace : FlagUpdate::settle;
         }
         result.present |= !result.flags.empty();
         return result;
@@ -132,7 +157,7 @@
         const bool wrong_definition = row && !replacing_stock_terminal && !journal.same_definition(definition, row);
         auto table_path = source == stock ? std::string{} : RC::to_utf8_string(source->GetPathName());
         if (source != stock && !valid_table_path(table_path)) return {};
-        auto rewards = quest_trigger_rewards(actor);
+        auto rewards = quest_trigger_rewards(actor, !actor->HasAnyFlags(U::RF_WasLoaded) && !photo_guest.session.empty());
         if (!rewards) return {};
         return QuestTriggerRecipe{key, definition, row, starts, change, final,
             !journal.track->GetPropertyValueInContainer(definition).IsNone(), wrong_definition, std::move(*rewards), forced_xp,
@@ -143,6 +168,33 @@
     {
         return !recipe.tracked && step >= 1 && step < recipe.final && recipe.increment > 0 &&
             recipe.increment <= recipe.final - step && (recipe.required == -1 || recipe.required == step);
+    }
+
+    std::string encode_runtime_trigger_rewards(const QuestTriggerRecipe& recipe, bool forced)
+    {
+        const auto& rewards = recipe.rewards;
+        const auto& flags = rewards.effects.flags;
+        if (!forced && flags.empty() && rewards.advantages.empty() && rewards.effects.reputation.empty()) return {};
+        std::string body = forced ? std::to_string(*recipe.forced_xp) : "-";
+        const auto append_group = [&](const auto& rows, auto append) {
+            body.push_back(';');
+            if (rows.empty()) body.push_back('-');
+            for (const auto& row : rows)
+            {
+                if (body.back() != ';') body.push_back(',');
+                append(row);
+            }
+        };
+        const auto faction = [&](const journal::DialogueReputation& row) {
+            body.append(std::format("{}:{}", row.faction, row.adjustment));
+        };
+        append_group(rewards.effects.reputation, faction);
+        append_group(rewards.advantages, faction);
+        body.append(rewards.flag_update == FlagUpdate::add ? ";a" : rewards.flag_update == FlagUpdate::replace ? ";r" : ";m");
+        append_group(flags, [&](const journal::DialogueFlag& row) {
+            body.append(std::format("{}:{}", row.name, *row.points));
+        });
+        return body;
     }
 
     bool has_world_objective_handler(const U::FName& key, std::string_view table)
@@ -195,19 +247,11 @@
         auto recipe = quest_trigger_recipe(actor, save, journal);
         if (!recipe) return;
         const bool spawned = !actor->HasAnyFlags(U::RF_WasLoaded);
-        if (spawned)
-        {
-            auto* force = field<U::FBoolProperty>(actor, STR("ForceComplete"));
-            // Spawned stock triggers have no shared actor identity. Keep this
-            // report limited to a quest step with no reward or forced completion.
-            if (!force || force->GetPropertyValueInContainer(actor) || recipe->rewards.present) return;
-        }
         if (recipe->wrong_definition)
         {
             call.PreventOriginalFunctionCall();
             return;
         }
-        if (host && spawned) return;
         if (has_world_objective_handler(recipe->key, recipe->table) || (!host && !turnins_fit(1))) return;
         const bool forced = !recipe->row;
         const int before = forced ? 0 : journal.step->GetPropertyValueInContainer(recipe->row);
@@ -223,7 +267,9 @@
             if (!flags.bind(save) || !(flags_before = flags.copy())) return;
         }
         auto report = std::format("{}|{}|{}|{}", path, id, before, after);
-        if (!recipe->table.empty()) report.append("|").append(recipe->table);
+        auto rewards = spawned && !host ? encode_runtime_trigger_rewards(*recipe, forced) : std::string{};
+        if (!recipe->table.empty() || !rewards.empty()) report.append("|").append(recipe->table);
+        if (!rewards.empty()) report.append("|").append(rewards);
         capture = QuestTriggerCapture{actor, recipe->key, channel, after, recipe->final, std::move(report),
             recipe->rewards.present, forced, std::move(recipe->table), false,
             std::move(recipe->rewards.flags), std::move(flags_before)};
@@ -368,6 +414,59 @@
             unavailable : "stock_dialogue_trigger_unverified";
     }
 
+    std::optional<std::vector<journal::DialogueFlag>> runtime_advantage_flags(U::AActor* pawn,
+        std::span<const journal::DialogueReputation> effects)
+    {
+        std::vector<journal::DialogueFlag> result;
+        if (effects.empty()) return result;
+        auto* library = find<U::UObject>(STR("/Game/Classes/Libraries/Fuctions_Lib/FL_Characters.Default__FL_Characters_C"));
+        if (!live(pawn) || !silverfish::weather_reflection::valid(library) ||
+            !library->HasAnyFlags(U::RF_ClassDefaultObject)) return {};
+        auto* function = library->GetClassPrivate()->GetFunctionByNameInChain(
+            U::FName{STR("Compose_FactionAdvantage_FlagName"), U::FNAME_Find});
+        auto* faction = field<U::FByteProperty>(function, STR("Faction"));
+        auto* world = field<U::FObjectProperty>(function, STR("__WorldContext"));
+        auto* output = field<U::FNameProperty>(function, STR("Name"));
+        auto* schema = find<U::UEnum>(STR("/Game/Classes/Libraries/Enums_Lib/Factions_Enum.Factions_Enum"));
+        if (!function || function->GetOuterPrivate() != library->GetClassPrivate() || function->GetNumParms() != 3 ||
+            function->GetParmsSize() != 16 + sizeof(U::FName) || function->GetReturnProperty() ||
+            function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || !schema || !faction ||
+            faction->GetEnum().Get() != schema || faction->GetOffset_Internal() != 0 ||
+            !faction->HasAnyPropertyFlags(U::CPF_Parm) || !world || world->GetOffset_Internal() != 8 ||
+            !world->HasAnyPropertyFlags(U::CPF_Parm) || !output || output->GetOffset_Internal() != 16 ||
+            !output->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm)) return {};
+        for (const auto& effect : effects)
+        {
+            const auto authored = schema->GetNameByValue(effect.faction);
+            if (authored.IsNone() || authored.ToString().ends_with(STR("_MAX"))) return {};
+            alignas(8) std::array<std::byte, 16 + sizeof(U::FName)> args{};
+            faction->SetPropertyValueInContainer(args.data(), static_cast<std::uint8_t>(effect.faction));
+            world->SetObjectPropertyValue(world->ContainerPtrToValuePtr<void>(args.data()), pawn);
+            library->ProcessEvent(function, args.data());
+            auto name = RC::to_utf8_string(output->GetPropertyValueInContainer(args.data()).ToString());
+            if (!name.starts_with("Adv_") || !journal::valid_dialogue_flag(name)) return {};
+            result.push_back({std::move(name), effect.adjustment});
+        }
+        return result;
+    }
+
+    bool apply_runtime_trigger_rewards(U::UWorld* world, U::UObject* save, const TriggerRewards& rewards,
+        const DialogueFlagMap& flags)
+    {
+        auto* pawn = U::Cast<U::AActor>(photo_host.pawn.Get());
+        if (current_photo_host_save(world) != save || !live(pawn)) return false;
+        const auto advantages = runtime_advantage_flags(pawn, rewards.advantages);
+        if (!advantages) return false;
+        if (!rewards.effects.reputation.empty() && !silverfish::stock_board_contract::apply_dialogue_reputation(
+            world, pawn, save, rewards.effects.reputation)) return false;
+        const auto commit = [&](const std::vector<journal::DialogueFlag>& rows, FlagUpdate update) {
+            if (rows.empty()) return true;
+            const auto replacement = flags.stage(rows, update);
+            return replacement && flags.commit(replacement);
+        };
+        return commit(*advantages, FlagUpdate::add) && commit(rewards.effects.flags, rewards.flag_update);
+    }
+
     std::string_view complete_forced_trigger(U::UWorld* world, U::AActor* actor, U::UObject* save,
         QuestMap& quests, QuestTriggerRecipe recipe, bool locally_created)
     {
@@ -416,8 +515,9 @@
             if (!locally_created)
                 recipe.row = insert_quest(quests, rows, recipe.key, recipe.definition, nullified_quest_step);
             if (!recipe.row || quests.step->GetPropertyValueInContainer(recipe.row) != nullified_quest_step) return false;
-            if (recipe.rewards.present &&
-                apply_trigger_rewards(world, actor, save, recipe, quests, nullified_quest_step) != "applied") return false;
+            if (recipe.rewards.present && (actor ?
+                apply_trigger_rewards(world, actor, save, recipe, quests, nullified_quest_step) != "applied" :
+                !apply_runtime_trigger_rewards(world, save, recipe.rewards, flags))) return false;
             for (const auto& guest : recipients)
                 if (!contract::grant_detached_quest_xp(guest.save.Get(), save, amount).applied) return false;
             if (amount > 0)
@@ -442,48 +542,122 @@
         return restored && forget_row() ? unavailable : unverified;
     }
 
-    std::string_view settle_runtime_trigger(U::UObject* save, std::string_view id, int before, int after,
-        std::string_view table)
+    bool decode_runtime_trigger_rewards(std::string_view body, bool forced, TriggerRewards& rewards,
+        std::optional<int>& xp)
     {
+        if (body.empty()) return !forced;
+        std::array<std::string_view, 5> groups{};
+        std::size_t count{};
+        for (const auto part : std::views::split(body, ';'))
+        {
+            if (count == groups.size()) return false;
+            groups[count++] = {part.begin(), part.end()};
+        }
+        if (count != groups.size()) return false;
+        const auto [amount, rep, adv, mode, flags] = groups;
+        if (forced)
+        {
+            xp = number(amount);
+            if (!xp || *xp < 0 || std::to_string(*xp) != amount) return false;
+        }
+        else if (amount != "-") return false;
+        const auto read_factions = [&](std::string_view value, auto& rows) {
+            if (value == "-") return true;
+            FlagUpdate ignored{};
+            auto decoded = read_dialogue_effects(std::string{"!rep|"}.append(value), ignored);
+            if (!decoded) return false;
+            rows = std::move(decoded->reputation);
+            return true;
+        };
+        if (!read_factions(rep, rewards.effects.reputation) || !read_factions(adv, rewards.advantages)) return false;
+        const auto kind = mode == "m" ? "!flags|" : mode == "a" ? "!flagadd|" : mode == "r" ? "!flagset|" : "";
+        if (*kind == '\0') return false;
+        if (flags != "-")
+        {
+            auto decoded = read_dialogue_effects(std::string{kind}.append(flags), rewards.flag_update);
+            if (!decoded) return false;
+            rewards.effects.flags = std::move(decoded->flags);
+        }
+        rewards.present = flags != "-" || adv != "-" || rep != "-";
+        return forced || rewards.present;
+    }
+
+    std::string_view settle_runtime_trigger(U::UWorld* world, U::UObject* save, std::string_view id, int before, int after,
+        std::string_view table, std::string_view effects)
+    {
+        constexpr std::string_view unavailable = "stock_dialogue_trigger_unavailable";
+        const bool forced = before == 0 && after == nullified_quest_step;
+        TriggerRewards rewards;
+        std::optional<int> xp;
+        if (!decode_runtime_trigger_rewards(effects, forced, rewards, xp)) return "stock_dialogue_trigger_invalid";
         QuestMap journal;
         const auto key = known_name(id);
-        if (!key || !journal.bind(save)) return "stock_dialogue_trigger_unavailable";
+        if (!key || !journal.bind(save)) return unavailable;
         const auto* stock = stock_table(journal);
         const auto* definition = table.empty() ? (stock ? stock->FindRowUnchecked(*key) : nullptr) :
             journal::loaded_template(journal.type, id, table);
         auto* row = journal.entries.find_value(journal.entries.data(save), *key);
-        if (!journal.same_definition(row, definition) || !journal.track->GetPropertyValueInContainer(row).IsNone())
-            return "stock_dialogue_trigger_unavailable";
-        if (has_world_objective_handler(*key, table) || after > journal.final->GetPropertyValueInContainer(row))
-            return "stock_dialogue_trigger_unavailable";
+        if (!definition || (row && !journal.same_definition(row, definition)) || has_world_objective_handler(*key, table))
+            return unavailable;
+        const int final = journal.final->GetPropertyValueInContainer(definition);
+        if (final <= 0) return unavailable;
+        if (forced)
+        {
+            if (row) return "already-applied";
+            return complete_forced_trigger(world, nullptr, save, journal,
+                QuestTriggerRecipe{*key, definition, nullptr, 0, 0, final, false, false, std::move(rewards), xp,
+                    std::string{table}}, false);
+        }
+        if (!row || !journal.track->GetPropertyValueInContainer(row).IsNone() || after > final) return unavailable;
         // Without a shared actor ID, the witnessed step is absolute. A
-        // repeated report must never add another increment.
+        // repeated report must never add another increment or pay again.
         const int current = journal.step->GetPropertyValueInContainer(row);
         if (current < 1 || current >= after) return "already-applied";
         if (current != before) return "stock_dialogue_trigger_out_of_order";
+        if (rewards.present)
+        {
+            const auto receipt = std::format("runtime-reward-unverified|{}|{}|{}|{}", id, before, after, table);
+            if (std::ranges::find(photo_host.trigger_occurrences, receipt) != photo_host.trigger_occurrences.end())
+                return "stock_dialogue_trigger_unverified";
+            DialogueFlagMap flags;
+            if (!flags.bind(save)) return unavailable;
+            const auto previous = flags.copy();
+            if (!previous) return unavailable;
+            bool applied = false;
+            try { applied = apply_runtime_trigger_rewards(world, save, rewards, flags); }
+            catch (const std::exception&) {}
+            const bool still_bound = current_photo_host_save(world) == save;
+            if (!applied || !still_bound || journal.entries.find_value(journal.entries.data(save), *key) != row)
+            {
+                if (still_bound && flags.restore(previous)) return unavailable;
+                if (still_bound) remember_quest_trigger(receipt);
+                return "stock_dialogue_trigger_unverified";
+            }
+        }
         journal.step->SetPropertyValueInContainer(row, after);
         return "applied";
     }
 
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
     {
-        std::array<std::string_view, 5> fields{};
+        std::array<std::string_view, 6> fields{};
         std::size_t count{};
         for (const auto part : std::views::split(body, '|'))
         {
             if (count == fields.size()) return "stock_dialogue_trigger_invalid";
             fields[count++] = {part.begin(), part.end()};
         }
-        const auto [path, id, old_step, new_step, table] = fields;
+        const auto [path, id, old_step, new_step, table, rewards] = fields;
         const auto before = number(old_step), after = number(new_step);
         const bool forced = before == 0 && after == nullified_quest_step;
-        if ((count != 4 && count != 5) || (count == 5 && !valid_table_path(table)) ||
+        if (count < 4 || (!table.empty() && !valid_table_path(table)) || (count == 5 && table.empty()) ||
+            (count == 6 && (path != runtime_trigger || rewards.empty())) ||
             path.empty() || path.size() > 384 || !valid_id(id) ||
             !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
         if (path == runtime_trigger)
-            return forced ? "stock_dialogue_trigger_invalid" : settle_runtime_trigger(save, id, *before, *after, table);
+            return settle_runtime_trigger(world, save, id, *before, *after, table, rewards);
         auto* actor = quest_trigger_actor(placed_script_actor(world, path), world);
         if (!actor) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;

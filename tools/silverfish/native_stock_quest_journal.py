@@ -198,6 +198,20 @@ def _note_frame(notes):
             and sum(map(len, notes)) <= MAX_NOTE_BODY)
 
 
+def _runtime_trigger_rewards(body, forced):
+    groups = body.split(";")
+    if len(groups) != 5:
+        return False
+    amount, rep, adv, mode, flags = groups
+    xp = _integer(amount)
+    if (forced and (xp is None or xp < 0)) or (not forced and amount != "-"):
+        return False
+    flag_kind = {"m": "!flags|", "a": "!flagadd|", "r": "!flagset|"}.get(mode)
+    return (flag_kind is not None and (forced or (rep, adv, flags) != ("-", "-", "-"))
+            and all(value == "-" or _dialogue_effects("!rep|" + value) for value in (rep, adv))
+            and (flags == "-" or _dialogue_effects(flag_kind + flags)))
+
+
 def _dialogue_outcome(body):
     if isinstance(body, str) and body.startswith("!note|"):
         return _note(body[6:], minimum=2)
@@ -205,15 +219,20 @@ def _dialogue_outcome(body):
         return len(body[7:]) <= 384 and actor_package(body[7:]) is not None
     if isinstance(body, str) and body.startswith("!step|"):
         fields = body[6:].split("|")
-        if len(fields) not in (4, 5) or (len(fields) == 5 and not table_object_path(fields[4])):
+        if (len(fields) not in (4, 5, 6) or (len(fields) == 5 and not fields[4])
+                or (len(fields) >= 5 and fields[4] and not table_object_path(fields[4]))):
             return False
         path, quest, source, destination = fields[:4]
         before, after = _integer(source), _integer(destination)
         if not quest_id(quest) or before is None or after is None:
             return False
+        forced = (before, after) == (0, -7)
+        if len(fields) == 6:
+            return (path == "-" and (forced or 0 < before < after)
+                    and _runtime_trigger_rewards(fields[5], forced))
         if path == "-":
             return 0 < before < after
-        return actor_package(path) is not None and (0 < before < after or (before, after) == (0, -7))
+        return actor_package(path) is not None and (0 < before < after or forced)
     return _dialogue_effects(body) if isinstance(body, str) and body.startswith("!") else _dialogue_activation(body)
 
 
