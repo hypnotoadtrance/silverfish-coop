@@ -816,7 +816,8 @@ namespace
     using DamageChannels = std::array<double, damage_channels.size()>;
 
     using GuestMeleeContact = melee::MeleeContact;
-    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact);
+    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact,
+        std::string_view weapon_guid = {}, U::UObject* weapon_defaults = nullptr);
     static_assert(std::tuple_size_v<decltype(GuestMeleeContact::damage)> == damage_channels.size());
 
     constexpr std::string_view player_identity_prefix = "player:";
@@ -2511,29 +2512,35 @@ namespace
         return "reported_contact_component_trace_miss";
     }
 
-    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact)
+    void reported_melee_effect(U::UObject* pawn, const GuestMeleeContact& report, U::FStructProperty* hit, const void* impact,
+        std::string_view weapon_guid, U::UObject* weapon_defaults)
     {
         auto* weapon = object(pawn, STR("EquipedItem"));
+        const bool still_equipped = melee::ordinary_weapon(weapon) && object(weapon, STR("User")) == pawn &&
+            (weapon_guid.empty() || guest_item::local_equipped_identity(pawn, weapon) == weapon_guid);
+        // A contact can arrive after the native swing has stowed its weapon.
+        // Keep its authored impact cue by using the verified item's defaults.
+        auto* definition = still_equipped ? weapon : weapon_defaults;
+        if (!definition) return;
         auto* type = find<U::UScriptStruct>(attack_path);
-        auto* attacks = field<U::FArrayProperty>(weapon, STR("ComboAttacks"));
+        auto* attacks = field<U::FArrayProperty>(definition, STR("ComboAttacks"));
         auto* rows = attacks ? U::CastField<U::FStructProperty>(attacks->GetInner()) : nullptr;
-        auto* charge = field<U::FStructProperty>(weapon, STR("ChargedAttack"));
+        auto* charge = field<U::FStructProperty>(definition, STR("ChargedAttack"));
         auto* knockback = field<U::FDoubleProperty>(type, knockback_name);
         auto* breach = field<U::FBoolProperty>(type, breach_name);
-        if (!silverfish::native_guest_melee::ordinary_weapon(weapon) || object(weapon, STR("User")) != pawn ||
-            !type || !rows || rows->GetStruct().Get() != type || !knockback || !breach) return;
+        if (!type || !rows || rows->GetStruct().Get() != type || !knockback || !breach) return;
         const auto matches = [&](const void* attack) {
             return attack && knockback->GetPropertyValueInContainer(attack) == report.knockback &&
                 breach->GetPropertyValueInContainer(attack) == report.breach;
         };
-        U::FScriptArrayHelper authored(attacks, attacks->ContainerPtrToValuePtr<void>(weapon));
+        U::FScriptArrayHelper authored(attacks, attacks->ContainerPtrToValuePtr<void>(definition));
         if (authored.Num() < 1 || authored.Num() > 16) return;
         const void* selected = nullptr;
         for (int index = 0; index < authored.Num() && !selected; ++index)
             if (const auto* row = authored.GetRawPtr(index); matches(row)) selected = row;
         if (!selected && charge && charge->GetStruct().Get() == type)
         {
-            const auto* row = charge->ContainerPtrToValuePtr<void>(weapon);
+            const auto* row = charge->ContainerPtrToValuePtr<void>(definition);
             if (matches(row)) selected = row;
         }
         if (!selected) return;
@@ -2561,7 +2568,7 @@ namespace
         // FireStarter branch reads the shared GameInstance, so keep it off here.
         effects->SetPropertyValueInContainer(data, false);
         instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(data), pawn);
-        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), weapon);
+        context->SetObjectPropertyValue(context->ContainerPtrToValuePtr<void>(data), still_equipped ? weapon : pawn);
         library->ProcessEvent(call, data);
     }
 
@@ -2587,7 +2594,7 @@ namespace
     }
 
     melee::MeleeContactResult apply_contact(U::UObject* pawn, U::UObject* save, U::UObject* canonical,
-                                           const GuestMeleeContact& report, std::string_view weapon_guid = {})
+        const GuestMeleeContact& report, std::string_view weapon_guid = {}, U::UObject* weapon_defaults = nullptr)
     {
         if (!live(pawn) || !save || !canonical || object(pawn, STR("Save")) != save)
             return {"reported_contact_guest"};
@@ -2640,8 +2647,7 @@ namespace
         breacher->SetPropertyValueInContainer(storage, report.breach);
         const U::FWeakObjectPtr lifetime{target};
         const auto before = target_health(target, player);
-        if (weapon_guid.empty() || guest_item::local_equipped_identity(pawn, object(pawn, STR("EquipedItem"))) == weapon_guid)
-            reported_melee_effect(pawn, report, hit, impact);
+        reported_melee_effect(pawn, report, hit, impact, weapon_guid, weapon_defaults);
         if (lifetime.Get() != target) return {"reported_contact_target"};
         target->ProcessEvent(call, storage);
         auto* remaining = lifetime.Get();
@@ -2975,9 +2981,10 @@ melee::MeleeContactResult melee::apply_ordinary_contact(U::UObject* pawn, U::UOb
     try
     {
         auto* weapon_class = guest_item::carried_item_class(detached, guid);
-        if (!weapon_class || !ordinary_weapon_definition(weapon_class->GetClassDefaultObject().Get()))
+        auto* weapon_defaults = weapon_class ? weapon_class->GetClassDefaultObject().Get() : nullptr;
+        if (!ordinary_weapon_definition(weapon_defaults))
             return {"reported_contact_carried_item"};
-        const auto result = apply_contact(pawn, detached, canonical, contact, guid);
+        const auto result = apply_contact(pawn, detached, canonical, contact, guid, weapon_defaults);
         if (result.applied && (!std::isfinite(result.before) || !std::isfinite(result.after) || !std::isfinite(result.damage)))
             return {"mutation_unverified_guest_melee_contact_readback"};
         return result;

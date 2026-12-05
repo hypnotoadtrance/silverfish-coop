@@ -45,6 +45,7 @@ namespace
         int selected{-1};
         int awake_before_tap{-1};
         std::size_t next_approach{};
+        unsigned impact_fx{}, stowed_impact_fx{};
         bool changed_aim{}, tapped{}, awake_since_tap{};
 
         bool matches(U::UWorld* w, U::UObject* p, U::UObject* s) const
@@ -53,6 +54,34 @@ namespace
         }
     };
     MeleeFixtureWitness melee_witness;
+
+    bool watch_stock_melee_impact()
+    {
+        static const auto hook = Hooks::RegisterProcessEventPostCallback(
+            [](const Iteration& call, U::UObject*, U::UFunction* function, void* arguments) {
+                if (!U::IsInGameThreadRaw()) return;
+                auto& witness = melee_witness;
+                auto* pawn = witness.pawn.Get();
+                auto* prop = witness.prop.Get();
+                static const U::FName name{STR("MeleeHitFX")};
+                if (!pawn || !prop || !function || !arguments || call.OriginalFunctionCallPrevented() ||
+                    function->GetFName() != name || function->GetPathName() !=
+                        STR("/Game/Classes/Libraries/Fuctions_Lib/FL_GameEffects.FL_GameEffects_C:MeleeHitFX")) return;
+                auto* source = field<U::FObjectProperty>(function, STR("Instigator"));
+                auto* hit = field<U::FStructProperty>(function, STR("Hit"));
+                auto* layout = hit ? hit->GetStruct().Get() : nullptr;
+                auto* component = field<U::FWeakObjectProperty>(layout, STR("Component"));
+                auto* mesh = object_field(prop, STR("PropMesh"));
+                if (!source || !component || !mesh || source->GetObjectPropertyValue(
+                        source->ContainerPtrToValuePtr<void>(arguments)) != pawn ||
+                    component->GetPropertyValueInContainer(hit->ContainerPtrToValuePtr<void>(arguments)).Get() != mesh)
+                    return;
+                ++witness.impact_fx;
+                if (melee_items::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) != melee_fixture_guid_text)
+                    ++witness.stowed_impact_fx;
+            }, {false, true, STR("SilverfishPrivateMelee"), STR("Read stock melee impact on the selected prop")});
+        return hook != Hooks::ERROR_ID;
+    }
 
     struct MeleeFixtureSlots
     {
@@ -266,6 +295,8 @@ namespace
         auto* pawn = local;
         auto* save = canonical;
         auto owner = std::string_view{request.pawn};
+        const bool impact_fx = request.action == 91 && owner.ends_with("|impact-fx");
+        if (impact_fx) owner.remove_suffix(std::string_view{"|impact-fx"}.size());
         U::AActor* spawned_npc{};
         std::string npc_target;
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
@@ -377,6 +408,7 @@ namespace
             return "stock_melee_fixture_exact_seed_unavailable";
         if (stage && !witness.matches(world, pawn, save))
         {
+            if (prop && !watch_stock_melee_impact()) return "stock_melee_fixture_impact_watch_unavailable";
             const auto old_index = layout.selected->GetPropertyValueInContainer(save);
             auto* old_held = object_field(pawn, STR("EquipedItem"));
             const auto old_guid = live(old_held) ? melee_items::local_equipped_identity(pawn, old_held) : std::string{};
@@ -394,6 +426,9 @@ namespace
             witness.original_pawn = pawn->K2_GetActorLocation();
             witness.original_facing = pawn->K2_GetActorRotation();
         }
+        if (impact_fx && prop)
+            return std::format("stock-melee-impact-fx\t{}\t{}\t{}\t{}", melee_fixture_guid_text, label,
+                witness.impact_fx, witness.stowed_impact_fx);
         if (cleanup)
         {
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY
