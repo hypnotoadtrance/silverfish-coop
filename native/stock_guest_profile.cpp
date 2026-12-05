@@ -858,6 +858,12 @@ namespace
     };
 }
 
+std::optional<std::string> profile::character_name(U::UObject* save)
+{
+    const auto stock = available() ? character(save) : std::nullopt;
+    return stock ? saved_name(*stock) : std::nullopt;
+}
+
 std::optional<Choice> profile::encode(U::UObject* save, std::string_view recipe, std::string_view confirmed_name)
 {
     if (!available() || !recipe_valid(recipe)) return {};

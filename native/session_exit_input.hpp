@@ -19,6 +19,7 @@ namespace silverfish::native_session_exit_input
     {
         bool enabled{true}, roster{true}, portraits{true}, names{true}, health{true}, markers{true};
         enum class Size { compact, normal, large } size{Size::normal};
+        bool operator==(const PartyHudPreferences&) const = default;
     };
 
     // Preferences belong to this local game process. Read on the game thread.

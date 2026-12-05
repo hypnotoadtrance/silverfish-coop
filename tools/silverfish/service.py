@@ -63,7 +63,7 @@ from . import native_pickup_audio
 from . import native_damage_feedback, native_storm_ambience, native_weather_view
 from . import native_voice
 from . import native_footsteps
-from . import resident_avatar, resident_avatar_motion
+from . import party_hud, resident_avatar, resident_avatar_motion
 from . import native_anomaly_effects, native_exit_walls
 from . import native_destructibles
 from . import native_drum_fire
@@ -2969,6 +2969,8 @@ class Host:
                 gameplay[native_board_contract.INVENTORY_KEY] = board_inventory
             if self.resident_native_host and (looks := self.avatar_looks.frame(self, character)):
                 gameplay[resident_avatar.FRAME] = looks
+            if self.resident_native_host and (display := party_hud.frame(self, character)):
+                gameplay[party_hud.KEY] = display
             if revision := self.guest_pickup_revisions.get(character):
                 gameplay[native_inventory_grant.PICKUP_REVISION] = revision
             gameplay[native_flashlight.GUEST_SUPPORT] = True
@@ -6124,7 +6126,7 @@ class Host:
                 await self.voice_playback.sync(bridge, self.control, self.last_game, frame, self.zone_epoch,
                                                resident_session=self.control.generation)
                 await self.resident_avatar_view.sync(bridge, self.last_game, self.control.generation,
-                    self.zone_epoch, self.avatar_looks.rows(self, host_look=False))
+                    self.zone_epoch, self.avatar_looks.rows(self, host_look=False), party_hud.members(self, "host"))
             self.publish_host_status(transport, bridge)
             if not self.stopping:
                 await bridge.wait_for_interaction(
@@ -9085,7 +9087,8 @@ class Client:
                     self.gameplay.get(native_voice.KEY), visit[1], resident_session=visit[0])
                 if self.stock_interaction_scope() == visit:
                     await self.resident_avatar_view.sync(self.bridge, self.last_game, visit[0], visit[1],
-                        resident_avatar.guest_rows(self.gameplay.get(resident_avatar.FRAME), visit[2], visit[1]))
+                        resident_avatar.guest_rows(self.gameplay.get(resident_avatar.FRAME), visit[2], visit[1]),
+                        party_hud.read_members(self.gameplay.get(party_hud.KEY), visit[2], visit[1]))
             return
 
         if (now >= self.next_projection and not self.needs_travel and not self.server_transitioning

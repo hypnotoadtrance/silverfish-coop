@@ -9,6 +9,8 @@ namespace silverfish::native_stock_guest_profile
 {
     enum class Route { stock, custom, preset };
 
+    std::optional<std::string> character_name(RC::Unreal::UObject* save);
+
     // Read a qualified stock SaveGame on the game thread. The resulting fields
     // use the existing character appearance and starting-profile wire formats.
     std::optional<native_stock_creator::GuestChoice> encode(RC::Unreal::UObject* save, std::string_view recipe,

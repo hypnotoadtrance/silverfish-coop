@@ -762,6 +762,13 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
             entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get(), entry->head_pivot.Get()}} : std::nullopt;
 }
 
+U::UObject* view::portrait_plumage(U::UWorld* world, std::int32_t player_id)
+{
+    if (!U::IsInGameThreadRaw() || !world || frame.world.Get() != world) return nullptr;
+    const auto entry = std::ranges::find(frame.peers, player_id, &Peer::id);
+    return entry != frame.peers.end() && entry->seen && !entry->hide_plumage ? entry->plumage.Get() : nullptr;
+}
+
 bool view::set_eye_look(const Components& rig)
 {
     if (!U::IsInGameThreadRaw() || !rig.owns_body || !rig.eye_material || !reflect::live(rig.pawn) ||

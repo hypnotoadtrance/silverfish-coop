@@ -46,6 +46,7 @@ from . import native_player_avatar, native_wallet, native_inventory_grant, nativ
 from . import native_weapon_fire_view
 from . import native_damage_feedback, native_guest_clock, native_storm_ambience, native_weather_view
 from . import native_footsteps, native_voice
+from . import party_hud
 from . import resident_avatar
 from . import native_anomaly_effects, native_exit_walls
 from . import native_destructibles
@@ -2374,6 +2375,12 @@ class Bridge:
                     if (casualty := native_resident_party.parse_casualty(fields, data.get("map"))) is not None:
                         name, player = casualty
                         data.setdefault(native_resident_party.CASUALTIES, {})[name] = player
+                elif fields[0] == party_hud.HOST_NAME and data.get("state") == "hosting":
+                    if len(fields) == 2 and party_hud.valid_name(fields[1]):
+                        data[party_hud.HOST_NAME] = fields[1]
+                elif fields[0] == "native-party-hud-proof" and data.get("state") in {"connected", "hosting"}:
+                    if len(fields) == 5 and all(field in "012345" and len(field) == 1 for field in fields[1:]):
+                        data[fields[0]] = list(map(int, fields[1:]))
                 elif fields == [native_resident_wipe.CAPABILITY, "1"] and data.get("state") in ("hosting", "connected"):
                     data[fields[0]] = True
                 elif fields == ["native-zone-party-guard", "1"]:

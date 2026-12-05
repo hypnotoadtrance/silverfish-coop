@@ -1,4 +1,5 @@
 #include "title_surface.hpp"
+#include "session_exit_input.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FText.hpp>
+#include <Unreal/FHitResult.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/Property/FEnumProperty.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
@@ -437,23 +439,29 @@ namespace
         U::FWeakObjectPtr image, texture;
     };
 
-    AvatarWidget mount_avatar(U::UObject* world, U::UObject* tree, U::UObject* canvas, std::string_view hex, double y)
+    bool set_image_texture(U::UObject* image, U::UObject* texture)
     {
-        if (hex.empty()) return {};
-        auto* image = construct_child(tree, image_class);
-        if (!exact(image, image_class) || !show(image, Visibility::hit_test_invisible)) return {};
+        if (!exact(image, image_class) || !exact(texture, texture_class)) return false;
         auto* function = native_function(image, STR("/Script/UMG.Image:SetBrushFromTexture"));
         struct Args { U::UObject* texture; std::uint8_t match_size{}; };
         auto* texture_property = input<U::FObjectProperty>(function, STR("Texture"), offsetof(Args, texture), sizeof(void*));
         auto* match = input<U::FBoolProperty>(function, STR("bMatchSize"), offsetof(Args, match_size), 1);
         if (!function_shape(function, 2, offsetof(Args, match_size) + 1, sizeof(Args)) ||
             function->GetReturnProperty() || !texture_property ||
-            texture_property->GetPropertyClass().Get() != find<U::UClass>(texture_class) || !match) return {};
-        auto* texture = import_profile_avatar(world, hex);
-        if (!texture) return {};
+            texture_property->GetPropertyClass().Get() != find<U::UClass>(texture_class) || !match) return false;
         Args args{texture};
         match->SetPropertyValueInContainer(&args, false);
         image->ProcessEvent(function, &args);
+        return true;
+    }
+
+    AvatarWidget mount_avatar(U::UObject* world, U::UObject* tree, U::UObject* canvas, std::string_view hex, double y)
+    {
+        if (hex.empty()) return {};
+        auto* image = construct_child(tree, image_class);
+        if (!exact(image, image_class) || !show(image, Visibility::hit_test_invisible)) return {};
+        auto* texture = import_profile_avatar(world, hex);
+        if (!set_image_texture(image, texture)) return {};
         if (!place(attach(canvas, image), {padding, y + (row_height - avatar_size) / 2}, {avatar_size, avatar_size}, 1))
         {
             if (parent(image) == canvas) no_args(image, STR("/Script/UMG.Widget:RemoveFromParent"));
@@ -816,6 +824,8 @@ namespace
         return plain_struct_set(widget, STR("/Script/UMG.Border:SetBrushColor"), STR("InBrushColor"), linear_color, color) &&
             show(widget, Visibility::hit_test_invisible);
     }
+
+#include "party_hud_surface.inc"
 }
 
 struct surface::Surface::State
@@ -1371,6 +1381,92 @@ void surface::remove_stock_notice(U::UObject* widget)
 {
     if (ready_thread() && exact(widget, wrapper_class))
         no_args(widget, STR("/Script/UMG.Widget:RemoveFromParent"));
+}
+
+void surface::clear_party_hud()
+{
+    if (!ready_thread()) return;
+    clear_party_portrait_camera();
+    remove_stock_notice(party_hud.view.Get());
+    party_hud = {};
+}
+
+std::array<unsigned, 3> surface::party_hud_counts()
+{
+    std::array<unsigned, 3> counts{};
+    if (!ready_thread() || !party_hud.visible || !party_hud.view.Get()) return counts;
+    for (const auto& row : party_hud.slots)
+    {
+        counts[0] += row.card_visible;
+        counts[1] += row.card_visible && row.portrait_ready;
+        counts[2] += row.pointer_visible;
+    }
+    return counts;
+}
+
+void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> rows)
+{
+    if (!ready_thread()) return;
+    if (!live(controller) || rows.empty() || rows.size() > party_hud.slots.size() ||
+        party_hud.controller.Get() != controller)
+    {
+        clear_party_hud();
+        if (!live(controller) || rows.empty() || rows.size() > party_hud.slots.size()) return;
+    }
+    const auto& settings = silverfish::native_session_exit_input::party_hud_preferences();
+    if (!settings.enabled || (!settings.roster && !settings.markers) || menu_is_open(controller))
+    {
+        if (party_hud.visible)
+        {
+            show(party_hud.view.Get(), Visibility::collapsed);
+            party_hud.visible = false;
+        }
+        return;
+    }
+    const auto metrics = viewport_size(controller);
+    if (!metrics.size) return;
+    if (!party_hud.view.Get())
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_party_hud_mount) return;
+        next_party_hud_mount = now + std::chrono::seconds{1};
+        if (!mount_party_hud(controller)) { clear_party_hud(); return; }
+    }
+    const Vec extent = *metrics.size;
+    const auto previous = party_hud.viewport;
+    const bool resized = !previous || previous->x != extent.x || previous->y != extent.y;
+    auto* view = party_hud.view.Get();
+    if (resized && !plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"),
+            STR("Size"), vector_struct, extent))
+    {
+        clear_party_hud();
+        return;
+    }
+    const bool layout_changed = resized || party_hud.preferences != settings;
+    constexpr std::array scales{.8, 1., 1.2};
+    const auto scale = scales[static_cast<std::size_t>(settings.size)];
+    for (std::size_t index = 0; index < party_hud.slots.size(); ++index)
+    {
+        auto& slot = party_hud.slots[index];
+        if (index < rows.size())
+        {
+            if (!update_party_row(slot, rows[index], index, controller, extent, scale, layout_changed, settings))
+            {
+                clear_party_hud();
+                return;
+            }
+        }
+        else if (slot.card_visible || slot.pointer_visible)
+        {
+            show_hud_parts(slot, false, false, false, false);
+            slot.card_visible = slot.pointer_visible = false;
+            slot.marker.reset();
+        }
+    }
+    party_hud.viewport = extent;
+    party_hud.preferences = settings;
+    if (!party_hud.visible)
+        party_hud.visible = show(view, Visibility::hit_test_invisible);
 }
 
 U::UObject* surface::show_stock_travel_cover(U::UWorld* world, U::UObject* controller, bool opaque,

@@ -72,6 +72,7 @@
 #include "stock_quest_journal.hpp"
 #include "stock_prop_motion.hpp"
 #include "stock_guest_prop_carry.hpp"
+#include "stock_guest_profile.hpp"
 #include "native_death.hpp"
 #include "resident_party_view.hpp"
 #include "inventory_wipe.hpp"
@@ -3592,7 +3593,7 @@ namespace
                     silverfish::native_player_callouts::append_status(frame);
                     append_resident_avatar(frame, appearance::capture_guest(connection, *visit), observation::Seat::guest);
                     publish_resident_avatar_motion(connection, visit->scope);
-                    advance_resident_avatar(connection, visit->scope, visit->visit);
+                    advance_resident_avatar(connection, visit->scope, visit->visit, frame);
                     publish_resident_terminal_power(seat, *visit, pawn.name);
                     silverfish::native_guest_primary_input::observe_weapon_cues(pawn.actor, visit->map);
                     append_resident_footsteps(frame, connection, visit->visit);
@@ -4432,7 +4433,7 @@ namespace
             {
                 append_resident_avatar(frame, appearance::capture_host(*observation, scope), observation::Seat::host);
                 if (connection.clients) publish_resident_avatar_motion(connection, scope);
-                advance_resident_avatar(connection, scope);
+                advance_resident_avatar(connection, scope, {}, frame);
             }
             else clear_resident_avatar_projection();
             silverfish::native_host_weather::append_resident(frame, connection);
@@ -8216,17 +8217,30 @@ namespace
             !body->empty() && body->size() <= avatar_body_limit && body->back() == '\n')
         {
             ResidentAvatarProjection next{world, listener.pawn, std::string{(*identity)[0]}, std::string{epoch},
-                std::string{(*identity)[1]}, area, {}};
+                std::string{(*identity)[1]}, area, {}, {}};
             std::string_view lines{*body};
             if (lines == "-\n") lines = {};
-            while (!lines.empty() && next.peers.size() < avatar_peer_limit)
+            while (!lines.empty())
             {
                 const auto end = lines.find('\n');
-                auto row = resident_avatar_row(lines.substr(0, end), next.session, epoch, area);
-                if (!row || end == lines.npos ||
-                    std::ranges::find(next.peers, row->player_id, &appearance::Descriptor::player_id) != next.peers.end())
-                    break;
-                next.peers.push_back(std::move(*row));
+                if (end == lines.npos) break;
+                const auto line = lines.substr(0, end);
+                if (line.starts_with("party\t"))
+                {
+                    auto member = party_hud_row(line);
+                    if (!member || next.party.size() >= party_peer_limit ||
+                        std::ranges::find(next.party, member->player_id, &ResidentAvatarProjection::PartyMember::player_id) !=
+                            next.party.end()) break;
+                    next.party.push_back(std::move(*member));
+                }
+                else
+                {
+                    auto row = resident_avatar_row(line, next.session, epoch, area);
+                    if (!row || next.peers.size() >= avatar_peer_limit ||
+                        std::ranges::find(next.peers, row->player_id, &appearance::Descriptor::player_id) != next.peers.end())
+                        break;
+                    next.peers.push_back(std::move(*row));
+                }
                 lines.remove_prefix(end + 1);
             }
             if (lines.empty())
@@ -8977,6 +8991,17 @@ namespace
         const auto admitted = std::span{pawns}.first(live.size() + 1);
         const auto scope_serial = std::to_string(*visit);
         frame.append("native-resident-party-visit\t").append(scope_serial).append("\nnative-resident-wipe\t1\n");
+        static RC::Unreal::FWeakObjectPtr named_save;
+        static BridgeClock::time_point name_refresh{};
+        static std::string host_name;
+        const auto now = BridgeClock::now();
+        if (named_save.Get() != local.save || now >= name_refresh)
+        {
+            named_save = local.save;
+            name_refresh = now + std::chrono::seconds{2};
+            host_name = silverfish::native_stock_guest_profile::character_name(local.save).value_or("");
+        }
+        if (!host_name.empty()) append_loot_columns(frame, {"native-resident-party-host-name", host_name});
         party_view::maintain(connection.world, admitted);
         party_view::observe_markers(connection, admitted);
         const auto append_casualty = [&](RC::Unreal::AActor* pawn, std::string_view name) {

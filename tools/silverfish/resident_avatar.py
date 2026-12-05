@@ -7,6 +7,7 @@ import re
 from . import native_footsteps
 from .content_paths import named_actor
 from .local_bridge import spatial_cue_matches
+from . import party_hud
 from .party import REQUEST_ID
 
 
@@ -18,7 +19,7 @@ ACK = "resident_avatar_look_ack"
 PROJECT = "native-resident-avatar-project"
 LIMIT = 16
 ROW_LIMIT = 2496
-BODY_LIMIT = LIMIT * (ROW_LIMIT + 1)
+BODY_LIMIT = LIMIT * (ROW_LIMIT + 1) + party_hud.ROW_LIMIT * (2 * party_hud.NAME_LIMIT + 23)
 _SIGNED = re.compile(r"-1|0|[1-9][0-9]{0,9}")
 _REVISION = re.compile(r"[1-9][0-9]{0,15}")
 _ASSET = re.compile(r"/(?:[A-Za-z0-9_-]+/)+([A-Za-z0-9_-]+)\.\1")
@@ -167,8 +168,8 @@ class View:
     def __init__(self):
         self.applied = None
 
-    async def sync(self, bridge, game, session, epoch, rows):
-        if rows is None or not isinstance(session, str) or not REQUEST_ID.fullmatch(session):
+    async def sync(self, bridge, game, session, epoch, rows, party=()):
+        if rows is None or party is None or not isinstance(session, str) or not REQUEST_ID.fullmatch(session):
             return
         area, save = game.get("map"), game.get("save_scope")
         pawn = game.get("pawns", {}).get("local", {}).get("name")
@@ -179,9 +180,12 @@ class View:
         scope = session, epoch, area, save, pawn
         if self.applied is None or self.applied[0] != scope:
             self.applied = scope, None
-        if self.applied[1] == rows:
+        content = rows, party
+        if self.applied[1] == content:
             return
-        body = ("\n".join(rows) + "\n").encode("ascii") if rows else b"-\n"
+        roster = tuple(f"party\t{player}\t{percent}\t{int(downed)}\t{name.encode('utf-8').hex()}"
+                       for player, name, percent, downed in party)
+        body = ("\n".join((*rows, *roster)) + "\n").encode("ascii") if rows or roster else b"-\n"
         identity = "@".join((session, save, pawn))
         try:
             reply = await bridge.command(PROJECT, area, epoch, identity, catalog_body=body,
@@ -189,4 +193,4 @@ class View:
         except (OSError, RuntimeError):
             return
         if self.applied[0] == scope and spatial_cue_matches(game, reply) and reply.get("ack", {}).get("message") == "staged":
-            self.applied = scope, rows
+            self.applied = scope, content

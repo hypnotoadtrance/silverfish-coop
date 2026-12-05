@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock
 
-from tools.silverfish import native_footsteps, resident_avatar as avatar, runtime, service
+from tools.silverfish import native_footsteps, party_hud, resident_avatar as avatar, runtime, service
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -29,6 +29,36 @@ def resident_host():
     return service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation=SESSION),
                         "build", None, "127.0.0.1", 0, False, None,
                         native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
+
+
+class PartyHudRosterTests(unittest.TestCase):
+    def test_each_seat_sees_live_peers_with_exact_health_and_character_names(self):
+        host = SimpleNamespace(
+            last_game={"state": "hosting", "map": OBSERVATORY, "pawns": {"local": {"name": HOST_PAWN}},
+                       party_hud.HOST_NAME: "Höst",
+                       native_footsteps.PLAYER_ROWS: {HOST_PAWN: 4, GUEST_PAWN: 7, "teammate": 11, "reserved": 23}},
+            zone_epoch=VISIT, transitioning=False, stopping=False,
+            native_health_readback=(VISIT, OBSERVATORY, {"host": 54, "first": 63, "second": 20}),
+            party={"players": {role: {"downed": role == "second", "health": 75, "max_health": 100}
+                               for role in ("host", "first", "second", "reserved")}},
+            native_recipients=lambda: {
+                "first": {"pawn": GUEST_PAWN, "connected": True},
+                "second": {"pawn": "teammate", "connected": True},
+                "reserved": {"pawn": "reserved", "connected": False},
+            },
+            store=SimpleNamespace(character_names=lambda admitted: dict(zip(admitted, ("Renée", "Kai"), strict=True))),
+        )
+        self.assertEqual(party_hud.members(host, "host"), ((7, "Renée", 63, False), (11, "Kai", 0, True)))
+        display = party_hud.frame(host, "first")
+        self.assertEqual(party_hud.read_members(display, OBSERVATORY, VISIT),
+                         ((4, "Höst", 54, False), (11, "Kai", 0, True)))
+        self.assertIsNone(party_hud.read_members(display, OBSERVATORY, OTHER_VISIT))
+        display["rows"].append([4, "Duplicate", 100, False])
+        self.assertIsNone(party_hud.read_members(display, OBSERVATORY, VISIT))
+        host.last_game[native_footsteps.PLAYER_ROWS]["teammate"] = 7
+        self.assertEqual(party_hud.members(host, "host"), ())
+        host.transitioning = True
+        self.assertIsNone(party_hud.frame(host, "first"))
 
 
 class ResidentAvatarRowsTests(unittest.TestCase):
@@ -202,6 +232,7 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
             (VISIT, row, VISIT, GUEST_PAWN),
             (VISIT, "-", VISIT, GUEST_PAWN),
             (OTHER_VISIT, row, OTHER_VISIT, GUEST_PAWN),
+            (OTHER_VISIT, f"{row}\nparty\t12\t63\t0\t{('Renée').encode('utf-8').hex()}", OTHER_VISIT, GUEST_PAWN),
         ])
 
         async def reply(payload, timeout, *, skip_if_busy, timing):
@@ -219,22 +250,27 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge = Mock(command=AsyncMock(side_effect=reply))
         await view.sync(bridge, game, SESSION, VISIT, ())
         await view.sync(bridge, game, SESSION, VISIT, ())
-        self.assertEqual(view.applied[1], ())
+        self.assertEqual(view.applied[1], ((), ()))
         bridge.local_bridge.command.assert_awaited_once()
         for _ in range(2):
             await view.sync(bridge, game, SESSION, VISIT, (row,))
-            self.assertEqual(view.applied[1], ())
+            self.assertEqual(view.applied[1], ((), ()))
         await view.sync(bridge, game, SESSION, VISIT, (row,))
-        self.assertEqual(view.applied[1], (row,))
+        self.assertEqual(view.applied[1], ((row,), ()))
         await view.sync(bridge, game, SESSION, VISIT, (row,))
         self.assertEqual(bridge.local_bridge.command.await_count, 4)
 
         await view.sync(bridge, game, SESSION, VISIT, ())
-        self.assertEqual(view.applied[1], ())
+        self.assertEqual(view.applied[1], ((), ()))
         await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,))
-        self.assertEqual(view.applied, ((SESSION, OTHER_VISIT, OBSERVATORY, SAVE, GUEST_PAWN), (row,)))
+        self.assertEqual(view.applied, ((SESSION, OTHER_VISIT, OBSERVATORY, SAVE, GUEST_PAWN), ((row,), ())))
         self.assertIs(bridge._local_status, game)
         self.assertEqual(bridge.local_bridge.command.await_count, 6)
+        party = ((12, "Renée", 63, False),)
+        await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,), party)
+        await view.sync(bridge, game, SESSION, OTHER_VISIT, (row,), party)
+        self.assertEqual(view.applied[1], ((row,), party))
+        self.assertEqual(bridge.local_bridge.command.await_count, 7)
 
     async def test_bridge_requires_native_memory_and_a_framed_roster_body(self):
         bridge = runtime.Bridge(Path("unused"), None)

@@ -2,12 +2,13 @@
 
 #include "title_entry.hpp"
 
+#include <array>
 #include <memory>
 #include <span>
 #include <utility>
 #include <vector>
 
-namespace RC::Unreal { class UFunction; }
+namespace RC::Unreal { class AActor; class UFunction; }
 
 namespace silverfish::native_title_surface
 {
@@ -56,6 +57,20 @@ namespace silverfish::native_title_surface
         RC::Unreal::UObject* button, RC::Unreal::UFunction* function);
     bool press_stock_action_fixture(RC::Unreal::UObject* view, RC::Unreal::UObject* controller,
         RC::Unreal::UObject* button);
+
+    struct PartyRow
+    {
+        std::string_view name;
+        int percent;
+        bool downed;
+        std::optional<std::array<double, 3>> marker;
+        RC::Unreal::AActor* pawn{};
+        RC::Unreal::UObject *head{}, *plumage{}, *eye_material{};
+    };
+
+    void show_party_hud(RC::Unreal::UObject* controller, std::span<const PartyRow> rows);
+    void clear_party_hud();
+    std::array<unsigned, 3> party_hud_counts();
 
     // Operations and destruction of the mounted view belong to the game thread.
     // The caller owns navigation and dispatches the key after the event unwinds.

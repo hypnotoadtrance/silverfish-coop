@@ -1,9 +1,12 @@
     namespace appearance = silverfish::resident_avatar_appearance;
     namespace avatar_view = silverfish::resident_avatar_view;
     namespace avatar_equipment = silverfish::resident_avatar_equipment;
+    namespace party_surface = silverfish::native_title_surface;
     constexpr std::size_t avatar_peer_limit = 16;
     constexpr std::size_t avatar_row_limit = 2496;
-    constexpr std::size_t avatar_body_limit = avatar_peer_limit * (avatar_row_limit + 1);
+    constexpr std::size_t party_peer_limit = 5, party_name_limit = 256;
+    constexpr std::size_t avatar_body_limit = avatar_peer_limit * (avatar_row_limit + 1) +
+        party_peer_limit * (2 * party_name_limit + 23);
 
     template <std::size_t Count>
     std::optional<std::array<std::string_view, Count>> split_fixed_fields(std::string_view text, char separator);
@@ -15,9 +18,43 @@
         RC::Unreal::FWeakObjectPtr world, listener;
         std::string session, visit, binding, map;
         std::vector<appearance::Descriptor> peers;
+        struct PartyMember
+        {
+            std::int32_t player_id;
+            int percent;
+            bool downed;
+            std::string name;
+        };
+        std::vector<PartyMember> party;
     };
 
     ResidentAvatarProjection avatar_projection;
+
+    std::optional<ResidentAvatarProjection::PartyMember> party_hud_row(std::string_view row)
+    {
+        const auto fields = split_fixed_fields<5>(row, '\t');
+        if (!fields || (*fields)[0] != "party") return {};
+        const auto player = title_number<std::int32_t>((*fields)[1]);
+        const auto percent = title_number<int>((*fields)[2]);
+        const auto downed = (*fields)[3];
+        const auto encoded = (*fields)[4];
+        if (!player || *player < 0 || !percent || *percent < -1 || *percent > 100 ||
+            (downed != "0" && (downed != "1" || *percent != 0)) ||
+            encoded.empty() || encoded.size() > 2 * party_name_limit || encoded.size() % 2) return {};
+        std::string name;
+        name.reserve(encoded.size() / 2);
+        for (std::size_t offset = 0; offset < encoded.size(); offset += 2)
+        {
+            const auto* end = encoded.data() + offset + 2;
+            unsigned byte{};
+            const auto read = std::from_chars(end - 2, end, byte, 16);
+            if (read.ec != std::errc{} || read.ptr != end || byte < 32 || byte == 127) return {};
+            name.push_back(static_cast<char>(byte));
+        }
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), static_cast<int>(name.size()), nullptr, 0) <= 0)
+            return {};
+        return ResidentAvatarProjection::PartyMember{*player, *percent, downed == "1", std::move(name)};
+    }
 
     bool avatar_asset(std::string_view value, bool is_class)
     {
@@ -119,12 +156,56 @@
             clear_resident_avatar_motion();
             avatar_equipment::clear();
             avatar_view::clear();
+            party_surface::clear_party_hud();
             avatar_projection = {};
         }
     }
 
+    void advance_party_hud(const observation::Snapshot& seat,
+        std::span<const ResidentAvatarProjection::PartyMember> members)
+    {
+        if (members.empty()) { party_surface::clear_party_hud(); return; }
+        std::array<party_surface::PartyRow, party_peer_limit> rows{};
+        std::array<std::optional<std::int32_t>, observation::host_roster_limit + 1> ids{};
+        const auto players = std::span{seat.pawns}.first(std::min(seat.pawns.size(), ids.size()));
+        std::ranges::transform(players, ids.begin(), [&](const auto& pawn) {
+            return silverfish::native_stock_footsteps::player_id(seat.world, pawn.actor);
+        });
+        std::size_t count{};
+        const auto& local = players.front();
+        for (const auto& member : members)
+        {
+            if (member.player_id == ids.front() || count == rows.size()) continue;
+            std::optional<std::array<double, 3>> marker;
+            const observation::Pawn* match{};
+            for (std::size_t index = 1; index < players.size(); ++index)
+            {
+                if (ids[index] != member.player_id) continue;
+                if (match) { match = nullptr; break; }
+                match = &players[index];
+            }
+            if (match && match->actor != local.actor)
+            {
+                const double dx = match->x - local.x, dy = match->y - local.y, dz = match->z - local.z;
+                if (dx * dx + dy * dy + dz * dz > 500. * 500.)
+                    marker = {match->x, match->y, match->z + (member.downed ? 64. : 118.)};
+            }
+            auto& row = rows[count++];
+            row = {member.name, member.percent, member.downed, marker};
+            if (match)
+                if (const auto rig = avatar_view::components(seat.world, member.player_id); rig && rig->pawn == match->actor)
+                {
+                    row.pawn = rig->pawn;
+                    row.head = rig->head;
+                    row.plumage = avatar_view::portrait_plumage(seat.world, member.player_id);
+                    row.eye_material = rig->eye_material;
+                }
+        }
+        party_surface::show_party_hud(seat.controller, std::span{rows}.first(count));
+    }
+
     void advance_resident_avatar(const observation::Snapshot& seat,
-        std::string_view binding, std::string_view expected_visit = {})
+        std::string_view binding, std::string_view expected_visit, std::string& frame)
     {
         if (avatar_projection.session.empty()) return;
         if (seat.pawns.empty() || avatar_projection.world.Get() != seat.world ||
@@ -141,6 +222,13 @@
                 avatar_equipment::sync(seat.world, peer, *rig);
         render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
             avatar_projection.peers);
+        advance_party_hud(seat, avatar_projection.party);
+        if (environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_HUD_PROOF"))
+        {
+            const auto [rows, portraits, pointers] = party_surface::party_hud_counts();
+            std::format_to(std::back_inserter(frame), "native-party-hud-proof\t{}\t{}\t{}\t{}\n",
+                avatar_projection.party.size(), rows, portraits, pointers);
+        }
     }
 
     struct ResidentAvatarRow
