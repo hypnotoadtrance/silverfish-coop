@@ -377,6 +377,8 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         table = "/QuestMod/Tables/Contracts.Contracts"
         mounted = journal.parse_dialogue_input(report(actor, "MountedQuest", 0, -7, table))
         self.assertEqual(mounted.target, f"{SESSION}@{VISIT}@12@!step|{actor}|MountedQuest|0|-7|{table}")
+        spawned = journal.parse_dialogue_input(report("-", "MountedQuest", 1, 2, table))
+        self.assertEqual(spawned.target, f"{SESSION}@{VISIT}@12@!step|-|MountedQuest|1|2|{table}")
         for invalid in ("", "/QuestMod/Tables/Contracts", table + "|Extra"):
             self.assertIsNone(journal.parse_dialogue_input(report(actor, "MountedQuest", 0, -7, invalid)))
         for path, quest, first, last in (
@@ -389,6 +391,8 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             (actor, "QPO_WallTape", 1, -7),
             (actor, "QPO_WallTape", "01", 2),
             (actor, "QPO_WallTape", 1, 2**31),
+            ("-", "MountedQuest", 0, -7),
+            ("-", "MountedQuest", 2, 1),
         ):
             self.assertIsNone(journal.parse_dialogue_input(report(path, quest, first, last)))
 

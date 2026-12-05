@@ -3,6 +3,7 @@
     constexpr auto trigger_rewards_path = STR("/Game/Classes/ScriptingActors/Quest_Trigger_BP.Quest_Trigger_BP_C:QuestRewards");
     constexpr auto trigger_xp_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:GivePlayer_XP");
     constexpr auto trigger_nullify_path = STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:Nullify_Quest");
+    constexpr std::string_view runtime_trigger = "-";
 
     bool quest_trigger_signal(U::UFunction* function)
     {
@@ -15,7 +16,7 @@
         if (!live(world)) return nullptr;
         auto* actor = U::Cast<U::AActor>(object);
         auto* type = find<U::UClass>(trigger_type_path);
-        if (!live(actor) || !type || !actor->IsA(type) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+        if (!live(actor) || !type || !actor->IsA(type) ||
             !silverfish::native_zone::visible_actor_level(actor, world)) return nullptr;
         auto* klass = actor->GetClassPrivate();
         auto* rewards = klass->GetFunctionByNameInChain(U::FName{STR("QuestRewards")});
@@ -144,11 +145,11 @@
             recipe.increment <= recipe.final - step && (recipe.required == -1 || recipe.required == step);
     }
 
-    bool has_world_objective_handler(const QuestTriggerRecipe& recipe)
+    bool has_world_objective_handler(const U::FName& key, std::string_view table)
     {
         // These stock objectives already settle after physical proof from their world actor.
-        if (!recipe.table.empty()) return false;
-        const auto id = recipe.key.ToString();
+        if (!table.empty()) return false;
+        const auto id = key.ToString();
         return id == STR("Sub_Valve") || id == STR("Jmr_FloodPlains") ||
             id == STR("Jmr_Lake") || id == STR("Jmr_CrossRoads");
     }
@@ -193,16 +194,25 @@
         auto* save = dialogue_save(world, host);
         auto recipe = quest_trigger_recipe(actor, save, journal);
         if (!recipe) return;
+        const bool spawned = !actor->HasAnyFlags(U::RF_WasLoaded);
+        if (spawned)
+        {
+            auto* force = field<U::FBoolProperty>(actor, STR("ForceComplete"));
+            // Spawned stock triggers have no shared actor identity. Keep this
+            // report limited to a quest step with no reward or forced completion.
+            if (!force || force->GetPropertyValueInContainer(actor) || recipe->rewards.present) return;
+        }
         if (recipe->wrong_definition)
         {
             call.PreventOriginalFunctionCall();
             return;
         }
-        if (has_world_objective_handler(*recipe) || (!host && !turnins_fit(1))) return;
+        if (host && spawned) return;
+        if (has_world_objective_handler(recipe->key, recipe->table) || (!host && !turnins_fit(1))) return;
         const bool forced = !recipe->row;
         const int before = forced ? 0 : journal.step->GetPropertyValueInContainer(recipe->row);
         if (!forced && !active_trigger_step(*recipe, before)) return;
-        const auto path = RC::to_utf8_string(actor->GetPathName());
+        const auto path = spawned ? std::string{runtime_trigger} : RC::to_utf8_string(actor->GetPathName());
         const auto id = wire_id(recipe->key);
         if (path.size() > 384 || id.empty()) return;
         const int after = forced ? nullified_quest_step : before + recipe->increment;
@@ -432,6 +442,29 @@
         return restored && forget_row() ? unavailable : unverified;
     }
 
+    std::string_view settle_runtime_trigger(U::UObject* save, std::string_view id, int before, int after,
+        std::string_view table)
+    {
+        QuestMap journal;
+        const auto key = known_name(id);
+        if (!key || !journal.bind(save)) return "stock_dialogue_trigger_unavailable";
+        const auto* stock = stock_table(journal);
+        const auto* definition = table.empty() ? (stock ? stock->FindRowUnchecked(*key) : nullptr) :
+            journal::loaded_template(journal.type, id, table);
+        auto* row = journal.entries.find_value(journal.entries.data(save), *key);
+        if (!journal.same_definition(row, definition) || !journal.track->GetPropertyValueInContainer(row).IsNone())
+            return "stock_dialogue_trigger_unavailable";
+        if (has_world_objective_handler(*key, table) || after > journal.final->GetPropertyValueInContainer(row))
+            return "stock_dialogue_trigger_unavailable";
+        // Without a shared actor ID, the witnessed step is absolute. A
+        // repeated report must never add another increment.
+        const int current = journal.step->GetPropertyValueInContainer(row);
+        if (current < 1 || current >= after) return "already-applied";
+        if (current != before) return "stock_dialogue_trigger_out_of_order";
+        journal.step->SetPropertyValueInContainer(row, after);
+        return "applied";
+    }
+
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
     {
         std::array<std::string_view, 5> fields{};
@@ -449,11 +482,13 @@
             !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
+        if (path == runtime_trigger)
+            return forced ? "stock_dialogue_trigger_invalid" : settle_runtime_trigger(save, id, *before, *after, table);
         auto* actor = quest_trigger_actor(placed_script_actor(world, path), world);
         if (!actor) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
-        if (!recipe || recipe->wrong_definition || has_world_objective_handler(*recipe) ||
+        if (!recipe || recipe->wrong_definition || has_world_objective_handler(recipe->key, recipe->table) ||
             wire_id(recipe->key) != id || recipe->table != table)
             return "stock_dialogue_trigger_unavailable";
         if (forced)
