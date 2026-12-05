@@ -3345,6 +3345,24 @@ async def merchant_guest_screen(fixture, client, guid):
     return merchant_sample(row)
 
 
+async def interrupt_menu_control(client):
+    """Close the real private QUIC link briefly without changing the Unreal endpoint."""
+    visit = client.stock_interaction_scope()
+    binding = client.native_bound_visit_scope()
+    assert visit and binding and binding[1:] == (visit[0], visit[1], visit[3])
+    previous_retry = client.next_retry
+    delayed = max(previous_retry, time.monotonic() + 3)
+    client.next_retry = delayed
+    try:
+        await client.transport.disconnect()
+        assert not client.transport.connected
+        await asyncio.sleep(.2)
+        assert client.stock_interaction_scope() is None and client.native_bound_visit_scope() == binding
+    finally:
+        if client.next_retry == delayed:
+            client.next_retry = previous_retry
+
+
 async def prove_guest_merchant(shared, fixture, client, identity):
     assert client.shop_view is not None, "The host did not advertise the native stock merchant view"
     seed = await message(shared / "b-stock-merchant-staged.json", lambda row: quick_slot_match(identity, row), timeout=14)
@@ -3412,10 +3430,29 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     runtime.write_json(shared / "a-stock-merchant-sold.json", {**identity, "guid": guid, "price": price})
     await message(shared / "b-stock-merchant-sold.json", lambda row: quick_slot_match(identity, row), timeout=10)
 
+    interrupt = runtime.read_json(shared / SELECTABLE_SETTINGS).get("interrupt_menu_control") is True
+    attempts = []
+    transport_request = client.transport.request
+
+    async def lose_purchase_reply(payload, *args, **options):
+        action, target = payload.get("action"), payload.get("target")
+        if action != "native-finite-shop-buy" or not target.startswith(guid + "@"):
+            return await transport_request(payload, *args, **options)
+        attempts.append(payload["operation_id"])
+        reply = await transport_request(payload, *args, **options)
+        assert reply.get("ok") is True, reply
+        if len(attempts) == 1:
+            await interrupt_menu_control(client)
+            raise link.ActionTimeout("private lost reply after the stock buyback")
+        return reply
+
     purchase_started = time.monotonic_ns()
-    press = await fixture.action(65, guid)
-    assert press == f"stock-shop-buyback-pressed\t{guid}".encode("ascii"), press
-    purchase = await wait_for(lambda: outcome("native_shop_view_purchased"), "the same exact rifle buying back", timeout=12)
+    with patch.object(client.transport, "request", lose_purchase_reply) if interrupt else nullcontext():
+        press = await fixture.action(65, guid)
+        assert press == f"stock-shop-buyback-pressed\t{guid}".encode("ascii"), press
+        purchase = await wait_for(lambda: outcome("native_shop_view_purchased"), "the same exact rifle buying back", timeout=12)
+    if interrupt:
+        assert attempts == [purchase["operation_id"]] * 2, attempts
     receipt = purchase["native_finite_purchase"]
     paid = receipt["wallet_before"] - receipt["wallet_after"]
     assert paid > 0 and receipt["inventory_row"]["guid"] == guid, receipt
@@ -3431,6 +3468,7 @@ async def prove_guest_merchant(shared, fixture, client, identity):
         "sale_ready_ms": sale_ready_ms, "purchase_ready_ms": purchase_ready_ms,
         "sale_catalog_in_reply": sale.get("catalog_in_reply", False),
         "purchase_catalog_in_reply": purchase.get("catalog_in_reply", False),
+        "purchase_recovered_after_disconnect": bool(attempts),
     })
 
 
@@ -4474,6 +4512,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     began = time.time()
     target = native_board_contract.menu_target(visit, menu["board"], MOUNTED_JOURNAL_QUEST)
     discarded = None
+    interrupt = runtime.read_json(shared / SELECTABLE_SETTINGS).get("interrupt_menu_control") is True
     allow_replay = asyncio.Event()
     transport_request = client.transport.request
 
@@ -4486,6 +4525,8 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
         result = await transport_request(payload, *args, **options)
         if matches and discarded is None and result.get("ok") is True:
             discarded = payload["operation_id"]
+            if interrupt:
+                await interrupt_menu_control(client)
             raise link.ActionTimeout("private lost reply after the stock board payout")
         return result
 
@@ -4545,6 +4586,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     runtime.write_json(shared / "a-mounted-followup-proof.json", {
         **identity, "verified": True, "redeemed": redeemed, "parent": completed, "followup": followup,
         "replay_unchanged": True, "rewards": [ready["cash"], ready["xp"]],
+        "turnin_recovered_after_disconnect": interrupt and discarded is not None,
         **({"stock_id_followup": stock_id_followup} if not voucher else {}),
         **({"debt": voucher_debt, "live_bandage_guid": bandage, "lost_reply_recovered": discarded is not None,
             "objective_guid": objective, "objective_units": [9, 8]}
@@ -5245,11 +5287,13 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             "merged_narrative": page, "note_replayed": True, "scripted_flag": {SCRIPTED_DIALOGUE_FLAG: 1},
         })
         await message(shared / "b-stock-simmi-dialogue-retired.json", match, timeout=12)
-        if ready["stock_id_followup"]:
-            await wait_for(lambda: client.stock_quest_journal.applied is not None and
-                           all(not entry.startswith(SIMMI_QUEST + "|")
-                               for entry in client.stock_quest_journal.applied.split(",")),
-                           "the mounted follow-up retirement before the ordinary Simmi offer", timeout=8)
+        await wait_for(lambda: client.stock_quest_journal.applied is not None and
+                       all(not entry.startswith(SIMMI_QUEST + "|")
+                           for entry in client.stock_quest_journal.applied.split(",")),
+                       "the Fine Vintage row to clear before the ordinary Simmi offer", timeout=8)
+        async with asyncio.timeout(5):
+            while await fixture.action(74, "mounted-view-stock-id-child") != b"stock-mounted-journal-absent":
+                await asyncio.sleep(.1)
         await fixture.action(73)
         interaction = await interact()
         responses = []
@@ -5266,7 +5310,15 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         assert board == SIMMI_BOARD and int(opened) > 0, result
         assert "stock-simmi-jobs-pressed" in responses, responses
         selected = (await fixture.action(69)).decode("utf-8")
-        assert selected.startswith(f"stock-board-accept-pressed\t{SIMMI_QUEST}\t{opened}\t"), selected
+        if not selected.startswith(f"stock-board-accept-pressed\t{SIMMI_QUEST}\t{opened}\t"):
+            screen = client.wire_board.stock_open
+            runtime.write_json(shared / "a-stock-simmi-accept-edge.json", {
+                **identity, "result": selected, "open": int(opened),
+                "projected_offer": screen is not None and SIMMI_QUEST in screen.offers,
+                "status": client.last_game.get(native_board_contract.MENU_KEY),
+                "quest_row": (await fixture.action(74, "mounted-view-stock-id-child")).decode("utf-8"),
+            })
+            raise AssertionError(selected)
         settled = await message(shared / "b-stock-simmi-accepted.json", match, timeout=12)
         entry = await verify_guest_quest_row(client, SIMMI_QUEST, settled["journal_row"])
         runtime.write_json(shared / "a-stock-simmi-proof.json", {
