@@ -290,6 +290,30 @@ def _inventory_difference(before, after):
             "changed_stash_items": _changed_inventory_rows(stashes_before, stashes_after)}
 
 
+def _continuous_inventory_matches(before, after):
+    def read(body):
+        layout, *rows = body.splitlines()
+        durable = sorted(row for row in rows if not row.startswith(b"timed-effects\t"))
+        (timed,) = (row for row in rows if row.startswith(b"timed-effects\t"))
+        _, version, clock, encoded = timed.split(b"\t", 3)
+        assert version == b"2"
+        now = int(clock)
+        deadlines = {}
+        if encoded != b"-":
+            for effect in encoded.split(b";"):
+                name, remaining = effect.split(b":", 1)
+                remaining_ticks = int(remaining)
+                assert name and name not in deadlines and remaining_ticks >= 0
+                deadlines[name] = now + remaining_ticks
+        return layout, durable, now, deadlines
+
+    layout, rows, clock, deadlines = read(before)
+    latest_layout, latest_rows, latest_clock, latest_deadlines = read(after)
+    remaining = {name: end for name, end in deadlines.items() if end >= latest_clock}
+    return (layout == latest_layout and rows == latest_rows and latest_clock >= clock
+            and remaining == latest_deadlines)
+
+
 async def cold_guest(shared, client, pause_exit, identity):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, stock_pause_exit, wait_for
     from ._native_stock_zone_travel_fixture import StockZoneFixture, quick_slot_row
@@ -914,14 +938,15 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
 
     recovered = await wait_for(reclaimed, "the same exact native character bound on the original host", timeout=38)
     recovered_inventory, recovered_body = await _inventory(engine.bridge, current, recovered)
-    if recovered_inventory != inventory:
+    inventory_matches = _continuous_inventory_matches(inventory_body, recovered_body)
+    if not inventory_matches:
         runtime.write_json(_path(shared, "b", "inventory-mismatch"), {
             **ready, "verified": False, "host_guest_pawn": recovered, "same_native_pawn": recovered == pawn,
             "lease_reserved_and_reclaimed": True, "same_unreal_driver": True, "new_quic_link": True,
             "inventory_before": inventory, "inventory_after": recovered_inventory,
             **_inventory_difference(inventory_body, recovered_body),
         })
-    assert recovered_inventory == inventory, (inventory, recovered_inventory)
+    assert inventory_matches, (inventory, recovered_inventory)
     mirror = assert_checkpoint_unchanged(engine, checkpoint, revision, files)
     runtime.write_json(_path(shared, "b", "outcome"), {
         **ready, "verified": True, "host_guest_pawn": recovered, "lease_reserved_and_reclaimed": True,
