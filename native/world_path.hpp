@@ -22,7 +22,7 @@ namespace silverfish::world_path
                 continue;
             }
             if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                  (c >= '0' && c <= '9') || c == '_')) return false;
+                  (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
             after_slash = false;
         }
         return true;

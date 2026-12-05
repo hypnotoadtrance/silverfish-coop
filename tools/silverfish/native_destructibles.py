@@ -9,7 +9,7 @@ RESIDENT_REPLY = "native-resident-breakables-reply"
 MAX_ROSTER_BYTES = 30 * 1024
 _MAX_ACTORS = 512
 _ACTOR_ID = re.compile(r"[A-Za-z0-9_]{1,96}")
-_STREAM_ID = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
+_STREAM_ID = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel(?:\.[A-Za-z0-9_-]+)?")
 
 
 def valid_roster(ids):

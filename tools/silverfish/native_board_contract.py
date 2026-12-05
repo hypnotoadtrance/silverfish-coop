@@ -26,7 +26,7 @@ MENU_REPLY = "native-board-menu-reply"
 REFUSAL = "stock_board_contract_"
 VISIT_ID = re.compile(r"[0-9a-f]{32}")
 BOARD_PATH = re.compile(
-    r"[A-Za-z0-9_-]+_C (?P<map>/[A-Za-z0-9_/]+)\.(?P<level>[A-Za-z0-9_]+)"
+    r"[A-Za-z0-9_-]+_C (?P<map>/[A-Za-z0-9_/-]+)\.(?P<level>[A-Za-z0-9_-]+)"
     r":PersistentLevel\.[A-Za-z0-9_-]+"
 )
 STREAM_PREFIX = "stream:"

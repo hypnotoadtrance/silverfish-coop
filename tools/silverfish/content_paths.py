@@ -12,7 +12,7 @@ _ITEM = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1_C")
 _ASSET = re.compile(rf"{_ASSET_DIRECTORY}({_ASSET_NAME})\.\1")
 _TABLE = re.compile(rf"{_ASSET_DIRECTORY}{_ASSET_NAME}\.{_ASSET_NAME}")
 _QUEST = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}")
-_LEVEL_ACTOR = re.compile(r"(/[A-Za-z0-9_/]+)\.([A-Za-z0-9_]+):PersistentLevel\.[A-Za-z0-9_-]+")
+_LEVEL_ACTOR = re.compile(r"(/[A-Za-z0-9_/-]+)\.([A-Za-z0-9_-]+):PersistentLevel\.[A-Za-z0-9_-]+")
 TABLE_OBJECT_PATH_LIMIT = 180
 
 

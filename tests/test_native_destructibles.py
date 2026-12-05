@@ -10,13 +10,13 @@ from tools.silverfish.travel import OBSERVATORY
 
 class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
     def test_stream_actor_needs_its_exact_scope_marker(self):
-        level = "/CoopPack/Maps/Dock.RedDock:PersistentLevel"
+        level = "/Coop-Pack/Maps/Dock-Instance.Red-Dock:PersistentLevel"
         actor = level + ".Plank_C_1"
         self.assertTrue(valid_roster(["Plank_C_1"]))
         self.assertTrue(valid_roster([level, actor, "Plank_C_1"]))
         self.assertTrue(valid_roster([level, "Plank_C_1"]))
         self.assertFalse(valid_roster([actor, "Plank_C_1"]))
-        self.assertFalse(valid_roster([level, level.replace("RedDock", "OtherDock") + ".Plank_C_1"]))
+        self.assertFalse(valid_roster([level, level.replace("Red-Dock", "Other-Dock") + ".Plank_C_1"]))
         self.assertFalse(valid_roster([level, level]))
 
     async def test_resident_guest_projects_a_covered_empty_level_once(self):
@@ -51,7 +51,8 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command.await_args.args[-1], level)
 
     async def test_late_guest_gets_broken_streamed_room_after_host_streams_it_out(self):
-        host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
+        store = Mock(status=Mock(return_value={"world": {}}), character_names=Mock(return_value={}))
+        host = service.Host(store, Mock(generation="a" * 32),
                             "build", None, "127.0.0.1", 0, False, None,
                             native_backend="cpp", native_events=False, native_guest=True, native_zones=True)
         host.roles = lambda: {"host": "host", "guest": "late-scout"}

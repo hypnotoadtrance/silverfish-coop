@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock
 
 from tools.silverfish.__main__ import execute, parser
-from tools.silverfish import native_map_preflight
+from tools.silverfish import authored_loot, content_paths, native_board_contract, native_map_preflight, native_stock_door, native_stock_switch
 from tools.silverfish.authored_routes import AUTHORED_ROUTES, MAPS, ROUTE_MAPS, AuthoredRoute
 from tools.silverfish.control import write_json
 from tools.silverfish.generate_authored_exit_registry import render, render_wall_routes
@@ -56,7 +56,7 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovered_door_only_departs_on_a_stock_ticket_and_verified_map(self):
         host = self.host()
-        destination = "/ShelterPack/Maps/ServiceRoom"
+        destination = "/Shelter-Pack/Maps/Service-Room"
         route = AuthoredRoute(CROSSROADS, destination, "ServiceHatch", "door", "CustomDoor_1", "-", 7, discovered=True)
         bridge = SimpleNamespace(command=AsyncMock(return_value={"ack": {"message": "map-package:missing"}}),
                                  snapshot=Mock(return_value=None))
@@ -71,6 +71,25 @@ class NativeAuthoredDispatchTests(unittest.IsolatedAsyncioTestCase):
         host.travel_refusal.assert_called_once_with(destination, {"host": "host"}, exit_crossing=None)
         host.switch_zone.assert_awaited_once_with(bridge, None, destination, "ServiceHatch", {"host": "host"},
                                                 authored_plan=route, recheck_party=True, exit_crossing=24)
+
+    def test_hyphenated_map_keeps_the_same_persistent_and_streamed_actor_scope(self):
+        area = "/Shelter-Pack/Maps/Service-Room"
+        streamed = "/Shelter-Pack/Maps/Lower-Hall_Instance_23"
+        persistent_path = f"{area}.Service-Room:PersistentLevel.Actor_C_7"
+        streamed_path = f"{streamed}.Lower-Hall:PersistentLevel.Actor_C_7"
+        self.assertEqual(content_paths.actor_source_map(persistent_path), area)
+        self.assertEqual(content_paths.actor_source_map(f"{area}|{streamed_path}"), area)
+        self.assertTrue(native_stock_door.matches_area(f"Actor_C {persistent_path}", area))
+        self.assertTrue(native_stock_door.matches_area(f"stream:Actor_C {streamed_path}", area))
+        self.assertEqual(native_stock_switch.actor_package(f"Actor_C {streamed_path}"), streamed)
+        self.assertTrue(native_board_contract.board_matches_map(f"Actor_C {persistent_path}", area))
+        self.assertTrue(native_board_contract.board_matches_map(f"stream:Actor_C {streamed_path}", area))
+        runtime_crate = f"LootCrate_Small_BP_C /Game/Test/Test.Test_C runtime:{area}:17|{streamed}.Lower-Hall:PersistentLevel"
+        self.assertEqual(authored_loot.crate_area(runtime_crate), area)
+        self.assertFalse(native_stock_door.matches_area(f"Actor_C {persistent_path}", CROSSROADS))
+        self.assertIsNone(content_paths.actor_source_map(persistent_path.replace(".Service-Room", ".Other-Room")))
+        for invalid in ("/Shelter-Pack/../Service-Room", "/Shelter-Pack//Service-Room", area + "?listen"):
+            self.assertFalse(native_map_preflight.valid_campaign_package(invalid))
 
     async def test_discovered_overlap_requires_cooked_map_before_switch(self):
         host = self.host()

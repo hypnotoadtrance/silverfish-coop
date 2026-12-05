@@ -532,8 +532,8 @@ DISCOVERED_CAPACITIES = {"LootCrate_Small_BP_C": 2, **{
     if family in _DISCOVERED_LOCK_FAMILIES
     or family not in LOCKABLE_CONTAINER_CLASSES and (family not in RANDOM_LID_CLASSES or family == _DUMPSTER_FAMILY)
 }}
-_RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/]+):([1-9][0-9]{0,4})")
-_RUNTIME_LEVEL = re.compile(r"(/[A-Za-z0-9_/]+)\.[A-Za-z0-9_]+:PersistentLevel")
+_RUNTIME_SOURCE = re.compile(r"runtime:(/[A-Za-z0-9_/-]+):([1-9][0-9]{0,4})")
+_RUNTIME_LEVEL = re.compile(r"(/[A-Za-z0-9_/-]+)\.[A-Za-z0-9_-]+:PersistentLevel")
 
 
 def runtime_crate(crate: object) -> bool:

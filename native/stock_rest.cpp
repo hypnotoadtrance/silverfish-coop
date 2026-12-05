@@ -341,10 +341,11 @@ namespace
         return true;
     }
 
-    bool named_object(RC::StringViewType name)
+    bool named_object(RC::StringViewType name, bool allow_hyphens = false)
     {
-        return !name.empty() && name.size() <= 96 && std::ranges::all_of(name, [](auto c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+        return !name.empty() && name.size() <= 96 && std::ranges::all_of(name, [allow_hyphens](auto c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '_' || (allow_hyphens && c == '-');
         });
     }
 
@@ -365,7 +366,7 @@ namespace
         if (path.size() > 256 || level == path.npos || dot == owner.npos) return false;
         const auto package = owner.substr(0, dot);
         return package != map && silverfish::world_path::package(package) &&
-            named_object(owner.substr(dot + 1)) && named_object(path.substr(level + separator.size()));
+            named_object(owner.substr(dot + 1), true) && named_object(path.substr(level + separator.size()));
     }
 
     bool visible_level_actor(Unreal::UObject* actor, Unreal::UObject* world)

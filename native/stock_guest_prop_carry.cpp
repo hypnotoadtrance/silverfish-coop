@@ -181,10 +181,10 @@ namespace
         const auto dot = level.find('.');
         const auto instance = view.substr(separator + marker.size());
         const auto word = [](unsigned char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
         };
         if (dot == level.npos || instance.empty() || instance.size() > 100 ||
-            !std::ranges::all_of(instance, [&](unsigned char c) { return word(c) || c == '-'; })) return {};
+            !std::ranges::all_of(instance, word)) return {};
         const auto package = level.substr(0, dot);
         const auto export_name = level.substr(dot + 1);
         const auto asset_name = package.substr(package.rfind('/') + 1);
