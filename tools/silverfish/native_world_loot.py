@@ -206,7 +206,12 @@ class ResidentCrateProjection:
 
         def needs_projection(crate):
             if native_loot.runtime_crate(crate):
-                return states.get(crate, {}).get("state") == "ready"
+                if states.get(crate, {}).get("state") != "ready":
+                    self.retry.pop(crate, None)
+                    return False
+                if crate in self.retry and self.retry[crate][2] != rolls[crate].get("id"):
+                    del self.retry[crate]
+                return now >= self.retry.get(crate, (0.,))[0]
             if native_loot.resident_vehicle(crate, area):
                 roll = rolls[crate]
                 generation = roll.get("id"), roll.get("lid_roll")
@@ -244,10 +249,13 @@ class ResidentCrateProjection:
         except RuntimeError as error:
             if str(error) != "native_loot_crate_input_scope_unavailable":
                 raise
-            if native_loot.resident_placed_crate(crate):
-                delay = min(self.retry.get(crate, (0., .125))[1] * 2, 16.)
-                generation = (rolls[crate].get("id"), angle) if lid else None
-                self.retry[crate] = time.monotonic() + delay, delay, generation
+            roll_id = rolls[crate].get("id")
+            if lid:
+                generation = roll_id, angle
+            else:
+                generation = roll_id if native_loot.runtime_crate(crate) else None
+            delay = min(self.retry.get(crate, (0., .125))[1] * 2, 16.)
+            self.retry[crate] = time.monotonic() + delay, delay, generation
             self.cursor = crate
             return game
         if (reply.get("state"), reply.get("map"), reply.get("pawns", {}).get("local", {}).get("name")) != (

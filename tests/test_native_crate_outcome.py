@@ -3,7 +3,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 import time
 import unittest
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock, call, patch
 import uuid
 
 from tools.silverfish import link, native_crate_outcome as transfer, native_guest_ui, native_inventory_grant
@@ -439,6 +439,35 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(snapshot, projected)
         self.assertEqual(bridge.command.await_count, 2)
         self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [stale, ready])
+
+    async def test_runtime_projection_backs_off_until_fresh_readiness_or_roll(self):
+        crate = runtime_crate(1)
+        rolls = {crate: {"map": OBSERVATORY, "crate": crate, "id": "a" * 32}}
+        game = {"state": "connected", "map": OBSERVATORY, "pawns": {"local": {"name": "guest pawn"}},
+                "native_loot_crates": {crate: {"state": "ready"}}}
+        bridge = SimpleNamespace(command=AsyncMock(
+            side_effect=RuntimeError("native_loot_crate_input_scope_unavailable")))
+        projection = native_world_loot.ResidentCrateProjection()
+        clock = SimpleNamespace(now=0.)
+        with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=lambda: clock.now)):
+            for tick in range(120):
+                clock.now = tick / 20
+                self.assertIs(await projection.sync(bridge, game, rolls, "scope"), game)
+            self.assertEqual(bridge.command.await_count, 5)
+
+            absent = {**game, "native_loot_crates": {}}
+            self.assertIs(await projection.sync(bridge, absent, rolls, "scope"), absent)
+            self.assertEqual(bridge.command.await_count, 5)
+            self.assertIs(await projection.sync(bridge, game, rolls, "scope"), game)
+            self.assertEqual(bridge.command.await_count, 6)
+
+            projected = {**game, "native_loot_crates": {
+                crate: {"state": "exhausted", "map": OBSERVATORY, "crate": crate}}}
+            bridge.command.side_effect = None
+            bridge.command.return_value = projected
+            next_roll = {crate: {**rolls[crate], "id": "b" * 32}}
+            self.assertIs(await projection.sync(bridge, game, next_roll, "scope"), projected)
+            self.assertEqual(bridge.command.await_count, 7)
 
     async def test_resident_projection_exhausts_only_the_matching_persistent_stock_roll(self):
         recorded = self.crate
