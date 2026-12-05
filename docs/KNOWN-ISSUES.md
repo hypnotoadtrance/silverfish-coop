@@ -6,7 +6,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 1. Retest the **party HUD** and **Multiplayer Options** on Steam. Isolated play covered two resolutions, the full five-player roster before and after movement, night portraits, the five-metre threshold, health updates after a revive in either direction, and removal after leaving. The menu controls, stock sound assets, and navigation rules passed isolated checks. Try both revive directions, physical menu navigation, and audible hover and clicks on Steam. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
 2. Compare the stock menu and interaction presentation with the same users on Steam, including public joining, save management, trade, travel, revive, and party wipe.
-3. Capture networking and frame timing under active Steam gameplay. The five-player local Depot test kept the 20 Hz heartbeat and peaked at 540 kbps sent from the host. One host and two guest frame intervals crossed 50 ms while all five copies rendered on the same PC. [Measured results](NATIVE-INTEGRATION.md#private-package-without-lua)
+3. Capture networking and frame timing under active Steam gameplay. The five-player local Depot comparison held roughly 20 heartbeats per second with the HUD on and off. The host's 99th-percentile frame interval stayed in the same histogram bucket and two slow host frames occurred with the HUD on. Separate PCs are needed to investigate those spikes and the reported Steam traffic. [Measured results](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. For a door or container, report when the animation, sound, or loot first appeared and when the new state became usable. In the 92 ms Direct IP delay test, the local previews arrived within 100 ms and confirmed state could take longer. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
@@ -27,7 +27,7 @@ Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. La
 
 ## Next two-PC Steam retest
 
-Use one campaign for the checks that fit your route. Start with the first four rows. Compare observations on both PCs before repeating a report, and note which player performed the action.
+Use one campaign for the checks that fit your route. Start with the first four rows. Compare observations on both PCs before repeating a report, and note which player performed the action. For the performance check, enable the timing report on both PCs before launching. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
 | Route | What to check |
 | --- | --- |
