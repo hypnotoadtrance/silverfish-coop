@@ -9,6 +9,7 @@ import time
 from . import native_inventory, party
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import ProjectionRetry
 
 
 TAG = "native-stock-door"
@@ -39,7 +40,6 @@ _OFFSET = ("x", "y", "z")
 _RESIDENT_COMMAND_BYTES = 1536
 _RESIDENT_PROJECT_ROWS = 13
 _MAX_DOOR_ROWS = 240
-_UNAVAILABLE_DOOR_RETRY = .15
 
 
 def actor_map(actor):
@@ -143,8 +143,7 @@ class GuestView:
         self.snapshot_sequence = 0
         self.receipts = {}
         self.project_cursor = 0
-        self.projection_visit = None
-        self.unavailable = {}
+        self.projection_retry = ProjectionRetry(_MAX_DOOR_ROWS)
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
@@ -153,8 +152,7 @@ class GuestView:
             self.snapshot_sequence = 0
             self.receipts.clear()
             self.project_cursor = 0
-            self.projection_visit = None
-            self.unavailable.clear()
+            self.projection_retry.bind(None)
 
     def accept(self, gameplay, delta, area, epoch, actor):
         if (not isinstance(delta, dict) or (delta.get("map"), delta.get("epoch")) != (area, epoch)
@@ -242,9 +240,7 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
     tracked_visit = resident_visit is not None and resident_view is not None
     if tracked_visit:
         resident_view._visit(area, epoch)
-        if resident_view.projection_visit != resident_visit:
-            resident_view.projection_visit = resident_visit
-            resident_view.unavailable.clear()
+        resident_view.projection_retry.bind(resident_visit)
     now = time.monotonic() if tracked_visit else 0.
     rotate = tracked_visit and len(candidates) > 1
     start = resident_view.project_cursor % len(candidates) if rotate else 0
@@ -257,8 +253,7 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
                 or any(type(expected.get(axis)) not in (float, int) or not -10000 <= expected[axis] <= 10000 for axis in _OFFSET)
                 or matches(local.get(name, {}), expected)):
             continue
-        if (tracked_visit and not immediate and (waiting := resident_view.unavailable.get(name))
-                and now < waiting[1] and waiting[0] == expected):
+        if tracked_visit and not immediate and resident_view.projection_retry.waiting(name, expected, now):
             continue
         row = "|".join((name, *("1" if expected[flag] else "0" for flag in _FLAGS),
                         *(str(expected[key]) for key in (*_ANGLES, *_OFFSET))))
@@ -305,14 +300,11 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
             raise RuntimeError("Stock hinged door projection receipt did not match the requested actors")
         if not matches_local_scope(game, result) or result["sequence"] < game.get("sequence", 0):
             return game
-        if tracked_visit and resident_view.projection_visit == resident_visit:
-            deadline = time.monotonic() + _UNAVAILABLE_DOOR_RETRY
+        if tracked_visit and resident_view.projection_retry.scope == resident_visit:
+            retry = resident_view.projection_retry
+            deadline = time.monotonic() + retry.delay
             for index, (name, expected) in enumerate(batch, 1):
-                resident_view.unavailable.pop(name, None)
-                if deferred.get(index):
-                    if len(resident_view.unavailable) == _MAX_DOOR_ROWS:
-                        del resident_view.unavailable[next(iter(resident_view.unavailable))]
-                    resident_view.unavailable[name] = expected, deadline
+                retry.record(name, expected, deferred.get(index), deadline)
         return {**game, KEY: local | after} if after else game
     return result
 

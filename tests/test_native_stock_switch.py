@@ -212,6 +212,51 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "different guest"):
             switches.parse_resident_reply(reply.replace("Player_FP_C_1", "Player_FP_C_2"), command)
 
+    async def test_hidden_power_device_retries_without_delaying_a_new_state_or_local_ack(self):
+        area, session, visit, save, nonce = "/CommunityMaps/Shelter", *("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        pawn = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_1"
+        lamp = f"Prop_Lantern_01_C {area}.Shelter:PersistentLevel.Prop_Lantern_01_C_1"
+        state = {"powered": True, "lamp": "intact", switches.OBSERVED: 6}
+        frame = {"map": area, "epoch": visit, "switches": {lamp: state}}
+        header = f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t8\t{pawn}\taccepted\t\n"
+        hidden = f"{switches.UNAVAILABLE_TAG}\t{area}\t{lamp}\n"
+        context = "@".join((session, visit, save, pawn))
+        command = (nonce, switches.RESIDENT_PROJECT, area, context, "-", f"{lamp}|1|intact|6")
+        unavailable = switches.parse_resident_reply(header + hidden, command)
+        self.assertEqual(unavailable["unavailable_switches"], {lamp})
+        self.assertEqual(unavailable[switches.KEY], {})
+        applied = f"{switches.TAG}\t{area}\t{lamp}\t1\t0\t0\t0\t-\t-\tintact\tv=7\n"
+        for payload in (hidden + hidden, applied + hidden, hidden.replace(lamp, lamp + "2")):
+            with self.assertRaisesRegex(RuntimeError, "unexpected device"):
+                switches.parse_resident_reply(header + payload, command)
+        with self.assertRaisesRegex(RuntimeError, "unexpected device"):
+            switches.parse_resident_reply(header + hidden, (*command[:-1], f"{lamp}|0|absent|6"))
+
+        game = {"map": area, "state": "connected", "sequence": 8, "save_scope": save,
+                "native_resident_guest_status": True, "pawns": {"local": {"name": pawn}}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=unavailable))
+        client = SimpleNamespace(last_game=game, bridge=bridge,
+                                 stock_interaction_scope=lambda: (session, visit, area, pawn))
+        view = switches.GuestView()
+        with patch.object(switches.time, "monotonic", return_value=10) as clock:
+            await view.project_resident(client, frame)
+            clock.return_value = 10.02
+            self.assertIs(await view.project_resident(client, frame), game)
+            bridge.command.assert_awaited_once_with(*command[1:], timeout=2, update_status=False)
+
+            await view.project_resident(client, frame, sequence="12", exact_actor=lamp)
+            bridge.command.assert_awaited_with(*command[1:4], "12", command[5], timeout=2, update_status=False)
+            newer = {**frame, "switches": {lamp: {**state, switches.OBSERVED: 7}}}
+            await view.project_resident(client, newer)
+            self.assertEqual(bridge.command.await_count, 3)
+
+            bridge.command.return_value = switches.parse_resident_reply(
+                header + applied, (*command[:-1], f"{lamp}|1|intact|7"))
+            clock.return_value = 10.18
+            projected = await view.project_resident(client, newer)
+            self.assertTrue(projected[switches.KEY][lamp]["powered"])
+            self.assertNotIn(lamp, view.projection_retry.pending)
+
     async def test_flood_control_guest_can_recover_closure_from_a_host_snapshot(self):
         session, visit, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
         pawn = f"Player_FP_C {SUBWAY}.Subway_01_P:PersistentLevel.Player_FP_C_2"

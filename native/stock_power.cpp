@@ -1380,14 +1380,6 @@ namespace silverfish::native_stock_power
         }
     }
 
-    std::optional<U::UObject*> projection_target(const Seat& seat, std::string_view actor)
-    {
-        if (actor == terminal::lab_terminal_actor || actor == valve::actor_name) return {nullptr};
-        const auto device = locate(seat, actor);
-        if (!device) return {};
-        return {streamed_actor(seat, *device)};
-    }
-
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason)
     {
         if (reason) *reason = "stock_switch_scope_unavailable";
@@ -1454,25 +1446,32 @@ namespace silverfish::native_stock_power
         return {observed_state(*device), {}};
     }
 
-    std::string_view apply(const Seat& seat, std::string_view actor, const State& expected, bool play_motion,
-                           std::uint64_t version)
+    Projection apply(const Seat& seat, std::string_view actor, const State& expected, std::uint64_t version,
+                     const std::function<std::optional<bool>(U::UObject*)>& prepare)
     {
-        if (!seat.server || !native_stock_door::qualified_seat(seat)) return "stock_switch_scope_unavailable";
-        if (actor == terminal::lab_terminal_actor)
+        if (!seat.server || !native_stock_door::qualified_seat(seat)) return Projection::deferred;
+        const bool lab_terminal = actor == terminal::lab_terminal_actor;
+        const bool flood_valve = actor == valve::actor_name;
+        std::string_view reason;
+        const auto device = lab_terminal || flood_valve ? std::nullopt : locate(seat, actor, &reason);
+        if (!device && !lab_terminal && !flood_valve)
+            return reason == "stock_switch_actor_identity_unavailable" || reason == "stock_switch_actor_level_unavailable"
+                ? Projection::unavailable : Projection::deferred;
+        const auto motion = prepare(device ? streamed_actor(seat, *device) : nullptr);
+        if (!motion) return Projection::deferred;
+        if (lab_terminal)
             return expected.lamp == Lamp::none && terminal::apply_lab_terminal_power(seat.world, expected.powered, true)
-                ? std::string_view{} : "stock_switch_lab_terminal_unavailable";
-        if (actor == valve::actor_name)
+                ? Projection::applied : Projection::deferred;
+        if (flood_valve)
             return expected.lamp == Lamp::none && valve::project(seat, expected.powered)
-                ? std::string_view{} : "stock_switch_subway_valve_projection_unavailable";
-        const auto device = locate(seat, actor);
-        if (device && device->profile->kind == Kind::scripted_door)
-            return expected.lamp == Lamp::none && project_scripted_door(seat, *device, expected.powered, play_motion)
-                ? std::string_view{} : "stock_switch_door_motion_unverified";
-        if (!device) return "stock_switch_unavailable";
-        const auto result = project(seat, *device, expected, false);
-        if (result.empty() && (device->profile->kind == Kind::radio || device->profile->kind == Kind::television))
+                ? Projection::applied : Projection::deferred;
+        if (device->profile->kind == Kind::scripted_door)
+            return expected.lamp == Lamp::none && project_scripted_door(seat, *device, expected.powered, *motion)
+                ? Projection::applied : Projection::deferred;
+        if (!project(seat, *device, expected, false).empty()) return Projection::deferred;
+        if (device->profile->kind == Kind::radio || device->profile->kind == Kind::television)
             project_media(seat, *device, actor, expected, version);
-        return result;
+        return Projection::applied;
     }
 
     void maintain_guest(const Seat& seat)

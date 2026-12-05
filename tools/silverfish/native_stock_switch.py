@@ -6,6 +6,7 @@ import time
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
 from .native_map_preflight import valid_campaign_package
+from .resident_projection_retry import ProjectionRetry
 
 
 TAG = "native-stock-switch"
@@ -14,6 +15,7 @@ OBSERVED = "observed_at"
 CENSUS = "native_stock_switch_census"
 CENSUS_TAG = "native-stock-switch-census"
 ABSENT_TAG = "native-stock-switch-absent"
+UNAVAILABLE_TAG = "native-stock-switch-unavailable"
 ACTION = TAG + "-interact"
 IGNITE = TAG + "-ignite"
 REPORT = TAG + "-report"
@@ -191,12 +193,14 @@ class GuestView:
         self.scope = None
         self.receipts = {}
         self.project_cursor = 0
+        self.projection_retry = ProjectionRetry(_MAX_POWER_ROWS)
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
             self.scope = area, epoch
             self.receipts.clear()
             self.project_cursor = 0
+            self.projection_retry.bind(None)
 
     def accept(self, gameplay, frame, area, epoch, actor):
         self._visit(area, epoch)
@@ -246,6 +250,9 @@ class GuestView:
                 or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)):
             return game
         self._visit(area, epoch)
+        projection_scope = visit, save
+        self.projection_retry.bind(projection_scope)
+        now = time.monotonic()
         acknowledgement = sequence if isinstance(sequence, str) and sequence.isdecimal() else "-"
         context = "@".join((session, epoch, save, pawn))
         args = [area, context, acknowledgement]
@@ -258,6 +265,7 @@ class GuestView:
                               if actor not in rows and 0 < applied.get(OBSERVED, 0) <= census)
         if not candidates:
             return game
+        batch = []
         start = self.project_cursor % len(candidates) if exact_actor is None else 0
         for index in range(len(candidates)):
             actor, state = candidates[(start + index) % len(candidates)]
@@ -274,6 +282,9 @@ class GuestView:
                 if (sequence is None and applied is not None and applied.get(OBSERVED, version) >= version
                         and state_payload(state) == state_payload(applied)):
                     continue
+                if (exact_actor is None and sequence is None
+                        and self.projection_retry.waiting(actor, state, now)):
+                    continue
                 condition = state.get("lamp", "-")
                 if condition != "-" and condition not in _LAMP_STATES:
                     continue
@@ -287,6 +298,7 @@ class GuestView:
                 break
             size += row_size
             args.append(row)
+            batch.append((actor, state))
             if exact_actor is None:
                 self.project_cursor = start + index + 1
             if len(args) == 11:
@@ -298,6 +310,11 @@ class GuestView:
             return client.last_game
         if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
             return game
+        if self.projection_retry.scope == projection_scope:
+            unavailable = reply.get("unavailable_switches", ())
+            deadline = time.monotonic() + self.projection_retry.delay
+            for actor, state in batch:
+                self.projection_retry.record(actor, state, actor in unavailable, deadline)
         retired = reply.get("retired_switches", ())
         return {**game, KEY: {actor: row for actor, row in (local | reply[KEY]).items() if actor not in retired}}
 
@@ -332,13 +349,18 @@ def parse_resident_reply(raw, fields):
         requested = {}
     else:
         raise RuntimeError("The native power receipt did not match the active command")
-    observed, retired = {}, set()
+    observed, retired, unavailable = {}, set(), set()
     for row in values[1:]:
-        if len(row) < 3 or row[2] in observed or row[2] in retired or row[2] not in requested:
+        if (len(row) < 3 or row[2] not in requested or row[2] in observed
+                or row[2] in retired or row[2] in unavailable):
             raise RuntimeError("The native power receipt returned an unexpected device")
         power, condition = requested[row[2]]
         if row[0] == ABSENT_TAG and condition == "absent" and row[1] == area and len(row) == 3:
             retired.add(row[2])
+            continue
+        if (row[0] == UNAVAILABLE_TAG and fields[1] == RESIDENT_PROJECT and condition != "absent"
+                and row[1] == area and len(row) == 3 and actor_package(row[2])):
+            unavailable.add(row[2])
             continue
         if row[0] != TAG:
             raise RuntimeError("The native power receipt returned an unexpected device")
@@ -353,6 +375,8 @@ def parse_resident_reply(raw, fields):
               KEY: observed, "ack": {"id": nonce, "result": "accepted", "message": "stock switch report applied"}}
     if retired:
         result["retired_switches"] = retired
+    if unavailable:
+        result["unavailable_switches"] = unavailable
     return result
 
 def merge_readback(game, actor, row):

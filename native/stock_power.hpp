@@ -53,14 +53,15 @@ namespace silverfish::native_stock_power
     void observe_host(const Seat& seat,
         const std::function<bool(std::string_view, const std::optional<State>&)>& publish);
     void record_destroyed_lamp(RC::Unreal::AActor* actor);
-    // A resolved persistent actor has no streamed occurrence. An unavailable target has no value.
-    std::optional<RC::Unreal::UObject*> projection_target(const Seat& seat, std::string_view actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     bool media_filename(std::string_view filename);
     Result dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
                     RC::Unreal::UObject* guest_save, std::string_view actor, bool desired);
-    std::string_view apply(const Seat& seat, std::string_view actor, const State& state, bool play_motion,
-                           std::uint64_t version);
+    enum class Projection { applied, deferred, unavailable };
+    // Prepare returns whether to animate, or no value when the caller cannot admit the projection.
+    // A persistent device passes a null streamed occurrence.
+    Projection apply(const Seat& seat, std::string_view actor, const State& state, std::uint64_t version,
+                     const std::function<std::optional<bool>(RC::Unreal::UObject*)>& prepare);
     void maintain_guest(const Seat& seat);
     bool retire_presentation(const Seat& seat, std::string_view actor);
     void clear_scope();

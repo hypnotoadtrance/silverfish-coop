@@ -7894,17 +7894,27 @@ namespace
                             }
                             const auto expected = parse_power_state((*row)[1], (*row)[2]);
                             if (!expected) continue;
-                            const auto target = power::projection_target(seat, (*row)[0]);
-                            auto* cache = target ? track_resident_power((*row)[0], *target) : nullptr;
-                            if (!cache) continue;
-                            if (cache->pending && cache->pending == static_cast<std::uint64_t>(*acknowledgement))
-                                release_power_preview(cache->pending);
-                            else if (cache->pending && (cache->expires <= now ||
-                                expected->lamp == power::LampCondition::broken || expected->lamp == power::LampCondition::removed))
-                                cache->pending = 0;
-                            if (cache->pending || cache->version > static_cast<std::uint64_t>(*version)) continue;
-                            // A first observation or a reloaded occurrence restores the door silently.
-                            if (!power::apply(seat, cache->actor, *expected, cache->state.has_value(), *version).empty()) continue;
+                            ResidentPower* cache{};
+                            const auto projected = power::apply(seat, (*row)[0], *expected, *version,
+                                [&](RC::Unreal::UObject* streamed) -> std::optional<bool> {
+                                    cache = track_resident_power((*row)[0], streamed);
+                                    if (!cache) return {};
+                                    if (cache->pending && cache->pending == static_cast<std::uint64_t>(*acknowledgement))
+                                        release_power_preview(cache->pending);
+                                    else if (cache->pending && (cache->expires <= now ||
+                                        expected->lamp == power::LampCondition::broken || expected->lamp == power::LampCondition::removed))
+                                        cache->pending = 0;
+                                    if (cache->pending || cache->version > static_cast<std::uint64_t>(*version)) return {};
+                                    // A first observation or a reloaded occurrence restores the door silently.
+                                    return cache->state.has_value();
+                                });
+                            if (projected == power::Projection::unavailable)
+                            {
+                                rows.append("native-stock-switch-unavailable\t").append(area).push_back('\t');
+                                append_status_field(rows, (*row)[0]);
+                                rows.push_back('\n');
+                            }
+                            if (projected != power::Projection::applied) continue;
                             cache->state = expected;
                             cache->version = *version;
                             append_power_state(rows, area, cache->actor, *expected, cache->version);

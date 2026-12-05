@@ -559,7 +559,7 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             bridge.command.return_value = {**result, door.KEY: changed["doors"],
                                            "ack": {"message": "stock door flags and hinge transform synchronized"}}
             self.assertEqual((await project(changed))[door.KEY], changed["doors"])
-            self.assertNotIn(actor, view.unavailable)
+            self.assertNotIn(actor, view.projection_retry.pending)
             self.assertEqual(bridge.command.await_count, 5)
 
             bridge.command.return_value = result
