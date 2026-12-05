@@ -1454,8 +1454,16 @@ namespace silverfish::loot_escrow
                 return "native_drop_split_stock_unverified";
             inventory.guid->CopyCompleteValue(inventory.guid->ContainerPtrToValuePtr<void>(portion.get()),
                 inventory.guid->ContainerPtrToValuePtr<void>(dropped));
-            if (!qualify(owner) || !backpack->Identical(before.get(), target) ||
-                !inventory.identical(portion.get(), dropped)) return "native_drop_split_stock_unverified";
+            if (!qualify(owner) || !backpack->Identical(before.get(), target))
+                return "native_drop_split_stock_unverified";
+            if (!inventory.identical(portion.get(), dropped))
+            {
+                // The received row has passed through Unreal's text round trip.
+                // Compare the same representation before rejecting a stock split.
+                const auto expected = item_text(inventory, scratch, portion.get());
+                if (expected.empty() || expected != item_text(inventory, scratch, dropped))
+                    return "native_drop_split_portion_mismatch";
+            }
 
             Unreal::FScriptArrayHelper staged(backpack, after.get());
             inventory.row->CopyCompleteValue(staged.GetRawPtr(original.index), remainder.get());
