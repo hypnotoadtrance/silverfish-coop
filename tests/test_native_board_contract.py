@@ -664,6 +664,25 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(library.SilverfishBridgeCancelV1.call_count, int(not refused_before_queue))
                 host.checkpoint_native.assert_not_awaited()
 
+    async def test_same_board_operation_returns_original_receipt_without_inspecting_stock_again(self):
+        host = self.host()
+        host.resident_native_host = True
+        host.zone_epoch = VISIT
+        quest = UNREGISTERED_KILL
+        selected = board.menu_target(VISIT, native_computer_board.BOARDS[host.last_game["map"]], quest)
+        inspected = result(quest, "turnin", "inspect", 2, board.COMPLETE, cash=300, xp=1)
+        paid = result(quest, "turnin", "apply", 2, board.COMPLETE, cash=300, xp=1)
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[inspected, paid]))
+        operation = "9" * 32
+        args = host, bridge, "guest"
+        receipt = await native_quest.action(*args, "native-quest-turnin", selected, operation=operation)
+        self.assertEqual(await native_quest.action(*args, "native-quest-turnin", selected, operation=operation), receipt)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await native_quest.action(*args, "native-quest-start", selected, operation=operation)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual((host.party["economy"]["wallet"], host.party["players"]["guest"][native_rewards.PENDING]), (317, 1))
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_lost_board_reply_recovers_the_exact_settlement_without_reapplying(self):
         for lost in (TimeoutError("mailbox expired"), LocalCommandReplyUnavailable("reply copy failed")):
             with self.subTest(lost=type(lost).__name__):

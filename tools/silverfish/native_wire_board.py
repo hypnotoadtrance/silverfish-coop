@@ -6,8 +6,7 @@ import time
 import uuid
 
 from . import native_board_contract, native_computer_board, native_flood_jammer, native_mosby_tape, native_subway_valve, native_turret_photo, native_wire_quest, party
-from . import native_prototype_drill
-from .link import ActionTimeout
+from . import native_menu_transaction, native_prototype_drill
 from .native_gold import valid_guid
 from .runtime import write_text
 from .travel import BLACK_MARKET, BOROUGH, OBSERVATORY, SCAV_BAR, SCIENTIST_SHOP, SHOPKEEP
@@ -203,7 +202,8 @@ class WireBoardView:
             if task.done():
                 await task
                 self.guest_job = None
-            elif self.reading_catalog and (scope != previous or not self._matches(client.last_game, event)):
+            elif self.reading_catalog and (scope is not None and scope != previous
+                                           or not self._matches(client.last_game, event)):
                 await self.close()
             else:
                 return
@@ -216,9 +216,17 @@ class WireBoardView:
         def current():
             return client.stock_interaction_scope() == scope and self._matches(client.last_game, event)
 
+        def screen():
+            return self._matches(client.last_game, event)
+
+        async def send(verb, operation, target):
+            return await native_menu_transaction.request(
+                client, scope, snapshot.get("save_scope"), lambda: client.gameplay_action(verb, operation, target),
+                screen=screen if event[2] == "stock-view" else None)
+
         if scope and current():
-            task = asyncio.create_task(self._handle(snapshot, epoch, event, client.gameplay_action,
-                                                    visit=scope[1], current=current))
+            action = send if event[2].startswith("stock-") else client.gameplay_action
+            task = asyncio.create_task(self._handle(snapshot, epoch, event, action, visit=scope[1], current=current))
             self.guest_job = scope, event, task
 
     async def _handle(self, snapshot, epoch, event, action, *, visit=None, current=None):
@@ -310,16 +318,7 @@ class WireBoardView:
             resident = snapshot.get("native_resident_guest_status") or snapshot.get("native_resident_host_status")
             if projected and (resident or observatory_jammer or quest not in catalog_specialists(area, board)):
                 target = native_board_contract.menu_target(visit, board, quest)
-            try:
-                result = await action(verb, operation, target)
-            except ActionTimeout:
-                if starting or not snapshot.get("native_resident_guest_status"):
-                    raise
-                if current is not None and not current():
-                    return snapshot
-                # A lost acknowledgement may follow a committed stock payout. Reuse the
-                # exact operation so the menu can close on the host's existing receipt.
-                result = await action(verb, operation, target)
+            result = await action(verb, operation, target)
             step = result.get("step")
             valid_step = type(step) is int and (step > 0 if projected and starting else step == (1 if starting else -10))
             if result.get("quest_id") != quest or not valid_step:

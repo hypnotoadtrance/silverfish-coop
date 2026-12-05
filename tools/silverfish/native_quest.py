@@ -12,7 +12,7 @@ AUTHORED_BOARD_ACTIONS = frozenset({
 })
 
 
-async def action(host, bridge, actor: str, verb: str, target: str | None) -> dict:
+async def action(host, bridge, actor: str, verb: str, target: str | None, *, operation=None) -> dict:
     stock_verb = verb in ("native-quest-start", "native-quest-turnin")
     visit, board = None, None
     if stock_verb and isinstance(target, str) and "|" in target:
@@ -21,7 +21,7 @@ async def action(host, bridge, actor: str, verb: str, target: str | None) -> dic
         area, _, _ = native_board_contract.scope(host, actor, board)
         if getattr(host, "resident_native_host", False):
             return await native_board_contract.perform(
-                host, bridge, actor, verb.removeprefix("native-quest-"), target, board=board, visit=visit)
+                host, bridge, actor, verb.removeprefix("native-quest-"), target, board=board, visit=visit, operation=operation)
         jammer_board = (board == native_flood_jammer.OBSERVATORY_BOUNTY_BOARD
                         and target in native_flood_jammer.OBSERVATORY_BOUNTIES)
         collection = native_computer_board.CONTRACTS.get(target)

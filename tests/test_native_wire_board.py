@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.authored_routes import MAPS as EXPANDED_MAPS
+from tools.silverfish.link import ActionTimeout
 
 from tools.silverfish import native_board_contract, native_rewards, native_turret_photo as photo, native_wire_board as wire, party, runtime
 
@@ -59,6 +60,48 @@ class WireBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cancelled.is_set())
         bridge.command.assert_awaited_once_with(native_board_contract.MENU_OPEN, "2", area, pawn, quest, "-", timeout=3)
         self.assertEqual(view.stock_open.identity, (f"{scope[0]}:{scope[1]}", area, pawn, board, 2))
+
+    async def test_guest_turn_in_replays_after_losing_the_link(self):
+        area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
+        board, quest = wire.BOARDS[area], wire.CROSSROADS_JAMMER.quest
+        scope = ("a" * 32, "b" * 32, area, pawn)
+        save = "c" * 32
+        pressed = (2, 1, "stock-turnin", area, pawn, board, quest)
+        bridge = SimpleNamespace(input_namespace=uuid.uuid4(), native_wire_board_requests=Mock(return_value=[pressed]),
+                                 command=AsyncMock(return_value={native_board_contract.MENU_REPLY: True}))
+        view = wire.WireBoardView(bridge, Mock())
+        self.addAsyncCleanup(view.close)
+        view.stock_open = wire.StockMenu((f"{scope[0]}:{scope[1]}", area, pawn, board, 1), frozenset(), frozenset({quest}))
+        dropped = asyncio.Event()
+        client = SimpleNamespace(host_session=scope[0], zone_epoch=scope[1],
+                                 stock_interaction_scope=Mock(return_value=scope),
+                                 native_bound_visit_scope=lambda: (save, scope[0], scope[1], pawn),
+                                 last_game={"native_resident_guest_status": True, "map": area, "save_scope": save,
+                                            "pawns": {"local": {"name": pawn}}, native_board_contract.MENU_KEY: {
+                                                "map": area, "pawn": pawn, "board": board, "quest": quest,
+                                                "state": "redeeming", "sequence": 2, "open": 1}})
+
+        async def turn_in(*_args):
+            if not dropped.is_set():
+                client.stock_interaction_scope.return_value = None
+                dropped.set()
+                raise ActionTimeout("turn-in reply lost")
+            return {"quest_id": quest, "step": -10}
+
+        client.gameplay_action = AsyncMock(side_effect=turn_in)
+        await view.poll_guest(client, True)
+        await asyncio.wait_for(dropped.wait(), 1)
+        task = view.guest_job[2]
+        bridge.native_wire_board_requests.return_value = []
+        await view.poll_guest(client, False)
+        client.gameplay_action.assert_awaited_once()
+        bridge.command.assert_not_awaited()
+        self.assertTrue(view.mutation_pending(scope))
+        client.stock_interaction_scope.return_value = scope
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 2)
+        bridge.command.assert_awaited_once_with(native_board_contract.MENU_RESULT, "2", area, pawn, quest,
+                                               "completed", timeout=2)
 
     async def test_guest_departure_waits_for_confirmed_board_turn_in_without_repainting(self):
         area, pawn = wire.OBSERVATORY, "Player_FP_C LocalOwner"
@@ -264,13 +307,12 @@ class WireBoardTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.return_value = {**frame("visible", 5, 5, "-"), native_board_contract.MENU_REPLY: True}
         self.assertEqual(await press("stock-view", 5, 5, "-"), frame("loading", 5, 5, "-"))
         self.assertEqual(bridge.command.await_args.args, ("native-wire-board-stock-open", "5", area, pawn, "-", quest))
-        action.reset_mock(side_effect=True)
-        action.side_effect = [wire.ActionTimeout("settlement reply lost"), {"quest_id": quest, "step": -10}]
+        action.reset_mock()
+        action.return_value = {"quest_id": quest, "step": -10}
         snapshot = {**frame("redeeming", 6, 5, quest), "native_resident_guest_status": True}
         bridge.native_wire_board_requests.return_value = [(6, 5, "stock-turnin", area, pawn, board, quest)]
         await view.sync(snapshot, visit, True, action)
-        self.assertEqual(action.await_count, 2)
-        self.assertEqual(action.await_args_list[0], action.await_args_list[1])
+        action.assert_awaited_once()
         self.assertEqual(action.await_args.args[0::2], ("native-quest-turnin", native_board_contract.menu_target(visit, board, quest)))
         self.assertEqual(bridge.command.await_args.args, ("native-wire-board-stock-result", "6", area, pawn, quest, "completed"))
         self.assertIsNone(view.stock_open)

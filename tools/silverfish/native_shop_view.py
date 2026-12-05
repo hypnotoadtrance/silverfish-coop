@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 
-from . import native_inventory
+from . import native_inventory, native_menu_transaction
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
@@ -297,9 +297,16 @@ class ShopView:
             if kind in {"buy", "sell"}:
                 self.settling_visit = (*epoch, area, pawn)
                 action = f"native-finite-shop-{kind}"
+                options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
+
+                def send():
+                    return client.gameplay_action(action, operation, f"{guid}@{price}", **options)
+
                 try:
-                    options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
-                    result = await client.gameplay_action(action, operation, f"{guid}@{price}", **options)
+                    if resident:
+                        result = await native_menu_transaction.request(client, self.settling_visit, game.get("save_scope"), send)
+                    else:
+                        result = await send()
                 except ValueError as error:
                     if str(error) not in _REFRESH_AFTER_REFUSAL:
                         raise
@@ -395,15 +402,13 @@ class ShopView:
         expected = (session, visit, area, pawn)
         private_save = client.last_game.get("save_scope")
 
-        def require_current_visit():
-            if (not private_save or client.last_game.get("save_scope") != private_save
-                    or client.stock_interaction_scope() != expected):
-                raise ValueError("The stock merchant item belongs to another visit")
+        if not private_save:
+            raise ValueError("The stock merchant item belongs to another visit")
 
         # The host already settled the trade. The native item operations accept the
         # exact resulting row (or confirmed absence), so replay only the local update.
         for attempt in range(2):
-            require_current_visit()
+            await native_menu_transaction.wait_for_visit(client, expected, private_save)
             try:
                 await client.bridge.command(PROJECT_ITEM, session, visit, area, private_save, pawn,
                                             kind, guid, item_class, str(quantity), *details, timeout=3)
@@ -411,7 +416,7 @@ class ShopView:
                 if attempt:
                     raise
             else:
-                require_current_visit()
+                await native_menu_transaction.wait_for_visit(client, expected, private_save)
                 return
 
     async def _settle_unload(self, client, scope, operation, event, guid, rounds):
@@ -426,21 +431,27 @@ class ShopView:
                 raise ValueError("The merchant Take Ammo action belongs to another visit")
             local = await client.bridge.command(native_inventory.TAKE_AMMO_LOCAL, session, visit, area, private_save,
                                                 pawn, guid, str(rounds), timeout=3)
-            if client.stock_interaction_scope() != expected_scope:
-                raise ValueError("The merchant Take Ammo action belongs to another visit")
+            await native_menu_transaction.wait_for_visit(client, expected_scope, private_save)
             target = f"{visit}@{target}|{local['new_guid']}|{local['weapon_class']}|{local['class_path']}"
             try:
                 await self._finish_unload(client, scope, event, local["new_guid"])
                 display_finished = True
             except (OSError, RuntimeError, ValueError) as error:
                 client.control.event("native_shop_view_unload_display_unverified", operation_id=operation, reason=str(error))
+
+        def send():
+            return client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
+
         try:
-            try:
-                result = await client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
-            except TimeoutError:
-                if client.stock_interaction_scope() != expected_scope:
-                    raise
-                result = await client.gameplay_action(native_inventory.TAKE_AMMO, operation, target)
+            if resident:
+                result = await native_menu_transaction.request(client, expected_scope, private_save, send)
+            else:
+                try:
+                    result = await send()
+                except TimeoutError:
+                    if client.stock_interaction_scope() != expected_scope:
+                        raise
+                    result = await send()
         except ValueError as error:
             result, ammo = None, "-"
             client.control.event("native_shop_view_unload_refused", operation_id=operation, reason=str(error))
@@ -485,11 +496,18 @@ class ShopView:
         if not resident or self._screen_current(client, scope):
             adopt_menu_reply(client, snapshot)
 
-    async def _listing(self, client, scope, operation):
-        actor = scope[5]
+    async def _listing(self, client, scope, operation, *, recover=False):
+        session, visit, _, area, pawn, actor = scope
         resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
         options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
-        response = await client.gameplay_action("native-finite-shop-list", operation, None, **options)
+
+        def send():
+            return client.gameplay_action("native-finite-shop-list", operation, None, **options)
+
+        response = (await native_menu_transaction.request(client, (session, visit, area, pawn),
+                                                         client.last_game.get("save_scope"), send,
+                                                         screen=lambda: self._screen_current(client, scope))
+                    if recover else await send())
         return self._checked_listing(scope, response["native_finite_shop"])
 
     @staticmethod
@@ -523,7 +541,7 @@ class ShopView:
         resident = client.last_game.get("native_resident_guest_status") is True
         if resident and not self._screen_current(client, scope):
             return
-        listing = catalog if catalog is not None else await self._listing(client, scope, operation)
+        listing = catalog if catalog is not None else await self._listing(client, scope, operation, recover=resident)
         if resident and not self._screen_current(client, scope):
             return
         revision = listing.get("stock_revision")

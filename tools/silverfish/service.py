@@ -3721,7 +3721,7 @@ class Host:
             elif action == native_enemy_loot.CLAIM:
                 result = await native_enemy_loot.claim(self, bridge, character, target, request["operation_id"])
             else:
-                result = await native_quest.action(self, bridge, character, action, target)
+                result = await native_quest.action(self, bridge, character, action, target, operation=request["operation_id"])
             reply = {"ok": True, **result}
         except (OSError, RuntimeError, ValueError) as error:
             reply = {"ok": False, "error": str(error)}

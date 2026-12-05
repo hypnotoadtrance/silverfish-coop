@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_finite_shop, native_shop_view, party, runtime
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
+from tools.silverfish.link import ActionTimeout
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.native_finite_shop import GUNSMITH, MERCHANTS, matching_report
 from tools.silverfish.native_shop_view import ShopView
@@ -54,6 +55,56 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "did not match the item"):
             await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
         self.assertEqual(command.await_count, 1)
+
+    async def test_committed_purchase_recovers_when_the_link_drops_and_the_shop_closes(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn, guid = "stock guest", "D" * 32
+        visit = session, epoch, area, pawn
+        scope = session, epoch, 1, area, pawn, actor
+        event = (2, 1, "buy", area, pawn, actor, guid, "20")
+        frame = {"map": area, "save_scope": save, "native_resident_guest_status": True,
+                 "pawns": {"local": {"name": pawn}}}
+        game = {**frame, "native_shop_view": dict(stock=True, state="buying", sequence=1,
+                 map=area, pawn=pawn, actor=actor, guid=guid, price=20),
+                "native_shop_view_request": dict(sequence=1, map=area, pawn=pawn, actor=actor, pending_event=2)}
+        item = {"guid": guid, "class_path": BALL_AMMO, "quantity": 4, "ammo": 4}
+        receipt = {"native_finite_purchase": {"state": "purchased", "map": area, "actor": actor,
+                   "offers": [item], "inventory_row": dict(item, text="(Exact=Four)")}}
+        dropped = asyncio.Event()
+        request = AsyncMock()
+        command = AsyncMock()
+        client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
+                                 bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID,
+                                                        native_shop_view_requests=Mock(return_value=[event])),
+                                 stock_interaction_scope=Mock(return_value=visit), control=Mock(),
+                                 native_bound_visit_scope=lambda: (save, session, epoch, pawn), gameplay_action=request)
+
+        async def purchase(*_args, **_kwargs):
+            if not dropped.is_set():
+                client.stock_interaction_scope.return_value = None
+                client.last_game = frame
+                dropped.set()
+                raise ActionTimeout("purchase reply lost")
+            return receipt
+
+        request.side_effect = purchase
+        view = ShopView()
+        self.addAsyncCleanup(view.close)
+        view.rendered = (scope, {guid: 20})
+        await view.poll(client, True)
+        await asyncio.wait_for(dropped.wait(), 1)
+        client.bridge.native_shop_view_requests.return_value = []
+        await view.poll(client, False)
+        request.assert_awaited_once()
+        command.assert_not_awaited()
+        self.assertTrue(view.mutation_pending(client, visit))
+        client.stock_interaction_scope.return_value = visit
+        await asyncio.wait_for(view.task, 1)
+        self.assertEqual(request.await_args_list, [request.await_args] * 2)
+        command.assert_awaited_once_with(native_shop_view.PROJECT_ITEM, session, epoch, area, save,
+                                         pawn, "receive", guid, BALL_AMMO, "4", "4", "(Exact=Four)", timeout=3)
+        self.assertFalse(view.mutation_pending(client, visit))
 
     async def test_committed_trade_retries_only_the_same_local_inventory_update(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
@@ -104,7 +155,7 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         command = AsyncMock(side_effect=replace_save)
         client = SimpleNamespace(last_game=game, bridge=SimpleNamespace(command=command),
                                  stock_interaction_scope=Mock(return_value=visit))
-        with self.assertRaisesRegex(ValueError, "belongs to another visit"):
+        with self.assertRaisesRegex(RuntimeError, "belongs to another visit"):
             await ShopView()._project_item(client, scope, "remove", guid, BALL_AMMO, 4, "4")
         self.assertEqual(command.await_count, 1)
 
@@ -472,7 +523,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 "native_shop_view": {**screen, "stock": True, "state": "pending"},
                 "native_shop_view_request": {**screen, "pending_event": 2}}
         client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
-                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=read))
+                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=read),
+                                 stock_interaction_scope=lambda: ("host", "visit", GUNSMITH, pawn))
         view = ShopView()
         self.addAsyncCleanup(view.close)
         await view.poll(client, True)
@@ -509,7 +561,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 "native_shop_view": {**screen, "stock": True, "state": "selling", "guid": guid, "price": 100},
                 "native_shop_view_request": {**screen, "pending_event": 2}}
         client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
-                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=sell))
+                                 stopping=False, control=Mock(), gameplay_action=AsyncMock(side_effect=sell),
+                                 stock_interaction_scope=lambda: ("host", "visit", GUNSMITH, pawn))
         view = ShopView()
         self.addAsyncCleanup(view.close)
         view.rendered = (("host", "visit", 1, GUNSMITH, pawn, actor), {})
@@ -556,7 +609,8 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     client = SimpleNamespace(bridge=bridge, last_game=game, host_session="host", zone_epoch="visit",
                                              gameplay={native_finite_shop.STOCK_REVISION: {
                                                  "epoch": "visit", "map": GUNSMITH, "revisions": {actor: revision}}},
-                                             stopping=False, gameplay_action=request, control=Mock())
+                                             stopping=False, gameplay_action=request, control=Mock(),
+                                             stock_interaction_scope=lambda: ("host", "visit", GUNSMITH, pawn))
                     view = ShopView()
                     view.rendered = (scope, {guid: 100} if kind == "buy" else {})
                     view._project_transfer = AsyncMock()

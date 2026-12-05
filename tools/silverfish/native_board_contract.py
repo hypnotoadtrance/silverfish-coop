@@ -574,12 +574,29 @@ async def dialogue_turnin(host, bridge, guest_id, character, operation, target):
     return receipt
 
 
-async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None):
+async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None,
+                  operation=None):
     if verb not in {"start", "turnin"} or not quest_id(quest):
         raise party.RuleError("native_board_contract_arguments")
     require_visit(host, visit)
     area, pawn, board = scope(host, actor, board)
     turning_in = verb == "turnin"
+    if operation is not None:
+        if not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation):
+            raise party.RuleError("invalid_operation_id")
+        fingerprint = [f"native-quest-{verb}", menu_target(visit, board, quest)]
+        for receipt in host.party["receipts"].get(actor, []):
+            if receipt["id"] == operation:
+                if receipt["request"] != fingerprint:
+                    raise party.RuleError("operation_id_conflict")
+                return receipt["result"]
+
+    def remember(result):
+        if operation is not None:
+            receipts = host.party["receipts"].setdefault(actor, [])
+            receipts.append({"id": operation, "request": fingerprint, "result": result})
+            del receipts[:-party.RECENT_ACTIONS]
+        return result
 
     def require_current_interactor():
         require_visit(host, visit)
@@ -601,7 +618,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             prior = host.party.get("native_quests", {}).get(quest, {})
             if turning_in and command != DIALOGUE_COMMAND and prior.get("step") == COMPLETE:
                 present = {"effect": "native_quest_already_settled", **prior}
-            return present
+            return remember(present)
         if (before["state"] != "qualified" or before["expected_step"] is None
                 or (before["expected_step"] == COMPLETE) != turning_in
                 or (before["cash_before"], before["xp_before"], before["step_before"]) !=
@@ -623,7 +640,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             present = _present(result)
             host.native_checkpoint_unsafe = False
             require_visit(host, visit)
-            return present
+            return remember(present)
         require_visit(host, visit)
         record = _receipt(actor, before, result)
         if turning_in:
@@ -643,7 +660,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                            bridge_reply_bytes=result.get("bridge_reply_bytes"))
         if actor != "host" and (operations := result.get(INVENTORY_KEY)):
             host.board_inventory.record(host.zone_epoch, actor, area, pawn, operations)
-        return {"effect": "native_quest_changed", **record}
+        return remember({"effect": "native_quest_changed", **record})
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:
             host.stopping = True
