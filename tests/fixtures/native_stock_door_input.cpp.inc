@@ -414,8 +414,84 @@ namespace silverfish::stock_power_fixture
         return selected.empty() ? "stock_power_fixture_working_tv_unavailable" : selected;
     }
 
+    struct LampGlassLayout
+    {
+        U::FWeakObjectPtr material;
+        std::uint8_t collision{};
+        bool actor_collision{};
+        bool hidden{};
+    };
+
+    std::optional<LampGlassLayout> gas_lamp_layout(U::UObject* actor)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        if (!live(actor) || std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) == gas_lamp_classes.end())
+            return {};
+        auto* mesh = object_field(actor, STR("PropMesh"));
+        auto* sphere = object_field(actor, STR("Sphere"));
+        if (!live(mesh) || !live(sphere) || mesh->GetOuterPrivate() != actor || sphere->GetOuterPrivate() != actor) return {};
+        reflection::Call material{mesh, STR("/Script/Engine.PrimitiveComponent:GetMaterial"), 2, 16};
+        reflection::Call mode{sphere, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+        if (!material.param<U::FIntProperty>(STR("ElementIndex"), 0, 4) ||
+            !material.object(STR("ReturnValue"), 8, STR("/Script/Engine.MaterialInterface"), true) ||
+            !mode.param<U::FByteProperty>(STR("ReturnValue"), 0, 1, true)) return {};
+        material.copy_at(0, std::int32_t{1});
+        material.invoke(mesh);
+        mode.invoke(sphere);
+        auto* glass = material.output(8);
+        if (!live(glass)) return {};
+        return LampGlassLayout{glass, std::to_integer<std::uint8_t>(mode.data[0]),
+            static_cast<U::AActor*>(actor)->GetActorEnableCollision(), reflection::flag(actor, STR("bHidden")) == true};
+    }
+
+    struct LampRepairFixture
+    {
+        U::FWeakObjectPtr actor;
+        LampGlassLayout original;
+    };
+    std::array<LampRepairFixture, gas_lamp_classes.size()> lamp_repair_fixtures;
+
+    std::string repair_stock_gas_lamp(U::UObject* actor, power::State state, bool remember)
+    {
+        namespace reflection = silverfish::weather_reflection;
+        const auto kind = std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName());
+        auto& fixture = lamp_repair_fixtures[kind - gas_lamp_classes.begin()];
+        if (remember)
+        {
+            const auto layout = gas_lamp_layout(actor);
+            if (!layout || state.lamp != power::LampCondition::intact) return "stock_gas_glass_baseline_unavailable";
+            fixture = {actor, *layout};
+            return "stock_gas_glass_remembered";
+        }
+
+        auto* mesh = object_field(actor, STR("PropMesh"));
+        auto* sphere = object_field(actor, STR("Sphere"));
+        auto* glass = fixture.original.material.Get();
+        auto* broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
+        if (fixture.actor.Get() != actor || state.powered || state.lamp != power::LampCondition::broken ||
+            !broken || !live(glass) || !live(mesh) || !live(sphere) ||
+            mesh->GetOuterPrivate() != actor || sphere->GetOuterPrivate() != actor)
+            return "stock_gas_glass_repair_unavailable";
+        reflection::Call material{mesh, STR("/Script/Engine.PrimitiveComponent:SetMaterial"), 2, 16};
+        reflection::Call mode{sphere, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
+        if (!material.param<U::FIntProperty>(STR("ElementIndex"), 0, 4) ||
+            !material.object(STR("Material"), 8, STR("/Script/Engine.MaterialInterface")) ||
+            !mode.param<U::FByteProperty>(STR("NewType"), 0, 1)) return "stock_gas_glass_repair_schema";
+        material.copy_at(0, std::int32_t{1});
+        material.copy_at(8, glass);
+        mode.copy_at(0, fixture.original.collision);
+        material.invoke(mesh);
+        static_cast<U::AActor*>(actor)->SetActorHiddenInGame(fixture.original.hidden);
+        static_cast<U::AActor*>(actor)->SetActorEnableCollision(fixture.original.actor_collision);
+        mode.invoke(sphere);
+        broken->SetPropertyValueInContainer(actor, false);
+        return "stock_gas_glass_restored";
+    }
+
     std::string read(const power::Seat& seat, std::string_view name)
     {
+        const bool sample_glass = name.starts_with("glass-layout@");
+        if (sample_glass) name.remove_prefix(13);
         const bool sample_media = name.starts_with("sample-media@");
         if (sample_media) name.remove_prefix(13);
         const bool frame_lamp = name.starts_with("frame-lamp@");
@@ -480,6 +556,13 @@ namespace silverfish::stock_power_fixture
         const auto state = power::read(seat, name, &reason);
         if (!state) return std::string(reason);
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
+        if (sample_glass)
+        {
+            const auto layout = gas_lamp_layout(actor);
+            if (!layout) return "stock_gas_glass_layout_unavailable";
+            return std::format("stock-gas-glass|{}|{}|{}|{}", RC::to_utf8_string(layout->material.Get()->GetPathName()),
+                layout->collision, layout->actor_collision, layout->hidden);
+        }
         if (sample_media)
         {
             const bool radio = name.starts_with("Prop_Radio01_C ");
@@ -558,6 +641,10 @@ namespace silverfish::stock_power_fixture
 
     std::string toggle_host_gas_lamp(const power::Seat& seat, std::string_view name)
     {
+        const bool remember = name.starts_with("remember-glass@");
+        const bool restore = name.starts_with("restore-glass@");
+        if (remember) name.remove_prefix(15);
+        if (restore) name.remove_prefix(14);
         const bool break_lamp = name.starts_with("break@");
         const bool remove_lamp = name.starts_with("remove@");
         if (break_lamp) name.remove_prefix(6);
@@ -569,6 +656,7 @@ namespace silverfish::stock_power_fixture
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name ||
             std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) == gas_lamp_classes.end())
             return "stock_gas_lamp_actor_unavailable";
+        if (remember || restore) return repair_stock_gas_lamp(actor, *state, remember);
         if (remove_lamp)
         {
             static_cast<U::AActor*>(actor)->K2_DestroyActor();

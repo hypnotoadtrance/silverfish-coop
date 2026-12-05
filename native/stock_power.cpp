@@ -265,14 +265,12 @@ namespace
         {
             device.broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
             if (!device.broken) return {};
-            // Stock break retires the trigger, flame, and glass before we sample it.
+            if (kind->kind == Kind::lantern)
+                device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
+            // A stock break can retire the trigger, flame, and glass before we sample it.
             if (device.broken->GetPropertyValueInContainer(actor) && device.mesh &&
                 object(actor, STR("RootComponent")) == device.mesh) return device;
-            if (kind->kind == Kind::lantern)
-            {
-                device.glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
-                if (!device.glass) return {};
-            }
+            if (kind->kind == Kind::lantern && !device.glass) return {};
         }
         if (!device.hit || !device.mesh || !device.light || object(actor, STR("RootComponent")) != device.mesh ||
             !component(actor, STR("FX_CandleFlame_01_Converted"), STR("/Script/Niagara.NiagaraComponent"))) return {};
@@ -844,37 +842,64 @@ namespace
         reflected::invoke_empty(audio, STR("/Script/Engine.AudioComponent:Stop"));
     }
 
+    bool restore_mirrored_visibility(GuestMirror& entry, U::AActor* actor)
+    {
+        if (!entry.retired) return true;
+        if (!flag(actor, STR("bHidden")) || actor->GetActorEnableCollision()) return false;
+        actor->SetActorHiddenInGame(entry.hidden);
+        actor->SetActorEnableCollision(entry.collision);
+        if (flag(actor, STR("bHidden")) != entry.hidden || actor->GetActorEnableCollision() != entry.collision)
+        {
+            actor->SetActorHiddenInGame(true);
+            actor->SetActorEnableCollision(false);
+            return false;
+        }
+        entry.retired = false;
+        return true;
+    }
+
+    bool restore_mirrored_glass(GuestMirror& entry, U::UObject* actor, U::UObject* sphere,
+                                U::UObject* mesh, U::UObject* glass, U::FBoolProperty* broken)
+    {
+        if (!entry.projected_break) return true;
+        if (!broken || !broken->GetPropertyValueInContainer(actor) || collision_mode(sphere) != 0) return false;
+        auto* material = entry.gas_glass_material.Get();
+        auto* invisible = !glass && material ? invisible_glass_material() : nullptr;
+        if (glass ? flag(glass, STR("bVisible")) : !invisible || gas_glass_material(mesh) != invisible) return false;
+        const auto set_glass = [&](bool restore) {
+            return glass ? set_visible(glass, restore && entry.glass_visible) :
+                           set_gas_glass_material(mesh, restore ? material : invisible);
+        };
+        if (!set_glass(true)) return false;
+        if (!set_collision(sphere, entry.sphere_collision))
+        {
+            set_collision(sphere, 0);
+            set_glass(false);
+            return false;
+        }
+        broken->SetPropertyValueInContainer(actor, false);
+        entry.projected_break = false;
+        entry.gas_glass_material.Reset();
+        return true;
+    }
+
     void release_guest()
     {
         auto* world = static_cast<U::UWorld*>(guest.world.Get());
         for (const auto& entry : guest.alarms) stop_alarm(entry, world);
         for (const auto& motion : guest.garages) finish_garage_audio(motion, world, false);
-        for (const auto& entry : guest.entries)
+        for (auto& entry : guest.entries)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
             auto* sphere = entry.sphere.Get();
             if (!live(world) || !live(actor) || !visible_level(entry.level.Get(), world) ||
                 actor->GetLevel() != entry.level.Get() || flag(actor, STR("bActorIsBeingDestroyed"))) continue;
-            if (entry.retired && flag(actor, STR("bHidden")) && !actor->GetActorEnableCollision())
-            {
-                actor->SetActorHiddenInGame(entry.hidden);
-                actor->SetActorEnableCollision(entry.collision);
-            }
+            restore_mirrored_visibility(entry, actor);
             if (entry.projected_break && live(sphere) && sphere->GetOuterPrivate() == actor)
-            {
-                auto* broken = field<U::FBoolProperty>(actor, STR("Broken_0"));
-                auto* glass = component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent"));
-                if (broken && broken->GetPropertyValueInContainer(actor) && collision_mode(sphere) == 0)
-                {
-                    auto* mesh = component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent"));
-                    auto* invisible = entry.gas_glass_material.Get() ? invisible_glass_material() : nullptr;
-                    const bool restored = glass ? !flag(glass, STR("bVisible")) && set_visible(glass, entry.glass_visible) :
-                        invisible && gas_glass_material(mesh) == invisible &&
-                            set_gas_glass_material(mesh, entry.gas_glass_material.Get());
-                    if (restored && set_collision(sphere, entry.sphere_collision))
-                        broken->SetPropertyValueInContainer(actor, false);
-                }
-            }
+                restore_mirrored_glass(entry, actor, sphere,
+                    component(actor, STR("PropMesh"), STR("/Script/Engine.StaticMeshComponent")),
+                    component(actor, STR("SM_Prop_Lantern_01_Glass"), STR("/Script/Engine.StaticMeshComponent")),
+                    field<U::FBoolProperty>(actor, STR("Broken_0")));
             if (entry.overlap_suppressed && live(sphere) && sphere->GetOuterPrivate() == actor &&
                 !flag(sphere, STR("bGenerateOverlapEvents"))) set_overlap(sphere, true);
         }
@@ -1468,6 +1493,20 @@ namespace silverfish::native_stock_power
         if (device->profile->kind == Kind::scripted_door)
             return expected.lamp == Lamp::none && project_scripted_door(seat, *device, expected.powered, *motion)
                 ? Projection::applied : Projection::deferred;
+        if (device->profile->breakable_lamp() && (expected.lamp == Lamp::intact || expected.lamp == Lamp::broken) &&
+            matches(seat, guest))
+        {
+            const auto mirror = std::ranges::find_if(guest.entries, [&](const auto& entry) {
+                return entry.actor.Get() == device->actor && entry.level.Get() == device->actor->GetLevel() &&
+                    entry.sphere.Get() == device->hit;
+            });
+            // A host can reload a streamed lamp while the guest still has its old occurrence.
+            if (mirror != guest.entries.end() &&
+                (!restore_mirrored_visibility(*mirror, device->actor) ||
+                 (expected.lamp == Lamp::intact && !restore_mirrored_glass(*mirror, device->actor, device->hit,
+                     device->mesh, device->glass, device->broken))))
+                return Projection::deferred;
+        }
         if (!project(seat, *device, expected, false).empty()) return Projection::deferred;
         if (device->profile->kind == Kind::radio || device->profile->kind == Kind::television)
             project_media(seat, *device, actor, expected, version);

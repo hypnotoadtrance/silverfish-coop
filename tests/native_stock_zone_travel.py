@@ -2257,6 +2257,12 @@ async def read_gas_lamps(fixture, expected=None):
         raise AssertionError(f"Expected both gas lamp power and light states {expected}. Last exact reads {latest}") from error
 
 
+async def read_gas_lamp_glass(fixture):
+    rows = [await fixture.action(28, f"glass-layout@{actor}") for actor in OBSERVATORY_GAS_LAMPS]
+    assert all(row.startswith(b"stock-gas-glass|") for row in rows), rows
+    return rows
+
+
 async def prove_host_gas_lamps(shared, fixture, engine, identity, checkpoint):
     initial = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
@@ -2277,13 +2283,31 @@ async def prove_host_gas_lamps(shared, fixture, engine, identity, checkpoint):
 
     last = await message(shared / "a-gas-lamps-4.json", lambda row: quick_slot_match(identity, row), timeout=10)
     assert tuple(last["lights"]) == baseline
+    restored = (False, False)
     for actor, powered in zip(OBSERVATORY_GAS_LAMPS, baseline, strict=True):
         if powered:
             assert await fixture.action(STOCK_GAS_LAMP_ACTION, actor) == b"stock_gas_lamp_interaction_invoked"
+    assert await read_gas_lamps(fixture, restored) == restored
+    runtime.write_json(shared / "b-gas-lamps-unlit.json", identity)
+    await message(shared / "a-gas-lamps-unlit.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    original_glass = await read_gas_lamp_glass(fixture)
+    for actor in OBSERVATORY_GAS_LAMPS:
+        assert await fixture.action(STOCK_GAS_LAMP_ACTION, f"remember-glass@{actor}") == b"stock_gas_glass_remembered"
         assert await fixture.action(STOCK_GAS_LAMP_ACTION, f"break@{actor}") == b"stock_gas_lamp_break_invoked"
     await prove_broken_gas_lamps(fixture)
     runtime.write_json(shared / "b-gas-lamps-break.json", identity)
     await message(shared / "a-gas-lamps-break.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    for actor in OBSERVATORY_GAS_LAMPS:
+        assert await fixture.action(STOCK_GAS_LAMP_ACTION, f"restore-glass@{actor}") == b"stock_gas_glass_restored"
+    assert await read_gas_lamps(fixture, restored) == restored
+    current_glass = await read_gas_lamp_glass(fixture)
+    # The fixture reuses the host actor after its stock break. A reloaded actor
+    # would own a new collision body, so compare the simulated host's material.
+    assert [row.rsplit(b"|", 3)[0] for row in current_glass] == [
+        row.rsplit(b"|", 3)[0] for row in original_glass
+    ], (original_glass, current_glass)
+    runtime.write_json(shared / "b-gas-lamps-restored.json", {**identity, "lights": restored})
+    await message(shared / "a-gas-lamps-restored.json", lambda row: quick_slot_match(identity, row), timeout=16)
     assert fingerprint(engine.profile, engine.session_directory) == initial and checkpoint(engine)["revision"] == revision
 
 
@@ -2296,10 +2320,21 @@ async def prove_guest_gas_lamps(shared, fixture, client, identity):
         if index == 4:
             assert fingerprint(client.bridge.process.profile) == initial
         runtime.write_json(shared / f"a-gas-lamps-{index}.json", {**identity, "lights": lights})
+    await message(shared / "b-gas-lamps-unlit.json", lambda row: quick_slot_match(identity, row), timeout=12)
+    await read_gas_lamps(fixture, (False, False))
+    original_glass = await read_gas_lamp_glass(fixture)
+    runtime.write_json(shared / "a-gas-lamps-unlit.json", identity)
     await message(shared / "b-gas-lamps-break.json", lambda row: quick_slot_match(identity, row), timeout=12)
     await prove_broken_gas_lamps(fixture)
     assert fingerprint(client.bridge.process.profile) == initial
     runtime.write_json(shared / "a-gas-lamps-break.json", identity)
+    restored = await message(shared / "b-gas-lamps-restored.json",
+                             lambda row: quick_slot_match(identity, row), timeout=12)
+    lights = await read_gas_lamps(fixture, tuple(restored["lights"]))
+    current_glass = await read_gas_lamp_glass(fixture)
+    assert current_glass == original_glass, (original_glass, current_glass)
+    assert fingerprint(client.bridge.process.profile) == initial
+    runtime.write_json(shared / "a-gas-lamps-restored.json", {**identity, "lights": lights, "verified": True})
 
 
 async def prove_host_lamp_retirement(shared, fixture, engine, host, identity, checkpoint):
