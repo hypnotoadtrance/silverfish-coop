@@ -60,6 +60,10 @@ Captured in an isolated Direct IP session on [build rc-fdbfb02](https://github.c
 | --- | --- |
 | ![Teammate name, portrait, and health at the top left, with a marker above the teammate outdoors](docs/screenshots/party-hud-world-marker.png) | ![The stock pause menu beside an amber panel with party HUD controls](docs/screenshots/party-hud-options.png) |
 
+From another run on the same build, Mira’s view in Depot shows the other four connected players.
+
+![A five-player Depot game with four teammate names, portraits, and health bars on the guest’s HUD](docs/screenshots/depot-five-seat-roster.png)
+
 ## What the mod covers
 
 | Area | Current scope |

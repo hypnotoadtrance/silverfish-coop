@@ -4,9 +4,9 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 ## Current priorities
 
-1. Retest the **party HUD** and **Multiplayer Options** on Steam. Isolated play covered two resolutions, four-player rosters, night portraits, the five-metre threshold, health updates after a revive in either direction, and removal after leaving. The menu controls, stock sound assets, and navigation rules passed isolated checks. Try both revive directions, physical menu navigation, and audible hover and clicks on Steam. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
+1. Retest the **party HUD** and **Multiplayer Options** on Steam. Isolated play covered two resolutions, the full five-player roster before and after movement, night portraits, the five-metre threshold, health updates after a revive in either direction, and removal after leaving. The menu controls, stock sound assets, and navigation rules passed isolated checks. Try both revive directions, physical menu navigation, and audible hover and clicks on Steam. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
 2. Compare the stock menu and interaction presentation with the same users on Steam, including public joining, save management, trade, travel, revive, and party wipe.
-3. Capture networking and frame timing under active Steam gameplay. Direct IP loopback kept the 20 Hz heartbeat and showed no traffic spike or frame interval over 20 ms in the sampled routes. [Measured results](NATIVE-INTEGRATION.md#private-package-without-lua)
+3. Capture networking and frame timing under active Steam gameplay. The five-player local Depot test kept the 20 Hz heartbeat and peaked at 540 kbps sent from the host. One host and two guest frame intervals crossed 50 ms while all five copies rendered on the same PC. [Measured results](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
