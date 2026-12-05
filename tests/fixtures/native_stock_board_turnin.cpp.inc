@@ -389,7 +389,7 @@ namespace
                     text.set(entry);
                     cash->SetPropertyValueInContainer(entry, 123);
                     xp->SetPropertyValueInContainer(entry, 4);
-                    consumed->SetPropertyValueInContainer(entry, true);
+                    consumed->SetPropertyValueInContainer(entry, false);
                     U::FScriptArrayHelper needed(objectives, objectives->ContainerPtrToValuePtr<void>(entry));
                     U::FScriptArrayHelper awarded(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
                     needed.EmptyValues();

@@ -347,7 +347,8 @@ namespace
                           U::UClass* first_reward, U::UClass* second_reward, WirePhase phase,
                           int expected_final_step = 2, std::optional<int> expected_xp = 1, int exact_active_step = 0,
                           const U::TCHAR* display_alias = nullptr, std::span<U::UClass* const> board_objectives = {},
-                          std::span<U::UClass* const> board_rewards = {})
+                          std::span<U::UClass* const> board_rewards = {},
+                          std::optional<bool> consume_objectives = std::nullopt)
     {
         auto* type = find<U::UScriptStruct>(quest_path);
         auto* map = field<U::FMapProperty>(stock, STR("ActiveQuests"));
@@ -383,7 +384,7 @@ namespace
             found = row->ContainerPtrToValuePtr<void>(entry);
         }
         if (!found || final_step->GetPropertyValueInContainer(found) != expected_final_step ||
-            consumed->GetPropertyValueInContainer(found) != (wanted != nullptr) ||
+            consumed->GetPropertyValueInContainer(found) != consume_objectives.value_or(wanted != nullptr) ||
             (expected_xp && xp->GetPropertyValueInContainer(found) != *expected_xp) ||
             (expected_cash && cash->GetPropertyValueInContainer(found) != *expected_cash)) return false;
         const auto current_step = step->GetPropertyValueInContainer(found);
@@ -1053,6 +1054,7 @@ namespace
         if (!party.read(request) || !inventory.bind(false))
             return fail("board_objective_exact_detached_guest_required");
         const auto objectives = request.objectives;
+        const bool consume = request.consume_objectives && !objectives.empty();
         const auto item_rewards = request.rewards;
         if ((objectives.empty() && item_rewards.empty()) || objectives.size() > 16 || item_rewards.size() > 8)
             return fail("board_objective_arguments_unqualified");
@@ -1080,7 +1082,7 @@ namespace
         const auto matches_recipe = [&] {
             return objective_recipe(party.stock, quest_name.c_str(), classes.empty() ? nullptr : classes.front(),
                 request.cash, nullptr, nullptr, WirePhase::active, request.final_step,
-                request.xp, 0, nullptr, classes, item_rewards);
+                request.xp, 0, nullptr, classes, item_rewards, consume);
         };
         if (!matches_recipe()) return fail("board_objective_active_recipe_required");
         BoardDeposit deposit{U::FName{quest_name.c_str(), U::FNAME_Find}};
@@ -1156,7 +1158,8 @@ namespace
                 planned_to.RemoveValues(index, 1);
         }
         const int host_rows = planned_to.Num();
-        if (host_rows + std::max(objectives.size(), inventory_rewards.size()) > max_inventory ||
+        const auto retained_objectives = consume ? std::size_t{0} : objectives.size();
+        if (host_rows + std::max(objectives.size(), retained_objectives + inventory_rewards.size()) > max_inventory ||
             planned_from.Num() + inventory_rewards.size() > max_inventory)
             return fail("board_objective_inventory_full");
 
@@ -1174,6 +1177,14 @@ namespace
             const bool stackable = stacks->GetPropertyValueInContainer(defaults);
             if (stackable && item.units < 1) return fail("board_objective_quantity_changed");
             const void* moving = original.GetRawPtr(slot);
+            if (!consume)
+            {
+                // Stock checks the guest's item through the temporary backpack. The guest keeps the original row.
+                auto* destination = planned_to.GetRawPtr(planned_to.AddValue());
+                inventory.row->CopyCompleteValue(destination, moving);
+                if (!inventory.identical(destination, moving)) return fail("board_objective_typed_copy_unverified");
+                continue;
+            }
             Value portion(nullptr, {inventory.row}), remainder(nullptr, {inventory.row});
             Guid spent = item.guid;
             if (stackable && item.units > 1)
@@ -1228,7 +1239,7 @@ namespace
             try
             {
                 redeemed = deposit.redeem(party);
-                if (!objectives.empty()) planned_to.RemoveValues(host_rows, static_cast<int>(objectives.size()));
+                if (consume) planned_to.RemoveValues(host_rows, static_cast<int>(objectives.size()));
                 redeemed = redeemed && inventories[0].unchanged();
                 if (redeemed && !inventory_rewards.empty())
                 {
@@ -1240,14 +1251,15 @@ namespace
                     for (int index = 0; index < prior_host.Num(); ++index)
                         original_ids.push_back(inventory.identity(prior_host.GetRawPtr(index)));
                     std::ranges::sort(original_ids);
-                    const bool expected_size = awarded.Num() == host_rows + static_cast<int>(inventory_rewards.size());
+                    const int preserved_rows = host_rows + static_cast<int>(retained_objectives);
+                    const bool expected_size = awarded.Num() == preserved_rows + static_cast<int>(inventory_rewards.size());
                     auto outstanding = inventory_rewards;
                     std::vector<Guid> granted;
                     redeemed = expected_size && inventories[1].unchanged(1);
                     for (int index = 0; redeemed && index < awarded.Num(); ++index)
                     {
                         const auto* row = awarded.GetRawPtr(index);
-                        if (index < host_rows)
+                        if (index < preserved_rows)
                         {
                             redeemed = inventory.identical(planned_to.GetRawPtr(index), row);
                             continue;

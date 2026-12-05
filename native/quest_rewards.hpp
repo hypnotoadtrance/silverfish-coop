@@ -40,6 +40,7 @@ namespace silverfish::native_quest_rewards
         std::span<const BoardObjective> objectives;
         std::span<RC::Unreal::UClass* const> rewards;
         bool report_inventory{};
+        bool consume_objectives{true};
     };
 
     struct BoardRedemptionResult

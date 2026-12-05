@@ -4522,8 +4522,8 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     runtime_ready = await message(shared / "b-runtime-board-enabled.json", match, timeout=10)
     objective = runtime_ready["objective_guid"]
     assert await fixture.action(22, objective) == b"stock_reload_reserve_seeded"
-    item, reserve = await guest_reload_row(fixture, objective)
-    assert item == NINE_MM_BALL.item_path and int(RELOAD_ROUNDS.search(reserve)[1]) == 9
+    original = await guest_reload_row(fixture, objective)
+    assert original[0] == NINE_MM_BALL.item_path and int(RELOAD_ROUNDS.search(original[1])[1]) == 9
     tag, *prior_bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
     assert tag == "stock-board-voucher-backpack"
     assert await fixture.action(74, "mounted-runtime-view") == b"stock-runtime-journal-absent"
@@ -4550,7 +4550,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert await fixture.action(74, "mounted-runtime-view") == f"stock-runtime-journal-visible\t{step}\t{final}".encode("ascii")
     runtime.write_json(shared / "a-runtime-journal-verified.json", {**identity, "text": True, "steps": [step, final]})
     ready = await wait_for(lambda: runtime_display(final), "the revised quest ready to turn in", timeout=10)
-    assert ready.partition("^")[2].split(";")[:5] == ["2", "2", "123", "4", "1"], ready
+    assert ready.partition("^")[2].split(";")[:5] == ["2", "2", "123", "4", "0"], ready
     await verify_guest_quest_row(client, RUNTIME_JOURNAL_QUEST, f"{RUNTIME_JOURNAL_QUEST}|{final}|{final}|{ready}")
     redeem_menu, _ = await open_stock_board(fixture, client, identity, after=runtime_menu["open"])
     began = time.time()
@@ -4566,16 +4566,16 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     target = native_board_contract.menu_target(visit, redeem_menu["board"], RUNTIME_JOURNAL_QUEST)
     receipt = await client.gameplay_action("native-quest-turnin", operation, target)
     assert (receipt.get("step"), receipt.get("cash"), receipt.get("xp")) == (native_board_contract.COMPLETE, 123, 4)
-    assert (receipt.get("objective_guid"), receipt.get("objective_units_remaining")) == (objective, 8)
+    assert "objective_guid" not in receipt and "objective_units_remaining" not in receipt, receipt
     assert receipt["item_rewards"] == ["/Game/Classes/Items/Item_Bandage.Item_Bandage_C"]
     assert await client.gameplay_action("native-quest-turnin", operation, target) == receipt
     async with asyncio.timeout(8):
         while True:
             _, *bandages = (await fixture.action(74, "voucher-backpack")).decode("ascii").split("\t")
-            _, reserve = await guest_reload_row(fixture, objective)
-            if len(bandages) > len(prior_bandages) and int(RELOAD_ROUNDS.search(reserve)[1]) == 8:
+            if len(bandages) > len(prior_bandages):
                 break
             await asyncio.sleep(.1)
+    assert await guest_reload_row(fixture, objective) == original
     (bandage,) = set(bandages) - set(prior_bandages)
     assert set(prior_bandages) <= set(bandages) and len(bandages) == len(prior_bandages) + 1
     completed = await wait_for(lambda: runtime_display(native_board_contract.COMPLETE),
@@ -4584,7 +4584,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
                                  f"{RUNTIME_JOURNAL_QUEST}|{native_board_contract.COMPLETE}|{final}|{completed}")
     runtime.write_json(shared / "a-runtime-turnin-proof.json", {
         **identity, "verified": True, "operation": operation, "turnin": redeemed, "quote": [123, 4],
-        "item": bandage, "objective": objective, "remaining": 8,
+        "item": bandage, "objective": objective, "remaining": 9,
     })
     await message(shared / "b-runtime-journal-retired.json", match, timeout=10)
     await wait_for(lambda: client.stock_quest_journal.applied and
@@ -4658,6 +4658,7 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
         objective = uuid.uuid4().hex.upper()
         seeded = await seed_guest_stack(objective)
         assert seeded == b"stock_reload_reserve_seeded", seeded
+        original = (await guest_backpack())[objective]
         balances = await stock_balances()
         runtime.write_json(shared / "b-runtime-board-enabled.json", {**identity, "objective_guid": objective})
         await message(shared / "a-runtime-journal-verified.json", match, timeout=32)
@@ -4666,11 +4667,11 @@ async def prove_host_mounted_journal(shared, fixture, identity, checkpoint_uncha
         assert await stock_balances() == (balances[0] + 4, balances[1] + 4, balances[2] + 123)
         backpack = await guest_backpack()
         assert backpack[turned_in["item"]][1] == "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
-        assert turned_in["objective"] == objective and backpack[objective][1] == NINE_MM_BALL.item_path
-        assert int(RELOAD_ROUNDS.search(backpack[objective][2])[1]) == 8
+        assert turned_in["objective"] == objective and backpack[objective] == original
+        assert int(RELOAD_ROUNDS.search(backpack[objective][2])[1]) == 9
         runtime.write_json(shared / "b-runtime-turnin-proof.json", {
             **identity, "verified": True, "balances_before": balances, "balances_after": await stock_balances(),
-            "item": turned_in["item"], "remaining": 8,
+            "item": turned_in["item"], "remaining": turned_in["remaining"],
         })
     finally:
         assert await fixture.action(72, "mounted-runtime-board-disable") == b"stock-mounted-board-disabled"

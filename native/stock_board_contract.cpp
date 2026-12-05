@@ -592,7 +592,7 @@ namespace
     struct Recipe
     {
         int final{}, cash{}, xp{}, step{};
-        bool empty_consumption{};
+        bool consume_objectives{}, empty_consumption{};
         std::vector<Item> objectives, rewards;
         std::vector<Followup> followups;
         std::int64_t debt_reduction{};
@@ -613,22 +613,24 @@ namespace
         if (signal_value->Len() < 0 || signal_value->Len() > 96) return {};
         const std::wstring_view signal{**signal_value, static_cast<std::size_t>(signal_value->Len())};
         const bool empty = objectives->empty();
-        if ((!empty && !consumed) || (!broker && signal != STR("None") && !signal.empty() &&
+        if (!broker && signal != STR("None") && !signal.empty() &&
                 (!empty || !items->empty() || !std::ranges::all_of(signal, [](wchar_t c) {
                     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-                })))) return {};
+                }))) return {};
         if (broker)
         {
             auto* objective = broker->objective ? find<U::UClass>(broker->objective) : nullptr;
-            auto* prerequisites = field<U::FArrayProperty>(fields.schema, STR("PreReq_Flags_105_3FA9C82A48BE1675F41E15A54570DBAD"));
+            Map prerequisites;
             const bool expected_signal = broker->scientist ? signal.empty() || signal == STR("None") : signal == broker->ping;
             const bool expected_objective = broker->objective
-                ? objective && objectives->size() == 1 && objectives->front().type == objective
+                ? consumed && objective && objectives->size() == 1 && objectives->front().type == objective
                 : objectives->empty() && !consumed;
             if (final != 2 || cash != broker->cash || xp != (broker->scientist && broker->objective ? 3 : 1) ||
                 !expected_signal || !expected_objective ||
-                items->size() != (broker->reward ? 1u : 0u) || !prerequisites ||
-                U::FScriptArrayHelper(prerequisites, prerequisites->ContainerPtrToValuePtr<void>(row)).Num() != 0) return {};
+                items->size() != (broker->reward ? 1u : 0u) ||
+                !prerequisites.bind<U::FNameProperty, U::FIntProperty>(fields.schema, row,
+                    STR("PreReq_Flags_105_3FA9C82A48BE1675F41E15A54570DBAD"), max_journal) ||
+                prerequisites.rows->Num() != 0) return {};
             if (broker->reward)
             {
                 auto* reward = find<U::UClass>(broker->reward);
@@ -645,7 +647,7 @@ namespace
         }
         auto chain = followups(fields, active, key, row);
         if (!chain) return {};
-        return Recipe{final, cash, xp, fields.tracked(flags, row), empty && consumed,
+        return Recipe{final, cash, xp, fields.tracked(flags, row), !empty && consumed, empty && consumed,
             std::move(*objectives), std::move(*items), std::move(*chain), debt_reduction};
     }
 
@@ -1079,7 +1081,7 @@ namespace
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
         std::vector<silverfish::loot_escrow::StockRow> guest_awards, guest_remainders;
-        bool guest_deposits{};
+        bool guest_inventory{};
 
         std::string additional(bool include_consumed) const
         {
@@ -1125,9 +1127,10 @@ namespace
     }
 
     std::optional<std::string_view> payout(const Context& context, const QuestFields& fields, const Map& active,
-        const Recipe& recipe, U::FName key, Outcome& proof, bool scientist)
+        const Recipe& recipe, U::FName key, Outcome& proof, std::span<const Deposit> presence, bool scientist)
     {
         auto& deposits = proof.deposits;
+        const auto required = recipe.consume_objectives ? std::span<const Deposit>{deposits} : presence;
         auto* before = active.get(key);
         if (!before) return "board_objective_active_recipe_required";
         const auto destroy = [&](void* value) { fields.followups->DestroyAndFreeValue(value); };
@@ -1178,21 +1181,21 @@ namespace
                     return restore() ? "stock_board_followup_staging_unavailable" : "mutation_unverified_stock_board_restore";
             }
             if (recipe.empty_consumption) fields.consumed->SetPropertyValueInContainer(before, false);
-            if (context.save != context.receiving && (!deposits.empty() || !recipe.rewards.empty()))
+            if (context.save != context.receiving && (!required.empty() || !recipe.rewards.empty()))
             {
                 std::vector<rewards::BoardObjective> requested;
                 std::vector<U::UClass*> items;
-                for (const auto& part : deposits) requested.push_back({part.item.type, part.item.guid, part.item.units});
+                for (const auto& part : required) requested.push_back({part.item.type, part.item.guid, part.item.units});
                 for (const auto& item : recipe.rewards) items.push_back(item.type);
                 const auto name = key.ToString();
                 auto result = rewards::redeem_board_objectives({context.world, context.participant, context.receiving,
-                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, true});
+                    context.save, name, recipe.final, recipe.cash, recipe.xp, requested, items, true, recipe.consume_objectives});
                 if (!result.redeemed) error = result.message;
                 else if (result.consumed.size() != deposits.size()) error = "mutation_unverified_stock_board_objective_guids";
                 else if (scientist && result.awards.size() != 1) error = "mutation_unverified_scientist_stock_award";
                 else
                 {
-                    proof.guest_deposits = true;
+                    proof.guest_inventory = true;
                     proof.guest_awards = std::move(result.awards);
                     proof.guest_remainders = std::move(result.remainders);
                     for (std::size_t index = 0; index < deposits.size(); ++index)
@@ -1451,7 +1454,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
 
     const auto result = [&](const Outcome& proof, std::string message) {
         auto rows = proof.wire(host.map, pawn, board, quest, verb, mode);
-        if (proof.guest_deposits)
+        if (proof.guest_inventory)
         {
             for (const auto& deposit : proof.deposits)
             {
@@ -1487,6 +1490,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     const void* offer{};
     std::optional<Recipe> qualifying;
     std::vector<Owned> owned;
+    std::vector<Deposit> presence;
     std::vector<int> previous_rewards;
     std::vector<Effect> expected_effects;
     Inventory inventory;
@@ -1557,7 +1561,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             auto selected = select_deposits(*inventory_rows, qualifying->objectives);
             if (!selected) return refusal("missing_objective");
             owned = std::move(*inventory_rows);
-            proof.deposits = std::move(*selected);
+            if (qualifying->consume_objectives) proof.deposits = std::move(*selected);
+            else presence = std::move(*selected);
         }
         else if (qualifying->step < qualifying->final) return refusal("objective_not_complete");
         if (!qualifying->rewards.empty())
@@ -1628,7 +1633,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         }
         else
         {
-            if (const auto error = payout(*room, fields, active, *qualifying, *key, proof,
+            if (const auto error = payout(*room, fields, active, *qualifying, *key, proof, presence,
                 scientist && !qualifying->rewards.empty()))
                 return error->starts_with("mutation_unverified_") ? unverified(*error) : refusal(*error);
             if (!previous_rewards.empty())
