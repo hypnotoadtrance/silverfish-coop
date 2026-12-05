@@ -1978,7 +1978,7 @@ namespace
     }
 
     bool resident_contact_component(const Context& context, Unreal::UObject* target, const AimVector& impact,
-        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player)
+        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool stock_npc)
     {
         ContactHitResult copy{target, hit, arguments};
         const std::array ignored{context.pawn, object(context.pawn, STR("EquipedItem"))};
@@ -1996,13 +1996,21 @@ namespace
         // reported vertical offset relative to the stock character's center.
         const auto shifted = ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0));
         if (test(shifted, 120.0) || test(*center, 120.0)) return true;
-        if (player) return false;
+        if (!stock_npc) return false;
 
-        // A qualified NPC can have a different skeletal pose on the host at impact.
-        auto* master = find<Unreal::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
-        auto* mesh = master && target->IsA(master) ? stock_owned_skeletal_mesh(target) : nullptr;
-        return mesh && silverfish::native_guest_melee::build_stock_contact_hit(
-            target, mesh, impact, direction, hit, hit->ContainerPtrToValuePtr<void>(arguments));
+        // The guest already hit this NPC. A host-side obstruction or pose can
+        // hide its hit component. Characters, drones, and turrets all enter
+        // through the same qualified stock damage interface.
+        auto* component = stock_owned_skeletal_mesh(target);
+        if (!component)
+        {
+            auto* primitive = find<Unreal::UClass>(STR("/Script/Engine.PrimitiveComponent"));
+            auto* root = object(target, STR("RootComponent"));
+            if (primitive && live(root) && root->IsA(primitive) && root->GetOuterPrivate() == target)
+                component = root;
+        }
+        return component && silverfish::native_guest_melee::build_stock_contact_hit(
+            target, component, impact, direction, hit, hit->ContainerPtrToValuePtr<void>(arguments));
     }
 
     void enrich_resident_projectile_bone(Unreal::UObject* target, Unreal::FStructProperty* hit, void* arguments,
@@ -2155,7 +2163,8 @@ namespace
                 !silverfish::native_guest_melee::build_stock_contact_hit(target, prop_body, impact, direction,
                     call.hit, call.hit->ContainerPtrToValuePtr<void>(data))) return "native_weapon_contact_component";
         }
-        else if (!resident_contact_component(context, target, impact, direction, call.hit, data, player))
+        else if (!resident_contact_component(context, target, impact, direction, call.hit, data,
+            !player && !environment_damage))
         {
             if (guest_defeat && settle_reported_npc_defeat(target, context.pawn, health, before)) return "defeated";
             return "native_weapon_contact_component";

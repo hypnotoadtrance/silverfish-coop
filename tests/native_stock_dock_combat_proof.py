@@ -1169,7 +1169,7 @@ async def guest_machine_combat(shared, fixture, client, identity, garage=False):
                     pass
             return await send(worker, report)
 
-        gate = patch.object(relay, "_send", hold_contact) if garage and kind == "drone" else nullcontext()
+        gate = patch.object(relay, "_send", hold_contact) if garage else nullcontext()
         with gate:
             raw = await fixture_reply(fixture, 194, f'machine-fire|{staged["key"]}|{staged["guid"]}', retry=(
                 b"dock_machine_fixture_waiting_replica", b"native_resident_shot_fixture_input_busy",
@@ -1205,11 +1205,11 @@ async def host_machine_combat(shared, fixture, engine, host, identity, pawn, che
             flight = fired["flight"]
             assert flight["actor"] == fired["actor"] and flight["reportable"], fired
             shot, target = flight["shot"], f"npc:{int(key[-4:], 16)}"
-            if garage and kind == "drone":
+            if garage:
                 assert contact_for(host, identity, pawn, shot, guid, target) is None
                 ray = dict(field.split("=", 1) for field in flight["flight"].split("|") if "=" in field)
                 started = await fixture_reply(fixture, 194, f'machine-garage-block|{ray["start"]}|{ray["point"]}')
-                assert started == b"stock-dock-garage-blocked", started
+                assert started == b"stock-dock-garage-contact-blocked", (kind, started)
                 blocked = True
                 status, health, alive = (await fixture_reply(fixture, 194, "machine-health")).decode("ascii").split("\t")
                 assert status == "stock-dock-machine-health" and float(health) == float(baseline) and alive == "true"

@@ -1490,9 +1490,10 @@ namespace
     U::FWeakObjectPtr dock_machine;
     struct DockGaragePose
     {
-        U::FWeakObjectPtr actor, mesh;
+        U::FWeakObjectPtr actor, mesh, target;
         FixtureVector position, rotation;
         std::uint8_t mobility{};
+        bool target_collision{};
     } dock_garage;
 
     bool dock_garage_mobility(U::UObject* mesh, std::uint8_t value)
@@ -1508,6 +1509,8 @@ namespace
     {
         auto* actor = U::Cast<U::AActor>(dock_garage.actor.Get());
         auto* mesh = dock_garage.mesh.Get();
+        auto* target = U::Cast<U::AActor>(dock_garage.target.Get());
+        if (stock_actor(target, world, 3)) target->SetActorEnableCollision(dock_garage.target_collision);
         if (!stock_actor(actor, world, 3) || !live(mesh) || mesh->GetOuterPrivate() != actor) return false;
         if (!silverfish::native_actor_pose::set_location_rotation(actor, dock_garage.position, dock_garage.rotation) ||
             !dock_garage_mobility(mesh, dock_garage.mobility)) return false;
@@ -1539,12 +1542,13 @@ namespace
         return result;
     }
 
-    std::string block_dock_projectile(U::UWorld* world, U::AActor* pawn, std::string_view argument)
+    std::string block_dock_projectile(U::UWorld* world, U::AActor* pawn, U::AActor* target, std::string_view argument)
     {
         const auto divider = argument.find('|');
         const auto start = melee_player_point(argument.substr(0, divider));
         const auto impact = divider == argument.npos ? std::nullopt : melee_player_point(argument.substr(divider + 1));
-        if (!start || !impact || dock_garage.actor.Get()) return "dock_garage_fixture_invalid_ray";
+        if (!start || !impact || !stock_actor(target, world, 3) || dock_garage.actor.Get())
+            return "dock_garage_fixture_invalid_ray";
         const auto size = std::hypot((*impact)[0] - (*start)[0], (*impact)[1] - (*start)[1], (*impact)[2] - (*start)[2]);
         if (size < 125. || size > 600.) return "dock_garage_fixture_ray_length";
         auto* actor = find<U::AActor>(STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.StaticMeshActor_347"));
@@ -1573,19 +1577,42 @@ namespace
         std::memcpy(center.data(), bounds.data.data() + 8, sizeof(center));
         const auto original = actor->K2_GetActorLocation();
         const auto rotation = actor->K2_GetActorRotation();
-        dock_garage = {actor, mesh, {original.X(), original.Y(), original.Z()},
-            {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()}, mobility->GetPropertyValueInContainer(mesh)};
+        dock_garage = {actor, mesh, target, {original.X(), original.Y(), original.Z()},
+            {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()}, mobility->GetPropertyValueInContainer(mesh),
+            target->GetActorEnableCollision()};
         if (!dock_garage_mobility(mesh, 2))
         {
             dock_garage = {};
             return "dock_garage_fixture_mobility_unavailable";
         }
-        FixtureVector moved{};
+        FixtureVector direction{};
+        for (std::size_t axis = 0; axis < direction.size(); ++axis)
+            direction[axis] = ((*impact)[axis] - (*start)[axis]) / size;
+        const auto along = [&direction](FixtureVector point, double offset) {
+            for (std::size_t axis = 0; axis < point.size(); ++axis) point[axis] += direction[axis] * offset;
+            return point;
+        };
+        const auto target_location = target->K2_GetActorLocation();
+        const FixtureVector target_center{target_location.X(), target_location.Y(), target_location.Z()};
+        auto shifted_center = target_center;
+        shifted_center[2] += std::clamp((*impact)[2] - target_center[2], -70., 70.);
+        const auto misses_target = [&](const FixtureVector& point, double radius) {
+            auto* hit = dock_trace_projectile(pawn, along(point, -radius), along(point, radius));
+            return !hit || hit->GetOuterPrivate() != target;
+        };
+        auto moved = along(*impact, -.6 * size);
         for (std::size_t axis = 0; axis < moved.size(); ++axis)
-            moved[axis] = dock_garage.position[axis] - center[axis] + .4 * (*impact)[axis] + .6 * (*start)[axis];
+            moved[axis] += dock_garage.position[axis] - center[axis];
         if (silverfish::native_actor_pose::set_location_rotation(actor, moved, dock_garage.rotation) &&
             dock_trace_projectile(pawn, *start, *impact) == mesh)
-            return "stock-dock-garage-blocked";
+        {
+            // The stock shot has already hit on the guest. Remove the host
+            // hit shape during receipt to force the contact fallback as well.
+            target->SetActorEnableCollision(false);
+            if (!target->GetActorEnableCollision() && misses_target(*impact, 12.) && misses_target(*impact, 60.) &&
+                misses_target(shifted_center, 120.) && misses_target(target_center, 120.))
+                return "stock-dock-garage-contact-blocked";
+        }
         return restore_dock_garage(world) ? "dock_garage_fixture_panel_did_not_block" : "dock_garage_fixture_restore_failed";
     }
 
@@ -1594,7 +1621,7 @@ namespace
     {
         namespace npcs = silverfish::campaign_npc;
         auto* actor = U::Cast<U::AActor>(dock_machine.Get());
-        if (host && verb == "machine-garage-block") return block_dock_projectile(world, pawn, argument);
+        if (host && verb == "machine-garage-block") return block_dock_projectile(world, pawn, actor, argument);
         if (host && verb == "machine-garage-restore")
             return restore_dock_garage(world) ? "stock-dock-garage-restored" : "dock_garage_fixture_restore_failed";
         if (host && verb == "machine-clear")
