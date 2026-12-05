@@ -1933,14 +1933,22 @@ namespace
         bool bind(Unreal::UObject* target, Unreal::UObject* pawn, const Unreal::TCHAR* stock_damage)
         {
             const Unreal::FName name{STR("DealDamage"), Unreal::FNAME_Find};
-            auto* base = find<Unreal::UFunction>(stock_damage);
             function = target->GetFunctionByNameInChain(name);
-            if (!base || !function || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            if (!function || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
                 function->GetNumParms() != 7 || function->GetReturnProperty() ||
                 function->GetParmsSize() > sizeof(AimParameters::data)) return false;
-            auto* source = static_cast<Unreal::UStruct*>(function);
-            while (source && source != base) source = source->GetSuperStruct();
-            if (!source) return false;
+            if (!stock_damage)
+            {
+                if (!silverfish::campaign_npc::is_stock_npc_damage_function(function)) return false;
+            }
+            else
+            {
+                auto* base = find<Unreal::UFunction>(stock_damage);
+                if (!base) return false;
+                auto* source = static_cast<Unreal::UStruct*>(function);
+                while (source && source != base) source = source->GetSuperStruct();
+                if (!source) return false;
+            }
             damage = resident_damage_parameter<Unreal::FStructProperty>(function, STR("Damage"));
             hit = resident_damage_parameter<Unreal::FStructProperty>(function, STR("Hit"));
             force = resident_damage_parameter<Unreal::FStructProperty>(function, STR("ImpactForce"));
@@ -2132,8 +2140,7 @@ namespace
         if (!std::isfinite(before) || before <= 0) return "native_weapon_contact_target";
         if ((player || environment_damage) && (!bone.empty() || guest_defeat)) return "native_weapon_contact_bone_unavailable";
         const auto* stock_damage = player ? STR("/Game/Classes/Player/Player_FP.Player_FP_C:DealDamage")
-            : environment_damage ? environment_damage
-            : STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:DealDamage");
+            : environment_damage;
         ResidentDamageCall call;
         if (!call.bind(target, context.pawn, stock_damage)) return "native_weapon_contact_stock_schema";
         AimParameters arguments;

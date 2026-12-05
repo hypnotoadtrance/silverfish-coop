@@ -2332,15 +2332,21 @@ namespace
 
         // Inspect loaded ancestry. Looking up an unloaded NPC class from inside
         // a nested stock Blueprint call can reenter UE4SS's global object search.
-        const U::UStruct* inherited = function;
-        for (; inherited; inherited = inherited->GetSuperStruct())
+        if (damage)
         {
-            const auto path = inherited->GetPathName();
-            if (damage ? path == npc_damage_path || path == drone_damage_path || path == turret_damage_path
-                : path == npc_death_path || path == npc_die_path || path == drone_die_path || path == turret_die_path)
-                break;
+            if (!silverfish::campaign_npc::is_stock_npc_damage_function(function)) return false;
         }
-        if (!inherited) return false;
+        else
+        {
+            const U::UStruct* inherited = function;
+            for (; inherited; inherited = inherited->GetSuperStruct())
+            {
+                const auto path = inherited->GetPathName();
+                if (path == npc_death_path || path == npc_die_path || path == drone_die_path || path == turret_die_path)
+                    break;
+            }
+            if (!inherited) return false;
+        }
 
         // The game may call a fresh local actor before its queued removal.
         if (ghost ? !local_client_npc(receiver, world)
@@ -3619,6 +3625,16 @@ namespace silverfish::campaign_npc
     bool is_actor_in_visible_world(U::AActor* actor, U::UWorld* world)
     {
         return in_level(actor, world, true);
+    }
+
+    bool is_stock_npc_damage_function(const U::UFunction* function)
+    {
+        for (const U::UStruct* inherited = function; inherited; inherited = inherited->GetSuperStruct())
+        {
+            const auto path = inherited->GetPathName();
+            if (path == npc_damage_path || path == drone_damage_path || path == turret_damage_path) return true;
+        }
+        return false;
     }
 
     bool is_authored_stock_character_npc(U::UObject* actor)
