@@ -18,11 +18,17 @@
     {
         constexpr std::string_view separator = ":PersistentLevel.";
         const auto level = path.find(separator);
-        if (path.size() > 320 || level == path.npos || level + separator.size() >= path.size() ||
-            !silverfish::content_paths::asset(path.substr(0, level))) return false;
-        return std::ranges::all_of(path.substr(level + separator.size()), [](char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                c == '_' || c == '.' || c == '-';
+        if (path.size() > 320 || level == path.npos) return false;
+        const auto owner = path.substr(0, level);
+        const auto dot = owner.find('.');
+        // A streamed room can be loaded under a new package with its original world export.
+        if (dot == owner.npos || dot + 1 == owner.size() ||
+            !silverfish::world_path::package(owner.substr(0, dot)) ||
+            !std::ranges::all_of(owner.substr(dot + 1), silverfish::content_paths::asset_token<char>)) return false;
+        const auto component = path.substr(level + separator.size());
+        return !component.empty() && component.front() != '.' && component.back() != '.' &&
+            !component.contains("..") && std::ranges::all_of(component, [](char c) {
+                return c == '.' || silverfish::content_paths::asset_token(c);
         });
     }
 

@@ -10,6 +10,7 @@ from collections import deque
 from .link import network_ticks
 from .local_bridge import LocalCommandDeferred, PRESENTATION_PLAY, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
+from .native_map_preflight import valid_campaign_package
 from .native_stock_door import matches_area as door_matches_area
 from .content_paths import asset_name, item_class_name
 
@@ -26,7 +27,7 @@ _STOCK_CYCLE = re.compile(r"/Game/Classes/Weapons/Wep_Assets/Wep_Anim/([\w-]+)\.
 _STOCK_ANIMATION = re.compile(r"/Game/(?:[\w-]+/)+([\w-]+)\.\1", re.ASCII)
 _STOCK_IMPACT = re.compile(r"/Game/Assets/Sounds/(?:[\w-]+/)*([\w-]+)\.\1", re.ASCII)
 _STOCK_DECAL = re.compile(r"/Game/Assets/Materials/Decals/(D_BHole_\w+)\.\1", re.ASCII)
-_WALL_COMPONENT = re.compile(r"(/[/\w.-]+):PersistentLevel\.[\w.-]+", re.ASCII)
+_WALL_COMPONENT = re.compile(r"(/[/\w-]+)\.([\w-]+):PersistentLevel\.[\w-]+(?:\.[\w-]+)*", re.ASCII)
 MELEE_CLIPS = {"slash": "Standing_Melee_Attack_Horizontal", "backhand": "Standing_Melee_Attack_Backhand",
                "overhead": "Standing_Melee_Attack_Downward"}
 
@@ -99,11 +100,12 @@ def valid_impact(cue):
             and _STOCK_IMPACT.fullmatch(cue[2]) and valid_position(cue[3:6]))
 
 
-def valid_bullet_decal(cue):
+def valid_bullet_decal(cue, area):
     return (type(cue) is list and len(cue) == 13 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "bullet-decal" and type(cue[2]) is str and len(cue[2]) <= 128
             and _STOCK_DECAL.fullmatch(cue[2]) and type(cue[3]) is str and len(cue[3]) <= 320
-            and (surface := _WALL_COMPONENT.fullmatch(cue[3])) and asset_name(surface[1]) is not None
+            and (surface := _WALL_COMPONENT.fullmatch(cue[3])) and valid_campaign_package(surface[1])
+            and (surface[1] != area or surface[2] == area.rsplit("/", 1)[-1])
             and valid_position(cue[4:7])
             and all(type(angle) in (int, float) and -180 <= angle <= 180 for angle in cue[7:10])
             and type(cue[10]) in (int, float) and .02 <= abs(cue[10]) <= 128
@@ -130,11 +132,11 @@ def valid_dry_fire(cue):
     return (type(cue) is list and len(cue) == 5 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "dry" and valid_position(cue[2:]))
 
-def valid_resident_cue(cue):
+def valid_resident_cue(cue, area):
     if valid_cycle(cue, resident=True):
         return True
     return (valid_dry_fire(cue) or valid_shot(cue, resident=True) or valid_bolt_flight(cue)
-            or valid_melee(cue) or valid_npc_melee(cue, resident=True) or valid_impact(cue) or valid_bullet_decal(cue)
+            or valid_melee(cue) or valid_npc_melee(cue, resident=True) or valid_impact(cue) or valid_bullet_decal(cue, area)
             or (valid_use(cue) and len(cue) == 7))
 
 def valid_bolt_flight(cue):
@@ -191,7 +193,7 @@ def _captured(data, *, resident=False):
                 cue = [int(fields[0]), *fields[1:4], *map(float, fields[4:])]
             except ValueError:
                 continue
-            if valid_bullet_decal(cue):
+            if valid_bullet_decal(cue, area):
                 cues.append(cue)
             continue
         if len(fields) == 13 and fields[1] == "door-motion":
@@ -298,7 +300,7 @@ def _resident_decode(packet, scope):
         decoded = json.loads(packet)
     except (ValueError, UnicodeError, RecursionError):
         return None
-    if type(decoded) is list and len(decoded) == 3 and decoded[:2] == scope and valid_resident_cue(decoded[2]):
+    if type(decoded) is list and len(decoded) == 3 and decoded[:2] == scope and valid_resident_cue(decoded[2], scope[0]):
         return decoded[2]
     return None
 
@@ -347,7 +349,7 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None, ready=
             local_frames, peer_frames, sources = [], [], set()
             if captured_area == area:
                 for cue in captures:
-                    if valid_resident_cue(cue) and (not presenting_dream or cue[1] == "consume"):
+                    if valid_resident_cue(cue, area) and (not presenting_dream or cue[1] == "consume"):
                         emitted += 1
                         local_frames.append(_resident_packet(area, epoch, [emitted, *cue[1:]]))
             for received, sender, data in () if presenting_dream else arrivals:
@@ -393,7 +395,7 @@ async def relay_resident_guest(client, ready=None):
         visit = client.stock_interaction_scope()
         if visit and visit[2] == area:
             for cue in cues:
-                if valid_resident_cue(cue):
+                if valid_resident_cue(cue, area):
                     client.transport.send_weapon_shot(_resident_packet(area, visit[1], cue))
 
 
@@ -417,10 +419,10 @@ class Playback:
                 continue
             if type(decoded) is list and len(decoded) == 3 and decoded[:2] == scope:
                 cue = decoded[2]
-                playable = (valid_resident_cue(cue) if resident_session is not None else
+                playable = (valid_resident_cue(cue, scope[0]) if resident_session is not None else
                             (valid_cycle(cue) or valid_melee(cue) or valid_npc_melee(cue) or valid_impact(cue)
                         or valid_use(cue) or valid_dry_fire(cue) or valid_bolt_flight(cue)
-                        or valid_bullet_decal(cue) or valid_door_motion(cue, scope[0]) or valid_shot(cue)))
+                        or valid_bullet_decal(cue, scope[0]) or valid_door_motion(cue, scope[0]) or valid_shot(cue)))
                 if playable and cue[0] > self.last_played:
                     selected[cue[0]] = cue[1:]
         if not selected:

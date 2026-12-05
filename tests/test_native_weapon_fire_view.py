@@ -409,10 +409,13 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_pellet_marks_bind_to_current_visit_and_authored_surface(self):
         material = "/Game/Assets/Materials/Decals/D_BHole_Metal01.D_BHole_Metal01"
         area = "/FrontierPack/Maps/Yard"
-        surface = f"{area}.Yard:PersistentLevel.StaticMeshActor_16.StaticMeshComponent0"
+        surface = "/FrontierPack/Maps/East-Annex.Yard:PersistentLevel.Wall-16.StaticMeshComponent0"
         record = f"1|bullet-decal|{material}|{surface}|200|3|105|0|180|17|-3|2|2"
-        forged = record.replace("1|bullet-decal", "2|bullet-decal").replace(".Yard:", ".Elsewhere:")
-        _, cues = _captured(f"{area}\n{record}\n{forged}\n", resident=True)
+        rejected = (f"{area}.Elsewhere:PersistentLevel.Wall-16.StaticMeshComponent0",
+                    surface.replace("/Maps/", "//Maps/"), surface.replace("Wall-16.", "Wall-16.."))
+        invalid = [record.replace("1|bullet-decal", f"{serial}|bullet-decal").replace(surface, name)
+                   for serial, name in enumerate(rejected, 2)]
+        _, cues = _captured("\n".join((area, record, *invalid)) + "\n", resident=True)
         self.assertEqual(len(cues), 1)
         pawn, save = "Player_FP_C CurrentPawn", "2" * 32
         game = {"state": "connected", "map": area, "pawns": {"local": {"name": pawn}}, "save_scope": save}

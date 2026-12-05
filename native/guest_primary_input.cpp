@@ -16,6 +16,7 @@
 #include "stock_prop_motion.hpp"
 #include "resident_avatar_equipment.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
