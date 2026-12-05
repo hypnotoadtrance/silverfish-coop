@@ -533,6 +533,7 @@ class GuestView:
         self.applied = None
         self.scope = None
         self.retry_at = 0.
+        self.partial_payload = None
         self.note_scope = None
         self.note_revision = 0
         self.checked_notes = []
@@ -563,7 +564,7 @@ class GuestView:
             return
         _, visit, area, _ = scope
         if self.scope != binding:
-            self.scope, self.applied, self.retry_at = binding, None, 0.
+            self.scope, self.applied, self.retry_at, self.partial_payload = binding, None, 0., None
         if self.activation_scope != binding:
             self.activation_receipts.clear()
         frame = client.gameplay.get("host_world", {}).get(KEY)
@@ -616,8 +617,12 @@ class GuestView:
         if sequences:
             extra = (binding[1], scope[3], ",".join(map(str, sequences)))
         payload = _encode(rows, templates, displays, flags, notes, trackers, fallbacks=fallbacks)
-        if (self.applied == payload and not extra) or time.monotonic() < self.retry_at:
+        if self.applied == payload and not extra:
             return
+        if time.monotonic() < self.retry_at:
+            # A partial receipt can pace identical retries without delaying new progress.
+            if self.partial_payload is None or (self.partial_payload == payload and not extra):
+                return
         try:
             if len(payload) > 1024:
                 reply = await client.bridge.command(PROJECT, visit, area, "body", *extra, timeout=1,
@@ -632,6 +637,7 @@ class GuestView:
             if not isinstance(error, (LocalCommandNotSubmitted, LocalCommandInvalidPayload)):
                 self.applied = None
             self.retry_at = time.monotonic() + 1
+            self.partial_payload = None
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
         if self.scope == binding and self._binding(client) == binding:
@@ -644,5 +650,8 @@ class GuestView:
                 # A partial readback may already have changed the guest's journal.
                 self.applied = None
                 self.retry_at = time.monotonic() + 1
+                self.partial_payload = payload
             else:
                 self.applied = payload
+                self.retry_at = 0.
+                self.partial_payload = None

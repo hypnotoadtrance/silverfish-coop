@@ -199,9 +199,15 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         host = journal.parse_reply(captured(*records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
         payload = journal._encode(host["rows"], displays=host["displays"])
 
-        async def command(action, visit, area, sent, *, timeout):
+        progress = (journal.ROW, "Jmr_CrossRoads", "2", "3")
+        revised_records = (progress, QUESTS[1], runtime_row)
+        revised = journal.parse_reply(captured(*revised_records), (NONCE, journal.CAPTURE, OBSERVATORY))[journal.KEY]
+        revised_payload = journal._encode(revised["rows"], displays=revised["displays"])
+
+        async def command(action, visit, area, sent, *extra, timeout):
             status = "partial" if journal.time.monotonic() < 11.0 else "applied"
-            return journal.parse_reply(projected(*records, status=status), (NONCE, action, visit, area, sent))
+            snapshot = revised_records if sent == revised_payload else records
+            return journal.parse_reply(projected(*snapshot, status=status), (NONCE, action, visit, area, sent, *extra))
 
         bridge = Mock(command=AsyncMock(side_effect=command))
         client = SimpleNamespace(stock_interaction_scope=lambda: (NONCE, VISIT, OBSERVATORY, CHARACTER),
@@ -213,15 +219,29 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await view.refresh(client)
         client.control.event.assert_not_called()
         self.assertIsNone(view.applied)
-        with patch.object(journal.time, "monotonic", return_value=10.5):
+        with patch.object(journal.time, "monotonic", return_value=10.3):
             await view.refresh(client)
-        self.assertEqual(bridge.command.await_count, 1)
-        with patch.object(journal.time, "monotonic", return_value=11.2):
+            self.assertEqual(bridge.command.await_count, 1)
+            client.gameplay["host_world"][journal.KEY] = {**revised, "epoch": VISIT}
+            await view.refresh(client)
+            self.assertEqual(bridge.command.await_count, 2)
+        with patch.object(journal.time, "monotonic", return_value=10.4):
+            view.settle_activation(client, 12, 1)
+            client.gameplay["host_world"][journal.KEY]["activation_revision"] = 1
+            await view.refresh(client)
+            self.assertEqual(view.activation_receipts, {})
+            await view.refresh(client)
+            self.assertEqual(bridge.command.await_count, 3)
+        with patch.object(journal.time, "monotonic", return_value=11.5):
             await view.refresh(client)
             await view.refresh(client)
-        self.assertEqual(view.applied, payload)
-        expected = call(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
-        self.assertEqual(bridge.command.await_args_list, [expected, expected])
+        self.assertEqual(view.applied, revised_payload)
+        self.assertEqual(bridge.command.await_args_list, [
+            call(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, timeout=1),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, NONCE, CHARACTER, "12", timeout=1),
+            call(journal.PROJECT, VISIT, OBSERVATORY, revised_payload, timeout=1),
+        ])
 
     async def test_large_guest_projection_retries_when_a_mounted_table_is_missing(self):
         rows = {f"CustomContact{i}": [2, 4] for i in range(30)}
@@ -297,6 +317,9 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                     world[journal.KEY] = second
                     await view.refresh(client)
                     world[journal.KEY] = first
+                    clock.return_value = 10.5
+                    await view.refresh(client)
+                    self.assertEqual(command.await_count, 2)
                     clock.return_value = 11.2
                     await view.refresh(client)
 
