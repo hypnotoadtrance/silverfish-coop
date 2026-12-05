@@ -28,6 +28,10 @@ class ResidentDropTests(unittest.TestCase):
         gameplay[87] = 0x20
         gameplay[88:90] = b"\x0b\x02"
         symbols = resident_drop._REQUIRED_GAMEPLAY_BINDINGS + resident_drop._FOREGROUND_BINDINGS
+        symbols += (
+            "SilverfishHostPauseFixtureSubmitV1", "SilverfishHostPauseFixtureResultV1",
+            "SilverfishZoneTravelFixtureSubmitV1", "SilverfishZoneTravelFixtureCopyV1",
+        )
         gameplay.extend(b"\0".join(name.encode("ascii") for name in symbols) + b"\0")
         self.gameplay = self.write(self.root / "native.dll", gameplay)
 
@@ -277,6 +281,18 @@ class ResidentDropTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, name):
                     self.assemble("stale.zip")
                 self.assertFalse((self.root / "stale.zip").exists())
+
+    def test_private_proof_refuses_addon_without_its_fixture_bindings(self):
+        original = self.gameplay.read_bytes()
+        for proof, binding in (
+            ("SELECTABLE_ROLE", "SilverfishHostPauseFixtureResultV1"),
+            ("STOCK_ZONE_TRAVEL", "SilverfishZoneTravelFixtureCopyV1"),
+        ):
+            with self.subTest(proof=proof):
+                self.gameplay.write_bytes(original.replace(binding.encode("ascii"), b""))
+                with self.assertRaisesRegex(ValueError, f"{proof}: missing {binding}"):
+                    self.assemble("missing-fixture.zip", native_only=True, native_proof=(proof,))
+                self.assertFalse((self.root / "missing-fixture.zip").exists())
 
     def test_steam_trial_bundles_only_the_qualified_redistributable_and_instructions(self):
         redistributable = self.gameplay.read_bytes()

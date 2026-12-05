@@ -46,6 +46,11 @@ _FOREGROUND_BINDINGS = (
     "SilverfishPauseSteamOfferV1", "SilverfishPauseSteamTakeV1",
 )
 
+_PRIVATE_PROOF_BINDINGS = {
+    "SELECTABLE_ROLE": ("SilverfishHostPauseFixtureSubmitV1", "SilverfishHostPauseFixtureResultV1"),
+    "STOCK_ZONE_TRAVEL": ("SilverfishZoneTravelFixtureSubmitV1", "SilverfishZoneTravelFixtureCopyV1"),
+}
+
 _START = r"""Project Silverfish Co-op | Windows co-op trial {version}
 
 {variant}
@@ -213,6 +218,11 @@ def assemble(output: Path, *, version: str, revision: str, shipping: Path, cpp_a
     missing = [name for name in bindings if name.encode("ascii") + b"\0" not in gameplay]
     if missing:
         raise ValueError("Gameplay add-on is missing resident bindings: " + ", ".join(missing))
+    for proof in native_proof:
+        missing = [name for name in _PRIVATE_PROOF_BINDINGS.get(proof, ())
+                   if name.encode("ascii") + b"\0" not in gameplay]
+        if missing:
+            raise ValueError(f"Gameplay add-on cannot run private proof {proof}: missing " + ", ".join(missing))
     gameplay_sha = sha256(gameplay).hexdigest()
     if cpp_addon_sha256 is not None and cpp_addon_sha256 != gameplay_sha:
         raise ValueError("Gameplay add-on differs from the supplied build checksum")
