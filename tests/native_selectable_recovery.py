@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 
-from tools.silverfish import link, native_gold, resident_avatar, runtime
+from tools.silverfish import link, native_gold, native_stock_switch, resident_avatar, runtime
 
 
 def _replace(stack, owner, name, replacement):
@@ -100,7 +100,13 @@ def read_recovery_result(shared, guest_pid, host_pid):
             or type(host["revision"]) is not int or host["revision"] <= 0
             or not re.fullmatch(r"[0-9a-f]{64}", host["inventory"]["sha256"])):
         raise ValueError("The recovery witnesses do not verify packet loss, re-admission and the unchanged save")
-    return {"verified": True, "guest": guest, "host": host}
+    result = {"verified": True, "guest": guest, "host": host}
+    if (change := reserved.get("offline_switch")) is not None:
+        if (guest.get("offline_switch") != change or host.get("offline_switch") != change
+                or change["after_version"] <= change["before_version"] or not change["media"]):
+            raise ValueError("The recovered guest did not display the television state from the outage")
+        result["offline_switch"] = change
+    return result
 
 
 def _event(worker, since, name, **fields):
@@ -133,8 +139,9 @@ def _settled_stock_equipment(client, frame):
     return None
 
 
-async def guest(shared, client, identity, role_frame):
+async def guest(shared, client, identity, role_frame, *, power_fixture=None):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
+    from ._native_stock_zone_travel_fixture import await_stock_media, await_stock_power
 
     transport = client.transport
     engine = client.bridge.process
@@ -198,6 +205,9 @@ async def guest(shared, client, identity, role_frame):
     runtime.write_json(_path(shared, "a", "armed"), current)
     ready = await message(_path(shared, "b", "ready"), lambda row: _matches(current, row)
                           and row.get("guest_pid") == engine.pid)
+    television = ready.get("television")
+    if power_fixture is not None:
+        assert television and await await_stock_power(power_fixture, television, False, client) == b"power\t0\tnone"
     old_link = transport._protocol
     cutoff = time.time()
     started = time.monotonic()
@@ -206,8 +216,9 @@ async def guest(shared, client, identity, role_frame):
                        "a real guest QUIC timeout", timeout=24)
         assert dropped["send"] > 0 and old_link.session_end is None
         runtime.write_json(_path(shared, "a", "offline"), {**current, "dropped": dict(dropped)})
-        await message(_path(shared, "b", "reserved"), lambda row: _matches(current, row)
-                      and row.get("pid") == ready["pid"], timeout=12)
+        reserved = await message(_path(shared, "b", "reserved"), lambda row: _matches(current, row)
+                                 and row.get("pid") == ready["pid"], timeout=20 if power_fixture is not None else 12)
+        assert not transport.connected
     released = time.monotonic()
 
     def resumed():
@@ -228,12 +239,21 @@ async def guest(shared, client, identity, role_frame):
     assert transport.runtime_id == runtime_id and fingerprint(engine.profile) == files
     bound = await message(_path(shared, "b", "outcome"), lambda row: _matches(current, row)
                           and row.get("pid") == ready["pid"] and row.get("verified") is True)
+    change = None
+    if power_fixture is not None:
+        change = reserved["offline_switch"]
+        assert change["actor"] == television and change["after_version"] > change["before_version"]
+        await await_stock_power(power_fixture, television, True, client)
+        assert await await_stock_media(power_fixture, television, change["media"]) == change["media"]
+        row = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(television, {})
+        assert row.get(native_stock_switch.OBSERVED, 0) >= change["after_version"] and row.get("powered") is True, row
     latest = {**current, "pawn": after["pawns"]["local"]["name"],
               "sequence": role_frame(after, "guest", client.bridge, area=current["map"])}
     runtime.write_json(_path(shared, "a", "outcome"), {
         **latest, "verified": True, "previous_pawn": current["pawn"], "host_pid": ready["pid"],
         "host_guest_pawn": bound["host_guest_pawn"], "new_quic_link": True, "dropped": dict(dropped),
         "outage_seconds": round(released - started, 3), "same_runtime": True, "save_unchanged": True,
+        **({"offline_switch": change} if change is not None else {}),
     })
     return latest
 
@@ -869,9 +889,9 @@ async def cold_host(shared, engine, worker, pause_exit, evidence, character, bou
     assert checkpoint(engine)["revision"] == departure["revision"] > revision
 
 
-async def host(shared, engine, worker, evidence, character, bound, checkpoint, role_frame):
+async def host(shared, engine, worker, evidence, character, bound, checkpoint, role_frame, *, power_fixture=None):
     from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for
-    from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
+    from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged, await_stock_media, await_stock_power
 
     initial = worker.last_game
     current = {**evidence, "character": character, "visit": worker.zone_epoch, "map": initial["map"],
@@ -905,6 +925,21 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
     files = fingerprint(engine.profile, engine.session_directory)
     inventory, inventory_body = await _inventory(engine.bridge, current, pawn)
     ready = {**current, "guest_pid": armed["pid"], "previous_host_guest_pawn": pawn, "revision": revision}
+
+    def switch_version(powered):
+        row = worker.last_game.get(native_stock_switch.KEY, {}).get(television, {})
+        return row.get(native_stock_switch.OBSERVED) if row.get("powered") is powered else None
+
+    if power_fixture is not None:
+        television = (await power_fixture.action(26)).decode("ascii")
+        assert native_stock_switch.actor_package(television) == current["map"], television
+        before = await power_fixture.action(28, television)
+        assert before in (b"power\t0\tnone", b"power\t1\tnone"), before
+        if before == b"power\t1\tnone":
+            assert await power_fixture.action(27, television) == b"stock_interact_pressed"
+        await await_stock_power(power_fixture, television, False)
+        before_version = await wait_for(lambda: switch_version(False), "the unlit television publication")
+        ready["television"] = television
     cutoff = time.time()
     runtime.write_json(_path(shared, "b", "ready"), ready)
 
@@ -921,7 +956,16 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
     await wait_for(reserve, "the original host to reserve the live guest lease after QUIC loss", timeout=25)
     await message(_path(shared, "a", "offline"), lambda row: _matches(current, row)
                   and row.get("pid") == armed["pid"], timeout=12)
-    runtime.write_json(_path(shared, "b", "reserved"), ready)
+    change = None
+    if power_fixture is not None:
+        assert reserve()
+        assert await power_fixture.action(27, television) == b"stock_interact_pressed"
+        await await_stock_power(power_fixture, television, True)
+        media = await await_stock_media(power_fixture, television)
+        after_version = await wait_for(lambda: switch_version(True), "the powered television publication")
+        assert after_version > before_version and reserve()
+        change = {"actor": television, "before_version": before_version, "after_version": after_version, "media": media}
+    runtime.write_json(_path(shared, "b", "reserved"), {**ready, **({"offline_switch": change} if change else {})})
 
     def reclaimed():
         frame = hosting()
@@ -952,5 +996,6 @@ async def host(shared, engine, worker, evidence, character, bound, checkpoint, r
         **ready, "verified": True, "host_guest_pawn": recovered, "lease_reserved_and_reclaimed": True,
         "same_unreal_driver": True, "new_quic_link": True,
         "inventory": inventory, "save_unchanged": True, "prior_checkpoint_mirror": mirror,
+        **({"offline_switch": change} if change is not None else {}),
     })
     return recovered

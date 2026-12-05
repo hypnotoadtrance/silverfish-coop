@@ -480,7 +480,9 @@ async def observe_host(work, engine, host, pause_exit):
         if runtime.read_json(shared / SETTINGS).get("transport_recovery") is True:
             from ._native_selectable_recovery_fixture import host as recover_host
 
-            guest_pawn = await recover_host(shared, engine, host, evidence, character, bound, checkpoint, role_frame)
+            fixture = StockZoneFixture(host, pause_exit, "host") if options.get("recover_stock_power") is True else None
+            guest_pawn = await recover_host(shared, engine, host, evidence, character, bound, checkpoint, role_frame,
+                                            power_fixture=fixture)
         current = checkpoint(engine)
         pawn = host.last_game["pawns"]["local"]["name"]
     if options.get(HOST_WORKER_FAILURE) is True:
@@ -702,7 +704,8 @@ async def observe_guest(client, pause_exit):
         if options.get("transport_recovery") is True:
             from ._native_selectable_recovery_fixture import guest as recover_guest
 
-            identity = await recover_guest(shared, client, identity, role_frame)
+            fixture = StockZoneFixture(client, pause_exit, "guest") if options.get("recover_stock_power") is True else None
+            identity = await recover_guest(shared, client, identity, role_frame, power_fixture=fixture)
             wipe = client.gameplay.get("wipe")
             if isinstance(wipe, dict) and wipe.get("id"):
                 try:
