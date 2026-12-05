@@ -54,13 +54,13 @@ Captured in-game from [build rc-9ce343b](https://github.com/hypnotoadtrance/silv
 
 ### Party HUD and Multiplayer Options
 
-Captured in an isolated Direct IP session on [build rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0). “Selectable role scout” is the test character’s name. [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
+Captured in isolated Direct IP sessions. “Selectable role scout” is the test character’s name in the roster screenshot. The pause screenshot shows the updated **Multiplayer Options** entry alongside the stock actions. [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
 
-| Party roster and teammate marker | Multiplayer Options in the pause menu |
+| Party roster and teammate marker ([rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0)) | Multiplayer Options in the pause menu ([rc-1f9c0be](https://github.com/hypnotoadtrance/silverfish-coop/commit/1f9c0be234153ddb0426c0cee3b602ce96f7bde3)) |
 | --- | --- |
 | ![Teammate name, portrait, and health at the top left, with a marker above the teammate outdoors](docs/screenshots/party-hud-world-marker.png) | ![The stock pause menu beside an amber panel with party HUD controls](docs/screenshots/party-hud-options.png) |
 
-From another run on the same build, Mira’s view in Depot shows the other four connected players.
+In another `rc-fdbfb02` session, Mira’s view in Depot shows the other four connected players.
 
 ![A five-player Depot game with four teammate names, portraits, and health bars on the guest’s HUD](docs/screenshots/depot-five-seat-roster.png)
 
