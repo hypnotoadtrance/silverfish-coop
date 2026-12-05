@@ -1201,6 +1201,48 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertFalse(guest.title_join.poll_invite())
 
+    async def test_failed_invite_retry_keeps_same_lobby_campaign_until_rejoin(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        callback = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
+
+        async def receive_invite():
+            guest_api.callbacks.append(callback)
+            await self.ready(guest.title_join.poll_invite)
+
+        await receive_invite()
+        route = await guest.title_join.take_invite()
+        async with guest.playing(route.host, route.port, role="guest",
+                                 guest_stop_reason=lambda: native_session_exit.HOST_UNREACHABLE):
+            guest_api.callbacks.append(callback)
+            await self.ready(lambda: not guest.transport.pending_invites.empty())
+        self.assertTrue(guest.title_join.poll_invite())
+
+        with patch.object(guest_api, "join_lobby", return_value=0):
+            with self.assertRaisesRegex(SteamTransportError, "could not start"):
+                await guest.title_join.take_invite()
+        self.assertIsNone(guest.transport.lobby)
+        self.assertEqual(host.transport.lobby, LOBBY)
+
+        await receive_invite()
+        draft = await guest.title_join.take_invite()
+        await guest.title_join.cancel_title_route(draft)
+
+        marker = self.platform.metadata[_METADATA_KEY]
+        self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"
+        await receive_invite()
+        with self.assertRaises(SteamLobbyChanged):
+            await guest.title_join.take_invite()
+        self.assertIsNone(guest.transport.lobby)
+
+        self.platform.metadata[_METADATA_KEY] = marker
+        await receive_invite()
+        recovered = await guest.title_join.take_invite()
+        self.assertEqual((recovered.lobby, recovered.peer_id, recovered.fingerprint), (LOBBY, HOST, fingerprint))
+        await guest.title_join.cancel_title_route(recovered)
+
     async def test_native_public_back_restores_the_listing_without_waiting_for_steam(self):
         _, host, _ = await self.start(HOST, native_title=True)
         _, guest, _ = await self.start(GUEST, native_title=True)

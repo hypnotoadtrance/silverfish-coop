@@ -124,12 +124,14 @@ class _TitleSteamJoin:
     def poll_invite(self) -> bool:
         return not self._session._lock.locked() and self._ready_invite() is not None
 
-    def _reset_offers(self, *, departed: SteamRoute | None = None, allow_rejoin: bool = False):
+    def _reset_offers(self, *, departed: SteamRoute | None = None, allow_rejoin: bool = False,
+                      keep_retry: bool = False):
         self._public.clear()
         self._public_expires = 0.0
         departed_lobby = departed.lobby if departed is not None else None
         now = time.monotonic()
-        self._retry_route = (departed, now + _TITLE_OFFER_LIFETIME) if departed is not None and allow_rejoin else None
+        if not keep_retry:
+            self._retry_route = (departed, now + _TITLE_OFFER_LIFETIME) if departed is not None and allow_rejoin else None
         newest = self._newest_invite(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
         self._invite = None
         # Keep an eligible invite accepted while the game still owned the title.
@@ -160,7 +162,9 @@ class _TitleSteamJoin:
                     recovering: SteamRoute | None = None) -> SteamRoute:
         session = self._session
         self._require_idle()
-        self._reset_offers()
+        # A Steam lobby entry still has to reach the character and game handoff.
+        # Keep the original recovery scope across refused calls and cancelled drafts.
+        self._reset_offers(keep_retry=True)
         try:
             route = await session.transport.join(lobby, public_listing=public_listing, recovering=recovering)
             if session._role or session.pump.done() or session.transport.lobby != route.lobby:
@@ -169,7 +173,7 @@ class _TitleSteamJoin:
             session._leave()
             raise
         session._route = route
-        self._reset_offers()
+        self._reset_offers(keep_retry=True)
         return route
 
     async def open_lobby(self, lobby: int) -> SteamRoute:
