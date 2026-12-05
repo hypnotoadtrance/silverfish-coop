@@ -5378,15 +5378,19 @@ namespace
                         if (animate) request.remove_suffix(motion_suffix.size());
                         const auto row = split_fixed_fields<10>(request, '|');
                         const auto expected = row ? requested_door_pose(*row) : std::nullopt;
+                        const auto projection = expected
+                            ? door::apply(seat, row->front(), *expected, animate) : "stock_door_projection_pose_unavailable";
                         RC::Unreal::UObject* occurrence{};
-                        if (expected && door::apply(seat, row->front(), *expected, animate).empty())
+                        if (projection.empty())
                             if (const auto actual = door::read(seat, row->front(), nullptr, &occurrence))
                             {
                                 if (auto* tracked = track_resident_door(row->front(), occurrence)) tracked->pose = actual;
                                 append_door_outcome(rows, area, row->front(), *actual);
                                 continue;
                             }
-                        message.append("|").append(std::to_string(index - 3));
+                        message.push_back('|');
+                        if (projection == "stock_door_projection_stream_unavailable") message.push_back('u');
+                        message.append(std::to_string(index - 3));
                     }
                 }
             }

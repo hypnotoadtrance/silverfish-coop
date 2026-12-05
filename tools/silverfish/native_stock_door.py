@@ -38,6 +38,8 @@ _ANGLES = ("pitch", "yaw", "roll")
 _OFFSET = ("x", "y", "z")
 _RESIDENT_COMMAND_BYTES = 1536
 _RESIDENT_PROJECT_ROWS = 13
+_MAX_DOOR_ROWS = 240
+_UNAVAILABLE_DOOR_RETRY = .15
 
 
 def actor_map(actor):
@@ -141,6 +143,8 @@ class GuestView:
         self.snapshot_sequence = 0
         self.receipts = {}
         self.project_cursor = 0
+        self.projection_visit = None
+        self.unavailable = {}
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
@@ -149,6 +153,8 @@ class GuestView:
             self.snapshot_sequence = 0
             self.receipts.clear()
             self.project_cursor = 0
+            self.projection_visit = None
+            self.unavailable.clear()
 
     def accept(self, gameplay, delta, area, epoch, actor):
         if (not isinstance(delta, dict) or (delta.get("map"), delta.get("epoch")) != (area, epoch)
@@ -209,14 +215,14 @@ def observation_covers(row, settled_at, confirmed):
     return observed > settled_at or (observed == settled_at and matches(row, confirmed))
 
 
-async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_view=None):
+async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_view=None, immediate=False):
     area = game.get("map")
     if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
             or game.get("state") != "connected"):
         return game
     local = game.get(KEY, {})
     doors = frame.get("doors")
-    if (resident_visit is None and not local) or not isinstance(doors, dict) or len(doors) > 240:
+    if (resident_visit is None and not local) or not isinstance(doors, dict) or len(doors) > _MAX_DOOR_ROWS:
         return game
     arguments = [area]
     if resident_visit is not None:
@@ -233,9 +239,14 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
     size = len("\t".join(("0" * 32, PROJECT, *arguments)).encode("utf-8")) + 1
     batch = []
     candidates = list(doors.items())
-    if resident_visit is not None and resident_view is not None:
+    tracked_visit = resident_visit is not None and resident_view is not None
+    if tracked_visit:
         resident_view._visit(area, epoch)
-    rotate = resident_visit is not None and resident_view is not None and len(candidates) > 1
+        if resident_view.projection_visit != resident_visit:
+            resident_view.projection_visit = resident_visit
+            resident_view.unavailable.clear()
+    now = time.monotonic() if tracked_visit else 0.
+    rotate = tracked_visit and len(candidates) > 1
     start = resident_view.project_cursor % len(candidates) if rotate else 0
     for index in range(len(candidates)):
         name, expected = candidates[(start + index) % len(candidates)]
@@ -245,6 +256,9 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
                 or any(type(expected.get(axis)) not in (float, int) or not -360 <= expected[axis] <= 360 for axis in _ANGLES)
                 or any(type(expected.get(axis)) not in (float, int) or not -10000 <= expected[axis] <= 10000 for axis in _OFFSET)
                 or matches(local.get(name, {}), expected)):
+            continue
+        if (tracked_visit and not immediate and (waiting := resident_view.unavailable.get(name))
+                and now < waiting[1] and waiting[0] == expected):
             continue
         row = "|".join((name, *("1" if expected[flag] else "0" for flag in _FLAGS),
                         *(str(expected[key]) for key in (*_ANGLES, *_OFFSET))))
@@ -271,9 +285,17 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
     after = result.get(KEY, {})
     message = result.get("ack", {}).get("message", "")
     suffix = message.split("|")[1:] if message.startswith("stock door flags and hinge transform synchronized|") else []
-    deferred = {int(index) for index in suffix if index.isascii() and index.isdigit() and len(index) <= 2}
-    if len(deferred) != len(suffix) or any(not 1 <= index <= len(batch) for index in deferred):
-        raise RuntimeError("Stock hinged door projection returned invalid pending movement")
+    deferred = {}
+    for entry in suffix:
+        digits = entry.removeprefix("u")
+        unavailable = digits != entry
+        if not digits.isascii() or not digits.isdecimal() or len(digits) > 2:
+            raise RuntimeError("Stock hinged door projection returned an invalid deferred row")
+        index = int(digits)
+        if (not 1 <= index <= len(batch) or index in deferred
+                or unavailable and not batch[index - 1][0].startswith(STREAM_PREFIX)):
+            raise RuntimeError("Stock hinged door projection returned an invalid deferred row")
+        deferred[index] = unavailable
     if (result.get("state"), result.get("map")) != ("connected", area) or any(
             index not in deferred and not matches(after.get(name, {}), row)
             for index, (name, row) in enumerate(batch, 1)):
@@ -283,6 +305,14 @@ async def project(bridge, game, frame, epoch, *, resident_visit=None, resident_v
             raise RuntimeError("Stock hinged door projection receipt did not match the requested actors")
         if not matches_local_scope(game, result) or result["sequence"] < game.get("sequence", 0):
             return game
+        if tracked_visit and resident_view.projection_visit == resident_visit:
+            deadline = time.monotonic() + _UNAVAILABLE_DOOR_RETRY
+            for index, (name, expected) in enumerate(batch, 1):
+                resident_view.unavailable.pop(name, None)
+                if deferred.get(index):
+                    if len(resident_view.unavailable) == _MAX_DOOR_ROWS:
+                        del resident_view.unavailable[next(iter(resident_view.unavailable))]
+                    resident_view.unavailable[name] = expected, deadline
         return {**game, KEY: local | after} if after else game
     return result
 

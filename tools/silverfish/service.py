@@ -7987,7 +7987,7 @@ class Client:
                 else:
                     delta = None
                 if delta and door_visit is not None:
-                    await self.project_resident_stock_doors(delta, door_visit)
+                    await self.project_resident_stock_doors(delta, door_visit, immediate=True)
                 elif delta and not self.needs_travel and not self.server_transitioning:
                     game = self.last_game
                     try:
@@ -8986,7 +8986,7 @@ class Client:
         if project:
             await self.project_gameplay()
 
-    async def project_resident_stock_doors(self, frame, visit) -> None:
+    async def project_resident_stock_doors(self, frame, visit, *, immediate=False) -> None:
         game = self.last_game
         if (not frame or visit is None or self.stock_interaction_scope() != visit
                 or game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True):
@@ -8995,7 +8995,7 @@ class Client:
         try:
             projected = await native_stock_door.project(
                 self.bridge, game, frame, epoch, resident_visit=(session, epoch, game.get("save_scope"), pawn),
-                resident_view=self.stock_door_view,
+                resident_view=self.stock_door_view, immediate=immediate,
             )
         except (OSError, RuntimeError, ValueError) as error:
             if self.stock_interaction_scope() == visit:

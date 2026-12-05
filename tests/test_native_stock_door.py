@@ -1,7 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from tools.silverfish import native_stock_door as door, party, runtime, service
 from tools.silverfish.travel import CROSSROADS
@@ -514,6 +514,61 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
             if first_batch[0] in current[door.KEY]:
                 break
         self.assertEqual(current[door.KEY], {visible: opened, first_batch[0]: opened})
+
+    async def test_unavailable_stream_is_paced_until_time_state_or_visit_changes(self):
+        seat, save = "c" * 32, "d" * 32
+        pawn = f"Player_FP_C {CROSSROADS}.CrossRoads_P:PersistentLevel.Player_FP_C_1"
+        visit = seat, self.epoch, save, pawn
+        game = {"state": "connected", "map": CROSSROADS, "sequence": 8, "save_scope": save,
+                "pawns": {"local": {"name": pawn}}}
+        actor = "stream:Door_C /WorkshopPack/Rooms/Lab_copy.Lab:PersistentLevel.Door_C_11"
+        opened = dict(self.closed, open=True, yaw=90, observed_at=11)
+        frame = {"map": CROSSROADS, "epoch": self.epoch, "sequence": 12, "doors": {actor: opened}}
+        result = {**game, door.LOCAL_SCOPE: pawn,
+                  "ack": {"message": "stock door flags and hinge transform synchronized|u1"}}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=result))
+        view = door.GuestView()
+
+        async def project(snapshot=frame, *, current=game, lease=visit, immediate=False):
+            return await door.project(bridge, current, snapshot, self.epoch, resident_visit=lease,
+                                      resident_view=view, immediate=immediate)
+
+        with patch.object(door.time, "monotonic", return_value=10.) as clock:
+            self.assertIs(await project(), game)
+            clock.return_value = 10.05
+            self.assertIs(await project(), game)
+            self.assertEqual(bridge.command.await_count, 1)
+
+            mixed = {**frame, "doors": {actor: opened, self.actor: opened}}
+            bridge.command.return_value = {**result, door.KEY: {self.actor: opened},
+                                           "ack": {"message": "stock door flags and hinge transform synchronized"}}
+            self.assertEqual((await project(mixed))[door.KEY], {self.actor: opened})
+            self.assertEqual(len(bridge.command.await_args.args), 4)
+            self.assertTrue(bridge.command.await_args.args[-1].startswith(self.actor + "|"))
+            bridge.command.return_value = result
+
+            changed = {**frame, "doors": {actor: dict(opened, observed_at=13)}}
+            await project(changed)
+            self.assertEqual(bridge.command.await_count, 3)
+            await project(changed, immediate=True)
+            self.assertEqual(bridge.command.await_count, 4)
+            await project(changed)
+            self.assertEqual(bridge.command.await_count, 4)
+
+            clock.return_value = 10.21
+            bridge.command.return_value = {**result, door.KEY: changed["doors"],
+                                           "ack": {"message": "stock door flags and hinge transform synchronized"}}
+            self.assertEqual((await project(changed))[door.KEY], changed["doors"])
+            self.assertNotIn(actor, view.unavailable)
+            self.assertEqual(bridge.command.await_count, 5)
+
+            bridge.command.return_value = result
+            await project()
+            self.assertEqual(bridge.command.await_count, 6)
+            new_game = {**game, "save_scope": "e" * 32}
+            new_lease = seat, self.epoch, new_game["save_scope"], pawn
+            await project(current=new_game, lease=new_lease)
+            self.assertEqual(bridge.command.await_count, 7)
 
     async def test_resident_projection_plays_new_motion_after_the_arrival_baseline(self):
         seat, save = "c" * 32, "d" * 32

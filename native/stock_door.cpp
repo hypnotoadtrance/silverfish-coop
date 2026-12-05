@@ -827,7 +827,11 @@ namespace silverfish::native_stock_door
     {
         if (!seat.server || expected.locked || !own_seat(seat) ||
             !bounded(expected.location, 10000) || !bounded(expected.rotation, 360)) return "stock_door_projection_scope_unavailable";
-        const auto door = locate(seat, actor);
+        std::string_view lookup;
+        const bool streamed = actor.starts_with(streamed_prefix);
+        const auto door = locate(seat, actor, streamed ? &lookup : nullptr);
+        if (!door && (lookup == "stock_door_actor_not_found" || lookup == "stock_door_actor_level_unavailable"))
+            return "stock_door_projection_stream_unavailable";
         const auto before = door ? pose(*door) : std::nullopt;
         if (!before || before->locked || before->broken != expected.broken ||
             !stock_path_position(*door, expected.location)) return "stock_door_projection_pose_unavailable";
