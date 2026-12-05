@@ -6089,14 +6089,12 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
     else:
         raise AssertionError("The stock-restored Flayer survived the guest's magazine")
 
-    async def dead_corpse():
-        try:
-            sample = await stock_corpse_sample(fixture, 77 if host_side else 76, key)
-        except AssertionError:
-            return None
-        return sample if not sample["alive"] and sample["capsule"] == 0 else None
-
-    corpse = await wait_for(dead_corpse, "the stock Flayer ragdoll with no standing collision", timeout=10)
+    async with asyncio.timeout(10):
+        while True:
+            corpse = await stock_corpse_sample(fixture, 77 if host_side else 76, key)
+            if not corpse["alive"] and corpse["capsule"] == 0:
+                break
+            await asyncio.sleep(.1)
     if not host_side:
         request = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['contact']}"
         replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], request)
