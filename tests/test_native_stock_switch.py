@@ -45,6 +45,53 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await view.project_resident(client, frame), client.last_game)
         bridge.command.assert_awaited_once_with(*fields[1:], timeout=2, update_status=False)
 
+    async def test_media_timing_uses_host_clock_and_guest_elapsed_time_for_one_projection(self):
+        area = OBSERVATORY
+        session, epoch, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        actor = f"Prop_TV_01_C {area}.Observitory_P:PersistentLevel.Prop_TV_01_C_1"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        origin = 1_795_000_000_000
+        media = [switches.TAG, area, actor, "1", "0", "0", "0", "-", "-",
+                 "media=TV.mov", f"t={origin}", "v=5"]
+        row = switches.parse(media, "hosting", area)
+        for condition, timestamp in (("intact", str(origin)), ("media=TV.mov", "0"), ("media=TV.mov", str(2**53))):
+            with self.subTest(condition=condition, timestamp=timestamp):
+                with self.assertRaises(ValueError):
+                    switches.parse([*media[:9], condition, f"t={timestamp}", "v=5"], "hosting", area)
+
+        host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation=session),
+                            "build", None, "127.0.0.1", 0, False, None, native_backend="cpp",
+                            native_events=False, native_guest=True, native_zones=True)
+        host.zone_epoch = epoch
+        host.observe_host_frame({"state": "hosting", "map": area, "save_scope": save, "sequence": 6,
+                                 runtime.NATIVE_RESIDENT_HOST_STATUS: True, switches.KEY: {actor: row}})
+        with patch.object(service.time, "time_ns", return_value=(origin + 4100) * 1_000_000):
+            snapshot = host.snapshot_for_guest("guest", "guest")
+        self.assertEqual(snapshot[switches.MEDIA_CLOCK], origin + 4100)
+        frame = snapshot["gameplay"][switches.KEY]
+
+        args = (switches.RESIDENT_PROJECT, area, "@".join((session, epoch, save, pawn)), "-",
+                f"{actor}|1|media=TV.mov|5|{origin}:4350")
+        receipt = (f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t8\t{pawn}\taccepted\t-\n"
+                   + "\t".join(media) + "\n")
+        reply = switches.parse_resident_reply(receipt, (nonce, *args))
+        with self.assertRaisesRegex(RuntimeError, "verify the requested state"):
+            switches.parse_resident_reply(receipt.replace(f"t={origin}", f"t={origin + 1}"), (nonce, *args))
+
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 6,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
+        client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn), bridge=bridge)
+        view = switches.GuestView()
+        view.note_media_clock(snapshot, received_at=10.0)
+        with patch.object(switches.time, "monotonic", return_value=10.25):
+            client.last_game = await view.project_resident(client, frame)
+            self.assertIs(await view.project_resident(client, frame), client.last_game)
+        bridge.command.assert_awaited_once_with(*args, timeout=2, update_status=False)
+        self.assertEqual(view.media_position(origin, 13.0), "-")
+        view.note_media_clock({**snapshot, "zone_epoch": "f" * 32}, received_at=10.0)
+        self.assertEqual(view.media_position(origin, 10.25), "-")
+
     async def test_late_guest_gets_broken_streamed_light_after_host_leaves_the_room(self):
         host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
                             "build", None, "127.0.0.1", 0, False, None,

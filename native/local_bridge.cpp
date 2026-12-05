@@ -2782,6 +2782,8 @@ namespace
         {
             frame.append("\tmedia=");
             append_status_field(frame, state.media);
+            if (state.media_origin_ms)
+                frame.append("\tt=").append(std::to_string(state.media_origin_ms));
         }
         if (version)
             frame.append("\tv=").append(std::to_string(version));
@@ -7955,13 +7957,16 @@ namespace
                         const auto now = BridgeClock::now();
                         for (auto entry : fields.subspan(5))
                         {
-                            const auto row = split_fixed_fields<4>(entry, '|');
+                            const auto timed = split_fixed_fields<5>(entry, '|');
+                            const auto row = timed
+                                ? std::optional{std::array{(*timed)[0], (*timed)[1], (*timed)[2], (*timed)[3]}}
+                                : split_fixed_fields<4>(entry, '|');
                             if (!row || (*row)[0].size() > 384) continue;
                             const auto version = unsigned_field((*row)[3]);
                             if (!version || *version <= 0) continue;
                             if ((*row)[2] == "absent")
                             {
-                                if (*acknowledgement || (*row)[1] != "0") continue;
+                                if (timed || *acknowledgement || (*row)[1] != "0") continue;
                                 const auto cache = std::ranges::find(resident_power, (*row)[0], &ResidentPower::actor);
                                 if (cache != resident_power.end())
                                 {
@@ -7975,10 +7980,23 @@ namespace
                                 rows.push_back('\n');
                                 continue;
                             }
-                            const auto expected = parse_power_state((*row)[1], (*row)[2]);
+                            auto expected = parse_power_state((*row)[1], (*row)[2]);
                             if (!expected) continue;
+                            std::optional<std::uint64_t> position_ms;
+                            if (timed)
+                            {
+                                const auto clock = split_fixed_fields<2>((*timed)[4], ':');
+                                if (!clock || expected->media.empty()) continue;
+                                const auto origin = unsigned_field((*clock)[0]);
+                                const auto position = unsigned_field((*clock)[1]);
+                                if (!origin || *origin <= 0 || *origin >= (1LL << 53) ||
+                                    ((*clock)[1] != "-" && (!position || *position < 0 ||
+                                        *position > static_cast<std::int64_t>(power::max_media_position_ms)))) continue;
+                                expected->media_origin_ms = static_cast<std::uint64_t>(*origin);
+                                if (position) position_ms = static_cast<std::uint64_t>(*position);
+                            }
                             ResidentPower* cache{};
-                            const auto projected = power::apply(seat, (*row)[0], *expected, *version,
+                            const auto projected = power::apply(seat, (*row)[0], *expected, *version, position_ms,
                                 [&](RC::Unreal::UObject* streamed) -> std::optional<bool> {
                                     cache = track_resident_power((*row)[0], streamed);
                                     if (!cache) return {};

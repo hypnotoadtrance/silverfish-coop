@@ -12,6 +12,9 @@ from .resident_projection_retry import ProjectionRetry
 TAG = "native-stock-switch"
 KEY = "native_stock_switches"
 OBSERVED = "observed_at"
+MEDIA_ORIGIN = "media_origin_ms"
+MEDIA_CLOCK = "media_clock_ms"
+_MAX_MEDIA_POSITION_MS = 12 * 60 * 60 * 1000
 RETAINED = "native_stock_switch_retained"
 RETAINED_TAG = "native-stock-switch-retained"
 CENSUS = "native_stock_switch_census"
@@ -103,6 +106,12 @@ def parse(fields, phase, area):
         if not observed:
             raise ValueError("Invalid stock switch observation scope")
         fields = fields[:-1]
+    origin = None
+    if len(fields) == 11 and fields[-1].startswith("t="):
+        origin = parse_version(fields[-1][2:])
+        if not origin:
+            raise ValueError("Invalid stock media origin")
+        fields = fields[:-1]
     if (len(fields) not in (9, 10) or fields[1] != area or not (package := actor_package(fields[2]))
             or phase not in ("hosting", "connected") or fields[3] not in ("0", "1")):
         raise ValueError("Invalid stock switch frame")
@@ -127,6 +136,10 @@ def parse(fields, phase, area):
             state["lamp"] = fields[9]
         else:
             raise ValueError("Invalid stock switch extension")
+    if origin is not None:
+        if "media" not in state:
+            raise ValueError("Invalid stock media origin")
+        state[MEDIA_ORIGIN] = origin
     if fields[0] == RETAINED_TAG and (phase != "hosting" or not observed or package == area
                                       or state.get("lamp") != "intact" or lights or fields[7] != "-"):
         raise ValueError("Invalid retained stock lamp state")
@@ -202,6 +215,22 @@ class GuestView:
         self.receipts = {}
         self.project_cursor = 0
         self.projection_retry = ProjectionRetry(_MAX_POWER_ROWS)
+        self.media_clock = None
+
+    def note_media_clock(self, reply, received_at):
+        stamp = reply.get(MEDIA_CLOCK)
+        self.media_clock = ((reply["zone"], reply["zone_epoch"]), stamp, received_at) if _version(stamp) and stamp else None
+
+    def media_position(self, origin, now):
+        if self.media_clock is not None:
+            scope, published, received = self.media_clock
+            # Host origin and publication use the same clock. Only local time
+            # elapsed after receipt is measured on the guest.
+            if scope == self.scope and 0 <= now - received < 3 and origin <= published:
+                position = published - origin + int((now - received) * 1000)
+                if position <= _MAX_MEDIA_POSITION_MS:
+                    return str(position)
+        return "-"
 
     def _visit(self, area, epoch):
         if (area, epoch) != self.scope:
@@ -301,6 +330,11 @@ class GuestView:
                         continue
                     condition = "media=" + state["media"]
                 row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
+                if MEDIA_ORIGIN in state:
+                    origin = state[MEDIA_ORIGIN]
+                    if "media" not in state or not _version(origin) or not origin:
+                        continue
+                    row += f"|{origin}:{self.media_position(origin, now)}"
             row_size = len(row.encode("utf-8")) + 1
             if size + row_size > 1536:
                 break
@@ -345,12 +379,12 @@ def parse_resident_reply(raw, fields):
     if not sequence or not named_actor(area, pawn, "Player_FP_C"):
         raise RuntimeError("The native power receipt did not match the local seat")
     if host:
-        requested = {fields[4]: (fields[5], None)}
+        requested = {fields[4]: (fields[5], None, None)}
     elif fields[1] == RESIDENT_PROJECT and len(fields) >= 6 and fields[2] == area:
         requested = {}
         for value in fields[5:]:
-            actor, powered, condition, _ = value.split("|")
-            requested[actor] = powered, condition
+            actor, powered, condition, _, *clock = value.split("|")
+            requested[actor] = powered, condition, parse_version(clock[0].split(":", 1)[0]) if clock else None
         if fields[3].rsplit("@", 1)[-1] != pawn:
             raise RuntimeError("The power projection returned a different guest")
     elif fields[1] == RELEASE_LOCAL and fields[3] == area:
@@ -362,7 +396,7 @@ def parse_resident_reply(raw, fields):
         if (len(row) < 3 or row[2] not in requested or row[2] in observed
                 or row[2] in retired or row[2] in unavailable):
             raise RuntimeError("The native power receipt returned an unexpected device")
-        power, condition = requested[row[2]]
+        power, condition, origin = requested[row[2]]
         if row[0] == ABSENT_TAG and condition == "absent" and row[1] == area and len(row) == 3:
             retired.add(row[2])
             continue
@@ -374,7 +408,8 @@ def parse_resident_reply(raw, fields):
             raise RuntimeError("The native power receipt returned an unexpected device")
         state = parse(row, phase, area)
         applied = "media=" + state["media"] if "media" in state else state.get("lamp", "-")
-        if state["powered"] is not (power == "1") or condition is not None and applied != condition:
+        if (state["powered"] is not (power == "1") or condition is not None
+                and (applied != condition or state.get(MEDIA_ORIGIN) != origin)):
             raise RuntimeError("The native power receipt did not verify the requested state")
         observed[row[2]] = state
     if host and observed.keys() != requested.keys():

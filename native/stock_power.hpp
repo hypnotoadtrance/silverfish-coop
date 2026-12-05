@@ -18,6 +18,7 @@ namespace silverfish::native_stock_power
         bool powered{};
         LampCondition lamp{};
         std::string media{};
+        std::uint64_t media_origin_ms{};
         bool operator==(const State&) const = default;
     };
 
@@ -62,7 +63,9 @@ namespace silverfish::native_stock_power
     enum class Projection { applied, deferred, unavailable };
     // Prepare returns whether to animate, or no value when the caller cannot admit the projection.
     // A persistent device passes a null streamed occurrence.
+    constexpr std::uint64_t max_media_position_ms = 12 * 60 * 60 * 1000;
     Projection apply(const Seat& seat, std::string_view actor, const State& state, std::uint64_t version,
+                     std::optional<std::uint64_t> media_position_ms,
                      const std::function<std::optional<bool>(RC::Unreal::UObject*)>& prepare);
     void maintain_guest(const Seat& seat);
     bool retire_presentation(const Seat& seat, std::string_view actor);

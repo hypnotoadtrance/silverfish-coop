@@ -371,6 +371,55 @@ namespace
         return result->GetPropertyValueInContainer(&args);
     }
 
+    constexpr auto timespan_type = STR("/Script/CoreUObject.Timespan");
+    constexpr std::int64_t ticks_per_millisecond = 10000;
+
+    std::optional<std::int64_t> media_time_ms(U::UObject* player, const U::TCHAR* method)
+    {
+        reflected::Call call{player, method, 1, sizeof(std::int64_t)};
+        auto* result = call.param<U::FStructProperty>(STR("ReturnValue"), 0, sizeof(std::int64_t), true);
+        auto* timespan = find<U::UScriptStruct>(timespan_type);
+        if (!result || !timespan || result->GetStruct().Get() != timespan) return {};
+        call.invoke(player);
+        std::int64_t ticks{};
+        std::memcpy(&ticks, call.data.data(), sizeof(ticks));
+        if (ticks < 0 || ticks / ticks_per_millisecond > Power::max_media_position_ms) return {};
+        return ticks / ticks_per_millisecond;
+    }
+
+    std::uint64_t media_origin(U::UObject* player, std::uint64_t previous)
+    {
+        if (reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsPlaying")) != true ||
+            reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:SupportsSeeking")) != true) return 0;
+        const auto position = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetTime"));
+        if (!position) return 0;
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        if (now <= *position) return 0;
+        const auto origin = static_cast<std::uint64_t>(now - *position);
+        // Keep the same observation while playback advances normally. Publish a new
+        // origin after a jump, loop, or restart, without sending a ticking position.
+        constexpr std::uint64_t drift = 400;
+        return previous && origin <= previous + drift && previous <= origin + drift ? previous : origin;
+    }
+
+    bool seek_media(U::UObject* player, std::int64_t position)
+    {
+        constexpr auto method = STR("/Script/MediaAssets.MediaPlayer:Seek");
+        const auto* function = find<U::UFunction>(method);
+        const auto bytes = function ? function->GetParmsSize() : 0;
+        if (bytes != 9 && bytes != 16) return false;
+        reflected::Call call{player, method, 2, static_cast<std::size_t>(bytes)};
+        const auto* input = call.param<U::FStructProperty>(STR("Time"), 0, sizeof(std::int64_t));
+        auto* timespan = find<U::UScriptStruct>(timespan_type);
+        auto* result = call.param<U::FBoolProperty>(STR("ReturnValue"), sizeof(std::int64_t), 1, true);
+        if (!input || !timespan || input->GetStruct().Get() != timespan || !result) return false;
+        const auto target = position * ticks_per_millisecond;
+        call.copy_at(0, target);
+        call.invoke(player);
+        return result->GetPropertyValueInContainer(call.data.data());
+    }
+
     Power::State observed_state(const Device& device)
     {
         auto observed = state(device);
@@ -706,6 +755,7 @@ namespace
         const Profile* profile{};
         std::string name;
         std::optional<Power::State> published;
+        Clock::time_point media_sample_at{};
     };
 
     struct HostView
@@ -746,6 +796,11 @@ namespace
         Clock::time_point check_at;
         std::uint64_t version{};
         unsigned reopen_attempts{};
+        std::uint64_t media_origin_ms{};
+        std::optional<std::uint64_t> position_ms;
+        Clock::time_point position_received{};
+        bool seek_pending{};
+        unsigned seek_attempts{};
     };
     struct GuestView
     {
@@ -930,7 +985,8 @@ namespace
     }
 
     void project_media(const Power::Seat& seat, const Device& device, std::string_view actor,
-                       const Power::State& expected, std::uint64_t version)
+                       const Power::State& expected, std::uint64_t version,
+                       std::optional<std::uint64_t> position_ms)
     {
         adopt_guest(seat);
         auto& entries = guest.media;
@@ -944,14 +1000,51 @@ namespace
         if (previous != entries.end() && previous->source.Get() == device.actor && previous->filename == expected.media)
         {
             previous->version = version;
+            if (previous->media_origin_ms != expected.media_origin_ms || (!previous->position_ms && position_ms))
+            {
+                previous->media_origin_ms = expected.media_origin_ms;
+                previous->position_ms = position_ms;
+                previous->position_received = Clock::now();
+                previous->seek_pending = position_ms.has_value();
+                previous->seek_attempts = 0;
+            }
             return;
         }
         // The stock TV fires its channel change after a brief static effect.
         const auto delay = device.profile->kind == Kind::television ? 750 : 0;
         GuestMedia update{std::string{actor}, expected.media, device.actor, device.actor->GetLevel(),
-            Clock::now() + std::chrono::milliseconds{delay}, version};
+            Clock::now() + std::chrono::milliseconds{delay}, version, 0,
+            expected.media_origin_ms, position_ms, Clock::now(), position_ms.has_value()};
         if (previous != entries.end()) *previous = std::move(update);
         else if (entries.size() < max_actors) entries.push_back(std::move(update));
+    }
+
+    void align_media(U::UObject* player, GuestMedia& entry, Clock::time_point now)
+    {
+        if (!entry.seek_pending || !entry.position_ms ||
+            reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsReady")) != true) return;
+        if (reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:SupportsSeeking")) != true)
+        {
+            entry.seek_pending = false;
+            return;
+        }
+        const auto duration = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetDuration"));
+        const auto current = media_time_ms(player, STR("/Script/MediaAssets.MediaPlayer:GetTime"));
+        if (!duration || *duration <= 0 || !current) return;
+        auto target = static_cast<std::int64_t>(*entry.position_ms) +
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.position_received).count();
+        const bool loop = reflected::read_bool(player, STR("/Script/MediaAssets.MediaPlayer:IsLooping")) == true;
+        if (loop) target %= *duration;
+        if (target >= *duration)
+        {
+            entry.seek_pending = false;
+            return;
+        }
+        const auto position = loop ? *current % *duration : *current;
+        const auto difference = std::abs(target - position);
+        constexpr std::int64_t tolerance_ms = 350;
+        const bool close = difference <= tolerance_ms || (loop && *duration - difference <= tolerance_ms);
+        entry.seek_pending = !close && !seek_media(player, target) && ++entry.seek_attempts < 3;
     }
 
     void maintain_media(const Power::Seat& seat)
@@ -982,9 +1075,14 @@ namespace
             if (playing_file(player, directory) == entry.filename)
             {
                 entry.reopen_attempts = 0;
+                align_media(player, entry, now);
                 continue;
             }
-            open_media_file(player, directory, entry.filename);
+            if (open_media_file(player, directory, entry.filename))
+            {
+                entry.seek_pending = entry.position_ms.has_value();
+                entry.seek_attempts = 0;
+            }
             // A transient file or player failure must not consume the observation.
             entry.check_at = now + std::chrono::seconds{1u << entry.reopen_attempts};
             entry.reopen_attempts = std::min(entry.reopen_attempts + 1, 3u);
@@ -1406,7 +1504,18 @@ namespace silverfish::native_stock_power
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
-                    const auto settled = observed_state(*device);
+                    auto settled = observed_state(*device);
+                    if (!settled.media.empty())
+                    {
+                        const bool same = entry.published && entry.published->media == settled.media;
+                        const auto previous = same ? entry.published->media_origin_ms : 0;
+                        if (!same || now >= entry.media_sample_at)
+                        {
+                            entry.media_sample_at = now + std::chrono::seconds{2};
+                            settled.media_origin_ms = media_origin(media_player(actor, media_directory(*device)), previous);
+                        }
+                        else settled.media_origin_ms = previous;
+                    }
                     if (!entry.profile->linked_light() || settled.lamp == Lamp::broken ||
                         !flag(actor, STR("Flickering"))) current = settled;
                     // Most containers never sound an alarm during a visit.
@@ -1499,6 +1608,7 @@ namespace silverfish::native_stock_power
     }
 
     Projection apply(const Seat& seat, std::string_view actor, const State& expected, std::uint64_t version,
+                     std::optional<std::uint64_t> media_position_ms,
                      const std::function<std::optional<bool>(U::UObject*)>& prepare)
     {
         if (!seat.server || !native_stock_door::qualified_seat(seat)) return Projection::deferred;
@@ -1536,7 +1646,7 @@ namespace silverfish::native_stock_power
         }
         if (!project(seat, *device, expected, false).empty()) return Projection::deferred;
         if (device->profile->kind == Kind::radio || device->profile->kind == Kind::television)
-            project_media(seat, *device, actor, expected, version);
+            project_media(seat, *device, actor, expected, version, media_position_ms);
         return Projection::applied;
     }
 

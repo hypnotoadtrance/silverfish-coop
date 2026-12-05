@@ -3065,6 +3065,9 @@ class Host:
                 gameplay["native_equipped_weapon"] = dict(equipped, pawn=pawn, map=self.last_game["map"],
                                                          quest=native_turret_photo.STOCK_SCOPE)
         reply["gameplay"] = gameplay
+        power = gameplay.get(native_stock_switch.KEY, {})
+        if any(native_stock_switch.MEDIA_ORIGIN in row for row in power.get("switches", {}).values()):
+            reply[native_stock_switch.MEDIA_CLOCK] = time.time_ns() // 1_000_000
         if self.map_preflight and (challenge := self.map_preflight.offer(character)):
             reply[native_map_preflight.CHALLENGE] = challenge
         departure = self.departure_reports
@@ -8979,6 +8982,7 @@ class Client:
                         reply, projection_only=(native_resident_placed_pickup.FRAME,))
                     self.stock_door_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
                     self.stock_switch_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
+                    self.stock_switch_view.note_media_clock(reply, received_at)
                     visit = self.host_session, reply["zone_epoch"], reply["zone"]
                     self.loose_pickup_view.reconcile(gameplay, visit)
                     self.crate_roll_view.reconcile(gameplay, visit)
