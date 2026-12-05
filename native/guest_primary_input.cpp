@@ -2713,7 +2713,7 @@ namespace silverfish::native_guest_primary_input
         if (!U::IsInGameThreadRaw() || !live(world) || !stock_decal_material(material_path) ||
             !authored_decal_surface(surface_path) || !decal_pose(point, rotation, size)) return false;
         const auto surface_name = RC::to_wstring(surface_path);
-        auto* surface = reflect::find(surface_name.c_str());
+        auto* surface = find_decal_surface(world, surface_path);
         if (!qualified_decal_surface(surface, world) || surface->GetPathName() != surface_name) return false;
         const U::FWeakObjectPtr surface_ref{surface}, world_ref{world};
         const auto material_name = RC::to_wstring(material_path);
@@ -2728,11 +2728,15 @@ namespace silverfish::native_guest_primary_input
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* remember = reflect::find<U::UFunction>(
             STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:RegisterDecal"));
+        std::array<U::UObject*, 2> registration{};
         if (!reflect::exact(instance, settings_class) || !remember || remember->GetOuterPrivate() != instance->GetClassPrivate() ||
-            remember->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native | U::FUNC_Static) || remember->GetNumParms() != 1 ||
-            remember->GetParmsSize() != sizeof(void*) || remember->GetReturnProperty()) return false;
+            remember->HasAnyFunctionFlags(U::FUNC_Net | U::FUNC_Native | U::FUNC_Static) || remember->GetNumParms() != 2 ||
+            remember->GetParmsSize() != sizeof(registration) || remember->GetReturnProperty()) return false;
         auto* decal_arg = input<U::FObjectProperty>(remember, STR("Decal"), 0);
-        if (!decal_arg || decal_arg->GetPropertyClass().Get() != reflect::find<U::UClass>(decal_component_type)) return false;
+        auto* parent_arg = input<U::FObjectProperty>(remember, STR("ParentComponent"), sizeof(void*));
+        if (!decal_arg || decal_arg->GetPropertyClass().Get() != reflect::find<U::UClass>(decal_component_type) ||
+            !parent_arg || parent_arg->GetPropertyClass().Get() != reflect::find<U::UClass>(STR("/Script/Engine.PrimitiveComponent")))
+            return false;
 
         auto* library = reflect::find(STR("/Script/Engine.Default__GameplayStatics"));
         reflect::Call spawn{library, spawn_decal_path, 9, 0x70, true};
@@ -2762,7 +2766,8 @@ namespace silverfish::native_guest_primary_input
         if (!reflect::exact(decal, decal_component_type)) return false;
         reflect::set_float(decal, STR("/Script/Engine.DecalComponent:SetFadeScreenSize"), STR("NewFadeScreenSize"), .002);
         // Keep the stock decal registry and its normal maximum for this world.
-        instance->ProcessEvent(remember, &decal);
+        registration = {decal, surface};
+        instance->ProcessEvent(remember, registration.data());
         return object_field(decal, STR("AttachParent")) == surface;
     }
 

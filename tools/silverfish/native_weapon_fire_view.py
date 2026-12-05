@@ -27,7 +27,7 @@ _STOCK_CYCLE = re.compile(r"/Game/Classes/Weapons/Wep_Assets/Wep_Anim/([\w-]+)\.
 _STOCK_ANIMATION = re.compile(r"/Game/(?:[\w-]+/)+([\w-]+)\.\1", re.ASCII)
 _STOCK_IMPACT = re.compile(r"/Game/Assets/Sounds/(?:[\w-]+/)*([\w-]+)\.\1", re.ASCII)
 _STOCK_DECAL = re.compile(r"/Game/Assets/Materials/Decals/(D_BHole_\w+)\.\1", re.ASCII)
-_WALL_COMPONENT = re.compile(r"(/[/\w-]+)\.([\w-]+):PersistentLevel\.[\w-]+(?:\.[\w-]+)*", re.ASCII)
+_WALL_COMPONENT = re.compile(r"(/[/\w-]+)\.([\w-]+):PersistentLevel\.[\w-]+(?:\.[\w-]+)+", re.ASCII)
 MELEE_CLIPS = {"slash": "Standing_Melee_Attack_Horizontal", "backhand": "Standing_Melee_Attack_Backhand",
                "overhead": "Standing_Melee_Attack_Downward"}
 

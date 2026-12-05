@@ -3,6 +3,7 @@
     constexpr auto material_interface = STR("/Script/Engine.MaterialInterface");
     constexpr auto vector_struct = STR("/Script/CoreUObject.Vector");
     constexpr auto rotator_struct = STR("/Script/CoreUObject.Rotator");
+    constexpr std::string_view decal_level_separator = ":PersistentLevel.";
     U::FWeakObjectPtr decal_spawn_function;
     U::CallbackId decal_spawn_hook = U::InvalidCallbackId;
     thread_local bool playing_resident_decal{};
@@ -16,8 +17,7 @@
 
     bool authored_decal_surface(std::string_view path)
     {
-        constexpr std::string_view separator = ":PersistentLevel.";
-        const auto level = path.find(separator);
+        const auto level = path.find(decal_level_separator);
         if (path.size() > 320 || level == path.npos) return false;
         const auto owner = path.substr(0, level);
         const auto dot = owner.find('.');
@@ -25,11 +25,31 @@
         if (dot == owner.npos || dot + 1 == owner.size() ||
             !silverfish::world_path::package(owner.substr(0, dot)) ||
             !std::ranges::all_of(owner.substr(dot + 1), silverfish::content_paths::asset_token<char>)) return false;
-        const auto component = path.substr(level + separator.size());
-        return !component.empty() && component.front() != '.' && component.back() != '.' &&
+        const auto component = path.substr(level + decal_level_separator.size());
+        return component.contains('.') && component.front() != '.' && component.back() != '.' &&
             !component.contains("..") && std::ranges::all_of(component, [](char c) {
                 return c == '.' || silverfish::content_paths::asset_token(c);
         });
+    }
+
+    U::UObject* find_decal_surface(U::UWorld* world, std::string_view path)
+    {
+        const auto actor_name = path.find(decal_level_separator) + decal_level_separator.size();
+        auto boundary = path.find('.', actor_name);
+        U::UObject* surface = silverfish::native_zone::find_level_actor(world, path.substr(0, boundary));
+        // Resolve components under the actor in this world's visible level rather than the global package index.
+        while (live(surface) && boundary != path.npos)
+        {
+            const auto start = boundary + 1;
+            boundary = path.find('.', start);
+            const auto token = RC::to_wstring(path.substr(start, boundary - start));
+            const U::FName name{token.c_str(), U::FNAME_Find};
+            if (name.IsNone()) return nullptr;
+            auto* child = U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, surface, name);
+            if (!live(child) || child->GetOuterPrivate() != surface) return nullptr;
+            surface = child;
+        }
+        return surface;
     }
 
     bool qualified_decal_surface(U::UObject* surface, U::UWorld* world)
@@ -42,7 +62,8 @@
         auto* landscape = reflect::find<U::UClass>(STR("/Script/Landscape.LandscapeHeightfieldCollisionComponent"));
         if ((!mesh || !surface->IsA(mesh)) && (!landscape || !surface->IsA(landscape))) return false;
         auto* owner = U::Cast<U::AActor>(reflect::owner(surface));
-        return reflect::live_actor(owner, world) && owner->HasAnyFlags(U::RF_WasLoaded) &&
+        return live(owner) && reflect::flag(owner, STR("bActorIsBeingDestroyed")) == false &&
+            owner->HasAnyFlags(U::RF_WasLoaded) && owner->GetOuterPrivate() == owner->GetLevel() &&
             silverfish::native_zone::visible_actor_level(owner, world);
     }
 
