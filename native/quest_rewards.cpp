@@ -3,7 +3,6 @@
 #include "guest_item.hpp"
 #include "loot_escrow.hpp"
 #include "stock_wallet.hpp"
-#include "weather_reflection.hpp"
 #include "world_path.hpp"
 
 #include <algorithm>
@@ -2142,8 +2141,13 @@ void silverfish::native_quest_rewards::update_scientist_guest_drives(U::UWorld* 
     const bool update_drill = drill > 0 && (scientist_tape_count(world, scientist_drill_tape) == 0 ||
         (drill == 1 && bool_value(script, STR("DrillTested"), false)));
     const bool update_readings = readings > 0 && scientist_tape_count(world, stone_maze_tape_path) == 0;
-    if (update_drill || update_readings)
-        weather_reflection::invoke_empty(script, STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:UpdateDrives"));
+    if (!update_drill && !update_readings) return;
+
+    auto* update = find<U::UFunction>(STR("/Game/Classes/Maps/Maps_SafeZones/Shop_Scientist_01.Shop_Scientist_01_C:UpdateDrives"));
+    if (!live(update) || update->GetOuterPrivate() != script->GetClassPrivate() ||
+        update->GetNumParms() != 0 || update->GetParmsSize() != 0 || update->GetReturnProperty() ||
+        update->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net | U::FUNC_Static)) return;
+    script->ProcessEvent(update, nullptr);
 }
 
 bool silverfish::native_quest_rewards::close_scientist_quinn_shop(U::UWorld* world, U::UObject* save)
