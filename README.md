@@ -38,25 +38,27 @@ Development builds can break compatibility with older co-op campaigns. When a re
 
 ## Screenshots
 
-The title, lobby, and save-management screens were captured in-game with a test campaign and simulated lobby entries. [Build rc-bbfc6f9](https://github.com/hypnotoadtrance/silverfish-coop/commit/bbfc6f9ac58648f4d8d83192dccaa675f0d12261)
+The title and multiplayer menus below were captured in-game from an isolated `rc-8076de6` build with a sample campaign and simulated Steam lobbies. [Release candidate](https://github.com/hypnotoadtrance/silverfish-coop/releases/tag/v20261205.174857.0-rc.g8076de6)
 
-| Title menu | Public Steam Lobbies |
+| Title menu | Multiplayer |
 | --- | --- |
-| ![Project Silverfish title screen with Singleplayer, Multiplayer, and Quit](docs/screenshots/title-menu.png) | ![Public Steam Lobbies shows a separate build line under each host and marks incompatible builds](docs/screenshots/steam-public-lobbies.png) |
-
-| Manage Saves | Delete confirmation |
-| --- | --- |
-| ![The Manage Saves campaign list shows the save date beneath the campaign name](docs/screenshots/manage-saves.png) | ![Delete Character confirmation shows the permanent-deletion warning above Cancel and Delete](docs/screenshots/delete-character.png) |
-
-The hosting and Direct IP examples show a local test address and port. [Build rc-9ce343b](https://github.com/hypnotoadtrance/silverfish-coop/commit/9ce343bad85a3dbd599cecb603aa851047e06518)
-
-| Multiplayer menu | Join by Direct IP |
-| --- | --- |
-| ![Multiplayer menu with Host Game and Join by Direct IP options](docs/screenshots/multiplayer-menu.png) | ![Direct IP form with fields for the host address, UDP port, and optional password](docs/screenshots/direct-ip.png) |
+| ![The title screen opens with Singleplayer, Multiplayer, and Quit](docs/screenshots/title-menu.png) | ![The Multiplayer menu offers Host Game, Join by Direct IP, and Public Steam Lobbies](docs/screenshots/multiplayer-menu.png) |
 
 | New co-op campaign | Host networking |
 | --- | --- |
-| ![New Game form for choosing campaign settings](docs/screenshots/host-campaign.png) | ![Host networking menu offering Direct IP and Steam Networking](docs/screenshots/host-network.png) |
+| ![The New Game form has controls for the campaign name, network, password, and friendly fire](docs/screenshots/host-campaign.png) | ![Host Networking offers Direct IP and Steam Networking](docs/screenshots/host-network.png) |
+
+| Join by Direct IP | Public Steam Lobbies |
+| --- | --- |
+| ![Direct IP form with a local test address and UDP port](docs/screenshots/direct-ip.png) | ![Public Steam Lobbies shows the advertised build beneath each lobby name and marks incompatible builds](docs/screenshots/steam-public-lobbies.png) |
+
+| Manage Saves | Delete confirmation |
+| --- | --- |
+| ![Manage Saves lists the campaign and the date of its last save](docs/screenshots/manage-saves.png) | ![Delete Character asks for confirmation and warns that deletion is permanent](docs/screenshots/delete-character.png) |
+
+**Cancel** returns to Multiplayer while a join is in progress.
+
+![The Steam join screen shows connection status and a focused Cancel button](docs/screenshots/join-cancel.png)
 
 ### Party HUD and Multiplayer Options
 
