@@ -326,10 +326,13 @@ namespace
                 return "stock-flayer-guest-approached";
             }
             const auto point = pawn->K2_GetActorLocation();
-            const auto marker = stock_identity_markers(world, stock_identity_number(request_text.substr(15)));
+            const auto key = request_text.substr(15);
+            const auto number = stock_identity_number(key);
+            const auto marker = stock_identity_markers(world, number);
             auto* owner = marker ? object_field(marker->actor, STR("Owner")) : nullptr;
-            auto row = std::format("stock-flayer-status\t{:.1f},{:.1f},{:.1f}\tmarkers={}\towner={}", point.X(), point.Y(),
-                point.Z(), marker ? marker->count : 0, live(owner) ? RC::to_utf8_string(owner->GetPathName()) : "-");
+            auto row = std::format("stock-flayer-status\t{:.1f},{:.1f},{:.1f}\tmarkers={}\towner={}\tbound={}\tcorpse={}",
+                point.X(), point.Y(), point.Z(), marker ? marker->count : 0, live(owner) ? RC::to_utf8_string(owner->GetName()) : "-",
+                npc_identity::resolve_resident_npc(world, key) != nullptr, npc_identity::resolve_resident_corpse(world, number) != nullptr);
             std::vector<U::AActor*> flayers;
             if (auto* type = find<U::UClass>(stock_flayer_type))
                 U::UGameplayStatics::GetAllActorsOfClass(world, type, flayers);
@@ -340,9 +343,14 @@ namespace
                 const auto distance = std::hypot(location.X() - point.X(), location.Y() - point.Y(), location.Z() - point.Z());
                 auto* actor_role = field<U::FByteProperty>(flayer, STR("Role"));
                 auto* remote_role = field<U::FByteProperty>(flayer, STR("RemoteRole"));
-                row += std::format("\t{}:role={}:remote={}:distance={:.0f}", RC::to_utf8_string(flayer->GetName()),
+                auto* health = field<U::FDoubleProperty>(flayer, STR("Health"));
+                auto* credit = object_field(flayer, STR("LastDamagedMe"));
+                row += std::format("\t{}:role={}:remote={}:distance={:.0f}:alive={}:health={:.1f}:credit={}",
+                    RC::to_utf8_string(flayer->GetName()),
                     actor_role ? actor_role->GetPropertyValueInContainer(flayer) : -1,
-                    remote_role ? remote_role->GetPropertyValueInContainer(flayer) : -1, distance);
+                    remote_role ? remote_role->GetPropertyValueInContainer(flayer) : -1, distance,
+                    bool_field(flayer, STR("Alive"), true), health ? health->GetPropertyValueInContainer(flayer) : -1.,
+                    credit == pawn ? "guest" : live(credit) ? "other" : "-");
                 if (row.size() > 900) break;
             }
             return row;

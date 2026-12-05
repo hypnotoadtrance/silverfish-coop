@@ -6003,6 +6003,7 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
             await capture_status(key, "timeout")
             raise
         assert (seen_key, npc_class) == (key, origin["class"])
+        await capture_status(key, "ready-status")
         runtime.write_json(shared / "a-restored-flayer-ready.json", {**identity, "key": key, "actor": actor})
     guid, rounds = loadout["guid"], loadout["rounds"]
     target = f"npc:{int(key[-4:], 16)}"
@@ -6054,15 +6055,21 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
                 assert after <= 0 and credited, (after, credited, receipt)
             hit_series.append({"before": hp_before, "after": after, "receipt": receipt})
             hp_before = after
+            await capture_status(key, f"contact-{attempt}")
             runtime.write_json(result_file, {**identity, "shot": shot, "receipt": receipt})
         else:
-            raw = await fixture_reply(fixture, 76, f"{key}|fire|{guid}", retry=(
-                b"native_resident_shot_fixture_input_busy", b"native_resident_shot_fixture_target_lane_unavailable"), timeout=9)
+            try:
+                raw = await fixture_reply(fixture, 76, f"{key}|fire|{guid}", retry=(
+                    b"native_resident_shot_fixture_input_busy", b"native_resident_shot_fixture_target_lane_unavailable"), timeout=9)
+            except (AssertionError, TimeoutError):
+                await capture_status(key, f"blocked-{attempt}")
+                raise
             row = raw.decode("ascii").split("\t")
             assert len(row) == 5 and row[:2] == ["stock-npc-identity-shot", target], raw
             shot, loaded, remaining = map(int, row[2:])
             assert (loaded, remaining) == (rounds - attempt, rounds - attempt - 1), raw
             flight = await read_dock_flight(shot_fixture, shot)
+            await capture_status(key, f"contact-{attempt}")
             runtime.write_json(flight_file, {**identity, "flight": flight})
             response = await message(result_file, match, timeout=14)
             assert response["shot"] == shot, response
