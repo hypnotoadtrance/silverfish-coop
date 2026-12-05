@@ -50,6 +50,8 @@ namespace
     constexpr auto add_quests = STR("/Game/Classes/GUI/Menu_QuestLog_Widget.Menu_QuestLog_Widget_C:Add_Contracts");
     constexpr auto validate_turnins = STR("/Game/Classes/Actors/BountyBoard_BP.BountyBoard_BP_C:TurnIn_Contracts");
     constexpr auto accept = STR("/Game/Classes/GUI/SubWidgets/Quest_DetailsWindow_Widget.Quest_DetailsWindow_Widget_C:AddQuest");
+    constexpr auto accept_button = STR("/Game/Classes/GUI/SubWidgets/Quest_DetailsWindow_Widget.Quest_DetailsWindow_Widget_C:"
+        "BndEvt__Quest_DetailsWindow_Widget_Button_Clear_Accept_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature");
     constexpr auto turnin = STR("/Game/Classes/GUI/SubWidgets/Quest_TurnIn_Widget.Quest_TurnIn_Widget_C:TurnIn");
     constexpr auto setup_turnin = STR("/Game/Classes/GUI/SubWidgets/Quest_TurnIn_Widget.Quest_TurnIn_Widget_C:SetUp_Data");
     constexpr auto close_stock = STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:CloseMenu");
@@ -760,9 +762,11 @@ namespace silverfish::stock_board_view
         if (!current || !receiver || !function || !U::IsInGameThreadRaw() || call.OriginalFunctionCallPrevented()) return;
         static const auto validate_name = U::FName{STR("TurnIn_Contracts"), U::FNAME_Add};
         static const auto accept_name = U::FName{STR("AddQuest"), U::FNAME_Add};
+        static const auto accept_button_name = U::FName{STR(
+            "BndEvt__Quest_DetailsWindow_Widget_Button_Clear_Accept_K2Node_ComponentBoundEvent_1_Pressed__DelegateSignature"), U::FNAME_Add};
         static const auto turnin_name = U::FName{STR("TurnIn"), U::FNAME_Add};
         const auto name = function->GetFName();
-        if (name != validate_name && name != accept_name && name != turnin_name) return;
+        if (name != validate_name && name != accept_name && name != accept_button_name && name != turnin_name) return;
         try
         {
             auto& screen = *current;
@@ -778,13 +782,17 @@ namespace silverfish::stock_board_view
                 return;
             }
             const bool redeem = name == turnin_name;
+            auto* command = accept;
+            if (redeem) command = turnin;
+            if (name == accept_button_name) command = accept_button;
             auto* menu = screen.menu.Get();
             if (!menu || !exact(receiver, redeem ? turnin_type : details_type) ||
                 object_field(receiver, STR("QuestLog_MenuRef")) != menu ||
-                blueprint(receiver, redeem ? turnin : accept, redeem ? 1 : 0, redeem ? 1 : 0) != function ||
+                blueprint(receiver, command, redeem ? 1 : 0, redeem ? 1 : 0) != function ||
                 function->GetReturnProperty()) return;
 
-            // Stock click handlers remain intercepted while the catalog or a receipt is pending.
+            // The stock button can reject a guest's local copy before AddQuest runs.
+            // Use the verified shared offer and let the host check the current quest rules.
             call.PreventOriginalFunctionCall();
             auto* world = static_cast<U::UWorld*>(screen.world.Get());
             if (!call.OriginalFunctionCallPrevented() || !screen.visible || screen.rendering ||
