@@ -476,13 +476,60 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                 "native_loot_crates": {name: {"state": "ready"} for name in (untouched, recorded)}}
         reply = {**game, "native_loot_crates": {recorded: {"state": "exhausted", "map": OBSERVATORY, "crate": recorded}}}
         bridge = SimpleNamespace(command=AsyncMock(return_value=reply))
-        rolls = {recorded: {"map": OBSERVATORY, "crate": recorded}}
+        rolls = {recorded: {"map": OBSERVATORY, "crate": recorded, "id": "a" * 32}}
         projection = native_world_loot.ResidentCrateProjection()
         self.assertIs(await projection.sync(bridge, game, rolls, "scope", local_crates={recorded}), game)
         bridge.command.assert_not_awaited()
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), reply)
         bridge.command.assert_awaited_once_with("native-resident-crate-project", OBSERVATORY, "scope", recorded,
                                                 timeout=1, update_status=False, skip_if_busy=True)
+
+        fresh_roll = {recorded: {**rolls[recorded], "id": "b" * 32}}
+        self.assertIs(await projection.sync(bridge, game, fresh_roll, "scope"), reply)
+        self.assertIs(await projection.sync(bridge, reply, fresh_roll, "scope"), reply)
+        self.assertEqual(bridge.command.await_count, 2)
+
+    async def test_remote_crate_frame_can_retry_on_the_next_update_after_a_lost_reply(self):
+        client, scope = self.confirmed_pickup_client()
+        game = client.last_game
+        game["pawns"]["local"]["location"] = [12, 30, 50]
+        metadata = client.resident_world_loot_metadata(scope)
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, "host", "a" * 32, self.outcome)
+        rolls = {self.crate: roll}
+        identity = native_world_loot.crate_identity(roll["id"], self.item["guid"])
+        exhausted = {**game, "native_loot_crates": {
+            self.crate: {"state": "exhausted", "map": OBSERVATORY, "crate": self.crate}}}
+        submitted = []
+
+        async def command(action, area, *args, **options):
+            if action == "native-resident-crate-project":
+                return exhausted
+            self.assertEqual(action, native_world_loot.FRAME)
+            epoch, scoped, row = args
+            self.assertEqual(scoped, metadata)
+            self.assertTrue(row.startswith(identity + "|"))
+            submitted.append(args)
+            if len(submitted) == 1:
+                raise LocalCommandReplyUnavailable("missed remote item frame")
+            return {native_world_loot.FRAME_REPLY: ("connected", area, scope[3]),
+                    native_world_loot.KEY: {identity: {"id": identity, "epoch": epoch}},
+                    native_world_loot.ERROR_KEY: {}, native_world_loot.PHYSICS: {}}
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+        projection = native_world_loot.Projection()
+        clock = SimpleNamespace(now=10.)
+        with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=lambda: clock.now)):
+            with self.assertRaisesRegex(LocalCommandReplyUnavailable, "missed remote item frame"):
+                await projection.sync(bridge, game, rolls, scope[0], self.epoch, active=True, resident=metadata)
+            clock.now += .05
+            projected = await projection.sync(bridge, game, rolls, scope[0], self.epoch, active=True, resident=metadata)
+            self.assertIn(identity, projected[native_world_loot.KEY])
+            clock.now += .05
+            self.assertIn(identity, (await projection.sync(
+                bridge, projected, rolls, scope[0], self.epoch, active=True, resident=metadata))[native_world_loot.KEY])
+        self.assertEqual(len(submitted), 2)
+        self.assertEqual(submitted[0], submitted[1])
+        self.assertEqual(bridge.command.await_count, 3)
 
     async def test_discovered_stream_roll_projects_again_after_its_actor_unloads(self):
         variant = "/ExampleMod/Containers/SupplyCrate.SupplyCrate_C"
@@ -507,7 +554,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), opened)
         self.assertIs(await projection.sync(bridge, opened, rolls, "scope"), opened)
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), game)
-        projection.retry[crate] = (0., .25, None)
+        projection.retry[crate] = (0., .25, (rolls[crate]["id"], None))
         self.assertIs(await projection.sync(bridge, game, rolls, "scope"), opened)
         self.assertEqual([call.args[-1] for call in bridge.command.await_args_list], [crate] * 3)
 

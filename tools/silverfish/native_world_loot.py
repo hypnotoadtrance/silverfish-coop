@@ -192,8 +192,7 @@ class ResidentCrateProjection:
     def reset(self, scope=None):
         self.scope = scope
         self.cursor = ""
-        self.projected = set()
-        self.vehicle_rolls = {}
+        self.projected = {}
         self.retry = {}
 
     async def sync(self, bridge, game, rolls, scope, *, local_crates=()):
@@ -205,31 +204,31 @@ class ResidentCrateProjection:
         now = time.monotonic()
 
         def needs_projection(crate):
-            if native_loot.runtime_crate(crate):
-                if states.get(crate, {}).get("state") != "ready":
-                    self.retry.pop(crate, None)
-                    return False
-                if crate in self.retry and self.retry[crate][2] != rolls[crate].get("id"):
-                    del self.retry[crate]
-                return now >= self.retry.get(crate, (0.,))[0]
-            if native_loot.resident_vehicle(crate, area):
-                roll = rolls[crate]
-                generation = roll.get("id"), roll.get("lid_roll")
+            state = states.get(crate, {}).get("state")
+            runtime = native_loot.runtime_crate(crate)
+            vehicle = not runtime and native_loot.resident_vehicle(crate, area)
+            roll = rolls[crate]
+            generation = roll.get("id"), roll.get("lid_roll") if vehicle else None
+            if runtime and state != "ready":
+                self.retry.pop(crate, None)
+                return False
+            if crate in self.retry and self.retry[crate][2] != generation:
+                del self.retry[crate]
+            if now < self.retry.get(crate, (0.,))[0]:
+                return False
+            if runtime:
+                return True
+            if vehicle:
                 if not isinstance(generation[0], str) or not party.REQUEST_ID.fullmatch(generation[0]):
                     return False
-                if (self.vehicle_rolls.get(crate) == generation
-                        and (crate in native_loot.CRATES or states.get(crate, {}).get("state") != "ready")):
-                    return False
-                if crate in self.retry and self.retry[crate][2] != generation:
-                    del self.retry[crate]
-                return now >= self.retry.get(crate, (0.,))[0]
+                return (self.projected.get(crate) != generation
+                        or crate not in native_loot.CRATES and state == "ready")
             if not native_loot.resident_placed_crate(crate) or crate in local_crates:
                 return False
             if crate not in native_loot.CRATES:
                 # A streamed placement can unload and return during the same visit.
-                state = states.get(crate, {}).get("state")
-                return state != "exhausted" and now >= self.retry.get(crate, (0.,))[0]
-            return crate not in self.projected and now >= self.retry.get(crate, (0.,))[0]
+                return state != "exhausted"
+            return self.projected.get(crate) != generation
 
         ready = sorted(crate for crate in native_loot.rolls_in_area(rolls, area) if needs_projection(crate))
         if not ready:
@@ -240,6 +239,7 @@ class ResidentCrateProjection:
         if lid and not native_loot.valid_lid_angle(lid, angle):
             self.cursor = crate
             return game
+        generation = rolls[crate].get("id"), angle
         presentation = (str(angle),) if lid else ()
         try:
             reply = await bridge.command("native-resident-crate-project", area, scope, crate, *presentation,
@@ -249,11 +249,6 @@ class ResidentCrateProjection:
         except RuntimeError as error:
             if str(error) != "native_loot_crate_input_scope_unavailable":
                 raise
-            roll_id = rolls[crate].get("id")
-            if lid:
-                generation = roll_id, angle
-            else:
-                generation = roll_id if native_loot.runtime_crate(crate) else None
             delay = min(self.retry.get(crate, (0., .125))[1] * 2, 16.)
             self.retry[crate] = time.monotonic() + delay, delay, generation
             self.cursor = crate
@@ -264,10 +259,8 @@ class ResidentCrateProjection:
         native_loot._verify_opened(reply, area, crate, lid, angle)
         if lid and reply.get(native_loot.VEHICLE_LOCKS, {}).get(crate) is not False:
             raise RuntimeError("The stock trunk lock did not match its exhausted projection")
-        if lid:
-            self.vehicle_rolls[crate] = rolls[crate].get("id"), angle
-        elif crate in native_loot.CRATES:
-            self.projected.add(crate)
+        if lid or crate in native_loot.CRATES:
+            self.projected[crate] = generation
         self.retry.pop(crate, None)
         self.cursor = crate
         return reply
@@ -685,8 +678,6 @@ class Projection:
             return game
         if signature == self.previous and now < self.next_sync and not first_local_frames:
             return self.with_resident_readbacks(game, generation, zone) if resident is not None else game
-        self.next_sync = now + _WORLD_LOOT_REFRESH
-        self.previous = signature
         request = (area, epoch, *args) if resident is None else (area, epoch, resident, *args)
         if timing is None:
             snapshot = await bridge.command(FRAME, *request, timeout=3)
@@ -714,6 +705,8 @@ class Projection:
                 self._falling.pop(identity, None)
         for opening in first_local_frames:
             opening.needs_frame = False
+        self.next_sync = now + _WORLD_LOOT_REFRESH
+        self.previous = signature
         self.epoch = epoch
         self.seat = seat
         self.last_error = None
