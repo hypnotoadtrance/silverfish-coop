@@ -60,11 +60,11 @@ The hosting and Direct IP examples show a local test address and port. [Build rc
 
 ### Party HUD and Multiplayer Options
 
-Captured in isolated Direct IP sessions. “Selectable role scout” is the test character’s name in the roster screenshot. The pause screenshot shows the updated **Multiplayer Options** entry alongside the stock actions. [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
+Captured in isolated Direct IP sessions. The roster shows Juniper at the Observatory, and the pause menu shows **Multiplayer Options** alongside the stock actions. [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
 
-| Party roster and teammate marker ([rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0)) | Multiplayer Options in the pause menu ([rc-1f9c0be](https://github.com/hypnotoadtrance/silverfish-coop/commit/1f9c0be234153ddb0426c0cee3b602ce96f7bde3)) |
+| Party roster and teammate marker ([rc-0a42684](https://github.com/hypnotoadtrance/silverfish-coop/commit/0a42684d2043e15c6a942a4e7be7affb15886f24)) | Multiplayer Options in the pause menu ([rc-1f9c0be](https://github.com/hypnotoadtrance/silverfish-coop/commit/1f9c0be234153ddb0426c0cee3b602ce96f7bde3)) |
 | --- | --- |
-| ![Teammate name, portrait, and health at the top left, with a marker above the teammate outdoors](docs/screenshots/party-hud-world-marker.png) | ![The stock pause menu beside an amber panel with party HUD controls](docs/screenshots/party-hud-options.png) |
+| ![Teammate name, portrait, and health at the top left, with a marker above the teammate outdoors](docs/screenshots/observatory-party-hud.png) | ![The stock pause menu beside an amber panel with party HUD controls](docs/screenshots/party-hud-options.png) |
 
 In another `rc-fdbfb02` session, Mira’s view in Depot shows the other four connected players.
 
