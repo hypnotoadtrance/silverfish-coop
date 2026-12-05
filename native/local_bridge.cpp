@@ -2548,6 +2548,7 @@ namespace
         std::optional<RC::Unreal::FWeakObjectPtr> streamed_occurrence;
     };
     thread_local std::vector<ResidentPower> resident_power;
+    thread_local std::deque<ResidentPower> resident_retained_lamps;
     thread_local std::uint64_t resident_power_census{};
 
     struct ResidentCrateRoll
@@ -2578,6 +2579,7 @@ namespace
         clear_resident_footsteps();
         resident_doors = {};
         resident_power.clear();
+        resident_retained_lamps.clear();
         resident_power_census = 0;
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
@@ -2732,6 +2734,24 @@ namespace
         return &row;
     }
 
+    ResidentPower* publish_resident_host_power(std::string_view actor, const power::State& state, std::uint64_t version)
+    {
+        auto* row = track_resident_power(actor);
+        if (!row) return nullptr;
+        const auto retained = std::ranges::find(resident_retained_lamps, actor, &ResidentPower::actor);
+        if (retained != resident_retained_lamps.end())
+        {
+            row->version = std::max(row->version, retained->version);
+            resident_retained_lamps.erase(retained);
+        }
+        if (row->state != state)
+        {
+            row->state = state;
+            row->version = std::max(version, row->version + 1);
+        }
+        return row;
+    }
+
     void release_power_preview(std::uint64_t sequence)
     {
         for (auto& row : resident_power)
@@ -2750,9 +2770,10 @@ namespace
     }
 
     void append_power_state(std::string& frame, std::string_view area, std::string_view actor,
-                            const power::State& state, std::uint64_t version = 0)
+                            const power::State& state, std::uint64_t version = 0,
+                            std::string_view tag = "native-stock-switch")
     {
-        frame.append("native-stock-switch\t").append(area).push_back('\t');
+        frame.append(tag).append("\t").append(area).push_back('\t');
         append_status_field(frame, actor);
         frame.append(state.powered ? "\t1" : "\t0").append("\t0\t0\t0\t-\t-");
         if (const auto lamp = lamp_condition(state.lamp); lamp != "-")
@@ -2780,25 +2801,21 @@ namespace
         }
         else
         {
-            power::observe_host(seat, [&](std::string_view actor, const std::optional<power::State>& state)
+            power::observe_host(seat, [&](std::string_view actor, const std::optional<power::State>& state,
+                                           bool retain_lamp)
             {
-                if (!state)
+                if (state) return publish_resident_host_power(actor, *state, sequence) != nullptr;
+                const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
+                if (row == resident_power.end()) return true;
+                resident_power_census = std::max({resident_power_census, sequence, row->version});
+                const auto path = actor.substr(actor.find(' ') + 1);
+                if (retain_lamp && row->state && row->state->lamp == power::LampCondition::intact &&
+                    path.substr(0, path.find('.')) != area)
                 {
-                    const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
-                    if (row != resident_power.end())
-                    {
-                        resident_power_census = std::max({resident_power_census, sequence, row->version});
-                        resident_power.erase(row);
-                    }
-                    return true;
+                    if (resident_retained_lamps.size() >= resident_power_limit) resident_retained_lamps.pop_front();
+                    resident_retained_lamps.push_back(std::move(*row));
                 }
-                auto* row = track_resident_power(actor);
-                if (!row) return false;
-                if (row->state != state)
-                {
-                    row->state = state;
-                    row->version = std::max(sequence, row->version + 1);
-                }
+                resident_power.erase(row);
                 return true;
             });
             if (resident_power_census)
@@ -2807,6 +2824,12 @@ namespace
         }
         for (const auto& row : resident_power)
             if (row.state) append_power_state(frame, area, row.actor, *row.state, row.version);
+        if (!seat.server)
+        {
+            auto room = resident_power_limit - resident_power.size();
+            for (auto row = resident_retained_lamps.rbegin(); room && row != resident_retained_lamps.rend(); ++row, --room)
+                append_power_state(frame, area, row->actor, *row->state, row->version, "native-stock-switch-retained");
+        }
     }
 
     std::string resident_input_prefix(std::string_view action,
@@ -7869,12 +7892,10 @@ namespace
                 {
                     const auto result = power::dispatch(guest->host, guest->pawn, guest->save, name, fields[5] == "1");
                     error = result.reason;
-                    if (auto* cache = result.state ? track_resident_power(name) : nullptr)
+                    if (result.state)
                     {
-                        if (cache->state != result.state)
-                            cache->version = std::max(static_cast<std::uint64_t>(sequence) + 1, cache->version + 1);
-                        cache->state = result.state;
-                        append_power_state(rows, area, name, *result.state, cache->version);
+                        auto* cache = publish_resident_host_power(name, *result.state, static_cast<std::uint64_t>(sequence) + 1);
+                        if (cache) append_power_state(rows, area, name, *result.state, cache->version);
                     }
                 }
             }

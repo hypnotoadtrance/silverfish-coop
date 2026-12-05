@@ -12,6 +12,8 @@ from .resident_projection_retry import ProjectionRetry
 TAG = "native-stock-switch"
 KEY = "native_stock_switches"
 OBSERVED = "observed_at"
+RETAINED = "native_stock_switch_retained"
+RETAINED_TAG = "native-stock-switch-retained"
 CENSUS = "native_stock_switch_census"
 CENSUS_TAG = "native-stock-switch-census"
 ABSENT_TAG = "native-stock-switch-absent"
@@ -101,7 +103,7 @@ def parse(fields, phase, area):
         if not observed:
             raise ValueError("Invalid stock switch observation scope")
         fields = fields[:-1]
-    if (len(fields) not in (9, 10) or fields[1] != area or not actor_package(fields[2])
+    if (len(fields) not in (9, 10) or fields[1] != area or not (package := actor_package(fields[2]))
             or phase not in ("hosting", "connected") or fields[3] not in ("0", "1")):
         raise ValueError("Invalid stock switch frame")
     angles = [round(float(value), 2) for value in fields[4:7]]
@@ -125,6 +127,9 @@ def parse(fields, phase, area):
             state["lamp"] = fields[9]
         else:
             raise ValueError("Invalid stock switch extension")
+    if fields[0] == RETAINED_TAG and (phase != "hosting" or not observed or package == area
+                                      or state.get("lamp") != "intact" or lights or fields[7] != "-"):
+        raise ValueError("Invalid retained stock lamp state")
     if observed is not None:
         state[OBSERVED] = observed
     return state
@@ -177,15 +182,18 @@ class HostView:
         frame = world_frame(game, epoch)
         rows = frame.get("switches", {})
         room = _MAX_POWER_ROWS - len(rows)
-        if (room <= 0 or not self.terminal or game.get("state") != "hosting"
+        if (room <= 0 or game.get("state") != "hosting"
                 or (game.get("map"), epoch, game.get("save_scope")) != self.scope):
             return frame
-        retained = [(actor, self.terminal[actor]) for actor in reversed(self.terminal) if actor not in rows]
+        # Give live devices and confirmed damage priority over unloaded intact lamps.
+        retained = {actor: self.terminal[actor] for actor in reversed(self.terminal) if actor not in rows}
+        for actor, lamp in game.get(RETAINED, {}).items():
+            older = retained.get(actor)
+            if actor not in rows and (older is None or older[OBSERVED] < lamp[OBSERVED]):
+                retained[actor] = lamp
         if not retained:
             return frame
-        # Keep confirmed damage across host streaming while live devices and
-        # their census still determine which ordinary sounds should stop.
-        return {"map": game["map"], "epoch": epoch, **frame, "switches": rows | dict(retained[:room])}
+        return {"map": game["map"], "epoch": epoch, **frame, "switches": rows | dict(list(retained.items())[:room])}
 
 
 class GuestView:

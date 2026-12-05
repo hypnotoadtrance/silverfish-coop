@@ -50,9 +50,10 @@ namespace silverfish::native_stock_power
         RC::Unreal::UFunction* function, const void* parameters);
     RC::Unreal::UObject* lantern_focus(const Seat& seat, RC::Unreal::UObject* looked_at);
     std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press);
-    // A rejected observation stays eligible for a later scan.
+    // A rejected observation stays eligible for a later scan. The last argument
+    // marks an intact lamp that left view because its owning level unloaded.
     void observe_host(const Seat& seat,
-        const std::function<bool(std::string_view, const std::optional<State>&)>& publish);
+        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish);
     void record_destroyed_lamp(RC::Unreal::AActor* actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     bool media_filename(std::string_view filename);

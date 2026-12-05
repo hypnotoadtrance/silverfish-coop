@@ -94,6 +94,68 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         host.observe_host_frame(dict(base, sequence=11, **{switches.CENSUS: 11}))
         self.assertEqual(host.public_gameplay()[switches.KEY]["switches"], {})
 
+    async def test_late_guest_gets_intact_lamp_state_after_host_unloads_its_room(self):
+        area, session, save, epoch = OBSERVATORY, "a" * 32, "b" * 32, "c" * 32
+        room = "/CommunityMaps/LoadedHarbor.Harbor:PersistentLevel."
+        first = f"Gas-Lamp_C {room}Gas-Lamp_C_1"
+        second = f"Oil-Lamp_C {room}Oil-Lamp_C_2"
+        wall = f"AlarmLight_BP_C {room}AlarmLight_BP_C_3"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_2"
+        tag = "native-stock-switch-retained"
+
+        def status(sequence, *rows):
+            return ("schema\t1\n" + f"seq\t{sequence}\nsession\thost\thosting\t{area}\t1\t0\n"
+                    + f"native-save-scope\t{save}\nnative-resident-host-status\t1\n"
+                    + "".join("\t".join(row) + "\n" for row in rows))
+
+        def lamp(actor, powered, version, *, record=tag):
+            return record, area, actor, str(powered), "0", "0", "0", "-", "-", "intact", f"v={version}"
+
+        bridge = runtime.Bridge(None, None)
+        host_view = switches.HostView()
+        visible = bridge._parse_status(status(8, lamp(first, 1, 6, record=switches.TAG),
+                                              lamp(second, 0, 7, record=switches.TAG),
+                                              lamp(wall, 1, 8, record=switches.TAG)))
+        host_view.observe(visible, epoch)
+        hidden = bridge._parse_status(status(9, (switches.CENSUS_TAG, area, "9"),
+                                             lamp(first, 1, 6), lamp(second, 0, 7)))
+        host_view.observe(hidden, epoch)
+        frame = host_view.frame(hidden, epoch)
+        expected = {actor: visible[switches.KEY][actor] for actor in (first, second)}
+        self.assertEqual(frame, {"map": area, "epoch": epoch, "sequence": 9, "switches": expected})
+
+        visit = session, epoch, area, pawn
+        game = {"state": "connected", "map": area, "save_scope": save, "sequence": 11,
+                "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        command = AsyncMock(return_value={"state": "connected", "map": area, "sequence": 11,
+                                          doors.LOCAL_SCOPE: pawn, switches.KEY: expected})
+        guest = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: visit, bridge=SimpleNamespace(command=command))
+        self.assertEqual((await switches.GuestView().project_resident(guest, frame))[switches.KEY], expected)
+        command.assert_awaited_once_with(switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}",
+                                         "-", f"{first}|1|intact|6", f"{second}|0|intact|7",
+                                         timeout=2, update_status=False)
+
+        reloaded = bridge._parse_status(status(12, lamp(first, 0, 12, record=switches.TAG), lamp(second, 0, 7)))
+        host_view.observe(reloaded, epoch)
+        self.assertEqual(host_view.frame(reloaded, epoch)["switches"][first], reloaded[switches.KEY][first])
+        self.assertFalse(host_view.frame(reloaded, epoch)["switches"][first]["powered"])
+        self.assertEqual(host_view.frame(hidden, "d" * 32)["switches"], {})
+
+        broken = {**expected[first], "powered": False, "lamp": "broken", switches.OBSERVED: 5}
+        host_view.observe({**visible, switches.KEY: {first: broken}}, epoch)
+        self.assertEqual(host_view.frame(hidden, epoch)["switches"], expected)
+        newer_break = {**broken, switches.OBSERVED: 8}
+        host_view.observe({**visible, switches.KEY: {first: newer_break}}, epoch)
+        with patch.object(switches, "_MAX_POWER_ROWS", 1):
+            self.assertEqual(host_view.frame(hidden, epoch)["switches"], {first: newer_break})
+
+        invalid = (lamp(first, 1, 6)[:-1], (*lamp(first, 1, 6)[:-2], "broken", "v=6"),
+                   lamp(f"Gas-Lamp_C {area}.Observitory_P:PersistentLevel.Gas-Lamp_C_1", 1, 6))
+        for row in invalid:
+            with self.subTest(row=row):
+                self.assertIsNone(bridge._parse_status(status(9, row)))
+        self.assertIsNone(bridge._parse_status(status(9, lamp(first, 1, 6), lamp(first, 1, 6))))
+
     def test_power_history_reserves_snapshot_space_for_live_devices(self):
         view = switches.HostView()
         epoch = "a" * 32

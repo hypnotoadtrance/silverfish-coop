@@ -1360,7 +1360,7 @@ namespace silverfish::native_stock_power
     }
 
     void observe_host(const Seat& seat,
-        const std::function<bool(std::string_view, const std::optional<State>&)>& publish)
+        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish)
     {
         if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return;
         const auto now = Clock::now();
@@ -1382,7 +1382,7 @@ namespace silverfish::native_stock_power
         const auto publish_switch = [&](std::string_view name, std::optional<bool> current, std::optional<bool>& previous) {
             if (current == previous) return;
             const auto state = current ? std::optional{State{*current}} : std::nullopt;
-            if (publish(name, state)) previous = current;
+            if (publish(name, state, false)) previous = current;
         };
         terminal::observe_lab_terminal(seat.world, seat.pawn, seat.save, false);
         publish_switch(terminal::lab_terminal_actor, terminal::lab_terminal_power(seat.world), host.terminal_power);
@@ -1396,7 +1396,8 @@ namespace silverfish::native_stock_power
             auto* level = entry.level.Get();
             auto* actor = entry.actor.Get();
             std::optional<State> current;
-            if (visible_level(level, seat.world))
+            const bool visible = visible_level(level, seat.world);
+            if (visible)
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
@@ -1410,7 +1411,9 @@ namespace silverfish::native_stock_power
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                     current = State{false, Lamp::removed};
             }
-            if (current != entry.published && publish(entry.name, current))
+            const bool retain_lamp = !visible && entry.profile->breakable_lamp() &&
+                entry.published && entry.published->lamp == Lamp::intact;
+            if (current != entry.published && publish(entry.name, current, retain_lamp))
                 entry.published = std::move(current);
             prune |= !live(level) || (!entry.profile->breakable_lamp() && !live(actor));
         }
