@@ -49,6 +49,7 @@ DIALOGUE_TURNIN = "native-resident-dialogue-turnin"
 DIALOGUE_TURNIN_INPUT = DIALOGUE_TURNIN.encode("ascii") + b"\t"
 DIALOGUE_TURNIN_RESULT = "native_resident_dialogue_turnin"
 DIALOGUE_TURNIN_LIMIT = 609
+_ACTIVATION_RECEIPT_LIMIT = 16
 
 
 class PhotoInput(native_inventory_layout.PersonalInput):
@@ -68,9 +69,20 @@ class DialogueInput(native_inventory_layout.PersonalInput):
     def journal_note(self):
         return self.body.startswith("!note|")
 
+    @property
+    def quest_activation(self):
+        return not self.body.startswith("!")
+
     def verifies(self, proof, character, operation) -> bool:
-        return super().verifies(proof, character, operation) and (not self.journal_note
-            or type(proof.get("note_revision")) is int and proof["note_revision"] > 0)
+        if not super().verifies(proof, character, operation):
+            return False
+        if self.journal_note:
+            revision = proof.get("note_revision")
+        elif self.quest_activation:
+            revision = proof.get("activation_revision")
+        else:
+            return True
+        return type(revision) is int and revision > 0
 
 
 class DialogueTurnIn(native_inventory_layout.PersonalInput):
@@ -398,6 +410,7 @@ class HostView:
         self.next_capture = 0.
         self.note_revision = 0
         self.note_operations = {}
+        self.activation_revision = 0
 
     async def refresh(self, host, bridge):
         area, epoch = host.last_game.get("map"), host.zone_epoch
@@ -410,6 +423,7 @@ class HostView:
             return
         self.next_capture = now + 1
         note_revision = self.note_revision
+        activation_revision = self.activation_revision
         try:
             reply = await bridge.command(CAPTURE, area, timeout=1)
         except (OSError, RuntimeError) as error:
@@ -420,6 +434,8 @@ class HostView:
             self.snapshot = {**frame, "epoch": epoch}
             if note_revision:
                 self.snapshot["note_revision"] = note_revision
+            if activation_revision:
+                self.snapshot["activation_revision"] = activation_revision
 
     def frame(self, area, epoch):
         return self.snapshot if self.snapshot and (self.snapshot["map"], self.snapshot["epoch"]) == (area, epoch) else None
@@ -456,6 +472,9 @@ class HostView:
                     del self.note_operations[next(iter(self.note_operations))]
                 self.note_operations[operation] = self.note_revision
             receipt["note_revision"] = self.note_operations[operation]
+        elif not activation.startswith("!"):
+            self.activation_revision += 1
+            receipt["activation_revision"] = self.activation_revision
         return {DIALOGUE_RESULT: receipt}
 
     async def record_photo(self, host, bridge, guest_id, character, operation, target):
@@ -494,6 +513,8 @@ class GuestView:
         self.note_scope = None
         self.note_revision = 0
         self.checked_notes = []
+        self.activation_scope = None
+        self.activation_receipts = {}
 
     def expect_note(self, client, revision):
         scope = client.stock_interaction_scope()
@@ -505,6 +526,13 @@ class GuestView:
     def _binding(client):
         return client.stock_interaction_scope(), client.last_game.get("save_scope")
 
+    def settle_activation(self, client, sequence, revision):
+        binding = self._binding(client)
+        if self.activation_scope != binding:
+            self.activation_scope = binding
+            self.activation_receipts.clear()
+        self.activation_receipts[sequence] = revision
+
     async def refresh(self, client):
         binding = self._binding(client)
         scope, _ = binding
@@ -513,6 +541,8 @@ class GuestView:
         _, visit, area, _ = scope
         if self.scope != binding:
             self.scope, self.applied, self.retry_at = binding, None, 0.
+        if self.activation_scope != binding:
+            self.activation_receipts.clear()
         frame = client.gameplay.get("host_world", {}).get(KEY)
         if not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, visit):
             return
@@ -553,15 +583,24 @@ class GuestView:
             if not _note_frame(notes):
                 return
             self.checked_notes = notes.copy()
+        revision = frame.get("activation_revision")
+        settled = {}
+        if self.activation_scope == binding:
+            settled = {sequence: accepted for sequence, accepted in self.activation_receipts.items()
+                       if not accepted or type(revision) is int and revision >= accepted}
+        sequences = sorted(settled)[:_ACTIVATION_RECEIPT_LIMIT]
+        extra = ()
+        if sequences:
+            extra = (binding[1], scope[3], ",".join(map(str, sequences)))
         payload = _encode(rows, templates, displays, flags, notes, trackers, fallbacks=fallbacks)
-        if self.applied == payload or time.monotonic() < self.retry_at:
+        if (self.applied == payload and not extra) or time.monotonic() < self.retry_at:
             return
         try:
             if len(payload) > 1024:
-                reply = await client.bridge.command(PROJECT, visit, area, "body", timeout=1,
+                reply = await client.bridge.command(PROJECT, visit, area, "body", *extra, timeout=1,
                                                     catalog_body=(payload + "\n").encode("ascii"))
             else:
-                reply = await client.bridge.command(PROJECT, visit, area, payload, timeout=1)
+                reply = await client.bridge.command(PROJECT, visit, area, payload, *extra, timeout=1)
         except (OSError, RuntimeError, ValueError) as error:
             if self.scope != binding or self._binding(client) != binding:
                 return
@@ -573,6 +612,10 @@ class GuestView:
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
         if self.scope == binding and self._binding(client) == binding:
+            if sequences and self.activation_scope == binding:
+                for sequence in sequences:
+                    if self.activation_receipts.get(sequence) == settled[sequence]:
+                        self.activation_receipts.pop(sequence)
             report = reply.get(KEY) if isinstance(reply, dict) else None
             if isinstance(report, dict) and report.get("partial") is True:
                 # A partial readback may already have changed the guest's journal.

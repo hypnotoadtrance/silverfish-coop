@@ -99,7 +99,7 @@ namespace
         auto* save = dialogue_save(world, host);
         QuestMap rows;
         const auto key = known_name(completed->quest.id);
-        if (!save || !key || !rows.bind(save) || !rows.bind_display()) return;
+        if (!save || !key || !rows.bind(save)) return;
         const auto* source = journal::loaded_template(rows.type, completed->quest.id, completed->quest.table);
         auto* active = rows.entries.data(save);
         auto* row = rows.entries.find_value(active, *key);
@@ -115,7 +115,7 @@ namespace
             else if (row && base && source != base && rows.row->Identical(row, base))
                 rows.row->CopyCompleteValue(row, source);
         }
-        if (!host && row && rows.same_display(row, source) &&
+        if (!host && rows.same_definition(row, source) &&
             std::ranges::none_of(photo_guest.dialogue, [&](const auto& queued) {
                 return queued.quest.id == completed->quest.id;
             }))
@@ -185,11 +185,15 @@ namespace
         if (photo_guest.dialogue.empty()) return;
         const auto now = std::chrono::steady_clock::now();
         QuestMap quests;
-        if (guest_save(world, photo_guest.visit, photo_guest.map) != save ||
-            !quests.bind(save) || !quests.bind_display()) return;
+        if (guest_save(world, photo_guest.visit, photo_guest.map) != save || !quests.bind(save)) return;
         auto* active = quests.entries.data(save);
         for (auto activation = photo_guest.dialogue.begin(); activation != photo_guest.dialogue.end();)
         {
+            if (activation->sequence)
+            {
+                ++activation;
+                continue;
+            }
             if (activation->expires <= now)
             {
                 activation = photo_guest.dialogue.erase(activation);
@@ -206,7 +210,7 @@ namespace
                 continue;
             }
             const auto* source = journal::loaded_template(quests.type, quest.id, quest.table);
-            if (!source || !quests.same_display(source, row))
+            if (!quests.same_definition(source, row))
             {
                 activation = photo_guest.dialogue.erase(activation);
                 continue;
@@ -214,7 +218,8 @@ namespace
             photo_guest.pending.emplace_back(std::format("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}|{}|{}\n",
                 dialogue_action, photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map,
                 photo_guest.pawn, ++photo_guest.serial, quest.id, quest.table, step));
-            activation = photo_guest.dialogue.erase(activation);
+            activation->sequence = photo_guest.serial;
+            ++activation;
         }
     }
 }
@@ -230,7 +235,7 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
     const auto now = std::chrono::steady_clock::now();
     auto* stock = stock_table(quests);
     if (!stock) return;
-    std::erase_if(pending, [now](const auto& activation) { return activation.expires <= now; });
+    std::erase_if(pending, [now](const auto& activation) { return !activation.sequence && activation.expires <= now; });
     for (auto& quest : offered)
     {
         if (pending.size() >= photo_queue_limit) break;
@@ -295,7 +300,11 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
         return "stock_dialogue_template_unavailable";
     auto* active = quests.entries.data(save);
     std::string_view result = "already-applied";
-    if (!quests.entries.find_value(active, *key))
+    if (const auto* existing = quests.entries.find_value(active, *key))
+    {
+        if (!quests.same_definition(existing, source)) return "stock_dialogue_activation_conflict";
+    }
+    else
     {
         if (host_save(host) != save) return "stock_dialogue_journal_unavailable";
         const auto* row = insert_quest(quests, active, *key, source, *step);

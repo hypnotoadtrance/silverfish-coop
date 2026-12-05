@@ -612,7 +612,7 @@ namespace
     }
 
     journal::Projection apply(U::UWorld* world, std::string_view visit, std::string_view map,
-        std::span<const std::string_view> rows)
+        std::span<const std::string_view> rows, std::span<const std::string_view> activation_receipts)
     {
         if (rows.size() > journal::row_limit + journal::campaign_flag_limit + journal::note_limit ||
             !silverfish::world_path::package(map))
@@ -622,6 +622,25 @@ namespace
         if (!save || !quests.bind(save) || !quests.bind_display()) return {"native_quest_journal_scope_unavailable"};
         auto* table = stock_table(quests);
         if (!table) return {"native_quest_journal_stock_catalog_unavailable"};
+
+        const bool activation_scope = photo_guest.world.Get() == world && photo_guest.save.Get() == save &&
+            photo_guest.visit == visit && photo_guest.map == map;
+        std::vector<std::uint64_t> settled;
+        if (!activation_receipts.empty())
+        {
+            if (!activation_scope || activation_receipts.size() != 3 || photo_guest.scope != activation_receipts[0] ||
+                photo_guest.pawn != activation_receipts[1]) return {"native_quest_journal_scope_unavailable"};
+            for (const auto field : std::views::split(activation_receipts[2], ','))
+            {
+                const std::string_view value{field.begin(), field.end()};
+                std::uint64_t sequence{};
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), sequence);
+                if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !sequence ||
+                    settled.size() == photo_queue_limit || (!settled.empty() && sequence <= settled.back()))
+                    return {"native_quest_journal_invalid_payload"};
+                settled.push_back(sequence);
+            }
+        }
 
         std::vector<RequestRow> requested;
         std::vector<std::string> received;
@@ -707,16 +726,28 @@ namespace
             const auto* existing = current->GetData(index, quests.entries.layout);
             const auto key = quests.entries.key->GetPropertyValue(existing);
             const auto id = wire_id(key);
-            if (table->FindRowUnchecked(key) && !id.empty()) continue;
             if (std::ranges::any_of(requested, [&](const auto& entry) { return entry.key == key; })) continue;
-            if (last.save.Get() == save && std::ranges::any_of(last.rows, [&](const auto& prior) {
+            const auto activation = std::ranges::find_if(photo_guest.dialogue, [&](const auto& entry) {
+                return entry.quest.id == id;
+            });
+            const auto* local_row = quests.row->ContainerPtrToValuePtr<void>(existing);
+            const bool provisional = activation_scope && activation != photo_guest.dialogue.end() &&
+                quests.same_definition(local_row, journal::loaded_template(quests.type, id, activation->quest.table));
+            if (provisional)
+            {
+                // A host frame can be older than the guest's activation. Keep
+                // only this row until the host publishes it or settles its report.
+                if (std::ranges::binary_search(settled, activation->sequence)) continue;
+            }
+            else if ((!id.empty() && table->FindRowUnchecked(key)) ||
+                (last.save.Get() == save && std::ranges::any_of(last.rows, [&](const auto& prior) {
                     return !prior.source.empty() && prior.id == id;
-                })) continue;
+                }))) continue;
             if (replacement->Num() + requested.size() >= sparse_limit)
                 return {"native_quest_journal_staging_limit"};
             auto* kept = quests.entries.add(replacement, key, quests.row);
             if (!kept) return {"native_quest_journal_staging_unavailable"};
-            quests.row->CopyCompleteValue(kept, quests.row->ContainerPtrToValuePtr<void>(existing));
+            quests.row->CopyCompleteValue(kept, local_row);
         }
         std::vector<Row> expected;
         expected.reserve(requested.size());
@@ -791,6 +822,11 @@ namespace
         }
         if (staged_pages && (guest_save(world, visit, map) != save || !pages.apply(staged_pages)))
             return {"native_quest_journal_note_readback_mismatch"};
+        if (activation_scope)
+            std::erase_if(photo_guest.dialogue, [&](const auto& activation) {
+                return std::ranges::binary_search(settled, activation.sequence) ||
+                    std::ranges::any_of(next.rows, [&](const auto& row) { return row.id == activation.quest.id; });
+            });
         last = std::move(next);
         return {!used_fallback && last.rows.size() == quest_count ? "applied" : "partial",
             last.rows.size() + last.flags.size() + last.notes.size()};
@@ -1087,11 +1123,11 @@ std::string journal::canonical_rows(const census::Snapshot& host)
 }
 
 journal::Projection journal::project(U::UWorld* world, std::string_view visit, std::string_view map,
-    std::span<const std::string_view> rows)
+    std::span<const std::string_view> rows, std::span<const std::string_view> activation_receipts)
 {
     if (!U::IsInGameThreadRaw() || !U::UnrealInitializer::ShouldUseHashTables())
         return {"native_quest_journal_scope_unavailable"};
-    try { return apply(world, visit, map, rows); }
+    try { return apply(world, visit, map, rows, activation_receipts); }
     catch (const std::exception&) { return {"native_quest_journal_unavailable"}; }
 }
 

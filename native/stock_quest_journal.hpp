@@ -113,7 +113,7 @@ namespace silverfish::native_stock_quest_journal
 
     // Rows can carry either a loaded table object path or bounded display data.
     Projection project(RC::Unreal::UWorld* world, std::string_view visit, std::string_view map,
-        std::span<const std::string_view> rows);
+        std::span<const std::string_view> rows, std::span<const std::string_view> activation_receipts = {});
     std::string guest_rows(RC::Unreal::UWorld* world);
     void clear(RC::Unreal::UWorld* world = nullptr);
 

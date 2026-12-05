@@ -167,6 +167,7 @@ class PersonalInput:
     affects_health: ClassVar[bool] = False
     affects_quest_journal: ClassVar[bool] = False
     journal_note: ClassVar[bool] = False
+    quest_activation: ClassVar[bool] = False
     scope: tuple[str, str, str, str, str]
     sequence: int
     body: str
@@ -422,6 +423,8 @@ class GuestPersonalActions:
                 return True
             if record.affects_quest_journal:
                 client.stock_quest_journal.applied = None
+            if record.quest_activation and self.current_scope(client) == record.scope:
+                client.stock_quest_journal.settle_activation(client, record.sequence, 0)
             client.control.event(f"{record.event}_rejected", sequence=record.sequence,
                                  operation_id=operation, reason=str(error)[:160])
             return False
@@ -441,6 +444,8 @@ class GuestPersonalActions:
             self.health_after = max(self.health_after, proof["health_after"])
         if record.journal_note:
             client.stock_quest_journal.expect_note(client, proof["note_revision"])
+        if record.quest_activation:
+            client.stock_quest_journal.settle_activation(client, record.sequence, proof["activation_revision"])
         client.control.event(f"{record.event}_relayed", sequence=record.sequence, operation_id=operation,
                              status=proof["status"])
         return False

@@ -442,6 +442,33 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 1)
 
+    async def test_activation_receipts_reconcile_only_after_the_matching_host_snapshot(self):
+        view = journal.GuestView()
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}, "activation_revision": 2}
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}}, bridge=Mock(command=AsyncMock()),
+                                 control=Mock())
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            await view.refresh(client)
+            view.settle_activation(client, 7, 3)
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 1)
+
+            view.settle_activation(client, 9, 0)
+            await view.refresh(client)
+            client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "-", NONCE, PHOTO_PAWN,
+                                                       "9", timeout=1)
+            self.assertEqual(view.activation_receipts, {7: 3})
+
+            frame["activation_revision"] = 3
+            await view.refresh(client)
+            client.bridge.command.assert_awaited_with(journal.PROJECT, VISIT, OBSERVATORY, "-", NONCE, PHOTO_PAWN,
+                                                       "7", timeout=1)
+            await view.refresh(client)
+            self.assertEqual(client.bridge.command.await_count, 3)
+            self.assertFalse(view.activation_receipts)
+
     def test_photo_needs_an_exact_scoped_actor_and_objective(self):
         fields = (journal.PHOTO, *PHOTO_SCOPE, "7", PHOTO_BODY)
         self.assertEqual(journal.parse_photo_input("\t".join(fields).encode("ascii")),

@@ -225,6 +225,7 @@
     {
         journal::DialogueQuest quest;
         std::chrono::steady_clock::time_point expires;
+        std::uint64_t sequence{};
     };
 
     struct DocumentActivation

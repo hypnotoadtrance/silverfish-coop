@@ -5206,7 +5206,7 @@ class Bridge:
                 raise ValueError("Invalid resident stash view payload" if action == native_stash.RENDER_MEMORY
                                  else "Invalid stock merchant catalog")
         elif action == native_stock_quest_journal.PROJECT and catalog_body is not None:
-            if (self.local_bridge is None or len(arguments) != 3 or arguments[2] != "body"
+            if (self.local_bridge is None or len(arguments) not in (3, 6) or arguments[2] != "body"
                     or not native_stock_quest_journal.valid_body(catalog_body)):
                 raise ValueError("Invalid native quest journal body")
         elif action == native_board_contract.MENU_OPEN and catalog_body is not None:
