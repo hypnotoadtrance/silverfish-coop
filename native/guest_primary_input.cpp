@@ -3130,7 +3130,7 @@ namespace silverfish::native_guest_primary_input
             auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
             const auto actor = native_guest_item::shared_contact_identity(target);
             const bool marked = (env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") ||
-                env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF")) &&
+                env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF") || env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF")) &&
                 actor.starts_with("npc:") && silverfish::campaign_npc::is_spawned_stock_npc(target);
             const bool prop = env("SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF") &&
                 silverfish::native_stock_prop_motion::projectile_body(world, target, false);

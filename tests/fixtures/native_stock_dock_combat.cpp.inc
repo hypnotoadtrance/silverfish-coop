@@ -1486,6 +1486,74 @@ namespace
             matched->GetActorEnableCollision(), *sizzle);
     }
 
+    U::FWeakObjectPtr dock_machine;
+
+    std::string dock_machine_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save, bool host,
+        std::string_view verb, std::string_view argument)
+    {
+        namespace npcs = silverfish::campaign_npc;
+        auto* actor = U::Cast<U::AActor>(dock_machine.Get());
+        if (host && verb == "machine-clear")
+        {
+            if (stock_actor(actor, world, 3)) actor->K2_DestroyActor();
+            dock_machine.Reset();
+            return "stock-dock-machine-cleared";
+        }
+        if (host && verb == "machine-stage")
+        {
+            const auto* path = argument == "drone" ? STR("/Game/Classes/NPCs/NPC_Drones/NPC_Drone.NPC_Drone_C")
+                : argument == "turret" ? STR("/Game/Classes/NPCs/Turret_MechGun_01_BP.Turret_MechGun_01_BP_C") : nullptr;
+            if (!path) return "dock_machine_fixture_unknown_class";
+            if (!stock_actor(actor, world, 3))
+            {
+                auto* type = load_simmi_script_class(path);
+                actor = stock_weather_spawn(world, pawn, type, U::FVector{2130., -5091., argument == "drone" ? 1225. : 1135.},
+                    1, [](U::AActor* staged) {
+                        staged->SetFlags(U::RF_Transient);
+                        auto* relevant = field<U::FBoolProperty>(staged, STR("bAlwaysRelevant"));
+                        if (!relevant) return false;
+                        relevant->SetPropertyValueInContainer(staged, true);
+                        return true;
+                    });
+                if (!stock_actor(actor, world, 3) || !npcs::is_spawned_stock_npc(actor))
+                    return "dock_machine_fixture_spawn_failed";
+                dock_machine = actor;
+                actor->SetActorTickEnabled(false);
+                silverfish::weather_reflection::invoke_empty(actor, STR("/Script/Engine.Actor:ForceNetUpdate"));
+            }
+            if (actor->GetClassPrivate()->GetPathName() != path) return "dock_machine_fixture_wrong_class";
+            const auto key = npcs::resident_npc_key(world, actor);
+            if (key.empty()) return "dock_machine_fixture_waiting_identity";
+            auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+            if (!health || !bool_field(actor, STR("Alive"), true)) return "dock_machine_fixture_not_alive";
+            return std::format("stock-dock-machine-staged\t{}\t{:.6f}", key, health->GetPropertyValueInContainer(actor));
+        }
+        if (host && verb == "machine-health" && stock_actor(actor, world, 3))
+        {
+            auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
+            if (!health) return "dock_machine_fixture_health_unavailable";
+            return std::format("stock-dock-machine-health\t{:.6f}\t{}", health->GetPropertyValueInContainer(actor),
+                bool_field(actor, STR("Alive"), true));
+        }
+        if (!host && verb == "machine-fire")
+        {
+            const auto split = argument.find('|');
+            if (split == argument.npos) return "dock_machine_fixture_bad_argument";
+            auto* target = npcs::resolve_resident_npc(world, argument.substr(0, split));
+            if (!stock_actor(target, world, 1)) return "dock_machine_fixture_waiting_replica";
+            const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save,
+                argument.substr(split + 1), target, true);
+            if (!shot.accepted)
+            {
+                if (shot.message != "native_resident_shot_fixture_debit_unverified") return std::string{shot.message};
+                return std::format("{}\t{}\t{}", shot.message, shot.before, shot.after);
+            }
+            return std::format("stock-dock-machine-fired\t{}\t{}\t{}\t{}", shot.sequence, shot.before, shot.after,
+                RC::to_utf8_string(target->GetPathName()));
+        }
+        return "dock_machine_fixture_action_unavailable";
+    }
+
     std::string stock_dock_combat_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1510,6 +1578,8 @@ namespace
             object_field(pawn, STR("Controller")) != controller || ObjectArray(controller, STR("MenuStack")).size() != 0)
             return "dock_fixture_wrong_seat";
         if (acid_rejoin) return stock_acid_rejoin_fixture(world, pawn, host, verb, argument);
+        if (request.action == 194 && verb.starts_with("machine-"))
+            return dock_machine_fixture(world, pawn, save, host, verb, argument);
         if (request.action == 194 && (verb == "wallet-debt-read" || verb == "wallet-debt-edit"))
         {
             namespace wallet = silverfish::resident_wallet;
