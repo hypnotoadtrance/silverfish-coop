@@ -11,6 +11,7 @@ import uuid
 from . import party
 from .content_paths import item_class_name
 from .native_gold import valid_guid
+from .native_map_preflight import valid_campaign_package
 
 
 OPEN = "native-npc-barter-open"
@@ -31,13 +32,12 @@ REQUOTE_REFUSALS = frozenset({
 MAX_ITEMS = 128
 MAX_CASH = 2**31 - 1
 REPUTATION_FLAG = re.compile(r"Rep_[A-Za-z0-9_ -]{1,120}")
-MAP = re.compile(r"/Game/Classes/Maps(?:/[A-Za-z0-9_-]+)+")
 PAWN_SUFFIX = re.compile(r"[0-9]+")
 STOCK_DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
 def pawn_in_map(pawn: str, area: str) -> bool:
-    if not isinstance(area, str) or not isinstance(pawn, str) or not MAP.fullmatch(area):
+    if not valid_campaign_package(area) or not isinstance(pawn, str):
         return False
     level = area.rsplit("/", 1)[1]
     prefix = f"Player_FP_C {area}.{level}:PersistentLevel.Player_FP_C_"

@@ -66,6 +66,19 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(barter.BarterReplyError):
             barter.parse_reply(raw.replace("(StockItem=Wire)", "(bad\rrow)"), fields)
 
+    def test_catalog_in_mounted_map_allows_a_streamed_trader_and_rejects_a_stale_pawn(self):
+        area = "/ShelterPack/Maps/ServiceRoom"
+        pawn = f"Player_FP_C {area}.ServiceRoom:PersistentLevel.Player_FP_C_42"
+        owner = "/ShelterPack/Maps/MarketWing.MarketWing:PersistentLevel.NPC_Trader_C_1"
+        raw, fields = catalog_reply()
+        raw = raw.replace(OWNER, owner).replace(PAWN, pawn).replace(OBSERVATORY, area)
+        fields = (*fields[:2], area, pawn, CHARACTER, owner)
+        proof = barter.parse_reply(raw, fields)
+        self.assertEqual((proof["map"], proof["pawn"], proof["owner"]), (area, pawn, owner))
+        stale = pawn.replace(".ServiceRoom:", ".OtherRoom:")
+        with self.assertRaises(barter.BarterReplyError):
+            barter.parse_reply(raw.replace(pawn, stale), (*fields[:3], stale, *fields[4:]))
+
     def test_exchange_requires_exact_minted_identity_and_remaining_stack(self):
         raw, fields = exchange_reply()
         result = barter.parse_reply(raw, fields)

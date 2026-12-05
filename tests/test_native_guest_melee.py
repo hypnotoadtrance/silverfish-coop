@@ -281,6 +281,18 @@ class NativeGuestMeleeTests(unittest.IsolatedAsyncioTestCase):
                           for sequence, edge, stroke, ms in valid_rows])
         self.assertEqual(bridge.native_melee_input_requests(), [])
 
+    def test_mounted_map_edges_keep_the_exact_pawn_and_visit_map(self):
+        area = "/ShelterPack/Maps/ServiceRoom"
+        pawn = f"Player_FP_C {area}.ServiceRoom:PersistentLevel.Player_FP_C_42"
+        fields = [melee.INPUT_RECORD, "12", area, pawn, GUID, "old-pipe", "press", "12", "0"]
+        self.assertEqual(melee.input_record("\t".join(fields).encode()),
+                         (12, area, pawn, GUID, "old-pipe", "press", 12, 0))
+        fields[3] = pawn.replace(".ServiceRoom:", ".OtherRoom:")
+        self.assertIsNone(melee.input_record("\t".join(fields).encode()))
+        for invalid in ("/ShelterPack//ServiceRoom", "/Game/Classes/Maps/MainMenu_P"):
+            fields[2:4] = [invalid, pawn.replace(area, invalid).replace(".ServiceRoom:", f".{invalid.rsplit('/', 1)[-1]}:")]
+            self.assertIsNone(melee.input_record("\t".join(fields).encode()))
+
     async def test_only_adjacent_short_edges_in_the_same_drain_become_a_stock_tap(self):
         scope = CROSSROADS, "local pawn", GUID, "old-pipe"
         batches = [

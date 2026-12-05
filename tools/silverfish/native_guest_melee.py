@@ -10,6 +10,7 @@ from . import native_authored_pickup, native_inventory, party
 from .enemy_loot_profiles import BY_ACTOR, BY_MAP
 from .local_bridge import REPLY_RECOVERED, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
+from .native_map_preflight import valid_campaign_package as ordinary_map
 from .travel import CROSSROADS, DEAD_BRIDGE
 
 
@@ -54,10 +55,6 @@ DIRTY = "mutation_unverified_guest_melee_"
 def registered_target(area: str, target: str) -> bool:
     profile = BY_ACTOR.get(target) if isinstance(target, str) else None
     return profile is not None and profile.map == area
-
-
-def ordinary_map(area) -> bool:
-    return isinstance(area, str) and re.fullmatch(r"/Game/Classes/Maps/(?:[\w-]+/)*[\w-]+", area, re.ASCII) is not None
 
 
 def ordinary_target(area, target) -> bool:

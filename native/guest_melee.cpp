@@ -2794,8 +2794,8 @@ bool silverfish::native_guest_melee::build_stock_contact_hit(U::UObject* target,
 
 bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)
 {
-    return live(world) && world->GetClassPrivate() == find<U::UClass>(STR("/Script/Engine.World")) &&
-        world->GetPathName().starts_with(STR("/Game/Classes/Maps/"));
+    const auto package = silverfish::session_observation::world_package(world);
+    return !package.empty() && package != "/Game/Classes/Maps/MainMenu_P";
 }
 
 std::string silverfish::native_guest_melee::player_contact_identity(U::UObject* pawn)
