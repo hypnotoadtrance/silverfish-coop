@@ -49,13 +49,18 @@ class ResidentTapeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_local_presses_project_only_the_exact_converted_guest_row(self):
         name = pawn(PUMP.map)
+        host_pawn = name.removesuffix("_1") + "_2"
         scope = SESSION, EPOCH, SAVE, PUMP.map, name
+        offer = dict(map=PUMP.map, pawn=host_pawn, operation=PUMP.verb("preflight"),
+                     station=PUMP.station, blank_guid=BLANK)
         gameplay = AsyncMock(side_effect=[
-            {PUMP.key: dict(map=PUMP.map, pawn=name, operation=PUMP.verb("preflight"), blank_guid=BLANK)},
+            {PUMP.key: {**offer, "owner": "f" * 32}},
+            {PUMP.key: {**offer, "owner": OWNER}},
             {"effect": PUMP.effect + "_exchanged", "owner": OWNER, "blank_guid": BLANK, "filled_guid": FILLED},
         ])
         events = Mock(side_effect=[[(scope, 1, "eather_pump")], [(scope, 2, "eather_pump")],
-                                   [((SESSION, "f" * 32, SAVE, PUMP.map, name), 3, "eather_pump")]])
+                                   [(scope, 3, "eather_pump")],
+                                   [((SESSION, "f" * 32, SAVE, PUMP.map, name), 4, "eather_pump")]])
         command = AsyncMock()
         client = SimpleNamespace(last_game={"save_scope": SAVE}, invite={"character_id": OWNER}, control=Mock(),
                                  stock_interaction_scope=lambda: (SESSION, EPOCH, PUMP.map, name),
@@ -63,10 +68,26 @@ class ResidentTapeTests(unittest.IsolatedAsyncioTestCase):
                                                         resident_tape_inputs=events, command=command), gameplay_action=gameplay)
         worker = tape.GuestTape(client)
         await worker.poll(True)
-        self.assertEqual([call.args[0] for call in command.await_args_list], [tape.NOTICE])
+        self.assertIsNone(worker.offer)
+        self.assertEqual(command.await_args.args[-1], "unavailable")
+        await worker.poll(True)
+        self.assertEqual(worker.offer.guid, BLANK)
+        self.assertEqual(command.await_args.args[-1], "confirm_download")
         await worker.poll(True)
         await worker.poll(True)
-        self.assertEqual(gameplay.await_count, 2)
-        self.assertEqual(command.await_args_list[1].args,
+        self.assertEqual(gameplay.await_count, 3)
+        self.assertEqual(command.await_args_list[2].args,
                          (tape.PROJECT, PUMP.map, EPOCH, f"{SESSION}@{SAVE}@{name}", "eather_pump", BLANK, FILLED))
         self.assertIsNone(worker.projection)
+
+    async def test_native_offer_carries_the_admitted_character_identity(self):
+        actor = pawn(DRILL.map)
+        host = SimpleNamespace(last_game={"map": DRILL.map, "save_scope": SAVE}, zone_epoch=EPOCH,
+                               native_recipients=lambda: {OWNER: {"connected": True, "pawn": actor}})
+        native = {"map": DRILL.map, "pawn": actor, "station": DRILL.station, "blank_guid": BLANK}
+        bridge = SimpleNamespace(command=AsyncMock(return_value=native))
+        result = await tape.stock(host, bridge, actor, "drill_test_results", "preflight", "-")
+        self.assertEqual(result, {**native, "owner": OWNER})
+        bridge.command.assert_awaited_once_with(tape.AUTHORITY, SAVE, DRILL.map, OWNER, actor,
+                                                "drill_test_results", "preflight", "-", "-",
+                                                timeout=3, update_status=False)

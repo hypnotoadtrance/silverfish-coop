@@ -70,7 +70,7 @@ async def stock(host, bridge, pawn, kind, operation, blank, filled="-"):
     if ((host.zone_epoch, host.last_game.get("map"), host.last_game.get("save_scope"), member.get("pawn"))
             != (epoch, area, scope, pawn) or not member.get("connected")):
         raise RuntimeError("native_mosby_tape_resident_scope")
-    return proof
+    return {**proof, "owner": owner}
 
 
 @dataclass
@@ -155,7 +155,9 @@ class GuestTape:
         action = profile.verb("preflight") if profile else native_mindcore.PREFLIGHT
         result = await client.gameplay_action(action, operation, None)
         proof = result.get(profile.key if profile else native_mindcore.PROOF, {})
-        if (proof.get("map"), proof.get("pawn"), proof.get("operation")) != (area, pawn, action):
+        if ((proof.get("map"), proof.get("operation"), proof.get("owner"))
+                != (area, action, client.invite["character_id"])
+                or (profile and proof.get("station") != profile.station)):
             raise RuntimeError("The stock tape offer did not verify the acting character")
         guid = proof.get("blank_guid" if profile else "guid")
         if not valid_guid(guid):
