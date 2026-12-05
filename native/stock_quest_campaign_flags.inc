@@ -1,5 +1,12 @@
     constexpr std::string_view dialogue_marker = "SFCoop_DialogueFlag_";
 
+    std::string stock_advantage_name(std::wstring_view label)
+    {
+        if (!label.starts_with(STR("Adv_"))) return {};
+        auto name = RC::to_utf8_string(label);
+        return journal::valid_dialogue_flag(name) ? std::move(name) : std::string{};
+    }
+
     std::optional<journal::DialogueFlag> parse_dialogue_flag(std::string_view text, char separator, bool projection)
     {
         const auto split = text.find(separator);
@@ -51,18 +58,38 @@
             return entry ? std::optional{value->GetPropertyValue(entry)} : std::nullopt;
         }
 
-        bool matches(std::span<const journal::DialogueFlag> rows) const
+        bool matches(std::span<const journal::DialogueFlag> rows, bool complete = false) const
         {
-            return std::ranges::all_of(rows, [&](const auto& row) {
+            if (!std::ranges::all_of(rows, [&](const auto& row) {
                 const U::FName name{RC::to_wstring(row.name).c_str(), U::FNAME_Find};
                 return read(name) == row.points;
+            })) return false;
+            return !complete || each_advantage([&](const U::FName&, std::string name, int points) {
+                const auto row = std::ranges::find(rows, name, &journal::DialogueFlag::name);
+                return row != rows.end() && row->points == points;
             });
         }
 
-        std::optional<std::vector<journal::DialogueFlag>> known() const
+        template <typename Visitor>
+        bool each_advantage(Visitor visit) const
+        {
+            for (int index = 0; index < live->GetMaxIndex(); ++index)
+            {
+                if (!live->IsValidIndex(index)) continue;
+                const auto* entry = live->GetData(index, flags.layout);
+                if (!entry) return false;
+                const auto key = flags.key->GetPropertyValue(entry);
+                auto name = stock_advantage_name(key.ToString());
+                if (!name.empty() && !visit(key, std::move(name), value->GetPropertyValueInContainer(entry))) return false;
+            }
+            return true;
+        }
+
+        std::optional<std::vector<journal::DialogueFlag>> known(bool include_advantages = false) const
         {
             std::vector<journal::DialogueFlag> result;
             constexpr auto marker = STR("SFCoop_DialogueFlag_");
+            std::size_t marked{};
             for (int index = 0; index < live->GetMaxIndex(); ++index)
             {
                 if (!live->IsValidIndex(index)) continue;
@@ -70,9 +97,23 @@
                 if (!entry) return {};
                 const auto label = flags.key->GetPropertyValue(entry).ToString();
                 const std::wstring_view text{label};
+                if (include_advantages)
+                {
+                    auto advantage = stock_advantage_name(text);
+                    if (!advantage.empty())
+                    {
+                        if (result.size() == journal::campaign_flag_limit) return {};
+                        result.push_back({std::move(advantage), value->GetPropertyValueInContainer(entry)});
+                        continue;
+                    }
+                }
                 if (!text.starts_with(marker) || value->GetPropertyValueInContainer(entry) != 1) continue;
-                auto name = RC::to_utf8_string(text.substr(dialogue_marker.size()));
-                if (!journal::valid_dialogue_flag(name) || result.size() == journal::dialogue_flag_limit) return {};
+                const auto suffix = text.substr(dialogue_marker.size());
+                // The stock prefix now identifies all faction advantages, including existing saves.
+                if (!stock_advantage_name(suffix).empty()) continue;
+                auto name = RC::to_utf8_string(suffix);
+                if (!journal::valid_dialogue_flag(name) || ++marked > journal::dialogue_flag_limit ||
+                    result.size() == journal::campaign_flag_limit) return {};
                 const auto points = read(U::FName{RC::to_wstring(name).c_str(), U::FNAME_Find});
                 result.push_back({std::move(name), points});
             }
@@ -124,11 +165,20 @@
                 const bool changes = update == FlagUpdate::replace || update == FlagUpdate::add ||
                     (update == FlagUpdate::settle && previous.value_or(0) < next);
                 if (changes && (!std::in_range<int>(next) || !write(name, static_cast<int>(next)))) return failed;
+                if (!stock_advantage_name(name.ToString()).empty()) continue;
                 const auto label = RC::to_wstring(std::string{dialogue_marker} + row.name);
                 const U::FName marker{label.c_str(), U::FNAME_Add};
                 if (read(marker) != 1 && ++keys > journal::dialogue_flag_limit) return failed;
                 if (marker.IsNone() || !write(marker, 1)) return failed;
             }
+            if (update == FlagUpdate::project && !each_advantage([&](const U::FName& key, std::string, int) {
+                if (std::ranges::find(seen, key) == seen.end())
+                {
+                    const int index = incoming->FindPairIndex(&key, flags.layout, flags.hash(), flags.equal());
+                    if (index != U::INDEX_NONE) incoming->RemoveAt(index, flags.layout);
+                }
+                return true;
+            })) return failed;
             return staged;
         }
 

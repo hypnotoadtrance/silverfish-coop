@@ -782,9 +782,9 @@ namespace
         if (guest_save(world, visit, map) != save) return {"native_quest_journal_scope_unavailable"};
         DialogueFlagMap projected_flags;
         PropertyValue replacement_flags{nullptr, {nullptr}};
-        if (!next.flags.empty())
+        if (!projected_flags.bind(save)) return {"native_quest_journal_scope_unavailable"};
+        if (!next.flags.empty() || !projected_flags.matches(next.flags, true))
         {
-            if (!projected_flags.bind(save)) return {"native_quest_journal_scope_unavailable"};
             replacement_flags = projected_flags.stage(next.flags, FlagUpdate::project);
             if (!replacement_flags) return {"native_quest_journal_flag_readback_mismatch"};
         }
@@ -1106,10 +1106,10 @@ std::string journal::canonical_rows(const census::Snapshot& host)
         QuestMap quests;
         if (!quests.bind(save)) return {};
         DialogueFlagMap flags;
-        auto shared = flags.bind(save) ? flags.known() : std::nullopt;
+        auto shared = flags.bind(save) ? flags.known(true) : std::nullopt;
         auto* table = stock_table(quests);
         const auto rows = table && shared ? collect(save, quests, table, flags, *shared) : std::nullopt;
-        if (!rows) return {};
+        if (!rows || shared->size() > journal::campaign_flag_limit) return {};
         NarrativeJournal pages;
         const auto notes = pages.bind(save) ? pages.capture().value_or(std::vector<std::string>{std::string{unavailable_notes}})
                                           : std::vector<std::string>{std::string{unavailable_notes}};
@@ -1150,7 +1150,7 @@ std::string journal::guest_rows(U::UWorld* world)
                 (tracker.IsNone() ? std::string{} : RC::to_utf8_string(tracker.ToString())) != expected.tracker) return {};
         }
         DialogueFlagMap flags;
-        if (!last.flags.empty() && (!flags.bind(save) || !flags.matches(last.flags))) return {};
+        if (!flags.bind(save) || !flags.matches(last.flags, true)) return {};
         NarrativeJournal pages;
         if ((last.notes.size() != 1 || last.notes.front() != unavailable_notes) &&
             (!pages.bind(save) || pages.capture() != std::optional{last.notes})) return {};
