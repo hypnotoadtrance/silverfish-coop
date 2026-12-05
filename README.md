@@ -52,11 +52,20 @@ Captured in-game from [build rc-9ce343b](https://github.com/hypnotoadtrance/silv
 | --- | --- |
 | ![New Game form for choosing campaign settings](docs/screenshots/host-campaign.png) | ![Host networking menu offering Direct IP and Steam Networking](docs/screenshots/host-network.png) |
 
+### Party HUD and Multiplayer Options
+
+Captured in an isolated Direct IP session on [build rc-fdbfb02](https://github.com/hypnotoadtrance/silverfish-coop/commit/fdbfb021a7d3363d1e413452e178b132f85056a0). [Party HUD controls](docs/PLAYING-COOP.md#party-hud)
+
+| Party roster and teammate marker | Multiplayer Options in the pause menu |
+| --- | --- |
+| ![Teammate name, portrait, and health at the top left, with a marker above the teammate outdoors](docs/screenshots/party-hud-world-marker.png) | ![The stock pause menu beside an amber panel with party HUD controls](docs/screenshots/party-hud-options.png) |
+
 ## What the mod covers
 
 | Area | Current scope |
 | --- | --- |
 | Sessions | In-game Steam and Direct IP hosting, optional passwords, encrypted transport, and hot join. Direct IP recovery preserves the character after a short interruption. One host and up to four guests have connected in loopback tests. Most gameplay checks use two players. |
+| Party HUD | A local roster shows connected teammates' names, portraits, and health. Yellow world markers appear beyond five metres. **Escape → Multiplayer Options** adjusts the size and individual elements. |
 | Saves and characters | Co-op campaigns store the host’s world and each player’s character, inventory, and stash. New players can use the stock character creator and rejoin the same campaign with an existing character. Singleplayer has its own save scope. |
 | Shared world | Players roll supported container loot locally. The host settles shared pickups and drops and keeps door state, party money, campaign flags, and travel in sync. Covered zone exits enforce the host-only and party-distance rules. Verified traps and hazards use host-side damage and each player's health is reported separately. |
 | Campaign gameplay | Supported paths cover downing, revives, party wipes, stock backpack and stash actions, merchant transactions, and selected NPC conversations and quest objectives. Observatory and Scientist counters, Sewer Thing barter, and qualified ordinary NPC barter use host-owned stock. Exact coverage varies by map and interaction. |

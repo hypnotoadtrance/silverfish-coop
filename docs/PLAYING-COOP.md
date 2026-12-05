@@ -176,7 +176,7 @@ Use the guest's `stop` action to close that guest instance. Use the host's `chec
 
 ## Party HUD
 
-The party HUD shows the other connected characters in the top-left corner. Each row shows the character name, a face preview, and current health. A yellow triangle and name appear over visible teammates more than five metres away.
+The party HUD shows the other connected characters in the top-left corner. Each row shows the character name, a face preview, and current health. A yellow triangle and name appear over visible teammates more than five metres away. The name has a dark shadow to stay readable over bright scenery.
 
 Open **Multiplayer Options** from the Pause menu to change the HUD size or toggle the HUD, party list, portraits, names, health bars, and world markers. These settings apply to your own screen for the current game run.
 
