@@ -5,11 +5,11 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 import re
 
-from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError, valid_steam_account
+from .campaign import CampaignError, CampaignRevisionChanged, StoreBusyError
 from .control import NAME
 from .direct_ip import _password_bytes
 from .title_form_model import Choice, Field, Page, Selection
-from .title_host_campaigns import CampaignEntry
+from .title_host_campaigns import CampaignEntry, character_profile_images
 
 
 _PAGE_SIZE = 4
@@ -199,13 +199,7 @@ class HostForms:
 
     async def _character_list(self, note=""):
         self._character_page, visible, navigation = self._window(self._characters, self._character_page)
-        avatars = {}
-        accounts = {character.account for character in visible if valid_steam_account(character.account)}
-        if accounts and self._profile_avatars is not None:
-            try:
-                avatars = await self._profile_avatars(accounts)
-            except (OSError, RuntimeError, ValueError):
-                pass
+        avatars = await character_profile_images(self._profile_avatars, (character.account for character in visible))
         choices = [Choice("character-" + character.id, f"{_clip(character.name, 56)} · {_clip(character.creator, 56)}",
                           avatars.get(character.account, ""))
                    for character in visible]

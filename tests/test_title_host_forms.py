@@ -1,6 +1,8 @@
+import asyncio
 from dataclasses import replace
 import threading
 import unittest
+from unittest.mock import patch
 
 from tools.silverfish.title_handoff import HostDefaults
 from tools.silverfish.title_host_campaigns import CampaignEntry
@@ -63,6 +65,32 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         await self.forms.handle(action(confirmation, "confirm-"), {})
         self.assertEqual(self.operations.count(("delete-save", None)), 1)
         self.assertFalse(self.forms.contains(ENTRY.name))
+
+    async def test_manage_characters_preserves_names_when_profile_image_stalls(self):
+        account = "76561198000000002"
+        self.character = (*CHARACTER[:3], account)
+        image_cancelled = asyncio.Event()
+
+        async def stalled_image(accounts):
+            self.assertEqual(accounts, {account})
+            try:
+                await asyncio.Event().wait()
+            finally:
+                image_cancelled.set()
+
+        forms = HostForms(HostDefaults("StartingSave", "0.0.0.0", 7777), self.scan, self.manage,
+                          steam_available=True, profile_avatars=stalled_image)
+        await forms.open()
+        saves = await forms.handle("manage", {})
+        await forms.handle(action(saves, "save-"), {})
+        with patch("tools.silverfish.title_host_campaigns._PROFILE_IMAGE_TIMEOUT", .01, create=True):
+            roster = await asyncio.wait_for(forms.handle("characters", {}), .25)
+        self.assertTrue(image_cancelled.is_set())
+        self.assertEqual(roster.name, "host-characters")
+        character = next(choice for choice in roster.choices if choice.key.startswith("character-"))
+        self.assertEqual((character.label, character.avatar), ("Scout · Steam Friend", ""))
+        selected = await forms.handle(character.key, {})
+        self.assertEqual(selected.note, "Created by Steam Friend")
 
     async def test_steam_new_game_keeps_secrets_out_of_pages_and_resume_revalidates(self):
         await self.forms.open()

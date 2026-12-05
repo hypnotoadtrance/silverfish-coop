@@ -334,8 +334,21 @@ class TitleJoinSettings:
         if len(draft.characters) >= MAX_CHARACTERS:
             raise _DraftError("create_refused")
         self._native_pending = True
+        deadline = asyncio.get_running_loop().time() + self._timeout
+        name = name.strip()
         try:
-            roster, creator, image = await self._fetch(draft, name.strip(), attempt, appearance, profile)
+            for replay in (False, True):
+                try:
+                    roster, creator, image = await self._fetch(draft, name, attempt, appearance, profile,
+                                                                deadline=deadline)
+                except link.LinkError:
+                    if replay:
+                        raise
+                    if self._closed or generation != self._generation or self._imports.get(import_id) is not draft:
+                        raise _DraftError("title_join_stale_generation") from None
+                    # The host may already have saved the character. Reuse the same creation operation.
+                else:
+                    break
         except _DraftError:
             raise
         except (OSError, RuntimeError, ValueError):
@@ -404,6 +417,8 @@ class TitleJoinSettings:
             except ValueError:
                 raise _DraftError("invalid_invite") from None
             draft.verify()
+            if isinstance(draft, _Direct) and name is not None and reply == {"error": "timed_out"}:
+                raise link.ActionTimeout("Character creation reply timed out")
             if type(reply) is not dict or type(reply.get("ok")) is not bool:
                 raise _DraftError("catalog_invalid")
             if not reply["ok"]:

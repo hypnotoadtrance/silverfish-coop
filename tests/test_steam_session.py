@@ -744,6 +744,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         created = set()
         all_creating = asyncio.Event()
         arrivals = set()
+        lost_reply = []
+        replayed = []
 
         def admit(request):
             if request.get("catalog") and request["guest_id"] in created:
@@ -756,7 +758,17 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 if len(arrivals) == 2:
                     all_creating.set()
                 await asyncio.wait_for(all_creating.wait(), 5)
+                before = store.status()["revision"]
                 reply = await authority.guest_request(guest_id, request)
+                after = store.status()["revision"]
+                if reply["ok"] and request["name"] == "Émile":
+                    operation = guest_id, request["operation_id"], reply["character"]["character_id"]
+                    if not lost_reply:
+                        self.assertEqual(after, before + 1)
+                        lost_reply.append(operation)
+                        raise TimeoutError("The first creation reply was interrupted after saving the character.")
+                    self.assertEqual(after, before)
+                    replayed.append(operation)
                 if reply["ok"]:
                     created.add(guest_id)
                 return reply
@@ -802,8 +814,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     join_and_create(GUEST, "Mara"), join_and_create(GUEST + 1, "Émile"),
                 )
         self.assertNotEqual(first[1], second[1])
+        self.assertEqual(lost_reply, [(second[0], attempt, second[1])])
+        self.assertEqual(replayed, lost_reply)
         self.assertEqual(created, {first[0], second[0]})
         persisted = CampaignStore.read_existing(campaign)
+        self.assertEqual(set(persisted["characters"]), {first[1], second[1]})
         for account, name, (guest_id, character) in ((GUEST, "Mara", first), (GUEST + 1, "Émile", second)):
             self.assertEqual(persisted["guests"][guest_id]["steam_account"], str(account))
             self.assertEqual(persisted["characters"][character]["name"], name)

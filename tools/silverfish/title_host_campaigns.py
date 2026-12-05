@@ -13,7 +13,10 @@ import stat
 import uuid
 
 from . import native_host_save, runtime
-from .campaign import CampaignError, CampaignFormatError, CampaignRevisionChanged, CampaignStore, DELETED, StoreBusyError
+from .campaign import (
+    CampaignError, CampaignFormatError, CampaignRevisionChanged, CampaignStore, DELETED, StoreBusyError,
+    valid_steam_account,
+)
 from .control import NAME
 from .steam_cloud import deleted_campaign, record_deletion
 from .title_handoff import TOKEN, _unlink
@@ -26,6 +29,7 @@ MAX_CHARACTERS = 256
 _OPERATIONS = {"characters", "delete-save", "delete-character"}
 MAX_CAMPAIGNS = 64
 _SCAN_LIMIT = 256
+_PROFILE_IMAGE_TIMEOUT = .75
 _LOG = logging.getLogger(__name__)
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])", re.IGNORECASE)
 _MAP_NAMES = {
@@ -58,6 +62,19 @@ class _CharacterRequest:
     generation: str
     request_id: str
     entry: CampaignEntry
+
+
+async def character_profile_images(lookup, accounts) -> dict[str, str]:
+    """Fetch optional images without blocking access to the saved character list."""
+    if lookup is not None:
+        accounts = {account for account in accounts if valid_steam_account(account)}
+        if accounts:
+            try:
+                async with asyncio.timeout(_PROFILE_IMAGE_TIMEOUT):
+                    return await lookup(accounts)
+            except (OSError, RuntimeError, ValueError):
+                pass
+    return {}
 
 
 def _map_label(area: str) -> str:
@@ -320,8 +337,8 @@ class TitleHostCampaigns:
             rows = (await asyncio.to_thread(self._manage, entry, action, character))[:MAX_CHARACTERS]
             data = str(len(rows)) + "".join(f"\n{key}\t{name}\t{creator}\t{account}"
                                             for key, name, creator, account in rows)
-            if self._profile_avatars is not None and rows and (request is None or request is self._characters):
-                images = await self._profile_avatars({row[3] for row in rows})
+            if request is None or request is self._characters:
+                images = await character_profile_images(self._profile_avatars, (row[3] for row in rows))
                 data += "".join(f"\n{account}\t{image}" for account, image in images.items())
             return "ok", data
         except StoreBusyError:
