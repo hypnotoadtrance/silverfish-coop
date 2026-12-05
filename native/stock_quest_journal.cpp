@@ -233,12 +233,12 @@ namespace
             return true;
         }
 
-        void write_display(void* destination, const void* source, int current, int objective_step,
+        void write_definition(void* destination, const void* source, int current, int objective_step,
             const U::FName& tracker) const
         {
-            for (auto* property : display)
-                property->CopyCompleteValue(property->ContainerPtrToValuePtr<void>(destination),
-                    property->ContainerPtrToValuePtr<void>(source));
+            // A resolved table row includes authored effects and follow-up quests.
+            // A fallback row already contains only the fields received from the host.
+            row->CopyCompleteValue(destination, source);
             track->SetPropertyValueInContainer(destination, tracker);
             step->SetPropertyValueInContainer(destination, current);
             final->SetPropertyValueInContainer(destination, objective_step);
@@ -732,9 +732,9 @@ namespace
                 if (RC::to_utf8_string(tracker.ToString()) != entry.row.tracker)
                     return {"native_quest_journal_invalid_payload"};
             }
-            auto* display = quests.entries.add(replacement, entry.key, quests.row);
-            if (!display) return {"native_quest_journal_staging_unavailable"};
-            quests.write_display(display, entry.definition, entry.row.step, entry.row.final, tracker);
+            auto* projected = quests.entries.add(replacement, entry.key, quests.row);
+            if (!projected) return {"native_quest_journal_staging_unavailable"};
+            quests.write_definition(projected, entry.definition, entry.row.step, entry.row.final, tracker);
             expected.push_back(entry.row);
         }
         const bool preserve_notes = notes.size() == 1 && notes.front() == unavailable_notes;
