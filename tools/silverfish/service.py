@@ -8325,8 +8325,7 @@ class Client:
         outcome, report = prepared
         local_roll = native_crate_outcome.observed_roll(crate, area, self.invite["character_id"], operation, outcome)
         if resident and (metadata := self.resident_world_loot_metadata(scope)):
-            generation = f"{scope[0]}:{self.stack_drop_projection.admission}"
-            self.world_loot.note_local_crate_open(generation, metadata, local_roll)
+            self.world_loot.note_local_crate_open(scope[0], metadata, local_roll)
         settlement = asyncio.get_running_loop().create_future()
         self.provisional_crate_rolls[crate] = scope, local_roll, settlement
         timing = {"worker_projection_wake_us": time.monotonic_ns() // 1000} if self.trace_crate_timing else {}
@@ -9956,7 +9955,9 @@ class Client:
             motion_packets, area, zone, active=active and version >= 1, now=time.monotonic(),
         )
         try:
-            generation = f"{session}:{self.stack_drop_projection.admission}"
+            # The authenticated host visit survives a transport reconnect. Its
+            # stock actor bindings must survive that same interval.
+            generation = session if resident else f"{session}:{self.stack_drop_projection.admission}"
             if resident:
                 stock = {crate: roll for crate, roll in rolls.items()
                          if native_crate_outcome.supported(crate, area, resident=True)
@@ -10591,8 +10592,7 @@ class Client:
                 raise RuntimeError(f"Client game exited with code {self.bridge.process.returncode}")
             state = self.bridge.snapshot()
             if state is not None:
-                generation = f"{self.host_session}:{self.stack_drop_projection.admission}"
-                self.last_game = self.world_loot.with_resident_readbacks(state, generation, self.zone_epoch)
+                self.last_game = self.world_loot.with_resident_readbacks(state, self.host_session, self.zone_epoch)
             await self.service_requests()
             if self.stopping or self.check_host_end() or self.check_host_unreachable():
                 break
