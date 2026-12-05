@@ -38,7 +38,7 @@ Development builds can break compatibility with older co-op campaigns. When a re
 
 ## Screenshots
 
-The title and multiplayer menus below were captured in-game from an isolated `rc-8076de6` build with a sample campaign and simulated Steam lobbies. [Source at capture](https://github.com/hypnotoadtrance/silverfish-coop/commit/8076de62b8156b32d77486c75f114cf658477522)
+The title and multiplayer menus below were captured in an isolated game running a capture build based on `rc-34e323d`. The campaign and Steam lobby listings are samples. [Source at capture](https://github.com/hypnotoadtrance/silverfish-coop/commit/34e323daa495f3078ebccdd689ee34c4e615c5a4)
 
 | Title menu | Multiplayer |
 | --- | --- |
