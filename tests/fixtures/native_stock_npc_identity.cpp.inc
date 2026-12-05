@@ -302,15 +302,50 @@ namespace
         };
 #ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
         const std::string_view request_text{request.pawn};
-        if (stock_flayer_fixture(world) && request_text.starts_with("natural-approach|") &&
-            request.action == 76 && role == Role::client)
+        const bool approach_request = request_text.starts_with("natural-approach|");
+        if (stock_flayer_fixture(world) && (approach_request || request_text.starts_with("natural-status|")) &&
+            request.action == (role == Role::host ? 75 : 76))
         {
             auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
-            const auto point = melee_player_point(request_text.substr(17));
-            if (!stock_actor(pawn, world, 2) || !point) return "stock_flayer_fixture_approach_unavailable";
-            if (!pawn->K2_TeleportTo({(*point)[0], (*point)[1], (*point)[2]}, pawn->K2_GetActorRotation()))
-                return "stock_flayer_fixture_approach_blocked";
-            return "stock-flayer-guest-approached";
+            if (role == Role::host)
+            {
+                const auto roster = session::observe_host_roster(world, stock_flayer_map, seat.controller.Get(), pawn, 1);
+                if (!roster.roster || roster.roster->guests.size() != 1 ||
+                    roster.roster->guests.front().state != session::RosterMemberState::ready)
+                    return "stock_flayer_fixture_waiting_detached_guest";
+                pawn = roster.roster->guests.front().pawn;
+            }
+            if (!stock_actor(pawn, world, role == Role::host ? 3 : 2))
+                return "stock_flayer_fixture_approach_unavailable";
+            if (approach_request)
+            {
+                const auto target = melee_player_point(request_text.substr(17));
+                if (!target) return "stock_flayer_fixture_approach_unavailable";
+                if (!pawn->K2_TeleportTo({(*target)[0], (*target)[1], (*target)[2]}, pawn->K2_GetActorRotation()))
+                    return "stock_flayer_fixture_approach_blocked";
+                return "stock-flayer-guest-approached";
+            }
+            const auto point = pawn->K2_GetActorLocation();
+            const auto marker = stock_identity_markers(world, stock_identity_number(request_text.substr(15)));
+            auto* owner = marker ? object_field(marker->actor, STR("Owner")) : nullptr;
+            auto row = std::format("stock-flayer-status\t{:.1f},{:.1f},{:.1f}\tmarkers={}\towner={}", point.X(), point.Y(),
+                point.Z(), marker ? marker->count : 0, live(owner) ? RC::to_utf8_string(owner->GetPathName()) : "-");
+            std::vector<U::AActor*> flayers;
+            if (auto* type = find<U::UClass>(stock_flayer_type))
+                U::UGameplayStatics::GetAllActorsOfClass(world, type, flayers);
+            for (auto* flayer : flayers)
+            {
+                if (!live(flayer)) continue;
+                const auto location = flayer->K2_GetActorLocation();
+                const auto distance = std::hypot(location.X() - point.X(), location.Y() - point.Y(), location.Z() - point.Z());
+                auto* actor_role = field<U::FByteProperty>(flayer, STR("Role"));
+                auto* remote_role = field<U::FByteProperty>(flayer, STR("RemoteRole"));
+                row += std::format("\t{}:role={}:remote={}:distance={:.0f}", RC::to_utf8_string(flayer->GetName()),
+                    actor_role ? actor_role->GetPropertyValueInContainer(flayer) : -1,
+                    remote_role ? remote_role->GetPropertyValueInContainer(flayer) : -1, distance);
+                if (row.size() > 900) break;
+            }
+            return row;
         }
         if (stock_flayer_fixture(world) && request_text.starts_with("natural-loadout|") &&
             request.action == (role == Role::host ? 75 : 76))

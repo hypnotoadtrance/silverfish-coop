@@ -5958,6 +5958,13 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
     origin_file = shared / "b-restored-flayer-origin.json"
     area = identity["map"]
     assert area == CROSSROADS
+    status_side, status_action = ("b", 75) if host_side else ("a", 76)
+
+    async def capture_status(key, phase):
+        raw = await fixture.action(status_action, f"natural-status|{key}")
+        runtime.write_json(shared / f"{status_side}-restored-flayer-{phase}.json",
+                           {**identity, "key": key, "status": raw.decode("ascii", errors="replace")})
+
     if host_side:
         baseline, original = checkpoint(engine)["revision"], fingerprint(engine.profile, engine.session_directory)
         stage = await fixture_reply(fixture, 75, "natural-flayer", retry=(b"stock_flayer_fixture_waiting_cohort",
@@ -5968,8 +5975,12 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
         raw = await fixture_reply(fixture, 75, f"natural-loadout|loadout|{uuid.uuid4().hex.upper()}",
                                   retry=(b"stock_flayer_fixture_waiting_detached_guest",))
         loadout = loadout_sample(raw)
+        moved = await fixture_reply(fixture, 75, f"natural-approach|{approach}")
+        assert moved == b"stock-flayer-guest-approached", moved
         runtime.write_json(origin_file, {**identity, "key": key, "actor": actor, "spawner": spawner,
                                         "class": npc_class, "loadout": loadout, "approach": approach})
+        await message(shared / "a-restored-flayer-approached.json", match, timeout=12)
+        await capture_status(key, "nearby")
         seen = await message(shared / "a-restored-flayer-ready.json", match, timeout=27)
         assert seen["key"] == key, seen
     else:
@@ -5985,7 +5996,12 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
         assert ready == f"stock-dock-equip-ready\t{guid}\t{rounds}".encode("ascii"), ready
         moved = await fixture_reply(fixture, 76, f'natural-approach|{origin["approach"]}')
         assert moved == b"stock-flayer-guest-approached", moved
-        _, seen_key, npc_class, actor = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
+        await capture_status(key, "approached")
+        try:
+            _, seen_key, npc_class, actor = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
+        except TimeoutError:
+            await capture_status(key, "timeout")
+            raise
         assert (seen_key, npc_class) == (key, origin["class"])
         runtime.write_json(shared / "a-restored-flayer-ready.json", {**identity, "key": key, "actor": actor})
     guid, rounds = loadout["guid"], loadout["rounds"]
