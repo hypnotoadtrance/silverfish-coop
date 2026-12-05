@@ -55,6 +55,8 @@ namespace
     };
     MeleeFixtureWitness melee_witness;
 
+    void stock_melee_fixture_sample();
+
     bool watch_stock_melee_impact()
     {
         static const auto hook = Hooks::RegisterProcessEventPostCallback(
@@ -80,7 +82,11 @@ namespace
                 if (melee_items::local_equipped_identity(pawn, object_field(pawn, STR("EquipedItem"))) != melee_fixture_guid_text)
                     ++witness.stowed_impact_fx;
             }, {false, true, STR("SilverfishPrivateMelee"), STR("Read stock melee impact on the selected prop")});
-        return hook != Hooks::ERROR_ID;
+        static const auto motion = Hooks::RegisterEngineTickPostCallback(
+            [](auto&, U::UEngine*, float, bool) {
+                if (U::IsInGameThreadRaw() && melee_witness.prop.Get()) stock_melee_fixture_sample();
+            }, {false, true, STR("SilverfishPrivateMelee"), STR("Measure prop motion on a physics frame")});
+        return hook != Hooks::ERROR_ID && motion != Hooks::ERROR_ID;
     }
 
     struct MeleeFixtureSlots
