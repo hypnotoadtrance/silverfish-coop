@@ -4,6 +4,10 @@ This page records native integration tests across development builds. Check the 
 
 ## Private package without Lua
 
+On `rc-4c09c41`, the opt-in Steam report separates resident session, avatar projection, and party HUD work in the slowest sampled game-thread frame. Window totals keep each phase's call count and elapsed time. Both older timing layouts still decode. In a rendered Direct IP pair, both seats returned the new counters with the HUD on and off, alongside the existing histogram. The scoped HUD tests, all 80 packaged worker checks, and both installation preflights passed. The broader recovery cases were outside this measurement.
+
+During the four-second idle samples, party HUD work averaged 49–55 microseconds per update with the HUD enabled and 23–24 microseconds with it disabled. Avatar projection averaged 48–53 microseconds per update. All four windows had a longest frame below 10 ms. Use a separate-PC Steam capture to measure the same work when a hitch occurs. [Steam timing capture](PLAYING-COOP.md#network-timing)
+
 On `rc-1f9c0be` gameplay code, one rendered Direct IP host and four guests repeated the same Depot movement input with the party HUD on, off, off, and on. The four teammates stayed admitted in every phase. Each seat rendered four cards and portraits during the enabled phases and none during the disabled phases. The successful run used five isolated launches and preserved the source checkpoint and stock save baselines.
 
 The host's 99th-percentile frame interval stayed in the same histogram bucket, with a 33.3 ms upper bound in both conditions. Guest bounds were 16.7 ms with the HUD enabled and 16.7–20 ms with it disabled. Two host frames exceeded 50 ms in the enabled phases. The 66.9 ms frame spent 62.6 ms inside the engine bracket and 3.7 ms inside the title and session callback. The bracket still includes stock and co-op work. The five copies shared one machine, so this sample cannot identify the cause of those two frames. Continue profiling on separate PCs before changing the HUD's frame schedule.
