@@ -29,6 +29,7 @@ namespace
 #ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
     std::string dock_combat_loadout(U::AActor*, std::string_view verb, std::string_view guid, bool host,
         const U::TCHAR* throwable, int utility_slot);
+    std::optional<FixtureVector> melee_player_point(std::string_view text);
 #endif
 
     bool stock_buckshot_fixture_enabled()
@@ -186,7 +187,7 @@ namespace
     }
 
     std::vector<U::FVector> stock_identity_spawn_points(U::UWorld* world, U::UClass* type, U::AActor* host,
-                                                        U::AActor* guest)
+                                                        U::AActor* guest, double distance_scale = 1.)
     {
         std::vector<U::FVector> positions;
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
@@ -219,7 +220,7 @@ namespace
         };
         for (const auto& offset : offsets)
         {
-            const auto x = point[0] + offset[0], y = point[1] + offset[1];
+            const auto x = point[0] + distance_scale * offset[0], y = point[1] + distance_scale * offset[1];
             const auto ground = floor.ground(guest, host, fire, x, y, point[2] + 250., point[2] - 380.);
             if (!ground) continue;
             const auto z = *ground + half_height + 2.;
@@ -301,6 +302,16 @@ namespace
         };
 #ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
         const std::string_view request_text{request.pawn};
+        if (stock_flayer_fixture(world) && request_text.starts_with("natural-approach|") &&
+            request.action == 76 && role == Role::client)
+        {
+            auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+            const auto point = melee_player_point(request_text.substr(17));
+            if (!stock_actor(pawn, world, 2) || !point) return "stock_flayer_fixture_approach_unavailable";
+            if (!pawn->K2_TeleportTo({(*point)[0], (*point)[1], (*point)[2]}, pawn->K2_GetActorRotation()))
+                return "stock_flayer_fixture_approach_blocked";
+            return "stock-flayer-guest-approached";
+        }
         if (stock_flayer_fixture(world) && request_text.starts_with("natural-loadout|") &&
             request.action == (role == Role::host ? 75 : 76))
         {
@@ -325,9 +336,14 @@ namespace
             if (key.empty()) return "stock_npc_identity_waiting_marker";
             if ((witness.actor.Get() && witness.actor.Get() != natural) || !stock_identity_actor(natural, world, 3) ||
                 npc_identity::resolve_resident_npc(world, key) != natural) return "stock_flayer_fixture_cohort_changed";
+            auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+            const auto positions = stock_identity_spawn_points(world, pawn->GetClassPrivate(), pawn, natural, 5.);
+            if (positions.empty()) return "stock_flayer_fixture_approach_floor_unavailable";
+            const auto& approach = positions.front();
             witness.actor = natural;
             witness.key = key;
-            return ready_row("ready", key, natural) + "\t" + source;
+            return ready_row("ready", key, natural) + std::format("\t{}\t{:.3f},{:.3f},{:.3f}", source,
+                approach.X(), approach.Y(), approach.Z());
         }
 #endif
         if (request.action == 75 && role == Role::host)

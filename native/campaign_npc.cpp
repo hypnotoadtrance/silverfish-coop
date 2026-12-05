@@ -78,6 +78,7 @@ namespace
     };
     bool operate_boars{};
     bool production_roster{};
+    bool resident_roster{};
     constexpr auto not_deer_class = STR("/Game/Classes/NPCs/NPC_NotDeer.NPC_NotDeer_C");
     constexpr auto not_deer_squad = STR("/Game/Classes/Libraries/DataAssets/Squads/Monsters/NotDeer.NotDeer");
     constexpr auto npc_controller = STR("/Game/Classes/NPCs/NPC_Assets/MasterNPC_AI_Controler_BP.MasterNPC_AI_Controler_BP_C");
@@ -2323,6 +2324,8 @@ namespace
         if (!server && !pending_client_load.context) return false;
         if (function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return false;
         const bool ghost = byte_field(receiver, STR("Role")) == 3;
+        // Resident combat records local stock contacts and predicted defeats on replicated NPCs.
+        if (!ghost && resident_roster) return false;
         if (!ghost && (!server || byte_field(receiver, STR("Role")) != 1 ||
             !bool_field(receiver, STR("bReplicates"), true))) return false;
 
@@ -3456,6 +3459,7 @@ namespace silverfish::campaign_npc
         if (!env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC") || installed.load(std::memory_order_acquire)) return;
         operate = env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_REPLICATE");
         production_roster = env("SILVERFISH_COOP_NATIVE_CROSSROADS_ROSTER");
+        resident_roster = env("SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE");
         publish_flayers = production_roster || env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_FLAYER_PUBLISH");
         veto_flayer_spawns = production_roster || env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_FLAYER_VETO");
         operate_not_deer = env("SILVERFISH_COOP_NATIVE_CAMPAIGN_NPC_NOTDEER");
