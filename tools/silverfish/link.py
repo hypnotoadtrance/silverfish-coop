@@ -167,7 +167,7 @@ _COMPRESSED_FRAGMENT = 1 << 15
 _NATIVE_FRAGMENT_REJECTED = 0
 _NATIVE_FRAGMENT_COMPRESSED = 3
 _COMPRESS_GAME_MINIMUM = 256
-_GAME_ACK_DELAY = 0.008
+_GAME_ACK_DELAY = 0.016
 STATE_INTERVAL = 1 / 20
 # Unreal fragments always declare a nonzero size. The reserved headers carry
 # small application datagrams on the same authenticated connection.
