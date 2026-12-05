@@ -264,14 +264,28 @@ namespace
                 property->CopyCompleteValue(destination, buffer.data());
             };
             copy(title, title->ContainerPtrToValuePtr<void>(entry), runtime_quest_title);
-            copy(description, lines.GetRawPtr(lines.AddValues(1)), runtime_quest_details);
+            copy(description, lines.GetRawPtr(lines.AddValues(1)), full_description().c_str());
         }
 
-        bool matches(const void* entry)
+        static auto full_description() -> std::wstring
+        {
+            // Deliberately exceed the wire preview limit in both UTF-16 and escaped UTF-8.
+            auto result = std::wstring{runtime_quest_details};
+            result.append(4000, L'\u00e9');
+            return result;
+        }
+
+        bool matches(const void* entry, bool preview = false)
         {
             U::FScriptArrayHelper lines(descriptions, descriptions->ContainerPtrToValuePtr<void>(entry));
-            return lines.Num() == 1 && read(title, title->ContainerPtrToValuePtr<void>(entry)) == runtime_quest_title &&
-                read(description, lines.GetRawPtr(0)) == runtime_quest_details;
+            if (lines.Num() != 1 || read(title, title->ContainerPtrToValuePtr<void>(entry)) != runtime_quest_title) return false;
+            const auto observed = read(description, lines.GetRawPtr(0));
+            if (!preview) return observed == full_description();
+            const std::wstring_view prefix = runtime_quest_details;
+            const auto expected = full_description();
+            return observed.starts_with(prefix) && observed.ends_with(STR("...")) &&
+                observed.size() > prefix.size() + 3 &&
+                expected.starts_with(std::wstring_view{observed}.substr(0, observed.size() - 3));
         }
 
         static auto read(U::FTextProperty* property, const void* source) -> std::wstring
@@ -296,7 +310,7 @@ namespace
         auto* item = rewards ? U::CastField<U::FClassProperty>(rewards->GetInner()) : nullptr;
         if (!item) return false;
         U::FScriptArrayHelper awards(rewards, rewards->ContainerPtrToValuePtr<void>(entry));
-        return text.matches(entry) && cash->GetPropertyValueInContainer(entry) == 123 &&
+        return text.matches(entry, true) && cash->GetPropertyValueInContainer(entry) == 123 &&
             xp->GetPropertyValueInContainer(entry) == 4 && awards.Num() == 1 &&
             item->GetObjectPropertyValue(awards.GetRawPtr(0)) == find<U::UClass>(fixture_bandage_class);
     }
@@ -713,7 +727,7 @@ namespace
         }
         if (role != Role::client || action != "mounted-runtime-view") return "stock_runtime_journal_fixture_invalid";
         if (!entry) return "stock-runtime-journal-absent";
-        if (!text.matches(entry)) return "stock_runtime_journal_text_unverified";
+        if (!text.matches(entry, true)) return "stock_runtime_journal_text_unverified";
         return std::format("stock-runtime-journal-visible\t{}\t{}", step->GetPropertyValueInContainer(entry),
             final->GetPropertyValueInContainer(entry));
     }

@@ -4611,6 +4611,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
     assert RUNTIME_JOURNAL_QUEST not in catalog.get("templates", {})
     encoded = catalog["displays"][RUNTIME_JOURNAL_QUEST]
     assert encoded.partition("^")[2].split(";")[:4] == ["1", "2", "123", "4"], encoded
+    assert "%C3%A9..." in encoded and len(encoded) <= journal.RUNTIME_ROW_LIMIT
     accepted = (await fixture.action(74, "mounted-runtime-board-pick")).decode("ascii")
     assert accepted.startswith(f"stock-board-accept-pressed\t{RUNTIME_JOURNAL_QUEST}\t"), accepted
     step, final = 1, 2
@@ -4624,6 +4625,7 @@ async def prove_guest_mounted_journal(shared, fixture, client, identity, stock, 
 
     display = await wait_for(lambda: runtime_display(step), "the runtime-only quest display from the host", timeout=10)
     assert "Caf%C3%A9%3B mark %7C target 50%25" in display and "First visit%2C confirm.%0AThen report." in display
+    assert "%C3%A9..." in display and len(display) <= journal.RUNTIME_ROW_LIMIT
     await verify_guest_quest_row(client, RUNTIME_JOURNAL_QUEST, f"{RUNTIME_JOURNAL_QUEST}|{step}|{final}|{display}")
     assert await fixture.action(74, "mounted-runtime-view") == f"stock-runtime-journal-visible\t{step}\t{final}".encode("ascii")
     runtime.write_json(shared / "a-runtime-journal-verified.json", {**identity, "text": True, "steps": [step, final]})

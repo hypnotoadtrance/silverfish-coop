@@ -22,19 +22,30 @@
         return ch >= 32 && ch < 127 && ch != '%' && ch != ';' && ch != ',' && ch != '|' && ch != '^' && (!escape_scope || ch != '@');
     }
 
-    std::optional<std::string> encode_display_text(U::FProperty* property, const void* value, bool escape_scope = false)
+    std::optional<std::string> encode_display_text(U::FProperty* property, const void* value, bool escape_scope = false,
+        std::optional<std::size_t> preview_limit = std::nullopt)
     {
         alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
         property->InitializeValue(buffer.data());
         property->CopySingleValue(buffer.data(), value);
         const auto text = U::FText::StealFromBuffer(buffer.data());
         const auto wide = text.ToString();
-        if (wide.size() > journal::runtime_row_limit) return {};
+        const auto limit = preview_limit.value_or(journal::runtime_row_limit);
+        if (!preview_limit && wide.size() > limit) return {};
+        auto prefix = std::wstring_view{wide};
+        if (prefix.size() > limit + 1)
+        {
+            prefix = prefix.substr(0, limit + 1);
+            if (prefix.back() >= 0xD800 && prefix.back() <= 0xDBFF) prefix.remove_suffix(1);
+        }
         std::string result;
         constexpr std::string_view hex = "0123456789ABCDEF";
-        for (const unsigned char ch : RC::to_utf8_string(std::wstring_view{wide}))
+        constexpr std::string_view ellipsis = "...";
+        std::size_t boundary{};
+        for (const unsigned char ch : RC::to_utf8_string(prefix))
         {
             if (!ch) return {};
+            if ((ch & 0xC0) != 0x80 && result.size() + ellipsis.size() <= limit) boundary = result.size();
             if (plain_display_byte(ch, escape_scope)) result.push_back(static_cast<char>(ch));
             else
             {
@@ -42,7 +53,16 @@
                 result.push_back(hex[ch >> 4]);
                 result.push_back(hex[ch & 15]);
             }
-            if (result.size() > journal::runtime_row_limit) return {};
+            if (result.size() > limit)
+            {
+                if (!preview_limit) return {};
+                break;
+            }
+        }
+        if (result.size() > limit || prefix.size() < wide.size())
+        {
+            result.resize(boundary);
+            if (limit >= ellipsis.size()) result.append(ellipsis);
         }
         return result;
     }
@@ -91,38 +111,57 @@
         return display_asset_path(path, objective) ? std::move(path) : "-";
     }
 
-    std::string capture_runtime_display(const QuestMap& quests, const void* source)
+    std::string capture_runtime_display(const QuestMap& quests, const void* source,
+        std::size_t limit = journal::runtime_row_limit)
     {
         if (!runtime_text_layout(quests) || !quests.valid_details(source)) return {};
         const auto& fields = quests.display;
         auto* kind = U::CastField<U::FByteProperty>(fields[2]);
         auto* icon = U::CastField<U::FObjectProperty>(fields[3]);
-        const auto name = encode_display_text(fields[0], fields[0]->ContainerPtrToValuePtr<void>(source));
-        const auto giver = encode_display_text(fields[1], fields[1]->ContainerPtrToValuePtr<void>(source));
-        if (!name || !giver) return {};
-        std::string data = std::format("~{};{};{};{}", kind->GetPropertyValueInContainer(source),
-            *name, *giver, display_asset(icon, icon->ContainerPtrToValuePtr<void>(source), false));
-        if (data.size() > journal::runtime_row_limit) return {};
-        for (const int index : {4, 5, 6})
+        auto* description_field = U::CastField<U::FArrayProperty>(fields[4]);
+        U::FScriptArrayHelper descriptions(description_field, description_field->ContainerPtrToValuePtr<void>(source));
+        const auto heading = std::format("~{};", kind->GetPropertyValueInContainer(source));
+        const auto icon_and_count = std::format(";{};{}",
+            display_asset(icon, icon->ContainerPtrToValuePtr<void>(source), false), descriptions.Num());
+        std::string assets;
+        for (const int index : {5, 6})
         {
             auto* array = U::CastField<U::FArrayProperty>(fields[index]);
-            auto* child = array->GetInner();
+            auto* child = U::CastField<U::FObjectProperty>(array->GetInner());
             U::FScriptArrayHelper entries(array, array->ContainerPtrToValuePtr<void>(source));
-            data.append(";").append(std::to_string(entries.Num()));
+            assets.append(";").append(std::to_string(entries.Num()));
             for (int i = 0; i < entries.Num(); ++i)
             {
-                if (index == 4)
-                {
-                    const auto text = encode_display_text(child, entries.GetRawPtr(i));
-                    if (!text) return {};
-                    data.append(";").append(*text);
-                }
-                else
-                    data.append(";").append(display_asset(U::CastField<U::FObjectProperty>(child), entries.GetRawPtr(i), index == 6));
-                if (data.size() > journal::runtime_row_limit) return {};
+                assets.append(";").append(display_asset(child, entries.GetRawPtr(i), index == 6));
+                if (assets.size() > limit) return {};
             }
         }
-        return data.size() <= journal::runtime_row_limit ? std::move(data) : std::string{};
+        // Reserve the wire layout and asset references before abbreviating presentation text.
+        const auto count = static_cast<std::size_t>(descriptions.Num());
+        const auto fixed = heading.size() + 1 + icon_and_count.size() + count + assets.size();
+        if (fixed >= limit) return {};
+        auto remaining = limit - fixed;
+        const auto text = [&](U::FProperty* property, const void* value) {
+            auto result = encode_display_text(property, value, false, remaining);
+            if (result) remaining -= result->size();
+            return result;
+        };
+        const auto name = text(fields[0], fields[0]->ContainerPtrToValuePtr<void>(source));
+        const auto giver = text(fields[1], fields[1]->ContainerPtrToValuePtr<void>(source));
+        if (!name || !giver) return {};
+        std::string data = heading + *name + ";" + *giver + icon_and_count;
+        std::vector<std::string> lines(count);
+        const auto step = quests.step->GetPropertyValueInContainer(source);
+        const auto first = step > 0 && step <= descriptions.Num() ? static_cast<std::size_t>(step - 1) : 0;
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto index = (first + i) % count;
+            auto line = text(description_field->GetInner(), descriptions.GetRawPtr(static_cast<int>(index)));
+            if (!line) return {};
+            lines[index] = std::move(*line);
+        }
+        for (const auto& line : lines) data.append(";").append(line);
+        return data + assets;
     }
 
     std::optional<RuntimeDisplay> decode_runtime_display(std::string_view encoded)
@@ -231,19 +270,20 @@
     std::string capture_runtime_offer(const QuestMap& quests, const void* source)
     {
         constexpr int reward_limit = 8;
-        auto display = capture_runtime_display(quests, source);
-        if (display.empty()) return {};
         U::FScriptArrayHelper rewards(quests.rewards, quests.rewards->ContainerPtrToValuePtr<void>(source));
         if (rewards.Num() < 0 || rewards.Num() > reward_limit) return {};
         const auto cash = quests.cash->GetPropertyValueInContainer(source);
         const auto xp = quests.xp->GetPropertyValueInContainer(source);
         if (cash < 0 || xp < 0) return {};
-        display.append(std::format("^{};{};{};{};{}", quests.step->GetPropertyValueInContainer(source),
+        auto payout = std::format("^{};{};{};{};{}", quests.step->GetPropertyValueInContainer(source),
             quests.final->GetPropertyValueInContainer(source), cash, xp,
-            quests.consumed->GetPropertyValueInContainer(source) ? 1 : 0));
+            quests.consumed->GetPropertyValueInContainer(source) ? 1 : 0);
         for (int i = 0; i < rewards.Num(); ++i)
-            display.append(";").append(display_asset(quests.reward, rewards.GetRawPtr(i), true));
-        return display.size() <= journal::runtime_row_limit ? std::move(display) : std::string{};
+            payout.append(";").append(display_asset(quests.reward, rewards.GetRawPtr(i), true));
+        if (payout.size() >= journal::runtime_row_limit) return {};
+        auto display = capture_runtime_display(quests, source, journal::runtime_row_limit - payout.size());
+        if (!display.empty()) display.append(payout);
+        return display;
     }
 
     bool write_runtime_offer(const QuestMap& quests, void* prepared_row, std::string_view source, bool for_offer,
