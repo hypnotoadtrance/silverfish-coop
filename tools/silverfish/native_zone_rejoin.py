@@ -136,7 +136,7 @@ class EmptyZoneRetry:
             self._title_sequence = self._join_sequence = -1
             self._title_recovery_started = None
 
-    def note_stock_join(self, target: tuple[str, str, str], sequence: int, *, connected: bool = False) -> None:
+    def note_stock_join(self, target: tuple[str, str, str], sequence: int | None, *, connected: bool = False) -> None:
         self.note_transition(*target)
         if type(sequence) is int:
             self._join_sequence = max(self._join_sequence, sequence)
@@ -145,11 +145,12 @@ class EmptyZoneRetry:
 
     def note_title_ejection(self, client: "Client", snapshot: dict) -> bool:
         if (not client.invite.get("native_zones") or client.stopping or client.suspended
-                or client.server_transitioning or client.native_return_reservation is not None
-                or not client.transport.game_access or client.bridge.process.poll() is not None
+                or client.server_transitioning or not client.transport.game_access or client.bridge.process.poll() is not None
                 or not client.host_session or not client.zone_epoch or client.expected_zone not in client.allowed_maps):
             return False
         target = client.host_session, client.zone_epoch, client.expected_zone
+        # A reservation can hold this guest's slot during a same-visit return.
+        # It must not exempt that return from the guest's normal retry limit.
         if client.game_visit != target or snapshot.get("map") != MENU:
             return False
         if ((snapshot.get("state"), snapshot.get("mode")) not in (("disconnected", "client"), ("ready", "idle"))

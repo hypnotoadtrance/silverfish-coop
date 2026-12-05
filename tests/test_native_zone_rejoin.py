@@ -241,6 +241,8 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         client.bridge.snapshot.return_value = title(5)
         await Client.reconcile_game(client)
         client.bridge.snapshot.return_value = dict(title(8), map=CITY, state="disconnected", mode="client")
+        client.native_return_reservation = 5
+        client.native_return_retry_allowed = True
         await Client.reconcile_game(client)
 
         self.assertTrue(client.stopping)
