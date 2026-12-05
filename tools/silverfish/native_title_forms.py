@@ -42,6 +42,21 @@ _NOTICE_TEXT = {
     **{f"refusal-{reason}-join": message for reason, message in REFUSAL_MESSAGES.items()},
 }
 _NOTICE_PAGE = "multiplayer-recovery"
+_LOADING_PAGE = "multiplayer-loading"
+_LOADING_NOTES = {
+    ("multiplayer", "steam-public"): "Finding public Steam lobbies...",
+    (_NOTICE_PAGE, "steam-public"): "Finding public Steam lobbies...",
+    ("join-steam-public", "refresh"): "Finding public Steam lobbies...",
+    ("join-address", "connect"): "Connecting to the host...",
+    ("join-password", "connect"): "Connecting to the host...",
+    ("join-trust", "trust"): "Connecting to the host...",
+    ("join-steam-retry", "connect"): "Connecting to the host...",
+    ("host-menu", "browse"): "Loading co-op saves...",
+    ("host-menu", "manage"): "Loading co-op saves...",
+    ("host-browse", "retry"): "Loading co-op saves...",
+    ("host-manage", "retry"): "Loading co-op saves...",
+    ("host-save", "characters"): "Loading guest characters...",
+}
 _CREATOR_STAGES = {"opening", "creating", "returning", "captured", "cancelled", "failed"}
 _CREATOR_COMPLETE = {"captured", "cancelled", "failed"}
 
@@ -325,14 +340,29 @@ class NativeTitleForms:
     def _multiplayer_routes(self):
         return (*self._actions, "steam-public") if self._steam is not None and "join" in self._actions else self._actions
 
+    def _multiplayer_choices(self):
+        routes = self._multiplayer_routes()
+        return tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+
+    def _show_loading(self, serial, note):
+        page = Page(_LOADING_PAGE, "Multiplayer", (Choice("cancel", "Cancel"),), note=note, focus="cancel")
+        if not self._wire.reply(self._lease, serial, page):
+            return False
+        self._page = page
+        return True
+
+    async def _read_failed(self):
+        await self._back()
+        await self._present(0, Page(_NOTICE_PAGE, "Multiplayer", (*self._multiplayer_choices(), Choice("back", "Back")),
+                                    note="Could not finish this request. Try again."))
+
     def _show_notice(self):
         if self._page is not None or self._notice not in _NOTICE_TEXT or self._notice == self._shown_notice:
             return False
         focus = self._notice.rsplit("-", 1)[1]
         if focus not in self._actions:
             return False
-        routes = self._multiplayer_routes()
-        choices = tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+        choices = self._multiplayer_choices()
         if self._can_resume_host:
             choices = (Choice("resume-host", "Resume Last Save"), *choices)
             focus = "resume-host"
@@ -346,6 +376,14 @@ class NativeTitleForms:
     async def service(self, handoff):
         if self._task is not None:
             if not self._task.done():
+                if self._page is not None and self._page.name == _LOADING_PAGE:
+                    event = self._wire.action(self._lease)
+                    if event and (event.page, event.key) == (_LOADING_PAGE, "cancel") and not event.values:
+                        task, self._task = self._task, None
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                        await self._back()
+                        self._wire.reply(self._lease, event.serial, "back")
                 return
             task, self._task = self._task, None
             await task
@@ -370,6 +408,9 @@ class NativeTitleForms:
     async def _invite(self):
         await self._back()
         self._side = "join"
+        if not self._show_loading(0, "Opening the Steam invitation..."):
+            await self._back()
+            return
         try:
             result = await self._join.open("steam-invite")
         except SteamBuildMismatch:
@@ -381,13 +422,26 @@ class NativeTitleForms:
         await self._present(0, result)
 
     async def _handle(self, event, handoff):
+        serial = event.serial
         try:
             entry = self._page.name if self._page is not None else "multiplayer"
+            route = (entry in ("multiplayer", _NOTICE_PAGE) and event.page == entry and not event.values
+                     and event.key in self._multiplayer_routes())
+            choice = (self._page is not None and event.page == entry
+                      and event.key in {item.key for item in self._page.choices}
+                      and set(event.values) == {item.key for item in self._page.fields})
+            if route or choice:
+                note = _LOADING_NOTES.get((entry, event.key))
+                if entry == "join-steam-public" and event.key.startswith("lobby-"):
+                    note = "Connecting to the Steam lobby..."
+                if note:
+                    if not self._show_loading(serial, note):
+                        return
+                    serial = 0
             if (entry == event.page == _NOTICE_PAGE and event.key == "resume-host" and not event.values
                     and self._can_resume_host):
                 result = Selection("host", recover_host=True)
-            elif (entry in ("multiplayer", _NOTICE_PAGE) and event.page == entry and not event.values
-                    and event.key in self._multiplayer_routes()):
+            elif route:
                 if event.key == "host" and self._host is not None:
                     self._side = "host"
                     result = await self._host.open()
@@ -398,33 +452,36 @@ class NativeTitleForms:
                     result = None
             elif event.page in {"steam-invite-error", "unavailable", _NOTICE_PAGE} and event.key == "back":
                 result = None
-            elif (self._page and event.page == self._page.name
-                  and event.key in {item.key for item in self._page.choices}
-                  and set(event.values) == {item.key for item in self._page.fields}):
+            elif choice:
                 handler = self._host if self._side == "host" else self._join
                 result = await handler.handle(event.key, event.values)
             else:
                 result = None
 
             if isinstance(result, GuestCreation):
-                await self._open_creator(event.serial)
+                await self._open_creator(serial)
                 return
             if isinstance(result, Selection):
                 latest = self.snapshot()
                 if not handoff.queue_form(latest, result):
-                    if self._wire.reply(self._lease, event.serial, "launch"):
+                    if self._wire.reply(self._lease, serial, "launch"):
                         return
                     handoff.discard_form()
                 result = Page("unavailable", "Multiplayer", (Choice("back", "Back"),),
                               note="The title selection is no longer available.")
             if isinstance(result, Page):
-                await self._present(event.serial, result)
-            else:
-                self._wire.reply(self._lease, event.serial, "back")
+                await self._present(serial, result)
+            elif serial:
+                self._wire.reply(self._lease, serial, "back")
                 await self._back()
+            else:
+                await self._read_failed()
         except (OSError, TypeError, ValueError, RuntimeError):
-            self._wire.reply(self._lease, event.serial, "back")
-            await self._back()
+            if serial:
+                self._wire.reply(self._lease, serial, "back")
+                await self._back()
+            else:
+                await self._read_failed()
 
     async def _open_creator(self, serial):
         directory = await asyncio.to_thread(_creator_directory, self._saved)

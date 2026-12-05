@@ -31,6 +31,8 @@ class Catalog:
     def __init__(self):
         self.generation = None
         self.requests = []
+        self.hold_port = None
+        self.cancelled_reads = []
 
     def begin_native(self, generation):
         self.generation = generation
@@ -42,6 +44,12 @@ class Catalog:
         assert generation == self.generation
         assert address == "127.0.0.1"
         assert (port, fingerprint) in (("31959", None), ("31960", FINGERPRINT), ("31962", FINGERPRINT))
+        if self.hold_port == port:
+            self.hold_port = None
+            try:
+                await asyncio.Future()
+            finally:
+                self.cancelled_reads.append(port)
         self.requests.append((address, port, fingerprint is not None))
         if port == "31962":
             if password != "fixture-only-password":
@@ -234,6 +242,13 @@ async def verify(engine, progress):
         await click("join", "join-address", focus="address")
         await controls.input("set", "address", "127.0.0.1")
         await controls.input("set", "port", "31959")
+        catalogue.hold_port = "31959"
+        await click("connect", "multiplayer-loading", focus="cancel")
+        await click("cancel", "multiplayer", keys=("host", "join"))
+        assert catalogue.cancelled_reads == ["31959"] and not catalogue.requests
+        await click("join", "join-address", focus="address")
+        await controls.input("set", "address", "127.0.0.1")
+        await controls.input("set", "port", "31959")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("host", "join"), focus="join")
@@ -245,12 +260,17 @@ async def verify(engine, progress):
         await click("steam-public", "join-steam-public", keys=("lobby-11", "lobby-12"))
         await click("lobby-12", "join-steam-public", keys=("lobby-11",))
         assert steam.route is None
+        catalogue.hold_port = "31960"
+        await click("lobby-11", "multiplayer-loading", focus="cancel")
+        await click("cancel", "multiplayer", keys=("steam-public",))
+        assert catalogue.cancelled_reads == ["31959", "31960"] and steam.cancelled == [11] and steam.route is None
+        await click("steam-public", "join-steam-public", keys=("lobby-11",))
         await click("lobby-11", "join-catalogue", keys=("character-" + CHARACTER,))
         await controls.input("avatar", "character-" + CHARACTER)
         await click("character-" + CHARACTER, "join-confirm")
         steam.public_available = False
         await click("back", "join-steam-public", keys=("lobby-12", "lobby-14"), focus="lobby-12")
-        assert steam.cancelled == [11]
+        assert steam.cancelled == [11, 11]
         await click("lobby-14", "join-password", focus="password")
         await controls.input("set", "password", "wrong")
         await click("connect", "join-password", focus="password")
@@ -262,7 +282,7 @@ async def verify(engine, progress):
         await wait_menu("join-catalogue", keys=("character-" + CHARACTER,))
         await click("character-" + CHARACTER, "join-confirm")
         await click("confirm", "multiplayer-recovery", keys=("steam-public",), focus="join")
-        assert requests[-1]["steam"] is True and steam.cancelled == [11, 14, 13]
+        assert requests[-1]["steam"] is True and steam.cancelled == [11, 11, 14, 13]
         assert owner._last_failure["code"] == "steam_lobby_closed" and "The Steam lobby closed" in forms._page.note
         assert [port for _, port, _ in catalogue.requests[1:]] == ["31960", "31962", "31962", "31962", "31960"]
 
@@ -277,6 +297,7 @@ async def verify(engine, progress):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"verified": True, "pid": engine.pid, "pages": visited, "claims": requests, "cancelled_delete": True,
+            "cancelled_join_reads": catalogue.cancelled_reads,
             "mock_public_and_invite": True, "native_failure_notices": True, "stock_widget_focus": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,

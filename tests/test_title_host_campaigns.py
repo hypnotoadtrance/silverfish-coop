@@ -166,7 +166,7 @@ class SavedCampaignTests(unittest.TestCase):
                 first = store.create_linked_character(guest["guest_id"], "Mara", "a" * 32)["character_id"]
             page = await forms.handle("characters", {})
             self.assertEqual(page.name, "host-characters", page.note)
-            self.assertEqual(page.choices[0].label, "Mara · Steam Friend")
+            self.assertEqual((page.choices[0].label, page.choices[0].detail), ("Mara", "Created by Steam Friend"))
             await forms.handle(f"character-{first}", {})
             confirmation = await forms.handle("delete-character", {})
             self.assertEqual(confirmation.focus, "back")

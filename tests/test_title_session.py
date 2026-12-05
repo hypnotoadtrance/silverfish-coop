@@ -505,6 +505,44 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         await forms.service(handoff)
         wire.reply.assert_not_called()
 
+    async def test_native_catalogue_wait_can_be_cancelled_and_opened_again(self):
+        endpoint = Page("join-address", "Join by Direct IP", (Choice("connect", "Connect"),))
+        catalogue = Page("join-catalogue", "Choose Character", (Choice("back", "Back"),))
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def connect(*_args):
+            if started.is_set():
+                return catalogue
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        wire = Mock(lease=7)
+        form = NativeTitleForms(wire, Mock(), self.directory, settings=Mock())
+        form._join = Mock(open=AsyncMock(return_value=endpoint), handle=AsyncMock(side_effect=connect),
+                          close=AsyncMock())
+        handoff = Mock()
+        await form.offer("a" * 32, ("join",), {})
+        await form._handle(Action(10, "multiplayer", "join", {}), handoff)
+        wire.action.return_value = Action(11, endpoint.name, "connect", {})
+        await form.service(handoff)
+        await asyncio.wait_for(started.wait(), 1)
+        _, serial, progress = wire.reply.call_args.args
+        self.assertEqual((serial, progress.focus), (11, "cancel"))
+        self.assertEqual(progress.choices, (Choice("cancel", "Cancel"),))
+        wire.action.return_value = Action(12, progress.name, "cancel", {})
+        await form.service(handoff)
+        self.assertTrue(cancelled.is_set())
+        wire.reply.assert_called_with(7, 12, "back")
+        form._join.close.assert_awaited_once_with(discard_selection=True)
+
+        await form._handle(Action(13, "multiplayer", "join", {}), handoff)
+        await form._handle(Action(14, endpoint.name, "connect", {}), handoff)
+        wire.reply.assert_called_with(7, 0, catalogue)
+        handoff.queue_form.assert_not_called()
+
     async def test_native_join_failure_returns_to_title_with_the_reason_and_can_retry(self):
         for error, code, hint in ((JoinRefused("wipe_in_progress"), "join_refused", "after they respawn"),
                                   (SteamLobbyChanged(), "steam_lobby_closed", "The Steam lobby closed")):

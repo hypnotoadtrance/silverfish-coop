@@ -333,9 +333,18 @@ extern "C" __declspec(dllexport) int SilverfishTitleFormReplyV1(std::uint64_t ex
     auto result = decode({packet, length});
     if (!result) return 0;
     constexpr unsigned host = 1, join = 2;
-    const unsigned eligible = result->page && result->page->key == "multiplayer-recovery" ? (host | join) : join;
+    unsigned eligible = join;
+    if (result->page)
+    {
+        if (result->page->key == "multiplayer-recovery") eligible = host | join;
+        else if (result->page->key.starts_with("host-")) eligible = host;
+    }
     std::lock_guard lock(mutex);
-    if (!lease || lease != expected || Clock::now() >= expires || pending_serial != serial || update ||
+    // A fast read may finish before the game thread draws the loading page.
+    const bool replaces_loading = !serial && update && update->page &&
+        update->page->key == "multiplayer-loading" && result->kind == forms::Update::Kind::page;
+    if (!lease || lease != expected || Clock::now() >= expires || pending_serial != serial ||
+        (update && !replaces_loading) ||
         (!serial && (!(actions & eligible) || result->kind != forms::Update::Kind::page)) ||
         (result->kind == forms::Update::Kind::guest_creator && !pending_guest_creator)) return 0;
     clear_pending();
