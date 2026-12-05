@@ -46,7 +46,7 @@ namespace
         int awake_before_tap{-1};
         std::size_t next_approach{};
         unsigned impact_fx{}, stowed_impact_fx{};
-        unsigned impulses{}, movement_notifications{};
+        unsigned impulses{}, movement_notifications{}, swept_moves{};
         bool changed_aim{}, tapped{}, awake_since_tap{};
 
         bool matches(U::UWorld* w, U::UObject* p, U::UObject* s) const
@@ -70,10 +70,18 @@ namespace
                 static const U::FName name{STR("MeleeHitFX")};
                 static const U::FName impulse{STR("AddImpulseAtLocation")};
                 static const U::FName move{STR("OnRep_ReplicatedMovement")};
+                static const U::FName sweep{STR("K2_SetActorLocation")};
                 if (function->GetFName() == impulse && receiver == object_field(prop, STR("PropMesh")) &&
                     function->GetPathName() == STR("/Script/Engine.PrimitiveComponent:AddImpulseAtLocation"))
                 {
                     ++witness.impulses;
+                    return;
+                }
+                if (witness.impulses && function->GetFName() == sweep && receiver == prop && arguments &&
+                    function->GetPathName() == STR("/Script/Engine.Actor:K2_SetActorLocation"))
+                {
+                    auto* enabled = field<U::FBoolProperty>(function, STR("bSweep"));
+                    if (enabled && enabled->GetPropertyValueInContainer(arguments)) ++witness.swept_moves;
                     return;
                 }
                 if (receiver == prop && witness.impulses && function->GetFName() == move &&
@@ -448,8 +456,9 @@ namespace
             witness.original_facing = pawn->K2_GetActorRotation();
         }
         if (impact_fx && prop)
-            return std::format("stock-melee-impact-fx\t{}\t{}\t{}\t{}\t{}\t{}", melee_fixture_guid_text, label,
-                witness.impact_fx, witness.stowed_impact_fx, witness.impulses, witness.movement_notifications);
+            return std::format("stock-melee-impact-fx\t{}\t{}\t{}\t{}\t{}\t{}\t{}", melee_fixture_guid_text, label,
+                witness.impact_fx, witness.stowed_impact_fx, witness.impulses, witness.movement_notifications,
+                witness.swept_moves);
         if (cleanup)
         {
 #ifdef SILVERFISH_PRIVATE_STOCK_MELEE_IDENTITY

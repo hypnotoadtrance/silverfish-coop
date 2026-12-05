@@ -7868,9 +7868,10 @@ async def prove_guest_melee_contact(shared, fixture, client, identity):
             speed, displacement = map(float, row[2:4])
             role, awake_before, awake = map(int, row[4:])
             local_motion.update(speed=speed, displacement=displacement, role=role, awake_before=awake_before, awake=awake)
-            feedback = await _stock_melee_fixture(fixture, 91, "local|impact-fx", "stock-melee-impact-fx", 7)
+            feedback = await _stock_melee_fixture(fixture, 91, "local|impact-fx", "stock-melee-impact-fx", 8)
             assert feedback[:4] == [guid, target, "1", "0"], feedback
-            local_motion.update(impulses=int(feedback[4]), movement_notifications=int(feedback[5]))
+            local_motion.update(impulses=int(feedback[4]), movement_notifications=int(feedback[5]),
+                                swept_moves=int(feedback[6]))
             runtime.write_json(shared / "a-stock-melee-before-relay.json", {
                 **identity, **local_motion, "report": record.body,
             })
@@ -8021,7 +8022,7 @@ async def prove_host_melee_contact(shared, fixture, engine, host, identity, char
         runtime.write_json(shared / "b-stock-melee-applied.json", {**identity, "contact": contact})
         replay = await message(shared / "a-stock-melee-replayed.json", match, timeout=8)
         assert replay["contact"] == contact and (await readback())[0] == after
-        feedback = await _stock_melee_fixture(fixture, 91, f"{owner}|impact-fx", "stock-melee-impact-fx", 7)
+        feedback = await _stock_melee_fixture(fixture, 91, f"{owner}|impact-fx", "stock-melee-impact-fx", 8)
         assert feedback[:4] == [guid, target, "1", "1"], feedback
         cleaned = await message(shared / "a-stock-melee-cleaned.json", match, timeout=8)
         assert cleaned["guid"] == guid, cleaned

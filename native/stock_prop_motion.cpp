@@ -12,6 +12,7 @@
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
+#include <Unreal/FHitResult.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
 #include <Unreal/NameTypes.hpp>
@@ -110,14 +111,21 @@ namespace
             U::FWeakObjectPtr actor, body;
             RigidPoint position, force;
         };
+        struct ImpactRetry
+        {
+            Impact hit;
+            RigidPose host, local;
+            Clock::time_point applied;
+        };
         struct ImpactSleep
         {
             U::FWeakObjectPtr actor, body;
             RigidPose pose;
             Clock::time_point until;
-            bool deferred{};
+            bool deferred{}, displaced{};
         };
         std::vector<Impact> impacts;
+        std::vector<ImpactRetry> impact_retries;
         std::vector<ImpactSleep> impact_sleeps;
         std::deque<std::shared_ptr<GuestPlacedProp>> bodies;
         // The round-robin queue owns entries. The index only routes notifications.
@@ -609,6 +617,49 @@ namespace
             object_field(object_field(viewer, STR("PhysicsHandle")), STR("GrabbedComponent")) != root;
     }
 
+    RigidPose body_pose(U::AActor* actor)
+    {
+        const auto point = actor->K2_GetActorLocation();
+        const auto facing = actor->K2_GetActorRotation();
+        return {{point.X(), point.Y(), point.Z()}, {facing.GetPitch(), facing.GetYaw(), facing.GetRoll()}};
+    }
+
+    bool stationary_body(U::UObject* body)
+    {
+        constexpr auto bone = sizeof(U::FName);
+        engine::Call call{body, STR("/Script/Engine.PrimitiveComponent:GetPhysicsLinearVelocity"),
+            2, bone + sizeof(RigidPoint)};
+        auto* result = call.param<U::FStructProperty>(STR("ReturnValue"), bone, sizeof(RigidPoint), true);
+        if (!result || result->GetStruct().Get() != find<U::UScriptStruct>(vector_type) ||
+            !call.param<U::FNameProperty>(STR("BoneName"), 0, bone)) return false;
+        call.copy_at(0, U::FName{});
+        call.invoke(body);
+        RigidPoint current{};
+        std::memcpy(current.data(), result->ContainerPtrToValuePtr<void>(call.data.data()), sizeof(current));
+        return std::hypot(current[0], current[1], current[2]) <= .1;
+    }
+
+    bool displace_stationary_replica(U::AActor* actor, U::UObject* body, const RigidPoint& position,
+                                     const RigidPoint& force, double seconds)
+    {
+        engine::Call mass{body, STR("/Script/Engine.PrimitiveComponent:GetMass"), 1, sizeof(float)};
+        auto* result = mass.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
+        if (!result) return false;
+        mass.invoke(body);
+        const auto kg = result->GetPropertyValueInContainer(mass.data.data());
+        if (!std::isfinite(kg) || kg <= 0.f) return false;
+        const auto magnitude = std::hypot(force[0], force[1], force[2]);
+        if (!std::isfinite(magnitude) || magnitude <= 0. || !bounded(position)) return false;
+
+        // Advance by at most one frame's impulse travel. Keep the sweep enabled
+        // so the brief local prediction still respects solid geometry.
+        const auto scale = std::min(std::min(seconds, 1. / 30.) / kg, 12. / magnitude);
+        const U::FVector destination{position[0] + force[0] * scale, position[1] + force[1] * scale,
+            position[2] + force[2] * scale};
+        U::FHitResult obstruction{};
+        return actor->K2_SetActorLocation(destination, true, obstruction, true);
+    }
+
     RestingReplicaResult apply_resting_pose(U::UObject* actor, U::UObject* root, RigidPose pose, bool clear_motion)
     {
         const U::FWeakObjectPtr lifetime{actor}, body{root};
@@ -871,7 +922,7 @@ namespace silverfish::native_stock_prop_motion
     bool guest_rests_pending()
     {
         return guest_rest_work.count != 0 || guest_impacts_pending() || !guest_placed.impact_sleeps.empty() ||
-            guest_grip_check_due(Clock::now());
+            !guest_placed.impact_retries.empty() || guest_grip_check_due(Clock::now());
     }
 
     void settle_guest_after_physics(U::UWorld* world)
@@ -879,6 +930,7 @@ namespace silverfish::native_stock_prop_motion
         if (!U::IsInGameThreadRaw() || !guest_rests_pending()) return;
         const auto work = std::exchange(guest_rest_work, {});
         const auto impacts = std::exchange(guest_placed.impacts, {});
+        const auto retries = std::exchange(guest_placed.impact_retries, {});
         const auto& index = guest_placed.index;
         auto* viewer = static_cast<U::AActor*>(guest_placed.viewer.Get());
         auto* driver = index.driver.Get();
@@ -898,7 +950,7 @@ namespace silverfish::native_stock_prop_motion
         std::erase_if(sleepers, [&](const auto& entry) {
             if (!entry.actor.Get() || !entry.body.Get()) return true;
             if (now < entry.until) return false;
-            if (entry.deferred) expired[expired_count++] = entry;
+            if (entry.deferred || entry.displaced) expired[expired_count++] = entry;
             return true;
         });
         for (const auto& entry : std::span{expired.data(), expired_count})
@@ -906,7 +958,30 @@ namespace silverfish::native_stock_prop_motion
             auto* actor = entry.actor.Get();
             auto* body = entry.body.Get();
             if (body && prop_root(actor, world, false) == body && unheld_replica(viewer, actor, body) &&
-                read_replicated_pose(actor, true) == entry.pose) engine::invoke_empty(actor, movement_notify);
+                read_replicated_pose(actor, true) == entry.pose)
+            {
+                if (entry.displaced) (void)apply_resting_pose(actor, body, entry.pose, true);
+                engine::invoke_empty(actor, movement_notify);
+            }
+        }
+        for (const auto& retry : retries)
+        {
+            auto* actor = U::Cast<U::AActor>(retry.hit.actor.Get());
+            auto* body = retry.hit.body.Get();
+            if (!body || prop_root(actor, world, false) != body || !unheld_replica(viewer, actor, body) ||
+                read_replicated_pose(actor, true) != retry.host || body_pose(actor) != retry.local ||
+                !simulating(body) || !stationary_body(body)) continue;
+            const auto sleeping = std::ranges::find_if(sleepers, [&](const auto& entry) {
+                return entry.actor.Get() == actor && entry.body.Get() == body && entry.pose == retry.host && now < entry.until;
+            });
+            if (sleeping == sleepers.end()) continue;
+            // An acknowledged hit or a new host pose takes over through ordinary replication.
+            if (!displace_stationary_replica(actor, body, retry.local.position, retry.hit.force,
+                    std::chrono::duration<double>(now - retry.applied).count())) continue;
+            const auto current = std::ranges::find_if(sleepers, [&](const auto& entry) {
+                return entry.actor.Get() == actor && entry.body.Get() == body && entry.pose == retry.host;
+            });
+            if (current != sleepers.end()) current->displaced = true;
         }
         for (const auto& impact : impacts)
         {
@@ -914,6 +989,13 @@ namespace silverfish::native_stock_prop_motion
             auto* body = impact.body.Get();
             if (!body || prop_root(actor, world, false) != body || !unheld_replica(viewer, actor, body) ||
                 !simulating(body)) continue;
+            if (!actor->HasAnyFlags(U::RF_WasLoaded) && stationary_body(body))
+            {
+                // Some spawned replicas wake without integrating their impulse.
+                // Check once after the next physics frame if the host pose is unchanged.
+                if (const auto pose = read_replicated_pose(actor, true))
+                    guest_placed.impact_retries.push_back({impact, *pose, body_pose(static_cast<U::AActor*>(actor)), now});
+            }
             constexpr auto bone = sizeof(U::FName);
             engine::Call wake{body, STR("/Script/Engine.PrimitiveComponent:WakeRigidBody"), 1, bone};
             if (wake.param<U::FNameProperty>(STR("BoneName"), 0, bone) && !wake.target->GetReturnProperty())
