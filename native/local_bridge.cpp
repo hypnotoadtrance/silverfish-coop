@@ -508,6 +508,7 @@ namespace
         std::pair{"native-loot-adopt-outcome", NativeCommand::resident_crate_adopt},
         std::pair{"native-loot-recover-outcome", NativeCommand::resident_crate_adopt},
         std::pair{"native-loot-claim", NativeCommand::resident_crate_claim},
+        std::pair{"native-loot-claim-recover", NativeCommand::resident_crate_claim},
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
         std::pair{"native-loot-retire-runtime-escrows", NativeCommand::resident_runtime_crate_retire},
@@ -6100,13 +6101,13 @@ namespace
         const bool projecting = action == NativeCommand::resident_crate_project;
         const bool replenishment = action == NativeCommand::resident_crate_replenishment;
         const bool adopting = action == NativeCommand::resident_crate_adopt;
-        const bool recovering = adopting && fields[1] == "native-loot-recover-outcome";
+        const bool recovering_adoption = adopting && fields[1] == "native-loot-recover-outcome";
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
         const auto adopt_rows = adopting ? resident_adopt_rows(fields) : 0;
         const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
             : replenishment ? size >= 7 && size <= 14
-            : recovering ? size == 6
+            : recovering_adoption ? size == 6
             : adopting ? size >= adopt_rows && size <= adopt_rows + 21 && (size - adopt_rows) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
@@ -6173,9 +6174,10 @@ namespace
         else
         {
             const auto observed = active ? host::observe_ordinary(world, std::nullopt) : std::nullopt;
-            const bool hosted = observed && observed->phase == session::Phase::hosting && observed->roster &&
-                observed->connection && !observed->connection->pawns.empty() && observed->scope == scope;
-            auto* stock = hosted ? observed->connection->pawns.front().save : nullptr;
+            const auto* connection = observed && observed->phase == session::Phase::hosting &&
+                observed->connection && observed->scope == scope ? &*observed->connection : nullptr;
+            const bool hosted = connection && !connection->pawns.empty() && observed->roster;
+            auto* stock = hosted ? connection->pawns.front().save : nullptr;
             if (replenishment)
             {
                 const bool exact = stock && fields[2] == area && fields[3] == scope && native_scope_id(fields[4]) &&
@@ -6205,12 +6207,10 @@ namespace
                 // The worker serializes crate adoption. The receipt belongs to the
                 // host world and stock save, even if the guest or crate unloads.
                 static thread_local std::optional<Receipt> receipt;
-                const auto* connection = observed && observed->phase == session::Phase::hosting &&
-                    observed->connection && observed->scope == scope ? &*observed->connection : nullptr;
                 if (receipt && (!connection || !receipt->belongs_to(*connection))) receipt.reset();
                 const std::array identity{fields[0], fields[2], fields[3], fields[4], fields[5], std::string_view{scope}};
                 std::string_view error = "native_loot_outcome_host_scope_unavailable";
-                if (recovering)
+                if (recovering_adoption)
                 {
                     error = receipt && std::ranges::equal(receipt->identity, identity)
                         ? std::string_view{receipt->result} : "native_loot_outcome_receipt_unavailable";
@@ -6229,6 +6229,20 @@ namespace
             }
             else if (claiming)
             {
+                using Reply = std::shared_ptr<const std::string>;
+                using Receipt = ResidentMutationReceipt<Reply>;
+                static thread_local std::optional<Receipt> receipt;
+                if (receipt && (!connection || !receipt->belongs_to(*connection))) receipt.reset();
+                const std::array identity{fields[0], fields[2], fields[3], fields[4], fields[5], fields[6],
+                    fields[7], fields[8], fields[9], fields[10], std::string_view{scope}};
+                if (fields[1] == "native-loot-claim-recover" || (receipt && receipt->identity.front() == fields[0]))
+                {
+                    // The exact reply includes the final typed stack or wallet result.
+                    // Neither the claimant nor the source crate needs to remain loaded.
+                    publish_reply_frame(ticket, receipt && std::ranges::equal(receipt->identity, identity)
+                        ? receipt->result : std::make_shared<const std::string>("native-loot-claim-receipt-unavailable\n"));
+                    return;
+                }
                 bool retained{};
                 const auto result = stock ? claim_resident_escrow(*observed->roster, stock, scope, fields, retained)
                     : escrow::ClaimResult{false, "native_loot_claim_visit_unavailable"};
@@ -6253,6 +6267,11 @@ namespace
                 }
                 if (result.inventory)
                     append_loot_columns(output, {"native-pickup-inventory-row", result.inventory->guid, result.inventory->text});
+                auto reply = std::make_shared<const std::string>(std::move(output));
+                if (stock && native_scope_id(fields[0]))
+                    receipt = Receipt{world, stock, {identity.begin(), identity.end()}, reply};
+                publish_reply_frame(ticket, std::move(reply));
+                return;
             }
             else
             {

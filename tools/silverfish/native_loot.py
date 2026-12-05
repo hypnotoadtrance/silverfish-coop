@@ -9,7 +9,7 @@ from .authored_cash import CASH_RANGES
 from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container,
                             loot_capacity, random_lid, resident_dumpster, resident_placed_crate, resident_vehicle,
                             runtime_crate, valid_lid_angle, valid_loot_trait_calls)
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandNotSubmitted, command_with_receipt
 from .native_gold import valid_guid
 
 
@@ -52,6 +52,7 @@ INSPECTION_BYTES = "native_loot_inspection_reply_bytes"
 OPEN_REPLY_BYTES = "native_loot_open_reply_bytes"
 LID_TARGET_REPLY = "native-loot-lid-target"
 CLAIM = "native-loot-claim"
+CLAIM_RECOVER = "native-loot-claim-recover"
 CLAIM_ORIGIN_PENDING = "native_loot_origin_pending"
 CLAIM_REPLY_HEADER = "native-pickup-claim-reply\t1\n"
 CLAIM_REPLY_BYTES = "native_pickup_claim_reply_bytes"
@@ -74,8 +75,11 @@ def copy_pending_loot(state, *ledgers, character=None, cash=False):
     return candidate
 
 
-async def submit_loot_command(host, bridge, action, operation_id, *arguments, timeout, prior_mutation=False):
+async def submit_loot_command(host, bridge, action, operation_id, *arguments, timeout, prior_mutation=False,
+                              recover=None):
     try:
+        if recover is not None:
+            return await command_with_receipt(bridge, (action, *arguments), (recover, *arguments), timeout=timeout)
         return await bridge.command(action, *arguments, timeout=timeout)
     except LocalCommandNotSubmitted as error:
         # An unclaimed ticket cannot have changed the game. A preceding tool
@@ -1315,7 +1319,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         try:
             snapshot = await submit_loot_command(host, bridge, f"native-loot-{action}", operation_id, pawn, crate,
                                                  *arguments, timeout=2 if resident_open else 6,
-                                                 prior_mutation=tool_receipt is not None)
+                                                 prior_mutation=tool_receipt is not None,
+                                                 recover=CLAIM_RECOVER if resident else None)
         except TimeoutError:
             if not resident_open:
                 raise

@@ -5261,6 +5261,7 @@ class Bridge:
                           native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
                           native_crate_outcome.RECOVER,
+                          native_loot.CLAIM_RECOVER,
                           "native-resident-transport-stock", "native-resident-host-scripted-travel",
                           "native-resident-host-dream-travel",
                           MATRIX_TRAVEL,
@@ -5399,16 +5400,28 @@ class Bridge:
                 (native_stock_enemy_drops.BANK_REPLY_HEADER, native_stock_enemy_drops.BANK_REPLY_BYTES)
                 if action == native_stock_enemy_drops.BANK else (native_loot.CLAIM_REPLY_HEADER, native_loot.CLAIM_REPLY_BYTES)
             )
-            if action in (native_loot.CLAIM, native_authored_pickup.ACTION, native_loose_pickup.CLAIM,
-                          native_stock_enemy_drops.CLAIM, native_stock_enemy_drops.BANK) and raw.startswith(pickup_header):
+            resident_claim = (action == native_loot.CLAIM_RECOVER or action == native_loot.CLAIM
+                              and self.resident_host_native_status and len(fields) == 11)
+            if resident_claim and not raw.startswith(pickup_header):
+                raise LocalCommandReplyUnavailable("The stock crate pickup receipt is unavailable")
+            if action in (native_loot.CLAIM, native_loot.CLAIM_RECOVER, native_authored_pickup.ACTION,
+                          native_loose_pickup.CLAIM, native_stock_enemy_drops.CLAIM,
+                          native_stock_enemy_drops.BANK) and raw.startswith(pickup_header):
                 body = raw.removeprefix(pickup_header)
                 receipt = self._parse_status(body, cache=False)
                 if (not receipt or receipt.get("mode") != "host" or receipt.get("state") != "hosting"
                         or receipt.get("ack", {}).get("id") != fields[0]):
+                    if resident_claim:
+                        raise LocalCommandReplyUnavailable("The stock crate pickup receipt did not match the request")
                     raise RuntimeError("The local pickup receipt did not match the request")
                 ack = receipt["ack"]
                 if ack["result"] != "accepted":
                     raise RuntimeError(ack["message"] or f"The game declined the {action} command")
+                if resident_claim:
+                    wanted = "claim", crate_area(fields[3]), fields[2], fields[3], fields[5]
+                    claim = receipt.get("native_loot", {})
+                    if tuple(claim.get(key) for key in ("action", "map", "pawn", "crate", "escrow_slot")) != wanted:
+                        raise LocalCommandReplyUnavailable("The stock crate pickup receipt did not match the request")
                 receipt[pickup_bytes] = len(raw.encode("utf-8"))
                 return receipt
             combat = (native_guest_weapon if action in native_guest_weapon.COMPACT_ACTIONS else

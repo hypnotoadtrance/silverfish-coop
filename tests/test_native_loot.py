@@ -6,7 +6,7 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 from tools.silverfish import (
     link, native_host_save, native_loose_pickup, native_loot, native_stock_enemy_drops, native_world_loot, party, runtime,
@@ -936,7 +936,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await native_loot.perform(host, bridge, "host", "claim", target, OPERATION,
                                                    defer_save=True, resident=True), result)
         bridge.command.assert_awaited_once_with("native-loot-claim", PAWN, OTHER_CRATE, item["guid"], slot,
-                                                "3", "4", "5", "defer-save", "host", timeout=6)
+                                                "3", "4", "5", "defer-save", "host", timeout=6, command_id=ANY)
         host.queue_guest_save.assert_not_called()
         host.checkpoint_native.assert_not_awaited()
 
@@ -978,7 +978,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 await Host.service_resident_inventory_drops(host, bridge)
                 await Host.service_resident_inventory_drops(host, bridge)
                 bridge.command.assert_awaited_once_with("native-loot-claim", pawn, OTHER_CRATE, item["guid"], slot,
-                                                        "3", "4", "5", "defer-save", "host", timeout=6)
+                                                        "3", "4", "5", "defer-save", "host", timeout=6, command_id=ANY)
                 view.retire_claim.assert_awaited_once()
                 self.assertEqual(host.party[native_loot.STATE_KEY][OTHER_CRATE]["items"][0]["claimed_by"], "host")
                 host.checkpoint_native.assert_not_awaited()

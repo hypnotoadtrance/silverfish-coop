@@ -772,7 +772,38 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
         assert len(rows) <= 1, rows
         return rows[0] if rows else None
 
-    claim = await wait_for(accepted, "one authenticated guest stock pickup", timeout=19)
+    recovered = False
+    if stem == "stock-crate":
+        command = engine.bridge.local_bridge.command
+        applied, reads = [], []
+        apply_action, read_action = (action.encode("ascii") for action in (native_loot.CLAIM, native_loot.CLAIM_RECOVER))
+
+        async def lose_pickup_reply(payload, timeout, **options):
+            fields = payload.rstrip(b"\n").split(b"\t")
+            if (len(fields) == 11 and fields[1] in (apply_action, read_action)
+                    and fields[3:5] == [crate.encode("utf8"), item["guid"].encode("ascii")]):
+                if fields[1] == apply_action:
+                    reply = await command(payload, timeout, **options)
+                    assert reply.startswith(native_loot.CLAIM_REPLY_HEADER), reply
+                    applied.append((fields, reply))
+                    raise LocalCommandReplyUnavailable("crate pickup fixture withheld the committed reply")
+                reads.append(fields)
+                wrong = fields.copy()
+                wrong[4] = b"9" * 32
+                refused = await command(b"\t".join(wrong) + b"\n", timeout)
+                assert refused == "native-loot-claim-receipt-unavailable\n", refused
+                reply = await command(payload, timeout, **options)
+                assert len(applied) == 1 and reply == applied[0][1]
+                return reply
+            return await command(payload, timeout, **options)
+
+        with patch.object(engine.bridge.local_bridge, "command", lose_pickup_reply):
+            claim = await wait_for(accepted, "one authenticated guest stock pickup", timeout=19)
+        assert len(applied) == 1 and reads == [[applied[0][0][0], read_action, *applied[0][0][2:]]]
+        assert not host.stopping and not host.native_checkpoint_unsafe
+        recovered = True
+    else:
+        claim = await wait_for(accepted, "one authenticated guest stock pickup", timeout=19)
     receipt, = [row for row in host.party["receipts"][character] if row["id"] == claim["operation_id"]]
     assert receipt["result"]["native_loot_crate"] == crate and receipt["result"]["native_loot_claim"]["guid"] == item["guid"]
     assert receipt["request"] == [native_loot.CLAIM, item["guid"], crate]
@@ -806,7 +837,8 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
         proof["listener_distance_cm"] = distance
     assert checkpoint(engine)["revision"] == initial_revision
     assert fingerprint(engine.profile, engine.session_directory) == original
-    evidence = {**identity, **proof, "guest": peer, "pid": engine.pid, "checkpoint_unchanged": True, "verified": True}
+    evidence = {**identity, **proof, "guest": peer, "pid": engine.pid, "checkpoint_unchanged": True, "verified": True,
+                "committed_claim_receipt_recovered": recovered}
     runtime.write_json(shared / (CLAIM_COMPLETE if stem == "stock-crate" else f"b-{stem}-claim-proof.json"), evidence)
     return evidence
 

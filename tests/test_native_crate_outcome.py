@@ -331,6 +331,9 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
     async def test_resident_crate_adoption_and_claim_settle_once_in_memory(self):
         await self.check_resident_adoption_and_claim()
 
+    async def test_resident_crate_claim_recovers_the_typed_item_after_a_lost_reply(self):
+        await self.check_resident_adoption_and_claim(lose_claim_reply=True)
+
     async def test_resident_discovered_crate_claim_survives_the_checkpoint_view(self):
         self.crate = (f"LootCrate_Small_BP_C /ExampleMod/Containers/SupplyCrate.SupplyCrate_C "
                       f"{OBSERVATORY}.Observitory_P:PersistentLevel.SupplyCrate_1")
@@ -352,7 +355,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "runtime_crate_ended"):
             await transfer.accept(self.host, self.bridge, "friend", body, "c" * 32, resident=True)
 
-    async def check_resident_adoption_and_claim(self):
+    async def check_resident_adoption_and_claim(self, *, lose_claim_reply=False):
         character = str(uuid.UUID(int=1))
         operation = "a" * 32
         party.add_player(self.host.party, character)
@@ -364,8 +367,10 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.host.last_game.update(native_guest_save_retention=True, pawns={"guest": {"name": "guest pawn"}})
         self.host.checkpoint_native = AsyncMock()
         self.host.queue_guest_save = MagicMock()
+        submitted = None
 
         async def command(action, pawn, crate, *arguments, **options):
+            nonlocal submitted
             self.assertEqual((pawn, crate), ("guest pawn", self.crate))
             if action == transfer.ADOPT:
                 slot, owner, guid, class_path, text = arguments
@@ -373,8 +378,19 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                                  (character, self.item["guid"], self.item["class_path"], "(Ammo=1)"))
                 return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
             guid, slot, x, y, z, mode, owner = arguments
-            self.assertEqual((action, owner, guid, x, y, z, mode),
-                             (native_loot.CLAIM, character, self.item["guid"], "12", "30", "50", "defer-save"))
+            self.assertEqual((owner, guid, x, y, z, mode),
+                             (character, self.item["guid"], "12", "30", "50", "defer-save"))
+            if lose_claim_reply:
+                identity = options.get("command_id"), pawn, crate, arguments
+                if action == native_loot.CLAIM:
+                    self.assertIsNone(submitted, "A lost reply must not run the claim again")
+                    submitted = identity
+                    raise LocalCommandReplyUnavailable("The stock pickup completed but its reply was lost")
+                self.assertEqual(action, native_loot.CLAIM_RECOVER)
+                self.assertEqual(submitted, identity)
+                self.assertIsNotNone(identity[0])
+            else:
+                self.assertEqual(action, native_loot.CLAIM)
             return {"map": OBSERVATORY, "state": "hosting", native_loot.CLAIM_REPLY_BYTES: 1,
                     native_inventory_grant.PICKUP: {"guid": guid, "text": "(Ammo=1)"},
                     "native_loot": {"action": "claim", "map": OBSERVATORY, "pawn": pawn, "crate": crate,
@@ -400,7 +416,9 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((typed["guid"], typed["text"], typed["owner"], typed["epoch"]),
                          (self.item["guid"], "(Ammo=1)", character, self.epoch))
         self.assertNotIn(native_inventory_grant.PICKUP, self.host.party["receipts"][character][-1]["result"])
-        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.bridge.command.await_count, 3 if lose_claim_reply else 2)
+        self.assertFalse(self.host.stopping)
+        self.assertFalse(self.host.native_checkpoint_unsafe)
         self.host.checkpoint_native.assert_not_awaited()
         self.host.queue_guest_save.assert_called_once_with(character, "guest pawn", game=self.host.last_game)
 
