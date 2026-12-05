@@ -365,6 +365,7 @@ PRIVATE_NATIVE_PROOFS = frozenset(
         "STOCK_NPC_IDENTITY",
         "STOCK_NPC_BARTER", "STOCK_REST", "STOCK_INVENTORY_DROP", "STOCK_WORKBENCH",
         "STOCK_MUSHROOM", "STOCK_LOCKPICK", "STOCK_STASH", "STOCK_JAMMER", "STOCK_GUEST_CLOCK", "STOCK_LINGERING",
+        "STOCK_ANOMALY_MAP",
         "STOCK_SCRIPTED_TRAVEL", "STOCK_MAP_PACKAGE", "STOCK_DOCK_COMBAT", "STOCK_DOCK_RECONCILIATION",
         "STOCK_ACID_REJOIN",
         "STOCK_DOCK_SHOTGUN", "STOCK_DOCK_FLARE",
@@ -4097,7 +4098,7 @@ class Bridge:
                         jets.append({"location": [_finite(axis) for axis in fields[1:4]], "collision": fields[4] == "1",
                                      "particles_active": fields[5] == "1"})
                 elif (fields[0] == "native-angler-colors" and len(fields) == 10
-                      and data.get("map") == native_anomaly_effects.ANGLER_MAP and data.get("state") in {"hosting", "connected"}):
+                      and valid_campaign_package(data.get("map")) and data.get("state") in {"hosting", "connected"}):
                     lights = data.setdefault(native_anomaly_effects.ANGLER_COLORS, [])
                     values = [_finite(field) for field in fields[1:]]
                     row = [values[:3], values[3:]]

@@ -8,6 +8,7 @@ import time
 from .content_paths import asset_name
 from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
+from .native_map_preflight import valid_campaign_package
 
 
 KEY = "native_anomaly_cues"
@@ -261,9 +262,9 @@ class AnglerPlayback:
         self.retry = None
 
     async def project(self, client, frame, visit):
-        if not _current_roster(client, frame, visit) or visit[2] != ANGLER_MAP:
+        if not _current_roster(client, frame, visit) or not valid_campaign_package(visit[2]):
             return
-        lights = frame.get("actors")
+        lights = frame.get("lights")
         if type(lights) is not list or not 0 < len(lights) <= MAX_ANGLER_LAMPS:
             return
         if not all(valid_angler_colors(row) and all(abs(axis) <= 1e6 for axis in row[0]) for row in lights):
@@ -383,7 +384,8 @@ def valid_observer_opacity(row):
 
 
 def nearby_stock_frame(game, epoch, pawn, key, validator):
-    if game.get("state") != "hosting" or game.get("map") != ANGLER_MAP or not valid_id(epoch):
+    area = game.get("map")
+    if game.get("state") != "hosting" or not valid_campaign_package(area) or not valid_id(epoch):
         return None
     target = next((entry.get("location") for entry in game.get("pawns", {}).values() if entry.get("name") == pawn), None)
     if not valid_position(target):
@@ -391,7 +393,7 @@ def nearby_stock_frame(game, epoch, pawn, key, validator):
     nearby = [row for row in game.get(key, ()) if validator(row) and math.dist(row[0], target) <= 15500]
     if not nearby:
         return None
-    return {"map": ANGLER_MAP, "epoch": epoch, "actors": nearby[:MAX_ANGLER_LAMPS]}
+    return {"map": area, "epoch": epoch, "actors": nearby[:MAX_ANGLER_LAMPS]}
 
 
 def angler_frame(game, epoch, pawn):

@@ -146,29 +146,35 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_resident_angler_relays_two_stock_light_colors_in_the_admitted_visit(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
-        visit = session, epoch, ANGLER_MAP, "Player_FP_C_2"
+        area = "/ShelterPack/Maps/ServiceRoom"
+        visit = session, epoch, area, "Player_FP_C_2"
         client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
-        reply = {ANGLER_VIEW: {"map": ANGLER_MAP, "epoch": epoch}}
+        reply = {ANGLER_VIEW: {"map": area, "epoch": epoch}}
         client.bridge.command = AsyncMock(return_value=reply)
         colors = [1., .5, .0, .2, .3, .9]
-        actors = [[[308., -2., 9.], colors]]
-        frame = {"map": ANGLER_MAP, "epoch": epoch, "actors": actors}
+        status = (f"schema\t1\nseq\t42\nsession\thost\thosting\t{area}\t1\t1\n"
+                  f"pawn\tguest\t{visit[3]}\t100\t0\t0\t0\tController\t250\n"
+                  "native-angler-colors\t308\t-2\t9\t1\t.5\t0\t.2\t.3\t.9\n")
+        game = Bridge(Path("unused"), None)._parse_status(status)
+        self.assertEqual(game[ANGLER_COLORS], [[[308., -2., 9.], colors]])
+        frame = angler_frame(game, epoch, visit[3])
+        self.assertEqual(frame, {"map": area, "epoch": epoch, "lights": game[ANGLER_COLORS]})
         playback = AnglerPlayback()
         with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31):
             await playback.project(client, {**frame, "epoch": "d" * 32}, visit)
-            await playback.project(client, {**frame, "map": "/Game/Classes/Maps/Other"}, visit)
-            await playback.project(client, {**frame, "actors": [[[1e7, 0, 0], colors]]}, visit)
-            await playback.project(client, {**frame, "actors": [[[0, 0, 0], [1.1, *colors[1:]]]]}, visit)
+            await playback.project(client, {**frame, "map": ANGLER_MAP}, visit)
+            await playback.project(client, {**frame, "lights": [[[1e7, 0, 0], colors]]}, visit)
+            await playback.project(client, {**frame, "lights": [[[0, 0, 0], [1.1, *colors[1:]]]]}, visit)
             client.bridge.command.assert_not_awaited()
             await playback.project(client, frame, visit)
             await playback.project(client, frame, visit)
         client.bridge.command.assert_awaited_once_with(
-            RESIDENT_ANGLER, ANGLER_MAP, session, epoch, save, visit[3],
+            RESIDENT_ANGLER, area, session, epoch, save, visit[3],
             "308.00000,-2.00000,9.00000,1.00000,0.50000,0.00000,0.20000,0.30000,0.90000",
             timeout=.35, update_status=False, skip_if_busy=True,
         )
-        fields = ["ticket", RESIDENT_ANGLER, ANGLER_MAP, session, epoch]
-        raw = "\t".join(["native-resident-angler-reply", "1", "ticket", ANGLER_MAP, epoch, "accepted"]) + "\n"
+        fields = ["ticket", RESIDENT_ANGLER, area, session, epoch]
+        raw = "\t".join(["native-resident-angler-reply", "1", "ticket", area, epoch, "accepted"]) + "\n"
         self.assertEqual(angler_resident_reply(raw, fields), reply)
         with self.assertRaises(RuntimeError):
             angler_resident_reply(raw.replace(epoch, "d" * 32), fields)

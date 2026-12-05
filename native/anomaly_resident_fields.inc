@@ -33,12 +33,6 @@
             path == pyrogeist_class || path == angler_class || path == observer_class || path == shadow_class;
     }
 
-    bool resident_trap_allowed(std::wstring_view path, U::UWorld* world)
-    {
-        return !path.empty() && world && ((path != pyrogeist_class && path != angler_class && path != observer_class) ||
-            world->GetPathName() == crossroads_world);
-    }
-
     void remember_resident_angler(U::AActor* actor, U::UWorld* world, bool host);
     void remember_resident_observer(U::AActor* actor, U::UWorld* world, bool host);
     void remember_resident_shadow(U::AActor* actor, U::UWorld* world);
@@ -146,7 +140,7 @@
         if (classes.Num() == 0) return;
         // A guest skips a stock roll only when every configured result can be published.
         for (int index = 0; index < classes.Num(); ++index)
-            if (!resident_trap_allowed(resident_trap_path(entry->GetObjectPropertyValue(classes.GetRawPtr(index))), world)) return;
+            if (resident_trap_path(entry->GetObjectPropertyValue(classes.GetRawPtr(index))).empty()) return;
         if (guest) call.PreventOriginalFunctionCall();
         else if (!resident_field_spawn.call) resident_field_spawn = {&call, world, {}};
     }
@@ -177,7 +171,7 @@
         const auto path = resident_trap_path(actor->GetClassPrivate());
         if (path.empty() || !reflected::live(actor)) return;
         auto* world = actor->GetWorld();
-        if (!resident_trap_allowed(path, world)) return;
+        if (!world) return;
         const bool placed = actor->HasAnyFlags(U::RF_WasLoaded) && resident_placed_trap(path);
         if (silverfish::native_guest_join::ordinary_active() && guest_network_world(world))
         {
@@ -220,7 +214,7 @@
         if (resident_recover_trap < recovery.size())
         {
             const auto family_path = recovery[resident_recover_trap++];
-            if (auto* family = resident_trap_allowed(family_path, world) ? reflected::find<U::UClass>(family_path) : nullptr)
+            if (auto* family = reflected::find<U::UClass>(family_path))
             {
                 std::vector<U::AActor*> actors;
                 U::UGameplayStatics::GetAllActorsOfClass(world, family, actors);
@@ -242,7 +236,7 @@
             if (!reflected::live_actor(value, world)) continue;
             auto* actor = static_cast<U::AActor*>(value);
             const auto path = resident_trap_path(actor->GetClassPrivate());
-            if (!resident_trap_allowed(path, world) || !silverfish::native_zone::visible_actor_level(actor, world)) continue;
+            if (path.empty() || !silverfish::native_zone::visible_actor_level(actor, world)) continue;
             const bool placed = actor->HasAnyFlags(U::RF_WasLoaded) && resident_placed_trap(path);
             if (host && (placed || resident_field_child(actor))) publish_resident_trap(actor, path, placed);
             else if (!host && (placed || resident_trap_replica(actor)))

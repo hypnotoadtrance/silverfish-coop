@@ -28,7 +28,7 @@
 
     bool resident_observer_world(U::UWorld* world, bool host)
     {
-        return observer_enabled && world && world->GetPathName() == crossroads_world &&
+        return observer_enabled && world &&
             (host ? resident_listen_world(world) : silverfish::native_guest_join::ordinary_active() && guest_network_world(world));
     }
 
@@ -351,8 +351,7 @@
 
     void maintain_resident_observer_guest(U::UWorld* world)
     {
-        if (!world || !silverfish::native_guest_join::ordinary_active() || world->GetPathName() != crossroads_world ||
-            !guest_network_world(world)) return;
+        if (!resident_observer_world(world, false)) return;
         qualify_observer_scope(world, false);
         const auto now = Clock::now();
         if (!resident_observers.recovered)

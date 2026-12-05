@@ -231,7 +231,7 @@ namespace
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
         auto* instance = object(world, STR("OwningGameInstance"));
         auto* canonical = object(instance, STR("SaveSlot_Ref"));
-        if (!world || world->GetPathName() != crossroads_world ||
+        if (!world ||
             !silverfish::native_guest_regen::qualifies_detached_guest(pawn, object(pawn, STR("Save")), canonical)) return false;
         auto* body = static_cast<U::AActor*>(pawn);
         if (body->GetWorld() != world) return false;
@@ -319,7 +319,8 @@ namespace
             method->GetNumParms() != 1 || method->GetReturnProperty() || !frame.Locals()) return;
         auto* world = static_cast<U::AActor*>(actor)->GetWorld();
         auto* driver = object(world, STR("NetDriver"));
-        if (!world || world->GetPathName() != crossroads_world || !driver || object(driver, STR("World")) != world ||
+        if (!world || (!silverfish::native_host_resume::ordinary_active() && world->GetPathName() != crossroads_world) ||
+            !driver || object(driver, STR("World")) != world ||
             !property<U::FObjectProperty>(driver, STR("ServerConnection")) || object(driver, STR("ServerConnection"))) return;
         ++observer_offers;
 
@@ -988,9 +989,11 @@ namespace
             !binding || binding->GetPathName() != fire_class) return false;
         auto* role = property<U::FByteProperty>(actor, STR("Role"));
         if (!role || role->GetPropertyValueInContainer(actor) != 1) return false;
-        // Initial replication can run BeginPlay before the Instigator NetGUID resolves.
         auto* source = object(actor, STR("Instigator"));
-        return !source || (source->GetClassPrivate() && source->GetClassPrivate()->GetPathName() == pyrogeist_class);
+        if (source) return silverfish::weather_reflection::exact(source, pyrogeist_class);
+        // Preserve early suppression for the stock Crossroads jet before its Instigator resolves.
+        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        return world && world->GetPathName() == crossroads_world;
     }
 
     bool server_connection(U::UObject* driver, U::UObject* connection)
@@ -2219,6 +2222,7 @@ namespace
         const bool shadow_sphere = shadow_event && class_name == shadow && type->GetPathName() == shadow_class;
         const bool angler_lamp = angler_event && class_name == angler && type->GetPathName() == angler_class;
         const bool observing = observer_event && class_name == observer && type->GetPathName() == observer_class;
+        const bool special = pyrogeist_body || pyrogeist_jet || angler_lamp || observing;
         const bool fixed = fixed_event && binding && binding->GetFName() == fixed_prop_name &&
             binding->GetPathName() == fixed_prop && type->IsChildOf(static_cast<U::UClass*>(binding));
         if (!field && !trap && !roaming && !gravity_well && !pyrogeist_body && !pyrogeist_jet &&
@@ -2240,13 +2244,10 @@ namespace
             // Keep arming, blast creation, and queued graph continuations on the host.
             if (type->GetPathName() != electrode_class) return;
         }
-        else if (pyrogeist_body || pyrogeist_jet || angler_lamp || observing)
-        {
-            if (!world || world->GetPathName() != crossroads_world) return;
-        }
-        else if (!canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
+        else if (!special && !canister && !fixed && !roaming && !gravity_well && !shadow_sphere && !ball_radiation &&
                  (function->GetNumParms() != 6 || !trap_class(type))) return;
         const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
+        if (special && !resident_guest && (!world || world->GetPathName() != crossroads_world)) return;
         const auto trap_path = resident_guest ? resident_trap_path(type) : std::wstring_view{};
         const bool resident_observer = observing && trap_path == observer_class &&
             (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
@@ -2254,7 +2255,7 @@ namespace
             (name == overlap && (trap_path == vortex_class || trap_path == starburst_class || trap_path == burner_class)) ||
             (roaming_event && trap_path == roaming_teleport_class)) &&
             (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
-        const bool resident_special = resident_guest && stock_crossroads(world) &&
+        const bool resident_special = resident_guest &&
             (pyrogeist_body || pyrogeist_jet || angler_lamp) &&
             (actor->HasAnyFlags(U::RF_WasLoaded) || resident_trap_replica(actor));
         const bool resident_shadow = shadow_sphere && trap_path == shadow_class &&
@@ -2352,13 +2353,12 @@ namespace silverfish::native_anomaly_fields
     const std::string& ordinary_angler_rows(U::UWorld* world)
     {
         static const std::string empty;
-        return U::IsInGameThreadRaw() && stock_crossroads(world) && resident_listen_world(world) &&
-            silverfish::native_host_resume::ordinary_active() ? sample_angler_colors(world) : empty;
+        return U::IsInGameThreadRaw() && resident_listen_world(world) ? sample_angler_colors(world) : empty;
     }
 
     bool apply_ordinary_angler(U::UWorld* world, std::string_view frame)
     {
-        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() || !stock_crossroads(world) ||
+        if (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active() ||
             !guest_network_world(world) || frame.empty() || frame.size() > 4096 || frame.back() == '|') return false;
         std::vector<AnglerColorRow> rows;
         while (!frame.empty())

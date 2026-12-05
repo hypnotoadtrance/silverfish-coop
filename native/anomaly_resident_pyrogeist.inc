@@ -14,11 +14,6 @@
 
     thread_local PyrogeistJets resident_pyro_jets;
 
-    bool stock_crossroads(U::UWorld* world)
-    {
-        return world && world->GetPathName() == crossroads_world;
-    }
-
     bool stock_pyro_jet(U::AActor* actor)
     {
         auto* type = actor ? actor->GetClassPrivate() : nullptr;
@@ -39,17 +34,22 @@
     {
         if (!U::IsInGameThreadRaw() || guest_session || !stock_pyro_jet(actor)) return;
         auto* world = actor->GetWorld();
-        if (!stock_crossroads(world)) return;
+        if (!world) return;
+        auto* instigator = object(actor, STR("Instigator"));
+        if (instigator && !reflected::exact(instigator, pyrogeist_class)) return;
         const bool guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
         if (guest)
         {
             if (!resident_trap_replica(actor)) return;
-            resident_trap_bool(actor, STR("/Script/Engine.Actor:SetActorEnableCollision"),
-                STR("bNewActorEnableCollision"), false);
-            actor->SetActorTickEnabled(false);
+            if (instigator || world->GetPathName() == crossroads_world)
+            {
+                resident_trap_bool(actor, STR("/Script/Engine.Actor:SetActorEnableCollision"),
+                    STR("bNewActorEnableCollision"), false);
+                actor->SetActorTickEnabled(false);
+            }
         }
         else if (!silverfish::native_host_resume::ordinary_active() || !explosion_authority(actor, world) ||
-            !reflected::exact(object(actor, STR("Instigator")), pyrogeist_class)) return;
+            !instigator) return;
         if (before) return;
         auto& view = resident_pyro_jets;
         if (view.world.Get() != world) view = {world};
@@ -78,7 +78,7 @@
     {
         auto& view = resident_pyro_jets;
         if (view.world.Get() != world) view = {world};
-        if (!stock_crossroads(world) || guest_session ||
+        if (!world || guest_session ||
             (host ? !resident_listen_world(world) : !guest_network_world(world))) return;
         if (!host && !view.recovered)
         {
@@ -112,6 +112,11 @@
                     entry.completed = reflected::invoke_empty(jet, STR("/Script/Engine.Actor:ForceNetUpdate"));
             }
             else if (resident_trap_replica(jet) && resident_trap_replica(body))
+            {
+                resident_trap_bool(jet, STR("/Script/Engine.Actor:SetActorEnableCollision"),
+                    STR("bNewActorEnableCollision"), false);
+                jet->SetActorTickEnabled(false);
                 entry.completed = activate_resident_pyro_jet(jet);
+            }
         }
     }

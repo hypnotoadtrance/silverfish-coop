@@ -60,7 +60,7 @@
 
     void remember_resident_angler(U::AActor* actor, U::UWorld* world, bool host)
     {
-        if (!stock_crossroads(world) || !reflected::exact(actor, angler_class)) return;
+        if (!reflected::live_actor(actor, world) || !reflected::exact(actor, angler_class)) return;
         auto& view = angler_scope(world, host);
         if (std::ranges::any_of(view.lamps, [actor](const AnglerLamp& entry) { return entry.actor.Get() == actor; })) return;
         if (view.lamps.size() >= 32)
@@ -354,7 +354,7 @@
     void maintain_angler_view(U::UWorld* world, U::UObject* pawn)
     {
         auto& view = angler_scope(world, false);
-        if (!stock_crossroads(world) || view.lamps.empty()) return;
+        if (view.lamps.empty()) return;
         auto* controller = object(pawn, STR("Controller"));
         auto* camera = object(pawn, STR("Camera"));
         if (!reflected::live_actor(pawn, world) || object(controller, STR("Pawn")) != pawn ||

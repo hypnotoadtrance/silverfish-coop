@@ -47,6 +47,7 @@ STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_MELEE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF"
 STOCK_LINGERING_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LINGERING_PROOF"
+STOCK_ANOMALY_MAP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ANOMALY_MAP_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_GAS_LAMP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF"
@@ -7395,11 +7396,56 @@ async def prove_stock_lingering(shared, fixture, identity, *, engine=None, check
     record("host-proof" if host else "guest-proof", verified=True, checks=checks)
 
 
+async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, engine=None, checkpoint=None):
+    async def wait_phase(kind, phase):
+        return await message(shared / f"anomaly-map-{kind}-{phase}.json",
+                             lambda row: quick_slot_match(identity, row), timeout=12)
+
+    def record(kind, phase):
+        runtime.write_json(shared / f"anomaly-map-{kind}-{phase}.json", identity)
+
+    async def invoke(kind, action, result, retry=None):
+        async with asyncio.timeout(9):
+            while (reply := await fixture.action(243, f"sector-{action}-{kind}")) == retry:
+                await asyncio.sleep(.15)
+        assert reply == result, (kind, action, reply)
+
+    if engine:
+        revision = checkpoint(engine)["revision"]
+        baseline = fingerprint(engine.profile, engine.session_directory)
+    for index, kind in enumerate(("angler", "observer", "pyrogeist")):
+        if engine:
+            await wait_phase(kind, "guest-roll-suppressed")
+            try:
+                await invoke(index, "spawn", b"anomaly-sector-spawn\t1")
+                await invoke(index, "publish", b"anomaly-sector-published", b"anomaly_sector_waiting_publication")
+                record(kind, "host-published")
+                await wait_phase(kind, "guest-replica")
+            finally:
+                await invoke(index, "clear", b"anomaly-sector-cleared")
+        else:
+            await invoke(index, "spawn", b"anomaly-sector-spawn\t0")
+            record(kind, "guest-roll-suppressed")
+            await wait_phase(kind, "host-published")
+            await invoke(index, "read", b"anomaly-sector-passive", b"anomaly_sector_waiting_replica")
+            if kind == "angler":
+                await wait_for(lambda: client.angler_playback.applied,
+                               "the Observatory guest's Angler color update", timeout=8)
+            record(kind, "guest-replica")
+    if engine:
+        assert_checkpoint_unchanged(engine, checkpoint, revision, baseline)
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
     identity = {**identity, "map": OBSERVATORY, "inventory": before}
     runtime.write_json(shared / "a-travel-0.json", identity)
+    if os.environ.get(STOCK_ANOMALY_MAP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, identity, "a", prove_stock_anomaly_map(shared, fixture, identity, client=client),
+                           name="anomaly-map", area=OBSERVATORY, timeout=65)
     if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -8477,6 +8523,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
     guest = await message(shared / "a-travel-0.json", lambda row: row.get("session") == session, timeout=28)
     expected = await detached_inventory(engine.bridge, host, name, character, pawn)
     assert guest["inventory"] == expected
+    if os.environ.get(STOCK_ANOMALY_MAP_FLAG) == "1":
+        from ._native_stock_door_live_fixture import run_optional
+
+        await run_optional(shared, guest, "b", prove_stock_anomaly_map(shared, fixture, guest, engine=engine,
+                           checkpoint=checkpoint), name="anomaly-map", area=OBSERVATORY, timeout=65)
     if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
