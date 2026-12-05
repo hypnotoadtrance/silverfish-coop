@@ -273,14 +273,17 @@ class MeetBrokerTests(unittest.IsolatedAsyncioTestCase):
         host.pending_guest_saves["scout"] = (pawn, {})
         target = f"{host.zone_epoch}|{native_broker.STATION}"
 
-        async def command(action, verb, mode, actor, station, quest, *inspection, timeout):
+        async def command(action, verb, mode, actor, station, quest, *inspection, timeout, command_id=None):
             self.assertEqual((action, verb, actor, station), (board.BROKER_COMMAND, "turnin", pawn, native_broker.STATION))
             if quest == native_broker.DRILL_ID:
                 raise RuntimeError("stock_board_contract_wrong_turnin")
             self.assertEqual(quest, native_broker.QUEST_ID)
             applying = mode == "apply"
             if applying:
+                self.assertRegex(command_id, r"^[0-9a-f]{32}$")
                 self.assertEqual(inspection, (objective, "1", "2|-10|10000|1|0"))
+            else:
+                self.assertIsNone(command_id)
             row = (board.COMMAND, verb, mode, BLACK_MARKET, pawn, station, quest,
                    "applied" if applying else "qualified", "2", "-10" if applying else "2", "-10",
                    "300", "10300" if applying else "300", "3", "4" if applying else "3",
@@ -325,7 +328,7 @@ class MeetBrokerTests(unittest.IsolatedAsyncioTestCase):
         step = None
         unlocked = False
 
-        async def command(action, verb, mode, actor, source, selected, *inspection, timeout):
+        async def command(action, verb, mode, actor, source, selected, *inspection, timeout, command_id=None):
             nonlocal step
             self.assertEqual((action, verb, actor, source, selected),
                              (board.BROKER_OFFER_COMMAND, "start", pawn, speaker, quest))
@@ -333,11 +336,14 @@ class MeetBrokerTests(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("stock_board_contract_dialogue_predecessor_incomplete")
             before = step
             if mode == "apply":
+                self.assertRegex(command_id, r"^[0-9a-f]{32}$")
                 self.assertIsNone(before)
                 self.assertEqual(inspection, ("-", "-", "-|1|0|0|-"))
                 step = 1
             elif inspection:
                 self.fail("Inspection supplied mutation parameters")
+            else:
+                self.assertIsNone(command_id)
             state = "already" if before else "applied" if step else "qualified"
             row = (board.COMMAND, verb, mode, BLACK_MARKET, pawn, speaker, quest, state,
                    str(before or "-"), str(step or "-"), "-" if before else "1",
