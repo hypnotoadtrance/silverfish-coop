@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from tools.silverfish import native_crate_outcome, native_loot, native_world_loot, party, runtime
 from tools.silverfish.authored_loot import SMALL_CABINET as LAB_CABINET
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
 from ._native_resident_host_detached_save_fixture import fingerprint, message, wait_for, worker_events
@@ -569,20 +569,33 @@ async def host(shared, fixture, engine, host, identity, character, pawn, checkpo
         if crate == CRATE and name == "crate":
             command = engine.bridge.local_bridge.command
             reports = []
+            recoveries = []
             adopt = native_crate_outcome.ADOPT.encode("ascii")
+            recover = native_crate_outcome.RECOVER.encode("ascii")
 
-            async def refuse_first_adoption(payload, timeout, **options):
-                fields = payload.rstrip(b"\n").split(b"\t", 5)
-                if len(fields) == 6 and fields[1] == adopt and fields[3].decode("ascii") == crate:
-                    reports.append((fields[2], fields[3], fields[5]))
+            async def interrupt_adoption(payload, timeout, **options):
+                fields = payload.rstrip(b"\n").split(b"\t")
+                if len(fields) >= 6 and fields[1] == adopt and fields[3].decode("utf8") == crate:
+                    reports.append(fields)
                     if len(reports) == 1:
                         raise LocalCommandNotSubmitted("crate adoption fixture held the native command lane")
+                    reply = await command(payload, timeout, **options)
+                    assert reply.endswith("\taccepted\tadopted\n"), reply
+                    raise LocalCommandReplyUnavailable("crate adoption fixture withheld the committed reply")
+                if len(fields) == 6 and fields[1] == recover and fields[3].decode("utf8") == crate:
+                    recoveries.append(fields)
+                    stale = [b"9" * 32, *fields[1:]]
+                    reply = await command(b"\t".join(stale) + b"\n", timeout)
+                    assert reply.endswith("\terror\tnative_loot_outcome_receipt_unavailable\n"), reply
                 return await command(payload, timeout, **options)
 
-            with patch.object(engine.bridge.local_bridge, "command", refuse_first_adoption):
+            with patch.object(engine.bridge.local_bridge, "command", interrupt_adoption):
                 proof = await host_open(shared, fixture, engine, host, identity, character, pawn, checkpoint, crate, stem)
-            assert len(reports) == 2 and reports[0] == reports[1], reports
+            assert len(reports) == 2 and reports[0][2:4] == reports[1][2:4] and reports[0][5:] == reports[1][5:], reports
+            assert recoveries == [[reports[1][0], recover, *reports[1][2:6]]], recoveries
+            assert not host.stopping and not host.native_checkpoint_unsafe
             proof["busy_adoption_retried"] = True
+            proof["committed_adoption_receipt_recovered"] = True
         else:
             proof = await host_open(shared, fixture, engine, host, identity, character, pawn, checkpoint, crate, stem)
     except BaseException as error:

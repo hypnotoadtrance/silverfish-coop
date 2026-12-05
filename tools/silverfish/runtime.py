@@ -1096,7 +1096,7 @@ def _parse_stock_loot_item(fields: list[str]) -> dict:
 
 def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
     rows = [row.split("\t") for row in raw.splitlines()] if len(raw) <= 65536 and raw.endswith("\n") else []
-    adopter = request[1] == native_crate_outcome.ADOPT
+    adopter = request[1] in (native_crate_outcome.ADOPT, native_crate_outcome.RECOVER)
     crate, scope = request[3:5] if adopter else request[2:4]
     phase = "hosting" if adopter else "connected"
     area = crate_area(crate)
@@ -1106,8 +1106,10 @@ def _parse_crate_outcome(raw: str, request: tuple[str, ...]) -> dict:
         raise RuntimeError("The stock crate outcome receipt did not match the request")
     status, message = rows[0][7:]
     if status == "error" and message and len(rows) == 1:
+        if request[1] == native_crate_outcome.RECOVER and message == native_crate_outcome.RECEIPT_UNAVAILABLE:
+            raise LocalCommandReplyUnavailable(message)
         raise native_crate_outcome.Refused(message)
-    if status != "accepted":
+    if status != "accepted" or adopter and message != "adopted":
         raise RuntimeError("The stock crate outcome payload did not verify")
     result = {"map": area, "state": phase, "crate": crate, "scope": scope, "message": message}
     if (adopter or message == "unavailable") and len(rows) == 1:
@@ -5258,6 +5260,7 @@ class Bridge:
                           native_resident_placed_pickup.ACTION, native_resident_placed_pickup.VIEW,
                           native_resident_placed_pickup.RESPAWNS,
                           native_resident_inventory_drop.COMMAND, native_resident_inventory_drop.RELEASE,
+                          native_crate_outcome.RECOVER,
                           "native-resident-transport-stock", "native-resident-host-scripted-travel",
                           "native-resident-host-dream-travel",
                           MATRIX_TRAVEL,
@@ -5329,6 +5332,13 @@ class Bridge:
                 return self._local_resident_lifecycle_reply(raw, fields)
             if action == "native-guest-reload-input-fixture" and raw.startswith("native-resident-guest-reply\t"):
                 return self._local_resident_lifecycle_reply(raw, fields)
+            if action in (native_crate_outcome.ADOPT, native_crate_outcome.RECOVER) and self.resident_host_native_status:
+                try:
+                    return _parse_crate_outcome(raw, fields)
+                except (native_crate_outcome.Refused, LocalCommandReplyUnavailable):
+                    raise
+                except RuntimeError as error:
+                    raise LocalCommandReplyUnavailable("Invalid stock crate outcome receipt") from error
             if action in (native_crate_outcome.LOCAL_ROLL, native_crate_outcome.ADOPT):
                 return _parse_crate_outcome(raw, fields)
             if action in {"travel", "travel-party"} and raw.startswith("native-travel-reply\t"):

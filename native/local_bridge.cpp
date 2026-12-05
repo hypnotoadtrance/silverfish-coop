@@ -506,6 +506,7 @@ namespace
         std::pair{matrix_stock_action.data(), NativeCommand::resident_matrix_stock},
         std::pair{"native-loot-open", NativeCommand::resident_host_crate_open},
         std::pair{"native-loot-adopt-outcome", NativeCommand::resident_crate_adopt},
+        std::pair{"native-loot-recover-outcome", NativeCommand::resident_crate_adopt},
         std::pair{"native-loot-claim", NativeCommand::resident_crate_claim},
         std::pair{"native-loot-flush-escrows", NativeCommand::resident_crate_flush},
         std::pair{"native-loot-release-escrows", NativeCommand::resident_crate_release},
@@ -5575,6 +5576,25 @@ namespace
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
 
+    template <typename Result>
+    struct ResidentMutationReceipt
+    {
+        RC::Unreal::FWeakObjectPtr world, canonical;
+        std::vector<std::string> identity;
+        Result result;
+
+        static auto* save(const observation::Snapshot& connection)
+        {
+            return connection.pawns.empty() ? nullptr : connection.pawns.front().save;
+        }
+
+        bool belongs_to(const observation::Snapshot& connection) const
+        {
+            auto* current = save(connection);
+            return current && world.Get() == connection.world && canonical.Get() == current;
+        }
+    };
+
     struct ResidentDropClaim
     {
         RC::Unreal::FWeakObjectPtr world, stock;
@@ -6080,11 +6100,13 @@ namespace
         const bool projecting = action == NativeCommand::resident_crate_project;
         const bool replenishment = action == NativeCommand::resident_crate_replenishment;
         const bool adopting = action == NativeCommand::resident_crate_adopt;
+        const bool recovering = adopting && fields[1] == "native-loot-recover-outcome";
         const bool claiming = action == NativeCommand::resident_crate_claim;
         const auto size = fields.size();
         const auto adopt_rows = adopting ? resident_adopt_rows(fields) : 0;
         const bool valid = rolling ? size == 4 : opening ? size == 8 : projecting ? size == 5 || size == 6
             : replenishment ? size >= 7 && size <= 14
+            : recovering ? size == 6
             : adopting ? size >= adopt_rows && size <= adopt_rows + 21 && (size - adopt_rows) % 3 == 0
             : claiming ? size == 11 : size >= 3 && size <= 18;
         if (!claim_native_command(ticket, action, valid)) return;
@@ -6179,8 +6201,29 @@ namespace
             }
             else if (adopting)
             {
-                const auto error = stock ? adopt_resident_escrow(*observed->roster, stock, scope, fields)
-                    : "native_loot_outcome_host_scope_unavailable";
+                using Receipt = ResidentMutationReceipt<std::string>;
+                // The worker serializes crate adoption. The receipt belongs to the
+                // host world and stock save, even if the guest or crate unloads.
+                static thread_local std::optional<Receipt> receipt;
+                const auto* connection = observed && observed->phase == session::Phase::hosting &&
+                    observed->connection && observed->scope == scope ? &*observed->connection : nullptr;
+                if (receipt && (!connection || !receipt->belongs_to(*connection))) receipt.reset();
+                const std::array identity{fields[0], fields[2], fields[3], fields[4], fields[5], std::string_view{scope}};
+                std::string_view error = "native_loot_outcome_host_scope_unavailable";
+                if (recovering)
+                {
+                    error = receipt && std::ranges::equal(receipt->identity, identity)
+                        ? std::string_view{receipt->result} : "native_loot_outcome_receipt_unavailable";
+                }
+                else if (receipt && receipt->identity.front() == fields[0])
+                    error = "native_loot_outcome_command_id_reused";
+                else if (stock && native_scope_id(fields[0]))
+                {
+                    auto& recorded = receipt.emplace(Receipt{world, stock, {identity.begin(), identity.end()},
+                        "mutation_unverified_native_loot_outcome_adopt"});
+                    recorded.result = adopt_resident_escrow(*observed->roster, stock, scope, fields);
+                    error = recorded.result;
+                }
                 append_loot_columns(output, {"native-loot-outcome-reply", "1", fields[0], "hosting", area,
                     fields[3], fields[4], error.empty() ? "accepted" : "error", error.empty() ? "adopted" : error});
             }
@@ -8550,25 +8593,6 @@ namespace
         }
         return {};
     }
-
-    template <typename Result>
-    struct ResidentMutationReceipt
-    {
-        RC::Unreal::FWeakObjectPtr world, canonical;
-        std::vector<std::string> identity;
-        Result result;
-
-        static auto* save(const observation::Snapshot& connection)
-        {
-            return connection.pawns.empty() ? nullptr : connection.pawns.front().save;
-        }
-
-        bool belongs_to(const observation::Snapshot& connection) const
-        {
-            auto* current = save(connection);
-            return current && world.Get() == connection.world && canonical.Get() == current;
-        }
-    };
 
     silverfish::stock_board_contract::Result resident_board_result(const observation::Snapshot& connection,
         std::span<const std::string_view> fields, silverfish::stock_board_contract::Source source)

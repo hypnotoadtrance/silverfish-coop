@@ -8,13 +8,15 @@ from hashlib import sha256
 from . import native_host_save, native_inventory_grant, native_loot, party
 from .authored_loot import KEYED_LOCK_CLASSES, crate_area, valid_item_transform
 from .content_paths import actor_package, item_class_name
-from .local_bridge import LocalCommandNotSubmitted
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
 
 
 LOCAL_ROLL = "native-loot-roll-local"
 ADOPT = "native-loot-adopt-outcome"
+RECOVER = "native-loot-recover-outcome"
 REPORT = "native-loot-report-outcome"
 REPLY = "native-loot-outcome-reply"
+RECEIPT_UNAVAILABLE = "native_loot_outcome_receipt_unavailable"
 MAX_REPORT_BYTES = 24 * 1024
 TRAITS = {"temporary", "permanent", "backpack", "armor", "helmet", "equipment"}
 JUNK_FIELD = "junk="
@@ -164,13 +166,24 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
         arguments = (character, *lid, *junk, *arguments)
     host.native_checkpoint_unsafe = True
     try:
-        try:
-            proof = await bridge.command(ADOPT, pawn, crate, slot, *arguments, timeout=2, update_status=False)
-        except LocalCommandNotSubmitted as error:
-            host.native_checkpoint_unsafe = False
-            raise party.RuleError("native_loot_bridge_busy") from error
-        except TimeoutError:
-            proof = await bridge.command(ADOPT, pawn, crate, slot, *arguments, timeout=2, update_status=False)
+        request = ADOPT, pawn, crate, slot, *arguments
+        if resident:
+            read = RECOVER, pawn, crate, slot, character
+            proof = await command_with_receipt(bridge, request, read, timeout=2)
+        else:
+            try:
+                proof = await bridge.command(*request, timeout=2, update_status=False)
+            except TimeoutError as uncertain:
+                try:
+                    proof = await bridge.command(*request, timeout=2, update_status=False)
+                except LocalCommandNotSubmitted:
+                    raise uncertain
+    except LocalCommandInvalidPayload as error:
+        host.native_checkpoint_unsafe = False
+        raise party.RuleError("native_loot_outcome_invalid") from error
+    except LocalCommandNotSubmitted as error:
+        host.native_checkpoint_unsafe = False
+        raise party.RuleError("native_loot_bridge_busy") from error
     except Refused as error:
         if not str(error).startswith("mutation_unverified_"):
             host.native_checkpoint_unsafe = False

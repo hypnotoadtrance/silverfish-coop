@@ -149,6 +149,31 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                                        CROSSROADS, resident=True)
         self.bridge.command.assert_awaited_once()
 
+    async def test_resident_adoption_recovers_a_lost_reply_without_running_the_stock_roll_again(self):
+        operation = "a" * 32
+        body = transfer.report_body(self.epoch, self.crate, self.outcome)
+        receipt = None
+
+        async def command(action, pawn, crate, slot, character, *rows, command_id=None, **_options):
+            nonlocal receipt
+            identity = (command_id, pawn, crate, slot, character)
+            if action == transfer.ADOPT:
+                self.assertIsNone(receipt, "The native adoption was invoked twice")
+                receipt = identity
+                raise LocalCommandReplyUnavailable("The stock container opened but its reply was lost")
+            self.assertEqual(action, transfer.RECOVER)
+            self.assertEqual(receipt, identity)
+            self.assertIsNotNone(command_id)
+            self.assertFalse(rows)
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = command
+        result = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(result["native_loot_roll"]["items"], [self.item])
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), result)
+        self.assertEqual(self.bridge.command.await_count, 2)
+
     async def test_first_report_wins_and_a_retry_does_not_import_twice(self):
         operation = "a" * 32
         body = transfer.report_body(self.epoch, self.crate, self.outcome)
@@ -822,7 +847,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
         raw_status = {**next_frame, "sequence": 6}
         carry = client.world_loot.with_resident_readbacks
-        generation = f"{session}:0"
+        generation = session
         expected = {**raw_status, native_world_loot.KEY: observed[native_world_loot.KEY]}
         self.assertEqual(carry(raw_status, generation, self.epoch), expected)
         settling.set_result(roll)
