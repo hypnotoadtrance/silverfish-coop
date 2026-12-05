@@ -18,6 +18,28 @@ from tools.silverfish.travel import CROSSROADS, DEAD_BRIDGE, REFINERY
 
 
 class StockEnemyDropSchedulingTests(unittest.IsolatedAsyncioTestCase):
+    def test_snapshot_keeps_pinned_enemy_drops_after_they_leave_pickup_range(self):
+        drops = native_stock_enemy_drops
+        near, moving, unpinned, claimed, other_map = (f"{index:032x}" for index in range(5))
+        row = {"map": CROSSROADS, "class_path": "ammo", "ammo": 6, "claimed_by": None,
+               "transform": {"position": [2500.0, 0.0, 0.0]}}
+        fallback_id = native_world_loot.stock_enemy_identity(moving)
+        moving_id = "f" * 32
+        ledger = {drops.STATE: {
+            near: dict(row, transform={"position": [2000.0, 0.0, 0.0]}),
+            moving: row,
+            unpinned: dict(row, visual_id=moving_id),
+            claimed: dict(row, claimed_by="host", visual_id=moving_id),
+            other_map: dict(row, map=DEAD_BRIDGE, visual_id=moving_id),
+        }}
+        game = {"map": CROSSROADS, "pawns": {"local": {"location": [0.0, 0.0, 0.0]}}}
+        with patch.object(native_world_loot, "stock_enemy_identity", wraps=native_world_loot.stock_enemy_identity) as identity:
+            self.assertEqual(set(drops.published(ledger, game)), {near})
+            identity.assert_not_called()
+            self.assertEqual(set(drops.published(ledger, game, pinned={fallback_id})), {near, moving})
+            self.assertEqual(set(drops.published(ledger, game, pinned={moving_id})), {near, unpinned})
+            self.assertNotIn(near, [call.args[0] for call in identity.call_args_list])
+
     async def test_refused_stock_capture_keeps_host_and_other_drops_live(self):
         drops = native_stock_enemy_drops
         rows = {number: {"sequence": number, "map": CROSSROADS, "actor": f"item-{number}",

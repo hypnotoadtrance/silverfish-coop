@@ -31,11 +31,12 @@ def health_percent(current, maximum):
     return min(100, math.floor(current / maximum * 100 + .5)) if maximum else -1
 
 
-def members(host, exclude):
+def members(host, exclude, *, recipients=None):
     game = host.last_game
     if host.transitioning or host.stopping or game.get("state") != "hosting":
         return ()
-    recipients = host.native_recipients()
+    if recipients is None:
+        recipients = host.native_recipients()
     identities = game.get(PLAYER_ROWS, {})
     local = game.get("pawns", {}).get("local", {})
     players = host.party["players"]
@@ -61,8 +62,8 @@ def members(host, exclude):
     return tuple(sorted(rows))[:ROW_LIMIT]
 
 
-def frame(host, exclude):
-    rows = members(host, exclude)
+def frame(host, exclude, *, recipients=None):
+    rows = members(host, exclude, recipients=recipients)
     return {"map": host.last_game["map"], "epoch": host.zone_epoch, "rows": [list(row) for row in rows]} if rows else None
 
 

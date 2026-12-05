@@ -222,10 +222,10 @@ def published(data, game, *, pinned=()):
     visible = {}
     for guid, row in data.get(STATE, {}).items():
         if (row["map"] == area and row["claimed_by"] is None
-                and (stock_enemy_identity(guid, row.get("visual_id")) in pinned
-                     or any(math.dist(point, row["transform"]["position"]) <= 2000 for point in points))):
-            visible[guid] = {**{key: row[key] for key in ("map", "class_path", "transform", "ammo")},
-                             "settled": row.get("settled", False)}
+                and (any(math.dist(point, row["transform"]["position"]) <= 2000 for point in points)
+                     or (pinned and stock_enemy_identity(guid, row.get("visual_id")) in pinned))):
+            visible[guid] = {"map": area, "class_path": row["class_path"], "transform": row["transform"],
+                             "ammo": row["ammo"], "settled": row.get("settled", False)}
             if identity := row.get("visual_id"):
                 visible[guid]["visual_id"] = identity
     return visible

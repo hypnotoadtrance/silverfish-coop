@@ -94,7 +94,7 @@ class HostLooks:
         self.scope = None
         self.guests = {}
 
-    def _current(self, host):
+    def _current(self, host, recipients=None):
         game = host.last_game
         scope = game.get("map"), host.zone_epoch
         if scope != self.scope:
@@ -102,7 +102,7 @@ class HostLooks:
             self.guests.clear()
         if host.transitioning or host.stopping or game.get("state") != "hosting":
             return None, {}
-        return scope, host.native_recipients()
+        return scope, host.native_recipients() if recipients is None else recipients
 
     @staticmethod
     def _owner(host, character, member):
@@ -126,9 +126,9 @@ class HostLooks:
         if row == previous[2]:
             return identity[1]
 
-    def source_rows(self, host):
+    def source_rows(self, host, *, recipients=None):
         """Current authored looks keyed by guest character, with None for the host."""
-        scope, members = self._current(host)
+        scope, members = self._current(host, recipients)
         if scope is None:
             return {}
         rows = {}
@@ -141,14 +141,14 @@ class HostLooks:
                 rows[character] = row
         return rows
 
-    def rows(self, host, *, host_look, exclude=None):
-        sources = self.source_rows(host)
+    def rows(self, host, *, host_look, exclude=None, recipients=None):
+        sources = self.source_rows(host, recipients=recipients)
         rows = [row for seat, row in sources.items() if (host_look if seat is None else seat != exclude)]
         ids = Counter(decode_row(row)[0] for row in rows)
         return tuple(sorted(row for row in rows if ids[decode_row(row)[0]] == 1))[:LIMIT]
 
-    def frame(self, host, exclude):
-        rows = self.rows(host, host_look=True, exclude=exclude)
+    def frame(self, host, exclude, *, recipients=None):
+        rows = self.rows(host, host_look=True, exclude=exclude, recipients=recipients)
         return {"map": self.scope[0], "epoch": self.scope[1], "rows": list(rows)} if rows else None
 
 

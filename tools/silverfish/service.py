@@ -2947,7 +2947,8 @@ class Host:
         if self.resident_native_host and current_world and self.last_game.get("state") == "hosting":
             if (walls := self.last_game.get(native_exit_walls.KEY)) is not None:
                 gameplay[native_exit_walls.KEY] = {"map": self.last_game["map"], "epoch": self.zone_epoch, "shapes": walls}
-        member = self.native_recipients().get(character) if self.native_guest else None
+        recipients = self.native_recipients() if self.native_guest else {}
+        member = recipients.get(character)
         if (character and current_world and self.last_game.get("state") == "hosting"
                 and (cues := self.last_game.get(native_anomaly_effects.KEY))):
             origins = self.last_game.get(native_anomaly_effects.CUE_ORIGINS)
@@ -2967,9 +2968,9 @@ class Host:
                 gameplay[native_package_handoff_journal.FRAME] = package
             if self.resident_native_host and (board_inventory := self.board_inventory.frame(self, character, pawn)):
                 gameplay[native_board_contract.INVENTORY_KEY] = board_inventory
-            if self.resident_native_host and (looks := self.avatar_looks.frame(self, character)):
+            if self.resident_native_host and (looks := self.avatar_looks.frame(self, character, recipients=recipients)):
                 gameplay[resident_avatar.FRAME] = looks
-            if self.resident_native_host and (display := party_hud.frame(self, character)):
+            if self.resident_native_host and (display := party_hud.frame(self, character, recipients=recipients)):
                 gameplay[party_hud.KEY] = display
             if revision := self.guest_pickup_revisions.get(character):
                 gameplay[native_inventory_grant.PICKUP_REVISION] = revision
