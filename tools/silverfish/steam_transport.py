@@ -480,6 +480,9 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
+        if explicit_exit and departed == self.api.local_id and departed not in members:
+            self.leave()
+            return
         if explicit_exit and departed == self._owner and self.api.local_id in members and departed not in members:
             # The chat update can confirm departure before Steam promotes another owner.
             self.leave()

@@ -31,6 +31,7 @@ BROWSER_CANCEL = "steam-coop-browser-cancel.tsv"
 JOIN_OPENED = "steam-coop-join-opened.tsv"
 _DEFERRED_INVITE_TIMEOUT = 12.0
 _TITLE_OFFER_LIFETIME = 60.0
+_HOST_LOBBY_RETRY_DELAY = 5.0
 
 
 def _status(bridge: Path, state: str, **details):
@@ -393,12 +394,21 @@ class SteamSession:
                     _remove(bridge, HOST_OFFER, HOST_INVITE)
 
     async def _host_panel(self, bridge, address, port, fingerprint, control, access, pause_token, *, native_invite=None):
+        retry_at = 0.0
+        lobby_unavailable = False
+
         async def open_lobby():
+            nonlocal retry_at, lobby_unavailable
             try:
                 await self.transport.host(port, address=address, fingerprint=fingerprint, access=access)
             except (OSError, ValueError, RuntimeError):
-                _status(bridge, "lobby_unavailable", access=access)
+                if not lobby_unavailable:
+                    _status(bridge, "lobby_unavailable", access=access)
+                lobby_unavailable = True
                 return "retry"
+            finally:
+                retry_at = time.monotonic() + _HOST_LOBBY_RETRY_DELAY
+            lobby_unavailable = False
             _status(bridge, "lobby_open", access=access)
             with suppress(OSError):
                 control.event("steam_lobby_open", access=access)
@@ -442,6 +452,15 @@ class SteamSession:
                         control.event("steam_invite_unavailable")
                 finally:
                     publish_offer(token, offer_state)
+            elif (self.transport.lobby is None and time.monotonic() >= retry_at
+                  and not self.transport.waiting_for_lobby_callback(None)):
+                # Steam membership can end while the campaign listener is still running.
+                # Publish a replacement on that listener without restarting the save.
+                recovered_state = await open_lobby()
+                current_token = pause_token()
+                if current_token != last_token or recovered_state != offer_state:
+                    publish_offer(current_token, recovered_state)
+                last_token, offer_state = current_token, recovered_state
             await asyncio.sleep(.15)
         publish_offer(None, offer_state)
         _status(bridge, "unavailable", reason="steam_offline")

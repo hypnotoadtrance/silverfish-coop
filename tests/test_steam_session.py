@@ -1355,6 +1355,82 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(offer.exists())
         self.assertIsNone(host_api.presence)
 
+    async def test_confirmed_host_lobby_loss_republishes_the_running_campaign(self):
+        self.enterContext(patch.object(steam_session, "_HOST_LOBBY_RETRY_DELAY", .1))
+        host_api, host, mailbox = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        replacement_lobby = LOBBY + 1
+        store = self.enterContext(CampaignStore(self.directory / "campaign"))
+        control = self.enterContext(Control(self.directory / "host-run", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        authority.last_game = {"state": "hosting", "map": OBSERVATORY}
+        authority.last_seen = time.monotonic()
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True}, "",
+                                          steam_profile=host.transport.peer_profile)
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity,
+                                       authority.admit, authority.disconnected,
+                                       on_request=authority.guest_request, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        port = server.address[1]
+        profile = self.directory / "guest-profile"
+        profile.mkdir()
+        panel = Mock()
+        panel.take_pause_steam_invite.return_value = False
+
+        async def join(lobby):
+            row, = await guest.title_join.public_lobbies()
+            self.assertEqual((row.lobby, row.compatible), (lobby, True))
+            route = await guest.title_join.open_lobby(row.lobby)
+            self.assertEqual(route.fingerprint, fingerprint)
+            connection = await direct_ip.connect(profile, route.host, route.port, "", BUILD, service.PROTOCOL,
+                                                 verified_fingerprint=route.fingerprint, require_trust=True)
+            return route, connection
+
+        async with host.playing(role="host"), host.host_panel(
+            mailbox, "127.0.0.1", port, identity.certificate_pem, control, access="public",
+            pause_token=lambda: "open-pause", native_invite=panel,
+        ):
+            await self.ready(lambda: host_api.presence == LOBBY)
+            first_route, connection = await join(LOBBY)
+            created = await service._character_catalog(connection.session(), "Returning Scout", "d" * 32)
+            self.assertTrue(created["ok"], created)
+            guest_id = connection.details["guest_id"]
+            revision = store.status()["revision"]
+            await guest.title_join.cancel_title_route(first_route)
+            host_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE,
+                                       struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0))
+            await self.ready(lambda: not host_api.callbacks)
+            self.assertEqual(host.transport.lobby, LOBBY)
+
+            def create_lobby(*, access):
+                if attempts.call_count == 1:
+                    return 0
+                self.assertEqual(access, "public")
+                self.platform.members.add(HOST)
+                host_api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, replacement_lobby), 25))
+                return 25
+
+            with patch.object(host_api, "create_lobby", side_effect=create_lobby) as attempts:
+                self.platform.members.remove(HOST)
+                host_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE,
+                                           struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0))
+                await self.ready(lambda: host_api.presence == replacement_lobby, timeout=3)
+
+            self.assertEqual(attempts.call_count, 2)
+            self.assertEqual(host._role, "host")
+            self.assertEqual(host.transport._host, ("127.0.0.1", port))
+            self.assertEqual(host_api.left, [LOBBY])
+            with patch.object(guest_api, "list_lobbies", return_value=(replacement_lobby,)):
+                _, returning = await join(replacement_lobby)
+            self.assertEqual(returning.details["guest_id"], guest_id)
+            catalogue = await service._character_catalog(returning.session(), None, None)
+            self.assertEqual(catalogue["characters"], [created["character"]])
+            self.assertEqual(store.status()["revision"], revision)
+            self.assertFalse(authority.stopping)
+
     async def test_native_pause_invites_friends_without_lua_files(self):
         api, session, mailbox = await self.start(HOST, native_title=True)
         token = "a" * 32
