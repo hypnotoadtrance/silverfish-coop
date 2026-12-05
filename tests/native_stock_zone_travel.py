@@ -3563,6 +3563,7 @@ MOUNTED_JOURNAL_TABLE = "/Game/Classes/Libraries/DataTables/Quests_DT.SFCoopMoun
 MISSION_DOCUMENTS = {
     "mission-document": ("QPO_Data_01", "/Game/Classes/Libraries/DataTables/Quests_DT.Quests_DT"),
     "mission-document-mounted": ("SFCoop_MountedMissionDocument", MOUNTED_JOURNAL_TABLE),
+    "mission-document-stock-id": ("Photo_DB_Turrets", MOUNTED_JOURNAL_TABLE),
 }
 JOURNAL_DELTA_ROWS = tuple(f"SFCoop_JournalDelta_{index}" for index in range(8))
 RUNTIME_JOURNAL_QUEST = "Clt_Brandy"
@@ -5037,7 +5038,7 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         async with asyncio.timeout(12):
             while (activation := await fixture.action(68, "activate-quests")) == b"stock-simmi-waiting-dialogue":
                 await asyncio.sleep(.1)
-        assert activation == b"stock-simmi-activation-pressed\t2\t1\t1", activation
+        assert activation == b"stock-simmi-activation-pressed\t3\t1\t1\t1", activation
         settled = await message(shared / "b-stock-simmi-dialogue.json", match, timeout=15)
         rows = {}
         for quest, (step, final) in settled["quests"].items():
@@ -5045,8 +5046,8 @@ async def prove_guest_simmi(shared, fixture, client, identity):
 
         events = await wait_for(
             lambda: rows if (len(rows := [row for row in worker_events(client.control, since=start)
-                                         if row.get("event") == "native_stock_dialogue_relayed"]) == 2) else None,
-            "the two stock dialogue outcomes acknowledged by the host", timeout=8,
+                                         if row.get("event") == "native_stock_dialogue_relayed"]) == 3) else None,
+            "the three stock dialogue outcomes acknowledged by the host", timeout=8,
         )
         assert all(row["status"] == "applied" for row in events), events
         record = native_stock_quest_journal.DialogueInput(
@@ -5255,13 +5256,14 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
         return rows
 
     documents = await wait_for(mission_rows, "stock and mounted document assignments in the host journal", timeout=18)
-    source = MISSION_DOCUMENTS["mission-document-mounted"][1]
-    assert documents[MISSION_DOCUMENTS["mission-document-mounted"][0]].endswith("|" + source), documents
+    for quest, source in MISSION_DOCUMENTS.values():
+        if source == MOUNTED_JOURNAL_TABLE:
+            assert documents[quest].endswith("|" + source), documents
     runtime.write_json(shared / "b-stock-mission-documents.json", {**identity, "rows": documents})
     await message(shared / "a-stock-mission-documents.json", match, timeout=18)
     await prove_host_journal_delta(shared, fixture, host, identity)
     assert baseline == checkpoint(engine)["revision"]
-    quests = {MOUNTED_JOURNAL_QUEST: [1, 2], MOUNTED_JOURNAL_FOLLOWUP: [1, 2]}
+    quests = {quest: [1, 2] for quest in (MOUNTED_JOURNAL_QUEST, MOUNTED_JOURNAL_FOLLOWUP, FUEL_TANK_QUEST)}
 
     def table_quests():
         frame = host.stock_quest_journal.frame(OBSERVATORY, identity["visit"])
@@ -5269,7 +5271,7 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
                              frame.get("templates", {}).get(quest) == MOUNTED_JOURNAL_TABLE
                              for quest, value in quests.items())
 
-    await wait_for(table_quests, "both stock dialogue activations in the host journal", timeout=30)
+    await wait_for(table_quests, "all stock dialogue activations in the host journal", timeout=30)
     runtime.write_json(shared / "b-stock-simmi-dialogue.json", {**identity, "quests": quests})
     await message(shared / "a-stock-simmi-dialogue-proof.json", match, timeout=24)
     assert table_quests() and baseline == checkpoint(engine)["revision"]
@@ -5348,7 +5350,8 @@ async def prove_host_simmi(shared, fixture, host, identity, character, pawn, che
     assert len(turnins() or []) == 2
     assert await balances() == (before_host + total_xp, before_guest + total_xp, before_wallet + total_cash)
     for action in ("mounted-retire", "mounted-retire-child", "mounted-retire-companion",
-                   "mounted-retire-dialogue-start", "mounted-retire-dialogue-stock"):
+                   "mounted-retire-dialogue-start", "mounted-retire-dialogue-stock",
+                   "mounted-retire-dialogue-stock-id", "mounted-retire-document-stock-id"):
         assert await fixture.action(72, action) == b"stock-mounted-journal-absent"
     if stock_id_followup:
         assert await fixture.action(72, "mounted-retire-stock-id-child") == b"stock-mounted-journal-absent"

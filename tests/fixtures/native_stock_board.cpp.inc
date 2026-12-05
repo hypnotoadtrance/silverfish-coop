@@ -480,11 +480,13 @@ namespace
         return {};
     }
 
-    std::string stock_mission_document(const Seat& seat, bool mounted)
+    std::string stock_mission_document(const Seat& seat, std::string_view action)
     {
         constexpr auto path = STR("/Game/Classes/Items/Key_Items/MissionDoc_Data_01.MissionDoc_Data_01_C");
         constexpr auto use = STR("/Game/Classes/Items/Key_Items/MissionDoc_Master.MissionDoc_Master_C:Use_Item_Primary");
-        const std::string_view id = mounted ? "SFCoop_MountedMissionDocument" : "QPO_Data_01";
+        const bool mounted = action != "mission-document";
+        const std::string_view id = action == "mission-document-stock-id" ? "Photo_DB_Turrets" :
+            mounted ? "SFCoop_MountedMissionDocument" : "QPO_Data_01";
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
         auto* type = load_simmi_script_class(path);
@@ -562,7 +564,8 @@ namespace
         U::FScriptArrayHelper list(activate, activate->ContainerPtrToValuePtr<void>(prepared.get()));
         constexpr std::array names{STR("SFCoop_MountedQuestFixture"), STR("SFCoop_MountedQuestFollowup"),
             STR("SFCoop_MountedQuestCompanion")};
-        for (const auto* name : std::span{names}.first(redeem ? 3 : 2))
+        constexpr std::array activation_names{names[0], names[1], STR("Sab_Fuel_01")};
+        for (const auto* name : redeem ? names : activation_names)
         {
             const U::FName key{name, U::FNAME_Find};
             if (key.IsNone()) return "simmi_fixture_stock_activation_template_unavailable";
@@ -621,9 +624,10 @@ namespace
             for (const auto& target : observed.turnins) result.append("\t").append(target);
             return result;
         }
-        return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}", observed.activations.size(),
+        return std::format("stock-simmi-activation-pressed\t{}\t{}\t{}\t{}", observed.activations.size(),
             journal::active_step(save, "SFCoop_MountedQuestFixture").value_or(0),
-            journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0));
+            journal::active_step(save, "SFCoop_MountedQuestFollowup").value_or(0),
+            journal::active_step(save, "Sab_Fuel_01").value_or(0));
     }
 
     std::string stock_simmi_advance(const Seat& seat, U::UObject* simmi, U::AActor* board, std::string_view fixture_action)
@@ -749,8 +753,9 @@ namespace
 
     std::string stock_simmi_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
-        if (request.action == 68 && (request.pawn == "mission-document" || request.pawn == "mission-document-mounted"))
-            return stock_mission_document(seat, request.pawn == "mission-document-mounted");
+        if (request.action == 68 && (request.pawn == "mission-document" || request.pawn == "mission-document-mounted" ||
+                                   request.pawn == "mission-document-stock-id"))
+            return stock_mission_document(seat, request.pawn);
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* simmi = find<U::AActor>(stock_simmi_path);
         auto* board = silverfish::stock_board_contract::resolve_board(world, stock_simmi_board);

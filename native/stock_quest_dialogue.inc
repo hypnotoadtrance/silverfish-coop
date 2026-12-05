@@ -104,13 +104,16 @@ namespace
         auto* active = rows.entries.data(save);
         auto* row = rows.entries.find_value(active, *key);
         if (!source) return;
-        if (!row)
+        const int step = rows.step->GetPropertyValueInContainer(source);
+        if (step <= 0 || step > rows.final->GetPropertyValueInContainer(source)) return;
+        if (auto* stock = stock_table(rows))
         {
-            auto* stock = stock_table(rows);
-            const int step = rows.step->GetPropertyValueInContainer(source);
-            if (!stock || stock->FindRowUnchecked(*key) || step <= 0 ||
-                step > rows.final->GetPropertyValueInContainer(source)) return;
-            row = insert_quest(rows, active, *key, source, step);
+            const auto* base = stock->FindRowUnchecked(*key);
+            if (!row && !base) row = insert_quest(rows, active, *key, source, step);
+            // This quest was absent when the document was opened. Replace only
+            // the unchanged base row inserted by the stock AddQuest_ByName call.
+            else if (row && base && source != base && rows.row->Identical(row, base))
+                rows.row->CopyCompleteValue(row, source);
         }
         if (!host && row && rows.same_display(row, source) &&
             std::ranges::none_of(photo_guest.dialogue, [&](const auto& queued) {
@@ -234,10 +237,10 @@ void journal::observe_dialogue_choice(U::UWorld* world, bool host, std::span<Dia
         const auto key = known_name(quest.id);
         if (!key || quests.entries.find_value(active, *key) ||
             std::ranges::any_of(pending, [&](const auto& entry) { return entry.quest.id == quest.id; })) continue;
-        if (!stock->FindRowUnchecked(*key))
+        const auto* source = loaded_template(quests.type, quest.id, quest.table);
+        if (!source) continue;
+        if (source != stock->FindRowUnchecked(*key))
         {
-            const auto* source = loaded_template(quests.type, quest.id, quest.table);
-            if (!source) continue;
             const auto step = quests.step->GetPropertyValueInContainer(source);
             if (step <= 0 || step > quests.final->GetPropertyValueInContainer(source)) continue;
             // The selected stock card carries a table handle, but its activation looks up

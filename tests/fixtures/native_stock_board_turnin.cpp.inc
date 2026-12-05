@@ -413,6 +413,8 @@ namespace
         constexpr std::array names{
             std::pair{"mounted-retire-dialogue-start", dialogue_start_name},
             std::pair{"mounted-retire-dialogue-stock", stock_dialogue_start_name},
+            std::pair{"mounted-retire-dialogue-stock-id", STR("Sab_Fuel_01")},
+            std::pair{"mounted-retire-document-stock-id", STR("Photo_DB_Turrets")},
             std::pair{"mounted-retire-stock-id-child", runtime_quest_name},
             std::pair{"mounted-view-stock-id-child", runtime_quest_name},
         };
@@ -535,7 +537,7 @@ namespace
             const U::FName document_key{STR("SFCoop_MountedMissionDocument"), U::FNAME_Add};
             table->AddRow(document_key, companion_row, schema);
             if (!table->FindRowUnchecked(document_key)) return "stock_mounted_journal_document_unavailable";
-            for (const auto* key : {STR("SFCoop_MountedForcedGuest"), STR("Photo_DB_Turrets")})
+            for (const auto* key : {STR("SFCoop_MountedForcedGuest"), STR("Photo_DB_Turrets"), STR("Sab_Fuel_01")})
                 table->AddRow(U::FName{key, U::FNAME_Add}, companion_row, schema);
             for (int index = 0; index < journal_delta_rows; ++index)
                 table->AddRow(journal_delta_key(index), next, schema);
