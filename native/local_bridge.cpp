@@ -10509,6 +10509,14 @@ extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV2(
     return 1;
 }
 
+extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV3(
+    silverfish::steam_frame_timing::SampleWithWork* output, std::uint32_t size)
+{
+    if (!output || size != sizeof(*output)) return 0;
+    *output = silverfish::steam_frame_timing::collector.take_with_work();
+    return 1;
+}
+
 extern "C" __declspec(dllexport) std::uint64_t SilverfishBridgeStatusRevisionV1()
 {
     std::lock_guard lock(status_mutex);
@@ -11079,6 +11087,7 @@ namespace silverfish::local_bridge
         if (dispatch_campaign_map_package()) return;
         if (tick_selectable_resident_title(engine)) return;
         {
+            const steam_frame_timing::WorkTimer frame_work{steam_frame_timing::Work::resident_session};
             const IsolatedWorkTimer timer{engine_profile.max_resident_us};
             if (tick_native_resident_guest(engine) || tick_native_resident_host(engine)) return;
         }

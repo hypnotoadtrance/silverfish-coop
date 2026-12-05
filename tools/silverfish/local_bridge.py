@@ -217,6 +217,21 @@ class _FrameTimingSampleV2(ctypes.Structure):
     ]
 
 
+_FRAME_WORK = ("resident_session", "avatar_projection", "party_hud")
+
+
+class _FrameWorkTiming(ctypes.Structure):
+    _fields_ = [("calls", ctypes.c_uint64), ("micros", ctypes.c_uint64)]
+
+
+class _FrameTimingSampleV3(ctypes.Structure):
+    _fields_ = [
+        ("histogram", _FrameTimingSampleV2),
+        ("total_work", _FrameWorkTiming * len(_FRAME_WORK)),
+        ("longest_frame_work", _FrameWorkTiming * len(_FRAME_WORK)),
+    ]
+
+
 class SteamFrameTiming:
     """Drain opt-in game-thread timing without joining its command queue."""
 
@@ -227,8 +242,11 @@ class SteamFrameTiming:
             if library is None:
                 return None
             capture = library.SilverfishSteamFrameCaptureV1
-            sample = getattr(library, "SilverfishSteamFrameSampleV2", None)
-            buffer = _FrameTimingSampleV2() if sample is not None else _FrameTimingSample()
+            sample = getattr(library, "SilverfishSteamFrameSampleV3", None)
+            buffer = _FrameTimingSampleV3()
+            if sample is None:
+                sample = getattr(library, "SilverfishSteamFrameSampleV2", None)
+                buffer = _FrameTimingSampleV2() if sample is not None else _FrameTimingSample()
             if sample is None:
                 sample = library.SilverfishSteamFrameSampleV1
         except (AttributeError, OSError):
@@ -246,7 +264,8 @@ class SteamFrameTiming:
         sample = self._buffer
         if not self._sample(ctypes.byref(sample), ctypes.sizeof(sample)):
             return None
-        b = getattr(sample, "timing", sample)
+        histogram = getattr(sample, "histogram", sample)
+        b = getattr(histogram, "timing", histogram)
         if not (b.frames or b.missed_frames):
             return None
         stats = {field: getattr(b, field) for field in ("frames", "total_us", "over_33_ms", "over_50_ms", "missed_frames")}
@@ -256,8 +275,15 @@ class SteamFrameTiming:
                 longest.update(dispatch_us=b.longest_dispatch_us, engine_bracket_us=b.longest_engine_us,
                                title_hook_us=b.longest_title_us)
             stats["longest"] = longest
-        if isinstance(sample, _FrameTimingSampleV2):
-            stats["interval_counts"] = list(sample.interval_counts)
+        if isinstance(histogram, _FrameTimingSampleV2):
+            stats["interval_counts"] = list(histogram.interval_counts)
+        if isinstance(sample, _FrameTimingSampleV3):
+            for name, total, peak in zip(_FRAME_WORK, sample.total_work, sample.longest_frame_work, strict=True):
+                stats[f"{name}_calls"] = total.calls
+                stats[f"{name}_total_us"] = total.micros
+                if b.frames and peak.calls:
+                    longest[f"{name}_calls"] = peak.calls
+                    longest[f"{name}_us"] = peak.micros
         return stats
 
     def close(self):

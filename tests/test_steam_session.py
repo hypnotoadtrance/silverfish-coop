@@ -247,17 +247,20 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
                  "generation": "session", "zone_epoch": "visit", "transport": {"snapshot_received_bytes": 0}}
         initial = {"frames": 108, "total_us": 1_010_000, "over_33_ms": 0, "over_50_ms": 0, "missed_frames": 0,
-                   "longest": {"interval_us": 19_530}}
+                   "party_hud_calls": 20, "party_hud_total_us": 1_700,
+                   "longest": {"interval_us": 19_530, "party_hud_calls": 1, "party_hud_us": 230}}
         hitch = {"frames": 21, "total_us": 252_000, "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1,
+                 "party_hud_calls": 5, "party_hud_total_us": 420,
                  "longest": {"interval_us": 50_080, "dispatch_us": 60, "engine_bracket_us": 47_320,
-                             "title_hook_us": 1_140}}
+                             "title_hook_us": 1_140, "party_hud_calls": 1, "party_hud_us": 36}}
         report.sample(10, frame, (0, 0, 0, 0, 3), {})
         report.sample(11, frame, (10, 300, 10, 1_400, 3), {}, frame_timing=initial)
         report.sample(11.25, {**frame, "transport": {"snapshot_received_bytes": 135}}, (11, 350, 12, 1_600, 3), {},
                       frame_timing=hitch)
         totals = report.result("host", VERSION)["overall"]
         self.assertEqual(totals["frame_timing"], {"frames": 129, "total_us": 1_262_000,
-                                                  "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1})
+                                                  "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1,
+                                                  "party_hud_calls": 25, "party_hud_total_us": 2_120})
         self.assertEqual(totals["peak_receive_interval"]["frame_timing"], initial)
         slow = totals["slowest_frame_interval"]
         self.assertEqual((slow["map"], slow["lobby_members"], slow["received_bytes"], slow["frame_timing"]),

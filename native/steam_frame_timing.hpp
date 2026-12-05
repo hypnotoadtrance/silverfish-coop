@@ -36,6 +36,21 @@ namespace silverfish::steam_frame_timing
     static_assert(sizeof(SampleWithHistogram) ==
                   sizeof(Sample) + (interval_upper_us.size() + 1) * sizeof(std::uint64_t));
 
+    enum class Work : std::size_t { resident_session, avatar_projection, party_hud, count };
+
+    struct WorkTiming
+    {
+        std::uint64_t calls{}, micros{};
+    };
+    using WorkTimings = std::array<WorkTiming, static_cast<std::size_t>(Work::count)>;
+
+    struct SampleWithWork
+    {
+        SampleWithHistogram histogram;
+        WorkTimings total_work{}, longest_frame_work{};
+    };
+    static_assert(sizeof(SampleWithWork) == sizeof(SampleWithHistogram) + 12 * sizeof(std::uint64_t));
+
     class Collector
     {
         using Time = Clock::time_point;
@@ -43,13 +58,15 @@ namespace silverfish::steam_frame_timing
         {
             std::uint64_t session{};
             Time begin{}, dispatched{}, post{}, end{};
+            WorkTimings work{};
         };
 
         Tick tick_;
+        bool recording_tick_{};
         std::atomic<std::uint64_t> session_{};
         std::atomic<std::uint64_t> missed_{};
         std::mutex mutex_;
-        SampleWithHistogram sample_;
+        SampleWithWork sample_;
 
         static std::uint64_t elapsed(Time from, Time to)
         {
@@ -69,14 +86,20 @@ namespace silverfish::steam_frame_timing
             if (session_.load(std::memory_order_relaxed) != session) return;
             const auto interval = elapsed(tick_.begin, next);
             const auto bucket = std::lower_bound(interval_upper_us.begin(), interval_upper_us.end(), interval);
-            ++sample_.interval_counts[bucket - interval_upper_us.begin()];
-            auto& timing = sample_.timing;
+            ++sample_.histogram.interval_counts[bucket - interval_upper_us.begin()];
+            auto& timing = sample_.histogram.timing;
             ++timing.frames;
             timing.total_us += interval;
             timing.over_33_ms += interval >= 33334;
             timing.over_50_ms += interval >= 50000;
+            for (std::size_t index = 0; index < tick_.work.size(); ++index)
+            {
+                sample_.total_work[index].calls += tick_.work[index].calls;
+                sample_.total_work[index].micros += tick_.work[index].micros;
+            }
             if (interval <= timing.longest_us) return;
             timing.longest_us = interval;
+            sample_.longest_frame_work = tick_.work;
             const bool complete = tick_.dispatched >= tick_.begin && tick_.post >= tick_.dispatched &&
                                   tick_.end >= tick_.post && tick_.end <= next;
             timing.longest_phases_available = complete;
@@ -98,7 +121,8 @@ namespace silverfish::steam_frame_timing
         bool begin_dispatch()
         {
             const auto session = session_.load(std::memory_order_acquire);
-            if (!(session & 1)) return false;
+            recording_tick_ = (session & 1) != 0;
+            if (!recording_tick_) return false;
             const auto now = Clock::now();
             record(session, now);
             tick_ = {session, now};
@@ -116,14 +140,42 @@ namespace silverfish::steam_frame_timing
 
         void end_title() { tick_.end = Clock::now(); }
 
-        SampleWithHistogram take()
+        // These scopes run on the game thread alongside the tick hooks.
+        Time begin_work() const
+        {
+            return recording_tick_ ? Clock::now() : Time{};
+        }
+
+        void end_work(Work work, Time began)
+        {
+            if (began == Time{} || began < tick_.begin) return;
+            auto& sample = tick_.work[static_cast<std::size_t>(work)];
+            ++sample.calls;
+            sample.micros += elapsed(began, Clock::now());
+        }
+
+        SampleWithHistogram take() { return take_with_work().histogram; }
+
+        SampleWithWork take_with_work()
         {
             const std::lock_guard lock(mutex_);
-            auto taken = std::exchange(sample_, SampleWithHistogram{});
-            taken.timing.missed = missed_.exchange(0, std::memory_order_relaxed);
+            auto taken = std::exchange(sample_, SampleWithWork{});
+            taken.histogram.timing.missed = missed_.exchange(0, std::memory_order_relaxed);
             return taken;
         }
     };
 
     inline Collector collector;
+
+    class WorkTimer
+    {
+        const Work work_;
+        const Clock::time_point began_;
+
+    public:
+        explicit WorkTimer(Work work) : work_(work), began_(collector.begin_work()) {}
+        ~WorkTimer() { collector.end_work(work_, began_); }
+        WorkTimer(const WorkTimer&) = delete;
+        WorkTimer& operator=(const WorkTimer&) = delete;
+    };
 }

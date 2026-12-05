@@ -164,6 +164,7 @@
     void advance_party_hud(const observation::Snapshot& seat,
         std::span<const ResidentAvatarProjection::PartyMember> members)
     {
+        const auto work = silverfish::steam_frame_timing::WorkTimer{silverfish::steam_frame_timing::Work::party_hud};
         if (members.empty()) { party_surface::clear_party_hud(); return; }
         std::array<party_surface::PartyRow, party_peer_limit> rows{};
         std::array<std::optional<std::int32_t>, observation::host_roster_limit + 1> ids{};
@@ -215,13 +216,16 @@
             clear_resident_avatar_projection();
             return;
         }
-        avatar_view::sync(seat, avatar_projection.session, avatar_projection.visit, avatar_projection.peers);
-        avatar_equipment::retain(seat.world, avatar_projection.visit, avatar_projection.peers);
-        for (const auto& peer : avatar_projection.peers)
-            if (const auto rig = avatar_view::components(seat.world, peer.player_id))
-                avatar_equipment::sync(seat.world, peer, *rig);
-        render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
-            avatar_projection.peers);
+        {
+            const auto work = silverfish::steam_frame_timing::WorkTimer{silverfish::steam_frame_timing::Work::avatar_projection};
+            avatar_view::sync(seat, avatar_projection.session, avatar_projection.visit, avatar_projection.peers);
+            avatar_equipment::retain(seat.world, avatar_projection.visit, avatar_projection.peers);
+            for (const auto& peer : avatar_projection.peers)
+                if (const auto rig = avatar_view::components(seat.world, peer.player_id))
+                    avatar_equipment::sync(seat.world, peer, *rig);
+            render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
+                avatar_projection.peers);
+        }
         advance_party_hud(seat, avatar_projection.party);
         if (environment_enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"))
         {
