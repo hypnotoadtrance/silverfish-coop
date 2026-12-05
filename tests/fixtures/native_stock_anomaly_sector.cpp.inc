@@ -5,13 +5,13 @@
     };
     std::array<U::FWeakObjectPtr, anomaly_sector_classes.size()> anomaly_sector_actors;
 
-    struct PyroContactWitness
+    struct AnomalyFixturePose
     {
         U::FWeakObjectPtr pawn;
         U::FVector origin;
         U::FRotator facing;
     };
-    std::optional<PyroContactWitness> pyro_contact;
+    std::optional<AnomalyFixturePose> pyro_contact;
 
     std::string stock_pyro_contact(const Seat& seat, U::UWorld* world, U::AActor* local,
                                    std::string_view verb, bool host)
@@ -84,11 +84,110 @@
             const auto x = at.X() + 420. * std::cos(away + turn), y = at.Y() + 420. * std::sin(away + turn);
             const auto ground = floor.ground(guest, local, body, x, y, at.Z() + 350., at.Z() - 350.);
             if (!ground || !guest->K2_TeleportTo(U::FVector{x, y, *ground + 94.}, facing)) continue;
-            pyro_contact = PyroContactWitness{guest, origin, facing};
+            pyro_contact = AnomalyFixturePose{guest, origin, facing};
             if (!stock_fixture_publish_guest_pose(seat, guest)) return "pyro_guest_pose_unverified";
             return std::format("pyro-entered\t{:.4f}\t{:.4f}", *initial, *host_health);
         }
         return "pyro_no_clear_contact_lane";
+    }
+
+    U::FWeakObjectPtr observer_offering_item;
+    std::optional<AnomalyFixturePose> observer_pickup_pose;
+
+    std::string stock_observer_offering(const Seat& seat, U::UWorld* world, U::AActor* local,
+                                        std::string_view verb, Role role)
+    {
+        const bool host = role == Role::host;
+        auto* observer = U::Cast<U::AActor>(anomaly_sector_actors[1].Get());
+        if (!stock_actor(observer, world, host ? 3 : 1)) return "observer_fixture_body_unavailable";
+        auto* offering = U::Cast<U::AActor>(observer_offering_item.Get());
+        if (host && verb == "observer-stage")
+        {
+            constexpr auto path = STR("/Game/Classes/Items/Item_Jewely.Item_Jewely_C");
+            auto* type = load_simmi_script_class(path);
+            auto* guest = stock_merchant_remote(seat, {});
+            if (!type || !stock_actor(guest, world, 3) || offering) return "observer_fixture_stage_unavailable";
+            // Use a real ground lane so the stock reward can be reached on foot.
+            CrateFixtureFloor floor;
+            if (!floor.qualified()) return "observer_fixture_ground_unavailable";
+            const auto center = local->K2_GetActorLocation();
+            std::optional<FixtureVector> lane;
+            for (const auto& offset : {FixtureVector{-460., 0., 0.}, FixtureVector{0., 460., 0.},
+                                      FixtureVector{0., -460., 0.}, FixtureVector{460., 0., 0.}})
+            {
+                const auto x = center.X() + offset[0], y = center.Y() + offset[1];
+                const auto ground = floor.ground(local, local, observer, x, y, center.Z() + 150., center.Z() - 260.);
+                if (!ground) continue;
+                const auto step = floor.ground(local, local, observer, x, y + 110., *ground + 90., *ground - 90.);
+                const auto source = floor.ground(local, local, observer, x + 265., y, *ground + 90., *ground - 90.);
+                if (step && source && std::abs(*step - *ground) < 45. && std::abs(*source - *ground) < 45.)
+                {
+                    lane = FixtureVector{x, y, *ground + 90.};
+                    break;
+                }
+            }
+            if (!lane || !silverfish::native_actor_pose::set_location_rotation(observer, *lane, {0., 0., 0.}))
+                return "observer_fixture_ground_unavailable";
+            const auto at = observer->K2_GetActorLocation();
+            auto* item = stock_weather_spawn(world, local, type, U::FVector{at.X() + 265., at.Y(), at.Z()},
+                1, [&](U::AActor* actor) {
+                    auto* value = field<U::FIntProperty>(actor, STR("Value"));
+                    auto* instigator = field<U::FObjectProperty>(actor, STR("Instigator"));
+                    if (!value || !instigator || !instigator->GetPropertyClass().Get() || !guest->IsA(instigator->GetPropertyClass().Get())) return false;
+                    value->SetPropertyValueInContainer(actor, 2500);
+                    instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(actor), guest);
+                    return true;
+                });
+            if (!stock_actor(item, world, 3)) return "observer_fixture_item_spawn_unavailable";
+            observer_offering_item = item;
+            return "observer-offering-staged";
+        }
+        if (host && verb == "observer-impact")
+        {
+            if (!stock_actor(offering, world, 3)) return "observer_fixture_offering_unavailable";
+            auto* value = field<U::FIntProperty>(offering, STR("Value"));
+            if (!value) return "observer_fixture_offering_value_unavailable";
+            value->SetPropertyValueInContainer(offering, 2500);
+            const auto at = observer->K2_GetActorLocation();
+            return silverfish::native_actor_pose::set_location_rotation(offering, {at.X(), at.Y(), at.Z()}, {0., 0., 0.})
+                ? "observer-offering-contact" : "observer_fixture_contact_unverified";
+        }
+        if (host && verb == "observer-consumed")
+            return stock_actor(offering, world, 3) ? "observer-offering-present" : "observer-offering-consumed";
+
+        const auto delimiter = verb.find('|');
+        const auto action = verb.substr(0, delimiter);
+        const auto argument = delimiter == verb.npos ? std::string_view{} : verb.substr(delimiter + 1);
+        if (!host && action == "observer-inventory")
+            return quick_slot_fixture_run(seat, ZoneFixtureRequest{{}, std::string{argument}, 133, 0}, role);
+        if (!host && action == "observer-restore")
+        {
+            if (!observer_pickup_pose) return "observer-pickup-restored";
+            const auto prior = std::exchange(observer_pickup_pose, std::nullopt);
+            return prior->pawn.Get() == local && local->K2_TeleportTo(prior->origin, prior->facing)
+                ? "observer-pickup-restored" : "observer_fixture_pose_unverified";
+        }
+        auto* reward = stock_drop_actor(world, argument);
+        if (!reward || !reward->GetActorEnableCollision() || !bool_field(reward, STR("bHidden"), false))
+            return "observer-reward-absent";
+        if (action == "observer-read") return "observer-reward-visible";
+        if (host || action != "observer-pickup" || !silverfish::native_guest_drop_projection::owns_actor(reward))
+            return "observer_fixture_action_unavailable";
+        auto* box = object_field(reward, STR("Box"));
+        const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+        if (!point || box->GetOuterPrivate() != reward) return "observer_fixture_reward_box_unavailable";
+        if (!observer_pickup_pose)
+            observer_pickup_pose = AnomalyFixturePose{local, local->K2_GetActorLocation(), local->K2_GetActorRotation()};
+        std::size_t lane{};
+        std::string result = "no_floor_lane";
+        for (unsigned attempt = 0; attempt != 8; ++attempt)
+        {
+            if (!stock_merchant_approach(seat, local, reward, *point, attempt != 0, lane)) break;
+            result = stock_pickup_press(seat, reward, box, "SILVERFISH_COOP_NATIVE_STOCK_ANOMALY_MAP_PROOF");
+            if (result == "stock_interact_pressed") return result;
+        }
+        return std::format("observer_fixture_pickup_unverified\t{}\t{:.2f},{:.2f},{:.2f}", result,
+            (*point)[0], (*point)[1], (*point)[2]);
     }
 
     std::string stock_anomaly_sector(const Seat& seat, std::string_view verb, Role role)
@@ -100,6 +199,7 @@
             session::world_package(world) != "/Game/Classes/Maps/Maps_OverWorld/Observitory_P")
             return "anomaly_sector_wrong_world";
         if (verb.starts_with("pyro-")) return stock_pyro_contact(seat, world, pawn, verb, host);
+        if (verb.starts_with("observer-")) return stock_observer_offering(seat, world, pawn, verb, role);
         if (verb.empty()) return "anomaly_sector_unknown_type";
         const auto kind = verb.back();
         if (kind < '0' || kind >= '0' + anomaly_sector_classes.size()) return "anomaly_sector_unknown_type";
@@ -110,6 +210,12 @@
         if (host && verb.starts_with("sector-clear-"))
         {
             if (auto* actor = U::Cast<U::AActor>(known.Get()); stock_actor(actor, world, 3)) actor->K2_DestroyActor();
+            if (index == 1)
+            {
+                if (auto* item = U::Cast<U::AActor>(observer_offering_item.Get()); stock_actor(item, world, 3))
+                    item->K2_DestroyActor();
+                observer_offering_item.Reset();
+            }
             known.Reset();
             return "anomaly-sector-cleared";
         }

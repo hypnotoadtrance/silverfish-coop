@@ -7505,6 +7505,91 @@ async def prove_stock_pyro_contact(fixture, *, engine, wait_phase, record):
                published=published, stock_hits=hits)
 
 
+async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase, record):
+    worker = fixture.worker
+
+    async def action(verb, key=None):
+        return await fixture.action(243, "observer-" + verb + ("|" + key if key else ""))
+
+    async def await_reply(verb, expected, pending, key=None):
+        async with asyncio.timeout(8):
+            while (reply := await action(verb, key)) == pending:
+                await asyncio.sleep(.08)
+        assert reply == expected, (verb, reply)
+
+    def is_artifact(row):
+        return row.get("class_path", "").startswith("/Game/Classes/Items/Artifacts/Art_Tesseract_")
+
+    if engine:
+        started = time.time()
+        assert await action("stage") == b"observer-offering-staged"
+        assert await action("impact") == b"observer-offering-contact"
+        await await_reply("consumed", b"observer-offering-consumed", b"observer-offering-present")
+
+        def births():
+            return [row for row in worker_events(worker.control, since=started)
+                    if row.get("event") == "native_resident_inventory_drop_published"
+                    and row.get("map") == identity["map"] and is_artifact(row)]
+
+        first = await wait_for(births, "the Observer's stock artifact publication", timeout=12)
+        assert len(first) == 1, first
+        drop = first[0]
+        assert drop["quantity"] == 1, drop
+        await await_reply("read", b"observer-reward-visible", b"observer-reward-absent", drop["actor"])
+        record("observer", "reward-published", drop=drop)
+
+        def claims():
+            return [row for row in worker_events(worker.control, since=started)
+                    if row.get("event") == "native_resident_inventory_drop_claimed"
+                    and row.get("drop_id") == drop["drop_id"]]
+
+        settled = await wait_for(claims, "the guest's stock claim on the Observer reward", timeout=15)
+        assert len(settled) == 1, settled
+        claim = settled[0]
+        assert (claim["claimed_by"], claim["guid"], claim["class_path"]) == (
+            identity["character"], drop["guid"], drop["class_path"]), claim
+        assert drop["drop_id"] not in worker.party.get(native_guest_drop_record.STATE, {})
+        await await_reply("read", b"observer-reward-absent", b"observer-reward-visible", drop["actor"])
+        pawn = worker.native_recipients()[identity["character"]]["pawn"]
+        inventory = await engine.bridge.capture_guest_inventory(
+            identity["session"], identity["visit"], identity["map"], identity["character"], pawn)
+        expected = [claim["inventory_guid"].encode("ascii"), claim["class_path"].encode("ascii")]
+        matches = [parts for line in inventory.splitlines() if (parts := line.split(b"\t", 5))[3:5] == expected]
+        assert len(matches) == 1 and matches[0][:2] == [b"item", b"backpack"], matches
+        record("observer", "reward-claimed", claim=claim)
+        projected = await wait_phase("observer", "reward-collected")
+        assert projected["guid"] == claim["inventory_guid"] and len(births()) == len(claims()) == 1
+    else:
+        drop = (await wait_phase("observer", "reward-published"))["drop"]
+        item_id = native_world_loot.player_drop_identity(drop["drop_id"])
+
+        def settled_replica():
+            row = worker.last_game.get(native_world_loot.KEY, {}).get(item_id)
+            if (row and not row.get("moving") and row.get("class_path") == drop["class_path"]
+                    and worker.stock_interaction_scope() == (
+                        identity["session"], identity["visit"], identity["map"], identity["pawn"])):
+                return row
+
+        item = await wait_for(settled_replica, "the exact stock Observer reward on the guest", timeout=10)
+        actor = item["actor"]
+        await await_reply("read", b"observer-reward-visible", b"observer-reward-absent", actor)
+        try:
+            pressed = await action("pickup", actor)
+            assert pressed == b"stock_interact_pressed", pressed
+            claim = (await wait_phase("observer", "reward-claimed"))["claim"]
+            guid = claim["inventory_guid"]
+            await await_reply("read", b"observer-reward-absent", b"observer-reward-visible", actor)
+            async with asyncio.timeout(8):
+                while (stock := await action("inventory", guid)) == b"stock_reload_fixture_row_missing":
+                    await asyncio.sleep(.08)
+            assert stock.split(b"\t", 3)[:3] == [b"stock-reload-row", guid.encode("ascii"),
+                                                      claim["class_path"].encode("ascii")], stock[:256]
+        finally:
+            restored = await action("restore")
+            assert restored == b"observer-pickup-restored", restored
+        record("observer", "reward-collected", guid=guid, actor=actor)
+
+
 async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, engine=None, checkpoint=None):
     async def wait_phase(kind, phase):
         return await message(shared / f"anomaly-map-{kind}-{phase}.json",
@@ -7522,7 +7607,8 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
     if engine:
         revision = checkpoint(engine)["revision"]
         baseline = fingerprint(engine.profile, engine.session_directory)
-    for index, kind in enumerate(("angler", "observer", "pyrogeist")):
+    # Check fire against a fresh health baseline before exposing either seat to the Observer's burst.
+    for index, kind in ((0, "angler"), (2, "pyrogeist"), (1, "observer")):
         if engine:
             await wait_phase(kind, "guest-roll-suppressed")
             try:
@@ -7530,7 +7616,9 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                 await invoke(index, "publish", b"anomaly-sector-published", b"anomaly_sector_waiting_publication")
                 record(kind, "host-published")
                 await wait_phase(kind, "guest-replica")
-                if kind == "pyrogeist":
+                if kind == "observer":
+                    await prove_stock_observer_offering(fixture, identity, engine=engine, wait_phase=wait_phase, record=record)
+                elif kind == "pyrogeist":
                     await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
             finally:
                 await invoke(index, "clear", b"anomaly-sector-cleared")
@@ -7543,7 +7631,9 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                 await wait_for(lambda: client.angler_playback.applied,
                                "the Observatory guest's Angler color update", timeout=8)
             record(kind, "guest-replica")
-            if kind == "pyrogeist":
+            if kind == "observer":
+                await prove_stock_observer_offering(fixture, identity, engine=engine, wait_phase=wait_phase, record=record)
+            elif kind == "pyrogeist":
                 await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
     if engine:
         assert_checkpoint_unchanged(engine, checkpoint, revision, baseline)
@@ -7558,7 +7648,7 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, identity, "a", prove_stock_anomaly_map(shared, fixture, identity, client=client),
-                           name="anomaly-map", area=OBSERVATORY, timeout=65)
+                           name="anomaly-map", area=OBSERVATORY, timeout=100)
     if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -8640,7 +8730,7 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         from ._native_stock_door_live_fixture import run_optional
 
         await run_optional(shared, guest, "b", prove_stock_anomaly_map(shared, fixture, guest, engine=engine,
-                           checkpoint=checkpoint), name="anomaly-map", area=OBSERVATORY, timeout=65)
+                           checkpoint=checkpoint), name="anomaly-map", area=OBSERVATORY, timeout=100)
     if os.environ.get(STOCK_MAP_PACKAGE_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
