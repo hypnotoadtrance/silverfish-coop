@@ -19,6 +19,12 @@ from tools.silverfish.travel import OBSERVATORY
 
 class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_waiting_guest_enters_after_stalled_enrollment_drains_without_stopping_host(self):
+        await self.check_waiting_guest_after_first_join_stops(disconnect=False)
+
+    async def test_waiting_guest_enters_after_first_join_disconnects_before_native_connection(self):
+        await self.check_waiting_guest_after_first_join_stops(disconnect=True)
+
+    async def check_waiting_guest_after_first_join_stops(self, *, disconnect):
         directory = Path(self.enterContext(TemporaryDirectory()))
         store = self.enterContext(CampaignStore(directory))
         bridge = Mock()
@@ -83,16 +89,25 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.native_handshake, (reservation, deadline))
             self.assertIsNone(relay.guest_endpoint(waiting_id))
 
+            if disconnect:
+                await pending.disconnect()
+                async with asyncio.timeout(2):
+                    while host.members.get(pending_id).disconnected_at is None:
+                        await asyncio.sleep(.01)
+                self.assertEqual(host.admit(waiting_request)["reason"], ENROLLMENT_PENDING)
+                await self.observe_frame(host, bridge, relay, snapshot(2, original))
+                self.assertEqual(host.admit(waiting_request)["reason"], ENROLLMENT_PENDING)
+                self.assertIsNone(host.enrollment.pending)
+
             frame = snapshot(3, original, stalled, aliases=["guest"])
             await self.observe_frame(host, bridge, relay, frame)
-            host.native_handshake = reservation, time.monotonic() - 1
-            host.last_seen = time.monotonic() - service.POSITION_MAX_AGE - 1
-            await self.observe_frame(host, bridge, relay, frame)
-            self.assertTrue(relay.connected(pending_id))
-
+            if not disconnect:
+                host.native_handshake = reservation, time.monotonic() - 1
+                host.last_seen = time.monotonic() - service.POSITION_MAX_AGE - 1
+                await self.observe_frame(host, bridge, relay, frame)
+                self.assertTrue(relay.connected(pending_id))
             await self.observe_frame(host, bridge, relay, snapshot(4, original, stalled, aliases=["guest"]))
             self.assertFalse(relay.connected(pending_id))
-            self.assertIsNone(relay.guest_endpoint(pending_id))
             await self.observe_frame(host, bridge, relay, snapshot(5, original, stalled, aliases=["guest"]))
             self.assertEqual(host.admit(waiting_request)["reason"], ENROLLMENT_PENDING)
             self.assertIsNone(host.enrollment.pending)
@@ -108,11 +123,23 @@ class SelectableRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(host.members.get(waiting_id).ready)
             self.assertEqual(host.members.get(existing_id).binding, original_binding)
             self.assertIsNone(host.members.get(pending_id))
+            self.assertIsNone(relay.guest_endpoint(pending_id))
             self.assertFalse(host.stopping)
             self.assertEqual(store.revision, initial_revision)
             self.assertEqual(await existing.request({"action": "snapshot"}), {"ok": True})
-            host.control.event.assert_any_call("native_guest_enrollment_timed_out", guest_id=pending_id,
-                                               driver="d1", stage="awaiting_new_pawn")
+            if disconnect:
+                host.control.event.assert_any_call("native_guest_enrollment_abandoned", guest_id=pending_id)
+                retry = await connect(pending, pending_request)
+                self.assertTrue(retry["accepted"])
+                self.assertEqual(retry["character_id"], pending_request["character_id"])
+                returned = connection(4)
+                await self.observe_frame(host, bridge, relay, snapshot(8, original, fresh, returned))
+                self.assertTrue(host.members.get(pending_id).ready)
+                self.assertEqual(host.members.get(pending_id).binding.pawn, returned["pawn"])
+                self.assertEqual(store.revision, initial_revision)
+            else:
+                host.control.event.assert_any_call("native_guest_enrollment_timed_out", guest_id=pending_id,
+                                                   driver="d1", stage="awaiting_new_pawn")
         finally:
             if not waiting_task.done():
                 waiting_task.cancel()

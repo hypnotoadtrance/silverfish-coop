@@ -101,10 +101,21 @@ class MultiHost(Host):
         if self.stopping:
             return
         intentional = self.consume_guest_leave(guest_id)
-        member = self.members.disconnect(guest_id, intentional=intentional)
-        if member:
-            self.interrupt_departure_reports(member.character_id)
-        if member and not intentional:
+        member = self.members.get(guest_id)
+        abandoned = member is not None and not member.entered and member.binding is None
+        member = self.members.disconnect(guest_id, intentional=intentional or abandoned)
+        if member is None:
+            return
+        self.interrupt_departure_reports(member.character_id)
+        if abandoned:
+            pending = self.enrollment.pending
+            if pending and pending.guest_id == guest_id:
+                self.enrollment.cancel(pending.id)
+                # The closed link can still have a stock handshake in flight.
+                self.handshake_census_floor = self.last_game["sequence"]
+                self._update_native_relay()
+            self.control.event("native_guest_enrollment_abandoned", guest_id=guest_id)
+        elif not intentional:
             if self.last_game.get(NATIVE_RESIDENT_HOST_STATUS) is True and member.binding:
                 self.queue_resident_guest_departure(member.character_id, member.binding.pawn)
             self.control.event("guest_link_lost", guest_id=guest_id, grace_seconds=self.members.grace_seconds)
