@@ -223,7 +223,7 @@
         render_resident_avatar_motion(seat.world, avatar_projection.session, avatar_projection.visit, binding,
             avatar_projection.peers);
         advance_party_hud(seat, avatar_projection.party);
-        if (environment_enabled(L"SILVERFISH_COOP_NATIVE_PARTY_HUD_PROOF"))
+        if (environment_enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF"))
         {
             const auto [rows, portraits, pointers] = party_surface::party_hud_counts();
             std::format_to(std::back_inserter(frame), "native-party-hud-proof\t{}\t{}\t{}\t{}\n",
