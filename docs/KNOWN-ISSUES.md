@@ -52,7 +52,7 @@ Superseded gameplay paths and old co-op save migrations were removed. Developmen
 
 ## Compatibility with game updates and content mods
 
-Both PCs need matching content mods. Isolated tests covered stock-format quest tables and boards, streamed quest bags, a discovered door into an unlisted stock map, and stock-based firearms. Retest a custom destination, a mounted quest that grants an item and starts a follow-up, and a custom throwable that uses a stock detonation. Custom quest formats, prerequisites outside shared flags, and scripts that directly change world actors remain open. [Integration and tested examples](NATIVE-INTEGRATION.md#private-package-without-lua)
+Both PCs need matching content mods. Isolated tests covered stock-format quest tables and boards, streamed quest bags, a discovered door into an unlisted stock map, and stock-based firearms. The `rc-609972d` package checks cover mounted-map melee input and streamed NPC barter receipts. In live Steam play, visit a custom destination, test melee and barter there, redeem a mounted quest with an item reward and follow-up, and use a custom throwable with stock detonation. Custom quest formats, prerequisites outside shared flags, and scripts that directly change world actors remain open. [Integration and tested examples](NATIVE-INTEGRATION.md#private-package-without-lua)
 
 ## Report a bug
 
