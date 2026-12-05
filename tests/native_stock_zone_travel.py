@@ -5962,8 +5962,10 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
 
     async def capture_status(key, phase):
         raw = await fixture.action(status_action, f"natural-status|{key}")
+        status = raw.decode("ascii", errors="replace")
         runtime.write_json(shared / f"{status_side}-restored-flayer-{phase}.json",
-                           {**identity, "key": key, "status": raw.decode("ascii", errors="replace")})
+                           {**identity, "key": key, "status": status})
+        return status
 
     if host_side:
         baseline, original = checkpoint(engine)["revision"], fingerprint(engine.profile, engine.session_directory)
@@ -6003,8 +6005,13 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
             await capture_status(key, "timeout")
             raise
         assert (seen_key, npc_class) == (key, origin["class"])
-        await capture_status(key, "ready-status")
-        runtime.write_json(shared / "a-restored-flayer-ready.json", {**identity, "key": key, "actor": actor})
+        report = await capture_status(key, "ready-status")
+        actor_name = actor.rsplit(".", 1)[-1]
+        sample = next(row for row in report.split("\t") if row.startswith(f"{actor_name}:"))
+        guest_health = float(sample.partition(":health=")[2].split(":", 1)[0])
+        assert guest_health > 0, report
+        runtime.write_json(shared / "a-restored-flayer-ready.json",
+                           {**identity, "key": key, "actor": actor, "health": guest_health})
     guid, rounds = loadout["guid"], loadout["rounds"]
     target = f"npc:{int(key[-4:], 16)}"
 
@@ -6017,7 +6024,7 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
 
     if host_side:
         hp_before, _ = await health()
-        assert hp_before > 0
+        assert hp_before > 0 and seen["health"] == math.ceil(hp_before), (seen, hp_before)
         hit_series = []
     else:
         before = fingerprint(client.bridge.process.profile)

@@ -1051,6 +1051,28 @@ namespace
             ? static_cast<unsigned>(rounded) : 0;
     }
 
+    unsigned live_marker_health(U::AActor* marker)
+    {
+        const auto facing = marker->K2_GetActorRotation();
+        if (angle_byte(facing.GetPitch()) != 0) return 0;
+        return angle_byte(facing.GetYaw()) | (angle_byte(facing.GetRoll()) << 8);
+    }
+
+    bool publish_live_marker_health(U::AActor* marker, U::UObject* npc)
+    {
+        auto* health = field<U::FDoubleProperty>(npc, STR("Health"));
+        if (!health) return false;
+        const double value = health->GetPropertyValueInContainer(npc);
+        if (!std::isfinite(value) || value <= 0. || value > 65535.) return false;
+        const auto encoded = static_cast<unsigned>(std::ceil(value));
+        if (live_marker_health(marker) == encoded) return false;
+        // Living markers encode their ID in Z. The unused rotation bytes carry
+        // whole health points until the stock ragdoll uses the corpse transform.
+        const auto point = marker->K2_GetActorLocation();
+        return silverfish::native_actor_pose::set_location_rotation(marker, {point.X(), point.Y(), point.Z()},
+            {0., (encoded & 255u) * corpse_byte_angle, (encoded >> 8) * corpse_byte_angle});
+    }
+
     bool binding_live(const IdentityBinding& binding, U::UWorld* world)
     {
         auto* marker = binding.marker.Get();
@@ -1170,6 +1192,7 @@ namespace
     {
         auto* marker = spawn_owner_reference(npc, world, identity_height + number);
         if (!marker) return nullptr;
+        if (!corpse) publish_live_marker_health(marker, npc);
         if ((!corpse || place_corpse_marker(marker, number, *corpse)) && marker_number(marker) == number)
         {
             // Replication can expose this number even if a later check fails.
@@ -1228,7 +1251,17 @@ namespace
         // Authored characters only use corpse markers. A regular runtime NPC
         // marker can arrive after the guest has locally defeated its owner.
         if (authored && corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
-        return bind_identity(npc, marker, number, world);
+        if (!bind_identity(npc, marker, number, world)) return false;
+        if (!authored && bool_field(npc, STR("Alive"), true))
+        {
+            const auto baseline = live_marker_health(marker);
+            auto* health = field<U::FDoubleProperty>(npc, STR("Health"));
+            // Stock restored replicas can start alive with uninitialized health.
+            // Seed them once and leave a running local stock fight alone.
+            if (baseline && health && health->GetPropertyValueInContainer(npc) == 0.)
+                health->SetPropertyValueInContainer(npc, static_cast<double>(baseline));
+        }
+        return true;
     }
 
     void census_identities(U::UWorld* world)
@@ -1274,6 +1307,12 @@ namespace
             auto* actor = binding.npc.Get();
             if (active.seat == Seat::Host)
             {
+                if (bool_field(actor, STR("Alive"), true) && corpse_pitch_index(marker->K2_GetActorRotation()) < 0)
+                {
+                    // Refresh the seed for guests that first become relevant after this actor was hurt.
+                    publish_live_marker_health(marker, actor);
+                    continue;
+                }
                 auto* mesh = corpses::corpse_mesh(actor, active.world);
                 const auto anchor = mesh ? corpses::corpse_anchor(mesh, binding.corpse_bone, binding.corpse_bone_scan)
                                          : std::nullopt;
