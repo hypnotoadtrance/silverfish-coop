@@ -34,6 +34,9 @@ namespace
         if (name == "ammo-split-host")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units, -1, 3};
         if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 0};
+        if (name == "sidearm-held-host" || name == "sidearm-held-guest")
+            return StockDropKind{false, STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"),
+                STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol"), 4, 1};
         if (name == "utility") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C"),
             STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight"), 0, 5};
         if (name == "head") return StockDropKind{false, STR("/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C"),
@@ -394,7 +397,16 @@ namespace
             !items.valid()) return "stock_drop_fixture_scope_unavailable";
 
         const std::string_view input = request.pawn;
-        if (request.action == 116) return stock_drop_menu_state(seat, input);
+        if (request.action == 116)
+        {
+            if (input == "select-sidearm")
+            {
+                if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+                    return "stock_drop_fixture_sidearm_input_requires_gameplay";
+                return std::string(silverfish::stock_door_fixture::select_stock_sidearm(local));
+            }
+            return stock_drop_menu_state(seat, input);
+        }
         if (request.action == 119 && input == "read")
         {
             const auto location = local->K2_GetActorLocation();
@@ -404,7 +416,30 @@ namespace
         if (separator == input.npos || !separator || separator + 1 == input.size())
             return "stock_drop_fixture_arguments";
         const auto first = input.substr(0, separator), rest = input.substr(separator + 1);
-        if (request.action == 118) return stock_drop_observe(seat, items, world, first, rest);
+        if (request.action == 118)
+        {
+            if (first == "selected" || first == "released")
+            {
+                const auto guid = stock_merchant_identity(rest);
+                auto* index = field<U::FIntProperty>(personal, STR("PlayerEquipIndex"));
+                const auto* row = stock_drop_slot_row(personal, items, 1);
+                auto* held = object_field(local, STR("EquipedItem"));
+                auto* pistol = find<U::UClass>(STR("/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"));
+                if (!guid || !index || !row || !pistol)
+                    return "stock_drop_fixture_sidearm_state_unavailable";
+                if (first == "released")
+                    return items.identity(row) != *guid && (!live(held) || held->GetClassPrivate() != pistol)
+                        ? "stock-drop-sidearm-released" : "stock_drop_waiting_sidearm_release";
+                auto* ammo = field<U::FIntProperty>(held, STR("Ammo"));
+                if (items.identity(row) != *guid || items.type(row) != pistol ||
+                    index->GetPropertyValueInContainer(personal) != 1 || !live(held) ||
+                    held->GetClassPrivate() != pistol || !ammo ||
+                    ammo->GetPropertyValueInContainer(held) != items.rounds->GetPropertyValueInContainer(row))
+                    return "stock_drop_waiting_sidearm_selection";
+                return std::format("stock-drop-sidearm-selected\t{}", RC::to_utf8_string(held->GetFullName()));
+            }
+            return stock_drop_observe(seat, items, world, first, rest);
+        }
         if (request.action == 119)
         {
             const bool nearby = first.starts_with("nearby-");

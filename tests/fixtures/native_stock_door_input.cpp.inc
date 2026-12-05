@@ -8,7 +8,8 @@ namespace silverfish::stock_door_fixture
     std::string_view select_stock_sidearm(U::UObject* pawn)
     {
         const auto& binding = resident.binding;
-        if (!env_flag("SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF") || !fixture_enabled() || !available() ||
+        if ((!env_flag("SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF") &&
+             !env_flag("SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_DROP_PROOF")) || !fixture_enabled() || !available() ||
             binding.pawn.Get() != pawn || !live_scope(binding) || !resident_visit_matches() || !standing(pawn) ||
             Clock::now() >= binding.expires || event_depth)
             return "stock_quick_slot_input_owner_unavailable";

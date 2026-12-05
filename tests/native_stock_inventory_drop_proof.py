@@ -26,6 +26,7 @@ class DropCase:
     rounds: int
     remainder: int = 0
     interrupt_receipt: bool = False
+    drawn: bool = False
 
     @property
     def seed_quantity(self):
@@ -50,6 +51,8 @@ CASES = (
     DropCase("head", "b", "/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C", 1, 0),
     DropCase("body", "a", "/Game/Classes/Armor_Items/Armor_Contractor.Armor_Contractor_C", 1, 0),
     DropCase("utility", "a", "/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C", 1, 0),
+    DropCase("sidearm-held-host", "b", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
+    DropCase("sidearm-held-guest", "a", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
 )
 PUBLISHED = "native_resident_inventory_drop_published"
 CLAIMED = "native_resident_inventory_drop_claimed"
@@ -202,6 +205,10 @@ async def _receipt(worker, event, case, owner, guid):
 
 
 async def _origin(shared, identity, fixture, worker, case, seed, before):
+    held_actor = None
+    if case.drawn:
+        assert not await _action(fixture, 116, "select-sidearm", "stock_sidearm_started")
+        held_actor, = await _action(fixture, 118, f"selected|{seed}", "stock-drop-sidearm-selected")
     await _menu(fixture, "open")
     try:
         guid, actor, *position = await _action(fixture, 117, f"{case.kind}|{seed}", "stock-drop-pressed")
@@ -210,8 +217,10 @@ async def _origin(shared, identity, fixture, worker, case, seed, before):
         _drop_delta(before, await _inventory(fixture, case), seed, case)
     finally:
         await _menu(fixture, "close")
+    if case.drawn:
+        assert not await _action(fixture, 118, f"released|{seed}", "stock-drop-sidearm-released")
     settled = await _settled_world(fixture, actor, birth)
-    _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled)
+    _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
     published = await _read(shared, identity, case, "published")
     projection = await _projected(worker, identity, case, published["drop_id"])
     assert projection["actor"] == actor, (actor, projection)
