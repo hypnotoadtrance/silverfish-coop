@@ -5978,6 +5978,8 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
     host_side = host is not None
     match = lambda row: quick_slot_match(identity, row)
     origin_file = shared / "b-restored-flayer-origin.json"
+    settings = runtime.read_json(shared / "native-selectable-role-settings.json")
+    delayed_health = settings.get("delayed_flayer_health", False)
     area = identity["map"]
     assert area == CROSSROADS
     status_side, status_action = ("b", 75) if host_side else ("a", 76)
@@ -6005,6 +6007,10 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
                                         "class": npc_class, "loadout": loadout, "approach": approach})
         await message(shared / "a-restored-flayer-approached.json", match, timeout=12)
         await capture_status(key, "nearby")
+        if delayed_health:
+            deferred = await message(shared / "a-restored-flayer-health-deferred.json", match, timeout=20)
+            assert deferred["key"] == key, deferred
+            assert await fixture.action(75, f"natural-baseline|{key}") == b"stock-flayer-health-released"
         seen = await message(shared / "a-restored-flayer-ready.json", match, timeout=27)
         assert seen["key"] == key, seen
     else:
@@ -6021,6 +6027,11 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
         moved = await fixture_reply(fixture, 76, f'natural-approach|{origin["approach"]}')
         assert moved == b"stock-flayer-guest-approached", moved
         await capture_status(key, "approached")
+        if delayed_health:
+            deferred = await fixture_reply(fixture, 76, f"natural-baseline|{key}", retry=(
+                b"stock_flayer_fixture_waiting_health_identity",), timeout=16)
+            assert deferred == b"stock-flayer-health-deferred", deferred
+            runtime.write_json(shared / "a-restored-flayer-health-deferred.json", {**identity, "key": key})
         try:
             _, seen_key, npc_class, actor = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
         except TimeoutError:

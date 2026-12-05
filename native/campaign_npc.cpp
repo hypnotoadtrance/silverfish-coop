@@ -1058,8 +1058,15 @@ namespace
         return angle_byte(facing.GetYaw()) | (angle_byte(facing.GetRoll()) << 8);
     }
 
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_DELAY
+    bool delay_fixture_flayer_health(U::UObject* npc);
+#endif
+
     bool publish_live_marker_health(U::AActor* marker, U::UObject* npc)
     {
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_DELAY
+        if (delay_fixture_flayer_health(npc)) return false;
+#endif
         auto* health = field<U::FDoubleProperty>(npc, STR("Health"));
         if (!health) return false;
         const double value = health->GetPropertyValueInContainer(npc);
@@ -1250,17 +1257,19 @@ namespace
         if (byte_field(marker, STR("Role")) != 1 || !number || !exact_identity_npc(npc, world, Seat::Client)) return false;
         // Authored characters only use corpse markers. A regular runtime NPC
         // marker can arrive after the guest has locally defeated its owner.
-        if (authored && corpse_pitch_index(marker->K2_GetActorRotation()) < 0) return false;
+        const bool corpse = corpse_pitch_index(marker->K2_GetActorRotation()) >= 0;
+        if (authored && !corpse) return false;
+
+        auto* health = !authored && !corpse && bool_field(npc, STR("Alive"), true)
+            ? field<U::FDoubleProperty>(npc, STR("Health")) : nullptr;
+        const bool needs_baseline = health && health->GetPropertyValueInContainer(npc) == 0.;
+        const auto baseline = needs_baseline ? live_marker_health(marker) : 0;
+        // The identity location can replicate before the health rotation. Keep
+        // the marker in the retry queue until a living zero-health replica can
+        // be seeded. Positive health and stock corpses keep their own state.
+        if (needs_baseline && !baseline) return false;
         if (!bind_identity(npc, marker, number, world)) return false;
-        if (!authored && bool_field(npc, STR("Alive"), true))
-        {
-            const auto baseline = live_marker_health(marker);
-            auto* health = field<U::FDoubleProperty>(npc, STR("Health"));
-            // Stock restored replicas can start alive with uninitialized health.
-            // Seed them once and leave a running local stock fight alone.
-            if (baseline && health && health->GetPropertyValueInContainer(npc) == 0.)
-                health->SetPropertyValueInContainer(npc, static_cast<double>(baseline));
-        }
+        if (needs_baseline) health->SetPropertyValueInContainer(npc, static_cast<double>(baseline));
         return true;
     }
 

@@ -8,6 +8,10 @@
 namespace silverfish::campaign_npc
 {
     RC::Unreal::AActor* restored_flayer_fixture(RC::Unreal::UWorld*, std::string& source);
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_DELAY
+    bool release_fixture_flayer_health(RC::Unreal::UWorld*, std::string_view);
+    bool waiting_for_fixture_flayer_health(RC::Unreal::UWorld*, unsigned);
+#endif
 }
 #endif
 
@@ -302,6 +306,21 @@ namespace
         };
 #ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
         const std::string_view request_text{request.pawn};
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_DELAY
+        constexpr std::string_view health_request{"natural-baseline|"};
+        if (stock_flayer_fixture(world) && request_text.starts_with(health_request) &&
+            request.action == (role == Role::host ? 75 : 76))
+        {
+            const auto key = request_text.substr(health_request.size());
+            if (role == Role::host)
+                return npc_identity::release_fixture_flayer_health(world, key)
+                    ? "stock-flayer-health-released" : "stock_flayer_fixture_health_release_unqualified";
+            if (npc_identity::resolve_resident_npc(world, key))
+                return "stock_flayer_fixture_bound_before_health";
+            return npc_identity::waiting_for_fixture_flayer_health(world, stock_identity_number(key))
+                ? "stock-flayer-health-deferred" : "stock_flayer_fixture_waiting_health_identity";
+        }
+#endif
         const bool approach_request = request_text.starts_with("natural-approach|");
         if (stock_flayer_fixture(world) && (approach_request || request_text.starts_with("natural-status|")) &&
             request.action == (role == Role::host ? 75 : 76))
