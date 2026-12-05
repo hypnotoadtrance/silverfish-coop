@@ -213,19 +213,21 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         client.game_visit = (client.host_session, client.zone_epoch, CITY)
         client.allowed_maps = {CITY}
         client.empty_zone_retry = self.retry
+        client.initial_entry_retry = InitialEntryRetry()
+        client.guest_inventory_bootstrap = SimpleNamespace(hydrated=(client.host_session, client.invite["character_id"]))
         client.bridge.local_bridge = object()
         client.needs_travel = False
         self.ready["save_scope"] = scope
 
-        def title(sequence, **fields):
-            return dict(self.ready, **{NATIVE_RESIDENT_GUEST_STATUS: True, "sequence": sequence}, **fields)
+        def title(sequence):
+            return dict(self.ready, **{NATIVE_RESIDENT_GUEST_STATUS: True, "sequence": sequence})
 
         client.bridge.snapshot.return_value = dict(title(1), save_scope="d" * 32)
         await Client.reconcile_game(client)
         client.open_game_link.assert_not_awaited()
 
-        def leave(_):
-            client.last_game = self.ready
+        def leave(frame):
+            client.last_game = frame if frame["map"] == MENU else title(frame["sequence"] + 1)
 
         client.leave_for_rejoin.side_effect = leave
         client.bridge.snapshot.return_value = title(2)
@@ -234,13 +236,13 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         client.needs_travel = True
         client.bridge.snapshot.return_value = title(3)
         await Client.reconcile_game(client)
-        client.bridge.snapshot.return_value = title(4)
+        client.bridge.snapshot.return_value = dict(title(4), map=CITY, state="disconnected", mode="client")
         await Client.reconcile_game(client)
 
         self.assertTrue(client.stopping)
         self.assertEqual(client.session_stop_reason, native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED)
         self.assertEqual(client.open_game_link.await_count, 2)
-        self.assertEqual(client.leave_for_rejoin.await_count, 2)
+        self.assertEqual(client.leave_for_rejoin.await_count, 3)
         client.control.event.assert_called_once_with(client.session_stop_reason, zone_epoch="city-epoch", map=CITY)
         self.assertIsNone(client.transport.session_end)
 
