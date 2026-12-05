@@ -40,7 +40,7 @@ Use one campaign for the checks that fit your route. Start with the first four r
 | Travel and party wipe | Approach a transition while farther than 15 metres apart, regroup, and cross together. Check the fade and arrival position. Confirm a short press leaves a teammate downed and holding Interact revives them. For a wipe, choose retained gear on both seats in a disposable campaign. Rejoin as the guest around **Continue** or during the map transition. Check the destination and retained gear on both seats. |
 | Extended route | At the Black Market, turn in Dead Drop and verify the bag, journals, and payout after rejoining. At the Scientist board, try Stone Maze Readings or Prototype Drill. At Lab 206, compare the terminal-controlled door on both PCs. At Black Lake, compare mine destruction. If a storm occurs, verify lighting returns to normal after repeated strikes. |
 
-Other isolated fixes awaiting broader Steam play include campfire rest and Insomnia, artifact traits and disguises, Blueprint and package use, throwable and launcher effects, fall damage, late-spawned NPC dialogue and stock, and loot replenishment on revisits. [Full verification history](NATIVE-INTEGRATION.md)
+Other isolated fixes awaiting broader Steam play include campfire rest and Insomnia, artifact traits and disguises, faction advantages already earned when a guest joins, Blueprint and package use, throwable and launcher effects, fall damage, late-spawned NPC dialogue and stock, and loot replenishment on revisits. [Full verification history](NATIVE-INTEGRATION.md)
 
 ## Resolved in two-PC playtests
 
