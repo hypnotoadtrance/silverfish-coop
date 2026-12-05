@@ -1,5 +1,6 @@
 // Appended to the isolated stock Pause translation unit when the Dock check is requested.
 #include "campaign_npc.hpp"
+#include "guest_drop_projection.hpp"
 #include "guest_reload_input.hpp"
 #include "guest_weapon_registry.hpp"
 #include "resident_wallet.hpp"
@@ -1487,12 +1488,115 @@ namespace
     }
 
     U::FWeakObjectPtr dock_machine;
+    struct DockGaragePose
+    {
+        U::FWeakObjectPtr actor, mesh;
+        FixtureVector position, rotation;
+        std::uint8_t mobility{};
+    } dock_garage;
+
+    bool dock_garage_mobility(U::UObject* mesh, std::uint8_t value)
+    {
+        melee_calls::Call change{mesh, STR("/Script/Engine.SceneComponent:SetMobility"), 1, 1};
+        if (!change.param<U::FByteProperty>(STR("NewMobility"), 0, 1)) return false;
+        change.copy_at(0, value);
+        change.invoke(mesh);
+        return true;
+    }
+
+    bool restore_dock_garage(U::UWorld* world)
+    {
+        auto* actor = U::Cast<U::AActor>(dock_garage.actor.Get());
+        auto* mesh = dock_garage.mesh.Get();
+        if (!stock_actor(actor, world, 3) || !live(mesh) || mesh->GetOuterPrivate() != actor) return false;
+        if (!silverfish::native_actor_pose::set_location_rotation(actor, dock_garage.position, dock_garage.rotation) ||
+            !dock_garage_mobility(mesh, dock_garage.mobility)) return false;
+        dock_garage = {};
+        return true;
+    }
+
+    U::UObject* dock_trace_projectile(U::AActor* pawn, const FixtureVector& start, const FixtureVector& end)
+    {
+        const CrateFixtureFloor schema;
+        auto* channel = field<U::FByteProperty>(schema.trace, STR("TraceChannel"));
+        auto* complex = field<U::FBoolProperty>(schema.trace, STR("bTraceComplex"));
+        auto* component = field<U::FWeakObjectProperty>(schema.hit_type, STR("Component"));
+        if (!schema.qualified() || !channel || !complex || !component) return nullptr;
+        alignas(16) std::array<std::byte, 512> args{};
+        schema.hit->InitializeValue_InContainer(args.data());
+        schema.ignore->InitializeValue_InContainer(args.data());
+        schema.context->SetObjectPropertyValue(schema.context->ContainerPtrToValuePtr<void>(args.data()), pawn);
+        std::memcpy(schema.start->ContainerPtrToValuePtr<void>(args.data()), start.data(), sizeof(start));
+        std::memcpy(schema.end->ContainerPtrToValuePtr<void>(args.data()), end.data(), sizeof(end));
+        channel->SetPropertyValueInContainer(args.data(), 2);
+        complex->SetPropertyValueInContainer(args.data(), true);
+        schema.self->SetPropertyValueInContainer(args.data(), true);
+        schema.library->ProcessEvent(schema.trace, args.data());
+        auto* result = schema.found->GetPropertyValueInContainer(args.data())
+            ? component->GetPropertyValueInContainer(schema.hit->ContainerPtrToValuePtr<void>(args.data())).Get() : nullptr;
+        schema.ignore->DestroyValue_InContainer(args.data());
+        schema.hit->DestroyValue_InContainer(args.data());
+        return result;
+    }
+
+    std::string block_dock_projectile(U::UWorld* world, U::AActor* pawn, std::string_view argument)
+    {
+        const auto divider = argument.find('|');
+        const auto start = melee_player_point(argument.substr(0, divider));
+        const auto impact = divider == argument.npos ? std::nullopt : melee_player_point(argument.substr(divider + 1));
+        if (!start || !impact || dock_garage.actor.Get()) return "dock_garage_fixture_invalid_ray";
+        const auto size = std::hypot((*impact)[0] - (*start)[0], (*impact)[1] - (*start)[1], (*impact)[2] - (*start)[2]);
+        if (size < 125. || size > 600.) return "dock_garage_fixture_ray_length";
+        auto* actor = find<U::AActor>(STR("/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P.Tut_Dock_P:PersistentLevel.StaticMeshActor_347"));
+        auto* mesh = object_field(actor, STR("StaticMeshComponent"));
+        auto* model = object_field(mesh, STR("StaticMesh"));
+        auto* mobility = field<U::FByteProperty>(mesh, STR("Mobility"));
+        if (!stock_actor(actor, world, 3) || !actor->HasAnyFlags(U::RF_WasLoaded) || !live(mesh) ||
+            mesh->GetOuterPrivate() != actor || !live(model) || model->GetFName() != U::FName{STR("SM_Bld_Door_Garage_02")} || !mobility)
+            return "dock_garage_fixture_panel_unavailable";
+
+        auto* library = find<U::UObject>(STR("/Script/Engine.Default__KismetSystemLibrary"));
+        constexpr auto bounds_path = STR("/Script/Engine.KismetSystemLibrary:GetComponentBounds");
+        auto* method = find<U::UFunction>(bounds_path);
+        if (!method) return "dock_garage_fixture_bounds_unavailable";
+        melee_calls::Call bounds{library, bounds_path, 4, method->GetParmsSize(), true};
+        constexpr auto vector = STR("/Script/CoreUObject.Vector");
+        auto* component = bounds.param<U::FObjectProperty>(STR("Component"), 0, sizeof(void*));
+        const auto* component_type = component ? component->GetPropertyClass().Get() : nullptr;
+        auto* origin = bounds.structure(STR("Origin"), 8, sizeof(FixtureVector), vector);
+        if (!component_type || !mesh->IsA(component_type) || !origin || !origin->HasAnyPropertyFlags(U::CPF_OutParm))
+            return std::format("dock_garage_fixture_bounds_unavailable\t{}\t{}\t{}", method->GetNumParms(),
+                method->GetParmsSize(), component_type != nullptr);
+        bounds.copy_at(0, mesh);
+        bounds.invoke(library);
+        FixtureVector center{};
+        std::memcpy(center.data(), bounds.data.data() + 8, sizeof(center));
+        const auto original = actor->K2_GetActorLocation();
+        const auto rotation = actor->K2_GetActorRotation();
+        dock_garage = {actor, mesh, {original.X(), original.Y(), original.Z()},
+            {rotation.GetPitch(), rotation.GetYaw(), rotation.GetRoll()}, mobility->GetPropertyValueInContainer(mesh)};
+        if (!dock_garage_mobility(mesh, 2))
+        {
+            dock_garage = {};
+            return "dock_garage_fixture_mobility_unavailable";
+        }
+        FixtureVector moved{};
+        for (std::size_t axis = 0; axis < moved.size(); ++axis)
+            moved[axis] = dock_garage.position[axis] - center[axis] + .4 * (*impact)[axis] + .6 * (*start)[axis];
+        if (silverfish::native_actor_pose::set_location_rotation(actor, moved, dock_garage.rotation) &&
+            dock_trace_projectile(pawn, *start, *impact) == mesh)
+            return "stock-dock-garage-blocked";
+        return restore_dock_garage(world) ? "dock_garage_fixture_panel_did_not_block" : "dock_garage_fixture_restore_failed";
+    }
 
     std::string dock_machine_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save, bool host,
         std::string_view verb, std::string_view argument)
     {
         namespace npcs = silverfish::campaign_npc;
         auto* actor = U::Cast<U::AActor>(dock_machine.Get());
+        if (host && verb == "machine-garage-block") return block_dock_projectile(world, pawn, argument);
+        if (host && verb == "machine-garage-restore")
+            return restore_dock_garage(world) ? "stock-dock-garage-restored" : "dock_garage_fixture_restore_failed";
         if (host && verb == "machine-clear")
         {
             if (stock_actor(actor, world, 3)) actor->K2_DestroyActor();
