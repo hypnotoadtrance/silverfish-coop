@@ -81,6 +81,16 @@ class DropProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             drops.encode_report(EPOCH, columns, OBSERVATORY, buried=True)
 
+    def test_stock_drop_accepts_large_stacks_and_checks_the_split_total(self):
+        columns = [*COLUMNS[:3], "201", "201", *COLUMNS[5:]]
+        report = drops.encode_report(EPOCH, [*columns, DESTINATION, "6"], OBSERVATORY)
+        self.assertEqual(json.loads(report)["quantity"], 201)
+        self.assertTrue(records.valid_quantity(AMMO, 2**31 - 1))
+        self.assertFalse(records.valid_quantity(AMMO, 2**31))
+        self.assertFalse(records.valid_quantity(records.LIGHT_PISTOL, 2))
+        with self.assertRaises(ValueError):
+            drops.encode_report(EPOCH, [*columns, DESTINATION, str(2**31 - 201)], OBSERVATORY)
+
     def test_current_pose_survives_a_delayed_snapshot_and_retires_with_the_drop(self):
         view = drops.DropMotionView()
         visit = SESSION, EPOCH, OBSERVATORY, GUEST

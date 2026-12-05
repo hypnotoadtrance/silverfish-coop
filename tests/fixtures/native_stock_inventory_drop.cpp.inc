@@ -28,7 +28,10 @@ namespace
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
         if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
-        if (name == "ammo-split-guest" || name == "ammo-split-host")
+        if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};
+        if (name == "ammo-split-guest")
+            return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 207, -1, 201};
+        if (name == "ammo-split-host")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units, -1, 3};
         if (name == "rifle-quick") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds, 0};
         if (name == "utility") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C"),
@@ -106,8 +109,18 @@ namespace
         const auto destroy = [row](void* value) { row->DestroyAndFreeValue(value); };
         const std::unique_ptr<void, decltype(destroy)> value(row->AllocateAndInitializeValue(), destroy);
         if (!value || !silverfish::loot_escrow::convert_stock_item(pawn, defaults, value.get()) || items.type(value.get()) != type ||
-            (kind.stack && items.rounds->GetPropertyValueInContainer(value.get()) != kind.rounds))
+            (kind.stack && items.rounds->GetPropertyValueInContainer(value.get()) != stock_drop_ammo_units))
             return false;
+        if (kind.stack && kind.rounds != stock_drop_ammo_units)
+        {
+            auto* unit_value = field<U::FIntProperty>(defaults, STR("Value"));
+            auto* unit_weight = field<U::FDoubleProperty>(defaults, STR("Weight"));
+            auto* total_value = field<U::FIntProperty>(items.row, STR("Value_15_5D96101F4BADB44D9DC5F0BD5F8A35C9"));
+            auto* total_weight = field<U::FDoubleProperty>(items.row, STR("Weight_12_11AB9ED547504E78A849A692A36DC938"));
+            if (!unit_value || !unit_weight || !total_value || !total_weight) return false;
+            total_value->SetPropertyValueInContainer(value.get(), kind.rounds * unit_value->GetPropertyValueInContainer(defaults));
+            total_weight->SetPropertyValueInContainer(value.get(), kind.rounds * unit_weight->GetPropertyValueInContainer(defaults));
+        }
         items.rounds->SetPropertyValueInContainer(value.get(), kind.rounds);
         std::memcpy(items.guid->ContainerPtrToValuePtr<void>(value.get()), guid.data(), sizeof(guid));
         if (kind.slot >= 0)

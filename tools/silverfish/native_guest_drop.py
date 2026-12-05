@@ -85,7 +85,7 @@ def _qualified_item(row: dict, guid: str, count: int, item: str) -> bool:
 
 def droppable(row: dict, *, generic=False) -> bool:
     guid, count, item = row.get("guid"), row.get("quantity"), row.get("class_path")
-    return (valid_guid(guid) and record.valid_quantity(item, count)
+    return (valid_guid(guid) and record.valid_quantity(item, count) and count <= record.LEGACY_MAX_QUANTITY
             and (row.get("droppable") is True if generic else item in record.STACKABLE)
             and _qualified_item(row, guid, count, item))
 
@@ -116,7 +116,7 @@ async def stock_menu_fixture(client, target, operation: str, mode: str) -> dict:
         message = message.removesuffix(" dropped")
     match = re.fullmatch(r"stock guest (sort|split|equip|context_menu|use-[a-z-]+) (-|[0-9A-F]{32})"
                          r" (0|[1-9][0-9]{0,9}) ([1-9][0-9]{0,15})(?: ([1-9][0-9]{0,9}))?", message)
-    if (not match or match[2] != selection or (not splitting and int(match[3]) > record.MAX_QUANTITY)
+    if (not match or match[2] != selection or (not splitting and int(match[3]) > record.LEGACY_MAX_QUANTITY)
             or (snapshot.get("state"), snapshot.get("map"), snapshot.get("pawns", {}).get("local", {}).get("name"))
             != ("connected", area, pawn) or client.zone_epoch != epoch):
         raise RuntimeError("The stock screen did not verify the selected backpack action")
@@ -510,7 +510,7 @@ async def _retain_drop_inventory(host, bridge, character: str, pawn: str):
 def _drop_selection(target):
     fields = target.split("|") if isinstance(target, str) else ()
     selected = _SELECTION.fullmatch("|".join(fields[:2]))
-    if not selected or not valid_guid(selected[1]) or int(selected[2]) > record.MAX_QUANTITY:
+    if not selected or not valid_guid(selected[1]) or int(selected[2]) > record.LEGACY_MAX_QUANTITY:
         raise party.RuleError("native_guest_stack_drop_exact_guid_and_quantity_required")
     epoch, origin = None, None
     if len(fields) != 2:

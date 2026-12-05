@@ -31,7 +31,7 @@ def parse(fields: list[str], phase: str, area: str) -> dict:
     if tag == INTENT_ROW:
         number, guid, count, entry = fields[4:]
         if (not re.fullmatch(r"[1-9][0-9]{0,15}", number) or int(number) >= 2**53 or not valid_guid(guid)
-                or not re.fullmatch(r"[1-9][0-9]{0,2}", count) or int(count) > record.MAX_QUANTITY
+                or not re.fullmatch(r"[1-9][0-9]{0,2}", count) or int(count) > record.LEGACY_MAX_QUANTITY
                 or entry not in _ENTRIES):
             raise ValueError("Invalid stock host drop intent")
         row.update(sequence=int(number), guid=guid, count=int(count), entry=entry)
@@ -100,7 +100,7 @@ async def fixture(host, bridge, action: str, target: str) -> dict:
     fields = target.split("|") if isinstance(target, str) else []
     if (not fields or not valid_guid(fields[0]) or (action == CLOSE_FIXTURE and len(fields) != 1)
             or (action == FIXTURE and (len(fields) != 3 or not re.fullmatch(r"[1-9][0-9]{0,2}", fields[1])
-                                       or int(fields[1]) > record.MAX_QUANTITY or fields[2] not in _ENTRIES))):
+                                       or int(fields[1]) > record.LEGACY_MAX_QUANTITY or fields[2] not in _ENTRIES))):
         raise party.RuleError("host_stock_drop_fixture_arguments_unavailable")
     snapshot = await bridge.command(action, *fields, timeout=5)
     host.last_game, host.last_seen = snapshot, time.monotonic()

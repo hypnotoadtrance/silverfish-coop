@@ -43,7 +43,8 @@ class DropCase:
 CASES = (
     DropCase("rifle", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
     DropCase("ammo", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, interrupt_receipt=True),
-    DropCase("ammo-split-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
+    DropCase("ammo-large", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 203, 203),
+    DropCase("ammo-split-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 201, 201, remainder=6),
     DropCase("ammo-split-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 3, 3, remainder=6),
     DropCase("rifle-quick", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4),
     DropCase("head", "b", "/Game/Classes/Armor_Items/Helm_FaceMask.Helm_FaceMask_C", 1, 0),

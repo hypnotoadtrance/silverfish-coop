@@ -188,7 +188,7 @@
         const int quantity = units->GetPropertyValueInContainer(held.value);
         auto* save = resident_drop.save.Get();
         if (source == Guid{} || portion == Guid{} || source == portion || remaining < 1 || quantity < 1 ||
-            quantity > max_drop_ammo || remaining > std::numeric_limits<int>::max() - quantity ||
+            remaining > std::numeric_limits<int>::max() - quantity ||
             count->GetPropertyValueInContainer(popup) != quantity ||
             !exact_canonical_drop_row(save, original, source, remaining, type)) return;
         const auto in_inventory = resident_use_row(save, held.structure, type, portion);
@@ -316,7 +316,7 @@
         if (!row || row->row.guid != source.stock.guid || row->row.class_path != source.stock.class_path ||
             row->row.text != source.stock.text) return;
         const auto count = stacks->GetPropertyValueInContainer(actor) ? row->ammo : 1;
-        if (count < 1 || count > max_drop_ammo) return;
+        if (count < 1) return;
         constexpr std::array limits{1e7, 1e7, 1e7, 360., 360., 360., 100., 100., 100.};
         for (std::size_t axis = 0; axis < row->transform.size(); ++axis)
             if (std::abs(row->transform[axis]) > limits[axis] || (axis >= 6 && row->transform[axis] == 0)) return;

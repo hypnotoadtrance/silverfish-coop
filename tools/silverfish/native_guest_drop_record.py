@@ -31,7 +31,7 @@ _LEGACY_ITEMS = {path.rsplit(".", 1)[1]: path for path in STACKABLE}
 MAX_DROPS = 128
 MAX_ACTIVE = 4
 MAX_ACTIVE_ENEMY_PER_MAP = 48
-MAX_QUANTITY = 200
+LEGACY_MAX_QUANTITY = 200
 WORN_DROP_ENTRIES = ("worn_drop_context_menu", "worn_drop_ctrl_click", "worn_drop_drag_to_floor")
 QUICK_DROP_ENTRIES = ("quick_drop_context_menu", "quick_drop_ctrl_click", "quick_drop_drag_to_floor")
 _RECORD_FIELDS = {"owner", "guid", "quantity", "class_path", "map", "location", "claim_id"}
@@ -64,7 +64,7 @@ def parse_stock_action(fields, game):
         mode = "use"
     if (mode is None or (guid != "-" and not valid_guid(guid)) or (guid == "-") != (mode == "sort")
             or (mode == "sort" and amount != 0) or (mode in ("use", "equip", "unequip") and amount != 1)
-            or (mode == "drop" and not 1 <= amount <= MAX_QUANTITY)
+            or (mode == "drop" and not 1 <= amount <= LEGACY_MAX_QUANTITY)
             or (mode == "split" and not 0 < amount < before < 2**31)
             or (mode == "merge" and (not 0 < amount or not 0 < before or amount + before >= 2**31 or len(fields) != 10))
             or (mode == "unload" and not 1 <= amount == before <= MAX_TAKE_AMMO_ROUNDS)
@@ -161,7 +161,8 @@ def valid_class(path) -> bool:
 def valid_quantity(path, count) -> bool:
     if not valid_class(path) or type(count) is not int:
         return False
-    return 1 <= count <= (MAX_QUANTITY if STACKABLE.get(path, True) else 1)
+    # Stock item rows store the stack count in a signed 32-bit Ammo field.
+    return 1 <= count <= (2**31 - 1 if STACKABLE.get(path, True) else 1)
 
 
 def claimed_by(row: dict) -> str | None:

@@ -777,7 +777,7 @@ namespace silverfish::stock_enemy_drops
         const auto pickup_flag = marks_pickup ? native_authored_pickup::pickup_flag(actor, world) : std::string{};
         if (marks_pickup && (pickup_flag.empty() || actor_ref.Get() != actor)) return {};
         const int count = stackable ? row->ammo : 1;
-        if (count < 1 || count > 200) return {};
+        if (count < 1) return {};
         constexpr std::array limits{1e7, 1e7, 1e7, 360., 360., 360., 100., 100., 100.};
         for (std::size_t axis = 0; axis < row->transform.size(); ++axis)
             if (!std::isfinite(row->transform[axis]) || std::abs(row->transform[axis]) > limits[axis] ||
