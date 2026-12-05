@@ -4,12 +4,12 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 
 ## Current priorities
 
-1. Verify joining, character creation, Manage Saves, and recovery on real Steam accounts. Check crashes and unexpected returns to title first.
-2. Confirm combat and shared world changes in ordinary play. Guest hits, deaths, loot, and quest results should agree across players.
-3. Expand support for custom content that uses stock interactions. Continue moving the embedded Python worker to C++. Current releases use C++ gameplay hooks and no co-op Lua scripts. [Migration scope](DESIGN.md#python-worker-migration)
-4. Return to avatar and item presentation, shared media, and the optional updater after functional work.
+1. Add a party HUD for the host and guests. Show the other connected characters at the top left with their names, face previews, and health. Show a yellow named triangle above teammates more than five metres away. Provide local HUD controls under **Multiplayer Options** in the Escape menu. [Party HUD design](DESIGN.md#party-hud-and-menu-review)
+2. Review the co-op menus and interaction feedback against the stock game, including the title, Host, Join, Manage Saves, pause menu, trade, travel, revive, and party wipe.
+3. Measure networking behavior and optimize where the measurements justify it.
+4. Measure host and guest frame pacing and optimize where the measurements justify it.
 
-Networking performance and frame hitching are on hold until the next group playtest. Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. If the symptoms return, record the map, player count, action, and the timing report. [Steam timing capture](PLAYING-COOP.md#network-timing)
+Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
 ## Open defects and targeted follow-ups
 

@@ -15,6 +15,15 @@ namespace silverfish::native_session_exit_input
         std::uint64_t press{};
     };
 
+    struct PartyHudPreferences
+    {
+        bool enabled{true}, roster{true}, portraits{true}, names{true}, health{true}, markers{true};
+        enum class Size { compact, normal, large } size{Size::normal};
+    };
+
+    // Preferences belong to this local game process. Read on the game thread.
+    const PartyHudPreferences& party_hud_preferences();
+
     // Borrow the game-thread observation only for this call.
     std::optional<PauseOffer> observe_host(RC::Unreal::UWorld* world, RC::Unreal::UObject* driver,
         RC::Unreal::UObject* controller, RC::Unreal::UObject* pawn);

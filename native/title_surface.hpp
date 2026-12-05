@@ -45,8 +45,13 @@ namespace silverfish::native_title_surface
     bool stock_travel_cover_mounted(RC::Unreal::UObject* widget);
     void remove_stock_travel_cover(RC::Unreal::UObject* widget);
     bool play_stock_travel_cue(RC::Unreal::UWorld* world);
+    enum class ActionPlacement { left, right };
     RC::Unreal::UObject* show_stock_actions(RC::Unreal::UObject* controller, std::string_view message,
         std::span<const std::string_view> labels, std::span<RC::Unreal::UObject*> buttons);
+    RC::Unreal::UObject* show_stock_actions(RC::Unreal::UObject* controller, std::string_view message,
+        std::span<const std::string_view> labels, std::span<RC::Unreal::UObject*> buttons,
+        ActionPlacement placement, RC::Unreal::UObject* style_anchor = nullptr);
+    bool focus_stock_button(RC::Unreal::UObject* controller, RC::Unreal::UObject* button);
     bool is_stock_action_press(RC::Unreal::UObject* view, RC::Unreal::UObject* controller,
         RC::Unreal::UObject* button, RC::Unreal::UFunction* function);
     bool press_stock_action_fixture(RC::Unreal::UObject* view, RC::Unreal::UObject* controller,

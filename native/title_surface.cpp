@@ -1275,7 +1275,15 @@ U::UObject* surface::show_stock_notice(U::UObject* controller, std::string_view 
 U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view message,
     std::span<const std::string_view> labels, std::span<U::UObject*> buttons)
 {
-    if (!ready_thread() || labels.size() != buttons.size() || labels.empty() || labels.size() > 3 ||
+    return show_stock_actions(controller, message, labels, buttons, ActionPlacement::left);
+}
+
+U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view message,
+    std::span<const std::string_view> labels, std::span<U::UObject*> buttons, ActionPlacement placement,
+    U::UObject* style_anchor)
+{
+    constexpr std::size_t max_actions = 8;
+    if (!ready_thread() || labels.size() != buttons.size() || labels.empty() || labels.size() > max_actions ||
         !valid_text(message, 128, true) ||
         !std::ranges::all_of(labels, [](std::string_view text) { return !text.empty() && valid_text(text, 128); }))
         return nullptr;
@@ -1285,24 +1293,48 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
     auto* placeholder = object(view, STR("TextBlock_Notes"));
     if (!exact(canvas, canvas_class) || !exact(placeholder, text_class)) return nullptr;
     const double top = message.empty() ? 0 : 48;
+    constexpr double width = content_width + 2 * padding;
     const double height = top + padding + labels.size() * (row_height + row_gap);
     const auto fail = [&]() -> U::UObject* {
         remove_stock_notice(view);
         std::ranges::fill(buttons, nullptr);
         return nullptr;
     };
+    Vec position{42, 138};
+    const auto style = style_anchor ? button_style(style_anchor) : std::nullopt;
+    if (placement == ActionPlacement::right)
+    {
+        const auto metrics = viewport_size(controller);
+        if (!metrics.qualified || !metrics.size || !style) return fail();
+        const auto size = *metrics.size;
+        const auto margin = std::min({32., size.x / 12, size.y / 12});
+        const auto scale = std::min({1., (size.x - 2 * margin) / width, (size.y - 2 * margin) / height});
+        position = {size.x - width * scale - margin, (size.y - height * scale) / 2};
+        auto* tree = object(view, STR("WidgetTree"));
+        auto* backdrop = construct_child(tree, border_class);
+        if (!backdrop || !cover(backdrop, {.006f, .004f, .002f, .95f}) ||
+            !place(attach(canvas, backdrop), {0, 0}, {width, height}, -1) ||
+            !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderTransformPivot"), STR("Pivot"), vector_struct, Vec{}) ||
+            !plain_struct_set(view, STR("/Script/UMG.Widget:SetRenderScale"), STR("Scale"), vector_struct, Vec{scale, scale}))
+            return fail();
+    }
     if (!plain_struct_set(view, STR("/Script/UMG.UserWidget:SetDesiredSizeInViewport"), STR("Size"),
-            vector_struct, Vec{content_width + 2 * padding, height}) ||
-        !position_in_viewport(view, Vec{42, 138}) ||
+            vector_struct, Vec{width, height}) ||
+        !position_in_viewport(view, position) ||
         !show(placeholder, message.empty() ? Visibility::collapsed : Visibility::hit_test_invisible))
         return fail();
     if (!message.empty() &&
         (!text(placeholder, native_function(placeholder, STR("/Script/UMG.TextBlock:SetText")), STR("InText"), message, true) ||
             !place(object(placeholder, STR("Slot")), {padding, 6}, {content_width, top}, 1))) return fail();
-    std::array<U::UObject*, 3> navigation{};
+    if (style && !message.empty() &&
+        (!copy_style(placeholder, style->label, STR("Font"), STR("/Script/UMG.TextBlock:SetFont"),
+            STR("InFontInfo"), font_struct, 25.0f) ||
+         !copy_style(placeholder, style->label, STR("ColorAndOpacity"), STR("/Script/UMG.TextBlock:SetColorAndOpacity"),
+            STR("InColorAndOpacity"), slate_color))) return fail();
+    std::array<U::UObject*, max_actions> navigation{};
     for (std::size_t i = 0; i < labels.size(); ++i)
     {
-        const auto button = mount_button(controller, canvas, nullptr, {"", labels[i]},
+        const auto button = mount_button(controller, canvas, style ? &*style : nullptr, {"", labels[i]},
             top + i * (row_height + row_gap), failure);
         if (!button) return fail();
         buttons[i] = button->widget.Get();
@@ -1313,6 +1345,12 @@ U::UObject* surface::show_stock_actions(U::UObject* controller, std::string_view
         widget_bit(view, STR("/Script/UMG.Widget:IsInViewport")) != true) return fail();
     link_navigation(std::span{navigation}.first(labels.size()));
     return view;
+}
+
+bool surface::focus_stock_button(U::UObject* controller, U::UObject* button)
+{
+    return ready_thread() && live(controller) && exact(button, button_class) && owning_player(button) == controller &&
+        set_focus(object(button, STR("Button_63")), controller);
 }
 
 bool surface::is_stock_action_press(U::UObject* view, U::UObject* controller, U::UObject* button, U::UFunction* function)

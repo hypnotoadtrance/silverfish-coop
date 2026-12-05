@@ -44,6 +44,14 @@ Project Silverfish co-op is a shared, host-run campaign. The party shares the wo
 
 18. **Coordinated zone travel.** The host validates the 15-meter check against the active roster. Downed characters and characters within reconnect grace count. Show which characters block the transition. After the wall admits the host and the host reaches the game's exit trigger, travel commits for the whole party even if a guest has fallen beyond 15 meters. The source world, route, and active roster must still match. Stardust, the green, blue, red, and golden cubes, and similar transport items or events are host-only in co-op. An approved use transports the whole party to the event's destination and uses its arrival rules. A destination in the current map moves the party together without reconnecting. A rejected use leaves the item, charges, and travel state intact. Queue incoming joins during travel or a wipe, then admit new arrivals at a safe spot near the host once the party can accept them.
 
+## Party HUD and menu review
+
+Show each player the other connected members of their current campaign. Use the admitted character identity for the displayed name, the character's appearance for the face preview, and their current health relative to maximum health. Keep the party list in a clear top-left area beside the stock HUD. Hide it when a stock menu takes over that area. In the world, project each teammate's position and show a yellow triangle and name above them when the distance from the local pawn exceeds 500 Unreal units. Hide the pointer when there is no current world position to project.
+
+Expose local switches for the party HUD, list, portraits, names, health bars, and world markers in **Multiplayer Options** under Escape. Offer a HUD size setting. Reuse the game's typography, control sounds, and focus behavior in the multiplayer screens. Check small and wide viewports, mouse and keyboard operation, and the HUD's interaction with stock menus.
+
+Run the party and menu checks together on an isolated host and guests. Cover joining, going down, healing, departing, and level travel. Compare network message rates and latency on equivalent routes, then compare host and guest frame pacing with the party HUD enabled and disabled. Base further optimization on the observed costs.
+
 ## Responsiveness
 
 - Keep local movement, camera, input feedback, and presentation running while a co-op action is pending. Use Unreal prediction and smoothing for movement and keep socket I/O and durable disk work on background workers.

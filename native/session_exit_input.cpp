@@ -3,6 +3,7 @@
 #include "title_surface.hpp"
 #include "world_path.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -424,13 +425,134 @@ namespace
             widget->GetOuterPrivate() == seat.instance.Get() && widget_player(widget) == seat.controller.Get();
     }
 
-    U::UObject* top_host_pause(const NativeScene& scene)
+    U::UObject* top_pause(const NativeScene& scene)
     {
-        if (scene.identity.role != Role::host || !scene.seat.current(scene.identity)) return nullptr;
+        if (!scene.seat.current(scene.identity)) return nullptr;
         ObjectArray stack(scene.seat.controller.Get(), STR("MenuStack"));
         auto* menu = stack.size() == 1 ? stack.at(0) : nullptr;
         return exact(menu, pause_path) && pause_belongs(menu, scene.seat) && mounted(menu) &&
             object_field(menu, STR("As Game Instance FP")) == scene.seat.instance.Get() ? menu : nullptr;
+    }
+
+    using Preferences = ExitInput::PartyHudPreferences;
+    Preferences preferences;
+
+    struct PartyToggle
+    {
+        bool Preferences::* value;
+        std::string_view on, off;
+    };
+    constexpr std::array party_toggles{
+        PartyToggle{&Preferences::enabled, "Party HUD: On", "Party HUD: Off"},
+        PartyToggle{&Preferences::roster, "Party List: On", "Party List: Off"},
+        PartyToggle{&Preferences::portraits, "Portraits: On", "Portraits: Off"},
+        PartyToggle{&Preferences::names, "Player Names: On", "Player Names: Off"},
+        PartyToggle{&Preferences::health, "Health Bars: On", "Health Bars: Off"},
+        PartyToggle{&Preferences::markers, "World Markers: On", "World Markers: Off"},
+    };
+    constexpr std::array<std::string_view, 3> party_sizes{
+        "HUD Size: Compact", "HUD Size: Normal", "HUD Size: Large"};
+    constexpr auto party_size_action = party_toggles.size();
+    constexpr auto party_back_action = party_size_action + 1;
+    constexpr auto party_open_action = party_back_action + 1;
+
+    struct PartyOptions
+    {
+        U::FWeakObjectPtr menu, anchor, button, panel;
+        std::array<U::FWeakObjectPtr, party_back_action + 1> controls;
+        std::optional<std::size_t> pending;
+    };
+    PartyOptions party_options;
+
+    void close_party_options(U::UObject* controller = nullptr)
+    {
+        surface::remove_stock_notice(party_options.panel.Get());
+        party_options.panel.Reset();
+        party_options.controls = {};
+        if (controller) surface::focus_stock_button(controller, party_options.button.Get());
+    }
+
+    void clear_party_options()
+    {
+        close_party_options();
+        surface::remove_stock_button(party_options.button.Get(), party_options.anchor.Get());
+        party_options = {};
+    }
+
+    std::string_view party_option_label(std::size_t action)
+    {
+        if (action == party_back_action) return "Back";
+        const auto& current = ExitInput::party_hud_preferences();
+        if (action == party_size_action) return party_sizes[static_cast<std::size_t>(current.size)];
+        const auto& toggle = party_toggles[action];
+        return current.*(toggle.value) ? toggle.on : toggle.off;
+    }
+
+    void sync_party_options(const NativeScene& scene)
+    {
+        auto* menu = top_pause(scene);
+        auto* anchor = object_field(menu, STR("Button_SaveAndQuit"));
+        if (!menu || !live(anchor))
+        {
+            clear_party_options();
+            return;
+        }
+        auto* controller = scene.seat.controller.Get();
+        if (party_options.menu.Get() != menu || party_options.anchor.Get() != anchor)
+        {
+            clear_party_options();
+            party_options.menu = menu;
+            party_options.anchor = anchor;
+        }
+        if (!party_options.button.Get())
+            party_options.button = surface::append_stock_button(controller, anchor, "Multiplayer Options");
+        const auto request = std::exchange(party_options.pending, std::nullopt);
+        if (!request) return;
+        const auto action = *request;
+        if (action == party_open_action && !party_options.panel.Get())
+        {
+            std::array<std::string_view, party_back_action + 1> labels;
+            std::array<U::UObject*, party_back_action + 1> buttons{};
+            for (std::size_t i = 0; i < labels.size(); ++i) labels[i] = party_option_label(i);
+            party_options.panel = surface::show_stock_actions(controller, "Multiplayer Options", labels, buttons,
+                surface::ActionPlacement::right, anchor);
+            if (!party_options.panel.Get()) return;
+            for (std::size_t i = 0; i < buttons.size(); ++i) party_options.controls[i] = buttons[i];
+            surface::focus_stock_button(controller, buttons.front());
+            return;
+        }
+        if (!party_options.panel.Get()) return;
+        if (action == party_back_action || action == party_open_action)
+        {
+            close_party_options(controller);
+            return;
+        }
+        if (action == party_size_action)
+            preferences.size = static_cast<Preferences::Size>((static_cast<std::size_t>(preferences.size) + 1) % party_sizes.size());
+        else
+        {
+            const auto option = party_toggles[action].value;
+            preferences.*option = !(preferences.*option);
+        }
+        if (!surface::update_stock_button(party_options.controls[action].Get(), party_option_label(action), true))
+            close_party_options(controller);
+    }
+
+    void observe_party_options_press(U::UObject* widget, U::UFunction* function)
+    {
+        if (!native_scene || !party_options.menu.Get() || top_pause(*native_scene) != party_options.menu.Get()) return;
+        auto* controller = native_scene->seat.controller.Get();
+        if (widget == party_options.button.Get() &&
+            surface::is_stock_button_press(widget, function, controller, party_options.anchor.Get()))
+        {
+            party_options.pending = party_open_action;
+            return;
+        }
+        auto* panel = party_options.panel.Get();
+        for (std::size_t i = 0; panel && i < party_options.controls.size(); ++i)
+            if (widget == party_options.controls[i].Get() &&
+                surface::is_stock_action_press(panel, controller, widget, function))
+                party_options.pending = i;
     }
 
     struct SteamButton
@@ -457,7 +579,7 @@ namespace
             if (steam_offer.token == pause->token && active_steam_offer(pause->token))
                 state = steam_offer.state;
         }
-        auto* menu = state == SteamInvite::hidden ? nullptr : top_host_pause(scene);
+        auto* menu = state == SteamInvite::hidden ? nullptr : top_pause(scene);
         auto* anchor = object_field(menu, STR("Button_SaveAndQuit"));
         if (!menu || !live(anchor)) { clear_steam_button(); return; }
         if (steam_button.menu.Get() != menu || steam_button.anchor.Get() != anchor ||
@@ -491,7 +613,7 @@ namespace
     void observe_steam_press(U::UObject* widget, U::UFunction* function)
     {
         auto* menu = steam_button.menu.Get();
-        if (!menu || !native_scene || menu != top_host_pause(*native_scene) ||
+        if (!menu || !native_scene || native_scene->identity.role != Role::host || menu != top_pause(*native_scene) ||
             !surface::is_stock_button_press(widget, function, native_scene->seat.controller.Get(), steam_button.anchor.Get()))
             return;
         std::lock_guard lock(offer_mutex);
@@ -605,6 +727,7 @@ namespace
         if (!U::IsInGameThreadRaw() || !native_scene || native_scene->identity.role != role) return;
         const auto scene = native_scene->identity.native_scene;
         if (role == Role::host) clear_steam_button();
+        clear_party_options();
         native_scene.reset();
         // Retain the binding as a tombstone and invalidate its pending receipt.
         if (binding && binding->native_scene == scene)
@@ -640,6 +763,7 @@ namespace
         }
         const auto pause = bind_offer(native_scene->identity);
         if (role == Role::host) sync_steam_button(*native_scene, pause);
+        sync_party_options(*native_scene);
         return pause;
     }
 
@@ -647,6 +771,13 @@ namespace
     {
         if (!installed.load(std::memory_order_acquire) || !U::IsInGameThreadRaw() ||
             !function || call.OriginalFunctionCallPrevented()) return;
+        if (widget && party_options.menu.Get() &&
+            (widget == party_options.button.Get() || std::ranges::any_of(party_options.controls,
+                [widget](const auto& control) { return widget == control.Get(); })))
+        {
+            observe_party_options_press(widget, function);
+            return;
+        }
         if (widget && steam_button.state != SteamInvite::hidden && widget == steam_button.widget.Get())
         {
             // The stock callback still owns its sound, focus, and button presentation.
@@ -806,6 +937,11 @@ extern "C" __declspec(dllexport) int SilverfishPauseSteamTakeV1(const char* toke
 
 namespace silverfish::native_session_exit_input
 {
+    const PartyHudPreferences& party_hud_preferences()
+    {
+        return preferences;
+    }
+
     std::optional<PauseOffer> observe_host(U::UWorld* world, U::UObject* driver,
         U::UObject* controller, U::UObject* pawn)
     {
