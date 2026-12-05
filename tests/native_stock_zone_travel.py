@@ -46,6 +46,7 @@ STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_MELEE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF"
+STOCK_LINGERING_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LINGERING_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
 STOCK_POWER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_POWER_PROOF"
 STOCK_GAS_LAMP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GAS_LAMP_PROOF"
@@ -7339,6 +7340,61 @@ async def prove_guest_runtime_exit_wall(shared, fixture, client, identity):
         })
 
 
+async def prove_stock_lingering(shared, fixture, identity, *, engine=None, checkpoint=None):
+    host = engine is not None
+    match = lambda row: quick_slot_match(identity, row)
+
+    async def receive(label):
+        return await message(shared / f"stock-lingering-{label}.json", match, timeout=12)
+
+    def record(label, **values):
+        runtime.write_json(shared / f"stock-lingering-{label}.json", {**identity, **values})
+
+    async def wait_action(argument, waiting):
+        async with asyncio.timeout(10):
+            while (reply := await fixture.action(239, argument)) == waiting:
+                await asyncio.sleep(.1)
+        return reply
+
+    checks = {}
+    for mode in ("stock", "named"):
+        if host:
+            revision = checkpoint(engine)["revision"]
+            baseline = fingerprint(engine.profile, engine.session_directory)
+            await receive(f"{mode}-guest-suppressed")
+            try:
+                result = await fixture.action(239, f"lingering-{mode}")
+                assert result == b"stock-lingering-spawn\t1\ttrue", (mode, result)
+                for position in ("first", "second"):
+                    point = await wait_action(f"lingering-stage-{position}", b"lingering_fixture_waiting_publication")
+                    coordinates = tuple(map(float, point.decode("ascii").split(",")))
+                    assert len(coordinates) == 3 and all(map(math.isfinite, coordinates)), point
+                    record(f"{mode}-{position}", point=point.decode("ascii"))
+                    observed = await receive(f"{mode}-{position}-observed")
+                    assert observed["passive"]
+                    if position == "first":
+                        initial, replica = coordinates, observed["actor"]
+                    else:
+                        assert observed["actor"] == replica and math.dist(initial, coordinates) == 700.
+            finally:
+                assert await fixture.action(239, "lingering-clear") == b"stock-lingering-cleared"
+            assert_checkpoint_unchanged(engine, checkpoint, revision, baseline)
+        else:
+            result = await fixture.action(239, "lingering-reset")
+            assert result == b"stock-lingering-reset", result
+            result = await fixture.action(239, f"lingering-{mode}")
+            assert result == b"stock-lingering-spawn\t0\ttrue", (mode, result)
+            record(f"{mode}-guest-suppressed")
+            for position in ("first", "second"):
+                frame = await receive(f"{mode}-{position}")
+                reply = await wait_action(f'lingering-read|{frame["point"]}', b"lingering_fixture_waiting_replica")
+                tag, replica, collision, ticking = reply.decode("ascii").split("\t")
+                assert tag == "stock-lingering-replica" and collision == ticking == "false", reply
+                record(f"{mode}-{position}-observed", actor=replica, passive=True)
+        checks[mode] = {"replica": replica, "passive": True}
+    record("host-proof" if host else "guest-proof", verified=True, checks=checks)
+
+
 async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
     fixture = StockZoneFixture(client, pause_exit, "guest")
     before = expected = await local_inventory(fixture, name)
@@ -7540,6 +7596,11 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             except (AssertionError, RuntimeError, TimeoutError) as error:
                 identity["quick_slot"] = {"error": repr(error)}
         runtime.write_json(shared / f"a-travel-{index}.json", identity)
+        if index == 1 and os.environ.get(STOCK_LINGERING_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", prove_stock_lingering(shared, fixture, identity),
+                               name="lingering", area=CROSSROADS, timeout=85)
         if downed_travel:
             from ._native_stock_party_proof_fixture import prove_guest_downed_travel_arrival
 
@@ -8771,6 +8832,11 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     **legs[-1]["quick_slot"],
                 })
         pawn = target
+        if index == 1 and os.environ.get(STOCK_LINGERING_FLAG) == "1":
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b", prove_stock_lingering(shared, fixture, guest,
+                               engine=engine, checkpoint=checkpoint), name="lingering", area=CROSSROADS, timeout=85)
         if downed_travel:
             from ._native_stock_party_proof_fixture import prove_host_downed_travel_arrival
 

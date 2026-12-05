@@ -141,7 +141,7 @@ namespace
     std::array<U::FName, 3> patch_events;
     std::array<U::FName, 6> electrode_events;
     std::array<U::FName, 9> roaming_events;
-    U::FName lingering_teleport, artifact_spawner, spawn_anomalies, travel_pool, teleport_fx, teleport_actor;
+    U::FName lingering_teleport, artifact_spawner, spawn_anomalies, teleport_fx, teleport_actor;
     std::array<U::FName, canister_classes.size()> canister_names;
     std::array<U::FName, 16> canister_events;
     U::FName fuel_drum, fuel_drum_graph, prop_broken, receive_tick, drum_fire_name, drum_explosion_name, standing_tank_name;
@@ -166,6 +166,7 @@ namespace
     {
         U::FWeakObjectPtr driver, connection;
         U::FWorldContext* context{};
+        std::wstring package;
     };
     thread_local PendingLoad loading;
 
@@ -1005,7 +1006,10 @@ namespace
             return true;
         // A guest can enter stock BeginPlay before the new world's driver has been published.
         auto* pending = loading.driver.Get();
-        return loading.context && (!driver || driver == pending) && server_connection(pending, loading.connection.Get());
+        if (!loading.context || (driver && driver != pending) || !server_connection(pending, loading.connection.Get()))
+            return false;
+        const auto path = world->GetPathName();
+        return silverfish::world_path::object(std::wstring_view{path}) && path.substr(0, path.find('.')) == loading.package;
     }
 
     bool guest_world(U::UWorld* world)
@@ -1664,23 +1668,31 @@ namespace
     thread_local U::FWeakObjectPtr resident_lingering_guest_world;
     std::atomic<bool> legacy_lingering_enabled{};
 
-    bool stock_travel_row()
+    std::optional<bool> lingering_travel_row(U::UObject* actor)
     {
-        constexpr auto pool = STR("/Game/Classes/Libraries/DataTables/Artifact_SpawnPools_DT.Artifact_SpawnPools_DT");
+        constexpr auto handle_type = STR("/Script/Engine.DataTableRowHandle");
         constexpr auto row_type = STR("/Game/Classes/Libraries/Structs/Artifact_SpawnData_Struct.Artifact_SpawnData_Struct");
-        auto* source = reflected::find<U::UDataTable>(pool);
-        auto* schema = reflected::find<U::UScriptStruct>(row_type);
-        if (!reflected::exact(source, STR("/Script/Engine.DataTable")) || !schema ||
-            source->GetRowStruct().Get() != schema) return false;
+        constexpr auto stock_table = STR("/Game/Classes/Libraries/DataTables/Artifact_SpawnPools_DT.Artifact_SpawnPools_DT");
+        auto* pool = property<U::FStructProperty>(actor, STR("Pool"));
+        auto* handle = pool ? pool->GetStruct().Get() : nullptr;
+        if (!handle || handle->GetPathName() != handle_type) return {};
+        auto* row = property<U::FNameProperty>(handle, STR("RowName"));
+        auto* enabled = property<U::FBoolProperty>(actor, STR("Center_Amomally"));
+        if (!row || !enabled || !enabled->GetPropertyValueInContainer(actor)) return {};
+        const auto* entry = pool->ContainerPtrToValuePtr<void>(actor);
+        // Inherited SpawnAnomalies reads its compiled table and takes only the row name from Pool.
+        auto* source = reflected::find<U::UDataTable>(stock_table);
+        auto* schema = reflected::live(source) ? source->GetRowStruct().Get() : nullptr;
+        if (!schema || schema->GetPathName() != row_type) return {};
         auto* center = property<U::FClassProperty>(schema, STR("Center_Anomaly_8_EC11BEFA4DA529E1D3C530B05E1E5034"));
         auto* field = property<U::FClassProperty>(schema, STR("Anomally_Feild_10_05ACE1324650AE36C38ED482E464B6AB"));
         auto* physics = property<U::FBoolProperty>(schema, STR("Physics_19_29CCB91A4D3754C5B94C4C9BC97DE14B"));
         auto* type = reflected::find<U::UClass>(lingering_class);
-        const auto* data = source->FindRowUnchecked(travel_pool);
-        return type && data && center && field && physics &&
-            center->GetObjectPropertyValue(center->ContainerPtrToValuePtr<void>(data)) == type &&
-            !field->GetObjectPropertyValue(field->ContainerPtrToValuePtr<void>(data)) &&
-            physics->GetPropertyValueInContainer(data);
+        const auto* data = source->FindRowUnchecked(row->GetPropertyValueInContainer(entry));
+        if (!type || !data || !center || !field || !physics ||
+            center->GetObjectPropertyValue(center->ContainerPtrToValuePtr<void>(data)) != type ||
+            field->GetObjectPropertyValue(field->ContainerPtrToValuePtr<void>(data))) return {};
+        return physics->GetPropertyValueInContainer(data);
     }
 
     void begin_travel_spawn(Iteration& call, U::UObject* actor, U::UFunction* function)
@@ -1691,27 +1703,25 @@ namespace
         const bool resident_guest = silverfish::native_guest_join::ordinary_active();
         if (!resident_host && !resident_guest && !guest_session &&
             !legacy_lingering_enabled.load(std::memory_order_relaxed)) return;
-        auto* type = actor->GetClassPrivate();
+        auto* type = U::Cast<U::UClass>(function->GetOuterPrivate());
         if (!type || type->GetFName() != artifact_spawner || type->GetPathName() != artifact_spawner_class ||
-            !reflected::live(actor) || function->GetOuterPrivate() != type || function->GetNumParms() ||
+            !reflected::live(actor) || !actor->IsA(type) || function->GetNumParms() ||
             function->GetReturnProperty() || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
             !actor->HasAnyFlags(U::RF_WasLoaded)) return;
-        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-        if (!world || !world->GetPathName().starts_with(STR("/Game/Classes/Maps/")) ||
-            actor->GetOuterPrivate() != object(world, STR("PersistentLevel"))) return;
-        auto* pool = property<U::FStructProperty>(actor, STR("Pool"));
-        auto* row = pool ? property<U::FNameProperty>(pool->GetStruct().Get(), STR("RowName")) : nullptr;
-        auto* center = property<U::FBoolProperty>(actor, STR("Center_Amomally"));
-        if (!row || !center || !center->GetPropertyValueInContainer(actor) ||
-            row->GetPropertyValueInContainer(pool->ContainerPtrToValuePtr<void>(actor)) != travel_pool) return;
-        if ((resident_host || resident_guest) && !stock_travel_row()) return;
+        auto* source = static_cast<U::AActor*>(actor);
+        auto* world = source->GetWorld();
+        if (!world || !silverfish::native_zone::loaded_actor_level(source, world)) return;
+        const auto package = silverfish::session_observation::world_package(world);
+        if (package.empty() || package == "/Game/Classes/Maps/MainMenu_P") return;
+        const auto physics_setting = lingering_travel_row(actor);
+        if (!physics_setting) return;
         if (guest_world(world) || (resident_guest && guest_network_world(world)))
         {
-            // Preserve the Travel row's physics setting for the separate stock artifact roll.
+            // Keep the authored physics setting for the separate stock artifact roll.
             auto* physics = property<U::FBoolProperty>(actor, STR("UsePhysics"));
             if (!physics) return;
             call.PreventOriginalFunctionCall();
-            if (call.OriginalFunctionCallPrevented()) physics->SetPropertyValueInContainer(actor, true);
+            if (call.OriginalFunctionCallPrevented()) physics->SetPropertyValueInContainer(actor, *physics_setting);
         }
         else if (!resident_guest && !guest_session && !travel_spawn.call)
             travel_spawn = {&call, actor, {}, world, resident_host};
@@ -1767,7 +1777,7 @@ namespace
     {
         return reflected::live_actor(actor, world) && reflected::exact(actor, lingering_class) &&
             !actor->HasAnyFlags(U::RF_WasLoaded) && resident_trap_replica(actor) &&
-            actor->GetOuterPrivate() == object(world, STR("PersistentLevel"));
+            silverfish::native_zone::loaded_actor_level(actor, world);
     }
 
     void prepare_resident_lingering(U::AActor* actor)
@@ -1810,12 +1820,12 @@ namespace
                 auto* actor = U::Cast<U::AActor>(entry.child.Get());
                 auto* source = U::Cast<U::AActor>(entry.source.Get());
                 if (!reflected::live_actor(actor, world) || !reflected::live_actor(source, world) ||
-                    actor->GetOuterPrivate() != object(world, STR("PersistentLevel")) ||
-                    !silverfish::native_zone::visible_actor_level(actor, world))
+                    !silverfish::native_zone::loaded_actor_level(actor, world))
                 {
                     entry = {};
                     continue;
                 }
+                if (!silverfish::native_zone::visible_actor_level(actor, world)) continue;
                 publish_resident_trap(actor, lingering_class, false);
                 entry.published = reflected::flag(actor, STR("bReplicates")) == true &&
                     reflected::flag(actor, STR("bReplicateMovement")) == true;
@@ -3086,7 +3096,6 @@ namespace silverfish::native_anomaly_fields
         lingering_teleport = U::FName{STR("Lingering_Teleport_BP1_C"), U::FNAME_Add};
         artifact_spawner = U::FName{STR("Artifact_Spawner_BP_C"), U::FNAME_Add};
         spawn_anomalies = U::FName{STR("SpawnAnomalies"), U::FNAME_Add};
-        travel_pool = U::FName{STR("Travel"), U::FNAME_Add};
         electrode_events = {
             U::FName{STR("BndEvt__Electrode_BP_Sphere_K2Node_ComponentBoundEvent_0_ComponentBeginOverlapSignature__DelegateSignature"), U::FNAME_Add},
             U::FName{STR("ReceiveBeginPlay"), U::FNAME_Add},
@@ -3260,12 +3269,14 @@ namespace silverfish::native_anomaly_fields
                 if (!U::IsInGameThreadRaw()) return;
                 loading = {};
                 if (!guest_session && !silverfish::native_guest_join::ordinary_active()) return;
-                if (!pending || url.Map.IsEmpty() || !std::wstring_view{*url.Map}.starts_with(STR("/Game/Classes/Maps/"))) return;
+                if (!pending || url.Map.IsEmpty()) return;
+                const std::wstring_view map{*url.Map};
+                if (!silverfish::world_path::package(map) || map == STR("/Game/Classes/Maps/MainMenu_P")) return;
                 auto* object_pending = reinterpret_cast<U::UObject*>(pending);
                 if (object_pending->GetClassPrivate()->GetPathName() != STR("/Script/Engine.PendingNetGame")) return;
                 auto* driver = object(object_pending, STR("NetDriver"));
                 auto* connection = object(driver, STR("ServerConnection"));
-                if (server_connection(driver, connection)) loading = {driver, connection, &context};
+                if (server_connection(driver, connection)) loading = {driver, connection, &context, std::wstring{map}};
             }, {false, true, owner, STR("Keep placed traps passive during guest map loading")});
         hooks[4] = H::RegisterLoadMapPostCallback(
             [](H::TCallbackIterationData<bool>&, U::UEngine*, U::FWorldContext& context,
