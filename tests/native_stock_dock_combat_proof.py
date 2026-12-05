@@ -825,10 +825,10 @@ async def guest_fight_loadout(shared, fixture, identity, label):
     return own, picked.decode("ascii")
 
 
-async def guest_fight(shared, fixture, client, identity):
+async def guest_fight(shared, fixture, client, identity, *, seed_baseline=False):
     before = fingerprint(client.bridge.process.profile)
     seeded = None
-    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+    if seed_baseline or os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         seeded = await witness(shared, "b-stock-dock-combat-baseline", identity)
         local = await combat_baseline(fixture, identity["pawn"])
         assert local["health"] == seeded["health"], (local, seeded)
@@ -836,7 +836,7 @@ async def guest_fight(shared, fixture, client, identity):
     own, stock_equip = await guest_fight_loadout(shared, fixture, identity, "stock-dock-loadout")
     guid, rounds = own["guid"], own["rounds"]
     if seeded is not None:
-        # The earlier fall's health update can still be in flight when the private
+        # An earlier trial's health update can still be in flight when the private
         # baseline is seeded. Observe the new host frame and the local save before approach.
         def host_baseline_received():
             frame = client.gameplay.get(native_guest_ui.HEALTH, {})
@@ -980,12 +980,12 @@ async def host_fight_loadout(shared, fixture, identity, pawn, label):
     return loadout
 
 
-async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
+async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint, *, seed_baseline=False):
     from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged, stock_damage_rows
 
     revision = checkpoint(engine)["revision"]
     before = fingerprint(engine.profile, engine.session_directory)
-    if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+    if seed_baseline or os.environ.get(PARTY_RECOVERY_FLAG) == "1":
         seeded = await combat_baseline(fixture, pawn)
         record(shared, "b-stock-dock-combat-baseline", identity, **seeded)
         guest = await witness(shared, "a-stock-dock-combat-baseline", identity)
@@ -2340,20 +2340,8 @@ async def guest(shared, fixture, client, identity, role_frame):
         await run_optional(shared, current, "a", guest_machine_combat(shared, fixture, client, current,
                            garage=settings.get("stock_machine_garage") is True),
                            name="dock-machine-combat", area=DOCK, timeout=65)
-    fight = guest_shotgun if shotgun else guest_fight
-    await run_optional(shared, current, "a", fight(shared, fixture, client, current),
-                       name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
-    if settings.get("stock_machine_combat") is True and machine_defeat:
-        await run_optional(shared, current, "a", guest_machine_combat(shared, fixture, client, current, defeat=True),
-                           name="dock-machine-combat", area=DOCK, timeout=65)
-    if settings.get("stock_wallet_debt") is True:
-        await run_optional(shared, current, "a", dock_wallet_debt(shared, fixture, current, client=client),
-                           name="dock-wallet-debt", area=DOCK, timeout=33)
-    if settings.get("equipped_guest_grenades") is True:
-        for kind in ("flashbang", "grenadehe"):
-            await run_optional(shared, current, "a", guest_equipped_grenade(shared, fixture, client, current, kind),
-                               name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
-    if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+    launcher_checks = not shotgun and os.environ.get(RELOAD_FLAG) == "1"
+    if launcher_checks:
         if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
             await verify_standing_guest(shared, fixture, current, "dock-reload")
         for family in RELOAD_FAMILIES:
@@ -2364,6 +2352,26 @@ async def guest(shared, fixture, client, identity, role_frame):
             observe = natural_flare and kind == "flare"
             await run_optional(shared, current, "a", launcher_payload(shared, fixture, current, kind, observe_lifetime=observe),
                                name=f"dock-launcher-payload-{kind}", area=DOCK, timeout=232 if observe else 32)
+    async def encounter(fight_visit):
+        if launcher_checks and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            await verify_standing_guest(shared, fixture, fight_visit, "dock-encounter")
+        fight = (guest_shotgun(shared, fixture, client, fight_visit) if shotgun else
+                 guest_fight(shared, fixture, client, fight_visit, seed_baseline=launcher_checks))
+        await run_optional(shared, fight_visit, "a", fight,
+                           name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+        if settings.get("stock_machine_combat") is True and machine_defeat:
+            await run_optional(shared, fight_visit, "a", guest_machine_combat(shared, fixture, client, fight_visit, defeat=True),
+                               name="dock-machine-combat", area=DOCK, timeout=65)
+
+    if not launcher_checks:
+        await encounter(current)
+    if settings.get("stock_wallet_debt") is True:
+        await run_optional(shared, current, "a", dock_wallet_debt(shared, fixture, current, client=client),
+                           name="dock-wallet-debt", area=DOCK, timeout=33)
+    if settings.get("equipped_guest_grenades") is True:
+        for kind in ("flashbang", "grenadehe"):
+            await run_optional(shared, current, "a", guest_equipped_grenade(shared, fixture, client, current, kind),
+                               name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
     returned = await guest_leg(shared, fixture, client, current, ROUTES[1], role_frame, "return")
     if os.environ.get(DEBRIS_FLAG) == "1":
         def current_roster():
@@ -2378,6 +2386,9 @@ async def guest(shared, fixture, client, identity, role_frame):
     if os.environ.get(RELOAD_FLAG) == "1" or settings.get("stock_dock_repeat_travel") is True:
         entered = await guest_leg(shared, fixture, client, returned, ROUTES[0], role_frame, "repeat-entry")
         assert entered is not None
+        if launcher_checks:
+            # Start the worker fight in a fresh visit after the launcher checks.
+            await encounter(entered)
         returned = await guest_leg(shared, fixture, client, entered, ROUTES[1], role_frame, "repeat-return")
         assert returned is not None
     return returned
@@ -2420,22 +2431,8 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
         await run_optional(shared, current, "b", host_machine_combat(shared, fixture, engine, worker, current,
                            current_pawn, checkpoint, garage=settings.get("stock_machine_garage") is True),
                            name="dock-machine-combat", area=DOCK, timeout=65)
-    fight = host_shotgun if shotgun else host_fight
-    await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
-                       name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
-    if settings.get("stock_machine_combat") is True and machine_defeat:
-        await run_optional(shared, current, "b", host_machine_combat(shared, fixture, engine, worker, current,
-                           current_pawn, checkpoint, defeat=True), name="dock-machine-combat", area=DOCK, timeout=65)
-    if settings.get("stock_wallet_debt") is True:
-        await run_optional(shared, current, "b", dock_wallet_debt(shared, fixture, current,
-                           checkpoint=lambda: checkpoint(engine)["revision"]), name="dock-wallet-debt", area=DOCK, timeout=33)
-    if settings.get("equipped_guest_grenades") is True:
-        await stage_exit_approach(fixture, current_pawn)
-        for kind in ("flashbang", "grenadehe"):
-            await run_optional(shared, current, "b", host_equipped_grenade(
-                shared, fixture, engine, worker, current, current_pawn, checkpoint, kind),
-                name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
-    if not shotgun and os.environ.get(RELOAD_FLAG) == "1":
+    launcher_checks = not shotgun and os.environ.get(RELOAD_FLAG) == "1"
+    if launcher_checks:
         # Stage the party outside the encounter before waiting for reload animations.
         await stage_exit_approach(fixture, current_pawn)
         if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
@@ -2451,6 +2448,30 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
             await run_optional(shared, current, "b", launcher_payload(shared, fixture, current, kind, host=True,
                                observe_lifetime=observe), name=f"dock-launcher-payload-{kind}", area=DOCK,
                                timeout=232 if observe else 32)
+    async def encounter(fight_visit, fight_pawn):
+        if launcher_checks and os.environ.get(PARTY_RECOVERY_FLAG) == "1":
+            await prepare_standing_guest(shared, fixture, worker, fight_visit, fight_visit["character"],
+                                         fight_pawn, "dock-encounter")
+        fight = (host_shotgun(shared, fixture, engine, worker, fight_visit, fight_pawn, checkpoint) if shotgun else
+                 host_fight(shared, fixture, engine, worker, fight_visit, fight_pawn, checkpoint,
+                            seed_baseline=launcher_checks))
+        await run_optional(shared, fight_visit, "b", fight,
+                           name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+        if settings.get("stock_machine_combat") is True and machine_defeat:
+            await run_optional(shared, fight_visit, "b", host_machine_combat(shared, fixture, engine, worker, fight_visit,
+                               fight_pawn, checkpoint, defeat=True), name="dock-machine-combat", area=DOCK, timeout=65)
+
+    if not launcher_checks:
+        await encounter(current, current_pawn)
+    if settings.get("stock_wallet_debt") is True:
+        await run_optional(shared, current, "b", dock_wallet_debt(shared, fixture, current,
+                           checkpoint=lambda: checkpoint(engine)["revision"]), name="dock-wallet-debt", area=DOCK, timeout=33)
+    if settings.get("equipped_guest_grenades") is True:
+        await stage_exit_approach(fixture, current_pawn)
+        for kind in ("flashbang", "grenadehe"):
+            await run_optional(shared, current, "b", host_equipped_grenade(
+                shared, fixture, engine, worker, current, current_pawn, checkpoint, kind),
+                name=f"dock-equipped-{kind}", area=DOCK, timeout=29)
     returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, current, current_pawn,
                                              ROUTES[1], checkpoint, bound, "return")
     if os.environ.get(PARTY_RECOVERY_FLAG) == "1":
@@ -2460,6 +2481,9 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
                                   ROUTES[0], checkpoint, bound, "repeat-entry")
         assert repeated is not None
         entered, entered_pawn = repeated
+        if launcher_checks:
+            # Start the worker fight in a fresh visit after the launcher checks.
+            await encounter(entered, entered_pawn)
         returned, returned_pawn = await host_leg(shared, fixture, engine, worker, host_identity, entered, entered_pawn,
                                                  ROUTES[1], checkpoint, bound, "repeat-return")
     return returned_pawn

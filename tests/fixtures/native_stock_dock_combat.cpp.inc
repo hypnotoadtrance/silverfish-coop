@@ -1758,7 +1758,7 @@ namespace
         if (request.action == 194 && verb.starts_with("bottle-"))
             return dock_bottle_fixture(seat, pawn, world, verb, argument, host);
         if (request.action == 194 && verb == "combat-baseline" &&
-            enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF"))
+            (stock_reload_fixture_enabled() || enabled(L"SILVERFISH_COOP_NATIVE_PARTY_RECOVERY_PROOF")))
         {
             auto* fighter = host ? dock_combat_peer(seat, argument) : pawn;
             if (!live(fighter) || RC::to_utf8_string(fighter->GetFullName()) != argument ||
@@ -1775,8 +1775,7 @@ namespace
             const auto ceiling = maximum->GetPropertyValueInContainer(fighter);
             if (!std::isfinite(ceiling) || ceiling < 120. || ceiling > 5000.)
                 return "dock_fixture_combat_baseline_invalid_maximum";
-            // Start this independent combat trial after the prior fall and revive
-            // checks. Seed only the isolated guest's stock health before combat.
+            // Seed only the isolated guest's stock vitals for the next combat trial.
             regen->SetPropertyValueInContainer(profile, ceiling);
             hp->SetPropertyValueInContainer(profile, ceiling);
             return std::format("stock-dock-combat-baseline\t{:.6f}\t{:.6f}", *before, ceiling);
