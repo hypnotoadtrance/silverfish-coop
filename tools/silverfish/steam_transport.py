@@ -31,7 +31,9 @@ _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 _DISCOVERY_MARKER = re.compile(rf"{_METADATA_VERSION}:([1-9][0-9]{{0,19}}):({_FINGERPRINT.pattern})")
 _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
-_ROSTER_EXIT = 0x02 | 0x08 | 0x10  # Left, kicked, banned.
+_ROSTER_LEFT = 0x02
+_ROSTER_DENIED = 0x08 | 0x10  # Kicked or banned.
+_ROSTER_EXIT = _ROSTER_LEFT | _ROSTER_DENIED
 _ROSTER_DEPARTURE = _ROSTER_EXIT | 0x04  # Also disconnected.
 _MAGIC = b"SFQ1"
 _MAX_PACKET = 4096 - _HEADER.size
@@ -168,6 +170,7 @@ class SteamTransport:
         self._build, self.version = build, version
         self.pending_invites: asyncio.Queue[SteamInvite] = asyncio.Queue(maxsize=4)
         self.lobby: int | None = None
+        self._guest_lobby_left: int | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -360,9 +363,11 @@ class SteamTransport:
                                            version, compatible, host_id, marker[2]))
         return tuple(results)
 
-    async def join(self, lobby: int, *, public_listing: PublicLobby | None = None) -> SteamRoute:
+    async def join(self, lobby: int, *, public_listing: PublicLobby | None = None,
+                   recovering: SteamRoute | None = None) -> SteamRoute:
         """Join a Steam lobby and bind the local endpoint for catalogue and gameplay."""
-        if not _steam_id(lobby) or public_listing is not None and public_listing.lobby != lobby:
+        if (not _steam_id(lobby) or public_listing is not None and public_listing.lobby != lobby
+                or recovering is not None and recovering.lobby != lobby):
             raise SteamTransportError("The Steam invite has an invalid lobby.")
         lobby = await self._lobby_call(lobby)
         self.lobby = lobby
@@ -387,6 +392,8 @@ class SteamTransport:
                     (owner, fingerprint) != (public_listing.owner, public_listing.fingerprint)
                     or self.api.lobby_data(lobby, _PUBLIC_KEY) != _METADATA_VERSION):
                 raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
+            if recovering is not None and (owner, fingerprint) != (recovering.peer_id, recovering.fingerprint):
+                raise SteamLobbyChanged("This Steam lobby no longer identifies the campaign you left.")
             self._owner = owner
             self._refresh_roster()
             if not self._allowed(owner):
@@ -427,6 +434,7 @@ class SteamTransport:
 
     def leave(self) -> None:
         self._generation += 1
+        self._guest_lobby_left = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
             if not call.result.done():
@@ -471,7 +479,11 @@ class SteamTransport:
             and (self._host is not None or peer == self._owner)
         )
 
-    def _refresh_roster(self, *, departed: int | None = None, explicit_exit: bool = False) -> None:
+    def guest_can_retry(self, lobby: int) -> bool:
+        return (self._guest is not None and self.lobby == lobby
+                or self.lobby is None and self._guest_lobby_left == lobby)
+
+    def _refresh_roster(self, *, departed: int | None = None, change: int = 0) -> None:
         if self.lobby is None or self._owner is None:
             return
         owner = self.api.lobby_owner(self.lobby)
@@ -480,8 +492,14 @@ class SteamTransport:
             self.leave()
             return
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
+        explicit_exit = bool(change & _ROSTER_EXIT)
         if explicit_exit and departed == self.api.local_id and departed not in members:
+            # Steam's owner API can already be unavailable after a local leave.
+            # Remember the guest route's lobby for an explicit recovery offer.
+            retry = (self.lobby if self._guest is not None and change & _ROSTER_LEFT
+                     and not change & _ROSTER_DENIED else None)
             self.leave()
+            self._guest_lobby_left = retry
             return
         if explicit_exit and departed == self._owner and self.api.local_id in members and departed not in members:
             # The chat update can confirm departure before Steam promotes another owner.
@@ -716,7 +734,7 @@ class SteamTransport:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
-                                     explicit_exit=bool(change & _ROSTER_EXIT))
+                                     change=change)
         elif callback == _CALLBACK_SESSION_REQUEST:
             self._refresh_roster()
             peer = self.api.callback_peer(data)

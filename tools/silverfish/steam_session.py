@@ -80,7 +80,8 @@ class _TitleSteamJoin:
         self._session = session
         self._public: dict[int, PublicLobby] = {}
         self._public_expires = 0.0
-        self._invite: tuple[int, float] | None = None
+        self._invite: tuple[int, float, SteamRoute | None] | None = None
+        self._retry_route: tuple[SteamRoute, float] | None = None
 
     @property
     def version(self) -> str:
@@ -101,33 +102,42 @@ class _TitleSteamJoin:
                     newest = invite
         return newest
 
-    def _ready_invite(self) -> int | None:
+    def _ready_invite(self) -> tuple[int, float, SteamRoute | None] | None:
         if not self._available():
             return None
         newest = self._newest_invite()
         if newest is not None:
-            self._invite = newest.lobby, newest.received_at + _TITLE_OFFER_LIFETIME
+            recovering = None
+            if self._retry_route is not None:
+                route, expires = self._retry_route
+                if route.lobby == newest.lobby and newest.received_at < expires:
+                    recovering = route
+            self._invite = newest.lobby, newest.received_at + _TITLE_OFFER_LIFETIME, recovering
         if self._invite is None:
             return None
-        lobby, expires = self._invite
+        lobby, expires, _ = self._invite
         if time.monotonic() >= expires:
             self._invite = None
             return None
-        return None if self._session.transport.waiting_for_lobby_callback(lobby) else lobby
+        return None if self._session.transport.waiting_for_lobby_callback(lobby) else self._invite
 
     def poll_invite(self) -> bool:
         return not self._session._lock.locked() and self._ready_invite() is not None
 
-    def _reset_offers(self, *, departed_lobby: int | None = None, allow_rejoin: bool = False):
+    def _reset_offers(self, *, departed: SteamRoute | None = None, allow_rejoin: bool = False):
         self._public.clear()
         self._public_expires = 0.0
+        departed_lobby = departed.lobby if departed is not None else None
+        now = time.monotonic()
+        self._retry_route = (departed, now + _TITLE_OFFER_LIFETIME) if departed is not None and allow_rejoin else None
         newest = self._newest_invite(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
         self._invite = None
         # Keep an eligible invite accepted while the game still owned the title.
         if departed_lobby is not None and newest is not None:
-            expires = min(time.monotonic() + _TITLE_OFFER_LIFETIME,
+            expires = min(now + _TITLE_OFFER_LIFETIME,
                           newest.received_at + DEFAULT_RECONNECT_GRACE + _TITLE_OFFER_LIFETIME)
-            self._invite = newest.lobby, expires
+            recovering = departed if allow_rejoin and newest.lobby == departed_lobby else None
+            self._invite = newest.lobby, expires, recovering
 
     def _require_idle(self):
         if not self._available():
@@ -146,12 +156,13 @@ class _TitleSteamJoin:
             self._public_expires = time.monotonic() + _TITLE_OFFER_LIFETIME
             return rows
 
-    async def _join(self, lobby: int, *, public_listing: PublicLobby | None = None) -> SteamRoute:
+    async def _join(self, lobby: int, *, public_listing: PublicLobby | None = None,
+                    recovering: SteamRoute | None = None) -> SteamRoute:
         session = self._session
         self._require_idle()
         self._reset_offers()
         try:
-            route = await session.transport.join(lobby, public_listing=public_listing)
+            route = await session.transport.join(lobby, public_listing=public_listing, recovering=recovering)
             if session._role or session.pump.done() or session.transport.lobby != route.lobby:
                 raise SteamTransportError("The Steam title lobby was closed before it was ready.")
         except BaseException:
@@ -172,8 +183,11 @@ class _TitleSteamJoin:
 
     async def take_invite(self) -> SteamRoute | None:
         async with self._session._lock:
-            lobby = self._ready_invite()
-            return None if lobby is None else await self._join(lobby)
+            invite = self._ready_invite()
+            if invite is None:
+                return None
+            lobby, _, recovering = invite
+            return await self._join(lobby, recovering=recovering)
 
     def route_available(self, route: SteamRoute) -> bool:
         session = self._session
@@ -353,19 +367,19 @@ class SteamSession:
             async with steam_network_report.capture(self.work, network_run, self.transport, role):
                 yield
         finally:
-            departed_lobby = None
+            departed = None
             allow_rejoin = False
             if guest_route is not None:
                 reason = guest_stop_reason() if guest_stop_reason is not None else None
                 # The co-op session can end before Steam reports the old lobby's closure.
                 if (self.transport.lobby is None or reason in native_session_exit.GUEST_HOST_END_REASONS
                         or reason in native_session_exit.GUEST_REJOIN_REASONS):
-                    departed_lobby = guest_route.lobby
+                    departed = guest_route
                     allow_rejoin = (reason in native_session_exit.GUEST_REJOIN_REASONS
-                                    and self.transport.lobby == departed_lobby)
+                                    and self.transport.guest_can_retry(guest_route.lobby))
             self._leave()
             if self.title_join is not None:
-                self.title_join._reset_offers(departed_lobby=departed_lobby, allow_rejoin=allow_rejoin)
+                self.title_join._reset_offers(departed=departed, allow_rejoin=allow_rejoin)
             self._role = None
             if self.title_join is None:
                 _status(self.title_bridge, "ready" if not self.pump.done() else "unavailable")

@@ -20,7 +20,7 @@ from tools.silverfish.control import Control, status as control_status
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.native_title_forms import Action, GuestCreatorStatus, NativeTitleForms
 from tools.silverfish.steam_transport import (
-    SteamBuildMismatch, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
+    SteamBuildMismatch, SteamLobbyChanged, SteamTransport, SteamTransportError, _BUILD_KEY, _CALLBACK_CREATED, _CALLBACK_ENTER,
     _CALLBACK_FRIEND_JOIN, _CALLBACK_INVITE, _CALLBACK_MATCH_LIST, _HEADER, _HOST_NAME, _MAGIC, _METADATA_KEY, _PUBLIC_KEY,
 )
 from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE
@@ -1153,6 +1153,57 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest._route)
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)
+
+    async def test_native_recovery_keeps_same_lobby_invite_after_the_guest_loses_membership(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        callback = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
+        original_marker = self.platform.metadata[_METADATA_KEY]
+        departures = ((2, "before", False), (2, "after", False), (2, "title", False),
+                      (2, "title", True), (8, "before", False), (16, "after", False))
+        for change, timing, new_fingerprint in departures:
+            with self.subTest(change=change, timing=timing, new_fingerprint=new_fingerprint):
+                guest_api.callbacks.append(callback)
+                await self.ready(guest.title_join.poll_invite)
+                route = await guest.title_join.take_invite()
+                async with guest.playing(route.host, route.port, role="guest",
+                                         guest_stop_reason=lambda: native_session_exit.HOST_UNREACHABLE):
+                    if timing == "before":
+                        guest_api.callbacks.append(callback)
+                        await self.ready(lambda: not guest.transport.pending_invites.empty())
+                    # Steam's owner lookup can already be unavailable to the ejected guest.
+                    self.platform.members.remove(GUEST)
+                    departure = struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, change)
+                    guest_api.callbacks.append((steamworks.LOBBY_CHAT_UPDATE, departure, 0))
+                    await self.ready(lambda: guest.transport.lobby is None)
+                    if timing == "after":
+                        guest_api.callbacks.append(callback)
+                        await self.ready(lambda: not guest.transport.pending_invites.empty())
+                    self.assertFalse(guest.title_join.poll_invite())
+                self.assertEqual(host.transport.lobby, LOBBY)
+                if change != 2:
+                    self.assertFalse(guest.title_join.poll_invite())
+                    continue
+                if timing == "title":
+                    guest_api.callbacks.append(callback)
+                    await self.ready(guest.title_join.poll_invite)
+                self.assertTrue(guest.title_join.poll_invite())
+                if new_fingerprint:
+                    self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"
+                    try:
+                        with self.assertRaises(SteamLobbyChanged):
+                            await guest.title_join.take_invite()
+                        self.assertIsNone(guest.transport.lobby)
+                    finally:
+                        self.platform.metadata[_METADATA_KEY] = original_marker
+                        if guest._route is not None:
+                            await guest.title_join.cancel_title_route(guest._route)
+                    continue
+                retry = await guest.title_join.take_invite()
+                self.assertEqual((retry.lobby, retry.peer_id, retry.fingerprint), (LOBBY, HOST, fingerprint))
+                await guest.title_join.cancel_title_route(retry)
 
     async def test_closed_lobby_between_character_confirmation_and_start_keeps_the_replacement_invite(self):
         host_api, host, _ = await self.start(HOST, native_title=True)
