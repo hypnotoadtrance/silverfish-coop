@@ -7514,6 +7514,7 @@ class Client:
         sequence = started.get("sequence")
         if resident_join and type(sequence) is int:
             self.pending_game_join = visit, sequence
+            self.empty_zone_retry.note_stock_join(visit, sequence)
         self.last_game = started
         await self.wait_game_link(timeout, visit=visit, after_sequence=sequence)
 
@@ -7588,6 +7589,8 @@ class Client:
         self.loading_zone = None
         self.source_fade = None
         self.game_visit = (self.host_session, self.zone_epoch, self.expected_zone) if self.invite.get("native_zones") else None
+        if self.game_visit is not None:
+            self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()
 
     async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> None:

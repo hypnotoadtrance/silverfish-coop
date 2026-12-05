@@ -125,14 +125,23 @@ class EmptyZoneRetry:
         self._used = False
         self._ejected_scope: str | None = None
         self._title_returns: list[float] = []
-        self._title_sequence = -1
+        self._title_sequence = self._join_sequence = -1
+        self._title_recovery_started: float | None = None
 
     def note_transition(self, session: str, epoch: str, zone: str) -> None:
         target = (session, epoch, zone)
         if target != self._target:
             self._target, self._used, self._ejected_scope = target, False, None
             self._title_returns.clear()
-            self._title_sequence = -1
+            self._title_sequence = self._join_sequence = -1
+            self._title_recovery_started = None
+
+    def note_stock_join(self, target: tuple[str, str, str], sequence: int, *, connected: bool = False) -> None:
+        self.note_transition(*target)
+        if type(sequence) is int:
+            self._join_sequence = max(self._join_sequence, sequence)
+        if connected:
+            self._title_recovery_started = None
 
     def note_title_ejection(self, client: "Client", snapshot: dict) -> bool:
         if (not client.invite.get("native_zones") or client.stopping or client.suspended
@@ -157,10 +166,16 @@ class EmptyZoneRetry:
             return False
         now = time.monotonic()
         self._title_returns = [seen for seen in self._title_returns if now - seen < DEFAULT_RECONNECT_GRACE]
-        if sequence > self._title_sequence:
+        # The bridge publishes new sequences while staying on the same title.
+        # Only a newer accepted stock join can qualify another return.
+        if self._title_sequence <= self._join_sequence < sequence:
             self._title_sequence = sequence
             self._title_returns.append(now)
-        return len(self._title_returns) >= self.title_return_limit
+            if self._title_recovery_started is None:
+                self._title_recovery_started = now
+        return (len(self._title_returns) >= self.title_return_limit
+                or self._title_recovery_started is not None
+                and now - self._title_recovery_started >= DEFAULT_RECONNECT_GRACE)
 
     def clear(self) -> None:
         self._used = True

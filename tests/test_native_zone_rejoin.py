@@ -229,14 +229,18 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         def leave(frame):
             client.last_game = frame if frame["map"] == MENU else title(frame["sequence"] + 1)
 
+        def join(**_):
+            self.retry.note_stock_join(client.game_visit, client.last_game["sequence"] + 1)
+
         client.leave_for_rejoin.side_effect = leave
+        client.open_game_link.side_effect = join
         client.bridge.snapshot.return_value = title(2)
         await Client.reconcile_game(client)
         self.assertFalse(self.retry.note_title_ejection(client, title(2)))
         client.needs_travel = True
-        client.bridge.snapshot.return_value = title(3)
+        client.bridge.snapshot.return_value = title(5)
         await Client.reconcile_game(client)
-        client.bridge.snapshot.return_value = dict(title(4), map=CITY, state="disconnected", mode="client")
+        client.bridge.snapshot.return_value = dict(title(8), map=CITY, state="disconnected", mode="client")
         await Client.reconcile_game(client)
 
         self.assertTrue(client.stopping)
@@ -245,6 +249,44 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
         self.assertEqual(client.leave_for_rejoin.await_count, 3)
         client.control.event.assert_called_once_with(client.session_stop_reason, zone_epoch="city-epoch", map=CITY)
         self.assertIsNone(client.transport.session_end)
+
+    async def test_repeated_status_from_one_title_return_does_not_end_warm_recovery(self):
+        client = self.client
+        client.invite = {"character_id": "cccccccc-cccc-cccc-cccc-cccccccccccc", "native_zones": True}
+        client.game_visit = (client.host_session, client.zone_epoch, CITY)
+        client.allowed_maps = {CITY}
+        client.empty_zone_retry = self.retry
+        client.initial_entry_retry = InitialEntryRetry()
+        client.guest_inventory_bootstrap = SimpleNamespace(hydrated=(client.host_session, client.invite["character_id"]))
+        client.bridge.local_bridge = object()
+        client.needs_travel = False
+        title = dict(self.ready, save_scope="c" * 32, **{NATIVE_RESIDENT_GUEST_STATUS: True})
+
+        async def leave(frame):
+            client.last_game = frame
+
+        async def wait_for_native_travel(**_):
+            client.needs_travel = True
+            raise RuntimeError("Stock travel has not been accepted yet")
+
+        client.leave_for_rejoin.side_effect = leave
+        client.open_game_link.side_effect = wait_for_native_travel
+        with patch.object(native_zone_rejoin.time, "monotonic", return_value=500.) as clock:
+            for sequence in (10, 11, 12, 13):
+                client.bridge.snapshot.return_value = dict(title, sequence=sequence)
+                with self.assertRaisesRegex(RuntimeError, "Stock travel has not been accepted yet"):
+                    await Client.reconcile_game(client)
+                self.assertFalse(client.stopping)
+            self.assertEqual(client.open_game_link.await_count, 4)
+            client.control.event.assert_not_called()
+
+            clock.return_value += native_zone_rejoin.DEFAULT_RECONNECT_GRACE
+            client.bridge.snapshot.return_value = dict(title, sequence=14)
+            await Client.reconcile_game(client)
+
+        self.assertTrue(client.stopping)
+        self.assertEqual(client.session_stop_reason, native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED)
+        self.assertEqual(client.open_game_link.await_count, 4)
 
     def test_well_separated_returns_and_new_visits_keep_their_recovery_attempts(self):
         client = self.client
@@ -255,14 +297,19 @@ class EmptyZoneRetryTests(IsolatedAsyncioTestCase):
 
         with patch.object(native_zone_rejoin.time, "monotonic", return_value=500.) as clock:
             self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=1)))
-            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=2)))
-            clock.return_value += native_zone_rejoin.DEFAULT_RECONNECT_GRACE
+            self.retry.note_stock_join(client.game_visit, 2)
             self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=3)))
-            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=4)))
-            client.zone_epoch, client.expected_zone = "borough-epoch", BOROUGH
+            self.retry.note_stock_join(client.game_visit, 4, connected=True)
+            clock.return_value += native_zone_rejoin.DEFAULT_RECONNECT_GRACE
             self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=5)))
+            self.retry.note_stock_join(client.game_visit, 6)
+            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=7)))
+            client.zone_epoch, client.expected_zone = "borough-epoch", BOROUGH
+            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=8)))
             client.game_visit = (client.host_session, client.zone_epoch, BOROUGH)
-            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=6)))
+            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=9)))
+            self.retry.note_stock_join(client.game_visit, 10)
+            self.assertFalse(self.retry.note_title_ejection(client, dict(title, sequence=11)))
 
     async def test_same_visit_recovery_refuses_a_changed_private_title_scope(self):
         client = self.client
