@@ -4,6 +4,13 @@
 #include "stock_prop_motion.hpp"
 #include <Unreal/Property/FEnumProperty.hpp>
 
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
+namespace silverfish::campaign_npc
+{
+    RC::Unreal::AActor* restored_flayer_fixture(RC::Unreal::UWorld*, std::string& source);
+}
+#endif
+
 namespace
 {
     namespace npc_identity = silverfish::campaign_npc;
@@ -19,6 +26,10 @@ namespace
 
     std::string stock_buckshot_fixture(const Seat&, Role, U::AActor*, std::string_view);
     std::string stock_npc_corpse_drag(const Seat&, U::AActor*, bool);
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
+    std::string dock_combat_loadout(U::AActor*, std::string_view verb, std::string_view guid, bool host,
+        const U::TCHAR* throwable, int utility_slot);
+#endif
 
     bool stock_buckshot_fixture_enabled()
     {
@@ -288,6 +299,37 @@ namespace
             return std::format("stock-npc-identity-{}\t{}\t{}\t{}", operation, key,
                 RC::to_utf8_string(member->GetClassPrivate()->GetPathName()), RC::to_utf8_string(member->GetPathName()));
         };
+#ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_ORIGIN
+        const std::string_view request_text{request.pawn};
+        if (stock_flayer_fixture(world) && request_text.starts_with("natural-loadout|") &&
+            request.action == (role == Role::host ? 75 : 76))
+        {
+            const auto split = request_text.find('|', 16);
+            if (split == request_text.npos) return "stock_flayer_fixture_loadout_invalid";
+            const auto verb = request_text.substr(16, split - 16);
+            const auto guid = request_text.substr(split + 1);
+            auto* local = U::Cast<U::AActor>(seat.pawn.Get());
+            if (role != Role::host) return dock_combat_loadout(local, verb, guid, false, nullptr, 4);
+            const auto roster = session::observe_host_roster(world, stock_flayer_map, seat.controller.Get(), local, 1);
+            if (!roster.roster || roster.roster->guests.size() != 1 ||
+                roster.roster->guests.front().state != session::RosterMemberState::ready)
+                return "stock_flayer_fixture_waiting_detached_guest";
+            return dock_combat_loadout(roster.roster->guests.front().pawn, verb, guid, true, nullptr, 4);
+        }
+        if (stock_flayer_fixture(world) && request_text == "natural-flayer" && request.action == 75 && role == Role::host)
+        {
+            std::string source;
+            auto* natural = npc_identity::restored_flayer_fixture(world, source);
+            if (!natural) return "stock_flayer_fixture_waiting_cohort";
+            const auto key = npc_identity::resident_npc_key(world, natural);
+            if (key.empty()) return "stock_npc_identity_waiting_marker";
+            if ((witness.actor.Get() && witness.actor.Get() != natural) || !stock_identity_actor(natural, world, 3) ||
+                npc_identity::resolve_resident_npc(world, key) != natural) return "stock_flayer_fixture_cohort_changed";
+            witness.actor = natural;
+            witness.key = key;
+            return ready_row("ready", key, natural) + "\t" + source;
+        }
+#endif
         if (request.action == 75 && role == Role::host)
         {
             if (witness.retirement_requested) return "stock_npc_identity_already_retired";

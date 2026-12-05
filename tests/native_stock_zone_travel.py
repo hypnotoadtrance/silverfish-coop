@@ -5947,6 +5947,140 @@ async def prove_stock_flayer_defeat(shared, fixture, identity, *, client=None, e
     assert spawn["npc_class"] == "/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer_C", spawn
 
 
+async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None, engine=None, host=None,
+                                       pawn=None, checkpoint=None):
+    from types import SimpleNamespace
+
+    from ._native_stock_dock_combat_proof_fixture import fixture_reply, loadout_sample, read_dock_flight
+
+    host_side = host is not None
+    match = lambda row: quick_slot_match(identity, row)
+    origin_file = shared / "b-restored-flayer-origin.json"
+    area = identity["map"]
+    assert area == CROSSROADS
+    if host_side:
+        baseline, original = checkpoint(engine)["revision"], fingerprint(engine.profile, engine.session_directory)
+        stage = await fixture_reply(fixture, 75, "natural-flayer", retry=(b"stock_flayer_fixture_waiting_cohort",
+                                   b"stock_npc_identity_waiting_marker"), timeout=18)
+        tag, key, npc_class, actor, spawner = stage.decode("ascii").split("\t")
+        assert tag == "stock-npc-identity-ready" and npc_class == "/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer_C", stage
+        assert spawner.startswith(f"{CROSSROADS}.CrossRoads_P:PersistentLevel.AI_Spawner_Squad_BP_C_"), stage
+        raw = await fixture_reply(fixture, 75, f"natural-loadout|loadout|{uuid.uuid4().hex.upper()}",
+                                  retry=(b"stock_flayer_fixture_waiting_detached_guest",))
+        loadout = loadout_sample(raw)
+        runtime.write_json(origin_file, {**identity, "key": key, "actor": actor, "spawner": spawner,
+                                        "class": npc_class, "loadout": loadout})
+        seen = await message(shared / "a-restored-flayer-ready.json", match, timeout=14)
+        assert seen["key"] == key, seen
+    else:
+        origin = await message(origin_file, match, timeout=28)
+        key, loadout = origin["key"], origin["loadout"]
+        _, seen_key, npc_class, actor = await await_npc_fixture(fixture, 76, key, "stock_npc_identity_waiting_replica")
+        assert (seen_key, npc_class) == (key, origin["class"])
+        guid, rounds = loadout["guid"], loadout["rounds"]
+        stage = "seed-loadout" if loadout["source"] == "seeded" else "match-loadout"
+        ready = await fixture_reply(fixture, 76, f"natural-loadout|{stage}|{guid}",
+                                    retry=(b"dock_fixture_waiting_loadout_projection",))
+        assert loadout_sample(ready)["rounds"] == rounds
+        await fixture_reply(fixture, 76, f"natural-loadout|equip|{guid}")
+        ready = await fixture_reply(fixture, 76, f"natural-loadout|read-equipped|{guid}", retry=(b"dock_fixture_waiting_",))
+        assert ready == f"stock-dock-equip-ready\t{guid}\t{rounds}".encode("ascii"), ready
+        runtime.write_json(shared / "a-restored-flayer-ready.json", {**identity, "key": key, "actor": actor})
+    guid, rounds = loadout["guid"], loadout["rounds"]
+    target = f"npc:{int(key[-4:], 16)}"
+
+    async def health():
+        raw = await fixture.action(77, f"{key}|health")
+        tag, contact, hp, credit = raw.decode("ascii").split("\t")
+        assert (tag, contact) == ("stock-npc-identity-health", target) and credit in ("0", "1"), raw
+        assert math.isfinite(float(hp)), raw
+        return float(hp), credit == "1"
+
+    if host_side:
+        hp_before, _ = await health()
+        assert hp_before > 0
+        hit_series = []
+    else:
+        before = fingerprint(client.bridge.process.profile)
+        shot_fixture = SimpleNamespace(action=lambda _, sequence: fixture.action(76, f"{key}|{sequence}"))
+    for attempt in range(rounds):
+        flight_file = shared / f"a-restored-flayer-shot-{attempt}.json"
+        result_file = shared / f"b-restored-flayer-shot-{attempt}.json"
+        if host_side:
+            fired = await message(flight_file, match, timeout=18)
+            flight = fired["flight"]
+            shot = flight["shot"]
+            if flight["actor"] != seen["actor"]:
+                runtime.write_json(result_file, {**identity, "shot": shot, "miss": True})
+                continue
+            assert flight["reportable"], fired
+
+            def applied():
+                visit, receipts = host.resident_combat.completed.get(identity["character"], (None, {}))
+                if not visit or (visit.session, visit.epoch, visit.area, visit.pawn) != (
+                        identity["session"], identity["visit"], area, pawn):
+                    return None
+                spent = receipts.get(shot, (None, {}))[1].get(native_resident_combat.ShotInput.result_key)
+                if not spent or spent["shot"] != f"{guid}|{rounds - attempt}|{rounds - attempt - 1}":
+                    return None
+                for _, result in receipts.values():
+                    contact = result.get(native_resident_combat.ContactInput.result_key)
+                    if contact and contact["contact"].startswith(f"{shot}|{guid}|{target}|"):
+                        return contact
+                return None
+
+            receipt = await wait_for(applied, "the exact stock-restored Flayer contact", timeout=8)
+            after, credited = await health()
+            assert after < hp_before and receipt["effect"] in ("damaged", "defeated"), (hp_before, after, receipt)
+            if receipt["effect"] == "defeated":
+                assert after <= 0 and credited, (after, credited, receipt)
+            hit_series.append({"before": hp_before, "after": after, "receipt": receipt})
+            hp_before = after
+            runtime.write_json(result_file, {**identity, "shot": shot, "receipt": receipt})
+        else:
+            raw = await fixture_reply(fixture, 76, f"{key}|fire|{guid}", retry=(
+                b"native_resident_shot_fixture_input_busy", b"native_resident_shot_fixture_target_lane_unavailable"), timeout=9)
+            row = raw.decode("ascii").split("\t")
+            assert len(row) == 5 and row[:2] == ["stock-npc-identity-shot", target], raw
+            shot, loaded, remaining = map(int, row[2:])
+            assert (loaded, remaining) == (rounds - attempt, rounds - attempt - 1), raw
+            flight = await read_dock_flight(shot_fixture, shot)
+            runtime.write_json(flight_file, {**identity, "flight": flight})
+            response = await message(result_file, match, timeout=14)
+            assert response["shot"] == shot, response
+            if response.get("miss"):
+                assert flight["actor"] != actor, flight
+                continue
+            receipt = response["receipt"]
+        if receipt["effect"] == "defeated":
+            break
+    else:
+        raise AssertionError("The stock-restored Flayer survived the guest's magazine")
+
+    async def dead_corpse():
+        try:
+            sample = await stock_corpse_sample(fixture, 77 if host_side else 76, key)
+        except AssertionError:
+            return None
+        return sample if not sample["alive"] and sample["capsule"] == 0 else None
+
+    corpse = await wait_for(dead_corpse, "the stock Flayer ragdoll with no standing collision", timeout=10)
+    if not host_side:
+        request = f"{identity['session']}@{identity['visit']}@{receipt['sequence']}@{receipt['contact']}"
+        replay = await client.gameplay_action(native_resident_combat.CONTACT, receipt["operation_id"], request)
+        assert replay[native_resident_combat.ContactInput.result_key] == receipt
+        assert fingerprint(client.bridge.process.profile) == before
+        runtime.write_json(shared / "a-restored-flayer-defeated.json", {**identity, "key": key, "receipt": receipt,
+                           "corpse": corpse, "verified": True})
+        return
+    guest = await message(shared / "a-restored-flayer-defeated.json", match, timeout=14)
+    assert guest["key"] == key and guest["receipt"] == receipt
+    assert (await health())[0] == hp_before
+    assert_checkpoint_unchanged(engine, checkpoint, baseline, original)
+    runtime.write_json(shared / "b-restored-flayer-defeated.json", {**identity, "key": key, "hits": hit_series,
+                       "corpse": corpse, "verified": True})
+
+
 async def stock_host_prop_fixture(fixture, action):
     async with asyncio.timeout(10):
         while (raw := await fixture.action(action, "local")) == b"zone_fixture_pause_lease_unavailable":

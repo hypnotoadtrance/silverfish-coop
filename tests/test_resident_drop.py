@@ -121,6 +121,7 @@ class ResidentDropTests(unittest.TestCase):
                                            "bind", "port", "isolated", "features"})
         self.assertEqual(configured["features"], boot["features"])
         for name in ("HEADLESS", "NATIVE_SELECTABLE_ROLE", "NATIVE_TITLE_FORMS", "NATIVE_LOOT",
+                     "NATIVE_CAMPAIGN_NPC", "NATIVE_CAMPAIGN_NPC_NOTDEER", "NATIVE_CROSSROADS_ROSTER",
                      "NATIVE_GUEST_RELOAD_INPUT", "NATIVE_INVENTORY_VIEW", "NATIVE_STOCK_INVENTORY_PROOF",
                      "NATIVE_STOCK_ZONE_TRAVEL_PROOF", "NATIVE_STOCK_EXIT_WALL_PROOF", "NATIVE_STOCK_MUSHROOM_PROOF",
                      "NATIVE_STOCK_LOCKPICK_PROOF", "NATIVE_STOCK_JAMMER_PROOF", "NATIVE_STOCK_GUEST_CLOCK_PROOF",
@@ -314,6 +315,8 @@ class ResidentDropTests(unittest.TestCase):
             self.assertIs(self.sources.call_args.kwargs["include_lua"], False)
             self.assertEqual(features["SILVERFISH_COOP_NATIVE_SELECTABLE_ROLE"], "1")
             self.assertEqual(features["SILVERFISH_COOP_NATIVE_TITLE_FORMS"], "1")
+            for name in ("NATIVE_CAMPAIGN_NPC", "NATIVE_CAMPAIGN_NPC_NOTDEER", "NATIVE_CROSSROADS_ROSTER"):
+                self.assertEqual(features["SILVERFISH_COOP_" + name], "1")
 
             # An unrelated mod or a disabled old co-op directory does not own the title.
             self.write(mods / "Unrelated/Scripts/main.lua", b"return true")

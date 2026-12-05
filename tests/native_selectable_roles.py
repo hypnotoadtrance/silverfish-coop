@@ -43,6 +43,7 @@ FIRST_ARRIVAL = "first_guest_arrival"
 SAVED_ARRIVAL = "saved_guest_arrival"
 WORLD_BEFORE_JOIN = "world_before_guest_join"
 STREAMED_TIMED_PICKUP = "streamed_timed_pickup"
+RESTORED_FLAYER = "restored_flayer_combat"
 SPENT_LAUNCHER_GAS = "spent_launcher_gas_on_rejoin"
 ACTIVE_LAUNCHER_EFFECTS = "active_launcher_effects_on_rejoin"
 EXTINGUISHED_ACID = "extinguished_acid_on_rejoin"
@@ -349,7 +350,10 @@ async def run_host_update_fixture(work, controller, relay, transport):
 async def observe_host(work, engine, host, pause_exit):
     shared, replica = context(work)
     frame = host.last_game
-    sequence = role_frame(frame, "host", engine.bridge)
+    options = runtime.read_json(shared / SETTINGS)
+    restored_flayer = replica == "b" and options.get(RESTORED_FLAYER) is True
+    starting_area = CROSSROADS if restored_flayer else OBSERVATORY
+    sequence = role_frame(frame, "host", engine.bridge, area=starting_area)
     assert (frame["state"], frame["mode"], frame["server_connection"]) == ("hosting", "host", False), frame
     before = checkpoint(engine)
     scope = native_host_save.checkpoint_profile(engine.profile, before)
@@ -386,7 +390,6 @@ async def observe_host(work, engine, host, pause_exit):
         })
         return
 
-    options = runtime.read_json(shared / SETTINGS)
     if options.get(FIRST_ARRIVAL) is True:
         try:
             evidence[FIRST_ARRIVAL] = await stage_guest_arrival(host, pause_exit, pawn)
@@ -426,6 +429,14 @@ async def observe_host(work, engine, host, pause_exit):
         **evidence, "character": character, "guest_pawn": guest_pawn, "before_guest_quit": current["revision"],
         **admission,
     })
+    if restored_flayer:
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_zone_travel_fixture import prove_restored_flayer_combat
+
+        identity = {**joined, "map": CROSSROADS}
+        await run_optional(shared, identity, "b", prove_restored_flayer_combat(
+            shared, StockZoneFixture(host, pause_exit, "host"), identity, engine=engine, host=host,
+            pawn=guest_pawn, checkpoint=checkpoint), name="restored-flayer", area=CROSSROADS, timeout=135)
     if options.get(STREAMED_TIMED_PICKUP) is True:
         from ._native_stock_placed_pickup_proof_fixture import prove_host_streamed_timed
 
@@ -515,7 +526,7 @@ async def observe_host(work, engine, host, pause_exit):
     assert committed["revision"] == quit_receipt["revision"] > current["revision"]
     assert record["slot"] != committed["world"]["native_host_save"]["slot"]
     native_host_save.guest_record(scope, record, character)
-    assert role_frame(host.last_game, "host", engine.bridge) > sequence
+    assert role_frame(host.last_game, "host", engine.bridge, area=starting_area) > sequence
     assert host.control.generation == evidence["session"] and host.last_game["pawns"]["local"]["name"] == pawn
     runtime.write_json(shared / "b-guest-checkpoint.json", {
         **evidence, "character": character, "guest_save": record, "revision": committed["revision"],
@@ -555,7 +566,8 @@ async def observe_guest(client, pause_exit):
     options = runtime.read_json(shared / SETTINGS)
     resumed_cross_map = (options.get("cold_wipe_travel") is True and not options.get("cold_wipe_travel_expired")
                          and not options.get("cold_wipe_travel_loading") and (shared / "b-cold-armed.json").is_file())
-    sequence = role_frame(frame, "guest", client.bridge, area=CROSSROADS if resumed_cross_map else OBSERVATORY)
+    restored_flayer = options.get(RESTORED_FLAYER) is True
+    sequence = role_frame(frame, "guest", client.bridge, area=CROSSROADS if resumed_cross_map or restored_flayer else OBSERVATORY)
     assert (frame["state"], frame["mode"], frame["server_connection"]) == ("connected", "client", True), frame
     character = client.invite["character_id"]
     assert frame["save_scope"] == uuid.UUID(character).hex
@@ -662,6 +674,14 @@ async def observe_guest(client, pause_exit):
         await prove_guest_streamed_timed(shared, StockZoneFixture(client, pause_exit, "guest"), client,
                                          {**identity, "map": frame["map"]},
                                          claim=options.get("streamed_timed_claim") is True)
+    if restored_flayer:
+        from ._native_stock_door_live_fixture import run_optional
+        from ._native_stock_zone_travel_fixture import prove_restored_flayer_combat
+
+        flayer_scope = {**identity, "map": CROSSROADS}
+        await run_optional(shared, flayer_scope, "a", prove_restored_flayer_combat(
+            shared, StockZoneFixture(client, pause_exit, "guest"), flayer_scope, client=client),
+            name="restored-flayer", area=CROSSROADS, timeout=135)
     if options.get(FIRST_ARRIVAL) is True:
         from ._native_stock_door_live_fixture import run_optional
 
