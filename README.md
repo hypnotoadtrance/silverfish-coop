@@ -38,11 +38,17 @@ Development builds can break compatibility with older co-op campaigns. When a re
 
 ## Screenshots
 
-Captured in-game from [build rc-9ce343b](https://github.com/hypnotoadtrance/silverfish-coop/commit/9ce343bad85a3dbd599cecb603aa851047e06518). The menus show a local test address and port.
+The title, lobby, and save-management screens were captured in-game with a test campaign and simulated lobby entries. [Build rc-bbfc6f9](https://github.com/hypnotoadtrance/silverfish-coop/commit/bbfc6f9ac58648f4d8d83192dccaa675f0d12261)
 
-![The same four co-op guests at the Observatory, viewed from the side](docs/screenshots/observatory-party-angle.png)
+| Title menu | Public Steam Lobbies |
+| --- | --- |
+| ![Project Silverfish title screen with Singleplayer, Multiplayer, and Quit](docs/screenshots/title-menu.png) | ![Public Steam Lobbies shows a separate build line under each host and marks incompatible builds](docs/screenshots/steam-public-lobbies.png) |
 
-![Project Silverfish title screen with Singleplayer, Multiplayer, and Quit options](docs/screenshots/title-menu.png)
+| Manage Saves | Delete confirmation |
+| --- | --- |
+| ![The Manage Saves campaign list shows the save date beneath the campaign name](docs/screenshots/manage-saves.png) | ![Delete Character confirmation shows the permanent-deletion warning above Cancel and Delete](docs/screenshots/delete-character.png) |
+
+The hosting and Direct IP examples show a local test address and port. [Build rc-9ce343b](https://github.com/hypnotoadtrance/silverfish-coop/commit/9ce343bad85a3dbd599cecb603aa851047e06518)
 
 | Multiplayer menu | Join by Direct IP |
 | --- | --- |
@@ -63,6 +69,8 @@ Captured in isolated Direct IP sessions. “Selectable role scout” is the test
 In another `rc-fdbfb02` session, Mira’s view in Depot shows the other four connected players.
 
 ![A five-player Depot game with four teammate names, portraits, and health bars on the guest’s HUD](docs/screenshots/depot-five-seat-roster.png)
+
+![Four co-op guests at the Observatory](docs/screenshots/observatory-party-angle.png)
 
 ## What the mod covers
 
