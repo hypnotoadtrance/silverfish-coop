@@ -2,6 +2,7 @@
 
 #include "resident_avatar_appearance.hpp"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -33,5 +34,11 @@ namespace silverfish::resident_avatar_view
     // These components are borrowed for the synchronous game-thread caller.
     std::optional<Components> components(RC::Unreal::UWorld* world, std::int32_t player_id);
     RC::Unreal::UObject* portrait_plumage(RC::Unreal::UWorld* world, std::int32_t player_id);
+    struct HeadBounds
+    {
+        std::array<double, 3> center;
+        float radius;
+    };
+    std::optional<HeadBounds> head_bounds(RC::Unreal::UObject* head);
     bool set_eye_look(const Components& rig);
 }

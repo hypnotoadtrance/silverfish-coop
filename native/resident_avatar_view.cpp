@@ -418,6 +418,19 @@ namespace
         return false;
     }
 
+    bool head_geometry_off_neck(U::UObject* head, U::UObject* pivot)
+    {
+        const auto bounds = view::head_bounds(head);
+        Call location{pivot, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"), 1};
+        const auto origin = location.structure_result<Vector>(vector_type);
+        if (!bounds || !origin) return false;
+        const auto& center = bounds->center;
+        // The head bone is at the base of the neck. The face mesh should
+        // reach it even when its authored component origin is lower down.
+        return std::hypot(center[0] - (*origin)[0], center[1] - (*origin)[1], center[2] - (*origin)[2]) >
+            bounds->radius + 25.;
+    }
+
     bool attach_to_neck(Peer& entry, U::AActor* pawn, U::UObject* body, U::FName head_socket)
     {
         const U::FName neck{STR("Head"), U::FNAME_Find};
@@ -442,6 +455,22 @@ namespace
         if (attach_component(pivot.Get(), body, neck, 2, 1, 0) &&
             attach_component(head, pivot.Get(), U::FName{}, nearby ? 1 : 2, nearby ? 1 : 2, nearby ? 1 : 0))
         {
+            if (head_geometry_off_neck(head, pivot.Get()))
+            {
+                // Some stock head meshes carry their height in the vertices.
+                // Try the authored helmet origin before transferring that
+                // world pose back to the animated Head bone.
+                const U::FName helmet_socket{STR("HelmetSocket"), U::FNAME_Find};
+                if (helmet_socket.IsNone() || !has_socket(body, helmet_socket) ||
+                    !attach_component(head, body, helmet_socket, 2, 1, 1) ||
+                    head_geometry_off_neck(head, pivot.Get()) ||
+                    !attach_component(head, pivot.Get(), U::FName{}, 1, 1, 1))
+                {
+                    attach_component(head, body, head_socket);
+                    destroy(pivot, pawn);
+                    return false;
+                }
+            }
             entry.head_pivot = pivot;
             return true;
         }
@@ -767,6 +796,25 @@ U::UObject* view::portrait_plumage(U::UWorld* world, std::int32_t player_id)
     if (!U::IsInGameThreadRaw() || !world || frame.world.Get() != world) return nullptr;
     const auto entry = std::ranges::find(frame.peers, player_id, &Peer::id);
     return entry != frame.peers.end() && entry->seen && !entry->hide_plumage ? entry->plumage.Get() : nullptr;
+}
+
+std::optional<view::HeadBounds> view::head_bounds(U::UObject* head)
+{
+    if (!reflect::live(head)) return {};
+    auto* library = reflect::find(STR("/Script/Engine.Default__KismetSystemLibrary"));
+    reflect::Call query{library, STR("/Script/Engine.KismetSystemLibrary:GetComponentBounds"), 4, 60, true};
+    if (!query.object(STR("Component"), 0, scene_class) ||
+        !query.structure(STR("Origin"), 8, sizeof(Vector), vector_type) ||
+        !query.structure(STR("BoxExtent"), 32, sizeof(Vector), vector_type) ||
+        !query.param<U::FFloatProperty>(STR("SphereRadius"), 56, sizeof(float))) return {};
+    query.copy_at(0, head);
+    query.invoke(library);
+    HeadBounds bounds{};
+    std::memcpy(bounds.center.data(), query.data.data() + 8, sizeof(Vector));
+    std::memcpy(&bounds.radius, query.data.data() + 56, sizeof(bounds.radius));
+    if (!std::ranges::all_of(bounds.center, [](double value) { return std::isfinite(value) && std::abs(value) < 1e7; }) ||
+        !std::isfinite(bounds.radius) || bounds.radius < 1 || bounds.radius > 75) return {};
+    return bounds;
 }
 
 bool view::set_eye_look(const Components& rig)

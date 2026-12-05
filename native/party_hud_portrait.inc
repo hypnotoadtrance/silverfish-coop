@@ -83,24 +83,12 @@
         return true;
     }
 
-    std::optional<std::pair<U::FVector, float>> portrait_head_bounds(U::UObject* component)
+    std::optional<std::pair<U::FVector, float>> portrait_head_bounds(U::UObject* head)
     {
-        auto* library = find(STR("/Script/Engine.Default__KismetSystemLibrary"));
-        constexpr auto vector = STR("/Script/CoreUObject.Vector");
-        portrait_reflect::Call query{library, STR("/Script/Engine.KismetSystemLibrary:GetComponentBounds"), 4, 60, true};
-        if (!query.object(STR("Component"), 0, STR("/Script/Engine.SceneComponent")) ||
-            !query.structure(STR("Origin"), 8, sizeof(U::FVector), vector) ||
-            !query.structure(STR("BoxExtent"), 32, sizeof(U::FVector), vector) ||
-            !query.param<U::FFloatProperty>(STR("SphereRadius"), 56, 4)) return {};
-        query.copy_at(0, component);
-        query.invoke(library);
-        std::array<double, 3> origin{};
-        float radius{};
-        std::memcpy(origin.data(), query.data.data() + 8, sizeof(origin));
-        std::memcpy(&radius, query.data.data() + 56, sizeof(radius));
-        if (!std::ranges::all_of(origin, [](double v) { return std::isfinite(v) && std::abs(v) < 1e7; }) ||
-            !std::isfinite(radius) || radius < 1 || radius > 75) return {};
-        return std::pair{U::FVector{origin[0], origin[1], origin[2]}, radius};
+        const auto bounds = silverfish::resident_avatar_view::head_bounds(head);
+        if (!bounds) return {};
+        const auto& [x, y, z] = bounds->center;
+        return std::pair{U::FVector{x, y, z}, bounds->radius};
     }
 
     bool rotate_party_camera(U::AActor* actor, double pitch, double yaw)

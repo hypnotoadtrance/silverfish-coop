@@ -1,5 +1,6 @@
 #include "title_surface.hpp"
 #include "session_exit_input.hpp"
+#include "resident_avatar_view.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
