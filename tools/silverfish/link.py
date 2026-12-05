@@ -623,6 +623,7 @@ class _TransportStatistics:
     game_compact_packets_queued: int = 0
     game_compact_packets_received: int = 0
     game_fragments_queued: int = 0
+    game_fragments_saved_by_compression: int = 0
     game_fragments_queued_native: int = 0
     game_fragments_received: int = 0
     game_fragments_received_native: int = 0
@@ -1275,14 +1276,20 @@ class _LinkProtocol(QuicConnectionProtocol):
         if not self.authorized or not self.game_access or self.terminated or not 0 < len(data) <= _MAX_GAME_PACKET:
             return
         original_size = len(data)
+        original_count = (original_size + _FRAGMENT_SIZE - 1) // _FRAGMENT_SIZE
+        count = original_count
         flag = 0
         if original_size >= _COMPRESS_GAME_MINIMUM:
             compressed = zlib.compress(data, level=1)
-            if len(compressed) <= original_size - max(24, original_size // 8):
+            compressed_size = len(compressed)
+            # A smaller fragment count also saves framing and avoids requiring
+            # those extra fragments to arrive before Unreal gets the packet.
+            if (compressed_size <= (original_count - 1) * _FRAGMENT_SIZE
+                    or compressed_size <= original_size - max(24, original_size // 8)):
                 data, flag = compressed, _COMPRESSED_FRAGMENT
+                count = (compressed_size + _FRAGMENT_SIZE - 1) // _FRAGMENT_SIZE
         now = self._loop.time()
         self._expire_game_queue(now)
-        count = (len(data) + _FRAGMENT_SIZE - 1) // _FRAGMENT_SIZE
         compact = self.compact_game and not flag and count == 1
         pending = self._quic._datagrams_pending
         # Evict the oldest queued packet as a group when the path is congested.
@@ -1326,6 +1333,7 @@ class _LinkProtocol(QuicConnectionProtocol):
         stats.game_wire_payload_bytes_queued += len(data)
         stats.game_packets_compressed += bool(flag)
         stats.game_fragments_queued += count
+        stats.game_fragments_saved_by_compression += original_count - count
         stats.relay_queue_max_frames = max(stats.relay_queue_max_frames, len(pending))
         # Let packets from the same event-loop turn share a QUIC datagram.
         # Control streams and heartbeats can still transmit immediately.

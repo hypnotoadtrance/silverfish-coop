@@ -195,6 +195,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         totals = {"keepalive_probes_acked": 3, "keepalive_rtt_total_us": 198_000,
                   "keepalive_rtt_over_100ms": 1, "quic_timer_callbacks": 30,
                   "quic_timer_late_over_20ms": 2, "quic_timer_late_over_100ms": 1,
+                  "game_packets_compressed": 6, "game_fragments_saved_by_compression": 9,
                   "snapshot_responses_encoded": 9, "snapshot_delta_responses": 7,
                   "snapshot_responses_oversized": 1}
         report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 2), {})

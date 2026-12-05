@@ -753,6 +753,34 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(stats["game_wire_payload_bytes_queued"], len(payload) // 2)
             self.assertEqual(stats["game_wire_payload_bytes_received"], stats["game_wire_payload_bytes_queued"])
 
+    async def test_modest_compression_can_remove_a_whole_unreal_fragment(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        noise = Random(57).randbytes(940)
+        # The two updates compress to a similar size. Only the larger one
+        # otherwise needs a second relay fragment.
+        for size, should_compress in ((1068, True), (1020, False)):
+            with self.subTest(size=size):
+                payload = noise.ljust(size, b"\0")
+                encoded_size = len(zlib.compress(payload, level=1))
+                self.assertLessEqual(encoded_size, link._FRAGMENT_SIZE)
+                self.assertGreater(encoded_size, size - size // 8)
+                before = [relay.statistics() for relay in (self.host, self.client)]
+                self.game_client.sendto(payload, self.client.address)
+                received, address = await self.host_inbox.next()
+                self.assertEqual(received, payload)
+                self.game_host.sendto(received, address)
+                self.assertEqual((await self.client_inbox.next())[0], payload)
+                for relay, previous in zip((self.host, self.client), before, strict=True):
+                    stats = relay.statistics()
+                    self.assertEqual(stats["game_fragments_queued"] - previous["game_fragments_queued"], 1)
+                    self.assertEqual(stats["game_fragments_received"] - previous["game_fragments_received"], 1)
+                    self.assertEqual(stats["game_packets_compressed"] - previous["game_packets_compressed"],
+                                     int(should_compress))
+                    self.assertEqual(stats["game_fragments_saved_by_compression"]
+                                     - previous["game_fragments_saved_by_compression"], int(should_compress))
+                    self.assertEqual(stats["game_wire_payload_bytes_queued"] - previous["game_wire_payload_bytes_queued"],
+                                     encoded_size if should_compress else size)
+
     def test_compressed_game_datagrams_require_one_bounded_complete_stream(self):
         stats = link._TransportStatistics()
         receiver = link._Reassembler(stats)
