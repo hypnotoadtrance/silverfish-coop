@@ -68,11 +68,13 @@ class Steam:
         self.route = None
         self.cancelled = []
         self.public_available = True
+        self.searches = 0
 
     def poll_invite(self):
         return self.invited
 
     async def public_lobbies(self):
+        self.searches += 1
         open_lobbies = (PublicLobby(11, "Fixture Public Host", "fixture-build", True, 99, FINGERPRINT),) if self.public_available else ()
         return (*open_lobbies, PublicLobby(12, "Other Build", "other-build", False, 100, FINGERPRINT),
                 PublicLobby(14, "Protected Host", "fixture-build", True, 99, FINGERPRINT))
@@ -269,14 +271,18 @@ async def verify(engine, progress):
         await controls.input("avatar", "character-" + CHARACTER)
         await click("character-" + CHARACTER, "join-confirm")
         steam.public_available = False
+        searches = steam.searches
         await click("back", "join-steam-public", keys=("lobby-12", "lobby-14"), focus="lobby-12")
-        assert steam.cancelled == [11, 11]
+        assert steam.cancelled == [11, 11] and steam.searches == searches
         await click("lobby-14", "join-password", focus="password")
+        assert steam.searches == searches + 1
         await controls.input("set", "password", "wrong")
         await click("connect", "join-password", focus="password")
         await controls.input("set", "password", "fixture-only-password")
         await click("connect", "join-catalogue", keys=("character-" + CHARACTER,))
+        searches = steam.searches
         await click("back", "join-steam-public", focus="lobby-14")
+        assert steam.searches == searches
         await click("back", "multiplayer", keys=("steam-public",))
         steam.invited = True
         await wait_menu("join-catalogue", keys=("character-" + CHARACTER,))
@@ -301,6 +307,7 @@ async def verify(engine, progress):
             "mock_public_and_invite": True, "native_failure_notices": True, "stock_widget_focus": True,
             "deletes_confirmed": len(deleted), "passwordless_catalogue": True,
             "protected_catalogue": True, "closed_lobby_back": True, "copied_saves_unchanged": True,
+            "cached_lobby_back": True,
             "gameplay_refusal_reason": "wipe_in_progress", "steam_launch_refusal": "steam_lobby_closed",
             "manage_character_avatar": True, "join_character_avatar": True}
 

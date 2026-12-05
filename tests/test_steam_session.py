@@ -1193,6 +1193,46 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.assertFalse(guest.title_join.poll_invite())
 
+    async def test_native_public_back_restores_the_listing_without_waiting_for_steam(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        _, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        settings = Mock(spec=TitleJoinSettings)
+        settings.connect_native = AsyncMock(
+            return_value=NativeJoinCatalog("c" * 32, (("b" * 32, "Test Character"),), None, "")
+        )
+        forms = JoinForms(settings, lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        lobby_key = f"lobby-{LOBBY}"
+        await forms.open("steam-public")
+        self.assertEqual((await forms.handle(lobby_key, {})).name, "join-catalogue")
+        self.assertEqual(guest.transport.lobby, LOBBY)
+
+        original_search = guest.title_join.public_lobbies
+        with patch.object(guest.title_join, "public_lobbies", new_callable=AsyncMock) as search:
+            search.side_effect = AssertionError("Back must work while a Steam search is unavailable")
+            listing = await forms.handle("back", {})
+            search.assert_not_awaited()
+            self.assertEqual((listing.name, listing.focus), ("join-steam-public", lobby_key))
+            self.assertIsNone(guest.transport.lobby)
+            self.assertIsNone(guest._route)
+            self.assertEqual(host.transport.lobby, LOBBY)
+
+            search.side_effect = original_search
+            self.assertEqual((await forms.handle(lobby_key, {})).name, "join-catalogue")
+            search.assert_awaited_once_with()
+            listing = await forms.handle("back", {})
+            self.assertEqual(listing.focus, lobby_key)
+            search.assert_awaited_once_with()
+            live_listing = await original_search()
+            search.side_effect = None
+            search.return_value = (replace(live_listing[0], fingerprint="f" * 64),)
+            changed = await forms.handle(lobby_key, {})
+            self.assertEqual(changed.name, "join-steam-public")
+            self.assertIn("This lobby changed", changed.note)
+        self.assertEqual(settings.connect_native.await_count, 2)
+        self.assertIsNone(guest.transport.lobby)
+
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
@@ -1230,9 +1270,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await forms.handle(f"character-{character}", {})).name, "join-confirm")
                 guest.transport.leave()
                 del self.platform.metadata[_PUBLIC_KEY]
-                unavailable = await forms.handle(action, {})
+                with patch.object(guest.title_join, "public_lobbies", new_callable=AsyncMock) as search:
+                    unavailable = await forms.handle(action, {})
+                    search.assert_not_awaited()
                 self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
-                self.assertEqual(unavailable.note, "This Steam lobby is no longer available.")
+                self.assertIn("This Steam lobby is no longer available", unavailable.note)
+                self.assertNotIn(lobby_key, {item.key for item in unavailable.choices})
                 self.assertIsNone(guest._route)
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)

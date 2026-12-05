@@ -130,11 +130,14 @@ class JoinForms:
         self._catalogue = self._character = self._retry_creation = None
 
     async def _recover_closed_lobby(self):
+        closed = self._route.lobby
         self._discard_draft()
         await self._cancel_steam_route()
         note = "This Steam lobby is no longer available."
         if self._action == "steam-public":
-            return await self._search(note)
+            self._lobbies = tuple(row for row in self._lobbies if row.lobby != closed)
+            self._lobbies_expires = 0.0
+            return self._return_to_listing(note + " Refresh to see current lobbies.")
         return self._show("join-steam-unavailable", "Join via Steam", (_BACK,), note=note, focus="back")
 
     def _show(self, name, heading, choices, *, fields=(), note="", focus=""):
@@ -230,6 +233,14 @@ class JoinForms:
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
                           focus=focus or (choices[0].key if choices else "refresh"))
 
+    def _return_to_listing(self, note="", *, previous_lobby=None):
+        self._index = 0
+        for index, row in enumerate(self._lobbies):
+            if row.lobby == previous_lobby:
+                self._index = index // _PAGE_SIZE
+                return self._lobby_page(note, focus=f"lobby-{row.lobby}")
+        return self._lobby_page(note)
+
     async def _search(self, note="", *, previous_lobby=None):
         self._lobbies = ()
         self._lobbies_expires = 0.0
@@ -239,11 +250,8 @@ class JoinForms:
         except (OSError, RuntimeError, ValueError):
             return self._lobby_page(note or "Could not load public lobbies.")
         self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
-        for index, row in enumerate(self._lobbies):
-            if row.lobby == previous_lobby:
-                self._index = index // _PAGE_SIZE
-                return self._lobby_page(note, focus=f"lobby-{row.lobby}")
-        return self._lobby_page(note or ("" if self._lobbies else "No public lobbies found."))
+        return self._return_to_listing(note or ("" if self._lobbies else "No public lobbies found."),
+                                       previous_lobby=previous_lobby)
 
     def _incompatible_lobby(self, host_version: str | None) -> str:
         version = self._steam.version
@@ -314,7 +322,10 @@ class JoinForms:
             if self._action == "steam-public":
                 lobby = self._route.lobby if self._route else None
                 await self._cancel_steam_route()
-                return await self._search(previous_lobby=lobby)
+                # Joining retires the Steam worker's offer. Keep the displayed rows
+                # for navigation and revalidate the selected lobby before joining.
+                self._lobbies_expires = 0.0
+                return self._return_to_listing(previous_lobby=lobby)
         await self.close()
         return None
 
