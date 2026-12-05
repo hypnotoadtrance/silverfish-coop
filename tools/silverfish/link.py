@@ -12,6 +12,7 @@ import secrets
 import ssl
 import struct
 import zlib
+from bisect import bisect_left
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -364,6 +365,17 @@ def _address(transport: asyncio.BaseTransport) -> Address:
     return host, port
 
 
+_UNREAL_SIZE_BOUNDS = (63, 127, 191, 255, 511, 767, _FRAGMENT_SIZE)
+_UNREAL_SIZE_RANGES = tuple(
+    f"{lower + 1}_to_{upper}"
+    for lower, upper in zip((0, *_UNREAL_SIZE_BOUNDS[:-1]), _UNREAL_SIZE_BOUNDS, strict=True)
+) + (f"over_{_UNREAL_SIZE_BOUNDS[-1]}",)
+_UNREAL_SIZE_COUNTERS = {
+    stage: tuple(f"{stage}_unreal_payload_{size_range}_packets" for size_range in _UNREAL_SIZE_RANGES)
+    for stage in ("queued", "decoded")
+}
+
+
 class _PacketMixTrace(QuicLoggerTrace):
     def __init__(self, capture: _PacketMixLogger, is_client: bool) -> None:
         super().__init__(is_client=is_client, odcid=b"")
@@ -438,6 +450,12 @@ class _PacketMixTrace(QuicLoggerTrace):
         counts = self.capture.counts
         for key, amount in ((f"{direction}_{kind}_frames", 1), (f"{direction}_{kind}_frame_bytes", len(frame))):
             counts[key] = counts.get(key, 0) + amount
+
+    def count_unreal_packet_size(self, stage: str, size: int) -> None:
+        if self.capture.active:
+            key = _UNREAL_SIZE_COUNTERS[stage][bisect_left(_UNREAL_SIZE_BOUNDS, size)]
+            counts = self.capture.counts
+            counts[key] = counts.get(key, 0) + 1
 
     def log_event(self, *, category: str, event: str, data: dict) -> None:
         if category != "transport" or event not in {"packet_sent", "packet_received"} or not self.capture.active:
@@ -1335,6 +1353,9 @@ class _LinkProtocol(QuicConnectionProtocol):
         stats.game_fragments_queued += count
         stats.game_fragments_saved_by_compression += original_count - count
         stats.relay_queue_max_frames = max(stats.relay_queue_max_frames, len(pending))
+        trace = self._packet_mix_trace
+        if trace is not None:
+            trace.count_unreal_packet_size("queued", original_size)
         # Let packets from the same event-loop turn share a QUIC datagram.
         # Control streams and heartbeats can still transmit immediately.
         self._transmit_soon()
@@ -1496,23 +1517,28 @@ class _LinkProtocol(QuicConnectionProtocol):
         return None
 
     def _game_payload(self, event: events.DatagramFrameReceived) -> bytes | None:
-        if self.authorized and self.game_access and not self.terminated:
-            frame = event.data
-            if self.compact_game and frame.startswith(_COMPACT_GAME_HEADER):
-                stats = self._stats
-                stats.game_fragments_received += 1
-                if not 1 < len(frame) <= _FRAGMENT_SIZE + 1:
-                    stats.game_fragments_rejected += 1
-                    return None
-                stats.game_wire_payload_bytes_received += len(frame) - 1
-                stats.game_compact_packets_received += 1
-                stats.game_packets_reassembled += 1
-                return frame[1:]
+        if not self.authorized or not self.game_access or self.terminated:
+            return None
+        frame = event.data
+        if self.compact_game and frame.startswith(_COMPACT_GAME_HEADER):
+            stats = self._stats
+            stats.game_fragments_received += 1
+            if not 1 < len(frame) <= _FRAGMENT_SIZE + 1:
+                stats.game_fragments_rejected += 1
+                return None
+            packet = frame[1:]
+            stats.game_wire_payload_bytes_received += len(packet)
+            stats.game_compact_packets_received += 1
+            stats.game_packets_reassembled += 1
+        else:
             if self._reassembler is None:
                 codec = _native_game_datagram
                 self._reassembler = _Reassembler(self._stats, codec.open_receiver() if codec is not None else None)
-            return self._reassembler.receive(frame, self._loop.time())
-        return None
+            packet = self._reassembler.receive(frame, self._loop.time())
+        trace = self._packet_mix_trace
+        if trace is not None and packet is not None:
+            trace.count_unreal_packet_size("decoded", len(packet))
+        return packet
 
     def _measure_received_datagram(self, frame: bytes) -> None:
         trace = self._packet_mix_trace

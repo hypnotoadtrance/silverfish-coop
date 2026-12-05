@@ -228,6 +228,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(reliable))
             self.assertEqual(counts["sent_stream_frame_bytes"], sum(reliable))
             self.assertEqual(counts["received_stream_frame_bytes"], sum(reliable))
+            for stage in ("queued", "decoded"):
+                self.assertEqual(counts[f"{stage}_unreal_payload_1_to_63_packets"], 2)
             for direction in ("sent", "received"):
                 self.assertGreaterEqual(counts[f"{direction}_datagram_packets"], 2)
                 self.assertGreater(counts[f"{direction}_datagram_bytes"], 96)
@@ -236,6 +238,18 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(counts[f"{direction}_unreal_compact_frame_bytes"], 98)
                 self.assertEqual(counts[f"{direction}_drop_pose_frames"], 1)
                 self.assertEqual(counts[f"{direction}_drop_pose_frame_bytes"], 56)
+
+            payload = b"replicated state" * 100
+            self.game_client.sendto(payload, self.client.address)
+            forwarded, _ = await self.host_inbox.next()
+            self.assertEqual(forwarded, payload)
+            await self.exchange(1450)
+            counts = packet_mix()
+            for stage in ("queued", "decoded"):
+                self.assertEqual(counts[f"{stage}_unreal_payload_1_to_63_packets"], 2)
+                self.assertEqual(counts[f"{stage}_unreal_payload_over_1024_packets"], 3)
+            for direction in ("sent", "received"):
+                self.assertEqual(counts[f"{direction}_unreal_fragment_frames"], 5)
         self.assertIsNone(link._configuration(is_client=True).quic_logger)
         await self.exchange(48)
         self.assertEqual(packet_mix(), counts)
