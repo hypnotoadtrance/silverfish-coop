@@ -43,6 +43,7 @@ namespace silverfish::native_stock_power
         std::string_view reason;
     };
 
+    bool uses_stock_interaction(RC::Unreal::UObject* actor, RC::Unreal::UFunction* function);
     // Capture before the stock dispatch so local execution cannot double-toggle.
     std::optional<bool> capture_press(const Seat& seat, RC::Unreal::UObject* component);
     RC::Unreal::UObject* capture_ignition(const Seat& seat, RC::Unreal::UObject* actor,

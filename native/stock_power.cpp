@@ -117,6 +117,18 @@ namespace
         return nullptr;
     }
 
+    U::UFunction* stock_interaction(U::UObject* actor, const Profile& kind)
+    {
+        static const U::FName name{STR("SendInteractionToActor")};
+        auto* type = actor->GetClassPrivate();
+        auto* stock_type = find<U::UClass>(kind.type);
+        if (!stock_type) return nullptr;
+        auto* function = stock_type->GetFunctionByNameInChain(name);
+        // A data-only child inherits the same function. An override owns the
+        // interaction even if it uses the stock component layout.
+        return type->GetFunctionByNameInChain(name) == function ? function : nullptr;
+    }
+
     bool owning_level(U::UObject* level, U::UWorld* world)
     {
         return world && live(level) && (level == object(world, STR("PersistentLevel")) ||
@@ -1201,6 +1213,12 @@ namespace
 
 namespace silverfish::native_stock_power
 {
+    bool uses_stock_interaction(U::UObject* actor, U::UFunction* function)
+    {
+        const auto* kind = profile(actor);
+        return kind && function && stock_interaction(actor, *kind) == function;
+    }
+
     bool media_filename(std::string_view filename)
     {
         if (filename.empty() || filename.size() > 128 || filename.front() == '.' || filename.front() == ' ' ||
@@ -1255,7 +1273,8 @@ namespace silverfish::native_stock_power
         const auto* kind = profile(actor);
         if (!kind || !native_stock_door::qualified_seat(seat)) return {};
         const auto device = qualify(seat, actor, kind);
-        if (!device || !device->hit || (hit != device->hit && hit != device->mesh)) return {};
+        if (!device || !device->hit || (hit != device->hit && hit != device->mesh) ||
+            !stock_interaction(actor, *kind)) return {};
         const auto current = state(*device);
         if (kind->kind == Kind::door_latch)
         {
@@ -1327,7 +1346,7 @@ namespace silverfish::native_stock_power
             {
                 // Run the stock local refusal when the exact control read an unpowered branch.
                 // The host can still accept the press if its branch changed before this snapshot.
-                if (has_power == false && !current.powered && actor->GetClassPrivate() == find<U::UClass>(device->profile->type))
+                if (has_power == false && !current.powered)
                     press_circuit(*device, seat.pawn);
                 return LocalOutcome{std::move(name), {true}, false, streamed_actor(seat, *device)};
             }

@@ -1447,7 +1447,7 @@ namespace
             return;
         }
         if (!args) return;
-        if (klass->GetFunctionByNameInChain(interaction) != function || function->GetNumParms() != 2 ||
+        if (!silverfish::native_stock_power::uses_stock_interaction(actor, function) || function->GetNumParms() != 2 ||
             function->GetParmsSize() != 2 * sizeof(void*) || function->GetReturnProperty() ||
             function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
         auto* player = input<Unreal::FObjectProperty>(function, STR("Player"), 0);
