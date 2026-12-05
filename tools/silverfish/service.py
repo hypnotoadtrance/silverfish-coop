@@ -7636,7 +7636,12 @@ class Client:
             return
         if self.pending_game_join and self._finish_pending_game_join(return_visit, state):
             return
-        self.empty_zone_retry.note_title_ejection(self, state)
+        if self.empty_zone_retry.note_title_ejection(self, state) is True:
+            self.session_stop_reason = native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
+            self.stopping = True
+            with contextlib.suppress(OSError):
+                self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2])
+            return
         previous = self.game_visit
         if (previous and self.needs_travel and self.host_session == previous[0] and self.zone_epoch != previous[1]
                 and self.expected_zone != previous[2] and self.expected_zone in self.allowed_maps):
@@ -10619,6 +10624,8 @@ class Client:
                 except (OSError, RuntimeError) as error:
                     self.control.event("reconnect_retry", error_type=type(error).__name__, reason=str(error)[:200])
                     self.next_retry = time.monotonic() + self.auto_delay
+            if self.stopping:
+                break
             active = (self.transport.connected and self.last_game.get("state") == "connected"
                       and not self.needs_travel and not self.server_transitioning)
             await self.guest_inventory_bootstrap.sync(self)

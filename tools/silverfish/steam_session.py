@@ -358,9 +358,10 @@ class SteamSession:
             if guest_route is not None:
                 reason = guest_stop_reason() if guest_stop_reason is not None else None
                 # The co-op session can end before Steam reports the old lobby's closure.
-                if self.transport.lobby is None or reason in native_session_exit.GUEST_HOST_END_REASONS:
+                if (self.transport.lobby is None or reason in native_session_exit.GUEST_HOST_END_REASONS
+                        or reason in native_session_exit.GUEST_REJOIN_REASONS):
                     departed_lobby = guest_route.lobby
-                    allow_rejoin = (reason == native_session_exit.HOST_UNREACHABLE
+                    allow_rejoin = (reason in native_session_exit.GUEST_REJOIN_REASONS
                                     and self.transport.lobby == departed_lobby)
             self._leave()
             if self.title_join is not None:

@@ -1082,6 +1082,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         callback = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
         for reason, closed in ((native_session_exit.HOST_UNREACHABLE, False),
                                (native_session_exit.HOST_UNREACHABLE, True),
+                               (native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED, False),
+                               (native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED, True),
                                (native_session_exit.HOST_INTERRUPTED, False), ("guest_left", False)):
             with self.subTest(reason=reason, closed=closed):
                 guest_api.callbacks.append(callback)
@@ -1099,7 +1101,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             )
                             await self.ready(lambda: guest.transport.lobby is None)
                 self.assertEqual(host.transport.lobby, LOBBY)
-                if reason == native_session_exit.HOST_UNREACHABLE and not closed:
+                if reason in native_session_exit.GUEST_REJOIN_REASONS and not closed:
                     self.assertTrue(guest.title_join.poll_invite())
                     retry = await guest.title_join.take_invite()
                     self.assertEqual((retry.lobby, retry.fingerprint, retry.peer_id), (LOBBY, fingerprint, HOST))

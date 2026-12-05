@@ -609,8 +609,11 @@ class TitleSession:
                     self._publish("stopped", attempt=attempt)
                     return False
                 if retired:
-                    self._notice = ("reconnect-join" if claim.action == "join" and
-                                    reason == native_session_exit.HOST_UNREACHABLE else f"recover-{claim.action}")
+                    if claim.action == "join" and reason in native_session_exit.GUEST_REJOIN_REASONS:
+                        self._notice = ("retry-guest-join" if reason == native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
+                                        else "reconnect-join")
+                    else:
+                        self._notice = f"recover-{claim.action}"
                     error = "session_failed"
                     if (reason in native_session_exit.HOST_RECOVERY_REASONS and claim.action == "host"
                             and self._native_forms is not None and plan.recover_host is not None):

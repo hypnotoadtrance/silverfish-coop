@@ -1,8 +1,10 @@
-"""Recover one empty Unreal join after travel or a guest title ejection."""
+"""Recover interrupted Unreal joins after travel or a guest title return."""
 
+import time
 from typing import TYPE_CHECKING
 import uuid
 
+from .campaign import DEFAULT_RECONNECT_GRACE
 from .local_bridge import LocalCommandReplyUnavailable
 from .runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
 
@@ -116,31 +118,49 @@ class InitialEntryRetry:
 
 
 class EmptyZoneRetry:
+    title_return_limit = 3
+
     def __init__(self) -> None:
         self._target: tuple[str, str, str] | None = None
         self._used = False
         self._ejected_scope: str | None = None
+        self._title_returns: list[float] = []
+        self._title_sequence = -1
 
     def note_transition(self, session: str, epoch: str, zone: str) -> None:
         target = (session, epoch, zone)
         if target != self._target:
             self._target, self._used, self._ejected_scope = target, False, None
+            self._title_returns.clear()
+            self._title_sequence = -1
 
-    def note_title_ejection(self, client: "Client", snapshot: dict) -> None:
-        if (not client.invite.get("native_zones") or client.needs_travel or client.stopping or client.suspended
+    def note_title_ejection(self, client: "Client", snapshot: dict) -> bool:
+        if (not client.invite.get("native_zones") or client.stopping or client.suspended
                 or client.server_transitioning or client.native_return_reservation is not None
                 or not client.transport.game_access or client.bridge.process.poll() is not None
                 or not client.host_session or not client.zone_epoch or client.expected_zone not in client.allowed_maps):
-            return
+            return False
         target = client.host_session, client.zone_epoch, client.expected_zone
         if client.game_visit != target or snapshot.get("map") != MENU:
-            return
+            return False
         if ((snapshot.get("state"), snapshot.get("mode")) not in (("disconnected", "client"), ("ready", "idle"))
                 or snapshot.get("server_connection") is not False or snapshot.get("remote_clients") != 0):
-            return
+            return False
         scope = client.invite["character_id"].replace("-", "")
-        if len(scope) == 32 and snapshot.get("save_scope") == scope:
-            self._target, self._used, self._ejected_scope = target, False, scope
+        if len(scope) != 32 or snapshot.get("save_scope") != scope:
+            return False
+        self.note_transition(*target)
+        if not client.needs_travel:
+            self._used, self._ejected_scope = False, scope
+        sequence = snapshot.get("sequence")
+        if snapshot.get(NATIVE_RESIDENT_GUEST_STATUS) is not True or type(sequence) is not int:
+            return False
+        now = time.monotonic()
+        self._title_returns = [seen for seen in self._title_returns if now - seen < DEFAULT_RECONNECT_GRACE]
+        if sequence > self._title_sequence:
+            self._title_sequence = sequence
+            self._title_returns.append(now)
+        return len(self._title_returns) >= self.title_return_limit
 
     def clear(self) -> None:
         self._used = True

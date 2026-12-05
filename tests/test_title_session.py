@@ -762,6 +762,12 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(self.status()["state"], "cleanup_unverified")
 
     async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
+        await self._verify_guest_join_recovery("host_unreachable", "reconnect-join", "Could not reconnect")
+
+    async def test_guest_title_retry_exhaustion_reopens_join_routes(self):
+        await self._verify_guest_join_recovery("guest_title_retry_exhausted", "retry-guest-join", "Your game returned")
+
+    async def _verify_guest_join_recovery(self, reason, notice, message):
         saved = self.directory / "Saved"
         saved.mkdir()
         child = Child("join")
@@ -770,7 +776,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             child.publish("starting")
             child.started.set()
             await child.finish.wait()
-            child.publish("stopped", stop_reason="host_unreachable")
+            child.publish("stopped", stop_reason=reason)
 
         plan = SessionPlan(start, lambda: child.state, lambda _: True,
                            read_game=lambda: (child.state or {}).get("game"))
@@ -788,7 +794,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await asyncio.wait_for(task, 1))
             returned.assert_awaited_once_with(1)
 
-        self.assertEqual(session._notice, "reconnect-join")
+        self.assertEqual(session._notice, notice)
         handoff = TitleHandoff(self.directory, in_memory=True)
         title = self.bridge.snapshot()
         self.assertTrue(handoff.refresh(title, {"join": plan}, notice=session._notice))
@@ -796,7 +802,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(forms._show_notice())
         page = wire.reply.call_args.args[-1]
         self.assertEqual(page.focus, "join")
-        self.assertIn("Could not reconnect", page.note)
+        self.assertIn(message, page.note)
 
     async def test_native_recovery_button_claims_only_the_current_host_offer(self):
         wire = Mock(lease=7)
