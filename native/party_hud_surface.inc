@@ -1,5 +1,5 @@
     constexpr std::size_t hud_party_limit = 5;
-    constexpr double hud_left = 24, hud_top = 60, hud_width = 274, hud_row = 44, hud_gap = 5;
+    constexpr double hud_left = 24, hud_top = 60, hud_width = 308, hud_row = 44, hud_gap = 5;
     constexpr std::string_view hud_triangle =
         "89504e470d0a1a0a0000000d4948445200000020000000200806000000737a7af40000005b4944415478daedd7b10d"
         "00200c03c15f8cfd4b460a33201c88510ad77f55a41073f07234a001550191341f0037e2e50164c72d0064c66d0064c"
