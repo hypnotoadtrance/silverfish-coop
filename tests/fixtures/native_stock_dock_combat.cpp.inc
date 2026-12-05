@@ -1488,6 +1488,7 @@ namespace
     }
 
     U::FWeakObjectPtr dock_machine;
+    U::FWeakObjectPtr dock_machine_guest;
     struct DockGaragePose
     {
         U::FWeakObjectPtr actor, mesh, target;
@@ -1659,19 +1660,24 @@ namespace
             if (!health || !bool_field(actor, STR("Alive"), true)) return "dock_machine_fixture_not_alive";
             return std::format("stock-dock-machine-staged\t{}\t{:.6f}", key, health->GetPropertyValueInContainer(actor));
         }
-        if (host && verb == "machine-health" && stock_actor(actor, world, 3))
+        if ((host && verb == "machine-health") || (!host && verb == "machine-guest-health"))
         {
+            if (!host) actor = U::Cast<U::AActor>(dock_machine_guest.Get());
+            if (!stock_actor(actor, world, host ? 3 : 1)) return "dock_machine_fixture_health_actor_unavailable";
             auto* health = field<U::FDoubleProperty>(actor, STR("Health"));
             if (!health) return "dock_machine_fixture_health_unavailable";
             return std::format("stock-dock-machine-health\t{:.6f}\t{}", health->GetPropertyValueInContainer(actor),
                 bool_field(actor, STR("Alive"), true));
         }
-        if (!host && verb == "machine-fire")
+        if (!host && (verb == "machine-fire" || verb == "machine-fire-defeat"))
         {
             const auto split = argument.find('|');
             if (split == argument.npos) return "dock_machine_fixture_bad_argument";
             auto* target = npcs::resolve_resident_npc(world, argument.substr(0, split));
             if (!stock_actor(target, world, 1)) return "dock_machine_fixture_waiting_replica";
+            if (verb == "machine-fire-defeat" && !silverfish::native_guest_primary_input::arm_spawned_defeat_fixture(target, false))
+                return "dock_machine_fixture_defeat_not_armed";
+            dock_machine_guest = target;
             const auto shot = silverfish::native_guest_primary_input::press_ordinary_fixture(pawn, save,
                 argument.substr(split + 1), target, true);
             if (!shot.accepted)

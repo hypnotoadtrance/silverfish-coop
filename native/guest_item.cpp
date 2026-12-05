@@ -2041,34 +2041,50 @@ namespace
     bool settle_reported_npc_defeat(Unreal::UObject* target, Unreal::UObject* pawn, Unreal::FDoubleProperty* health,
         double surviving_health)
     {
-        if (!live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true)) return false;
-        auto* base = find<Unreal::UFunction>(
-            STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C:Die"));
-        auto* character = base ? Unreal::Cast<Unreal::UClass>(base->GetOuterPrivate()) : nullptr;
-        auto* credit = field<Unreal::FObjectProperty>(target, STR("LastDamagedMe"));
-        auto* killer_class = credit ? credit->GetPropertyClass().Get() : nullptr;
-        auto* die = character && target->IsA(character) ? target->GetFunctionByNameInChain(base->GetFName()) : nullptr;
-        if (!health || !killer_class || !pawn->IsA(killer_class) || !die ||
-            die->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || die->GetNumParms() != 0 ||
-            die->GetParmsSize() != 0 || die->GetReturnProperty()) return false;
-        auto* inherited = static_cast<Unreal::UStruct*>(die);
-        while (inherited && inherited != base) inherited = inherited->GetSuperStruct();
-        if (!inherited) return false;
+        if (!health || !live(pawn) || !authority(target) || !boolean(target, STR("Alive"), true)) return false;
+        namespace npcs = silverfish::campaign_npc;
+        const auto [die, kind] = npcs::stock_npc_death(target);
+        if (!die || die->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) || die->GetReturnProperty())
+            return false;
+
+        AimParameters arguments;
+        void* inputs{};
+        if (kind == npcs::StockDeathKind::turret)
+        {
+            auto* broken = resident_damage_parameter<Unreal::FBoolProperty>(die, STR("Droken"));
+            auto* instigator = resident_damage_parameter<Unreal::FObjectProperty>(die, STR("Instigator"));
+            auto* instigator_class = instigator ? instigator->GetPropertyClass().Get() : nullptr;
+            if (die->GetNumParms() != 2 || die->GetParmsSize() > arguments.data.size() ||
+                !broken || !instigator_class || !pawn->IsA(instigator_class)) return false;
+            inputs = arguments.data.data();
+            broken->SetPropertyValueInContainer(inputs, true);
+            instigator->SetObjectPropertyValue(instigator->ContainerPtrToValuePtr<void>(inputs), pawn);
+        }
+        else if (die->GetNumParms() != 0 || die->GetParmsSize() != 0) return false;
+
+        Unreal::FObjectProperty* credit{};
+        Unreal::FWeakObjectPtr previous_killer;
+        if (kind == npcs::StockDeathKind::character)
+        {
+            credit = field<Unreal::FObjectProperty>(target, STR("LastDamagedMe"));
+            auto* killer_class = credit ? credit->GetPropertyClass().Get() : nullptr;
+            if (!killer_class || !pawn->IsA(killer_class)) return false;
+            previous_killer = Unreal::FWeakObjectPtr{object(target, STR("LastDamagedMe"))};
+            credit->SetObjectPropertyValue(credit->ContainerPtrToValuePtr<void>(target), pawn);
+        }
 
         // The admitted shooter reported a verified local defeat. The host's pose
         // and resistances can differ, so the host's damage roll can leave it alive.
         // Die owns the credited kill, stock loot and witness effects.
         const Unreal::FWeakObjectPtr lifetime{target};
-        const Unreal::FWeakObjectPtr previous_killer{object(target, STR("LastDamagedMe"))};
-        credit->SetObjectPropertyValue(credit->ContainerPtrToValuePtr<void>(target), pawn);
         health->SetPropertyValueInContainer(target, 0.0);
-        target->ProcessEvent(die, nullptr);
+        target->ProcessEvent(die, inputs);
         auto* remaining = lifetime.Get();
         if (!live(remaining) || boolean(remaining, STR("Alive"), false)) return true;
         if (health->GetPropertyValueInContainer(remaining) == 0.0)
         {
             health->SetPropertyValueInContainer(remaining, surviving_health);
-            if (object(remaining, STR("LastDamagedMe")) == pawn)
+            if (credit && object(remaining, STR("LastDamagedMe")) == pawn)
                 credit->SetObjectPropertyValue(credit->ContainerPtrToValuePtr<void>(remaining), previous_killer.Get());
         }
         return false;

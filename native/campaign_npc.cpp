@@ -3689,6 +3689,21 @@ namespace silverfish::campaign_npc
         return false;
     }
 
+    StockDeath stock_npc_death(U::UObject* actor)
+    {
+        if (!live(actor)) return {};
+        const U::FName name{STR("Die"), U::FNAME_Find};
+        auto* die = actor->GetFunctionByNameInChain(name);
+        for (const U::UStruct* inherited = die; inherited; inherited = inherited->GetSuperStruct())
+        {
+            const auto path = inherited->GetPathName();
+            if (path == npc_die_path) return {die, StockDeathKind::character};
+            if (path == drone_die_path) return {die, StockDeathKind::drone};
+            if (path == turret_die_path) return {die, StockDeathKind::turret};
+        }
+        return {};
+    }
+
     bool is_authored_stock_character_npc(U::UObject* actor)
     {
         if (!live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded)) return false;

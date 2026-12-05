@@ -1146,7 +1146,28 @@ async def host_fight(shared, fixture, engine, host, identity, pawn, checkpoint):
     assert verified, (ragdoll, guest["ragdoll"])
 
 
-async def guest_machine_combat(shared, fixture, client, identity, garage=False):
+async def machine_guest_shot(shared, fixture, identity, prefix, staged, defeat=False):
+    verb = "machine-fire-defeat" if defeat else "machine-fire"
+    raw = await fixture_reply(fixture, 194, f'{verb}|{staged["key"]}|{staged["guid"]}', retry=(
+        b"dock_machine_fixture_waiting_replica", b"native_resident_shot_fixture_input_busy",
+        b"native_resident_shot_fixture_target_lane_unavailable"), timeout=10)
+    fields = raw.decode("ascii").split("\t")
+    assert len(fields) == 5 and fields[0] == "stock-dock-machine-fired", raw
+    _, shot, before, after, actor = fields
+    assert int(before) == int(after) + 1, raw
+    flight = await read_dock_flight(fixture, int(shot))
+    assert flight["actor"] == actor and flight["reportable"], flight
+    record(shared, f"a-{prefix}-flight", identity, actor=actor, flight=flight, ammo=[int(before), int(after)])
+    return int(shot)
+
+
+async def machine_health(fixture, verb="machine-health"):
+    tag, health, alive = (await fixture_reply(fixture, 194, verb)).decode("ascii").split("\t")
+    assert tag == "stock-dock-machine-health" and alive in ("true", "false"), (tag, health, alive)
+    return float(health), alive == "true"
+
+
+async def guest_machine_combat(shared, fixture, client, identity, garage=False, defeat=False):
     loadout, stock_equip = await guest_fight_loadout(shared, fixture, identity, "stock-dock-machine-loadout")
     record(shared, "a-stock-dock-machine-loadout", identity, loadout=loadout, stock_equip=stock_equip)
     for kind in ("drone", "turret"):
@@ -1155,13 +1176,14 @@ async def guest_machine_combat(shared, fixture, client, identity, garage=False):
         relay = client.guest_personal_actions
         send = relay._send
         target = f'npc:{int(staged["key"][-4:], 16)}'
+        ready_file = "b-stock-dock-projectile-blocked.json"
 
         async def hold_contact(worker, report):
             fields = report.body.split("|", 3)
             if (worker is client and isinstance(report, native_resident_combat.ContactInput)
                     and fields[1:3] == [staged["guid"], target]):
                 try:
-                    await message(shared / "b-stock-dock-projectile-blocked.json", lambda panel: (
+                    await message(shared / ready_file, lambda panel: (
                         panel.get("session"), panel.get("visit"), panel.get("shot")) == (
                         identity["session"], identity["visit"], int(fields[0])), timeout=6)
                 except (AssertionError, TimeoutError):
@@ -1169,23 +1191,25 @@ async def guest_machine_combat(shared, fixture, client, identity, garage=False):
                     pass
             return await send(worker, report)
 
+        if defeat:
+            ready_file = f"b-{prefix}-defeat-ready.json"
+            await witness(shared, f"b-{prefix}-defeat-arm", identity)
+            with patch.object(relay, "_send", hold_contact):
+                shot = await machine_guest_shot(shared, fixture, identity, f"{prefix}-defeat", staged, defeat=True)
+                health, alive = await machine_health(fixture, "machine-guest-health")
+                record(shared, f"a-{prefix}-defeat-observed", identity, shot=shot, health=health, alive=alive)
+                assert not alive, (kind, health)
+                result = await witness(shared, f"b-{prefix}-defeat-verified", identity)
+                assert result["verified"] and result["shot"] == shot, result
+            continue
         gate = patch.object(relay, "_send", hold_contact) if garage else nullcontext()
         with gate:
-            raw = await fixture_reply(fixture, 194, f'machine-fire|{staged["key"]}|{staged["guid"]}', retry=(
-                b"dock_machine_fixture_waiting_replica", b"native_resident_shot_fixture_input_busy",
-                b"native_resident_shot_fixture_target_lane_unavailable"), timeout=10)
-            fields = raw.decode("ascii").split("\t")
-            assert len(fields) == 5 and fields[0] == "stock-dock-machine-fired", raw
-            _, shot, before, after, actor = fields
-            assert int(before) == int(after) + 1, raw
-            flight = await read_dock_flight(fixture, int(shot))
-            record(shared, f"a-{prefix}-flight", identity, actor=actor, flight=flight, ammo=[int(before), int(after)])
-            assert flight["actor"] == actor and flight["reportable"], flight
+            shot = await machine_guest_shot(shared, fixture, identity, prefix, staged)
             result = await witness(shared, f"b-{prefix}-verified", identity)
-            assert result["verified"] and result["shot"] == int(shot), result
+            assert result["verified"] and result["shot"] == shot, result
 
 
-async def host_machine_combat(shared, fixture, engine, host, identity, pawn, checkpoint, garage=False):
+async def host_machine_combat(shared, fixture, engine, host, identity, pawn, checkpoint, garage=False, defeat=False):
     from ._native_stock_zone_travel_fixture import assert_checkpoint_unchanged
 
     revision = checkpoint(engine)["revision"]
@@ -1201,28 +1225,53 @@ async def host_machine_combat(shared, fixture, engine, host, identity, pawn, che
             tag, key, baseline = raw.decode("ascii").split("\t")
             assert tag == "stock-dock-machine-staged" and math.isfinite(float(baseline)) and float(baseline) > 0, raw
             record(shared, f"b-{prefix}-staged", identity, key=key, guid=guid, health=float(baseline))
+            target = f"npc:{int(key[-4:], 16)}"
+            if defeat:
+                health, alive = await machine_health(fixture)
+                assert alive and health == float(baseline) and health >= 100., (kind, baseline, health)
+                record(shared, f"b-{prefix}-defeat-arm", identity, health=health)
+                local = await witness(shared, f"a-{prefix}-defeat-observed", identity)
+                fatal = await witness(shared, f"a-{prefix}-defeat-flight", identity)
+                shot = fatal["flight"]["shot"]
+                assert not local["alive"] and local["shot"] == shot, local
+                assert not contact_for(host, identity, pawn, shot, guid, target)
+                assert await machine_health(fixture) == (health, True)
+                record(shared, f"b-{prefix}-defeat-ready", identity, shot=shot)
+                receipt = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid, target),
+                                         f"the host receipt for the stock {kind} defeat", timeout=7)
+                contact = native_resident_combat.parse_body(native_resident_combat.CONTACT,
+                                                            receipt["contact"], receipt["sequence"])
+                assert contact[:3] == (shot, guid, target) and len(contact) == 7 and receipt["effect"] == "defeated", receipt
+                before_defeat, after_defeat = map(float, contact[6].split(","))
+                assert before_defeat == 1 and after_defeat <= 0, receipt
+                final_health, final_alive = await machine_health(fixture)
+                assert math.isfinite(final_health) and final_health <= 0 and not final_alive, (kind, final_health, final_alive)
+                assert_checkpoint_unchanged(engine, checkpoint, revision, before)
+                record(shared, f"b-{prefix}-defeat-verified", identity, verified=True, shot=shot, receipt=receipt,
+                       guest_observation=local, host_health=[health, final_health])
+                continue
             fired = await witness(shared, f"a-{prefix}-flight", identity, timeout=16)
             flight = fired["flight"]
             assert flight["actor"] == fired["actor"] and flight["reportable"], fired
-            shot, target = flight["shot"], f"npc:{int(key[-4:], 16)}"
+            shot = flight["shot"]
             if garage:
                 assert contact_for(host, identity, pawn, shot, guid, target) is None
                 ray = dict(field.split("=", 1) for field in flight["flight"].split("|") if "=" in field)
                 started = await fixture_reply(fixture, 194, f'machine-garage-block|{ray["start"]}|{ray["point"]}')
                 assert started == b"stock-dock-garage-contact-blocked", (kind, started)
                 blocked = True
-                status, health, alive = (await fixture_reply(fixture, 194, "machine-health")).decode("ascii").split("\t")
-                assert status == "stock-dock-machine-health" and float(health) == float(baseline) and alive == "true"
-                record(shared, "b-stock-dock-projectile-blocked", identity, shot=shot, ray=ray, health=float(health))
+                health, alive = await machine_health(fixture)
+                assert health == float(baseline) and alive
+                record(shared, "b-stock-dock-projectile-blocked", identity, shot=shot, ray=ray, health=health)
             receipt = await wait_for(lambda: contact_for(host, identity, pawn, shot, guid, target),
                                      f"the host receipt for the stock {kind} impact", timeout=7)
             assert receipt["effect"] in ("damaged", "defeated"), receipt
-            status, health, alive = (await fixture_reply(fixture, 194, "machine-health")).decode("ascii").split("\t")
-            assert status == "stock-dock-machine-health" and float(health) < float(baseline), (receipt, health, baseline)
-            assert (alive == "false") == (receipt["effect"] == "defeated"), (receipt, alive)
+            health, alive = await machine_health(fixture)
+            assert health < float(baseline), (receipt, health, baseline)
+            assert (not alive) == (receipt["effect"] == "defeated"), (receipt, alive)
             assert_checkpoint_unchanged(engine, checkpoint, revision, before)
             record(shared, f"b-{prefix}-verified", identity, verified=True, shot=shot, contact=receipt,
-                   health=[float(baseline), float(health)], ammo=fired["ammo"], garage_blocked=blocked)
+                   health=[float(baseline), health], ammo=fired["ammo"], garage_blocked=blocked)
         finally:
             if blocked:
                 assert await fixture_reply(fixture, 194, "machine-garage-restore") == b"stock-dock-garage-restored"
@@ -2286,13 +2335,17 @@ async def guest(shared, fixture, client, identity, role_frame):
                 name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
     shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
     settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
-    if settings.get("stock_machine_combat") is True:
+    machine_defeat = settings.get("stock_machine_defeat") is True
+    if settings.get("stock_machine_combat") is True and not machine_defeat:
         await run_optional(shared, current, "a", guest_machine_combat(shared, fixture, client, current,
                            garage=settings.get("stock_machine_garage") is True),
                            name="dock-machine-combat", area=DOCK, timeout=65)
     fight = guest_shotgun if shotgun else guest_fight
     await run_optional(shared, current, "a", fight(shared, fixture, client, current),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if settings.get("stock_machine_combat") is True and machine_defeat:
+        await run_optional(shared, current, "a", guest_machine_combat(shared, fixture, client, current, defeat=True),
+                           name="dock-machine-combat", area=DOCK, timeout=65)
     if settings.get("stock_wallet_debt") is True:
         await run_optional(shared, current, "a", dock_wallet_debt(shared, fixture, current, client=client),
                            name="dock-wallet-debt", area=DOCK, timeout=33)
@@ -2362,13 +2415,17 @@ async def host(shared, fixture, engine, worker, host_identity, identity, pawn, c
                                name=f"dock-throwable-{kind}", area=DOCK, timeout=25)
     shotgun = os.environ.get(SHOTGUN_FLAG) == "1"
     settings = runtime.read_json(shared / SELECTABLE_SETTINGS)
-    if settings.get("stock_machine_combat") is True:
+    machine_defeat = settings.get("stock_machine_defeat") is True
+    if settings.get("stock_machine_combat") is True and not machine_defeat:
         await run_optional(shared, current, "b", host_machine_combat(shared, fixture, engine, worker, current,
                            current_pawn, checkpoint, garage=settings.get("stock_machine_garage") is True),
                            name="dock-machine-combat", area=DOCK, timeout=65)
     fight = host_shotgun if shotgun else host_fight
     await run_optional(shared, current, "b", fight(shared, fixture, engine, worker, current, current_pawn, checkpoint),
                        name="dock-shotgun" if shotgun else "dock-combat", area=DOCK, timeout=FIGHT_TIMEOUT)
+    if settings.get("stock_machine_combat") is True and machine_defeat:
+        await run_optional(shared, current, "b", host_machine_combat(shared, fixture, engine, worker, current,
+                           current_pawn, checkpoint, defeat=True), name="dock-machine-combat", area=DOCK, timeout=65)
     if settings.get("stock_wallet_debt") is True:
         await run_optional(shared, current, "b", dock_wallet_debt(shared, fixture, current,
                            checkpoint=lambda: checkpoint(engine)["revision"]), name="dock-wallet-debt", area=DOCK, timeout=33)

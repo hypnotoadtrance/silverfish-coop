@@ -1575,6 +1575,7 @@ namespace
     {
         U::FWeakObjectPtr target;
         double before;
+        bool checks_kill_credit;
     };
 
     struct StockImpactCall
@@ -2228,10 +2229,11 @@ namespace
             std::hypot((*velocity)[0], (*velocity)[1], (*velocity)[2]) < 1.0) return {};
         if (!player && !world_identity && !resident_shots.contact)
         {
-            auto* character = find<U::UClass>(STR("/Game/Classes/NPCs/NPC_Assets/NPC_Master_BP.NPC_Master_BP_C"));
+            namespace npcs = silverfish::campaign_npc;
             auto* role = field<U::FByteProperty>(target, STR("Role"));
             auto* health = field<U::FDoubleProperty>(target, STR("Health"));
-            if (character && target->IsA(character) && role && role->GetPropertyValueInContainer(target) == 1 && health)
+            const auto death = npcs::stock_npc_death(target);
+            if (death.function && role && role->GetPropertyValueInContainer(target) == 1 && health)
             {
                 if (resident_shots.fixture_defeat_target.Get() == target &&
                     Clock::now() < resident_shots.fixture_defeat_expires)
@@ -2241,7 +2243,7 @@ namespace
                 }
                 const auto before = health->GetPropertyValueInContainer(target);
                 if (std::isfinite(before) && before > 0. && before <= maximum_contact_health)
-                    npc = LocalNpcContact{target, before};
+                    npc = LocalNpcContact{target, before, death.kind == npcs::StockDeathKind::character};
             }
         }
         return ResidentImpact{std::move(actor), std::move(unresolved), *point, *velocity, std::move(bone), {}};
@@ -2344,14 +2346,16 @@ namespace
         auto* target = U::Cast<U::AActor>(sample.npc.target.Get());
         auto* world = static_cast<U::UWorld*>(resident_shots.seat.world.Get());
         if (!silverfish::campaign_npc::is_actor_in_visible_world(target, world) ||
-            object_field(target, STR("LastDamagedMe")) != resident_shots.seat.pawn.Get()) return;
+            (sample.npc.checks_kill_credit && object_field(target, STR("LastDamagedMe")) != resident_shots.seat.pawn.Get())) return;
         auto* alive = field<U::FBoolProperty>(target, STR("Alive"));
         auto* health = field<U::FDoubleProperty>(target, STR("Health"));
         if (!alive || alive->GetPropertyValueInContainer(target) || !health) return;
         const auto after = health->GetPropertyValueInContainer(target);
-        if (!std::isfinite(after) || after < -maximum_contact_health || after > 0.) return;
+        if (!std::isfinite(after) || after < -maximum_contact_health ||
+            (sample.npc.checks_kill_credit && after > 0.)) return;
 
-        const FatalNpcOutcome outcome{sample.npc.before, after};
+        // Some stock machines flip Alive inside Die without subtracting the lethal hit from Health.
+        const FatalNpcOutcome outcome{sample.npc.before, after > 0. ? 0. : after};
         if (sample.report)
         {
             auto& records = resident_shots.records;
@@ -2996,18 +3000,22 @@ namespace silverfish::native_guest_primary_input
         if (U::IsInGameThreadRaw() && !resident_shots.session.empty()) resident_shots = {};
     }
 
-    bool arm_spawned_defeat_fixture(U::AActor* target)
+    bool arm_spawned_defeat_fixture(U::AActor* target, bool defer_reference)
     {
         if (!U::IsInGameThreadRaw() || !env("SILVERFISH_COOP_HEADLESS") ||
-            (!env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") && !env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF")) ||
+            (!env("SILVERFISH_COOP_NATIVE_STOCK_SPAWNED_NPC_SHOT_PROOF") && !env("SILVERFISH_COOP_NATIVE_STOCK_FLAYER_PROOF") &&
+             !env("SILVERFISH_COOP_NATIVE_STOCK_DOCK_COMBAT_PROOF")) ||
             !current_resident_shooter() || !silverfish::campaign_npc::is_spawned_stock_npc(target) ||
             !silverfish::campaign_npc::is_actor_in_visible_world(
                 target, static_cast<U::UWorld*>(resident_shots.seat.world.Get())) ||
             !native_guest_item::shared_contact_identity(target).starts_with("npc:")) return false;
         resident_shots.fixture_defeat_target = target;
         resident_shots.fixture_defeat_expires = Clock::now() + flight_window;
-        resident_shots.fixture_deferred_target = target;
-        resident_shots.fixture_reference_ready = resident_shots.fixture_defeat_expires;
+        if (defer_reference)
+        {
+            resident_shots.fixture_deferred_target = target;
+            resident_shots.fixture_reference_ready = resident_shots.fixture_defeat_expires;
+        }
         return true;
     }
 
