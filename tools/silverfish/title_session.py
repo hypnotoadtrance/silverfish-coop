@@ -591,7 +591,11 @@ class TitleSession:
                           and (child_generation is None or status["generation"] == child_generation)
                           and status.get("state") in {"failed", "stopped"} and status.get("cleanup_failed") is not True)
         unsafe = (current or child_generation is not None) and not cleanup_proven
-        if self._resident and cleanup_proven:
+        # An engine startup failure can precede the host worker's first status.
+        # A previous status cannot prove cleanup, so require fresh unowned title frames.
+        recovery_before_status = (claim.recover_host and error == "launch_failed" and not current
+                                  and child_generation is None)
+        if self._resident and (cleanup_proven or recovery_before_status):
             try:
                 await self._wait_for_solo_return(original_title[0])
             except (OSError, RuntimeError, ValueError):
@@ -620,8 +624,8 @@ class TitleSession:
         if self._resident and not unsafe and not retired and error != "start_cancelled":
             self._notice = f"start-{claim.action}"
             if self._native_forms is not None:
-                if claim.recover_host and cleanup_proven:
-                    # Retry only after the failed launch released its native save scope.
+                if claim.recover_host and (cleanup_proven or recovery_before_status):
+                    # The advancing stock title proved the native save scope is unowned.
                     self._recover_host = recover_host
                     self._notice = "retry-recover-host"
                 elif error == "steam_lobby_closed":
@@ -629,6 +633,8 @@ class TitleSession:
                 elif admission_reason is not None:
                     self._notice = f"refusal-{admission_reason}-join"
         self._last_failure = dict(attempt, code="cleanup_unverified" if unsafe else error)
+        if recovery_before_status:
+            self._last_failure["error_type"] = type(task.exception()).__name__
         if not unsafe and admission_reason is not None:
             self._last_failure["reason"] = admission_reason
         self._publish("cleanup_unverified" if unsafe else "failed", attempt=attempt)

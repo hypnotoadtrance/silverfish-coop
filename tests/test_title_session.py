@@ -719,6 +719,48 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(recover.call_count, 2)
                     self.assertIsNone(session._recover_host)
 
+    async def test_early_host_recovery_failure_requires_a_fresh_unowned_title_to_retry(self):
+        saved = self.directory.resolve() / "Saved"
+        saved.mkdir()
+        for condition in ("ready", "stale", "owned"):
+            with self.subTest(condition=condition):
+                child = Child("host")
+                child.publish("stopped")  # Status from the previous host.
+                original = self.bridge.sequence
+
+                async def fail_before_status():
+                    raise TimeoutError("Could not observe the native startup lease")
+
+                def snapshot():
+                    frame = self.bridge.snapshot()
+                    if condition == "stale":
+                        frame["sequence"] = original
+                    frame["save_scope"] = "c" * 32 if condition == "owned" else None
+                    frame[native_title_entry.STARTUP_KEY] = dict(
+                        map=frame["map"], sequence=frame["sequence"], saved_directory=str(saved))
+                    return frame
+
+                plan = SessionPlan(fail_before_status, lambda: child.state, lambda _: True)
+                forms = NativeTitleForms(Mock(lease=7), Mock(), saved)
+                forms.snapshot = snapshot
+                session = TitleSession(self.bridge, {"host": plan}, resident=True, native_forms=forms,
+                                       title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+                recover = session._recover_host = Mock(return_value=plan)
+                claim = Claim("host", "a" * 32, "b" * 32, plan, recover_host=True)
+
+                with patch.object(title_session, "_TITLE_RETURN_WAIT", .1):
+                    unsafe = await session._launch(claim, (original, "title"))
+                self.assertEqual(self.status()["last_failure"]["error_type"], "TimeoutError")
+                if condition == "ready":
+                    self.assertFalse(unsafe)
+                    self.assertIs(session._recover_host, recover)
+                    self.assertEqual(session._notice, "retry-recover-host")
+                    self.assertEqual(self.status()["last_failure"]["code"], "launch_failed")
+                else:
+                    self.assertTrue(unsafe)
+                    self.assertIsNone(session._recover_host)
+                    self.assertEqual(self.status()["state"], "cleanup_unverified")
+
     async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
         saved = self.directory / "Saved"
         saved.mkdir()
