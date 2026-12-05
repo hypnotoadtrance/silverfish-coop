@@ -1315,15 +1315,16 @@ namespace silverfish::native_stock_power
         return outcome;
     }
 
-    std::vector<Observation> observe_host(const Seat& seat)
+    void observe_host(const Seat& seat,
+        const std::function<bool(std::string_view, const std::optional<State>&)>& publish)
     {
-        if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return {};
+        if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return;
         const auto now = Clock::now();
-        if (matches(seat, host) && now < host.observe_at) return {};
+        if (matches(seat, host) && now < host.observe_at) return;
         if (!native_stock_door::qualified_seat(seat))
         {
             host = {};
-            return {};
+            return;
         }
         if (!matches(seat, host))
         {
@@ -1334,21 +1335,15 @@ namespace silverfish::native_stock_power
         }
         host.observe_at = now + std::chrono::milliseconds{50};
         discover(seat, now);
-        std::vector<Observation> updates;
+        const auto publish_switch = [&](std::string_view name, std::optional<bool> current, std::optional<bool>& previous) {
+            if (current == previous) return;
+            const auto state = current ? std::optional{State{*current}} : std::nullopt;
+            if (publish(name, state)) previous = current;
+        };
         terminal::observe_lab_terminal(seat.world, seat.pawn, seat.save, false);
-        if (const auto current = terminal::lab_terminal_power(seat.world); current != host.terminal_power)
-        {
-            host.terminal_power = current;
-            if (current) updates.push_back({std::string{terminal::lab_terminal_actor}, State{*current}});
-            else updates.push_back({std::string{terminal::lab_terminal_actor}, {}});
-        }
-        if (const auto current = valve::observe_host(seat); current != host.flood_control_closed)
-        {
-            host.flood_control_closed = current;
-            if (current) updates.push_back({std::string{valve::actor_name}, State{*current}});
-            else updates.push_back({std::string{valve::actor_name}, {}});
-        }
-        if (host.entries.empty()) return updates;
+        publish_switch(terminal::lab_terminal_actor, terminal::lab_terminal_power(seat.world), host.terminal_power);
+        publish_switch(valve::actor_name, valve::observe_host(seat), host.flood_control_closed);
+        if (host.entries.empty()) return;
         bool prune{};
         for (std::size_t count = 0; count < std::min(host.entries.size(), std::size_t{24}); ++count)
         {
@@ -1371,11 +1366,8 @@ namespace silverfish::native_stock_power
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                     current = State{false, Lamp::removed};
             }
-            if (current != entry.published)
-            {
-                updates.push_back({entry.name, current});
-                entry.published = current;
-            }
+            if (current != entry.published && publish(entry.name, current))
+                entry.published = std::move(current);
             prune |= !live(level) || (!entry.profile->breakable_lamp() && !live(actor));
         }
         if (prune)
@@ -1386,7 +1378,6 @@ namespace silverfish::native_stock_power
             });
             host.next_entry = host.entries.empty() ? 0 : host.next_entry % host.entries.size();
         }
-        return updates;
     }
 
     std::optional<U::UObject*> projection_target(const Seat& seat, std::string_view actor)

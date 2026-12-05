@@ -2,6 +2,8 @@
 
 #include "stock_door.hpp"
 
+#include <functional>
+
 namespace silverfish::native_interaction_input { struct ResidentPress; }
 namespace RC::Unreal { class AActor; class UFunction; }
 
@@ -35,12 +37,6 @@ namespace silverfish::native_stock_power
         std::vector<LightPreview> lights;
     };
 
-    struct Observation
-    {
-        std::string actor;
-        std::optional<State> state;
-    };
-
     struct Result
     {
         std::optional<State> state;
@@ -53,7 +49,9 @@ namespace silverfish::native_stock_power
         RC::Unreal::UFunction* function, const void* parameters);
     RC::Unreal::UObject* lantern_focus(const Seat& seat, RC::Unreal::UObject* looked_at);
     std::optional<LocalOutcome> from_press(const Seat& seat, const native_interaction_input::ResidentPress& press);
-    std::vector<Observation> observe_host(const Seat& seat);
+    // A rejected observation stays eligible for a later scan.
+    void observe_host(const Seat& seat,
+        const std::function<bool(std::string_view, const std::optional<State>&)>& publish);
     void record_destroyed_lamp(RC::Unreal::AActor* actor);
     // A resolved persistent actor has no streamed occurrence. An unavailable target has no value.
     std::optional<RC::Unreal::UObject*> projection_target(const Seat& seat, std::string_view actor);

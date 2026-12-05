@@ -2776,24 +2776,27 @@ namespace
         }
         else
         {
-            for (const auto& changed : power::observe_host(seat))
+            power::observe_host(seat, [&](std::string_view actor, const std::optional<power::State>& state)
             {
-                if (!changed.state)
+                if (!state)
                 {
-                    const auto row = std::ranges::find(resident_power, changed.actor, &ResidentPower::actor);
+                    const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
                     if (row != resident_power.end())
                     {
                         resident_power_census = std::max({resident_power_census, sequence, row->version});
                         resident_power.erase(row);
                     }
-                    continue;
+                    return true;
                 }
-                if (auto* row = track_resident_power(changed.actor); row && row->state != changed.state)
+                auto* row = track_resident_power(actor);
+                if (!row) return false;
+                if (row->state != state)
                 {
-                    row->state = changed.state;
+                    row->state = state;
                     row->version = std::max(sequence, row->version + 1);
                 }
-            }
+                return true;
+            });
             if (resident_power_census)
                 frame.append("native-stock-switch-census\t").append(area).append("\t")
                     .append(std::to_string(resident_power_census)).push_back('\n');
