@@ -610,8 +610,10 @@ class TitleSession:
                     return False
                 if retired:
                     if claim.action == "join" and reason in native_session_exit.GUEST_REJOIN_REASONS:
-                        self._notice = ("retry-guest-join" if reason == native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
-                                        else "reconnect-join")
+                        self._notice = {
+                            native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED: "retry-guest-join",
+                            native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED: "retry-initial-join",
+                        }.get(reason, "reconnect-join")
                     else:
                         self._notice = f"recover-{claim.action}"
                     error = "session_failed"
@@ -631,6 +633,9 @@ class TitleSession:
                     # The advancing stock title proved the native save scope is unowned.
                     self._recover_host = recover_host
                     self._notice = "retry-recover-host"
+                elif (claim.action == "join" and cleanup_proven
+                      and status.get("stop_reason") == native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED):
+                    self._notice = "retry-initial-join"
                 elif error == "steam_lobby_closed":
                     self._notice = "steam-closed-join"
                 elif admission_reason is not None:

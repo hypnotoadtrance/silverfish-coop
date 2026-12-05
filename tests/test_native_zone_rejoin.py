@@ -62,7 +62,7 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         self.assertTrue(self.client.stopping)
         self.assertEqual(self.client.open_game_link.await_count, 2)
         self.client.control.event.assert_called_once_with(
-            "native_guest_initial_attachment_failed", zone_epoch=self.visit[1], map=CITY, entries=3,
+            native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED, zone_epoch=self.visit[1], map=CITY, attempts=3,
         )
 
     def test_empty_transport_retries_and_stale_or_foreign_title_do_not_consume_an_entry(self):
@@ -75,6 +75,19 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         self.assertFalse(self.retry.observe_return(self.client, self.visit, foreign_title))
         self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(12, title=True)))
         self.assertFalse(self.retry.observe_return(self.client, self.visit, self.frame(13, title=True)))
+        self.assertEqual(self.retry.failures, 1)
+
+    def test_pre_map_return_requires_a_newer_title_and_a_distinct_join_for_this_visit(self):
+        join = self.visit, 10
+        title = self.frame(11, title=True)
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, title,
+                                                  pending_join=(("session", "other-epoch", CITY), 10)))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, dict(title, sequence=10), pending_join=join))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, dict(title, save_scope="d" * 32),
+                                                  pending_join=join))
+        self.assertEqual(self.retry.failures, 0)
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, title, pending_join=join))
+        self.assertFalse(self.retry.observe_return(self.client, self.visit, dict(title, sequence=12), pending_join=join))
         self.assertEqual(self.retry.failures, 1)
 
     async def test_client_stops_when_the_proven_initial_arrival_cannot_return(self):
@@ -563,6 +576,50 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
 
 
 class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
+    async def test_cold_join_stops_after_three_title_returns_without_a_destination_frame(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        character = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        game = {"state": "ready", "mode": "idle", "map": MENU, "save_scope": scope, "remote_clients": 0,
+                "server_connection": False, "sequence": 40, NATIVE_RESIDENT_GUEST_STATUS: True}
+
+        async def command(action, *_args, **kwargs):
+            nonlocal game
+            self.assertEqual(action, "native-resident-guest-join")
+            joining = dict(game, state="joining", mode="client", sequence=game["sequence"] + 1,
+                           ack={"id": kwargs["command_id"], "result": "accepted", "message": "client travel requested"})
+            game = dict(game, sequence=joining["sequence"] + 1)
+            return joining
+
+        async def wait_for(predicate, *, timeout):
+            self.assertFalse(predicate(game))
+            raise TimeoutError
+
+        bridge = SimpleNamespace(local_bridge=object(), resident_guest_lifecycle=True, resident_guest_native_status=True,
+                                 process=SimpleNamespace(poll=lambda: None), snapshot=lambda: game,
+                                 command=AsyncMock(side_effect=command), wait_for=AsyncMock(side_effect=wait_for))
+        transport = SimpleNamespace(address=("127.0.0.1", 31000), game_access=True, connected=False, session_end=None,
+                                    reset_game_endpoint=Mock(), game_packets_sent=1, game_packets_received=1,
+                                    game_local_datagrams=1, request=AsyncMock(return_value={"ok": False}))
+        client = Client(SimpleNamespace(event=Mock()), transport,
+                        {"character_id": character, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
+        client.host_session, client.zone_epoch, client.expected_zone = session, epoch, CITY
+
+        with self.assertRaises(TimeoutError):
+            await client.open_game_link()
+        for _ in range(2):
+            with self.assertRaises(TimeoutError):
+                await client.reconcile_game()
+            self.assertFalse(client.stopping)
+        with self.assertRaises(InitialEntryFailed):
+            await client.reconcile_game()
+
+        self.assertEqual(bridge.command.await_count, 3)
+        self.assertTrue(client.stopping)
+        self.assertEqual(client.session_stop_reason, native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED)
+        self.assertIsNone(client.game_visit)
+        self.assertEqual(client.last_game["save_scope"], scope)
+        self.assertIsNone(transport.session_end)
+
     async def test_lost_native_departure_reply_preserves_the_completed_stock_return(self):
         scope = "c" * 32
         source = {"state": "connected", "mode": "client", "map": BOROUGH, "save_scope": scope,

@@ -71,19 +71,21 @@ class InitialEntryFailed(RuntimeError):
 
 
 class InitialEntryRetry:
-    """Bound repeated stock map loads that never receive the first host attachment."""
+    """Bound repeated stock join attempts before the first hosted inventory arrives."""
 
     limit = 3
 
     def __init__(self) -> None:
         self._visit = None
         self._arrival_sequence = None
+        self._failed_attempt_sequence = -1
         self.failures = 0
         self.return_errors = 0
 
     def _matches(self, client: "Client", visit, snapshot: dict) -> bool:
         if self._visit != visit:
             self._visit, self._arrival_sequence, self.failures = visit, None, 0
+            self._failed_attempt_sequence = -1
             self.return_errors = 0
         # Hydration is retained across stock pawn replacement, even after ready() becomes false.
         if (client.guest_inventory_bootstrap.hydrated is not None
@@ -98,13 +100,20 @@ class InitialEntryRetry:
                 and snapshot.get("state") in {"joining", "connected"} and self._matches(client, visit, snapshot)):
             self._arrival_sequence = max(self._arrival_sequence or 0, snapshot["sequence"])
 
-    def observe_return(self, client: "Client", visit, snapshot: dict) -> bool:
+    def observe_return(self, client: "Client", visit, snapshot: dict, *, pending_join=None) -> bool:
         if ((snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) != ("idle", "ready", MENU)
                 or snapshot.get("server_connection") is not False or snapshot.get("remote_clients") != 0
-                or not self._matches(client, visit, snapshot) or self._arrival_sequence is None
-                or snapshot["sequence"] <= self._arrival_sequence):
+                or not self._matches(client, visit, snapshot)):
+            return False
+        attempt = self._arrival_sequence if self._arrival_sequence is not None else -1
+        # The role loop reaches recovery after the join wait ends. Its exact
+        # accepted command can precede a return without a destination frame.
+        if pending_join is not None and pending_join[0] == visit:
+            attempt = max(attempt, pending_join[1])
+        if not self._failed_attempt_sequence < attempt < snapshot["sequence"]:
             return False
         self._arrival_sequence = None
+        self._failed_attempt_sequence = attempt
         self.return_errors = 0
         self.failures += 1
         return self.failures >= self.limit

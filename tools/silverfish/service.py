@@ -7642,7 +7642,8 @@ class Client:
         return_visit = self.host_session, self.zone_epoch, self.expected_zone
         if not native_zone_rejoin.may_join(self, return_visit):
             return
-        if self.pending_game_join and self._finish_pending_game_join(return_visit, state):
+        pending_join = self.pending_game_join
+        if pending_join and self._finish_pending_game_join(return_visit, state):
             return
         previous = self.game_visit
         if (previous and self.needs_travel and self.host_session == previous[0] and self.zone_epoch != previous[1]
@@ -7690,12 +7691,12 @@ class Client:
                 self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2])
             return
         if (self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-                and self.initial_entry_retry.observe_return(self, return_visit, self.last_game)):
-            self.session_stop_reason = "native_guest_initial_attachment_failed"
+                and self.initial_entry_retry.observe_return(self, return_visit, self.last_game, pending_join=pending_join)):
+            self.session_stop_reason = native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED
             self.stopping = True
             self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2],
-                               entries=self.initial_entry_retry.failures)
-            raise native_zone_rejoin.InitialEntryFailed("The host could not attach this character after repeated map entries")
+                               attempts=self.initial_entry_retry.failures)
+            raise native_zone_rejoin.InitialEntryFailed("The game could not finish joining after repeated attempts")
         reservation, epoch = self.native_return_reservation, self.zone_epoch
         early_retry = reservation is not None and self.native_return_retry_allowed
         try:

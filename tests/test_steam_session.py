@@ -1181,15 +1181,18 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         await host.transport.host(32124, fingerprint=fingerprint, access="invite")
         callback = (_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0)
         original_marker = self.platform.metadata[_METADATA_KEY]
-        departures = ((2, "before", False), (2, "after", False), (2, "title", False),
-                      (2, "title", True), (8, "before", False), (16, "after", False))
-        for change, timing, new_fingerprint in departures:
-            with self.subTest(change=change, timing=timing, new_fingerprint=new_fingerprint):
+        unreachable = native_session_exit.HOST_UNREACHABLE
+        departures = ((2, "before", False, unreachable), (2, "after", False, unreachable),
+                      (2, "title", False, unreachable), (2, "title", True, unreachable),
+                      (8, "before", False, unreachable), (16, "after", False, unreachable),
+                      (2, "before", False, native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED))
+        for change, timing, new_fingerprint, reason in departures:
+            with self.subTest(change=change, timing=timing, new_fingerprint=new_fingerprint, reason=reason):
                 guest_api.callbacks.append(callback)
                 await self.ready(guest.title_join.poll_invite)
                 route = await guest.title_join.take_invite()
                 async with guest.playing(route.host, route.port, role="guest",
-                                         guest_stop_reason=lambda: native_session_exit.HOST_UNREACHABLE):
+                                         guest_stop_reason=lambda: reason):
                     if timing == "before":
                         guest_api.callbacks.append(callback)
                         await self.ready(lambda: not guest.transport.pending_invites.empty())

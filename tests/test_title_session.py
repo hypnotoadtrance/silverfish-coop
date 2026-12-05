@@ -767,7 +767,11 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
     async def test_guest_title_retry_exhaustion_reopens_join_routes(self):
         await self._verify_guest_join_recovery("guest_title_retry_exhausted", "retry-guest-join", "Your game returned")
 
-    async def _verify_guest_join_recovery(self, reason, notice, message):
+    async def test_initial_guest_title_retry_exhaustion_reopens_join_routes(self):
+        await self._verify_guest_join_recovery("native_guest_initial_attachment_failed", "retry-initial-join",
+                                               "Your game returned to the main menu before joining", before_ready=True)
+
+    async def _verify_guest_join_recovery(self, reason, notice, message, *, before_ready=False):
         saved = self.directory / "Saved"
         saved.mkdir()
         child = Child("join")
@@ -776,6 +780,9 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             child.publish("starting")
             child.started.set()
             await child.finish.wait()
+            if before_ready:
+                child.publish("failed", stop_reason=reason, cleanup_failed=False)
+                raise RuntimeError("The game could not finish joining after repeated attempts")
             child.publish("stopped", stop_reason=reason)
 
         plan = SessionPlan(start, lambda: child.state, lambda _: True,
@@ -788,8 +795,9 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(session, "_wait_for_solo_return", new_callable=AsyncMock) as returned:
             task = asyncio.create_task(session._launch(claim, (1, "title")))
             await child.started.wait()
-            child.ready()
-            await self.wait(lambda: self.status().get("state") == "ready")
+            if not before_ready:
+                child.ready()
+                await self.wait(lambda: self.status().get("state") == "ready")
             child.finish.set()
             self.assertFalse(await asyncio.wait_for(task, 1))
             returned.assert_awaited_once_with(1)

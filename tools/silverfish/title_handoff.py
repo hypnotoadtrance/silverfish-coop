@@ -21,6 +21,7 @@ ACTIONS = ("host", "join")
 _NOTICES = {f"{kind}-{action}": action for kind in ("recover", "start") for action in ACTIONS}
 _NOTICES["reconnect-join"] = "join"
 _NOTICES["retry-guest-join"] = "join"
+_NOTICES["retry-initial-join"] = "join"
 LEASE_SECONDS = 10
 TOKEN = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(rb"1\t([0-9a-f]{32})\t([0-9a-f]{32})\t(host|join)\r?\n")
