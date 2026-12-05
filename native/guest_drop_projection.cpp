@@ -368,7 +368,11 @@ namespace
         for (auto& entry : std::span{projections}.first(active_projection_slots))
         {
             if (!entry.actor.object.Get()) continue;
-            if (!same_scene(entry.lease) || now >= entry.lease.expiry + hidden_retention) clear(entry);
+            // A scoped stock original must survive an expired projection lease so
+            // the next confirmed frame can retire it if another seat claimed it.
+            const bool retained_original = entry.lease.resident && entry.actor.stock_original;
+            if (!same_scene(entry.lease) || (!retained_original && now >= entry.lease.expiry + hidden_retention))
+                clear(entry);
             else if (!scope_current(entry.lease)) conceal(entry);
             else if (entry.lease.preview_press && now >= entry.lease.preview_until) restore_pickup_preview(entry);
         }
