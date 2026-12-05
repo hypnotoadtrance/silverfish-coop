@@ -90,7 +90,7 @@
         const void* definition;
         void* row;
         int required, increment, final;
-        bool tracked{};
+        bool tracked{}, wrong_definition{};
         TriggerRewards rewards;
         std::optional<int> forced_xp;
         std::string table;
@@ -127,14 +127,14 @@
             if (const int points = xp->GetPropertyValueInContainer(actor); points >= 0) forced_xp = points;
         const bool replacing_stock_terminal = completing_nullification && row && forced_xp &&
             journal.step->GetPropertyValueInContainer(row) == nullified_quest_step;
-        if (final <= 0 || (!row && !forced_xp) ||
-            (row && !replacing_stock_terminal && journal.final->GetPropertyValueInContainer(row) != final)) return {};
+        if (final <= 0 || (!row && !forced_xp)) return {};
+        const bool wrong_definition = row && !replacing_stock_terminal && !journal.same_definition(definition, row);
         auto table_path = source == stock ? std::string{} : RC::to_utf8_string(source->GetPathName());
         if (source != stock && !valid_table_path(table_path)) return {};
         auto rewards = quest_trigger_rewards(actor);
         if (!rewards) return {};
         return QuestTriggerRecipe{key, definition, row, starts, change, final,
-            !journal.track->GetPropertyValueInContainer(definition).IsNone(), std::move(*rewards), forced_xp,
+            !journal.track->GetPropertyValueInContainer(definition).IsNone(), wrong_definition, std::move(*rewards), forced_xp,
             std::move(table_path)};
     }
 
@@ -144,10 +144,11 @@
             recipe.increment <= recipe.final - step && (recipe.required == -1 || recipe.required == step);
     }
 
-    bool has_world_objective_handler(const U::FName& key)
+    bool has_world_objective_handler(const QuestTriggerRecipe& recipe)
     {
         // These stock objectives already settle after physical proof from their world actor.
-        const auto id = key.ToString();
+        if (!recipe.table.empty()) return false;
+        const auto id = recipe.key.ToString();
         return id == STR("Sub_Valve") || id == STR("Jmr_FloodPlains") ||
             id == STR("Jmr_Lake") || id == STR("Jmr_CrossRoads");
     }
@@ -178,19 +179,26 @@
         return replacement && flags.commit(replacement);
     }
 
-    void begin_quest_trigger(U::UObject* object, U::UFunction* function, int channel)
+    void begin_quest_trigger(photo_hook::TCallbackIterationData<void>& call, U::UObject* object,
+        U::UFunction* function, int channel)
     {
         if (!quest_trigger_signal(function)) return;
         const bool host = photo_guest.session.empty();
         auto& capture = host ? photo_host.trigger : photo_guest.trigger;
-        if (capture || (!host && !turnins_fit(1))) return;
+        if (capture) return;
         auto* world = U::Cast<U::UWorld>(host ? photo_host.world.Get() : photo_guest.world.Get());
         auto* actor = quest_trigger_actor(object, world);
         if (!actor) return;
         QuestMap journal;
         auto* save = dialogue_save(world, host);
         auto recipe = quest_trigger_recipe(actor, save, journal);
-        if (!recipe || has_world_objective_handler(recipe->key)) return;
+        if (!recipe) return;
+        if (recipe->wrong_definition)
+        {
+            call.PreventOriginalFunctionCall();
+            return;
+        }
+        if (has_world_objective_handler(*recipe) || (!host && !turnins_fit(1))) return;
         const bool forced = !recipe->row;
         const int before = forced ? 0 : journal.step->GetPropertyValueInContainer(recipe->row);
         if (!forced && !active_trigger_step(*recipe, before)) return;
@@ -256,7 +264,7 @@
         auto* actor = quest_trigger_actor(active->actor.Get(), world);
         QuestMap quests;
         const auto recipe = actor ? quest_trigger_recipe(actor, save, quests, true) : std::nullopt;
-        if (!recipe || recipe->key != active->quest || recipe->table != active->table || recipe->final != active->final ||
+        if (!recipe || recipe->wrong_definition || recipe->key != active->quest || recipe->table != active->table || recipe->final != active->final ||
             !recipe->forced_xp || (recipe->row && quests.step->GetPropertyValueInContainer(recipe->row) != nullified_quest_step))
             return;
         // Stock Nullify_Quest looks up an absent entry in the base table. Use
@@ -445,7 +453,8 @@
         if (!actor) return "stock_dialogue_trigger_unavailable";
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
-        if (!recipe || has_world_objective_handler(recipe->key) || wire_id(recipe->key) != id || recipe->table != table)
+        if (!recipe || recipe->wrong_definition || has_world_objective_handler(*recipe) ||
+            wire_id(recipe->key) != id || recipe->table != table)
             return "stock_dialogue_trigger_unavailable";
         if (forced)
         {

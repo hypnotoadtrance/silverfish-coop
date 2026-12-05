@@ -14,14 +14,14 @@
         std::string reference;
         U::FName key;
         int step{}, final{}, increment{}, required_step{};
-        bool once{};
+        bool once{}, wrong_definition{};
         void* row{};
 
         bool flag_only() const { return key.IsNone(); }
 
         bool can_advance() const
         {
-            return row && step >= 1 && step < final && increment > 0 && increment <= final - step &&
+            return row && !wrong_definition && step >= 1 && step < final && increment > 0 && increment <= final - step &&
                 (required_step == -1 || required_step == step);
         }
     };
@@ -131,21 +131,16 @@
         if (table != stock)
         {
             const auto path = RC::to_utf8_string(table->GetPathName());
-            // The campaign stores one active row per quest name. Require the
-            // authored definition to match that row before relaying its progress.
-            if (!valid_table_path(path) || (stock && stock->FindRowUnchecked(key))) return {};
-            if (row && (!quests.track->GetPropertyValueInContainer(row).IsNone() ||
-                !quests.bind_display() || !quests.same_display(recipe, row))) return {};
+            if (!valid_table_path(path)) return {};
             reference += '#';
             reference += path;
         }
         const U::FScriptArrayHelper items(objectives, objectives->ContainerPtrToValuePtr<void>(recipe));
         if (items.Num() != 0) return {};
         const auto final = quests.final->GetPropertyValueInContainer(recipe);
-        if (row && quests.final->GetPropertyValueInContainer(row) != final) return {};
         return PhotoObjective{std::move(reference), key, row ? quests.step->GetPropertyValueInContainer(row) : 0,
             final, increment->GetPropertyValueInContainer(component), required->GetPropertyValueInContainer(component),
-            once->GetPropertyValueInContainer(component), row};
+            once->GetPropertyValueInContainer(component), row && !quests.same_definition(recipe, row), row};
     }
 
     bool exact_shutter(U::UFunction* function)
@@ -385,6 +380,9 @@
         if (!save || (guest && save != photo_guest.save.Get()) || !quests.bind(save)) return false;
         const auto objective = photo_objective(component, save, quests);
         if (!objective) return false;
+        // Stock progress is keyed by row name. A nearby target can use the
+        // same name from a different table than the active quest.
+        if (objective->wrong_definition) return true;
         auto path = RC::to_utf8_string(actor->GetPathName());
         auto name = RC::to_utf8_string(component->GetName());
         if (path.size() > 384 || !photo_component_name(name)) return false;

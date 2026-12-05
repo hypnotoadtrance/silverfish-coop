@@ -15,7 +15,8 @@ void journal::install_photo_hooks()
             begin_dialogue_effects(component, function, channel);
             if (defer_trigger_rewards(call, component, function)) return;
             begin_scripted_dialogue(component, function, channel);
-            begin_quest_trigger(component, function, channel);
+            begin_quest_trigger(call, component, function, channel);
+            if (call.OriginalFunctionCallPrevented()) return;
             begin_scripted_aggression(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
             auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
