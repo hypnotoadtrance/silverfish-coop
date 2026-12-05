@@ -186,6 +186,28 @@ class SteamworksTests(unittest.TestCase):
         self.assertEqual(api.poll_callbacks(), [])
         dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
 
+    def test_search_result_recovery_ignores_discarded_and_duplicate_callbacks(self):
+        dll = _Dll()
+        api = steamworks.Steamworks(dll)
+        self.addCleanup(api.close)
+        request = dll.SteamAPI_ISteamMatchmaking_RequestLobbyList
+        request.side_effect = (26, 27)
+        old = api.request_lobbies("key", "value", limit=4)
+        api.discard_lobby_search(old)
+        search = api.request_lobbies("key", "value", limit=4)
+        matches = struct.pack("<I", 2)
+        dll.results.update({old: struct.pack("<I", 0), search: matches})
+        dll.completed.update((old, search))
+
+        self.assertIsNone(api.take_lobby_result(old))
+        self.assertEqual(api.take_lobby_result(search), (510, matches, search))
+        native_result = dll.SteamAPI_ISteamUtils_GetAPICallResult
+        native_result.assert_called_once_with(api._utils, search, ANY, 4, 510, ANY)
+        self.assertIsNone(api.take_lobby_result(search))
+        dll.callbacks.extend((703, struct.pack("<QiI", handle, 510, 4)) for handle in (old, search))
+        self.assertEqual(api.poll_callbacks(), [])
+        dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
+
     def test_received_data_is_copied_and_each_message_is_released(self):
         dll = _Dll()
         api = steamworks.Steamworks(dll)

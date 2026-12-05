@@ -516,6 +516,28 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(api.presence)
         self.assertEqual(api.left, [abandoned_lobby])
 
+    async def test_completed_public_search_recovers_a_missing_steam_callback(self):
+        platform = Platform()
+        host = await self.start(platform.client(HOST))
+        api = platform.client(GUEST)
+        guest = await self.start(api)
+        await host.host(9123, fingerprint=FINGERPRINT, access="public")
+
+        old_search, active_search = 80, 81
+        matches = struct.pack("<I", 1)
+        api.completed_lobbies[active_search] = _CALLBACK_MATCH_LIST, matches, active_search
+        api.callbacks.append((_CALLBACK_MATCH_LIST, struct.pack("<I", 0), old_search))
+        with (patch.object(api, "request_lobbies", return_value=active_search),
+              patch.object(relay, "_SEARCH_TIMEOUT", .8)):
+            listed, = await guest.public_lobbies()
+
+        self.assertEqual((listed.lobby, listed.version, listed.compatible), (LOBBY, VERSION, True))
+        self.assertEqual(api.discarded_searches, [active_search])
+        self.assertNotIn(active_search, api.completed_lobbies)
+        api.callbacks.append((_CALLBACK_MATCH_LIST, matches, active_search))
+        route = await guest.join(LOBBY, public_listing=listed)
+        self.assertEqual((route.lobby, route.fingerprint), (LOBBY, FINGERPRINT))
+
     async def test_timed_out_lobby_search_discards_its_handle_and_can_retry(self):
         api = Platform().client(GUEST)
         guest = await self.start(api)
@@ -810,6 +832,46 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(GUEST, tunnel._sessions)
                 socket.close.assert_called_once()
                 self.assertEqual(api.closed_channels, [GUEST])
+
+    async def test_cancel_after_steam_success_releases_unclaimed_membership(self):
+        platform = Platform()
+        host_api = platform.client(HOST)
+        guest_api = platform.client(GUEST)
+        host = SteamTransport(host_api, build=BUILD, version=VERSION)
+        guest = SteamTransport(guest_api, build=BUILD, version=VERSION)
+        self.addCleanup(host.close)
+        self.addCleanup(guest.close)
+
+        async def cancel_after_callback(transport, api, operation):
+            task = asyncio.create_task(operation)
+            await asyncio.sleep(0)
+            callback, = api.poll_callbacks()
+            transport._callback(*callback)
+            self.assertTrue(task.cancel())
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertIsNone(transport.lobby)
+            self.assertNotIn(api.local_id, platform.members)
+            self.assertEqual(api.left, [LOBBY])
+            return callback
+
+        await cancel_after_callback(host, host_api, host.host(9123, fingerprint=FINGERPRINT, access="public"))
+        hosting = asyncio.create_task(host.host(9123, fingerprint=FINGERPRINT, access="public"))
+        await asyncio.sleep(0)
+        host._callback(*host_api.poll_callbacks()[0])
+        self.assertEqual(await hosting, LOBBY)
+
+        late = await cancel_after_callback(guest, guest_api, guest.join(LOBBY))
+        self.assertEqual(platform.members, {HOST})
+        self.assertEqual(host.lobby, LOBBY)
+        joining = asyncio.create_task(guest.join(LOBBY))
+        await asyncio.sleep(0)
+        guest._callback(*guest_api.poll_callbacks()[0])
+        route = await joining
+        guest._callback(*late)
+        self.assertEqual((route.lobby, route.fingerprint), (LOBBY, FINGERPRINT))
+        self.assertEqual(platform.members, {HOST, GUEST})
+        self.assertEqual(guest_api.left, [LOBBY])
 
     async def test_late_success_after_cancel_releases_the_steam_lobby(self):
         platform = Platform()

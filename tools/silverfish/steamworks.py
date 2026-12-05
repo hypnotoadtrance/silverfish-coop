@@ -268,10 +268,10 @@ class Steamworks:
         return self._remember(LOBBY_ENTER, self._join_lobby(self._matchmaking, _steam_id(lobby_id)))
 
     def take_lobby_result(self, handle: int) -> tuple[int, bytes, int] | None:
-        """Recover a completed create or join whose notification has not arrived."""
+        """Recover a completed lobby operation whose notification has not arrived."""
         self._require_open()
         callback = self._pending.get(handle)
-        if callback not in (LOBBY_CREATED, LOBBY_ENTER):
+        if callback not in _CALL_RESULT_SIZE:
             return None
         failed = C.c_bool()
         if not self._is_call_completed(self._utils, handle, C.byref(failed)):

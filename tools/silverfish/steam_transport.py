@@ -266,18 +266,23 @@ class SteamTransport:
             self._calls[handle] = _LobbyCall(_CALLBACK_CREATED if requested is None else _CALLBACK_ENTER, requested, future)
         self._opening = True
         generation = self._generation
+        adopted = False
         try:
             lobby = await asyncio.wait_for(future, _LOBBY_TIMEOUT)
             if generation != self._generation:
-                if not self._closed:
-                    self.api.leave_lobby(lobby)
                 raise SteamTransportError("The Steam lobby request was cancelled.")
+            adopted = True
             return lobby
         except TimeoutError as error:
             # Keep its handle until dispatch so a late success can leave its lobby.
             raise SteamTransportError("Steam did not answer the lobby request.") from error
         finally:
             self._opening = False
+            # Cancellation can land after Steam grants membership and before
+            # host() or join() stores the lobby. The completed future owns it until then.
+            if (not adopted and not self._closed and future.done() and not future.cancelled()
+                    and future.exception() is None):
+                self.api.leave_lobby(future.result())
 
     async def host(self, port: int, *, address: str = _LOOPBACK, fingerprint: str, access: str = "friends") -> int:
         """Publish the chosen Steam lobby for an already bound local QUIC listener."""
@@ -761,7 +766,10 @@ class SteamTransport:
                     for callback, data, handle in self.api.poll_callbacks():
                         self._callback(callback, data, handle)
                 if maintenance_due:
-                    for handle in tuple(self._calls):
+                    handles = tuple(self._calls)
+                    if self._search is not None and not self._search[1].done():
+                        handles += (self._search[0],)
+                    for handle in handles:
                         if (result := self.api.take_lobby_result(handle)) is not None:
                             self._callback(*result)
                 packets, full = self.api.receive_datagrams()
