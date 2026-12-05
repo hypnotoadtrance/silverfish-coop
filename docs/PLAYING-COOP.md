@@ -106,6 +106,8 @@ The `peak_adapter_receive_interval` keeps the busiest hardware adapter's receive
 
 The host's `snapshot_journal_deltas_encoded` and guest's `snapshot_journal_deltas_decoded` count snapshot replies carrying a journal patch. The host's `snapshot_journal_delta_encoded_bytes` measures those entire encoded replies, including any other gameplay changes they carried.
 
+The `sample_timeline` keeps up to 7,200 recent intervals. Read each row in the order listed in `columns`. Match overlapping Unix timestamps from each PC to compare accepted Steam traffic, SDK and adapter reads, QUIC traffic, the longest game-thread frame, and gameplay heartbeat timing even when only one PC recorded a peak. An unavailable reading is null. In long captures, `omitted_intervals` counts earlier rows removed from the timeline. The detailed peaks and totals still cover the entire session.
+
 ### Steam Cloud backups
 
 When a hosted session ends, the mod archives its latest committed checkpoint under `%LOCALAPPDATA%\SilverFish\Saved\SaveGames\SilverfishCoopCloud`. The backup includes the world, host and guest characters, and the campaign’s private host identity so returning guests can use their existing characters. Keep the backup files within the host’s Steam account. Steam Auto-Cloud uploads these files on exit and downloads them on launch when Steam Cloud is enabled for Project Silverfish. The mod reads downloaded backups when you open the Host campaign picker. The same Steam account and a compatible mod build are required on the other PC.

@@ -1,6 +1,7 @@
 """Opt-in, per-session Steam message measurements for playtests."""
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from itertools import accumulate
@@ -18,6 +19,13 @@ ENABLE_FILE = "capture-steam-network"
 REPORT_FILE = "steam-network-report.json"
 SAMPLE_SECONDS = 1.0
 MAX_GROUPS = 31
+MAX_TIMELINE_INTERVALS = 7_200
+TIMELINE_COLUMNS = (
+    "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
+    "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
+    "quic_sent_bytes", "quic_received_bytes", "longest_frame_us", "gameplay_heartbeat_replies",
+    "gameplay_heartbeat_max_rtt_us",
+)
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
 LINK_COUNTERS = (
@@ -256,6 +264,7 @@ class _Report:
     def __init__(self):
         self.total = _Traffic()
         self.groups = {}
+        self.timeline = deque(maxlen=MAX_TIMELINE_INTERVALS)
         self.previous = None
         self.epoch_offset = time.time() - time.monotonic()
 
@@ -311,6 +320,18 @@ class _Report:
             self.groups[group] = _Traffic()
         window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
         adapters = _adapter_activity(last_adapters, adapter_counters)
+        sdk_before = last_pressure.get("sdk_receive_bytes")
+        sdk_after = pressure.get("sdk_receive_bytes")
+        sdk_received = None
+        if sdk_before is not None and sdk_after is not None and sdk_after >= sdk_before:
+            sdk_received = sdk_after - sdk_before
+        # Peers can align the same second even when it was only a peak on one PC.
+        self.timeline.append((
+            *window_ms, *group, delta[1], delta[3], sdk_received, adapters.get("busiest_receive_bytes"),
+            activity.get("quic_payload_bytes_sent"), activity.get("quic_payload_bytes_received"),
+            (frame_timing or {}).get("longest", {}).get("interval_us"),
+            (heartbeat_window or {}).get("replies"), (heartbeat_window or {}).get("max_rtt_us"),
+        ))
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
                                peer_activity, mix_activity, frame_timing, adapters, heartbeat_window)
         self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
@@ -324,6 +345,11 @@ class _Report:
             "ended_unix": int(time.time()),
             "measurement": "silverfish_steam_message_bytes",
             "overall": self.total.result(),
+            "sample_timeline": {
+                "columns": TIMELINE_COLUMNS,
+                "intervals": list(self.timeline),
+                "omitted_intervals": self.total.samples - len(self.timeline),
+            },
             "by_map_and_lobby_size": [{"map": area, "lobby_members": members, **traffic.result()}
                                      for (area, members), traffic in self.groups.items()],
         }

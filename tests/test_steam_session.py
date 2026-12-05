@@ -103,6 +103,61 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["overall"]["peak_receive_interval"], peak)
         self.assertEqual(result["overall"]["peak_send_interval"], peak)
 
+    def test_network_report_retains_the_matching_peer_window_even_when_it_is_not_a_peak(self):
+        with patch.object(time, "time", return_value=1010), patch.object(time, "monotonic", return_value=10):
+            peer = steam_network_report._Report()
+        frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        peer.sample(10, frame, (0, 0, 0, 0, 4), {"sdk_receive_bytes": 0},
+                    adapter_counters={48192: (0, 0)})
+        peer.sample(11, frame, (1, 10, 9, 9_000, 4), {"sdk_receive_bytes": 12_000},
+                    adapter_counters={48192: (10, 16_000)},
+                    frame_timing={"frames": 70, "longest": {"interval_us": 48_000}})
+        peer.sample(12, frame, (2, 32, 12, 10_000, 4), {"sdk_receive_bytes": 14_000},
+                    adapter_counters={48192: (32, 19_500)},
+                    frame_timing={"frames": 71, "longest": {"interval_us": 17_000}},
+                    heartbeat_window={"replies": 20, "max_rtt_us": 86_000, "replies_over_100_ms": 0})
+
+        report = peer.result("guest", VERSION)
+        self.assertEqual(report["overall"]["peak_receive_interval"]["ended_unix_ms"], 1_011_000)
+        timeline = report["sample_timeline"]
+        rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        self.assertEqual(timeline["omitted_intervals"], 0)
+        self.assertEqual(rows[1]["started_unix_ms"], 1_011_000)
+        self.assertEqual(rows[1]["ended_unix_ms"], 1_012_000)
+        self.assertEqual(rows[1]["map"], OBSERVATORY)
+        self.assertEqual(rows[1]["steam_received_bytes"], 1_000)
+        self.assertEqual(rows[1]["sdk_received_bytes"], 2_000)
+        self.assertEqual(rows[1]["adapter_peak_received_bytes"], 3_500)
+        self.assertEqual(rows[1]["longest_frame_us"], 17_000)
+        self.assertEqual(rows[1]["gameplay_heartbeat_max_rtt_us"], 86_000)
+        self.assertIsNone(rows[1]["quic_received_bytes"])
+        self.assertIsNone(rows[0]["gameplay_heartbeat_max_rtt_us"])
+
+    def test_network_report_bounds_the_timeline_without_losing_earlier_totals_or_peaks(self):
+        with patch.object(steam_network_report, "MAX_TIMELINE_INTERVALS", 2):
+            report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit",
+                 "transport": {"quic_payload_bytes_received": 0}}
+        report.sample(10, frame, (0, 0, 0, 0, 2), {})
+        report.sample(11, frame, (0, 0, 20, 2000, 2), {})
+        report.sample(12, {**frame, "zone_epoch": "transition"}, (0, 0, 30, 3000, 2), {})
+        report.sample(13, {**frame, "zone_epoch": "transition"}, (0, 0, 35, 3500, 2), {})
+        result = report.result("host", VERSION)
+        self.assertEqual(result["overall"]["received_bytes"], 3500)
+        self.assertEqual(result["overall"]["peak_receive_bps"], 16_000)
+        timeline = result["sample_timeline"]
+        rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        self.assertEqual(timeline["omitted_intervals"], 1)
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[0]["map"])
+        self.assertIsNone(rows[0]["lobby_members"])
+        self.assertEqual(rows[1]["map"], OBSERVATORY)
+        self.assertEqual(rows[1]["quic_received_bytes"], 0)
+        self.assertIsNone(rows[1]["sdk_received_bytes"])
+        self.assertIsNone(rows[1]["adapter_peak_received_bytes"])
+
     def test_network_report_measures_steam_receive_queue_per_map(self):
         report = steam_network_report._Report()
         frame = {"state": "connected", "link_connected": True, "game": {"map": OBSERVATORY},
@@ -397,6 +452,14 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["overall"]["received_bytes"], len(payload) + len(visiting_payload) + 2 * _HEADER.size)
         self.assertEqual(report["overall"]["by_peer"]["1"]["received_bytes"], guest_report["overall"]["sent_bytes"])
         self.assertEqual(guest_report["overall"]["sent_messages"], 1)
+        for captured in (report, guest_report):
+            with self.subTest(role=captured["role"]):
+                timeline = captured["sample_timeline"]
+                self.assertEqual(timeline["omitted_intervals"], 0)
+                self.assertEqual(len(timeline["intervals"]), captured["overall"]["samples"])
+                for key in ("sent_bytes", "received_bytes"):
+                    column = timeline["columns"].index(f"steam_{key}")
+                    self.assertEqual(sum(row[column] for row in timeline["intervals"]), captured["overall"][key])
         self.assertEqual(report["overall"]["by_peer"], {
             "1": {"sent_messages": 0, "sent_bytes": 0, "received_messages": 1,
                   "received_bytes": len(payload) + _HEADER.size},
