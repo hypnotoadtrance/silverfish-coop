@@ -6,6 +6,13 @@
     constexpr std::size_t max_stock_drop_records = 64;
     constexpr std::size_t max_stock_drop_actors = 256;
 
+    struct StockDropEquipment
+    {
+        Unreal::FWeakObjectPtr held;
+        Guid guid;
+        int slot;
+    };
+
     struct StockDropSource
     {
         Unreal::FWeakObjectPtr screen, type;
@@ -13,6 +20,7 @@
         silverfish::loot_escrow::StockRow stock;
         Guid split_source{};
         int split_remaining{};
+        std::optional<StockDropEquipment> equipment;
     };
 
     struct StockDropAttempt
@@ -36,6 +44,7 @@
     {
         std::uint64_t sequence;
         std::string body;
+        std::optional<StockDropEquipment> equipment;
     };
 
     struct ResidentDropScope
@@ -143,8 +152,16 @@
         const auto rounds = ammo->GetPropertyValueInContainer(item.value);
         const auto* row = guid != Guid{} ? exact_canonical_drop_row(save, item, guid, rounds, type, slot) : nullptr;
         if (!row || !card_row->Identical(row, item.value)) return;
-        if (auto stock = silverfish::loot_escrow::export_stock_inventory_row(save, card_row, row))
-            resident_drop.source = {screen, type, guid, std::move(*stock)};
+        auto stock = silverfish::loot_escrow::export_stock_inventory_row(save, card_row, row);
+        if (!stock) return;
+        resident_drop.source = {screen, type, guid, std::move(*stock)};
+        auto* selected = field<Unreal::FIntProperty>(save, STR("PlayerEquipIndex"));
+        if (slot && *slot < 8 && selected && selected->GetPropertyValueInContainer(save) == *slot)
+        {
+            auto* held = object_field(pawn, STR("EquipedItem"));
+            if (live(held) && held->GetClassPrivate() == type)
+                resident_drop.source.equipment = StockDropEquipment{held, guid, *slot};
+        }
     }
 
     void resident_drop_split_cursor(Iteration& iteration, Unreal::UObject* manager, Unreal::UFunction* function)
@@ -292,7 +309,7 @@
         auto& attempt = resident_drop.attempt;
         if (!attempt || attempt->call != call || attempt->frame != &frame || attempt->screen.Get() != screen) return;
         const auto completed = *std::exchange(attempt, std::nullopt);
-        const auto source = std::exchange(resident_drop.source, {});
+        auto source = std::exchange(resident_drop.source, {});
         if (iteration.OriginalFunctionCallPrevented() || !resident_drop_current() || !frame.Locals()) return;
         const auto* success = stock_drop_output(frame, completed.success);
         const auto* index = stock_drop_output(frame, completed.index);
@@ -335,7 +352,11 @@
             body.append(std::to_string(source.split_remaining));
         }
         const auto inserted = resident_drop.actors.try_emplace(actor, StockDropActor{actor, std::move(row->actor_name)});
-        if (inserted.second) resident_drop.records.push_back({++resident_drop_sequence, std::move(body)});
+        if (inserted.second)
+        {
+            if (source.equipment && source.equipment->held.Get() == actor) source.equipment.reset();
+            resident_drop.records.push_back({++resident_drop_sequence, std::move(body), source.equipment});
+        }
     }
 
     void resident_drop_guard(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args)

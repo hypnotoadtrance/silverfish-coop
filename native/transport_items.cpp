@@ -5940,8 +5940,20 @@ silverfish::native_transport::observe_resident_inventory_drop(const session_obse
         return {};
     }
     if (drop.records.empty()) return {};
-    const auto& record = drop.records.front();
-    return ResidentInventoryDrop{record.sequence, record.body};
+    auto& record = drop.records.front();
+    const auto sequence = record.sequence;
+    if (const auto equipment = std::exchange(record.equipment, std::nullopt))
+    {
+        // Let the stock widget finish moving the row before touching its held actor.
+        const auto guid = format_guid(equipment->guid);
+        const auto failure = silverfish::native_guest_item::finish_stock_drop_removal(drop.pawn.Get(), save,
+            equipment->held.Get(), host, equipment->slot, {guid.data(), guid.size()});
+        if (!failure.empty())
+            RC::Output::send<RC::LogLevel::Warning>(STR("[SilverfishCoopNative] Held drop cleanup skipped: {}\n"),
+                RC::to_wstring(failure));
+        if (drop.records.empty() || drop.records.front().sequence != sequence || !resident_drop_current()) return {};
+    }
+    return ResidentInventoryDrop{sequence, drop.records.front().body};
 }
 
 bool silverfish::native_transport::resident_inventory_drop_pending()

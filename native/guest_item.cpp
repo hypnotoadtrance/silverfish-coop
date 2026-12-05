@@ -14,6 +14,7 @@
 #include "save_scope.hpp"
 #include "stock_board_contract.hpp"
 #include "stock_prop_motion.hpp"
+#include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -8716,13 +8717,11 @@ std::optional<int> silverfish::native_guest_item::quick_drop_ammo(Unreal::UObjec
     return equipment_ammo(context, slot, stored);
 }
 
-std::string_view silverfish::native_guest_item::finish_local_removal(Unreal::UObject* pawn, Unreal::UObject* save,
-                                                                    Unreal::UObject* prior_actor, int slot,
-                                                                    std::string_view identity, std::optional<int> rounds)
+static std::string_view finish_verified_local_removal(Unreal::UObject* pawn, Unreal::UObject* save,
+    Unreal::UObject* prior_actor, int slot, std::string_view identity, std::optional<int> rounds, bool stock_drop)
 {
-    if (!Unreal::IsInGameThreadRaw() || slot < 0 || slot > 9 ||
-        silverfish::native_interaction_input::current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) != pawn ||
-        !live(pawn) || !live(save) || object(pawn, STR("Save")) != save) return "unequip_guest_scope_changed";
+    if (slot < 0 || slot > 9 || !live(pawn) || !live(save) || object(pawn, STR("Save")) != save)
+        return "unequip_local_scope_changed";
     Context context;
     if (!parse_guid(identity, context.guid)) return "unequip_item_identity_unavailable";
     context.pawn = pawn;
@@ -8767,20 +8766,61 @@ std::string_view silverfish::native_guest_item::finish_local_removal(Unreal::UOb
     if (!prior_actor || object(pawn, STR("EquipedItem")) != prior_actor) return {};
     context.weapon = rounds ? Unreal::Cast<Unreal::UClass>(inventory.row_class(inventory.item)) : prior_actor->GetClassPrivate();
     auto* held_property = field<Unreal::FObjectProperty>(pawn, STR("EquipedItem"));
-    if (!held_property || !held_for_unequip(context, prior_actor)) return "unequip_held_actor_unqualified";
+    if (!held_property) return "unequip_held_reference_unavailable";
+    bool destroying = false;
+    if (stock_drop)
+    {
+        if (!authority(prior_actor)) return "stock_drop_held_actor_authority";
+        auto* actor_world = static_cast<Unreal::AActor*>(prior_actor)->GetWorld();
+        if (actor_world && actor_world != context.world) return "stock_drop_held_actor_other_world";
+        destroying = boolean(prior_actor, STR("bActorIsBeingDestroyed"), true);
+        if (!destroying)
+        {
+            // A first-person item can inherit its world through the pawn attachment.
+            silverfish::weather_reflection::Call attachment{prior_actor,
+                STR("/Script/Engine.Actor:GetAttachParentActor"), 1, sizeof(void*)};
+            if (!attachment.object(STR("ReturnValue"), 0, STR("/Script/Engine.Actor"), true))
+                return "stock_drop_attachment_schema_unavailable";
+            attachment.invoke(prior_actor);
+            if (attachment.output(0) != pawn) return "stock_drop_held_actor_detached";
+        }
+    }
+    else if (!held_for_unequip(context, prior_actor)) return "unequip_held_actor_unqualified";
     const auto next = inventory.selected->GetPropertyValueInContainer(save);
     EquipCall equip;
     auto* base = find<Unreal::UClass>(equipment_base_path);
     auto* fallback = next >= 0 && next < slots.Num() && next != slot
         ? Unreal::Cast<Unreal::UClass>(inventory.row_class(slots.GetRawPtr(next))) : nullptr;
     if (fallback && (!base || !fallback->IsChildOf(base) || !equip.valid(pawn))) return "unequip_fallback_unqualified";
-    const Unreal::FWeakObjectPtr old{prior_actor};
-    static_cast<Unreal::AActor*>(prior_actor)->K2_DestroyActor();
-    if (live(old.Get()) && boolean(old.Get(), STR("bActorIsBeingDestroyed"), false)) return "unequip_held_actor_still_live";
+    if (!destroying)
+    {
+        const Unreal::FWeakObjectPtr old{prior_actor};
+        static_cast<Unreal::AActor*>(prior_actor)->K2_DestroyActor();
+        if (live(old.Get()) && boolean(old.Get(), STR("bActorIsBeingDestroyed"), false))
+            return "unequip_held_actor_still_live";
+    }
     if (object(pawn, STR("EquipedItem")) == prior_actor)
         held_property->SetObjectPropertyValue(held_property->ContainerPtrToValuePtr<void>(pawn), nullptr);
     if (fallback && !live(object(pawn, STR("EquipedItem")))) equip.invoke(pawn, next);
     return object(pawn, STR("EquipedItem")) != prior_actor ? "" : "unequip_held_reference_still_active";
+}
+
+std::string_view silverfish::native_guest_item::finish_local_removal(Unreal::UObject* pawn, Unreal::UObject* save,
+    Unreal::UObject* prior_actor, int slot, std::string_view identity, std::optional<int> rounds)
+{
+    if (!Unreal::IsInGameThreadRaw() ||
+        silverfish::native_interaction_input::current_guest_pawn(reinterpret_cast<std::uintptr_t>(pawn)) != pawn)
+        return "unequip_guest_scope_changed";
+    return finish_verified_local_removal(pawn, save, prior_actor, slot, identity, rounds, false);
+}
+
+std::string_view silverfish::native_guest_item::finish_stock_drop_removal(Unreal::UObject* pawn, Unreal::UObject* save,
+    Unreal::UObject* prior_actor, bool host, int slot, std::string_view identity)
+{
+    if (!Unreal::IsInGameThreadRaw() || slot < 0 || slot >= quick_slots ||
+        !silverfish::native_interaction_input::is_resident_pawn(pawn, host))
+        return "stock_drop_local_scope_changed";
+    return finish_verified_local_removal(pawn, save, prior_actor, slot, identity, std::nullopt, true);
 }
 
 bool silverfish::native_guest_item::split_stock_stack(Unreal::UObject* context, Unreal::FStructProperty* row_type,

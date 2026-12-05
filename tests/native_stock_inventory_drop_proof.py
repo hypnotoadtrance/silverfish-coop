@@ -204,7 +204,7 @@ async def _receipt(worker, event, case, owner, guid):
     return proof
 
 
-async def _origin(shared, identity, fixture, worker, case, seed, before):
+async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None):
     held_actor = None
     if case.drawn:
         assert not await _action(fixture, 116, "select-sidearm", "stock_sidearm_started")
@@ -220,6 +220,8 @@ async def _origin(shared, identity, fixture, worker, case, seed, before):
     if case.drawn:
         assert not await _action(fixture, 118, f"released|{seed}", "stock-drop-sidearm-released")
     settled = await _settled_world(fixture, actor, birth)
+    if local_settled is not None:
+        local_settled.set()
     _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
     published = await _read(shared, identity, case, "published")
     projection = await _projected(worker, identity, case, published["drop_id"])
@@ -365,7 +367,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
 
 
 @contextmanager
-def _interrupt_guest_receipt(guest, identity, guid):
+def _interrupt_guest_receipt(guest, identity, guid, local_settled):
     transport = guest.transport
     original_request = transport.request
     peer = guest.invite["host"], guest.invite["port"]
@@ -393,6 +395,8 @@ def _interrupt_guest_receipt(guest, identity, guid):
         assert receipt["drop_id"] == operation
         original_link = transport._protocol
         interrupted = payload, reply, original_link
+        # Preserve the lost-reply check without interrupting the local physics readback.
+        await asyncio.wait_for(local_settled.wait(), timeout=8)
         with drop_guest_datagrams(transport, peer) as dropped:
             await wait_for(lambda: original_link.terminated and not transport.connected,
                            "the guest link to expire before the stock worker receives its drop receipt", timeout=24)
@@ -421,8 +425,9 @@ async def _guest_case(shared, fixture, guest, identity, case):
         seeded = await _inventory(fixture, case, seed=stage["guid"])
         assert seeded == stage["owner_before"], (seeded, stage)
         if case.interrupt_receipt:
-            with _interrupt_guest_receipt(guest, identity, stage["guid"]) as recovery:
-                await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded)
+            local_settled = asyncio.Event()
+            with _interrupt_guest_receipt(guest, identity, stage["guid"], local_settled) as recovery:
+                await _origin(shared, identity, fixture, guest, case, stage["guid"], seeded, local_settled=local_settled)
                 await wait_for(lambda: recovery.get("replayed"), "the original drop receipt after reconnect", timeout=8)
             _write(shared, identity, case, "recovery", verified=True, **recovery)
         else:

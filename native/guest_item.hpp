@@ -291,6 +291,8 @@ namespace silverfish::native_guest_item
     std::string_view finish_local_removal(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
                                          RC::Unreal::UObject* prior_actor, int slot, std::string_view identity,
                                          std::optional<int> rounds);
+    std::string_view finish_stock_drop_removal(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
+        RC::Unreal::UObject* prior_actor, bool host, int slot, std::string_view identity);
     bool split_stock_stack(RC::Unreal::UObject* context, RC::Unreal::FStructProperty* row_type, const void* input,
                            int amount, void* portion, void* remainder);
     void register_lua(RC::LuaMadeSimple::Lua& lua);
