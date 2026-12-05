@@ -26,6 +26,8 @@ An unofficial UE4SS mod that adds co-op via Steam invites or Direct IP to the Wi
    If you are upgrading from a Lua build to a Lua-free candidate, follow the extra activation steps before launch. [Lua-free upgrade instructions](bootstrap/README.md#foreground-steam-development-package)
 5. Launch from Steam and select **Multiplayer**. Use these same steps for future updates.
 
+The first time you open **Multiplayer** after launch, the mod checks GitHub in the background. **Update Available** appears when a newer release is confirmed. Open its release page to download the ZIP.
+
 **Host.** Choose **Host**, then **New Game** to use the stock character creator or **Load Game** to resume a co-op campaign. In **Network**, choose Steam Networking or Direct IP. Direct IP uses a UDP port that defaults to **7777**. Either mode can use **Require password**.
 
 **Join.** Choose **Join by Direct IP** and enter the host’s IP address, port, and password if enabled. Review the trust prompt on the first connection or after a host identity change. Choose a saved character for that campaign or create a new one. Character lists belong to each host campaign.

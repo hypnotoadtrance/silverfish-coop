@@ -305,7 +305,7 @@ extern "C" __declspec(dllexport) std::uint64_t SilverfishTitleFormLeaseV1()
 
 extern "C" __declspec(dllexport) int SilverfishTitleFormOfferV1(std::uint64_t expected, unsigned enabled)
 {
-    if (enabled > 7 || ((enabled & 4) && !(enabled & 2))) return 0;
+    if (enabled > 15 || ((enabled & 4) && !(enabled & 2))) return 0;
     std::lock_guard lock(mutex);
     if (!lease || lease != expected) return 0;
     if (actions && !enabled) withdraw_offer();

@@ -28,6 +28,7 @@ _MULTIPLAYER = (
     Choice("host", "Host Game"),
     Choice("join", "Join by Direct IP"),
     Choice("steam-public", "Public Steam Lobbies"),
+    Choice("release-update", "Update Available"),
 )
 _NOTICE_TEXT = {
     "recover-host": "Session ended unexpectedly. Load your campaign to resume from the last save.",
@@ -43,6 +44,7 @@ _NOTICE_TEXT = {
 }
 _NOTICE_PAGE = "multiplayer-recovery"
 _LOADING_PAGE = "multiplayer-loading"
+_UPDATE_PAGE = "release-update"
 _LOADING_NOTES = {
     ("multiplayer", "steam-public"): "Finding public Steam lobbies...",
     (_NOTICE_PAGE, "steam-public"): "Finding public Steam lobbies...",
@@ -252,7 +254,7 @@ class NativeTitleFormWire:
 class NativeTitleForms:
     """Render forms without taking the resident gameplay command attachment."""
 
-    def __init__(self, wire, read_title, saved, *, host=None, settings=None, steam=None, port=7777):
+    def __init__(self, wire, read_title, saved, *, host=None, settings=None, steam=None, port=7777, release_check=None):
         from .title_join_forms import JoinForms
 
         self._wire = wire
@@ -270,6 +272,8 @@ class NativeTitleForms:
         self._can_resume_host = False
         self._task = None
         self._creator = None
+        self._release_check = release_check
+        self._release_task = None
         self._join = JoinForms(settings, lambda: self._generation,
                                default_port=port, steam=steam) if settings is not None else None
 
@@ -303,6 +307,11 @@ class NativeTitleForms:
         bits = sum(_CHOICES[action] for action in actions)
         if self._steam is not None and "join" in actions:
             bits |= 4
+        if self._release_check is not None and self._release_task is None:
+            if snapshot.get(native_title_entry.MENU_KEY, {}).get("page") == "multiplayer":
+                self._release_task = asyncio.create_task(asyncio.to_thread(self._release_check))
+        if self._available_release() is not None:
+            bits |= 8
         return self._wire.offer(lease, bits)
 
     def contains_campaign(self, name):
@@ -338,11 +347,25 @@ class NativeTitleForms:
             await self._back()
 
     def _multiplayer_routes(self):
-        return (*self._actions, "steam-public") if self._steam is not None and "join" in self._actions else self._actions
+        routes = self._actions
+        if self._steam is not None and "join" in routes:
+            routes = (*routes, "steam-public")
+        if self._available_release() is not None:
+            routes = (*routes, "release-update")
+        return routes
 
     def _multiplayer_choices(self):
         routes = self._multiplayer_routes()
         return tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+
+    def _available_release(self):
+        task = self._release_task
+        if task is not None and task.done() and not task.cancelled():
+            return task.result()
+
+    def _update_page(self, release, *, note=""):
+        return Page(_UPDATE_PAGE, "Co-op Update", (Choice("open-release", "Open on GitHub"), Choice("back", "Back")),
+                    note=note or f"{release.version} is available.", focus="open-release")
 
     def _show_loading(self, serial, note):
         page = Page(_LOADING_PAGE, "Multiplayer", (Choice("cancel", "Cancel"),), note=note, focus="cancel")
@@ -441,6 +464,18 @@ class NativeTitleForms:
             if (entry == event.page == _NOTICE_PAGE and event.key == "resume-host" and not event.values
                     and self._can_resume_host):
                 result = Selection("host", recover_host=True)
+            elif route and event.key == "release-update":
+                result = self._update_page(self._available_release())
+            elif choice and entry == _UPDATE_PAGE:
+                result = None
+                if event.key == "open-release":
+                    release = self._available_release()
+                    try:
+                        release.open()
+                    except OSError:
+                        result = self._update_page(release, note="Could not open GitHub in your browser.")
+                    else:
+                        result = self._update_page(release)
             elif route:
                 if event.key == "host" and self._host is not None:
                     self._side = "host"

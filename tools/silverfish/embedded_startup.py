@@ -1,7 +1,7 @@
 """One typed launch request for a packaged embedded co-op game process."""
 
 import asyncio
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
@@ -714,19 +714,32 @@ async def _resident_unified(work: Path, seat: Path, mailbox: Path, saved: Path, 
                                    automatic_campaigns=True, host_options=host_options, cloud_backups=cloud, steam=steam)
         join, join_settings = _resident_direct_join_plan(work, guest, mailbox, saved, headless, available=options,
                                                       steam=steam, native_title=native_forms)
+        release_check = None
+        if native_forms and not headless:
+            with suppress(ImportError, OSError, ValueError):
+                metadata = runtime.read_json(runtime.stage_manifest(runtime.content_root(work)))
+                if metadata.get("native_foreground") is True:
+                    from functools import partial
+                    from .release_update import check
+
+                    manifest = runtime.read_json(runtime.REPO.parent / "runtime-manifest.json")
+                    revision = manifest.get("app_revision")
+                    if isinstance(revision, str) and runtime.release_version(metadata) == f"rc-{revision[:7]}":
+                        release_check = partial(check, revision)
         try:
             await _resident_title(mailbox, saved, seat, {"host": host, "join": join}, join_settings=join_settings,
                                   host_campaign=campaign, host_defaults=defaults, cloud_backups=cloud,
                                   profile_avatars=steam.profile_avatars if steam is not None else None,
                                   native_forms=native_forms,
-                                  steam_title=steam.title_join if native_forms and steam is not None else None)
+                                  steam_title=steam.title_join if native_forms and steam is not None else None,
+                                  release_check=release_check)
         finally:
             await join_settings.close()
 
 
 async def _resident_title(mailbox, saved, directory, plans, *, join_settings=None, host_campaign=None,
                           host_defaults=None, cloud_backups=None, profile_avatars=None, native_forms=False,
-                          steam_title=None):
+                          steam_title=None, release_check=None):
     from .title_host_campaigns import campaign_entries, manage_campaign
     from .title_session import TitleSession
 
@@ -753,7 +766,7 @@ async def _resident_title(mailbox, saved, directory, plans, *, join_settings=Non
         host = (HostForms(host_defaults, scan_campaigns, manage, steam_available=steam_title is not None,
                           profile_avatars=profile_avatars) if host_campaign_scan else None)
         forms = NativeTitleForms(wire, title.read_native_title, saved, host=host, settings=join_settings,
-                                 steam=steam_title)
+                                 steam=steam_title, release_check=release_check)
     await TitleSession(title.bridge, plans, resident=True, title_saved_directory=saved,
                        on_title_ready=lambda: None, join_settings=join_settings,
                        host_campaign_scan=host_campaign_scan, host_defaults=host_defaults,

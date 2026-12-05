@@ -85,8 +85,8 @@ def parse_menu(fields: list[str]) -> dict:
     allowed = {
         "modes": {"singleplayer", "multiplayer", "quit"},
         "singleplayer": {"modes"},
-        "multiplayer": {"host", "join", "steam-public", "modes"},
-        "handoff": {"host", "join", "steam-public", "modes"},
+        "multiplayer": {"host", "join", "steam-public", "release-update", "modes"},
+        "handoff": {"host", "join", "steam-public", "release-update", "modes"},
         "scripted": set(),
     }
     if (page not in allowed or len(set(actions)) != len(actions) or not set(actions) <= allowed[page]

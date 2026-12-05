@@ -43,9 +43,9 @@ namespace
     constexpr std::array back_button{surface::Choice{"modes", "Back"}};
     constexpr std::array multiplayer_buttons{
         surface::Choice{"host", "Host Game"}, surface::Choice{"join", "Join by Direct IP"},
-        surface::Choice{"steam-public", "Public Steam Lobbies"}
+        surface::Choice{"steam-public", "Public Steam Lobbies"}, surface::Choice{"release-update", "Update Available"}
     };
-    constexpr unsigned int can_host = 1, can_join = 2, public_steam = 4;
+    constexpr unsigned int can_host = 1, can_join = 2, public_steam = 4, release_update = 8;
     constexpr std::wstring_view add_menu_path =
         STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:AddMenu");
 
@@ -92,7 +92,7 @@ namespace
             break;
         case Page::multiplayer:
         {
-            std::array<surface::Choice, 4> choices;
+            std::array<surface::Choice, multiplayer_buttons.size() + 1> choices;
             std::size_t count{};
             for (std::size_t i = 0; i < multiplayer_buttons.size(); ++i)
                 if (offer & (1u << i)) choices[count++] = multiplayer_buttons[i];
@@ -165,7 +165,9 @@ namespace
                     return render(input, Page::multiplayer);
                 }
         }
-        if (page != Page::multiplayer || render(input, page)) return true;
+        if (page != Page::multiplayer) return true;
+        const auto focus = next == (previous | release_update) ? view.focused(input) : std::nullopt;
+        if (render(input, page, focus.value_or(""))) return true;
         offer = previous;
         return false;
     }
