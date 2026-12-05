@@ -387,6 +387,63 @@ namespace
         return true;
     }
 
+    bool copy_vertical_layout(U::UObject* target, U::UObject* source)
+    {
+        if (!exact(target, vertical_slot) || !exact(source, vertical_slot)) return false;
+        auto* horizontal = field<U::FByteProperty>(source, STR("HorizontalAlignment"));
+        auto* vertical = field<U::FByteProperty>(source, STR("VerticalAlignment"));
+        return horizontal && vertical &&
+            copy_style(target, source, STR("Padding"), STR("/Script/UMG.VerticalBoxSlot:SetPadding"),
+                       STR("InPadding"), STR("/Script/SlateCore.Margin")) &&
+            copy_style(target, source, STR("Size"), STR("/Script/UMG.VerticalBoxSlot:SetSize"),
+                       STR("InSize"), STR("/Script/UMG.SlateChildSize")) &&
+            scalar_set<U::FByteProperty>(target, STR("/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment"),
+                STR("InHorizontalAlignment"), horizontal->GetPropertyValueInContainer(source)) &&
+            scalar_set<U::FByteProperty>(target, STR("/Script/UMG.VerticalBoxSlot:SetVerticalAlignment"),
+                STR("InVerticalAlignment"), vertical->GetPropertyValueInContainer(source));
+    }
+
+    void place_pause_action(U::UObject* panel, U::UObject* anchor, U::UObject* button)
+    {
+        if (anchor->GetFName().ToString() != STR("Button_SaveAndQuit")) return;
+        auto* slots = field<U::FArrayProperty>(panel, STR("Slots"));
+        auto* element = slots ? U::CastField<U::FObjectProperty>(slots->GetInner()) : nullptr;
+        if (!element || element->GetPropertyClass().Get() != find<U::UClass>(STR("/Script/UMG.PanelSlot"))) return;
+        U::FScriptArrayHelper children{slots, slots->ContainerPtrToValuePtr<void>(panel)};
+        if (children.Num() < 9 || children.Num() > 11) return;
+        const auto at = [&](int distance) {
+            return element->GetObjectPropertyValue(children.GetRawPtr(children.Num() - distance));
+        };
+        auto* report_slot = at(3);
+        auto* version_slot = at(2);
+        auto* button_slot = at(1);
+        if (!exact(report_slot, vertical_slot) || !exact(version_slot, vertical_slot) ||
+            !exact(button_slot, vertical_slot) || object(button_slot, STR("Content")) != button) return;
+        auto* report = object(report_slot, STR("Content"));
+        auto* version = object(version_slot, STR("Content"));
+        if (!exact(report, button_class) || report->GetFName().ToString() != STR("Button_Continue_3") ||
+            !exact(version, text_class) || version->GetFName().ToString() != STR("TextBlock") ||
+            report->GetOuterPrivate() != anchor->GetOuterPrivate() || version->GetOuterPrivate() != anchor->GetOuterPrivate())
+            return;
+
+        // The hidden report button fills the space above the build number. Restore both
+        // authored slots after the new action so the footer stays at the bottom.
+        auto* anchor_slot = object(anchor, STR("Slot"));
+        const bool footer_layout = copy_vertical_layout(button_slot, report_slot) &&
+            copy_vertical_layout(button_slot, version_slot);
+        const bool action_layout = copy_vertical_layout(button_slot, anchor_slot);
+        if (!footer_layout || !action_layout) return;
+        constexpr auto remove = STR("/Script/UMG.Widget:RemoveFromParent");
+        if (!no_args(report, remove)) return;
+        if (!no_args(version, remove))
+        {
+            copy_vertical_layout(attach(panel, report), report_slot);
+            return;
+        }
+        copy_vertical_layout(attach(panel, report), report_slot);
+        copy_vertical_layout(attach(panel, version), version_slot);
+    }
+
     struct Seat
     {
         U::FWeakObjectPtr world, controller, viewport, menu, stock_root;
@@ -1249,7 +1306,9 @@ U::UObject* surface::append_stock_button(U::UObject* controller, U::UObject* anc
     const auto reference = button_style(anchor);
     std::string_view failure;
     const auto button = mount_button(controller, panel, reference ? &*reference : nullptr, {"", label}, {}, failure, 0., font_size);
-    return button ? button->widget.Get() : nullptr;
+    auto* widget = button ? button->widget.Get() : nullptr;
+    if (live(widget)) place_pause_action(panel, anchor, widget);
+    return widget;
 }
 
 bool surface::set_stock_button_label(U::UObject* widget, std::string_view label)

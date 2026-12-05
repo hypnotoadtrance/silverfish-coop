@@ -604,7 +604,7 @@ namespace
         auto* widget = steam_button.widget.Get();
         if (!widget)
         {
-            widget = surface::append_stock_button(scene.seat.controller.Get(), anchor, label);
+            widget = surface::append_stock_button(scene.seat.controller.Get(), anchor, label, 16.f);
             steam_button.widget = widget;
         }
         if (widget && !surface::update_stock_button(widget, label, state != SteamInvite::opening))
