@@ -171,6 +171,44 @@ class SteamworksTests(unittest.TestCase):
         dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
         dll.SteamAPI_ManualDispatch_FreeLastCallback.assert_called_once_with(api._pipe)
 
+    def test_retired_steam_call_without_a_completion_releases_the_handle(self):
+        dll = _Dll()
+        api = steamworks.Steamworks(dll)
+        self.addCleanup(api.close)
+        operation = api.join_lobby(17)
+
+        def retired(_, handle, failed):
+            self.assertEqual(handle, operation)
+            C.cast(failed, C.POINTER(C.c_bool)).contents.value = True
+            return False
+
+        dll.SteamAPI_ISteamUtils_IsAPICallCompleted.side_effect = retired
+        self.assertEqual(api.take_lobby_result(operation), (steamworks.LOBBY_ENTER, b"", operation))
+        self.assertIsNone(api.take_lobby_result(operation))
+        dll.SteamAPI_ISteamUtils_GetAPICallResult.assert_not_called()
+
+        dll.callbacks.append((703, struct.pack("<QiI", operation, steamworks.LOBBY_ENTER, 24)))
+        self.assertEqual(api.poll_callbacks(), [])
+        dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_not_called()
+
+    def test_unreadable_manual_dispatch_can_recover_the_exact_lobby_result(self):
+        dll = _Dll()
+        api = steamworks.Steamworks(dll)
+        self.addCleanup(api.close)
+        operation = api.create_lobby(access="public")
+        created = struct.pack("<i4xQ", 1, 109775240000000001)
+        dll.results[operation] = created
+        dll.completed.add(operation)
+        dll.SteamAPI_ManualDispatch_GetAPICallResult.side_effect = lambda *_: False
+        notice = (703, struct.pack("<QiI", operation, steamworks.LOBBY_CREATED, 16))
+
+        dll.callbacks.append(notice)
+        self.assertEqual(api.poll_callbacks(), [])
+        self.assertEqual(api.take_lobby_result(operation), (steamworks.LOBBY_CREATED, created, operation))
+        dll.callbacks.append(notice)
+        self.assertEqual(api.poll_callbacks(), [])
+        dll.SteamAPI_ManualDispatch_GetAPICallResult.assert_called_once()
+
     def test_create_result_recovery_uses_the_created_callback_layout(self):
         dll = _Dll()
         api = steamworks.Steamworks(dll)

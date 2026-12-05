@@ -454,6 +454,29 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(GUEST, platform.members)
             self.assertEqual(api.left, [])
 
+    async def test_retired_steam_join_allows_a_fresh_public_join(self):
+        platform = Platform()
+        host = await self.start(platform.client(HOST))
+        api = platform.client(GUEST)
+        guest = await self.start(api)
+        await host.host(9123, fingerprint=FINGERPRINT, access="public")
+        listing, = await guest.public_lobbies()
+
+        with patch.object(api, "join_lobby", return_value=81) as join:
+            attempt = asyncio.create_task(guest.join(listing.lobby, public_listing=listing))
+            await asyncio.sleep(0)
+            join.assert_called_once_with(listing.lobby)
+            api.completed_lobbies[81] = _CALLBACK_ENTER, b"", 81
+            with self.assertRaisesRegex(SteamTransportError, "Steam refused the lobby request"):
+                await asyncio.wait_for(attempt, 2)
+
+        self.assertFalse(guest.waiting_for_lobby_callback(listing.lobby))
+        self.assertIsNone(guest.lobby)
+        self.assertEqual(api.left, [])
+        route = await guest.join(listing.lobby, public_listing=listing)
+        self.assertEqual((route.lobby, route.fingerprint), (listing.lobby, FINGERPRINT))
+        self.assertIn(GUEST, platform.members)
+
     async def test_recovered_late_join_without_waiter_leaves_exact_lobby_and_allows_fresh_join(self):
         platform = Platform()
         host = await self.start(platform.client(HOST))

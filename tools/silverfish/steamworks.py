@@ -227,14 +227,19 @@ class Steamworks:
         if len(payload) != _CALL_RESULT.size:
             return None
         request, callback, size = _CALL_RESULT.unpack(payload)
-        expected = self._pending.pop(request, None)
+        expected = self._pending.get(request)
         if expected is None:
             return None
         if expected != callback or size != _CALL_RESULT_SIZE[expected]:
+            del self._pending[request]
             return expected, b"", request
         buffer = C.create_string_buffer(size)
         failed = C.c_bool()
         ok = self._get_call(self._pipe, request, buffer, size, callback, C.byref(failed))
+        if not ok and not failed.value:
+            # Maintenance can still recover this exact handle through ISteamUtils.
+            return None
+        del self._pending[request]
         return callback, buffer.raw if ok and not failed.value else b"", request
 
     def poll_callbacks(self) -> list[tuple[int, bytes, int]]:
@@ -274,18 +279,21 @@ class Steamworks:
         if callback not in _CALL_RESULT_SIZE:
             return None
         failed = C.c_bool()
-        if not self._is_call_completed(self._utils, handle, C.byref(failed)):
+        completed = self._is_call_completed(self._utils, handle, C.byref(failed))
+        if failed.value:
+            # An invalid or failed call may have no payload to fetch.
+            del self._pending[handle]
+            return callback, b"", handle
+        if not completed:
             return None
-        completed_with_failure = failed.value
         size = _CALL_RESULT_SIZE[callback]
         buffer = C.create_string_buffer(size)
         ok = self._get_completed_call(self._utils, handle, buffer, size, callback, C.byref(failed))
-        call_failed = completed_with_failure or failed.value
-        if not ok and not call_failed:
+        if not ok and not failed.value:
             return None
         # Manual dispatch uses this same entry, so a later notification is ignored.
         del self._pending[handle]
-        return callback, buffer.raw if ok and not call_failed else b"", handle
+        return callback, buffer.raw if ok and not failed.value else b"", handle
 
     def request_lobbies(self, key: str, value: str, *, limit: int) -> int:
         self._require_open()
