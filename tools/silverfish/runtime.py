@@ -4872,9 +4872,11 @@ class Bridge:
                 and len(fields) in (7, 10, 11)):
             verb, mode, pawn, board, quest = fields[2:7]
             receipt_mode = "apply" if mode == "recover" else mode
+            if native_board_contract.broker_station_discovery(fields[1], verb, mode, quest) and len(row) >= 7:
+                quest = row[6]
             if (phase != "hosting" or not native_board_contract.board_matches_map(board, area)
                     or fields[1] == native_board_contract.BROKER_COMMAND and
-                    (board != native_broker.STATION or verb != "turnin" or quest not in native_broker.QUESTS)
+                    (board != native_broker.STATION or verb != "turnin" or not native_board_contract.quest_id(quest))
                     or fields[1] == native_board_contract.BROKER_OFFER_COMMAND and
                     (verb != "start" or not native_broker.stock_offer(area, board, quest))
                     or fields[1] == native_board_contract.DIALOGUE_COMMAND and verb != "turnin"

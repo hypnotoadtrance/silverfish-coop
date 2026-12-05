@@ -599,12 +599,13 @@ namespace
     };
 
     std::optional<Recipe> recipe(const QuestFields& fields, const Map& active, const Map& flags, U::FName key, void* row,
-        const broker_input::Quest* broker = nullptr)
+        const broker_input::Quest* broker = nullptr, bool station = false)
     {
         const auto final = fields.final->GetPropertyValueInContainer(row);
         const auto cash = fields.cash->GetPropertyValueInContainer(row);
         const auto xp = fields.xp->GetPropertyValueInContainer(row);
-        if ((!broker && fields.kind->GetPropertyValueInContainer(row) != 2) || final < 1 || cash < 0 || xp < 0) return {};
+        if ((!broker && fields.kind->GetPropertyValueInContainer(row) != (station ? 1 : 2)) ||
+            final < 1 || cash < 0 || xp < 0) return {};
         auto objectives = item_classes(fields.objectives, row, 16, false);
         auto items = item_classes(fields.items, row, 8, true);
         if (!objectives || !items) return {};
@@ -613,10 +614,14 @@ namespace
         if (signal_value->Len() < 0 || signal_value->Len() > 96) return {};
         const std::wstring_view signal{**signal_value, static_cast<std::size_t>(signal_value->Len())};
         const bool empty = objectives->empty();
-        if (!broker && signal != STR("None") && !signal.empty() &&
-                (!empty || !items->empty() || !std::ranges::all_of(signal, [](wchar_t c) {
+        if (station && empty) return {};
+        if (!broker && signal != STR("None") && !signal.empty())
+        {
+            if ((station ? !signal.starts_with(STR("BrokerQuest_")) : (!empty || !items->empty())) ||
+                !std::ranges::all_of(signal, [](wchar_t c) {
                     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-                }))) return {};
+                })) return {};
+        }
         if (broker)
         {
             auto* objective = broker->objective ? find<U::UClass>(broker->objective) : nullptr;
@@ -1126,6 +1131,30 @@ namespace
         return {false, std::string(reason), {}};
     }
 
+    std::optional<std::vector<std::string>> station_turnins(const Context& room, const QuestFields& fields,
+        const Map& active, const Map& flags)
+    {
+        Inventory inventory;
+        if (!inventory.bind(room.receiving)) return {};
+        std::vector<std::string> eligible;
+        const bool read = active.visit([&](const void* entry, void* row) {
+            if (fields.step->GetPropertyValueInContainer(row) <= 0 ||
+                fields.redeem->GetPropertyValueInContainer(row) != room.board.turn_in) return true;
+            const auto key = static_cast<U::FNameProperty*>(active.key)->GetPropertyValue(entry);
+            auto id = quest_text(key);
+            if (!quest_id(std::string_view{id})) return true;
+            const auto qualified = recipe(fields, active, flags, key, row, nullptr, true);
+            if (!qualified || qualified->step <= 0) return true;
+            const auto owned = inventory.objectives(room.receiving, qualified->objectives);
+            if (owned && select_deposits(*owned, qualified->objectives) &&
+                (qualified->rewards.empty() || inventory.totals(room.receiving, qualified->rewards)) &&
+                effects(room, fields, flags, row)) eligible.push_back(std::move(id));
+            return true;
+        });
+        if (!read) return {};
+        return eligible;
+    }
+
     std::optional<std::string_view> payout(const Context& context, const QuestFields& fields, const Map& active,
         const Recipe& recipe, U::FName key, Outcome& proof, std::span<const Deposit> presence, bool scientist)
     {
@@ -1435,22 +1464,34 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
 {
     const bool start = verb == "start", applying = mode == "apply";
     const bool dialogue = source == Source::dialogue_turnin;
-    const bool specialized = source == Source::broker_dialogue || source == Source::broker_station;
-    const auto* broker = specialized ? broker_input::quest(quest) : nullptr;
-    if ((!start && verb != "turnin") || (!applying && mode != "inspect") || !quest_id(quest) ||
-        (dialogue && start) ||
-        (specialized && (!broker || start != (source == Source::broker_dialogue) ||
-            (broker->scientist && source != Source::broker_dialogue))) ||
+    const bool station = source == Source::broker_station;
+    const bool discover = station && mode == "inspect" && quest == "-";
+    const auto* broker = source == Source::broker_dialogue ? broker_input::quest(quest) : nullptr;
+    if ((!start && verb != "turnin") || (!applying && mode != "inspect") || (!discover && !quest_id(quest)) ||
+        ((dialogue || station) && start) || (source == Source::broker_dialogue && (!broker || !start)) ||
         !args_text(pawn) || !args_text(board) || (applying ? inspected.size() < 3 || inspected.size() > 4 : !inspected.empty()))
         return refusal("arguments");
     const auto room = context(host, pawn, board, source);
-    const auto key = quest_name(quest);
-    if (!room || !key) return refusal("interaction_unqualified");
-    const auto* scientist = source == Source::board && !start ? scientist_recipe(*room, quest) : nullptr;
+    if (!room) return refusal("interaction_unqualified");
     QuestFields fields;
     Map active, flags;
     if (!fields.bind(room->board) || !quest_map(active, room->save, STR("ActiveQuests"), max_journal, fields.schema) ||
         !flags.bind<U::FNameProperty, U::FIntProperty>(room->save, room->save, STR("Flags"), max_journal)) return refusal("interaction_unqualified");
+
+    std::string selected;
+    if (station)
+    {
+        const auto eligible = station_turnins(*room, fields, active, flags);
+        if (!eligible) return refusal("inventory_unqualified");
+        if (eligible->empty()) return refusal("missing_objective");
+        if (eligible->size() > 1) return refusal("ambiguous_station_turnin");
+        if (!discover && quest != eligible->front()) return refusal("objective_changed");
+        selected = eligible->front();
+        quest = selected;
+    }
+    const auto key = quest_name(quest);
+    if (!key) return refusal("interaction_unqualified");
+    const auto* scientist = source == Source::board && !start ? scientist_recipe(*room, quest) : nullptr;
 
     const auto result = [&](const Outcome& proof, std::string message) {
         auto rows = proof.wire(host.map, pawn, board, quest, verb, mode);
@@ -1546,10 +1587,9 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             callbacks = std::move(*bindings);
         }
         if (!quest_row || !proof.before || *proof.before <= 0 ||
-            (!dialogue && (broker ? fields.redeem->GetPropertyValueInContainer(quest_row) != room->board.turn_in
-                                  : !accepts(room->board, fields, *key, quest_row))))
+            (!dialogue && !station && !accepts(room->board, fields, *key, quest_row)))
             return refusal("wrong_turnin");
-        qualifying = recipe(fields, active, flags, *key, quest_row, scientist ? scientist : broker);
+        qualifying = recipe(fields, active, flags, *key, quest_row, scientist, station);
         if (!qualifying) return refusal("specialized_recipe");
         if (qualifying->step <= 0) return refusal("objective_not_complete");
         if ((!qualifying->objectives.empty() || !qualifying->rewards.empty()) && !inventory.bind(room->receiving))

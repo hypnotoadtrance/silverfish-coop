@@ -410,6 +410,10 @@ def scope(host, actor, selected_board):
     return area, pawn, board
 
 
+def broker_station_discovery(command, verb, mode, quest):
+    return (command, verb, mode, quest) == (BROKER_COMMAND, "turnin", "inspect", "-")
+
+
 async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
     request = command, verb, mode, pawn, board, quest, *arguments
     try:
@@ -432,6 +436,8 @@ async def _command(host, bridge, verb, mode, area, pawn, board, quest, *argument
             raise party.RuleError(str(error)) from error
         raise
     proof = snapshot.get(KEY, {})
+    if broker_station_discovery(command, verb, mode, quest) and quest_id(proof.get("quest")):
+        quest = proof["quest"]
     if (snapshot.get("state"), snapshot.get("map"), *(proof.get(key) for key in
             ("verb", "mode", "map", "pawn", "board", "quest"))) != ("hosting", area, verb, mode, area, pawn, board, quest):
         raise RuntimeError("The stock board receipt did not identify the current actor and board")
@@ -584,6 +590,9 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     try:
         before = inspected if inspected is not None else await _command(
             host, bridge, verb, "inspect", area, pawn, board, quest, command=command)
+        if inspected is not None and tuple(before.get(key) for key in ("map", "pawn", "board", "quest")) != (
+                area, pawn, board, quest):
+            raise party.RuleError("native_board_interactor_unavailable")
         require_current_interactor()
         if before["state"] == "already":
             present = _present(before)

@@ -84,6 +84,19 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
+    def test_broker_station_receipt_identifies_the_discovered_contract(self):
+        station = native_broker.STATION
+        quest = "Clct_ECart_02"
+        fields = (VISIT, board.BROKER_COMMAND, "turnin", "inspect", PAWN, station, "-")
+        header = (board.MENU_REPLY, "1", VISIT, "hosting", BLACK_MARKET, "accepted", "inspected")
+        row = (board.COMMAND, "turnin", "inspect", BLACK_MARKET, PAWN, station, quest,
+               "qualified", "1", "1", "-10", "17", "17", "3", "3", "0", "1", GUID, "1", "0", "-", "-", "-", "-")
+        reply = "\t".join(header) + "\n" + "\t".join(row) + "\n"
+        self.assertEqual(runtime.Bridge._local_board_menu_reply(reply, fields)[board.KEY]["quest"], quest)
+        for request in ((*fields[:-1], native_broker.QUEST_ID), (*fields[:3], "apply", *fields[4:])):
+            with self.assertRaises(LocalCommandReplyUnavailable):
+                runtime.Bridge._local_board_menu_reply(reply, request)
+
     def test_mosby_stock_offer_and_receipt_stay_bound_to_the_scientist(self):
         for quest in ("Clt_Tape_StoneMaze_01", "Clt_DrillHead", "Reverse_Drill"):
             offer = board.menu_target(VISIT, native_broker.MOSBY, quest)

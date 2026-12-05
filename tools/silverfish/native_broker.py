@@ -59,21 +59,16 @@ async def interact_resident(host, bridge, character, target):
         raise party.RuleError("stock_broker_station_unavailable")
     board.require_visit(host, visit)
     area, pawn, _ = board.scope(host, character, station)
-    eligible = []
-    for quest in QUESTS:
-        try:
-            proof = await board._command(host, bridge, "turnin", "inspect", area, pawn, station, quest,
-                                         command=board.BROKER_COMMAND)
-        except party.RuleError as error:
-            if str(error) not in ("stock_board_contract_wrong_turnin", "stock_board_contract_missing_objective"):
-                raise
-        else:
-            if proof["state"] == "qualified":
-                eligible.append((quest, proof))
-    if len(eligible) != 1:
-        raise party.RuleError("stock_broker_objective_required" if not eligible else "stock_broker_choose_exact_quest")
-    quest, proof = eligible[0]
-    return await board.perform(host, bridge, character, "turnin", quest, board=station, visit=visit,
+    try:
+        proof = await board._command(host, bridge, "turnin", "inspect", area, pawn, station, "-",
+                                     command=board.BROKER_COMMAND)
+    except party.RuleError as error:
+        if str(error) == "stock_board_contract_missing_objective":
+            raise party.RuleError("stock_broker_objective_required") from error
+        if str(error) == "stock_board_contract_ambiguous_station_turnin":
+            raise party.RuleError("stock_broker_choose_exact_quest") from error
+        raise
+    return await board.perform(host, bridge, character, "turnin", proof["quest"], board=station, visit=visit,
                                command=board.BROKER_COMMAND, inspected=proof)
 
 

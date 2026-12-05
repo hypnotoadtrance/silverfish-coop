@@ -551,8 +551,8 @@ namespace
         switch (action)
         {
             case NativeCommand::resident_board_catalog: return count >= 4 && count <= 6;
-            case NativeCommand::resident_board_contract: return count == 7 || count == 10 || count == 11;
-            case NativeCommand::resident_broker_station:
+            case NativeCommand::resident_board_contract:
+            case NativeCommand::resident_broker_station: return count == 7 || count == 10 || count == 11;
             case NativeCommand::resident_broker_offer: return count == 7 || count == 10;
             case NativeCommand::resident_board_view: return count == 7;
             case NativeCommand::resident_quest_capture: return count == 3;
