@@ -8,7 +8,7 @@ Use the same release candidate on every PC. Campaigns from before `rc-ad3c9da` r
 2. Compare the stock menu and interaction presentation with the same users on Steam, including public joining, save management, trade, travel, revive, and party wipe.
 3. Capture networking and frame timing under active Steam gameplay. The five-player local Depot test kept the 20 Hz heartbeat and peaked at 540 kbps sent from the host. One host and two guest frame intervals crossed 50 ms while all five copies rendered on the same PC. [Measured results](NATIVE-INTEGRATION.md#private-package-without-lua)
 
-Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. [Steam timing capture](PLAYING-COOP.md#network-timing)
+Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. For a door or container, report when the animation, sound, or loot first appeared and when the new state became usable. In the 92 ms Direct IP delay test, the local previews arrived within 100 ms and confirmed state could take longer. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
 ## Open defects and targeted follow-ups
 
