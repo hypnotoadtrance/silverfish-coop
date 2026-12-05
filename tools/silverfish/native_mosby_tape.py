@@ -8,8 +8,8 @@ from . import native_host_save, native_rewards, native_wire_quest, party
 from .native_dialogue import MOSBY_QUEST
 from .native_gold import valid_guid
 from .native_tape_profiles import (
-    APPROACHES, BLANK_CLASS, BY_MAP, BY_PREFIX, CONVERSIONS, DRILL, INSTRUCTIONS, PREFLIGHTS, STONE, STONE_MAZE,
-    drill_download_unlocked, instructions_download_unlocked,
+    APPROACHES, BLANK_CLASS, BY_MAP, BY_PREFIX, CONVERSIONS, DRILL, DRILL_QUEST, INSTRUCTIONS, PREFLIGHTS,
+    STONE, STONE_MAZE, drill_download_unlocked, instructions_download_unlocked,
 )
 from .travel import SCIENTIST_SHOP
 
@@ -259,6 +259,12 @@ async def convert(host, bridge, character, blank_guid, operation, *, profile=STO
             receipt.update(map=profile.map, station=profile.station, class_path=profile.product)
         if profile == DRILL:
             receipt["mosby_drill_test"] = after["mosby_drill_test"]
+            if resident:
+                # The stock exchange verifies the completed quest even when the board receipt has no unlock metadata.
+                quests = candidate.setdefault("native_quests", {})
+                completion = quests.setdefault(DRILL_QUEST, {})
+                completion.update(quest_id=DRILL_QUEST, step=after["quest_step"], mosby_drill_test=1,
+                                  test_results={"station": DRILL.station, "class_path": DRILL.product})
         if profile == INSTRUCTIONS:
             receipt["console_status"] = after["console_status"]
         candidate.setdefault(profile.ledger, {})[blank_guid] = receipt

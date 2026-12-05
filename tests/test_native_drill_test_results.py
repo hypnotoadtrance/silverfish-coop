@@ -126,6 +126,22 @@ class DrillTestResultsTests(unittest.IsolatedAsyncioTestCase):
                     retain.assert_awaited_once_with(host, bridge, actor, pawn)
                     self.assertIsNone(host.pending_host_save)
 
+    async def test_resident_download_keeps_board_completion_valid_at_next_checkpoint(self):
+        host = listening()
+        host.resident_native_host = True
+        record = {"quest_id": DRILL_QUEST, "step": -10, "actor": GUEST, "cash": 10000}
+        host.party["native_quests"][DRILL_QUEST] = record
+        before = tape.parse_exchange(frame(GUEST_PAWN, flag="3"))
+        after = tape.parse_exchange(frame(GUEST_PAWN, "convert", "exchanged", product(GUEST), flag="3"))
+        with (patch.object(tape, "_command", AsyncMock(side_effect=(before, after))),
+              patch.object(tape.native_wire_quest, "_retain_reward_guest", AsyncMock(return_value=True))):
+            exchanged = await tape.convert(host, object(), GUEST, BLANK, OPERATION, profile=DRILL)
+        self.assertEqual(exchanged["mosby_drill_test"], 3)
+        self.assertEqual(host.party["native_quests"][DRILL_QUEST], record | completion())
+        self.assertEqual(native_host_save._escrow_frames(
+            {"world": {"party": host.party}, "characters": {GUEST: {}}}), [])
+        host.checkpoint_native.assert_not_awaited()
+
     async def test_changed_stock_flag_fences_unverified_exchange(self):
         host = listening()
         before = snapshot(host, frame(GUEST_PAWN))
