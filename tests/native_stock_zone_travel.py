@@ -83,6 +83,7 @@ STOCK_PLACED_PICKUP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PLACED_PICKUP_PROOF"
 STOCK_MUSHROOM_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MUSHROOM_PROOF"
 STOCK_LOCKPICK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LOCKPICK_PROOF"
 STOCK_STASH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STASH_PROOF"
+STOCK_STREAMED_STASH_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_STREAMED_STASH_PROOF"
 STOCK_JAMMER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_JAMMER_PROOF"
 STOCK_AUTHORED_CONTAINERS_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_AUTHORED_CONTAINERS_PROOF"
 STOCK_GUEST_CLOCK_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_CLOCK_PROOF"
@@ -1307,10 +1308,30 @@ async def prove_host_backpack_merge(shared, fixture, engine, host, identity, cha
         "inventory_sha256": local["hash"], "checkpoint_unchanged": True, "replay_unchanged": True})
 
 
+async def prepare_streamed_stash(fixture):
+    deadline = time.monotonic() + 14
+    while time.monotonic() < deadline:
+        current = await fixture.action(173, "stream")
+        if current == b"stock-stash-stream-waiting":
+            await asyncio.sleep(.1)
+            continue
+        fields = current.decode("ascii").split("\t", 2)
+        assert len(fields) == 3, current
+        status, world_match, path = fields
+        assert status == "stock-stash-stream-ready" and world_match in {"0", "1"}, current
+        assert "Coop-Observatory-Stash-Room.Observitory_P:PersistentLevel.Stash_Large_BP_C_2" in path, path
+        return {"path": path, "same_world_pointer": world_match == "1"}
+    raise TimeoutError("the stock stash in the streamed Observatory room")
+
+
 async def prove_guest_stash(shared, fixture, client, identity):
     match = lambda row: quick_slot_match(identity, row)
     staged = await message(shared / "b-stock-stash-staged.json", match, timeout=16)
     guid = staged["guid"]
+    streamed = None
+    if os.environ.get(STOCK_STREAMED_STASH_FLAG) == "1":
+        streamed = await prepare_streamed_stash(fixture)
+        runtime.write_json(shared / "a-streamed-stash-ready.json", {**identity, **streamed})
     initial = fingerprint(client.bridge.process.profile)
     assert await fixture.action(22, guid) == b"stock_reload_reserve_seeded"
     assert (await fixture.action(173, guid)).split(b"\t")[:3] == [b"stock-stash-state", b"1", b"0"]
@@ -1343,7 +1364,7 @@ async def prove_guest_stash(shared, fixture, client, identity):
                                "the guest split-to-stash receipt", timeout=8)
         runtime.write_json(shared / "a-stock-stash-moved.json", {**identity, "guid": guid, "portion": portion,
             "backpack_sha256": sha256(local.encode()).hexdigest(), "sequence": event["sequence"],
-            "operation": event["operation_id"]})
+            "operation": event["operation_id"], "streamed": streamed})
         acknowledged = await message(shared / "b-stock-stash-applied.json", match, timeout=9)
         from . import native_inventory_layout
 
@@ -1364,6 +1385,10 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     scope = (host.control.generation, host.zone_epoch, OBSERVATORY, character, pawn)
     saved = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
+    streamed = None
+    if os.environ.get(STOCK_STREAMED_STASH_FLAG) == "1":
+        streamed = await prepare_streamed_stash(fixture)
+        runtime.write_json(shared / "b-streamed-stash-ready.json", {**identity, **streamed})
     own = await fixture.action(173, guid)
     assert own.split(b"\t")[:3] == [b"stock-stash-state", b"0", b"0"], own
     assert await fixture.action(22, quick_slot_arguments(host, character, pawn, guid)) == b"stock_reload_reserve_seeded"
@@ -1432,6 +1457,7 @@ async def prove_host_stash(shared, fixture, engine, host, identity, character, p
     assert not host.stopping and not host.native_checkpoint_unsafe
     runtime.write_json(shared / "b-stock-stash-proof.json", {**identity, "guid": portion, "verified": True,
         "source": guid, "quantity": [3, 6], "delta_bytes": len(delta), "receipt_recovered": True,
+        "host_streamed": streamed, "guest_streamed": moved["streamed"],
         "host_storage_unchanged": True, "checkpoint_unchanged": True})
 
 

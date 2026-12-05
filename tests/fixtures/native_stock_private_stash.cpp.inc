@@ -69,14 +69,41 @@ namespace
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         auto* pawn = static_cast<U::AActor*>(seat.pawn.Get());
         auto* save = object_field(pawn, STR("Save"));
+        static U::FWeakObjectPtr stash_world, stash_stream;
+        if (stash_world.Get() != world)
+        {
+            stash_world = world;
+            stash_stream.Reset();
+        }
         auto* stash = find<U::AActor>(stock_stash_actor);
+        const bool stream_check = request.action == 173 && request.pawn == "stream";
+        if (stream_check && enabled(L"SILVERFISH_COOP_NATIVE_STOCK_STREAMED_STASH_PROOF") &&
+            stock_stash_fixture_enabled() && session::world_package(world) == stock_merchant_map)
+        {
+            if (!stash_stream.Get())
+                stash_stream = load_proof_level(world, STR("/Game/Classes/Maps/Maps_OverWorld/Observitory_P"),
+                    STR("Coop-Observatory-Stash-Room"), {30000., 30000., 4000.});
+            if (!stash_stream.Get()) return "stock-stash-stream-load-unavailable";
+        }
+        if (auto* stream = stash_stream.Get(); stream && (stream_check || request.action != 173))
+        {
+            const auto state = read_dock_door_stream(stream);
+            if (!state || !state->visible || !live(state->level)) return "stock-stash-stream-waiting";
+            const auto path = state->level->GetPathName() + STR(".Stash_Large_BP_C_2");
+            stash = find<U::AActor>(path.c_str());
+            if (!exact(stash, stock_stash_kind) || stash->GetLevel() != state->level ||
+                !silverfish::native_zone::visible_actor_level(stash, world)) return "stock-stash-stream-actor-unavailable";
+            if (stream_check)
+                return std::format("stock-stash-stream-ready\t{}\t{}", int(stash->GetWorld() == world), RC::to_utf8_string(path));
+        }
         auto* box = object_field(stash, STR("Box"));
         auto* site = field<U::FStructProperty>(stash, STR("Stash_ID"));
         const bool host = role == Role::host;
         if (!stock_stash_fixture_enabled() || session::world_package(world) != stock_merchant_map ||
             !stock_actor(pawn, world, host ? 3 : 2) || !exact(save, stock_merchant_save) ||
             object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
-            !exact(stash, stock_stash_kind) || stash->GetWorld() != world || !exact(box, stock_box_type) ||
+            !exact(stash, stock_stash_kind) || !silverfish::native_zone::visible_actor_level(stash, world) ||
+            !exact(box, stock_box_type) ||
             box->GetOuterPrivate() != stash || !site || site->GetSize() != sizeof(stock_stash_id) ||
             std::memcmp(site->ContainerPtrToValuePtr<void>(stash), stock_stash_id.data(), sizeof(stock_stash_id)))
             return "stock_stash_fixture_scope_unavailable";

@@ -20,7 +20,7 @@
     {
         auto* type = find<Unreal::UClass>(resident_stash::stash_class);
         if (!live(stash) || !type || !stash->IsA(type) ||
-            static_cast<Unreal::AActor*>(stash)->GetWorld() != context.world ||
+            !silverfish::native_zone::visible_actor_level(static_cast<Unreal::AActor*>(stash), context.world) ||
             !boolean(stash, STR("bActorIsBeingDestroyed"), false) ||
             object(stash, STR("GameInstanceFP")) != context.instance) return {};
         auto* id = field<Unreal::FStructProperty>(stash, STR("Stash_ID"));
