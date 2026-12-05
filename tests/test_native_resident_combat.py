@@ -1,10 +1,14 @@
 from pathlib import Path
 import time
 import unittest
+from uuid import UUID
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_guest_inventory, native_resident_combat as combat, runtime
+from tools.silverfish import (
+    native_guest_inventory, native_inventory_layout as layout, native_resident_combat as combat, runtime,
+)
+from tools.silverfish.local_bridge import LocalCommandDeferred
 
 
 AREA = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
@@ -223,6 +227,35 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(combat.parse_reply(ack_reply, ack), {"status": "accepted"})
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(ack_reply.replace("\t19\t", "\t18\t"), ack)
+
+    async def test_projectile_prop_retries_a_busy_local_bridge_without_another_host_request(self):
+        save = OWNER.replace("-", "")
+        record = combat.ProjectilePropInput((SESSION, EPOCH, save, AREA, PAWN), 2, PROP_CONTACT)
+        namespace = UUID(int=1)
+        operation = record.operation(namespace)
+        proof = {"session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER, "sequence": 2,
+                 "operation_id": operation, "contact": PROP_CONTACT, "status": "applied", "effect": "prop:19"}
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": save},
+            stock_interaction_scope=Mock(return_value=(SESSION, EPOCH, AREA, PAWN)),
+            invite={"character_id": OWNER}, control=SimpleNamespace(event=Mock()),
+            gameplay_action=AsyncMock(return_value={record.result_key: proof}),
+            bridge=SimpleNamespace(input_namespace=namespace, command=AsyncMock(side_effect=[
+                LocalCommandDeferred("local bridge busy"), {"status": "accepted"},
+            ])),
+        )
+        worker = layout.GuestPersonalActions()
+
+        self.assertTrue(await worker._send(client, record))
+        client.stock_interaction_scope.return_value = SESSION, "4" * 32, AREA, PAWN
+        self.assertTrue(await worker._send(client, record))
+        client.bridge.command.assert_awaited_once()
+        client.stock_interaction_scope.return_value = SESSION, EPOCH, AREA, PAWN
+        self.assertFalse(await worker._send(client, record))
+        client.gameplay_action.assert_awaited_once_with(combat.CONTACT, operation, record.target)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        first, second = client.bridge.command.await_args_list
+        self.assertEqual(first, second)
 
     async def test_projectile_detonation_uses_existing_shot_sequence_and_exact_replay(self):
         record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),

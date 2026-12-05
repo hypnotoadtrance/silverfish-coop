@@ -331,6 +331,7 @@ class GuestPersonalActions:
         self.scope = None
         self.pending = deque()
         self.task = None
+        self.pending_projection = None
         self.last_sequences = {}
         self.next_retry = 0.0
         self.health_after = 0
@@ -351,6 +352,7 @@ class GuestPersonalActions:
                 await self.task
             self.task = None
         self.pending.clear()
+        self.pending_projection = None
         self.scope = None
         self.last_sequences.clear()
         self.next_retry = 0.0
@@ -414,6 +416,8 @@ class GuestPersonalActions:
         if self.current_scope(client) != record.scope:
             return True
         operation = record.operation(client.bridge.input_namespace)
+        if self.pending_projection is not None and self.pending_projection[0] is record:
+            return await self._finish(client, record, operation, self.pending_projection[1])
         try:
             reply = await client.gameplay_action(record.action, operation, record.target)
         except OSError:
@@ -435,10 +439,19 @@ class GuestPersonalActions:
             client.control.event(f"{record.event}_receipt_invalid", sequence=record.sequence,
                                  operation_id=operation)
             return True
+        return await self._finish(client, record, operation, proof)
+
+    async def _finish(self, client, record: PersonalInput, operation: str, proof: dict) -> bool:
         if project := getattr(record, "project", None):
             try:
                 await project(client, proof)
             except (OSError, RuntimeError, ValueError):
+                # The host already confirmed this operation. Retry the local
+                # projection in the same visit without another network request.
+                self.pending_projection = record, proof
+                return True
+            self.pending_projection = None
+            if self.current_scope(client) != record.scope:
                 return True
         if record.affects_health:
             self.health_after = max(self.health_after, proof["health_after"])
