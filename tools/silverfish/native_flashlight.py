@@ -165,7 +165,7 @@ def receive_guest(host, character, pawn, sample):
     host.guest_flashlights[character] = scope, sample, time.monotonic()
 
 
-def peer_frame(host, exclude=None):
+def peer_frame(host, exclude=None, *, recipients=None):
     game, epoch, now = host.last_game, host.zone_epoch, time.monotonic()
     if (game.get("state") != "hosting" or not isinstance(game.get("map"), str) or not _identifier(epoch)
             or host.transitioning or host.party.get("wipe") or now - host.last_seen > _LEASE):
@@ -174,7 +174,7 @@ def peer_frame(host, exclude=None):
     if not host.guest_flashlights:
         return
     players = host.party.get("players", {})
-    members = host.native_recipients()
+    members = host.native_recipients() if recipients is None else recipients
     ids = {row["pawn"]: (int(player), row["profile"]) for player, row in game.get(GUEST_AUTHORITY, {}).items()}
     rows = {None: [], HEAVY: [], OFFHAND: []}
     for character, (scope, state, seen) in tuple(host.guest_flashlights.items()):

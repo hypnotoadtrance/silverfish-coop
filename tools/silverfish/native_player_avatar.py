@@ -199,13 +199,15 @@ def guest_visor(host, character, member, helmet):
         host.guest_avatar_visors[pawn] = host.zone_epoch, helmet, time.monotonic() + 1.5
 
 
-def frame(host):
+def frame(host, *, recipients=None):
     game = host.last_game
     area, epoch = game.get("map"), host.zone_epoch
     if (game.get("state") != "hosting" or not area or KEY not in game
             or not isinstance(epoch, str) or not REQUEST_ID.fullmatch(epoch)):
         return None
-    allowed = {owner["pawn"]: character for character, owner in host.native_recipients().items() if owner["connected"]}
+    if recipients is None:
+        recipients = host.native_recipients()
+    allowed = {owner["pawn"]: character for character, owner in recipients.items() if owner["connected"]}
     lead = game.get("pawns", {}).get("local", {}).get("name")
     now = time.monotonic()
     host.guest_avatar_aims = {pawn: value for pawn, value in host.guest_avatar_aims.items()

@@ -1251,7 +1251,11 @@ class Host:
                 readback[character] = health
         self.native_health_readback = self.zone_epoch, self.last_game.get("map"), readback
 
-    def public_gameplay(self, *, viewer: str | None = None) -> dict:
+    def _public_roster(self):
+        return None, self.native_recipients()
+
+    def public_gameplay(self, *, viewer: str | None = None, roster=None) -> dict:
+        names, recipients = self._public_roster() if roster is None else roster
         view = party.public_state(self.party, self.roles(), test_fixtures=self.fixtures)
         if (self.native_health_readback and not self.transitioning and self.last_game.get("state") == "hosting"
                 and self.native_health_readback[:2] == (self.zone_epoch, self.last_game.get("map"))):
@@ -1262,7 +1266,7 @@ class Host:
         view["host_world"] = self.native_world_state()
         if cue_frame := self.pickup_audio.frame(self.last_game, self.zone_epoch):
             view[native_pickup_audio.KEY] = cue_frame
-        if (outfits := native_player_avatar.frame(self)) is not None:
+        if (outfits := native_player_avatar.frame(self, recipients=recipients)) is not None:
             view[native_player_avatar.KEY] = outfits
         if type(self.last_game.get(native_stash.SETTING)) is bool:
             view[native_stash.SETTING] = self.last_game[native_stash.SETTING]
@@ -1378,6 +1382,8 @@ class Host:
             view["native_inventory_projected"] = self.native_pickup.projected()
         if view["wipe"] and self.party["wipe"].get("native") and not self.party["wipe"].get("native_committed"):
             view["wipe"].update(native_inventory_ready=True, deadline=None, remaining_seconds=None)
+        if names is not None:
+            view["native_pawns"] = names
         return view
 
     def act(self, actor: str, operation_id: str, action: str, target: str | None,
@@ -2913,7 +2919,8 @@ class Host:
             return reply
         roles = self.roles()
         character = roles.get(role, "")
-        gameplay = self.public_gameplay(viewer=character)
+        roster = self._public_roster()
+        gameplay = self.public_gameplay(viewer=character, roster=roster)
         if self.resident_native_host and (recovery := self.resident_party.frame(self)) is not None:
             gameplay[native_resident_party.FRAME] = recovery
         if self.resident_native_host and (placed := self.resident_placed_pickups.frame(self)) is not None:
@@ -2953,7 +2960,7 @@ class Host:
         if self.resident_native_host and current_world and self.last_game.get("state") == "hosting":
             if (walls := self.last_game.get(native_exit_walls.KEY)) is not None:
                 gameplay[native_exit_walls.KEY] = {"map": self.last_game["map"], "epoch": self.zone_epoch, "shapes": walls}
-        recipients = self.native_recipients() if self.native_guest else {}
+        recipients = roster[1] if self.native_guest else {}
         member = recipients.get(character)
         if (character and current_world and self.last_game.get("state") == "hosting"
                 and (cues := self.last_game.get(native_anomaly_effects.KEY))):
@@ -2981,7 +2988,7 @@ class Host:
             if revision := self.guest_pickup_revisions.get(character):
                 gameplay[native_inventory_grant.PICKUP_REVISION] = revision
             gameplay[native_flashlight.GUEST_SUPPORT] = True
-            if beams := native_flashlight.peer_frame(self, exclude=character):
+            if beams := native_flashlight.peer_frame(self, exclude=character, recipients=recipients):
                 gameplay[native_flashlight.GUEST_BEAMS] = beams
             if health := native_guest_ui.health_frame(
                 self.last_game, self.zone_epoch, character, member, gameplay["players"].get(role, {})

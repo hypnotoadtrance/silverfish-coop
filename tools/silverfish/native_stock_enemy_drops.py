@@ -217,17 +217,27 @@ def published(data, game, *, pinned=()):
     from .native_guest_drop_record import valid_position
     from .native_world_loot import stock_enemy_identity
 
+    ledger = data.get(STATE)
+    if not ledger:
+        return {}
     points = [row["location"] for row in game.get("pawns", {}).values() if valid_position(row.get("location"))]
     area = game.get("map")
     visible = {}
-    for guid, row in data.get(STATE, {}).items():
-        if (row["map"] == area and row["claimed_by"] is None
-                and (any(math.dist(point, row["transform"]["position"]) <= 2000 for point in points)
-                     or (pinned and stock_enemy_identity(guid, row.get("visual_id")) in pinned))):
-            visible[guid] = {"map": area, "class_path": row["class_path"], "transform": row["transform"],
-                             "ammo": row["ammo"], "settled": row.get("settled", False)}
-            if identity := row.get("visual_id"):
-                visible[guid]["visual_id"] = identity
+    for guid, row in ledger.items():
+        if row["map"] != area or row["claimed_by"] is not None:
+            continue
+        transform = row["transform"]
+        identity = row.get("visual_id")
+        for point in points:
+            if math.dist(point, transform["position"]) <= 2000:
+                break
+        else:
+            if not pinned or stock_enemy_identity(guid, identity) not in pinned:
+                continue
+        visible[guid] = {"map": area, "class_path": row["class_path"], "transform": transform,
+                         "ammo": row["ammo"], "settled": row.get("settled", False)}
+        if identity:
+            visible[guid]["visual_id"] = identity
     return visible
 
 
