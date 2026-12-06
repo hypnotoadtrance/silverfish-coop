@@ -260,25 +260,26 @@ class JoinForms:
                           (*choices, Choice("refresh", "Refresh"), _BACK), note=note,
                           focus=focus or (choices[0].key if choices else "refresh"))
 
-    def _return_to_listing(self, note="", *, previous_lobby=None):
-        self._index = 0
+    def _return_to_listing(self, note="", *, previous_lobby=None, page=0, focus=""):
+        self._index = min(page, max(0, (len(self._lobbies) - 1) // _PAGE_SIZE))
         for index, row in enumerate(self._lobbies):
             if row.lobby == previous_lobby:
                 self._index = index // _PAGE_SIZE
-                return self._lobby_page(note, focus=f"lobby-{row.lobby}")
-        return self._lobby_page(note)
+                return self._lobby_page(note, focus=focus or f"lobby-{row.lobby}")
+        return self._lobby_page(note, focus=focus)
 
-    async def _search(self, note="", *, previous_lobby=None):
-        self._lobbies = ()
+    async def _search(self, note="", *, previous_lobby=None, page=0):
         self._lobbies_expires = 0.0
-        self._index = 0
         try:
             self._lobbies = await self._steam.public_lobbies()
         except (OSError, RuntimeError, ValueError):
-            return self._lobby_page(note or "Could not load public lobbies.")
+            message = "Could not refresh public lobbies. Showing previous results." if self._lobbies else (
+                "Could not load public lobbies."
+            )
+            return self._return_to_listing(message, previous_lobby=previous_lobby, page=page, focus="refresh")
         self._lobbies_expires = time.monotonic() + _LOBBY_LIFETIME
         return self._return_to_listing(note or ("" if self._lobbies else "No public lobbies found."),
-                                       previous_lobby=previous_lobby)
+                                       previous_lobby=previous_lobby, page=page)
 
     def _incompatible_lobby(self, host_version: str | None) -> str:
         version = self._steam.version
@@ -290,7 +291,9 @@ class JoinForms:
     async def _open_lobby(self, key):
         row = next(row for row in self._lobbies if key == f"lobby-{row.lobby}")
         if time.monotonic() >= self._lobbies_expires:
-            refreshed = await self._search(previous_lobby=row.lobby)
+            refreshed = await self._search(previous_lobby=row.lobby, page=self._index)
+            if not self._lobbies_expires:
+                return refreshed
             current = next((lobby for lobby in self._lobbies if lobby.lobby == row.lobby), None)
             if current is None:
                 return refreshed
@@ -302,12 +305,14 @@ class JoinForms:
         try:
             self._route = await self._steam.open_lobby(row.lobby)
         except SteamBuildMismatch as error:
-            return await self._search(self._incompatible_lobby(error.host_version), previous_lobby=row.lobby)
+            note = self._incompatible_lobby(error.host_version)
         except SteamLobbyChanged:
-            return await self._search("This lobby changed. Select it again to join.", previous_lobby=row.lobby)
+            note = "This lobby changed. Select it again to join."
         except (OSError, RuntimeError, ValueError):
-            return await self._search("Could not join this Steam lobby.")
-        return await self._connect()
+            note = "Could not join this Steam lobby."
+        else:
+            return await self._connect()
+        return await self._search(note, previous_lobby=row.lobby, page=self._index)
 
     async def _connect(self, password=""):
         route = self._route
@@ -374,7 +379,9 @@ class JoinForms:
             self._index += -1 if key == "previous" else 1
             return self._lobby_page() if screen == "join-steam-public" else self._catalogue_page()
         if key == "refresh":
-            return await self._search()
+            offset = self._index * _PAGE_SIZE
+            first = self._lobbies[offset].lobby if offset < len(self._lobbies) else None
+            return await self._search(previous_lobby=first, page=self._index)
         if key == "trust":
             return await self._connect()
         if key == "connect":

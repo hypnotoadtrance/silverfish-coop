@@ -1550,6 +1550,15 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(guest._route)
             self.assertEqual(host.transport.lobby, LOBBY)
 
+            search.side_effect = OSError("Steam search failed")
+            unavailable = await forms.handle(lobby_key, {})
+            self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
+            self.assertIn(lobby_key, {item.key for item in unavailable.choices})
+            self.assertIn("Showing previous results", unavailable.note)
+            settings.connect_native.assert_awaited_once()
+            self.assertIsNone(guest.transport.lobby)
+            search.reset_mock()
+
             search.side_effect = original_search
             self.assertEqual((await forms.handle(lobby_key, {})).name, "join-catalogue")
             search.assert_awaited_once_with()
@@ -1564,6 +1573,33 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("This lobby changed", changed.note)
         self.assertEqual(settings.connect_native.await_count, 2)
         self.assertIsNone(guest.transport.lobby)
+
+    async def test_native_public_refresh_follows_the_current_page(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        _, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="public")
+        forms = JoinForms(Mock(spec=TitleJoinSettings), lambda: "a" * 32, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+        original, = await guest.title_join.public_lobbies()
+        listings = tuple(replace(original, lobby=LOBBY + i) for i in range(16))
+        anchor = f"lobby-{listings[7].lobby}"
+
+        with patch.object(guest.title_join, "public_lobbies", new_callable=AsyncMock) as search:
+            search.return_value = listings
+            await forms.open("steam-public")
+            self.assertEqual((await forms.handle("next", {})).focus, anchor)
+            self.assertEqual((await forms.handle("refresh", {})).focus, anchor)
+
+            search.return_value = (*listings[:7], *listings[8:], listings[7])
+            moved = await forms.handle("refresh", {})
+            self.assertEqual(moved.focus, anchor)
+            self.assertIn("previous", {item.key for item in moved.choices})
+            self.assertNotIn("next", {item.key for item in moved.choices})
+
+            search.return_value = listings[:6]
+            shrunk = await forms.handle("refresh", {})
+            self.assertEqual(shrunk.focus, f"lobby-{LOBBY}")
+            self.assertNotIn("previous", {item.key for item in shrunk.choices})
 
     async def test_native_public_browser_recovers_when_a_selected_lobby_closes(self):
         _, host, _ = await self.start(HOST, native_title=True)
