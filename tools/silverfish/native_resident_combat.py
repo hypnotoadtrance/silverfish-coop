@@ -389,9 +389,9 @@ class HostCombat:
         status = receipt.get("status")
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
-                if action == CONTACT:
-                    # Native settlement already claimed the contact's ordinals.
-                    # Its uncertain target state leaves the magazine usable.
+                if action in (CONTACT, MELEE):
+                    # Native settlement records an uncertain impact by operation.
+                    # Later contacts can settle without replaying that impact.
                     self._remember(receipts, sequence, fingerprint, {"error": status})
                 else:
                     self.quarantined.setdefault(character, {})[lane] = visit

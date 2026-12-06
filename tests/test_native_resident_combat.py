@@ -444,7 +444,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dx")
             self.assertEqual([call.args[1][-2] for call in dispatch.await_args_list], [streamed, foreign, mixed])
 
-    async def test_unverified_melee_keeps_confirmed_receipts_and_allows_firearm_and_shovel_actions(self):
+    async def test_unverified_melee_is_not_replayed_and_keeps_later_swings_available(self):
         host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
                                party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
                                guest_lease_ids=lambda: {OWNER: "peer"})
@@ -458,17 +458,25 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit) as lookup,
             patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True)),
             patch.object(combat, "command_with_receipt", new=AsyncMock(side_effect=(
-                {**accepted, "effect": "hit"}, {"status": unverified}, {**accepted, "effect": "-"},
+                {**accepted, "effect": "hit"}, {"status": unverified}, {**accepted, "effect": "defeated"},
+                {**accepted, "effect": "-"},
                 {**accepted, "effect": "-"}, {**accepted, "effect": "hit"},
             ))) as dispatch,
         ):
             original = f"{source}@1@{MELEE_CONTACT}"
+            uncertain = f"{source}@2@{MELEE_CONTACT}"
+            uncertain_operation = "4" * 32
             receipt = await state.apply(host, bridge, "peer", OWNER, OP, original, combat.MELEE)
             with self.assertRaisesRegex(combat.party.RuleError, unverified):
-                await state.apply(host, bridge, "peer", OWNER, "4" * 32, f"{source}@2@{MELEE_CONTACT}", combat.MELEE)
+                await state.apply(host, bridge, "peer", OWNER, uncertain_operation, uncertain, combat.MELEE)
+            next_swing = await state.apply(
+                host, bridge, "peer", OWNER, "5" * 32, f"{source}@3@{MELEE_CONTACT}", combat.MELEE)
+            self.assertEqual(next_swing[combat.MeleeContactInput.result_key]["effect"], "defeated")
             self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, original, combat.MELEE), receipt)
-            with self.assertRaisesRegex(combat.party.RuleError, "verification_required"):
-                await state.apply(host, bridge, "peer", OWNER, "5" * 32, f"{source}@3@{MELEE_CONTACT}", combat.MELEE)
+            with self.assertRaisesRegex(combat.party.RuleError, unverified):
+                await state.apply(host, bridge, "peer", OWNER, uncertain_operation, uncertain, combat.MELEE)
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, "a" * 32, uncertain, combat.MELEE)
             await state.apply(host, bridge, "peer", OWNER, "6" * 32, f"{source}@4@{SHOT}", combat.SHOT)
             await state.apply(host, bridge, "peer", OWNER, "7" * 32, f"{source}@5@{DIG_CONTACT}", combat.DIG)
             destination = "8" * 32
@@ -477,7 +485,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 host, bridge, "peer", OWNER, "9" * 32, f"{SESSION}@{destination}@1@{MELEE_CONTACT}", combat.MELEE)
             self.assertEqual(returned[combat.MeleeContactInput.result_key]["effect"], "hit")
             self.assertEqual([call.args[1][0] for call in dispatch.await_args_list],
-                             [combat.MELEE, combat.MELEE, combat.SHOT, combat.DIG, combat.MELEE])
+                             [combat.MELEE, combat.MELEE, combat.MELEE, combat.SHOT, combat.DIG, combat.MELEE])
         host.control.event.assert_called_once_with("native_weapon_shot_unverified", character_id=OWNER,
                                                    action=combat.MELEE, operation_id="4" * 32, reason=unverified)
 
