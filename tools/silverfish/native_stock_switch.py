@@ -218,6 +218,7 @@ class GuestView:
         self.project_cursor = 0
         self.projection_retry = ProjectionRetry(_MAX_POWER_ROWS)
         self.media_clock = None
+        self.media_with_playhead = {}
 
     def note_media_clock(self, reply, received_at):
         stamp = reply.get(MEDIA_CLOCK)
@@ -290,6 +291,8 @@ class GuestView:
             return game
         self._visit(area, epoch)
         projection_scope = visit, save
+        if self.projection_retry.scope != projection_scope:
+            self.media_with_playhead.clear()
         self.projection_retry.bind(projection_scope)
         now = time.monotonic()
         acknowledgement = sequence if isinstance(sequence, str) and sequence.isdecimal() else "-"
@@ -310,6 +313,7 @@ class GuestView:
             actor, state = candidates[(start + index) % len(candidates)]
             if not actor_package(actor):
                 continue
+            playback, position = None, "-"
             if state is None and actor not in rows and exact_actor is None:
                 row = f"{actor}|0|absent|{census}"
             else:
@@ -318,12 +322,8 @@ class GuestView:
                         or not _version(version := state.get(OBSERVED)) or not version):
                     continue
                 applied = local.get(actor)
-                if (sequence is None and applied is not None and applied.get(OBSERVED, version) >= version
-                        and state_payload(state) == state_payload(applied)):
-                    continue
-                if (exact_actor is None and sequence is None
-                        and self.projection_retry.waiting(actor, state, now)):
-                    continue
+                unchanged = (sequence is None and applied is not None and applied.get(OBSERVED, version) >= version
+                             and state_payload(state) == state_payload(applied))
                 condition = state.get("lamp", "-")
                 if condition != "-" and condition not in _LAMP_STATES:
                     continue
@@ -331,18 +331,29 @@ class GuestView:
                     if condition != "-" or not state["powered"] or not media_filename(state["media"]):
                         continue
                     condition = "media=" + state["media"]
-                row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
                 if MEDIA_ORIGIN in state:
                     origin = state[MEDIA_ORIGIN]
                     if "media" not in state or not _version(origin) or not origin:
                         continue
-                    row += f"|{origin}:{self.media_position(origin, now)}"
+                    playback = state["media"], origin
+                    if not unchanged or self.media_with_playhead.get(actor) != playback:
+                        position = self.media_position(origin, now)
+                # A power receipt can precede a qualified host clock. Give native
+                # the playhead once even if the power and media still match.
+                if unchanged and position == "-":
+                    continue
+                if (exact_actor is None and sequence is None
+                        and self.projection_retry.waiting(actor, state, now)):
+                    continue
+                row = "|".join((actor, str(int(state["powered"])), condition, str(version)))
+                if playback is not None:
+                    row += f"|{origin}:{position}"
             row_size = len(row.encode("utf-8")) + 1
             if size + row_size > 1536:
                 break
             size += row_size
             args.append(row)
-            batch.append((actor, state))
+            batch.append((actor, state, playback, position))
             if exact_actor is None:
                 self.project_cursor = start + index + 1
             if len(args) == 11:
@@ -354,12 +365,21 @@ class GuestView:
             return client.last_game
         if not native_stock_door.matches_local_scope(game, reply) or reply["sequence"] < game.get("sequence", 0):
             return game
+        retired = reply.get("retired_switches", ())
         if self.projection_retry.scope == projection_scope:
             unavailable = reply.get("unavailable_switches", ())
             deadline = time.monotonic() + self.projection_retry.delay
-            for actor, state in batch:
+            for actor, state, playback, position in batch:
                 self.projection_retry.record(actor, state, actor in unavailable, deadline)
-        retired = reply.get("retired_switches", ())
+                if actor in retired:
+                    self.media_with_playhead.pop(actor, None)
+                elif actor in reply[KEY]:
+                    if position != "-":
+                        if actor not in self.media_with_playhead and len(self.media_with_playhead) == _MAX_POWER_ROWS:
+                            del self.media_with_playhead[next(iter(self.media_with_playhead))]
+                        self.media_with_playhead[actor] = playback
+                    elif self.media_with_playhead.get(actor) != playback or actor not in local:
+                        self.media_with_playhead.pop(actor, None)
         return {**game, KEY: {actor: row for actor, row in (local | reply[KEY]).items() if actor not in retired}}
 
 

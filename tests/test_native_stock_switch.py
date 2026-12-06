@@ -94,6 +94,51 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         view.note_media_clock({**snapshot, "zone_epoch": "f" * 32}, received_at=10.0)
         self.assertEqual(view.media_position(origin, 10.25), "-")
 
+    async def test_media_receipt_without_clock_recovers_playhead_once(self):
+        area = OBSERVATORY
+        session, epoch, save, nonce = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        origin = 1_795_000_000_000
+        for kind, filename in (("Prop_TV_01_C", "TV.mov"), ("Prop_Radio01_C", "Song.wav")):
+            with self.subTest(kind=kind):
+                actor = f"{kind} {area}.Observitory_P:PersistentLevel.{kind}_1"
+                media = [switches.TAG, area, actor, "1", "0", "0", "0", "-", "-",
+                         f"media={filename}", f"t={origin}", "v=5"]
+                state = switches.parse(media, "hosting", area)
+                frame = {"map": area, "epoch": epoch, "switches": {actor: state}}
+                game = {"state": "connected", "map": area, "save_scope": save, "sequence": 6,
+                        "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+                header = f"native-resident-stock-switch-reply\t1\t{nonce}\tconnected\t{area}\t8\t{pawn}\taccepted\t-\n"
+                media_row = "\t".join(media) + "\n"
+                unavailable_row = f"{switches.UNAVAILABLE_TAG}\t{area}\t{actor}\n"
+                rows = iter((media_row, unavailable_row, media_row))
+
+                def apply(*args, **kwargs):
+                    return switches.parse_resident_reply(header + next(rows), (nonce, *args))
+
+                bridge = SimpleNamespace(command=AsyncMock(side_effect=apply))
+                client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: (session, epoch, area, pawn), bridge=bridge)
+                view = switches.GuestView()
+                snapshot = {"zone": area, "zone_epoch": epoch, switches.MEDIA_CLOCK: origin + 4100}
+                with patch.object(switches.time, "monotonic", return_value=10.25) as clock:
+                    client.last_game = await view.project_resident(client, frame, sequence="14", exact_actor=actor)
+                    self.assertEqual(client.last_game[switches.KEY], {actor: state})
+                    self.assertIs(await view.project_resident(client, frame), client.last_game)
+                    view.note_media_clock({**snapshot, "zone_epoch": "f" * 32}, received_at=10.0)
+                    self.assertIs(await view.project_resident(client, frame), client.last_game)
+                    view.note_media_clock(snapshot, received_at=10.0)
+                    client.last_game = await view.project_resident(client, frame)
+                    self.assertIs(await view.project_resident(client, frame), client.last_game)
+                    clock.return_value = 10.5
+                    client.last_game = await view.project_resident(client, frame)
+                    view.note_media_clock({**snapshot, switches.MEDIA_CLOCK: origin + 4300}, received_at=10.4)
+                    self.assertIs(await view.project_resident(client, frame), client.last_game)
+                self.assertEqual([call.args[3:] for call in bridge.command.await_args_list], [
+                    ("14", f"{actor}|1|media={filename}|5|{origin}:-"),
+                    ("-", f"{actor}|1|media={filename}|5|{origin}:4350"),
+                    ("-", f"{actor}|1|media={filename}|5|{origin}:4600"),
+                ])
+
     async def test_late_guest_gets_broken_streamed_light_after_host_leaves_the_room(self):
         host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
                             "build", None, "127.0.0.1", 0, False, None,
