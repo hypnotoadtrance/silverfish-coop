@@ -28,6 +28,7 @@
 #include <cstring>
 #include <deque>
 #include <cstdlib>
+#include <memory>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -3018,7 +3019,7 @@ namespace silverfish::native_anomaly_fields
         constexpr auto radians = std::numbers::pi / 180.;
         const auto p = pitch * radians, y = yaw * radians;
         const ObserverPoint direction{std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
-        offer_to_resident_observer(world, static_cast<U::AActor*>(item), box, direction);
+        offer_to_resident_observer(world, pawn, static_cast<U::AActor*>(item), box, direction);
     }
 
     bool ordinary_observer_holds_item(U::UWorld* world, U::UObject* box)

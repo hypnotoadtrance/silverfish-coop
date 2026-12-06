@@ -310,7 +310,8 @@
         return distance;
     }
 
-    void offer_to_resident_observer(U::UWorld* world, U::AActor* item, U::UObject* box, const ObserverPoint& direction)
+    void offer_to_resident_observer(U::UWorld* world, U::UObject* thrower, U::AActor* item, U::UObject* box,
+                                    const ObserverPoint& direction)
     {
         auto* stock = reflected::find<U::UFunction>(
             STR("/Game/Classes/Anomalies/Observers_BP.Observers_BP_C:TryCatchItem"));
@@ -339,11 +340,24 @@
             const auto at = observer->K2_GetActorLocation();
             const auto x = at.X() - point.X(), y = at.Y() - point.Y(), z = at.Z() - point.Z();
             if (!(x * x + y * y + z * z < 8000. * 8000.)) continue;
+            auto* player = property<U::FObjectProperty>(observer, STR("As Player FP"));
+            auto* player_type = player ? player->GetPropertyClass().Get() : nullptr;
+            if (!player_type || player->GetArrayDim() != 1 || !thrower->IsA(player_type)) continue;
             alignas(16) std::array<std::byte, parameter_size> args{};
             auto* packed = args.data();
             input->SetObjectPropertyValue(input->ContainerPtrToValuePtr<void>(packed), item);
             std::memcpy(aim->ContainerPtrToValuePtr<void>(packed), direction.data(), sizeof(direction));
-            observer->ProcessEvent(stock, packed);
+            {
+                // Stock ignores this pawn during its catch sweep. Use the admitted thrower for the replay.
+                const U::FWeakObjectPtr prior{object(observer, STR("As Player FP"))};
+                const auto restore = [lifetime = U::FWeakObjectPtr{observer}, player, prior, thrower](U::AActor* current) {
+                    if (lifetime.Get() == current && object(current, STR("As Player FP")) == thrower)
+                        player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(current), prior.Get());
+                };
+                const std::unique_ptr<U::AActor, decltype(restore)> scope{observer, restore};
+                player->SetObjectPropertyValue(player->ContainerPtrToValuePtr<void>(observer), thrower);
+                observer->ProcessEvent(stock, packed);
+            }
             if (source.Get() != item ||
                 (entry.actor.Get() == observer && object(observer, STR("GrabbedComponent")) == box)) break;
         }
