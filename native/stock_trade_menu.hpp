@@ -71,10 +71,7 @@ namespace silverfish::stock_trade_menu
         if (listening.world.Get() != host.world || listening.driver.Get() != host.driver ||
             listening.controller.Get() != host.controller || listening.save.Get() != save)
             listening = {host.world, host.driver, host.controller, save, {}};
-        const auto now = Clock::now();
         std::erase_if(listening.windows, [](const auto& entry) { return !entry.guest.Get(); });
-        for (auto& window : listening.windows)
-            if (now >= window.expires) window.stock.Reset();
     }
 
     inline SeatWindow* seat_window(U::UObject* guest, Kind kind)
@@ -99,16 +96,28 @@ namespace silverfish::stock_trade_menu
         });
     }
 
+    inline bool occupied_by_other(const session_observation::Snapshot& host, U::UObject* guest,
+        U::UObject* stock, Kind kind)
+    {
+        const auto cash = kind == Kind::shop;
+        return occupied(host.controller, stock, cash ? shop_screen : barter_screen, cash ? STR("Shop") : STR("Trader")) ||
+            reserved_for_other(stock, guest);
+    }
+
     inline bool available(const session_observation::Snapshot& host, U::UObject* guest,
         U::UObject* stock, Kind kind, std::uint64_t sequence, bool catalog)
     {
         refresh(host);
-        const auto cash = kind == Kind::shop;
-        if (occupied(host.controller, stock, cash ? shop_screen : barter_screen, cash ? STR("Shop") : STR("Trader")) ||
-            reserved_for_other(stock, guest)) return false;
+        if (occupied_by_other(host, guest, stock, kind)) return false;
         if (!sequence) return true;
-        const auto* slot = seat_window(guest, kind);
-        if (slot && slot->sequence == sequence && slot->stock.Get() == stock) return true;
+        auto* slot = seat_window(guest, kind);
+        if (slot && slot->sequence == sequence && slot->stock.Get() == stock)
+        {
+            // Timeout frees the trader. A matching still-open screen can reclaim
+            // it, while an explicit close clears the target and keeps the serial.
+            slot->expires = Clock::now() + lifetime;
+            return true;
+        }
         if (!catalog) return false;
         return slot ? slot->sequence < sequence : listening.windows.size() < 2 * session_observation::host_roster_limit;
     }
@@ -127,10 +136,17 @@ namespace silverfish::stock_trade_menu
     {
         refresh(host);
         auto* slot = seat_window(guest, kind);
-        if (slot && slot->sequence == sequence && (closing || slot->stock.Get()))
+        if (slot && slot->sequence == sequence)
         {
-            if (closing) slot->stock.Reset();
-            else slot->expires = Clock::now() + lifetime;
+            if (closing)
+            {
+                slot->stock.Reset();
+                return true;
+            }
+            auto* stock = slot->stock.Get();
+            if (!reflect::live(stock) || stock->GetWorld() != host.world ||
+                (Clock::now() >= slot->expires && occupied_by_other(host, guest, stock, kind))) return false;
+            slot->expires = Clock::now() + lifetime;
             return true;
         }
         if (closing && (!slot || slot->sequence < sequence))
