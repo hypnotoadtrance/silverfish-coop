@@ -16,7 +16,7 @@ from tools.silverfish.authored_loot import (CRATES, CRATE_NAMES_BY_INDEX, LEGACY
                                            lockable_container, loot_capacity, random_lid, valid_item_transform)
 from tools.silverfish.campaign import CampaignFormatError
 from tools.silverfish.content_paths import item_class_name
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.service import Host
 from tools.silverfish.generate_authored_loot_registry import outputs, survey
 from tools.silverfish.travel import CISTERN, CITY, CROSSROADS, DEAD_BRIDGE, LAB_E206, LAKE, OBSERVATORY, RAIL_YARD
@@ -857,6 +857,58 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 host.checkpoint_native.assert_not_awaited()
                 self.assertEqual(list(native_host_save.directory(self.root).glob("*.sav")), [])
 
+    async def test_resident_host_open_recovers_an_unreadable_receipt_with_the_original_press(self):
+        area = OBSERVATORY
+        crate = full_name(area, "LootCrate_Small_BP_C_1")
+        for failures in ((LocalCommandReplyUnavailable("receipt copy failed"),), ("",), ("incomplete",),
+                         (TimeoutError("initial reply expired"), LocalCommandNotSubmitted("readback was unclaimed")),
+                         ("", "", "")):
+            with self.subTest(failures=failures):
+                host = self.host(area)
+                host.resident_native_host = True
+                host.zone_epoch = "e" * 32
+                bridge = runtime.Bridge(self.root, None)
+                bridge.resident_host_native_status = True
+                bridge._local_status = host.last_game
+                requests = []
+                staged = {}
+
+                async def command(payload, timeout):
+                    nonce, *request = payload.decode().rstrip("\n").split("\t")
+                    requests.append(request)
+                    action, pawn, source, slot, mode, press, world = request
+                    self.assertEqual((action, pawn, source, mode, press, world),
+                                     ("native-loot-open", PAWN, crate, "memory-escrow", "8", area))
+                    staged.setdefault(slot, ("native-loot", "open", area, crate, pawn, "1", "opened", "1",
+                                             "0", "none", "0", "0", "0", "1", slot, "0", "1"))
+                    header = f"native-loot-open-reply\t1\nack\t{nonce}\taccepted\topened\n"
+                    if len(requests) <= len(failures):
+                        failure = failures[len(requests) - 1]
+                        if isinstance(failure, Exception):
+                            raise failure
+                        return header if failure == "incomplete" else failure
+                    return header + "\t".join(staged[slot]) + "\n"
+
+                bridge.local_bridge = SimpleNamespace(command=AsyncMock(side_effect=command))
+                options = {"defer_save": True, "resident_press": 8}
+                if len(failures) == 3:
+                    with self.assertRaises(LocalCommandReplyUnavailable):
+                        await native_loot.perform(host, bridge, "host", "open", crate, OPERATION, **options)
+                    self.assertNotIn(crate, host.party[native_loot.STATE_KEY])
+                    self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
+                    self.assertEqual(requests, [requests[0]] * 3)
+                else:
+                    result = await native_loot.perform(host, bridge, "host", "open", crate, OPERATION, **options)
+                    self.assertEqual(await native_loot.perform(host, bridge, "host", "open", crate, OPERATION,
+                                                               **options), result)
+                    self.assertEqual(requests, [requests[0]] * (len(failures) + 1))
+                    self.assertEqual(result["native_loot_roll"]["items"], [])
+                    self.assertEqual(host.party[native_loot.STATE_KEY][crate]["escrow"]["slot"], requests[0][3])
+                    self.assertFalse(host.native_checkpoint_unsafe or host.stopping)
+                self.assertEqual(len(staged), 1)
+                host.checkpoint_native.assert_not_awaited()
+                self.assertEqual(list(native_host_save.directory(self.root).glob("*.sav")), [])
+
     async def test_resident_host_trunk_keeps_stock_lock_refusal_and_publishes_exact_lid(self):
         for family in ("Loot_Car_01_BP_C", "Loot_Car_02_BP_C"):
             with self.subTest(family=family):
@@ -974,7 +1026,8 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                 host.last_game = self.game(area, save_scope=scope, pawns={"local": {"name": pawn}})
                 host.control.generation = "5" * 32
                 host.resident_drop_inputs = []
-                host.resident_drops = SimpleNamespace(reconcile=AsyncMock(), view=Mock(return_value={}))
+                host.resident_drops = SimpleNamespace(reconcile=AsyncMock(), schedule_stock_body=Mock(),
+                                                      view=Mock(return_value={}))
                 view = native_world_loot.Projection()
                 view.epoch, view.seat = "6" * 32, ("hosting", area, pawn)
                 view.items[identity] = native_world_loot.Item(identity, item["class_path"], item["transform"],

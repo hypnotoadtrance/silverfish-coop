@@ -9,7 +9,7 @@ from .authored_cash import CASH_RANGES
 from .authored_loot import (CRATES, DEFERRED_PRY_CLASSES, LEGACY_CRATE, crate_area, key_unlock_only, lockable_container,
                             loot_capacity, random_lid, resident_dumpster, resident_placed_crate, resident_vehicle,
                             runtime_crate, valid_lid_angle, valid_loot_trait_calls)
-from .local_bridge import LocalCommandNotSubmitted, command_with_receipt
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 
 
@@ -1321,14 +1321,20 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                                                  *arguments, timeout=2 if resident_open else 6,
                                                  prior_mutation=tool_receipt is not None,
                                                  recover=CLAIM_RECOVER if resident else None)
-        except TimeoutError:
+        except (TimeoutError, LocalCommandReplyUnavailable):
             if not resident_open:
                 raise
             # The native receipt binds this press and the same escrow slot. Replaying
             # after an ambiguous reply does not run the stock loot graph again.
             replayed = True
-            snapshot = await submit_loot_command(host, bridge, "native-loot-open", operation_id, pawn, crate,
-                                                 *arguments, timeout=2, prior_mutation=True)
+            for attempt in range(2):
+                try:
+                    snapshot = await submit_loot_command(host, bridge, "native-loot-open", operation_id, pawn, crate,
+                                                         *arguments, timeout=2, prior_mutation=True)
+                    break
+                except (TimeoutError, LocalCommandReplyUnavailable, LocalCommandNotSubmitted):
+                    if attempt:
+                        raise
         proof = snapshot.get("native_loot", {})
         if (snapshot.get("state") != "hosting" or snapshot.get("map") != area
                 or (proof.get("action"), proof.get("map"), proof.get("pawn"), proof.get("crate"))

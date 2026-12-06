@@ -5394,8 +5394,14 @@ class Bridge:
                 return {"state": "hosting", "map": row[3], "native_guest_save_retained": fields[3]}
             if action == "native-loot-inspect" and raw.startswith("native-loot-inspection-reply\t"):
                 return _parse_local_stock_loot(raw, fields, opening=False)
-            if action == "native-loot-open" and raw.startswith("native-loot-open-reply\t"):
-                return _parse_local_stock_loot(raw, fields, opening=True)
+            resident_open = action == "native-loot-open" and len(fields) == 8 and fields[5] == "memory-escrow"
+            if action == "native-loot-open" and (resident_open or raw.startswith("native-loot-open-reply\t")):
+                try:
+                    return _parse_local_stock_loot(raw, fields, opening=True)
+                except RuntimeError as error:
+                    if resident_open:
+                        raise LocalCommandReplyUnavailable(str(error)) from error
+                    raise
             if action == native_loot.REPLENISHMENT_CHECK:
                 return native_loot.parse_replenishment_reply(raw, fields)
             if action in (native_guest_stack_drop.BIRTH, native_guest_stack_drop.SETTLE) and raw.startswith(
