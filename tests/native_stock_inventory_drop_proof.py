@@ -28,6 +28,7 @@ class DropCase:
     interrupt_receipt: bool = False
     drawn: bool = False
     retire_original: bool = False
+    grip: bool = False
 
     @property
     def seed_quantity(self):
@@ -56,6 +57,8 @@ CASES = (
     DropCase("sidearm-held-guest", "a", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
     DropCase("ammo-retire-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
     DropCase("ammo-retire-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
+    DropCase("rifle-grip-host", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4, grip=True),
+    DropCase("rifle-grip-guest", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4, grip=True),
 )
 PUBLISHED = "native_resident_inventory_drop_published"
 CLAIMED = "native_resident_inventory_drop_claimed"
@@ -230,6 +233,16 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     projection = await _projected(worker, identity, case, published["drop_id"])
     assert projection["actor"] == actor, (actor, projection)
     _write(shared, identity, case, "origin-adopted", drop_id=published["drop_id"], actor=actor)
+    if case.grip:
+        await _read(shared, identity, case, "observer-ready")
+        await _action(fixture, 119, f"nearby-0|{actor}", "stock-drop-positioned")
+        assert not await _action(fixture, 118, f"grab-original|{actor}", "stock-drop-grip-held")
+        try:
+            observed = await _read(shared, identity, case, "grip-observed")
+            assert observed["drop_id"] == published["drop_id"]
+        finally:
+            assert not await _action(fixture, 118, f"release-original|{actor}", "stock-drop-grip-released")
+        _write(shared, identity, case, "grip-released", drop_id=published["drop_id"])
     if case.retire_original:
         visible = await _read(shared, identity, case, "other-visible")
         assert visible["drop_id"] == published["drop_id"]
@@ -305,6 +318,24 @@ async def _claim(shared, identity, fixture, worker, case, before):
         assert await _inventory(fixture, case) == before
         _write(shared, identity, case, "other-retired", drop_id=drop_id, verified=True)
         return
+    if case.grip:
+        async def wait_collision(expected):
+            async with asyncio.timeout(7):
+                while True:
+                    result, = await _action(fixture, 118, f"pickup-collision|{actor}", "stock-drop-collision")
+                    if result == expected:
+                        break
+                    await asyncio.sleep(.08)
+
+        _write(shared, identity, case, "observer-ready", drop_id=drop_id, actor=actor)
+        await wait_collision("held")
+        # Verify it stays unavailable through a stationary grip beyond one report's lease.
+        await asyncio.sleep(native_resident_inventory_drop.HOLD_TIMEOUT + .25)
+        assert await _action(fixture, 118, f"pickup-collision|{actor}", "stock-drop-collision") == ["held"]
+        assert await _inventory(fixture, case) == before
+        _write(shared, identity, case, "grip-observed", drop_id=drop_id, actor=actor)
+        await _read(shared, identity, case, "grip-released")
+        await wait_collision("claimable")
     approaches = []
     check_approaches = not case.stackable
     try:

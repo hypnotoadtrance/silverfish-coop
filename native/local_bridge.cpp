@@ -2575,6 +2575,7 @@ namespace
     {
         world_loot::ResidentOwnedMotion sample;
         BridgeClock::time_point sent;
+        BridgeClock::time_point held_report;
     };
     thread_local std::map<std::string, PublishedDropMotion> resident_drop_motion;
 
@@ -2954,12 +2955,18 @@ namespace
         for (const auto& sample : samples)
         {
             const auto before = resident_drop_motion.find(sample.id);
+            const auto previous_hold = before == resident_drop_motion.end() ? BridgeClock::time_point{} : before->second.held_report;
+            const bool report_hold = sample.held && (before == resident_drop_motion.end() ||
+                !before->second.sample.held || now - previous_hold >= std::chrono::milliseconds{500});
+            const bool report_release = sample.awake && !sample.held && before != resident_drop_motion.end() &&
+                before->second.sample.held;
             // Repeat a loss until the authoritative drop disappears from the frame.
             // The first notice can race a pending inventory claim or a transport retry.
             if (before != resident_drop_motion.end() && before->second.sample.gone == sample.gone)
             {
                 if (sample.gone && now - before->second.sent < std::chrono::milliseconds{500}) continue;
-                if (!sample.gone && sample.awake == before->second.sample.awake &&
+                if (!sample.gone && !report_hold && sample.held == before->second.sample.held &&
+                    sample.awake == before->second.sample.awake &&
                     std::ranges::equal(sample.transform, before->second.sample.transform, [](double a, double b) {
                         return std::abs(a - b) < .05;
                     })) continue;
@@ -2969,10 +2976,13 @@ namespace
             {
                 row.append(sample.id).append("\tgone\n");
                 if (!silverfish::local_bridge::queue_input(std::move(row))) return;
-                resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now});
+                resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now, {}});
                 continue;
             }
-            row.append(sample.id).append(sample.awake ? "\t1" : "\t0");
+            // Hold and release edges also need a reliable report when the pose datagram is lost.
+            const std::string_view mode = sample.held ? (report_hold ? "\t3" : "\t2")
+                : report_release ? "\t4" : sample.awake ? "\t1" : "\t0";
+            row.append(sample.id).append(mode);
             for (const auto value : sample.transform)
             {
                 row.push_back('\t');
@@ -2980,7 +2990,7 @@ namespace
             }
             row.push_back('\n');
             if (!silverfish::local_bridge::queue_input(std::move(row))) return;
-            resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now});
+            resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now, report_hold ? now : previous_hold});
         }
     }
 
@@ -6684,12 +6694,13 @@ namespace
         const auto remote = owned ? std::nullopt : split_fixed_fields<13>(raw, '|');
         const auto row = owned ? std::span<const std::string_view>{*owned}.first(13)
             : remote ? std::span<const std::string_view>{*remote} : std::span<const std::string_view>{};
-        if (row.empty() || (row[2] != "carry" && row[2] != "moving")) return {};
+        if (row.empty() || (row[2] != "carry" && row[2] != "moving" && row[2] != "held")) return {};
         const auto count = title_number<int>(row.back());
         if (!count || *count < 0 || (owned && owned->back().empty())) return {};
         world_loot::ResidentItem item{row[0], row[1]};
         item.count = *count;
-        item.moving = row[2] == "moving";
+        item.moving = row[2] != "carry";
+        item.held = row[2] == "held";
         if (owned) item.local_actor = owned->back();
         std::size_t index = 3;
         for (auto* group : {&item.position, &item.rotation, &item.scale})

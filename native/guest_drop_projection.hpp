@@ -45,6 +45,7 @@ namespace silverfish::native_guest_drop_projection
         std::array<double, 3> position{}, rotation{}, scale{1, 1, 1};
         int count{};
         bool moving{};
+        bool held{};
         std::string_view local_actor;
     };
 
@@ -76,6 +77,7 @@ namespace silverfish::native_guest_drop_projection
         std::array<double, 9> transform{};
         bool awake{};
         bool gone{};
+        bool held{};
     };
 
     std::vector<ResidentOwnedMotion> resident_owned_motion(const ResidentSeat& seat);

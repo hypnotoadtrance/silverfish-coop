@@ -26,7 +26,8 @@ namespace
 
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
-        if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
+        if (name == "rifle" || name == "rifle-grip-host" || name == "rifle-grip-guest")
+            return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
         if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
         if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};
@@ -320,6 +321,11 @@ namespace
         std::string_view verb, std::string_view name)
     {
         auto* actor = stock_drop_actor(world, name);
+        if (verb == "pickup-collision")
+        {
+            if (!actor || !bool_field(actor, STR("bHidden"), false)) return "stock_drop_waiting_visible_actor";
+            return actor->GetActorEnableCollision() ? "stock-drop-collision\tclaimable" : "stock-drop-collision\theld";
+        }
         if (verb == "world")
         {
             if (!actor || bool_field(actor, STR("bHidden"), true) || !actor->GetActorEnableCollision())
@@ -386,6 +392,49 @@ namespace
     }
 #endif
 
+    std::string stock_drop_grip(U::AActor* pawn, U::UWorld* world, std::string_view name, bool release)
+    {
+        auto* actor = stock_drop_actor(world, name);
+        if (!actor || silverfish::native_transport::find_resident_dropped_actor(world, pawn, name) != actor)
+            return "stock_drop_fixture_grip_original_unqualified";
+        auto* box = object_field(actor, STR("Box"));
+        auto* handle = object_field(pawn, STR("PhysicsHandle"));
+        const auto held = [&] {
+            return object_field(pawn, STR("HeldObject")) == actor &&
+                object_field(handle, STR("GrabbedComponent")) == box;
+        };
+        if (!box || !handle) return "stock_drop_fixture_grip_schema_unavailable";
+        if (release)
+            return held() && stock_host_prop_grab(pawn, true) && !held()
+                ? "stock-drop-grip-released" : "stock_drop_fixture_release_unverified";
+        if (object_field(pawn, STR("HeldObject")) || object_field(handle, STR("GrabbedComponent")))
+            return "stock_drop_fixture_grip_hands_busy";
+        auto* focus = field<U::FObjectProperty>(pawn, STR("ActorBeingLookedAt"));
+        auto* component = field<U::FObjectProperty>(pawn, STR("InteractionTarget_Component"));
+        auto* distance = field<U::FDoubleProperty>(pawn, STR("ActorLookedAt_Distance"));
+        auto* range = field<U::FDoubleProperty>(pawn, STR("InteractionRange"));
+        const auto eye = zone_fixture_vector(object_field(pawn, STR("Camera")), host_prop_location);
+        if (!focus || !component || !distance || !range || !eye) return "stock_drop_fixture_grip_focus_unavailable";
+        const auto location = actor->K2_GetActorLocation();
+        const auto separation = std::hypot(location.X() - (*eye)[0], location.Y() - (*eye)[1], location.Z() - (*eye)[2]);
+        if (!std::isfinite(separation) || separation <= 1. || separation >= range->GetPropertyValueInContainer(pawn))
+            return "stock_drop_fixture_grip_out_of_reach";
+        const U::FWeakObjectPtr previous_target{object_field(pawn, STR("ActorBeingLookedAt"))};
+        const U::FWeakObjectPtr previous_component{object_field(pawn, STR("InteractionTarget_Component"))};
+        const auto previous_distance = distance->GetPropertyValueInContainer(pawn);
+        const auto put = [pawn](U::FObjectProperty* property, U::UObject* value) {
+            property->SetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(pawn), value);
+        };
+        put(focus, actor);
+        put(component, box);
+        distance->SetPropertyValueInContainer(pawn, separation);
+        const bool grabbed = stock_host_prop_grab(pawn, false, false) && held();
+        put(focus, previous_target.Get());
+        put(component, previous_component.Get());
+        distance->SetPropertyValueInContainer(pawn, previous_distance);
+        return grabbed ? "stock-drop-grip-held" : "stock_drop_fixture_grip_unverified";
+    }
+
     std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -419,6 +468,8 @@ namespace
         const auto first = input.substr(0, separator), rest = input.substr(separator + 1);
         if (request.action == 118)
         {
+            if (first == "grab-original" || first == "release-original")
+                return stock_drop_grip(local, world, rest, first == "release-original");
             if (first == "destroy-original")
             {
                 auto* actor = stock_drop_actor(world, rest);

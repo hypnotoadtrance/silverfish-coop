@@ -2,11 +2,13 @@
 
 from collections import OrderedDict
 from dataclasses import dataclass
+from enum import IntEnum
 from hashlib import sha256
 import base64
 import json
 import re
 import struct
+import time
 
 from . import native_guest_drop_record as record, native_inventory_grant, native_loot, native_pickup_audio, native_world_loot, party
 from .authored_loot import valid_item_transform
@@ -33,7 +35,8 @@ _STOCK_BIRTHS = frozenset((ENEMY_REPORT, BURIED_REPORT))
 MOTION_INPUT = b"native-resident-drop-motion-guest\t"
 HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
 POSE_TAG = b"SFD1"
-_POSE = struct.Struct("!16s16sQ?9f")
+_POSE = struct.Struct("!16s16sQB9f")
+HOLD_TIMEOUT = 2.0
 MAX_REPORT_BYTES = 16 * 1024
 ACTIONS = (REPORT, CLAIM)
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
@@ -41,6 +44,21 @@ _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
 
 class DropRefused(party.RuleError):
     """The stock game returned an exact, terminal refusal."""
+
+
+class Motion(IntEnum):
+    SETTLED = 0
+    MOVING = 1
+    HELD = 2
+    REPORT_HELD = 3  # In-memory native bridge only.
+    REPORT_RELEASE = 4
+
+    def pose(self):
+        if self == Motion.REPORT_HELD:
+            return Motion.HELD
+        if self == Motion.REPORT_RELEASE:
+            return Motion.MOVING
+        return self
 
 
 def encode_report(epoch, columns, area, *, buried=False, stock_birth=False):
@@ -176,10 +194,10 @@ def parse_motion(raw, area, *, host_epoch=None):
             return None
         if awake == "gone" and not pose:
             return visit, scope, pawn, identity, None, None
-        if len(pose) == 9 and awake in ("0", "1"):
+        if len(pose) == 9 and awake in ("0", "1", "2", "3", "4"):
             transform = _transform(list(map(float, pose)))
             if valid_item_transform(transform):
-                return visit, scope, pawn, identity, awake == "1", transform
+                return visit, scope, pawn, identity, Motion(int(awake)), transform
     except (UnicodeError, ValueError, IndexError, TypeError):
         pass
     return None
@@ -196,33 +214,30 @@ def decode_retirement(body):
     return parts[1], parts[2]
 
 
-def pack_pose(epoch, identity, sequence, awake, transform):
+def pack_pose(epoch, identity, sequence, motion, transform):
     fields = ("position", "rotation", "scale")
-    return POSE_TAG + _POSE.pack(bytes.fromhex(epoch), bytes.fromhex(identity), sequence, awake,
+    return POSE_TAG + _POSE.pack(bytes.fromhex(epoch), bytes.fromhex(identity), sequence, motion,
                                  *(axis for group in fields for axis in transform[group]))
 
 
 def unpack_pose(data):
     if len(data) != len(POSE_TAG) + _POSE.size or not data.startswith(POSE_TAG):
         raise ValueError("Invalid stock drop motion")
-    epoch, identity, sequence, awake, *axes = _POSE.unpack(data[len(POSE_TAG):])
+    epoch, identity, sequence, motion, *axes = _POSE.unpack(data[len(POSE_TAG):])
     transform = _transform(axes)
-    if not sequence or not valid_item_transform(transform):
+    if not sequence or motion > Motion.HELD or not valid_item_transform(transform):
         raise ValueError("Invalid stock drop motion")
-    return epoch.hex(), identity.hex(), sequence, awake, transform
+    return epoch.hex(), identity.hex(), sequence, Motion(motion), transform
 
 
-def encode_settled_pose(data):
+def encode_reliable_pose(data):
     return base64.b64encode(data).decode("ascii")
 
 
-def decode_settled_pose(value):
+def decode_reliable_pose(value):
     if not isinstance(value, str) or len(value) > 112:
         raise ValueError("Invalid stock drop motion")
-    pose = unpack_pose(base64.b64decode(value, validate=True))
-    if pose[3]:
-        raise ValueError("Invalid stock drop settled state")
-    return pose
+    return unpack_pose(base64.b64decode(value, validate=True))
 
 
 class DropMotionView:
@@ -238,22 +253,23 @@ class DropMotionView:
                   if not row.get("local_actor")}
         for identity, sample in tuple(self.latest.items()):
             key = active.get(identity)
-            if key is None or sample[1] <= drops[key].get("pose_sequence", 0):
+            if (key is None or sample[1] <= drops[key].get("pose_sequence", 0)
+                    or (sample[2] == Motion.HELD and now - sample[0] >= HOLD_TIMEOUT)):
                 del self.latest[identity]
         for received, data in packets:
             try:
-                epoch, identity, sequence, awake, transform = unpack_pose(data)
+                epoch, identity, sequence, motion, transform = unpack_pose(data)
             except ValueError:
                 continue
             if (epoch == visit[1] and identity in active and 0 <= now - received <= .5
                     and sequence > self.latest.get(identity, (0, 0))[1]):
-                self.latest[identity] = received, sequence, awake, transform
+                self.latest[identity] = received, sequence, motion, transform
         rows = drops.copy()
-        for identity, (_, sequence, moving, transform) in self.latest.items():
+        for identity, (_, sequence, motion, transform) in self.latest.items():
             key = active[identity]
             row = rows[key]
             if sequence > row.get("pose_sequence", 0):
-                rows[key] = dict(row, moving=moving, transform=transform)
+                rows[key] = dict(row, moving=motion != Motion.SETTLED, held=motion == Motion.HELD, transform=transform)
         return rows
 
 
@@ -311,20 +327,23 @@ class HostDrops:
             return True
         return False
 
-    def move(self, host, character, epoch, identity, sequence, awake, transform):
+    def move(self, host, character, epoch, identity, sequence, motion, transform):
         if host.zone_epoch != epoch or host.transitioning or host.last_game.get("state") != "hosting":
             return False
+        motion = Motion(motion).pose()
         for drop_id, (visit, owner, _) in self.actors.items():
             if (visit, owner) != (epoch, character) or native_world_loot.player_drop_identity(drop_id) != identity:
                 continue
             previous = self.motion.get(drop_id)
             if previous and sequence <= previous[0]:
-                return previous == (sequence, awake, transform)
+                return previous[:3] == (sequence, motion, transform)
             row = host.party.get(record.STATE, {}).get(drop_id)
             if not row or row["claim_id"] is not None or row["map"] != host.last_game.get("map"):
                 return False
-            self.motion[drop_id] = (sequence, awake, transform)
-            self.outgoing[drop_id] = epoch, pack_pose(epoch, identity, sequence, awake, transform)
+            if motion == Motion.HELD and row.get("enemy"):
+                return False
+            self.motion[drop_id] = (sequence, motion, transform, time.monotonic() + HOLD_TIMEOUT)
+            self.outgoing[drop_id] = epoch, pack_pose(epoch, identity, sequence, motion, transform)
             row["transform"] = transform
             return True
         return False
@@ -338,12 +357,21 @@ class HostDrops:
         from .native_guest_drop import visible_drops
 
         rows = visible_drops(host.party, host.last_game.get("map"))
+        now = time.monotonic()
         for drop_id, row in rows.items():
             own = self.actors.get(drop_id)
             if own and own[0] == host.zone_epoch:
                 if own[1] == character:
                     row["local_actor"] = own[2]
-                row["pose_sequence"], row["moving"] = self.motion.get(drop_id, (0, True))[:2]
+                sample = self.motion.get(drop_id)
+                if sample is None:
+                    row["pose_sequence"], row["moving"] = 0, True
+                    continue
+                sequence, motion, _, deadline = sample
+                row["pose_sequence"] = sequence
+                row["moving"] = motion == Motion.MOVING or (motion == Motion.HELD and now < deadline)
+                if motion == Motion.HELD and now < deadline:
+                    row["held"] = True
         return rows
 
     async def perform(self, host, bridge, character, kind, target, operation):
@@ -441,6 +469,9 @@ class HostDrops:
                 raise DropRefused("native_drop_unavailable")
             if original["claim_id"] is not None:
                 raise DropRefused("native_drop_already_claimed")
+            if operation not in self.pending and (sample := self.motion.get(drop_id)):
+                if sample[1] == Motion.HELD and sample[3] > time.monotonic():
+                    raise DropRefused("native_drop_held")
             if any(pending.kind == CLAIM and pending.target == target and pending.operation != operation
                    for pending in self.pending.values()):
                 raise party.RuleError(PENDING)

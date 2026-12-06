@@ -2,7 +2,7 @@ import asyncio
 import json
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_guest_drop_record as records, native_inventory_grant, party
 from tools.silverfish import native_resident_inventory_drop as drops, native_world_loot
@@ -66,7 +66,7 @@ class DropProtocolTests(unittest.TestCase):
         self.assertEqual(report, drops.encode_report(EPOCH, COLUMNS, OBSERVATORY))
         self.assertIsNone(drops.parse_input(line.replace(ACTOR.encode(), b"a fake drop"), OBSERVATORY))
         data = drops.pack_pose(EPOCH, OPERATION, 17, False, POSE)
-        self.assertEqual(drops.decode_settled_pose(drops.encode_settled_pose(data)),
+        self.assertEqual(drops.decode_reliable_pose(drops.encode_reliable_pose(data)),
                          (EPOCH, OPERATION, 17, False, POSE))
         with self.assertRaises(ValueError):
             drops.unpack_pose(data[:-1])
@@ -83,6 +83,24 @@ class DropProtocolTests(unittest.TestCase):
         self.assertEqual(drops.decode_retirement(f"gone@{EPOCH}@{OPERATION}"), (EPOCH, OPERATION))
         with self.assertRaises(ValueError):
             drops.decode_retirement(f"gone@{EPOCH}@invalid")
+
+    def test_grip_and_release_use_ordered_drop_motion(self):
+        view = drops.DropMotionView()
+        visit = SESSION, EPOCH, OBSERVATORY, GUEST
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        rows = {OPERATION: {"pose_sequence": 0}}
+        grip = drops.pack_pose(EPOCH, identity, 2, drops.Motion.HELD, POSE)
+        release = drops.pack_pose(EPOCH, identity, 3, drops.Motion.MOVING, POSE)
+        self.assertEqual(drops.decode_reliable_pose(drops.encode_reliable_pose(release))[3], drops.Motion.MOVING)
+        current = view.apply(rows, visit, [(1., grip)], 1.1)
+        self.assertTrue(current[OPERATION]["held"])
+        self.assertTrue(current[OPERATION]["moving"])
+        current = view.apply(rows, visit, [(1.2, release), (1.25, grip)], 1.3)
+        self.assertFalse(current[OPERATION]["held"])
+        self.assertTrue(current[OPERATION]["moving"])
+        invalid = drops.pack_pose(EPOCH, identity, 4, drops.Motion.REPORT_HELD, POSE)
+        with self.assertRaises(ValueError):
+            drops.unpack_pose(invalid)
 
     def test_split_drop_carries_a_distinct_source_and_positive_remainder(self):
         columns = [*COLUMNS, DESTINATION, "6"]
@@ -279,6 +297,38 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 3, False, POSE))
         self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 2, True, POSE))
         self.assertFalse(self.scope.view(self.host, "host")[OPERATION]["moving"])
+
+    async def test_held_drop_refuses_claim_until_release_without_reusing_the_item(self):
+        await self.publish(CHARACTER)
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        target = f"{EPOCH}@{OPERATION}"
+        self.assertFalse(self.scope.move(self.host, "host", EPOCH, identity, 3, drops.Motion.HELD, POSE))
+        self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 3, drops.Motion.HELD, POSE))
+        self.assertTrue(self.scope.view(self.host, "host")[OPERATION]["held"])
+        with self.assertRaisesRegex(drops.DropRefused, "native_drop_held"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM)
+        self.bridge.command.assert_awaited_once()
+        self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 5, drops.Motion.REPORT_RELEASE, POSE))
+        self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 4, drops.Motion.HELD, POSE))
+        self.assertNotIn("held", self.scope.view(self.host, "host")[OPERATION])
+        self.bridge.command.return_value = {"map": OBSERVATORY, "status": "claimed",
+                                           native_inventory_grant.PICKUP: {"guid": GUID, "text": TYPED}}
+        result = await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM)
+        self.assertEqual(await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM), result)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(self.scope.view(self.host, CHARACTER), {})
+
+    async def test_discontinued_hold_expires_and_authorized_retransmission_renews_it(self):
+        await self.publish()
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        with patch.object(drops.time, "monotonic", return_value=100.0):
+            self.assertTrue(self.scope.move(self.host, "host", EPOCH, identity, 1, drops.Motion.HELD, POSE))
+            self.assertTrue(self.scope.view(self.host, CHARACTER)[OPERATION]["held"])
+        with patch.object(drops.time, "monotonic", return_value=103.0):
+            self.assertTrue(self.scope.move(self.host, "host", EPOCH, identity, 1, drops.Motion.HELD, POSE))
+            self.assertNotIn("held", self.scope.view(self.host, CHARACTER)[OPERATION])
+            self.assertTrue(self.scope.move(self.host, "host", EPOCH, identity, 2, drops.Motion.HELD, POSE))
+            self.assertTrue(self.scope.view(self.host, CHARACTER)[OPERATION]["held"])
 
     async def test_destroyed_original_retires_its_escrow_once_without_a_grant(self):
         origin = await self.publish(CHARACTER)

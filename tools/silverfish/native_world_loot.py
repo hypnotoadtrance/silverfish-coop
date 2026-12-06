@@ -649,11 +649,13 @@ class Projection:
         def encode(identity, item):
             if resident is not None:
                 # The native frame requires a mode even for stationary, claimable stock items.
+                held = (item.claim_action == native_guest_drop_record.PICKUP_ACTION
+                        and (player_drops or {}).get(item.claim_target, {}).get("held") is True)
                 moving = item.claim_action is None or (
                     item.claim_action == native_guest_drop_record.PICKUP_ACTION
                     and (resident_drop_motion or {}).get(item.claim_target) is True
                 )
-                mode = ("moving" if moving else "carry",)
+                mode = ("held" if held else "moving" if moving else "carry",)
             elif identity in preview_ids:
                 mode = ("preview-fall",)
             elif item.claim_action is None:
