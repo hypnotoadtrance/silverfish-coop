@@ -627,6 +627,16 @@ namespace
         return avatar && avatar->pawn == view.pawn.Get() && avatar->body == view.body.Get();
     }
 
+    bool weapon_mounted(const View& view, U::UObject* rig, U::UObject* pawn)
+    {
+        if (!reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn ||
+            object(rig, STR("AttachParent")) != view.body.Get() || !reflect::live(object(rig, STR("SkinnedAsset"))))
+            return false;
+        const auto hand = literal(STR("Weapon_Socket01"));
+        auto* socket = property<U::FNameProperty>(rig, STR("AttachSocketName"));
+        return !hand.IsNone() && socket && socket->GetPropertyValueInContainer(rig) == hand;
+    }
+
     bool only_owner(U::UObject* component, bool value)
     {
         Call call{component, STR("/Script/Engine.PrimitiveComponent:SetOnlyOwnerSee"), 1};
@@ -954,6 +964,13 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
         view.stance = descriptor.look.held_kind;
     }
     const auto now = Clock::now();
+    // A live component can lose its mount before the periodic equipment check.
+    if ((view.cycle.length || view.recoil.recovery > 0.) &&
+        !weapon_mounted(view, view.weapon_rig.Get(), avatar.pawn))
+    {
+        retire(view);
+        view.next_check = {};
+    }
     advance_weapon_cycle(world, avatar.pawn, view.weapon_rig.Get(), view.cycle, now);
     if (view.recoil.recovery > 0.)
     {
@@ -991,7 +1008,8 @@ void equipment::sync(U::UWorld* world, const appearance::Descriptor& descriptor,
     auto* type = resolve_class(view.held, !view.tried_load);
     view.tried_load = true;
     if (!type) return;
-    if (!view.components.empty() && std::ranges::all_of(view.components, [](auto& component) { return component.Get(); }))
+    if (!view.components.empty() && weapon_mounted(view, view.weapon_rig.Get(), avatar.pawn) &&
+        std::ranges::all_of(view.components, [](auto& component) { return component.Get(); }))
     {
         mask_stock(view, type);
         project_flashlights(view, light);
@@ -1014,14 +1032,14 @@ bool equipment::play_cycle(U::UWorld* world, U::AActor* listener, std::string_vi
     std::string_view weapon, std::string_view animation)
 {
     const auto found = views.find(player);
-    if (!reflect::live_actor(listener, world) || found == views.end()) return false;
+    if (!U::IsInGameThreadRaw() || !reflect::live_actor(listener, world) || found == views.end()) return false;
     auto& view = found->second;
     auto* pawn = view.pawn.Get();
     auto* rig = view.weapon_rig.Get();
     if (view.world.Get() != world || view.visit != visit || view.held != weapon || pawn == listener ||
         !current_weapon_body(world, player, view) ||
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
-        !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
+        !weapon_mounted(view, rig, pawn)) return false;
     return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle);
 }
 
@@ -1038,7 +1056,7 @@ bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_v
         !current_weapon_body(world, player, view) ||
         (view.stance != appearance::Held::handgun && view.stance != appearance::Held::long_gun) ||
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
-        !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
+        !weapon_mounted(view, rig, pawn)) return false;
     const auto now = template_pose(rig);
     const auto rotation = silverfish::stock_recoil::compose(view.weapon_rest.rotation, angles);
     if (!now || !rotation) return false;
