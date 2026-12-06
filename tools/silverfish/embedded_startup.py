@@ -609,7 +609,7 @@ async def _resident_direct_join(work: Path, directory: Path, mailbox: Path, save
 def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, available=None, steam=None,
                                native_title=False):
     from . import direct_ip, service
-    from .title_join_settings import TitleJoinSettings
+    from .title_join_settings import TitleJoinSettings, rebind_steam_connection
     from .title_session import SessionPlan
 
     def qualify(invite):
@@ -651,16 +651,19 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
         async def start():
             nonlocal engine
             stop_reason = None
+            active_connection = connection
             async with AsyncExitStack() as scope:
                 if steam is not None:
                     endpoint = connection.session()
-                    await scope.enter_async_context(steam.playing(
+                    route = await scope.enter_async_context(steam.playing(
                         endpoint["host"], endpoint["port"], role="guest", network_run=directory / "run",
                         guest_stop_reason=lambda: stop_reason))
+                    if route is not None and route.port != endpoint["port"]:
+                        active_connection = rebind_steam_connection(connection, route)
                 engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=directory,
                                         resident_role=ResidentRole.GUEST)
                 await engine.observe_title()
-                stop_reason = await service.join_game(work, directory, connection, headless, character,
+                stop_reason = await service.join_game(work, directory, active_connection, headless, character,
                                                       resident_engine=engine)
 
         return SessionPlan(start, status, lambda frame: frame.get("character_id") == character

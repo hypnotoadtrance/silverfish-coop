@@ -203,7 +203,7 @@ class JoinForms:
             return self._catalogue_page(note, focus="new-character")
         return await self._create_character(attempt, character)
 
-    async def _recover_creator_route(self):
+    async def _recover_catalogue_route(self):
         previous = self._route
         try:
             replacement = await self._steam.recover_title_route(previous)
@@ -225,7 +225,7 @@ class JoinForms:
         recovered = False
         while True:
             if self._steam_route_closed():
-                if recovered or not await self._recover_creator_route():
+                if recovered or not await self._recover_catalogue_route():
                     return await self._recover_closed_lobby()
                 recovered = True
             try:
@@ -243,7 +243,7 @@ class JoinForms:
                 return self._catalogue_page("Could not create this character.", focus="new-character")
             if not self._steam_route_closed():
                 break
-            if recovered or not await self._recover_creator_route():
+            if recovered or not await self._recover_catalogue_route():
                 return await self._recover_closed_lobby()
             break
         self._index = 0
@@ -364,7 +364,10 @@ class JoinForms:
             return self._page
         screen = self._page.name
         if key != "retry-create" and self._steam_route_closed():
-            return await self._recover_closed_lobby()
+            selecting = (screen == "join-catalogue" and key.startswith("character-")
+                         or (screen, key) == ("join-confirm", "confirm"))
+            if not selecting or not await self._recover_catalogue_route():
+                return await self._recover_closed_lobby()
         if key == "back":
             return await self._back(screen)
         if key in {"previous", "next"}:

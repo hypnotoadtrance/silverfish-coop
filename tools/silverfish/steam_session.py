@@ -200,10 +200,8 @@ class _TitleSteamJoin:
     async def recover_title_route(self, route: SteamRoute) -> SteamRoute | None:
         session = self._session
         async with session._lock:
-            if (session._route is not route or not self._available()
-                    or not session.transport.guest_can_retry(route.lobby)):
-                return None
-            return await self._join(route.lobby, recovering=route)
+            if self._available():
+                return await session._reopen_guest_route(route)
 
     async def cancel_title_route(self, route: SteamRoute) -> None:
         session = self._session
@@ -233,6 +231,18 @@ class SteamSession:
                 and (allow_closed or self.title_join is None or self.transport.lobby == route.lobby)):
             return route
         return None
+
+    async def _reopen_guest_route(self, route: SteamRoute) -> SteamRoute | None:
+        # Both callers already own the session lock. Preserve incoming invites
+        # until the title actually hands off or abandons the old lobby.
+        if (self._route is not route or self.pump.done() or self.transport.lobby is not None
+                or not self.transport.guest_can_retry(route.lobby)):
+            return None
+        replacement = await self.transport.join(route.lobby, recovering=route)
+        if self.pump.done() or self.transport.lobby != replacement.lobby:
+            return None
+        self._route = replacement
+        return replacement
 
     def fingerprint_for(self, address: str, port: int) -> str | None:
         route = self._route_for(address, port)
@@ -367,7 +377,13 @@ class SteamSession:
                 # A confirmed Steam endpoint can outlive its relay before the title hands off.
                 # Keep its lobby identity so cleanup can retain a replacement invite.
                 if guest_route is not None and self.title_join is not None and not self.title_join.route_available(guest_route):
-                    raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
+                    try:
+                        replacement = await self._reopen_guest_route(guest_route)
+                    except (OSError, RuntimeError, ValueError):
+                        replacement = None
+                    if replacement is None:
+                        raise SteamLobbyChanged("The Steam lobby closed before the game could start.")
+                    guest_route = replacement
                 if guest_route is None:
                     self._leave()
                 if role == "guest" and guest_route is None:
@@ -377,7 +393,7 @@ class SteamSession:
                 else:
                     self.title_join._reset_offers()
             async with steam_network_report.capture(self.work, network_run, self.transport, role):
-                yield
+                yield guest_route
         finally:
             departed = None
             allow_rejoin = False

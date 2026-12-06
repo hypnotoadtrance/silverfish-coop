@@ -1490,6 +1490,115 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((retry.lobby, retry.peer_id, retry.fingerprint), (LOBBY, HOST, fingerprint))
                 await guest.title_join.cancel_title_route(retry)
 
+    async def test_saved_character_handoff_rebinds_an_authenticated_steam_relay(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, mailbox = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        store = self.enterContext(CampaignStore(self.directory / "join-campaign"))
+        control = self.enterContext(Control(self.directory / "join-host", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True},
+                                          "fixture password", steam_profile=host.transport.peer_profile)
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, authority.admit,
+                                       authority.disconnected, on_request=authority.guest_request, enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        profile = self.directory / "selected-character"
+        profile.mkdir()
+        saved = profile / "Saved"
+        saved.mkdir()
+        generation = "a" * 32
+        with patch.object(runtime, "private_native_stage", return_value=False):
+            join, settings = embedded_startup._resident_direct_join_plan(
+                self.directory, profile, mailbox, saved, False, available={}, steam=guest, native_title=True,
+            )
+        self.addAsyncCleanup(settings.close)
+        forms = JoinForms(settings, lambda: generation, steam=guest.title_join)
+        self.addAsyncCleanup(forms.close)
+
+        def lose_membership():
+            self.platform.members.remove(GUEST)
+            guest.transport._callback(
+                steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0,
+            )
+            self.assertIsNone(guest.transport.lobby)
+            self.assertTrue(guest.transport.guest_can_retry(LOBBY))
+
+        async with host.playing(role="host"):
+            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+            with (patch.object(service, "staged_build", return_value=BUILD),
+                  patch.object(service, "guest_engine_options", return_value={})):
+                guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+                await self.ready(guest.title_join.poll_invite)
+                self.assertEqual((await forms.open("steam-invite")).name, "join-password")
+                catalogue = await forms.handle("connect", {"password": "fixture password"})
+                self.assertEqual(catalogue.name, "join-catalogue", catalogue.note)
+                await forms.handle("new-character", {})
+                created = GuestCharacter("Returning scout", "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3",
+                                         "kit0|-|1.0000|-|-|-||-")
+                catalogue = await forms.resume_creator(generation, "b" * 32, created)
+                choice, = (row for row in catalogue.choices if row.label == created.name)
+                initial = guest._route
+                lose_membership()
+                confirmation = await forms.handle(choice.key, {})
+                self.assertEqual(confirmation.name, "join-confirm")
+                selected_relay = guest._route
+                self.assertIsNot(selected_relay, initial)
+                selection = await forms.handle("confirm", {})
+                character = selection.join_settings[-1]
+                claim = Claim("join", "c" * 32, generation, join, join_settings=selection.join_settings)
+                resolved = join.resolve_claim(claim)
+                await forms.close()
+                settings.disarm_native()
+                lose_membership()
+                engine = Mock(observe_title=AsyncMock())
+
+                async def start_game(work, directory, connection, headless, character_id, *, resident_engine):
+                    self.assertEqual((work, directory, headless, character_id, resident_engine),
+                                     (self.directory, profile, False, character, engine))
+                    route = guest._route
+                    self.assertIsNot(route, selected_relay)
+                    self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, fingerprint))
+                    self.assertEqual(connection.details["port"], route.port)
+                    verified = await service._character_catalog(connection.session(), None, None)
+                    self.assertEqual(verified["characters"], [{"character_id": character, "name": created.name}])
+                    return "guest_left"
+
+                with (patch.object(embedded_startup, "EmbeddedEngine", return_value=engine),
+                      patch.object(service, "join_game", side_effect=start_game) as start,
+                      patch.object(direct_ip, "connect", wraps=direct_ip.connect) as enroll_again):
+                    await resolved.start()
+                start.assert_awaited_once()
+                engine.observe_title.assert_awaited_once()
+                enroll_again.assert_not_awaited()
+        self.assertIsNone(guest.transport.lobby)
+
+    async def test_failed_saved_character_recovery_keeps_a_newer_steam_invite(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="invite")
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(guest.title_join.poll_invite)
+        original = await guest.title_join.take_invite()
+        self.platform.members.remove(GUEST)
+        guest.transport._callback(
+            steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0,
+        )
+        self.assertTrue(guest.transport.guest_can_retry(LOBBY))
+        newer = LOBBY + 1
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", newer, HOST), 0))
+        await self.ready(lambda: not guest.transport.pending_invites.empty())
+        with patch.object(guest_api, "join_lobby", return_value=0) as join:
+            with self.assertRaises(SteamLobbyChanged):
+                async with guest.playing(original.host, original.port, role="guest"):
+                    self.fail("A failed Steam reconnect must not start the game")
+            join.assert_called_once_with(LOBBY)
+        self.assertTrue(guest.title_join.poll_invite())
+        self.assertEqual(guest.title_join._invite[0], newer)
+        self.assertIsNone(guest.transport.lobby)
+        self.assertEqual(host.transport.lobby, LOBBY)
+
     async def test_closed_lobby_between_character_confirmation_and_start_keeps_the_replacement_invite(self):
         host_api, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, mailbox = await self.start(GUEST, native_title=True)

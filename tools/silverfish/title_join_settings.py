@@ -141,6 +141,14 @@ def _roster(value) -> Roster:
     return rows
 
 
+def rebind_steam_connection(connection: direct_ip.Connection, route: SteamRoute) -> direct_ip.Connection:
+    endpoint = connection.session()
+    if (endpoint["host"] != "127.0.0.1" or route.host != endpoint["host"] or not 0 < route.port <= 65535
+            or sha256(endpoint["certificate"].encode("utf-8")).hexdigest() != route.fingerprint):
+        raise _DraftError("direct_identity_verification_failed")
+    return direct_ip.Connection(dict(endpoint, port=route.port))
+
+
 def _remove(path: Path):
     try:
         path.unlink(missing_ok=True)
@@ -300,13 +308,11 @@ class TitleJoinSettings:
         draft = self._native_draft(generation, import_id)
         endpoint = draft.connection.session()
         if ((new.lobby, new.peer_id, new.fingerprint) != (old.lobby, old.peer_id, old.fingerprint)
-                or (endpoint["host"], endpoint["port"]) != (old.host, old.port)
-                or old.host != "127.0.0.1" or new.host != old.host or not 0 < new.port <= 65535
-                or sha256(endpoint["certificate"].encode("utf-8")).hexdigest() != old.fingerprint):
+                or (endpoint["host"], endpoint["port"]) != (old.host, old.port)):
             raise _DraftError("direct_identity_verification_failed")
         # The Steam worker has rejoined the same lobby and verified its owner and
         # certificate. Only the address of the private loopback relay can change.
-        draft.connection = direct_ip.Connection(dict(endpoint, host=new.host, port=new.port))
+        draft.connection = rebind_steam_connection(draft.connection, new)
 
     async def connect_native(self, generation: str, address: str, port: str, password: str = "",
                              fingerprint: str | None = None) -> NativeJoinCatalog:
