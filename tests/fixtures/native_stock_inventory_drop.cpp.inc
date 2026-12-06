@@ -27,7 +27,8 @@ namespace
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
-        if (name == "ammo") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
+        if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest")
+            return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
         if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};
         if (name == "ammo-split-guest")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 207, -1, 201};
@@ -418,6 +419,14 @@ namespace
         const auto first = input.substr(0, separator), rest = input.substr(separator + 1);
         if (request.action == 118)
         {
+            if (first == "destroy-original")
+            {
+                auto* actor = stock_drop_actor(world, rest);
+                if (!actor || silverfish::native_transport::find_resident_dropped_actor(world, local, rest) != actor)
+                    return "stock_drop_fixture_original_unqualified";
+                actor->K2_DestroyActor();
+                return "stock-drop-original-destroyed";
+            }
             if (first == "selected" || first == "released")
             {
                 const auto guid = stock_merchant_identity(rest);

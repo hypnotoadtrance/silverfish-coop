@@ -27,6 +27,7 @@ class DropCase:
     remainder: int = 0
     interrupt_receipt: bool = False
     drawn: bool = False
+    retire_original: bool = False
 
     @property
     def seed_quantity(self):
@@ -53,6 +54,8 @@ CASES = (
     DropCase("utility", "a", "/Game/Classes/Equipment/Eqp_Flashlight.Eqp_Flashlight_C", 1, 0),
     DropCase("sidearm-held-host", "b", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
     DropCase("sidearm-held-guest", "a", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
+    DropCase("ammo-retire-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
+    DropCase("ammo-retire-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
 )
 PUBLISHED = "native_resident_inventory_drop_published"
 CLAIMED = "native_resident_inventory_drop_claimed"
@@ -227,6 +230,13 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     projection = await _projected(worker, identity, case, published["drop_id"])
     assert projection["actor"] == actor, (actor, projection)
     _write(shared, identity, case, "origin-adopted", drop_id=published["drop_id"], actor=actor)
+    if case.retire_original:
+        visible = await _read(shared, identity, case, "other-visible")
+        assert visible["drop_id"] == published["drop_id"]
+        assert not await _action(fixture, 118, f"destroy-original|{actor}", "stock-drop-original-destroyed")
+        await _retired(fixture, actor)
+        _drop_delta(before, await _inventory(fixture, case), seed, case)
+        return
     await _read(shared, identity, case, "claim")
     if recovery is not None:
         await wait_for(lambda: recovery.get("replayed"), "the original drop receipt after reconnect", timeout=38)
@@ -289,6 +299,12 @@ async def _claim(shared, identity, fixture, worker, case, before):
                 await asyncio.sleep(.1)
     except TimeoutError as error:
         raise AssertionError(f"Drop {drop_id} projected at {local_position}, expected {published['settled']}") from error
+    if case.retire_original:
+        _write(shared, identity, case, "other-visible", drop_id=drop_id, actor=actor, world_position=local_position)
+        await _retired(fixture, actor)
+        assert await _inventory(fixture, case) == before
+        _write(shared, identity, case, "other-retired", drop_id=drop_id, verified=True)
+        return
     approaches = []
     check_approaches = not case.stackable
     try:
@@ -474,6 +490,24 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
 
         if case.claimant == "b":
             claim_job = tasks.create_task(_claim(shared, identity, fixture, host, case, receiver))
+        if case.retire_original:
+            def retired():
+                matches = [row for row in worker_events(host.control)
+                           if row["event"] == "native_resident_inventory_drop_retired" and row.get("guid") == dropped]
+                assert len(matches) <= 1, matches
+                return matches[0] if matches else None
+
+            event = await wait_for(retired, "the original drop retirement on the host", timeout=11)
+            assert (event["drop_id"], event["owner"]) == (published["drop_id"], owner), event
+            observed = await _read(shared, identity, case, "other-retired")
+            assert observed["verified"] and observed["drop_id"] == event["drop_id"], observed
+            assert (await _read(shared, identity, case, "guest-proof"))["verified"]
+            assert published["drop_id"] not in host.resident_drops.view(host, owner)
+            assert await _inventory(fixture, case, recipient) == receiver
+            no_save(engine, checkpoint, revision, before)
+            _write(shared, identity, case, "host-proof", verified=True, birth=born, published=published,
+                   retired=event, projection=observed, checkpoint_unchanged=True)
+            return
         pressed = await _read(shared, identity, case, "pressed")
         claim = await _receipt(host, CLAIMED, case, owner, dropped)
         assert (claim["drop_id"], claim["claimed_by"]) == (published["drop_id"], claimant), claim

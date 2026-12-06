@@ -3298,6 +3298,9 @@ class Host:
             if set(request) != {"action", "operation_id", "target"}:
                 return {"ok": False, "error": "native_drop_invalid_motion"}
             try:
+                if isinstance(request["target"], str) and request["target"].startswith("gone@"):
+                    retired = resident_drops.decode_retirement(request["target"])
+                    return {"ok": self.resident_drops.retire_original(self, character, *retired)}
                 pose = resident_drops.decode_settled_pose(request["target"])
             except ValueError:
                 return {"ok": False, "error": "native_drop_invalid_motion"}
@@ -5890,7 +5893,10 @@ class Host:
 
         for _, scope, donor, identity, awake, pose in bridge.resident_drop_motion(area, host_epoch=epoch):
             if (scope, donor) == (save_scope, pawn):
-                self.resident_drops.move(self, "host", epoch, identity, time.monotonic_ns(), awake, pose)
+                if awake is None:
+                    self.resident_drops.retire_original(self, "host", epoch, identity)
+                else:
+                    self.resident_drops.move(self, "host", epoch, identity, time.monotonic_ns(), awake, pose)
         for scope, owner_map, donor, target in bridge.resident_host_drop_presses():
             if (scope, owner_map, donor) != seat:
                 continue
@@ -9793,11 +9799,11 @@ class Client:
             await asyncio.sleep(delay)
             delay = min(.65, delay * 2)
 
-    async def report_resident_drop_settled(self, scope, packet):
+    async def report_resident_drop_state(self, scope, target):
         if self.stock_interaction_scope() != scope:
             return
         try:
-            await self.gameplay_action(resident_drops.MOTION, uuid.uuid4().hex, resident_drops.encode_settled_pose(packet))
+            await self.gameplay_action(resident_drops.MOTION, uuid.uuid4().hex, target)
         except (OSError, RuntimeError, ValueError, link.LinkError) as error:
             self.control.event("native_resident_inventory_drop_motion_deferred", reason=str(error))
 
@@ -9806,6 +9812,11 @@ class Client:
         try:
             for visit, save_scope, _, identity, awake, transform in self.bridge.resident_drop_motion(scope[2]):
                 if visit != scope or save_scope != selected:
+                    continue
+                if awake is None:
+                    if identity not in drop_requests:
+                        drop_requests[identity] = asyncio.create_task(
+                            self.report_resident_drop_state(scope, f"gone@{scope[1]}@{identity}"))
                     continue
                 packet = resident_drops.pack_pose(scope[1], identity, time.monotonic_ns(), awake, transform)
                 poses.append((identity, awake, packet))
@@ -9819,7 +9830,8 @@ class Client:
                     if send_pose is not None:
                         send_pose(packet)
                     if not awake and identity not in drop_requests:
-                        drop_requests[identity] = asyncio.create_task(self.report_resident_drop_settled(scope, packet))
+                        drop_requests[identity] = asyncio.create_task(self.report_resident_drop_state(
+                            scope, resident_drops.encode_settled_pose(packet)))
 
     @staticmethod
     async def wait_stock_input(ready: asyncio.Event | None, timeout: float = .012) -> None:

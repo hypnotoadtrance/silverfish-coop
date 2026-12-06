@@ -171,13 +171,15 @@ def parse_motion(raw, area, *, host_epoch=None):
             if not record.valid_id(session):
                 return None
             visit = (session, epoch, area, pawn)
-        if len(pose) != 9:
+        if not (owner_map == area and record.valid_id(identity) and record.valid_id(epoch)
+                and record.valid_id(scope) and record.pawn_matches(area, pawn)):
             return None
-        transform = _transform(list(map(float, pose)))
-        if (owner_map == area and awake in ("0", "1") and record.valid_id(identity)
-                and record.valid_id(epoch) and record.valid_id(scope)
-                and record.pawn_matches(area, pawn) and valid_item_transform(transform)):
-            return visit, scope, pawn, identity, awake == "1", transform
+        if awake == "gone" and not pose:
+            return visit, scope, pawn, identity, None, None
+        if len(pose) == 9 and awake in ("0", "1"):
+            transform = _transform(list(map(float, pose)))
+            if valid_item_transform(transform):
+                return visit, scope, pawn, identity, awake == "1", transform
     except (UnicodeError, ValueError, IndexError, TypeError):
         pass
     return None
@@ -185,6 +187,13 @@ def parse_motion(raw, area, *, host_epoch=None):
 
 def _transform(values):
     return {"position": values[:3], "rotation": values[3:6], "scale": values[6:]}
+
+
+def decode_retirement(body):
+    parts = body.split("@") if isinstance(body, str) and len(body) == 70 else []
+    if len(parts) != 3 or parts[0] != "gone" or not all(map(record.valid_id, parts[1:])):
+        raise ValueError("Invalid stock drop retirement")
+    return parts[1], parts[2]
 
 
 def pack_pose(epoch, identity, sequence, awake, transform):
@@ -268,6 +277,39 @@ class HostDrops:
         self.motion = {}
         self.outgoing = {}
         self.retired_slots = set()
+        self.retired_origins = OrderedDict()
+
+    def retire_original(self, host, character, epoch, identity):
+        if (host.zone_epoch != epoch or host.transitioning or host.stopping or host.party["wipe"]
+                or host.last_game.get("state") != "hosting"):
+            return False
+        owner = epoch, character
+        if self.retired_origins.get(identity) == owner:
+            return True
+        if self.applying or self.pending:
+            return False
+        for drop_id, (visit, donor, _) in self.actors.items():
+            if (visit, donor) != owner or native_world_loot.player_drop_identity(drop_id) != identity:
+                continue
+            ledger = host.party.get(record.STATE, {})
+            row = ledger.get(drop_id)
+            if (not row or row.get("enemy") or row["owner"] != character or row["claim_id"] is not None
+                    or row["map"] != host.last_game.get("map")):
+                return False
+            if row["escrow"].get("pending") is True:
+                self.retired_slots.add(row["escrow"]["slot"])
+            del ledger[drop_id]
+            del self.actors[drop_id]
+            self.motion.pop(drop_id, None)
+            self.outgoing.pop(drop_id, None)
+            self.retired_origins[identity] = owner
+            if len(self.retired_origins) > record.MAX_DROPS:
+                self.retired_origins.popitem(last=False)
+            host.pending_host_save = True
+            host.control.event("native_resident_inventory_drop_retired", drop_id=drop_id, owner=character,
+                               guid=row["guid"], map=row["map"])
+            return True
+        return False
 
     def move(self, host, character, epoch, identity, sequence, awake, transform):
         if host.zone_epoch != epoch or host.transitioning or host.last_game.get("state") != "hosting":

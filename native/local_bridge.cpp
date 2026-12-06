@@ -2571,7 +2571,12 @@ namespace
         std::string session, visit, scope, map;
     };
     thread_local ResidentHostDropView resident_host_drop_view;
-    thread_local std::map<std::string, world_loot::ResidentOwnedMotion> resident_drop_motion;
+    struct PublishedDropMotion
+    {
+        world_loot::ResidentOwnedMotion sample;
+        BridgeClock::time_point sent;
+    };
+    thread_local std::map<std::string, PublishedDropMotion> resident_drop_motion;
 
     namespace resident_ladder { void clear_guest(); }
 
@@ -2942,17 +2947,31 @@ namespace
     void publish_resident_drop_motion(const world_loot::ResidentSeat& seat, std::string_view prefix)
     {
         const auto samples = world_loot::resident_owned_motion(seat);
+        const auto now = BridgeClock::now();
         std::erase_if(resident_drop_motion, [&](const auto& previous) {
             return std::ranges::find(samples, previous.first, &world_loot::ResidentOwnedMotion::id) == samples.end();
         });
         for (const auto& sample : samples)
         {
             const auto before = resident_drop_motion.find(sample.id);
-            if (before != resident_drop_motion.end() && sample.awake == before->second.awake &&
-                std::ranges::equal(sample.transform, before->second.transform, [](double a, double b) {
-                    return std::abs(a - b) < .05;
-                })) continue;
+            // Repeat a loss until the authoritative drop disappears from the frame.
+            // The first notice can race a pending inventory claim or a transport retry.
+            if (before != resident_drop_motion.end() && before->second.sample.gone == sample.gone)
+            {
+                if (sample.gone && now - before->second.sent < std::chrono::milliseconds{500}) continue;
+                if (!sample.gone && sample.awake == before->second.sample.awake &&
+                    std::ranges::equal(sample.transform, before->second.sample.transform, [](double a, double b) {
+                        return std::abs(a - b) < .05;
+                    })) continue;
+            }
             std::string row{prefix};
+            if (sample.gone)
+            {
+                row.append(sample.id).append("\tgone\n");
+                if (!silverfish::local_bridge::queue_input(std::move(row))) return;
+                resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now});
+                continue;
+            }
             row.append(sample.id).append(sample.awake ? "\t1" : "\t0");
             for (const auto value : sample.transform)
             {
@@ -2961,7 +2980,7 @@ namespace
             }
             row.push_back('\n');
             if (!silverfish::local_bridge::queue_input(std::move(row))) return;
-            resident_drop_motion.insert_or_assign(sample.id, sample);
+            resident_drop_motion.insert_or_assign(sample.id, PublishedDropMotion{sample, now});
         }
     }
 

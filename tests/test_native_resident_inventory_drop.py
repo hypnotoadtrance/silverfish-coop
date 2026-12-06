@@ -71,6 +71,19 @@ class DropProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             drops.unpack_pose(data[:-1])
 
+    def test_destroyed_original_has_a_distinct_scoped_motion_notice(self):
+        guest = drops.MOTION_INPUT + "\t".join([SESSION, EPOCH, SCOPE, OBSERVATORY, GUEST, OPERATION, "gone"]).encode()
+        host = drops.HOST_MOTION_INPUT + "\t".join([SCOPE, OBSERVATORY, HOST, OPERATION, "gone"]).encode()
+        self.assertEqual(drops.parse_motion(guest, OBSERVATORY),
+                         ((SESSION, EPOCH, OBSERVATORY, GUEST), SCOPE, GUEST, OPERATION, None, None))
+        self.assertEqual(drops.parse_motion(host, OBSERVATORY, host_epoch=EPOCH),
+                         (None, SCOPE, HOST, OPERATION, None, None))
+        self.assertIsNone(drops.parse_motion(guest, CROSSROADS))
+        self.assertIsNone(drops.parse_motion(guest + b"\t1", OBSERVATORY))
+        self.assertEqual(drops.decode_retirement(f"gone@{EPOCH}@{OPERATION}"), (EPOCH, OPERATION))
+        with self.assertRaises(ValueError):
+            drops.decode_retirement(f"gone@{EPOCH}@invalid")
+
     def test_split_drop_carries_a_distinct_source_and_positive_remainder(self):
         columns = [*COLUMNS, DESTINATION, "6"]
         encoded = drops.encode_report(EPOCH, columns, OBSERVATORY)
@@ -266,6 +279,33 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.scope.move(self.host, CHARACTER, EPOCH, identity, 3, False, POSE))
         self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 2, True, POSE))
         self.assertFalse(self.scope.view(self.host, "host")[OPERATION]["moving"])
+
+    async def test_destroyed_original_retires_its_escrow_once_without_a_grant(self):
+        origin = await self.publish(CHARACTER)
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        self.assertFalse(self.scope.retire_original(self.host, "host", EPOCH, identity))
+        self.assertFalse(self.scope.retire_original(self.host, CHARACTER, SCOPE, identity))
+        self.assertFalse(self.scope.retire_original(self.host, CHARACTER, EPOCH, CLAIM))
+        self.scope.applying = True
+        self.assertFalse(self.scope.retire_original(self.host, CHARACTER, EPOCH, identity))
+        self.scope.applying = False
+        self.host.pending_host_save = False
+        self.assertTrue(self.scope.retire_original(self.host, CHARACTER, EPOCH, identity))
+        self.assertTrue(self.scope.retire_original(self.host, CHARACTER, EPOCH, identity))
+        self.assertEqual(self.scope.view(self.host, "host"), {})
+        self.assertEqual(records.active_frames(self.host.party, {CHARACTER}), [])
+        self.assertTrue(self.host.pending_host_save)
+        self.assertFalse(self.scope.move(self.host, CHARACTER, EPOCH, identity, 1, False, POSE))
+        self.assertEqual(await self.publish(CHARACTER), origin)
+        with self.assertRaisesRegex(party.RuleError, "native_drop_unavailable"):
+            await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, f"{EPOCH}@{OPERATION}", CLAIM)
+        await self.scope.reconcile(self.host, self.bridge)
+        self.bridge.command.assert_awaited_with("native-loot-release-escrows", f"SFCoop_{OPERATION}",
+                                               timeout=2, update_status=False)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        events = [call for call in self.host.control.event.call_args_list
+                  if call.args[0] == "native_resident_inventory_drop_retired"]
+        self.assertEqual(len(events), 1)
 
     async def test_enemy_drop_uses_exact_escrow_and_guest_claim_survives_a_repeated_request(self):
         with self.assertRaisesRegex(party.RuleError, "native_drop_scope_unavailable"):

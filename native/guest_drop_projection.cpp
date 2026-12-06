@@ -192,6 +192,14 @@ namespace
         return live(actor) && boolean(actor, STR("bActorIsBeingDestroyed"), false);
     }
 
+    bool lost_original(const Projection& entry)
+    {
+        // Streamed stock births can vanish with their room and be restored later.
+        if (!entry.lease.resident || !entry.actor.stock_original || entry.actor.enemy_original) return false;
+        auto* actor = entry.actor.object.Get();
+        return !live(actor) || boolean(actor, STR("bActorIsBeingDestroyed"), true);
+    }
+
     bool enabled()
     {
         std::array<char, 2> value{};
@@ -367,7 +375,7 @@ namespace
         next_check = now + std::chrono::milliseconds(100);
         for (auto& entry : std::span{projections}.first(active_projection_slots))
         {
-            if (!entry.actor.object.Get()) continue;
+            if (!entry.actor.object.Get() && !lost_original(entry)) continue;
             // A scoped stock original must survive an expired projection lease so
             // the next confirmed frame can retire it if another seat claimed it.
             const bool retained_original = entry.lease.resident && entry.actor.stock_original;
@@ -376,7 +384,8 @@ namespace
             else if (!scope_current(entry.lease)) conceal(entry);
             else if (entry.lease.preview_press && now >= entry.lease.preview_until) restore_pickup_preview(entry);
         }
-        while (active_projection_slots && !projections[active_projection_slots - 1].actor.object.Get())
+        while (active_projection_slots && !projections[active_projection_slots - 1].actor.object.Get() &&
+               !lost_original(projections[active_projection_slots - 1]))
             --active_projection_slots;
     }
 
@@ -1418,6 +1427,11 @@ namespace
 
     const char* upsert_original(Projection& entry, Lease next, U::AActor* actor, U::UClass* type, bool enemy_original)
     {
+        if (lost_original(entry))
+        {
+            entry.lease.expiry = next.expiry;
+            return "stock_drop_projection_original_retired";
+        }
         auto* box = object(actor, STR("Box"));
         auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
         auto* claimed = projection_for(actor);
@@ -1522,7 +1536,13 @@ namespace silverfish::native_guest_drop_projection
             auto& lease = entry.lease;
             auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
             if ((!entry.actor.stock_original && !entry.actor.restored_stock_drop) || !resident_scope_matches(lease, seat) ||
-                !scope_current(lease) || !managed_item(entry, actor)) continue;
+                !scope_current(lease)) continue;
+            if (lost_original(entry))
+            {
+                rows.push_back({.id = lease.id, .gone = true});
+                continue;
+            }
+            if (!managed_item(entry, actor)) continue;
             auto location = actor->K2_GetActorLocation();
             const auto rotation = actor->K2_GetActorRotation();
             auto scale = actor->GetActorScale3D();
@@ -1594,7 +1614,9 @@ namespace silverfish::native_guest_drop_projection
             });
             if (slot == slots.end())
             {
-                slot = std::ranges::find_if(slots, [](const Projection& entry) { return !mutable_actor(entry.actor.object.Get()); });
+                slot = std::ranges::find_if(slots, [](const Projection& entry) {
+                    return !mutable_actor(entry.actor.object.Get()) && !lost_original(entry);
+                });
                 // The engine can finish retiring the stock actor after its lease was removed.
                 // Reuse the storage only after clearing that actor's original-binding metadata.
                 if (slot != slots.end()) clear(*slot);
