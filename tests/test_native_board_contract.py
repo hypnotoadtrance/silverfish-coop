@@ -374,6 +374,21 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_count, 3)
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_board_callback_fee_can_exceed_the_stock_payout_without_replaying(self):
+        host = self.host()
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(EYE, "turnin", "inspect", 2, board.COMPLETE, cash=100, xp=1),
+            result(EYE, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, callback=(-112, 2)),
+            result(EYE, "turnin", "inspect", board.COMPLETE, None),
+        ]))
+        paid = await board.perform(host, bridge, "guest", "turnin", EYE)
+        replay = await board.perform(host, bridge, "guest", "turnin", EYE)
+        self.assertEqual((paid["cash"], paid["xp"], paid["wallet"]), (-12, 3, 5))
+        self.assertEqual(host.party["economy"]["wallet"], 5)
+        self.assertEqual(replay, {**paid, "effect": "native_quest_already_settled"})
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+        host.checkpoint_native.assert_not_awaited()
+
     def test_board_callback_bonus_requires_an_applied_turnin_and_exact_balances(self):
         for verb, mode in (("turnin", "inspect"), ("start", "apply")):
             with self.subTest(verb=verb, mode=mode):
@@ -386,6 +401,8 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
             board._receipt("guest", before, {**applied, "cash_after": applied["cash_after"] + 1})
         with self.assertRaisesRegex(RuntimeError, "differs from its inspected recipe"):
             board._receipt("guest", before, {**applied, "cash": applied["cash"] + 1})
+        with self.assertRaisesRegex(ValueError, "Invalid board callback reward totals"):
+            result(EYE, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, callback=(-118, 2))
 
     async def test_black_market_turnin_checks_the_live_dead_drop_before_returning_a_retained_receipt(self):
         host = self.host()

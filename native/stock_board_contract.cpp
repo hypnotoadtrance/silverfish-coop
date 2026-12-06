@@ -1669,8 +1669,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         return proof.after == proof.expected;
     };
     const auto verify_payout = [&] {
-        return read_result() && proof.cash_after == proof.cash_before + proof.cash &&
-            proof.xp_after == proof.xp_before + proof.xp;
+        return read_result() && proof.cash_after == static_cast<std::int64_t>(proof.cash_before) + proof.cash &&
+            proof.xp_after == static_cast<std::int64_t>(proof.xp_before) + proof.xp;
     };
     bool callback_flags_tracked = true;
     try
@@ -1748,10 +1748,11 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                         callback.receiver.Get()->ProcessEvent(static_cast<U::UFunction*>(callback.function.Get()), &parameter);
                     }
                     if (!still_bound() || !read_result()) return false;
-                    // The verified stock payout and the synchronous authored bonus share one receipt.
+                    // Stock callbacks can also debit the wallet. Settle the actual change with the payout.
                     const auto extra_cash = static_cast<std::int64_t>(proof.cash_after) - paid_cash;
                     const auto extra_xp = static_cast<std::int64_t>(proof.xp_after) - paid_xp;
-                    if (extra_cash < 0 || extra_xp < 0 || !std::in_range<int>(proof.cash + extra_cash) ||
+                    if (proof.cash_before < 0 || proof.cash_after < 0 || !std::in_range<int>(extra_cash) ||
+                        extra_xp < 0 || !std::in_range<int>(proof.cash + extra_cash) ||
                         !std::in_range<int>(proof.xp + extra_xp)) return false;
                     proof.callback_cash = static_cast<int>(extra_cash);
                     proof.callback_xp = static_cast<int>(extra_xp);

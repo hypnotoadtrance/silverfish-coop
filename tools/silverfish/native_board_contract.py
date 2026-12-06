@@ -138,10 +138,12 @@ def parse(fields):
     proof["followups"] = _parse_followups(fields[23] if len(fields) >= 24 else "-", proof)
     if len(fields) == 25:
         if ((proof["verb"], proof["mode"], proof["state"]) != ("turnin", "apply", "applied")
-                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9}),(?:0|[1-9][0-9]{0,9})", fields[24])):
+                or not re.fullmatch(r"(?:0|-?[1-9][0-9]{0,9}),(?:0|[1-9][0-9]{0,9})", fields[24])):
             raise ValueError("Invalid board callback reward")
         cash, xp = map(int, fields[24].split(","))
-        if not (cash or xp) or max(proof["cash"] + cash, proof["xp"] + xp) >= 2**31:
+        if (not (cash or xp) or not -2**31 <= cash < 2**31
+                or not -2**31 <= proof["cash"] + cash < 2**31 or not 0 <= proof["xp"] + xp < 2**31
+                or not all(0 <= proof[key] < 2**31 for key in ("cash_before", "cash_after"))):
             raise ValueError("Invalid board callback reward totals")
         proof["callback_rewards"] = cash, xp
     return proof
