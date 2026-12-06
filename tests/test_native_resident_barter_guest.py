@@ -73,7 +73,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
     def set_state(self, state):
         self.client.last_game[guest.SESSION] = guest.parse_session([guest.SESSION_ROW, state, *STATUS])
 
-    async def respond(self, action, operation, target):
+    async def respond(self, action, operation, target, *, screen=None):
         proof = self.catalog if action == host.CATALOG else {**self.exchange, "operation_id": operation}
         report = {**proof, "session": SESSION, "visit": VISIT, "pawn": HOST_PAWN}
         return host._Response.build(report).frame(operation, OWNER)
@@ -96,15 +96,16 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.view.sync(self.client, True)
         await self.view.task
         self.assertNotEqual(HOST_PAWN, PAWN)
+        self.assertEqual(self.client.gameplay_action.await_args.kwargs, {"screen": 3})
         self.client.bridge.command.assert_awaited_once()
         self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
 
     async def test_catalog_does_not_block_gameplay_and_close_cancels_old_reply(self):
         waiting = asyncio.Event()
 
-        async def slow_catalog(*args):
+        async def slow_catalog(*args, **kwargs):
             await waiting.wait()
-            return await self.respond(*args)
+            return await self.respond(*args, **kwargs)
 
         self.client.gameplay_action.side_effect = slow_catalog
         await self.view.sync(self.client, True)
@@ -123,12 +124,12 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         entered, dropped = asyncio.Event(), asyncio.Event()
         self.client.stock_interaction_scope = lambda: scope if connected else None
 
-        async def interrupted(*args):
+        async def interrupted(*args, **kwargs):
             if not entered.is_set():
                 entered.set()
                 await dropped.wait()
                 raise TimeoutError("catalogue reply lost")
-            return await self.respond(*args)
+            return await self.respond(*args, **kwargs)
 
         self.client.gameplay_action.side_effect = interrupted
         await self.view.sync(self.client, True)
@@ -169,7 +170,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
                          (guest.BUSY, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "4"))
 
     async def test_delayed_busy_reply_leaves_the_reopened_screen_alone(self):
-        async def busy_after_reopen(*args):
+        async def busy_after_reopen(*args, **kwargs):
             self.client.last_game[guest.SESSION] = guest.parse_session(
                 [guest.SESSION_ROW, "opening", "5", *STATUS[1:]])
             raise ValueError(stock.HOST_TRADING)
@@ -183,12 +184,12 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.open_view()
         attempts = 0
 
-        async def dropped_reply(*args):
+        async def dropped_reply(*args, **kwargs):
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 raise TimeoutError()
-            return await self.respond(*args)
+            return await self.respond(*args, **kwargs)
 
         self.client.gameplay_action.side_effect = dropped_reply
         event = await self.confirmation()
@@ -232,10 +233,10 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.open_view()
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def hold_reply(*args):
+        async def hold_reply(*args, **kwargs):
             entered.set()
             await release.wait()
-            return await self.respond(*args)
+            return await self.respond(*args, **kwargs)
 
         self.client.gameplay_action.side_effect = hold_reply
         await self.confirmation()
@@ -263,12 +264,12 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         entered, dropped = asyncio.Event(), asyncio.Event()
         self.client.stock_interaction_scope = lambda: scope if connected else None
 
-        async def interrupted(*args):
+        async def interrupted(*args, **kwargs):
             if not entered.is_set():
                 entered.set()
                 await dropped.wait()
                 raise TimeoutError("committed trade reply lost")
-            return await self.respond(*args)
+            return await self.respond(*args, **kwargs)
 
         self.client.gameplay_action.side_effect = interrupted
         await self.confirmation()
@@ -298,7 +299,7 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         await self.open_view()
         entered = asyncio.Event()
 
-        async def hold_reply(*_args):
+        async def hold_reply(*_args, **_kwargs):
             entered.set()
             await asyncio.Future()
 

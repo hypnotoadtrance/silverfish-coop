@@ -305,7 +305,9 @@ namespace
 
 std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const std::string_view> fields)
 {
-    if (!U::IsInGameThreadRaw() || fields.size() != (catalog ? 6 : 11)) return {};
+    namespace access = silverfish::stock_trade_menu;
+    const std::size_t required = catalog ? 6 : 11;
+    if (!U::IsInGameThreadRaw() || (fields.size() != required && fields.size() != required + 1)) return {};
     const auto reply = [&](std::string_view error) {
         std::string row;
         columns(row, {"native-resident-barter-reply", "1", fields[0], catalog ? "catalog" : "exchange",
@@ -313,6 +315,14 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
             error.empty() ? std::string_view{"-"} : error});
         return row;
     };
+    std::uint64_t screen{};
+    if (fields.size() > required)
+    {
+        const auto input = fields.back();
+        const auto [next, error] = std::from_chars(input.data(), input.data() + input.size(), screen);
+        if (error != std::errc{} || next != input.data() + input.size() || !screen || screen > access::max_sequence)
+            return reply("barter_refused_arguments");
+    }
     const auto host = world && observation::world_package(world) == fields[2] ?
         silverfish::native_host_resume::observe_ordinary(world, std::nullopt) : std::nullopt;
     if (!host || host->phase != observation::Phase::hosting || !host->roster || !host->connection ||
@@ -327,8 +337,8 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
     auto* owner = silverfish::native_guest_item::shared_npc_reference(fields[5], world);
     auto* trader = npc::child(owner, STR("BarterRef"));
     if (!owner || npc::linked_npc(trader, world) != owner) trader = nullptr;
-    const bool reserved = trader && silverfish::stock_trade_menu::occupied(
-        host->connection->controller, trader, npc::screen_class, STR("Trader"));
+    const bool reserved = trader && !access::available(
+        *host->connection, member->pawn, trader, access::Kind::barter, screen, catalog);
     std::optional<barter::NpcBarterGuid> transient;
     if (auto* saving = npc::property<U::FBoolProperty>(trader, STR("Save"));
         saving && !saving->GetPropertyValueInContainer(trader))
@@ -343,7 +353,11 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
         if (reserved) return reply("barter_refused_host_is_trading");
         const auto result = barter::read_npc_catalog({member->pawn, save, canonical, trader, transient});
         auto out = reply(result.error);
-        if (result.error.empty()) catalog_body(out, result.catalog);
+        if (result.error.empty())
+        {
+            catalog_body(out, result.catalog);
+            access::reserve(member->pawn, trader, access::Kind::barter, screen);
+        }
         return out;
     }
     const auto result = exchange(member->pawn, save, canonical, trader, reserved, fields, transient);
@@ -392,5 +406,7 @@ std::string resident::dispatch_guest(U::UWorld* world, std::span<const std::stri
 
 void resident::clear_host()
 {
-    if (U::IsInGameThreadRaw()) receipts.clear();
+    if (!U::IsInGameThreadRaw()) return;
+    receipts.clear();
+    silverfish::stock_trade_menu::listening = {};
 }

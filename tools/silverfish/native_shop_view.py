@@ -298,6 +298,8 @@ class ShopView:
                 self.settling_visit = (*epoch, area, pawn)
                 action = f"native-finite-shop-{kind}"
                 options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
+                if resident:
+                    options["screen"] = sequence
 
                 def send():
                     return client.gameplay_action(action, operation, f"{guid}@{price}", **options)
@@ -498,9 +500,11 @@ class ShopView:
             adopt_menu_reply(client, snapshot)
 
     async def _listing(self, client, scope, operation, *, recover=False):
-        session, visit, _, area, pawn, actor = scope
+        session, visit, sequence, area, pawn, actor = scope
         resident = getattr(client, "last_game", {}).get("native_resident_guest_status") is True
         options = {"merchant": actor} if resident or actor == CASTAWAY_ACTOR else {}
+        if resident:
+            options["screen"] = sequence
 
         def send():
             return client.gameplay_action("native-finite-shop-list", operation, None, **options)

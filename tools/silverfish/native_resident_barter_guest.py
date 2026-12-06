@@ -190,7 +190,7 @@ def _local_menu(client, row):
 
 
 async def _proof(client, command, menu, operation, target):
-    response = await client.gameplay_action(command, operation, target)
+    response = await client.gameplay_action(command, operation, target, screen=menu.screen.opened)
     result = await host.read_response(client, command, target, operation, response)
     report = result[host.RESULT]
     screen = menu.screen

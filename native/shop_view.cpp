@@ -369,6 +369,23 @@ namespace
     void intercept(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* action, const void* parameters)
     {
         if (!Unreal::IsInGameThreadRaw() || !actor || !action || iteration.OriginalFunctionCallPrevented()) return;
+        namespace access = silverfish::stock_trade_menu;
+        if (actor == access::listening.controller.Get() && parameters &&
+            action->GetFName() == Unreal::FName{STR("AddMenu"), Unreal::FNAME_Find} &&
+            action == find<Unreal::UFunction>(STR("/Game/Classes/Player/PlayerControler_FP.PlayerControler_FP_C:AddMenu")) &&
+            action->GetNumParms() == 1 && action->GetParmsSize() == sizeof(void*) && !action->GetReturnProperty())
+        {
+            auto* argument = field<Unreal::FObjectProperty>(action, STR("Menu"));
+            auto* pawn = argument && argument->GetOffset_Internal() == 0 && argument->HasAnyPropertyFlags(Unreal::CPF_Parm)
+                ? access::blocked_host_pawn(actor, read(argument, parameters)) : nullptr;
+            if (pawn)
+            {
+                iteration.PreventOriginalFunctionCall();
+                if (iteration.OriginalFunctionCallPrevented())
+                    silverfish::stock_alert::show(pawn, access::busy_message);
+                return;
+            }
+        }
         silverfish::finite_shop::observe_stock_save(actor, action);
         if (actor != scope.shop.Get() || action != scope.action || !parameters || !current()) return;
         auto* pawn = read(scope.player_arg, parameters);

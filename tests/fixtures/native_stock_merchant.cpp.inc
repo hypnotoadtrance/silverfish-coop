@@ -10,6 +10,7 @@
 namespace silverfish::stock_door_fixture
 {
     std::string_view press(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
+    std::string_view press_host(RC::Unreal::UObject*, RC::Unreal::UObject*, const std::array<double, 3>&, const char*);
 }
 
 namespace
@@ -481,6 +482,22 @@ namespace
         return count;
     }
 
+    std::string close_stock_merchant_menu(const Seat& seat)
+    {
+        auto* controller = seat.controller.Get();
+        auto* close = live(controller) ? controller->GetClassPrivate()->GetFunctionByNameInChain(
+            U::FName{STR("CloseMenu"), U::FNAME_Find}) : nullptr;
+        auto* result = field<U::FBoolProperty>(close, STR("Success"));
+        if (!result || close->GetOuterPrivate() != controller->GetClassPrivate() || close->GetNumParms() != 1 ||
+            close->GetParmsSize() != 1 || result->GetOffset_Internal() != 0 ||
+            !result->HasAnyPropertyFlags(U::CPF_Parm) || !result->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm))
+            return "stock_shop_fixture_close_unavailable";
+        bool closed{};
+        controller->ProcessEvent(close, &closed);
+        ObjectArray stack(controller, STR("MenuStack"));
+        return stack.size() == 0 ? "stock-shop-closed" : "stock_shop_fixture_close_unverified";
+    }
+
     std::string stock_merchant_fixture_action(const Seat& seat, const ZoneFixtureRequest& request)
     {
         const auto role = seat.connection.Get() ? Role::client : Role::host;
@@ -526,6 +543,30 @@ namespace
             return std::format("stock-shop-positioned\t{}\t{:.4f}\t{:.4f}\t{:.4f}",
                 stock_merchant_identity(stock_merchant_seed.rifle), where.X(), where.Y(), where.Z());
         }
+        if ((request.action == 58 || request.action == 63) && role == Role::host)
+        {
+            MerchantMenu menu;
+            if (request.action == 63)
+                return menu.bind(seat, actor) ? close_stock_merchant_menu(seat) : "stock_shop_fixture_host_menu_unavailable";
+            if (request.pawn == "observe")
+            {
+                if (menu.bind(seat, actor)) return "stock-shop-host-open";
+                return ObjectArray(seat.controller.Get(), STR("MenuStack")).size() == 0 ?
+                    "stock-shop-host-closed" : "stock_shop_fixture_unrelated_host_menu";
+            }
+            if (request.pawn != "open" || ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+                return "stock_shop_fixture_host_menu_busy";
+            std::size_t approach = 2;
+            for (int attempt = 0; attempt < 4; ++attempt)
+            {
+                if (!stock_merchant_approach(seat, pawn, counter, *point, true, approach))
+                    return "stock_shop_fixture_host_floor_unavailable";
+                const auto pressed = silverfish::stock_door_fixture::press_host(pawn, box, *point, stock_merchant_flag);
+                if (pressed == "stock_interact_pressed") return "stock-shop-host-interact-pressed";
+                if (pressed != "door_fixture_stock_focus_missed_exact_knob") return std::string(pressed);
+            }
+            return "stock_shop_fixture_host_focus_unavailable";
+        }
         if (request.action == 58 && role == Role::client)
         {
             if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0) return "stock_shop_fixture_guest_menu_busy";
@@ -562,21 +603,7 @@ namespace
         const auto state = stock_merchant_state(projection, "ready");
         if (!state || !menu.bind(seat, actor) || (*state)[4] != RC::to_utf8_string(pawn->GetFullName()) ||
             (*state)[5] != RC::to_utf8_string(actor->GetFullName())) return "stock_shop_fixture_waiting_for_exact_screen";
-        if (request.action == 63)
-        {
-            auto* controller = seat.controller.Get();
-            auto* close = live(controller) ? controller->GetClassPrivate()->GetFunctionByNameInChain(
-                U::FName{STR("CloseMenu"), U::FNAME_Find}) : nullptr;
-            auto* result = field<U::FBoolProperty>(close, STR("Success"));
-            if (!result || close->GetOuterPrivate() != controller->GetClassPrivate() || close->GetNumParms() != 1 ||
-                close->GetParmsSize() != 1 || result->GetOffset_Internal() != 0 ||
-                !result->HasAnyPropertyFlags(U::CPF_Parm) || !result->HasAnyPropertyFlags(U::CPF_OutParm | U::CPF_ReturnParm))
-                return "stock_shop_fixture_close_unavailable";
-            bool closed{};
-            controller->ProcessEvent(close, &closed);
-            ObjectArray stack(controller, STR("MenuStack"));
-            return stack.size() == 0 ? "stock-shop-closed" : "stock_shop_fixture_close_unverified";
-        }
+        if (request.action == 63) return close_stock_merchant_menu(seat);
         const auto rifle = stock_merchant_identity(request.pawn);
         const auto before = rifle ? items.scan(save, STR("PlayerBackpack"), *rifle) : std::nullopt;
         if (!before || before->count > 1) return "stock_shop_fixture_guest_rifle_readback_unavailable";

@@ -14,6 +14,7 @@ from . import native_finite_shop, native_guest_inventory, native_inventory, nati
 from .content_paths import actor_package, item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_gold import valid_guid
+from .native_trade_screen import valid_sequence
 
 
 CATALOG = "native-resident-barter-catalog"
@@ -306,8 +307,9 @@ class HostBarter:
         if len(cache) > maximum:
             cache.popitem(last=False)
 
-    async def perform(self, host, bridge, guest_id, character, action, target, operation):
-        if action not in ACTIONS or not _token(operation) or not isinstance(target, str) or len(target) > 2000:
+    async def perform(self, host, bridge, guest_id, character, action, target, operation, *, screen=None):
+        if (action not in ACTIONS or not _token(operation) or not isinstance(target, str) or len(target) > 2000
+                or screen is not None and not valid_sequence(screen)):
             raise party.RuleError("native_resident_barter_invalid_request")
         parts = target.split("@")
         if len(parts) not in (3, 4, 7) or not all(_token(part) for part in parts[:2]):
@@ -349,7 +351,7 @@ class HostBarter:
                 if not selected["give"] and not (selected["receive"] and payment):
                     raise party.RuleError("native_resident_barter_invalid_exchange")
                 extra = operation, stock_id, give or "-", receive or "-", cash
-            fingerprint = visit, action, owner, tuple(proposal)
+            fingerprint = visit, action, owner, tuple(proposal), screen
             if found := cache.get(key):
                 if found[0] != fingerprint:
                     raise party.RuleError("operation_id_conflict")
@@ -367,6 +369,8 @@ class HostBarter:
                 if not retained or self._current(host, bridge, guest_id, character, session, epoch) != visit:
                     raise party.RuleError("native_resident_barter_guest_scope_changed")
             arguments = visit.area, visit.pawn, character, owner, *extra
+            if screen is not None:
+                arguments = (*arguments, str(screen))
             try:
                 report = await self._command(bridge, arguments, visit, owner, action)
             except LocalCommandNotSubmitted as error:

@@ -5,7 +5,7 @@ import math
 import re
 import time
 
-from . import native_loot, party
+from . import native_loot, native_trade_screen, party
 from .content_paths import actor_package, item_class_name
 from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_map_preflight import valid_campaign_package
@@ -36,7 +36,7 @@ TRADE_REPORTS = {
     "native-finite-shop-sell": "native_finite_sale",
 }
 RECOVER = "native-finite-shop-recover"
-COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity", RECOVER)
+COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity", RECOVER, native_trade_screen.PRESENCE)
 REPLY = "native-finite-shop-reply"
 PURCHASED_ROW = "native-finite-shop-purchased-row"
 REMAINING_ROW = "native-finite-shop-remaining-row"
@@ -113,6 +113,10 @@ def parse_resident_reply(raw, fields):
     _, _, _, phase, area, accepted, message = rows[0]
     if accepted == "error" and len(rows) == 1:
         raise RuntimeError(message or "The native merchant request was refused")
+    if fields[1] == native_trade_screen.PRESENCE:
+        if accepted != "accepted" or len(rows) != 1 or area != fields[2]:
+            raise LocalCommandReplyUnavailable("The trade window acknowledgement belonged to another visit")
+        return {REPLY: True, "map": area}
     if fields[1] == RECOVER:
         fields = (fields[0], *fields[2:])
     if accepted != "accepted" or len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
@@ -202,7 +206,8 @@ async def read_trade_catalog(bridge, transfer: dict) -> dict | None:
     return dict(listing, stock_revision=revision)
 
 
-async def perform(host, bridge, character: str, action: str, target: str | None, operation_id: str, *, merchant=None) -> dict:
+async def perform(host, bridge, character: str, action: str, target: str | None, operation_id: str, *,
+                  merchant=None, screen=None) -> dict:
     area = host.last_game.get("map")
     resident = getattr(host, "resident_native_host", False) is True
     if (not host.native_zones or not host.native_guest or host.native_profile is None or host.stopping
@@ -215,7 +220,11 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
     guest = character != "host"
     if merchant is not None and (not guest or not resident and (area, merchant) != (OBSERVATORY, CASTAWAY_ACTOR)):
         raise party.RuleError("native_finite_shop_merchant_unavailable")
+    if screen is not None and (not resident or not merchant or not native_trade_screen.valid_sequence(screen)):
+        raise party.RuleError("finite_shop_refused_trade_scope")
     merchant_args = (merchant,) if merchant is not None else ()
+    if screen is not None:
+        merchant_args = (*merchant_args, str(screen))
     if not guest and (area != SCIENTIST_SHOP or action not in ACTIONS[:2]):
         raise party.RuleError("native_scientist_host_camera_purchase_only")
     pawn = native_loot._scope(host, character)
@@ -261,6 +270,8 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         fingerprint = [action, guid, price]
         if merchant is not None:
             fingerprint.append(merchant)
+        if screen is not None:
+            fingerprint.append(screen)
         if chosen_amount:
             if (not guest or sale and not resident or not raw_quantity.isascii() or not raw_quantity.isdigit()
                     or len(raw_quantity) > 10 or not 1 <= (selected_quantity := int(raw_quantity)) <= MAX_PRICE):

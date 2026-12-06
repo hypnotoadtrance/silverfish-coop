@@ -3488,9 +3488,10 @@ def merchant_sample(raw, *, host=False):
 
 
 async def merchant_guest_screen(fixture, client, guid):
+    started = time.time()
     async with asyncio.timeout(10):
         while (row := await fixture.action(59, guid)) == b"stock_shop_fixture_waiting_for_exact_screen":
-            problem = next((event for event in reversed(worker_events(client.control))
+            problem = next((event for event in reversed(worker_events(client.control, since=started))
                             if event.get("event") == "native_shop_view_rejected"), None)
             assert problem is None, problem
             await asyncio.sleep(.1)
@@ -3522,6 +3523,23 @@ async def prove_guest_merchant(shared, fixture, client, identity):
     assert await fixture.action(64, guid) == f"stock-shop-local-seed\t{guid}".encode("ascii")
     retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_guest_input_not_ready",
              b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
+    async def press_counter():
+        async with asyncio.timeout(8):
+            while (pressed := await fixture.action(58)) in retry:
+                await asyncio.sleep(.1)
+        assert pressed == b"stock-shop-interact-pressed", pressed
+
+    started = time.time()
+    await press_counter()
+    await wait_for(lambda: any(
+        row.get("event") == "native_shop_view_rejected" and row.get("reason") == native_finite_shop.HOST_TRADING
+        for row in worker_events(client.control, since=started)
+    ), "busy acknowledgement while the host has the cash shop open", timeout=8)
+    await wait_for(lambda: client.last_game.get("native_shop_view", {}).get("state") in (None, "closed"),
+                   "the occupied guest cash shop to close", timeout=5)
+    runtime.write_json(shared / "a-stock-merchant-busy.json", identity)
+    await message(shared / "b-stock-merchant-released.json", lambda row: quick_slot_match(identity, row), timeout=12)
+
     received, release = asyncio.Event(), asyncio.Event()
     gameplay_action = client.gameplay_action
 
@@ -3534,10 +3552,7 @@ async def prove_guest_merchant(shared, fixture, client, identity):
 
     with patch.object(client, "gameplay_action", hold_catalog):
         try:
-            async with asyncio.timeout(8):
-                while (pressed := await fixture.action(58)) in retry:
-                    await asyncio.sleep(.1)
-            assert pressed == b"stock-shop-interact-pressed", pressed
+            await press_counter()
             await asyncio.wait_for(received.wait(), timeout=5)
             start = client.last_game["sequence"]
             assert client.last_game["native_shop_view"]["state"] == "pending"
@@ -3548,6 +3563,8 @@ async def prove_guest_merchant(shared, fixture, client, identity):
             release.set()
         before = await merchant_guest_screen(fixture, client, guid)
     assert (before["rifles"], before["rounds"]) == (1, 4) and before["offers"] > 0, before
+    runtime.write_json(shared / "a-stock-merchant-reserved.json", identity)
+    await message(shared / "b-stock-merchant-busy.json", lambda row: quick_slot_match(identity, row), timeout=12)
     first_event = time.time()
 
     def outcome(name):
@@ -3631,7 +3648,32 @@ async def prove_host_merchant(shared, fixture, host, identity, character, pawn, 
     _, guid, *_ = staged.decode("ascii").split("\t")
     before = merchant_sample(await fixture.action(62, guid), host=True)
     assert (before["rifles"], before["rounds"], before["buyback"], before["host_rifles"]) == (1, 4, 0, 0), before
-    runtime.write_json(shared / "b-stock-merchant-staged.json", {**identity, "guid": guid})
+    async def opened():
+        return await fixture.action(58, "observe") == b"stock-shop-host-open"
+
+    pressed = await fixture.action(58, "open")
+    assert pressed == b"stock-shop-host-interact-pressed", pressed
+    try:
+        async with asyncio.timeout(5):
+            while not await opened():
+                await asyncio.sleep(.05)
+        runtime.write_json(shared / "b-stock-merchant-staged.json", {**identity, "guid": guid})
+        await message(shared / "a-stock-merchant-busy.json", lambda row: quick_slot_match(identity, row), timeout=18)
+    finally:
+        if await opened():
+            assert await fixture.action(63) == b"stock-shop-closed"
+    runtime.write_json(shared / "b-stock-merchant-released.json", identity)
+    await message(shared / "a-stock-merchant-reserved.json", lambda row: quick_slot_match(identity, row), timeout=25)
+    try:
+        pressed = await fixture.action(58, "open")
+        assert pressed == b"stock-shop-host-interact-pressed", pressed
+        for _ in range(5):
+            assert await fixture.action(58, "observe") == b"stock-shop-host-closed"
+            await asyncio.sleep(.05)
+    finally:
+        if await opened():
+            await fixture.action(63)
+    runtime.write_json(shared / "b-stock-merchant-busy.json", identity)
     unload = await message(shared / "a-stock-merchant-unloaded.json", lambda row: quick_slot_match(identity, row), timeout=25)
     emptied = merchant_sample(await fixture.action(62, guid), host=True)
     assert (emptied["rifles"], emptied["rounds"], emptied["reserve"], emptied["cash"], emptied["buyback"]) == (

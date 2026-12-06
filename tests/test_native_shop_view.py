@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_finite_shop, native_shop_view, party, runtime
+from tools.silverfish import native_finite_shop, native_shop_view, native_trade_screen, party, runtime
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
 from tools.silverfish.link import ActionTimeout
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
@@ -60,7 +60,42 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await ShopView().sync(client, True, events=[event])
                 client.gameplay_action.assert_awaited_once()
+                self.assertEqual(client.gameplay_action.await_args.kwargs, {"merchant": actor, "screen": 1})
                 command.assert_awaited_once_with(native_shop_view.UNAVAILABLE, "1", "2", area, *feedback, timeout=2)
+
+    async def test_trade_presence_defers_close_until_the_confirmed_trade_settles(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        view = native_trade_screen.GuestPresence()
+        self.addAsyncCleanup(view.close)
+        send = AsyncMock(return_value={})
+        client = SimpleNamespace(
+            last_game={"native_shop_view": dict(state="ready", stock=True, sequence=3, map=visit[2], pawn=visit[3])},
+            gameplay_action=send,
+        )
+        clock = Mock(return_value=100.0)
+        with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+            view.poll(client, visit, False)
+            send.assert_not_called()
+            clock.return_value += native_trade_screen._RENEW_SECONDS
+            view.poll(client, visit, False)
+            await view.task
+            self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@touch")
+
+            client.last_game.clear()
+            view.poll(client, visit, True)
+            self.assertEqual(send.await_count, 1)
+            self.assertIsNone(view.task)
+
+            client.last_game["native_resident_barter_session"] = SimpleNamespace(
+                state="ready", screen=SimpleNamespace(opened=9, visit_key=visit)
+            )
+            view.poll(client, visit, False)
+            await view.task
+            self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
+            clock.return_value += native_trade_screen._RENEW_SECONDS
+            view.poll(client, visit, False)
+            await view.task
+            self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@barter@9@touch")
 
     async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)

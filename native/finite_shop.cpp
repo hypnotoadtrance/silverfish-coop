@@ -1875,7 +1875,9 @@ namespace silverfish::finite_shop
         if ((!cash_counter_open(context.shop) || !qualified_reach(context)) &&
             !scripted_stock_counter(context.world, context.shop))
             return stock_refusal("shop_guest_outside_stock_reach");
-        if (stock_trade_menu::occupied(host.controller, context.shop, stock_trade_menu::shop_screen, STR("Shop")))
+        const bool catalog = request.operation == Operation::list;
+        if (!stock_trade_menu::available(host, context.pawn, context.shop,
+                stock_trade_menu::Kind::shop, request.screen, catalog))
             return stock_refusal("host_is_trading");
 
         Outcome result;
@@ -1921,6 +1923,7 @@ namespace silverfish::finite_shop
             items.remove_prefix(newline + 1);
         }
         rows.append(result.inventory_row);
+        if (catalog) stock_trade_menu::reserve(context.pawn, context.shop, stock_trade_menu::Kind::shop, request.screen);
         return {true, "exact stock finite merchant verified", std::move(rows)};
     }
 

@@ -50,6 +50,7 @@
 #include "host_weather.hpp"
 #include "save_scope.hpp"
 #include "resident_barter.hpp"
+#include "stock_trade_menu.hpp"
 #include "resident_sewer.hpp"
 #include "resident_wallet.hpp"
 #include "resident_cash_popup.hpp"
@@ -598,10 +599,11 @@ namespace
 
     bool merchant_field_count(std::string_view action, std::size_t count)
     {
-        if (action == merchant_list_action) return count == 3 || count == 4;
-        if (action == merchant_quote_action) return count == 4 || count == 5;
-        if (action == merchant_recover_action) return count == 8 || count == 9;
-        return merchant_mutation(action) && (count == 7 || count == 8);
+        if (action == silverfish::stock_trade_menu::presence_action) return count == 7;
+        if (action == merchant_list_action) return count >= 3 && count <= 5;
+        if (action == merchant_quote_action) return count >= 4 && count <= 6;
+        if (action == merchant_recover_action) return count >= 8 && count <= 10;
+        return merchant_mutation(action) && count >= 7 && count <= 9;
     }
 
     std::size_t native_field_limit(NativeCommand action)
@@ -720,7 +722,8 @@ namespace
                 if (action == silverfish::native_resident_sewer::authority_action) return NativeCommand::resident_sewer_host;
                 if (action == take_ammo_host_action) return NativeCommand::resident_take_ammo_host;
                 if (action == merchant_list_action || action == merchant_quote_action || action == merchant_recover_action ||
-                    merchant_mutation(action)) return NativeCommand::resident_merchant;
+                    merchant_mutation(action) || action == silverfish::stock_trade_menu::presence_action)
+                    return NativeCommand::resident_merchant;
                 if (action == resident_cooked_meal_action) return NativeCommand::resident_cooked_meal;
                 if (action == resident_passive_tick_action) return NativeCommand::resident_passive_tick;
                 if ((action == resident_personal_consumable_action || action == resident_personal_consumable_recover) &&
@@ -10059,6 +10062,21 @@ namespace
         static thread_local std::optional<Receipt> receipt;
         if (receipt && !receipt->belongs_to(connection)) receipt.reset();
         const auto verb = fields[1];
+        namespace access = silverfish::stock_trade_menu;
+        if (verb == access::presence_action)
+        {
+            const auto guest = connection.pawns.empty() ? connection.pawns.end() :
+                std::ranges::find(connection.pawns.begin() + 1, connection.pawns.end(), fields[3], &observation::Pawn::name);
+            const auto sequence = title_number<std::uint64_t>(fields[5]);
+            if (fields[2] != connection.map || guest == connection.pawns.end() || !guest->actor ||
+                !sequence || !*sequence || *sequence > access::max_sequence ||
+                (fields[4] != "shop" && fields[4] != "barter") || (fields[6] != "touch" && fields[6] != "close"))
+                return {false, "finite_shop_refused_trade_scope", {}};
+            const auto kind = fields[4] == "shop" ? access::Kind::shop : access::Kind::barter;
+            if (!access::presence(connection, guest->actor, kind, *sequence, fields[6] == "close"))
+                return {false, "finite_shop_refused_trade_window_expired", {}};
+            return {true, "stock trade presence updated", {}};
+        }
         if (verb == merchant_recover_action)
         {
             if (receipt && receipt->identity.front() == fields[0] &&
@@ -10079,7 +10097,14 @@ namespace
         else if (verb == merchant_buy_quantity_action) request.operation = shop::Operation::buy_quantity;
         else request.operation = shop::Operation::buy;
         request.pawn = fields[2];
-        if (fields.size() > required) request.merchant = fields.back();
+        if (fields.size() > required) request.merchant = fields[required];
+        if (fields.size() > required + 1)
+        {
+            const auto sequence = title_number<std::uint64_t>(fields[required + 1]);
+            if (!sequence || !*sequence || *sequence > access::max_sequence)
+                return {false, "finite_shop_refused_trade_scope", {}};
+            request.screen = *sequence;
+        }
         if (!listing) request.guid = fields[3];
         if (mutation)
         {
@@ -10123,7 +10148,7 @@ namespace
         append_loot_columns(reply, {"native-finite-shop-reply", "1", fields[0], "hosting", area,
             result.accepted ? "accepted" : "error", result.message});
         reply.append(result.rows);
-        if (host && host->connection && result.accepted)
+        if (host && host->connection && result.accepted && fields[1] != silverfish::stock_trade_menu::presence_action)
             reply.append(shop::stock_revision_rows(*host->connection));
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(reply)));
     }
@@ -10275,7 +10300,8 @@ namespace
         else if (action == NativeCommand::resident_barter_catalog || action == NativeCommand::resident_barter_exchange)
         {
             const bool catalog = action == NativeCommand::resident_barter_catalog;
-            if (!claim_native_command(ticket, action, fields.size() == (catalog ? 6 : 11))) return;
+            const std::size_t required = catalog ? 6 : 11;
+            if (!claim_native_command(ticket, action, fields.size() == required || fields.size() == required + 1)) return;
             auto body = silverfish::native_resident_barter::dispatch(
                 silverfish::native_title_startup::command_world(engine), catalog, fields);
             publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(body)));
@@ -11321,7 +11347,8 @@ extern "C" __declspec(dllexport) std::int64_t SilverfishBridgeSubmitV1(const cha
             (resident_wallet_report && parsed->count != 9) ||
             (resident_reputation && parsed->count != 7) ||
             (rest_inspect && parsed->count != 5) || (rest_apply && parsed->count != 8) ||
-            (resident_barter_catalog && parsed->count != 6) || (resident_barter_exchange && parsed->count != 11) ||
+            (resident_barter_catalog && parsed->count != 6 && parsed->count != 7) ||
+            (resident_barter_exchange && parsed->count != 11 && parsed->count != 12) ||
             (resident_barter_view && !barter_view_field_count(parsed->values[1], parsed->count)) ||
             (sewer_host && parsed->count != 9) || (sewer_guest && parsed->count != (sewer_ticket ? 7 : 8)) ||
             ((resident_ammo_host || resident_ammo_guest) && parsed->count != 9) ||

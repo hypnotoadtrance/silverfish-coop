@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <string_view>
 
@@ -26,6 +27,7 @@ namespace silverfish::finite_shop
         Operation operation{};
         std::string_view pawn, merchant, guid;
         int quantity{}, price{}, wallet{};
+        std::uint64_t screen{};
     };
 
     struct Result

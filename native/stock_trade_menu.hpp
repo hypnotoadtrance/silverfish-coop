@@ -1,6 +1,15 @@
 #pragma once
 
+#include "session_observation.hpp"
 #include "weather_reflection.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <string_view>
+#include <vector>
+#include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/World.hpp>
 
 namespace silverfish::stock_trade_menu
 {
@@ -8,6 +17,7 @@ namespace silverfish::stock_trade_menu
     namespace U = RC::Unreal;
 
     inline constexpr auto shop_screen = STR("/Game/Classes/GUI/New/ShopScreen.ShopScreen_C");
+    inline constexpr auto barter_screen = STR("/Game/Classes/GUI/New/BarterScreen.BarterScreen_C");
     inline constexpr auto busy_message = STR("This trader is busy with another player.");
 
     [[nodiscard]] inline bool occupied(U::UObject* controller, U::UObject* stock,
@@ -31,5 +41,124 @@ namespace silverfish::stock_trade_menu
                 return true;
         }
         return false;
+    }
+
+    enum class Kind { shop, barter };
+    using Clock = std::chrono::steady_clock;
+    inline constexpr auto lifetime = std::chrono::seconds{12};
+    inline constexpr auto max_sequence = (std::uint64_t{1} << 53) - 1;
+    inline constexpr std::string_view presence_action = "native-trade-screen-presence";
+
+    struct SeatWindow
+    {
+        U::FWeakObjectPtr guest, stock;
+        Kind kind{};
+        std::uint64_t sequence{};
+        Clock::time_point expires{};
+    };
+
+    struct ListenWorld
+    {
+        U::FWeakObjectPtr world, driver, controller, save;
+        std::vector<SeatWindow> windows;
+    };
+
+    inline thread_local ListenWorld listening;
+
+    inline void refresh(const session_observation::Snapshot& host)
+    {
+        auto* save = host.pawns.empty() ? nullptr : host.pawns.front().save;
+        if (listening.world.Get() != host.world || listening.driver.Get() != host.driver ||
+            listening.controller.Get() != host.controller || listening.save.Get() != save)
+            listening = {host.world, host.driver, host.controller, save, {}};
+        const auto now = Clock::now();
+        std::erase_if(listening.windows, [](const auto& entry) { return !entry.guest.Get(); });
+        for (auto& window : listening.windows)
+            if (now >= window.expires) window.stock.Reset();
+    }
+
+    inline SeatWindow* seat_window(U::UObject* guest, Kind kind)
+    {
+        auto found = std::ranges::find_if(listening.windows, [guest, kind](const auto& window) {
+            return window.guest.Get() == guest && window.kind == kind;
+        });
+        return found == listening.windows.end() ? nullptr : &*found;
+    }
+
+    inline bool reserved_for_other(U::UObject* stock, U::UObject* guest)
+    {
+        const auto now = Clock::now();
+        return std::ranges::any_of(listening.windows, [stock, guest, now](const auto& window) {
+            auto* owner = window.guest.Get();
+            if (!owner || owner == guest || window.stock.Get() != stock || now >= window.expires) return false;
+            auto* controller = reflect::object_field(owner, STR("Controller"));
+            auto* connection = reflect::object_field(controller, STR("Player"));
+            return reflect::object_field(controller, STR("Pawn")) == owner &&
+                reflect::object_field(connection, STR("Driver")) == listening.driver.Get() &&
+                reflect::object_field(connection, STR("PlayerController")) == controller;
+        });
+    }
+
+    inline bool available(const session_observation::Snapshot& host, U::UObject* guest,
+        U::UObject* stock, Kind kind, std::uint64_t sequence, bool catalog)
+    {
+        refresh(host);
+        const auto cash = kind == Kind::shop;
+        if (occupied(host.controller, stock, cash ? shop_screen : barter_screen, cash ? STR("Shop") : STR("Trader")) ||
+            reserved_for_other(stock, guest)) return false;
+        if (!sequence) return true;
+        const auto* slot = seat_window(guest, kind);
+        if (slot && slot->sequence == sequence && slot->stock.Get() == stock) return true;
+        if (!catalog) return false;
+        return slot ? slot->sequence < sequence : listening.windows.size() < 2 * session_observation::host_roster_limit;
+    }
+
+    inline void reserve(U::UObject* guest, U::UObject* stock, Kind kind, std::uint64_t sequence)
+    {
+        if (!sequence) return;
+        if (auto* slot = seat_window(guest, kind))
+            *slot = {guest, stock, kind, sequence, Clock::now() + lifetime};
+        else
+            listening.windows.push_back({guest, stock, kind, sequence, Clock::now() + lifetime});
+    }
+
+    inline bool presence(const session_observation::Snapshot& host, U::UObject* guest,
+        Kind kind, std::uint64_t sequence, bool closing)
+    {
+        refresh(host);
+        auto* slot = seat_window(guest, kind);
+        if (slot && slot->sequence == sequence && (closing || slot->stock.Get()))
+        {
+            if (closing) slot->stock.Reset();
+            else slot->expires = Clock::now() + lifetime;
+            return true;
+        }
+        if (closing && (!slot || slot->sequence < sequence))
+        {
+            // A close can arrive before its catalogue request. Remember the
+            // closed screen so that late request cannot reopen its reservation.
+            if (slot)
+                *slot = {guest, nullptr, kind, sequence, {}};
+            else if (listening.windows.size() < 2 * session_observation::host_roster_limit)
+                listening.windows.push_back({guest, nullptr, kind, sequence, {}});
+        }
+        return closing;
+    }
+
+    inline U::UObject* blocked_host_pawn(U::UObject* controller, U::UObject* menu)
+    {
+        if (!reflect::live(controller) || controller != listening.controller.Get() ||
+            controller->GetWorld() != listening.world.Get() || !listening.driver.Get() || !listening.save.Get() ||
+            reflect::object_field(listening.world.Get(), STR("NetDriver")) != listening.driver.Get() ||
+            !reflect::live(menu)) return nullptr;
+        auto* kind = menu->GetClassPrivate();
+        auto* shop = reflect::find<U::UClass>(shop_screen);
+        auto* barter = reflect::find<U::UClass>(barter_screen);
+        const auto* field = shop && kind->IsChildOf(shop) ? STR("Shop") :
+            barter && kind->IsChildOf(barter) ? STR("Trader") : nullptr;
+        auto* stock = field ? reflect::object_field(menu, field) : nullptr;
+        if (!reflect::live(stock) || stock->GetWorld() != listening.world.Get() || !reserved_for_other(stock, nullptr))
+            return nullptr;
+        return reflect::object_field(controller, STR("Pawn"));
     }
 }
