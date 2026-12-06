@@ -144,6 +144,7 @@ namespace silverfish::stock_door_fixture
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
                                         , fixture::stock_crate_input_timing::Sample* timing = nullptr
 #endif
+                                        , bool stage_focus = false
                                         )
     {
         const std::string_view flag{private_flag};
@@ -247,6 +248,23 @@ namespace silverfish::stock_door_fixture
         aim.set(camera, {std::atan2(dz, horizontal) * degrees, std::atan2(dy, dx) * degrees, 0.});
         pawn->ProcessEvent(trace, nullptr);
         auto* component = pressed_focus(pawn, false).Get();
+        if (stage_focus && component != knob)
+        {
+            // Lamps in the isolated duplicate room can be occluded by its geometry.
+            // Set only the stock focus after checking the acting pawn's actual reach.
+            auto* actor = knob->GetOuterPrivate();
+            auto* target_component = field<U::FObjectProperty>(pawn, STR("InteractionTarget_Component"));
+            auto* target_actor = field<U::FObjectProperty>(pawn, STR("ActorBeingLookedAt"));
+            auto* can_interact = field<U::FBoolProperty>(pawn, STR("CanInteract"));
+            if (target_component && target_actor && can_interact &&
+                silverfish::native_interaction_input::guest_interaction_in_reach(pawn, actor, knob))
+            {
+                target_component->SetObjectPropertyValue(target_component->ContainerPtrToValuePtr<void>(pawn), knob);
+                target_actor->SetObjectPropertyValue(target_actor->ContainerPtrToValuePtr<void>(pawn), actor);
+                can_interact->SetPropertyValueInContainer(pawn, true);
+                component = pressed_focus(pawn, false).Get();
+            }
+        }
         if (aimed_focus || exact_focus)
         {
             auto* actor = live(component) ? component->GetOuterPrivate() : object_field(pawn, STR("ActorBeingLookedAt"));
@@ -316,6 +334,16 @@ namespace silverfish::stock_door_fixture
                           const char* private_flag)
     {
         return press_stock<false>(pawn, knob, target, private_flag);
+    }
+
+    std::string_view press_staged_lamp(U::UObject* pawn, U::UObject* knob, const std::array<double, 3>& target,
+                                      const char* private_flag)
+    {
+        return press_stock<false>(pawn, knob, target, private_flag, nullptr, nullptr
+#ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
+            , nullptr
+#endif
+            , true);
     }
 
 #ifdef SILVERFISH_PRIVATE_CRATE_INPUT_TIMING
@@ -726,7 +754,8 @@ namespace silverfish::stock_power_fixture
             return "stock_power_fixture_position_unavailable";
 
         auto* pawn = static_cast<U::AActor*>(seat.pawn);
-        const auto invoke = seat.server ? stock_door_fixture::press : stock_door_fixture::press_host;
+        auto invoke = seat.server ? stock_door_fixture::press : stock_door_fixture::press_host;
+        if (seat.server && gas) invoke = stock_door_fixture::press_staged_lamp;
         const auto missed = [](std::string_view message) {
             return message == "door_fixture_guest_not_at_knob" || message == "door_fixture_stock_focus_missed_exact_knob";
         };
@@ -748,7 +777,7 @@ namespace silverfish::stock_power_fixture
             outcome = invoke(pawn, box, target, power_proof);
             if (!missed(outcome))
             {
-                if (name == warehouse_latch || streamed_lever(name) || perdition_power(name) ||
+                if (gas || name == warehouse_latch || streamed_lever(name) || perdition_power(name) ||
                     name.starts_with("Prop_Radio01_C "))
                     pawn->K2_TeleportTo(original, facing);
                 return std::string(outcome);
