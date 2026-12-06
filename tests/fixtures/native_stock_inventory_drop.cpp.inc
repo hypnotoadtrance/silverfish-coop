@@ -27,6 +27,8 @@ namespace
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
+        if (name == "observer-bolt") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C"),
+            STR("/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt"), 0};
         if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
         if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};

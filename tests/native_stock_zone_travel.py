@@ -7740,11 +7740,11 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
         started = time.time()
         if thrown == "inventory":
             from ._native_stock_inventory_drop_proof_fixture import (
-                CASES, _action, _drop_delta, _inventory, _menu, _position, _projected, _receipt, _retired,
+                DropCase, _action, _drop_delta, _inventory, _menu, _position, _projected, _receipt,
                 _settled_world, PUBLISHED,
             )
 
-            case = next(case for case in CASES if case.kind == "rifle")
+            case = DropCase("observer-bolt", "b", "/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C", 1, 0)
             seed = uuid.uuid4().hex.upper()
             backpack = await _inventory(fixture, case, seed=seed)
             await _menu(fixture, "open")
@@ -7761,13 +7761,16 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
             await wait_phase("observer", "inventory-offering-visible")
             staged = await action("stage-inventory", actor)
             assert staged == b"observer-inventory-throw-staged", staged
+            record("observer", "inventory-offering-staged", actor=actor)
             try:
                 await await_reply("grab", b"observer-grab-dispatched", b"observer-fixture-waiting-offering", actor)
+                record("observer", "inventory-offering-grabbed", actor=actor)
                 released = await action("throw", actor)
                 assert released == b"observer-throw-dispatched", released
+                record("observer", "inventory-offering-thrown", actor=actor)
             finally:
                 assert await action("throw-view-restore") == b"observer-throw-view-restored"
-            await _retired(fixture, actor)
+            await await_reply("consumed", b"observer-offering-consumed", b"observer-offering-present")
             retired = await wait_for(
                 lambda: [row for row in worker_events(worker.control, since=started)
                          if row.get("event") == "native_resident_inventory_drop_retired"
@@ -7777,6 +7780,7 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
             assert len(retired) == 1 and retired[0]["guid"] == seed, retired
             assert drop["drop_id"] not in worker.resident_drops.view(worker, "host")
             _drop_delta(backpack, await _inventory(fixture, case), seed, case)
+            record("observer", "inventory-offering-consumed", drop_id=drop["drop_id"], guid=seed)
             await wait_phase("observer", "inventory-offering-retired")
         elif thrown:
             staged = (await action("stage-throw")).decode("utf8").split("\t")
@@ -7837,13 +7841,14 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
         assert projected["guid"] == claim["inventory_guid"] and len(births()) == len(claims()) == 1
     else:
         if thrown == "inventory":
-            from ._native_stock_inventory_drop_proof_fixture import CASES, _projected, _retired, _world
+            from ._native_stock_inventory_drop_proof_fixture import DropCase, _projected, _retired, _world
 
-            case = next(case for case in CASES if case.kind == "rifle")
+            case = DropCase("observer-bolt", "b", "/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C", 1, 0)
             offering = (await wait_phase("observer", "inventory-offering"))["drop"]
             actor = (await _projected(worker, identity, case, offering["drop_id"]))["actor"]
             assert await _world(fixture, actor) is not None
             record("observer", "inventory-offering-visible", drop_id=offering["drop_id"], actor=actor)
+            await wait_phase("observer", "inventory-offering-consumed")
             await _retired(fixture, actor)
             record("observer", "inventory-offering-retired", drop_id=offering["drop_id"])
         elif thrown:
