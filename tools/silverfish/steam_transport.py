@@ -33,9 +33,10 @@ _HEADER = struct.Struct("!4sQQ")
 _ROSTER_UPDATE = struct.Struct("<QQQI4x")
 _ROSTER_ENTERED = 0x01
 _ROSTER_LEFT = 0x02
+_ROSTER_DISCONNECTED = 0x04
 _ROSTER_DENIED = 0x08 | 0x10  # Kicked or banned.
 _ROSTER_EXIT = _ROSTER_LEFT | _ROSTER_DENIED
-_ROSTER_DEPARTURE = _ROSTER_EXIT | 0x04  # Also disconnected.
+_ROSTER_DEPARTURE = _ROSTER_EXIT | _ROSTER_DISCONNECTED
 _MAGIC = b"SFQ1"
 _MAX_PACKET = 4096 - _HEADER.size
 _MAX_MEMBERS = 5
@@ -46,6 +47,9 @@ _MAX_MEASURED_PEERS = 16
 _RECEIVE_FILTER_REASONS = ("size", "peer", "header", "lobby")
 _FLOW_IDLE = 45.0
 _LOBBY_TIMEOUT = 12.0
+_LOBBY_RETRY_INTERVAL = 1.0
+_LOBBY_RETRY_MAX_INTERVAL = 5.0
+_LOBBY_ENTER_RETRYABLE = {5, 15}  # Unexpected error, rate limited.
 _SEARCH_TIMEOUT = 21.0  # Steam gives RequestLobbyList up to 20 seconds.
 _POLL_INTERVAL = .01
 _ACTIVE_RECEIVE_POLL_INTERVAL = .00125
@@ -62,6 +66,10 @@ _CALLBACK_SESSION_REQUEST = 1251
 
 class SteamTransportError(RuntimeError):
     """A Steam lobby or relay failure safe to show in the game UI."""
+
+
+class SteamLobbyUnavailable(SteamTransportError):
+    """Steam can retry the same lobby request after a temporary failure."""
 
 
 class SteamLobbyChanged(SteamTransportError):
@@ -257,7 +265,7 @@ class SteamTransport:
         if self._closed or self._opening or self.lobby is not None:
             raise SteamTransportError("A Steam lobby is already active or opening.")
         if self.waiting_for_lobby_callback(requested):
-            raise SteamTransportError("Steam is still finishing a previous lobby request.")
+            raise SteamLobbyUnavailable("Steam is still finishing a previous lobby request.")
         pending = next(iter(self._calls.values()), None)
         future = asyncio.get_running_loop().create_future()
         if pending is not None:
@@ -267,7 +275,7 @@ class SteamTransport:
         else:
             handle = self.api.create_lobby(access=access) if requested is None else self.api.join_lobby(requested)
             if not handle:
-                raise SteamTransportError("Steam could not start the lobby request.")
+                raise SteamLobbyUnavailable("Steam could not start the lobby request.")
             self._calls[handle] = _LobbyCall(_CALLBACK_CREATED if requested is None else _CALLBACK_ENTER, requested, future)
         self._opening = True
         generation = self._generation
@@ -280,7 +288,7 @@ class SteamTransport:
             return lobby
         except TimeoutError as error:
             # Keep its handle until dispatch so a late success can leave its lobby.
-            raise SteamTransportError("Steam did not answer the lobby request.") from error
+            raise SteamLobbyUnavailable("Steam did not answer the lobby request.") from error
         finally:
             self._opening = False
             # Cancellation can land after Steam grants membership and before
@@ -468,13 +476,23 @@ class SteamTransport:
             self._running_guest_departure.clear()
             if self.lobby is not None or self._guest_lobby_left != route.lobby:
                 continue
+            retry_delay = _LOBBY_RETRY_INTERVAL
             try:
-                if await self.join(route.lobby, recovering=route) == route:
-                    continue
+                while self.lobby is None and self._guest_lobby_left == route.lobby:
+                    try:
+                        replacement = await self.join(route.lobby, recovering=route)
+                    except SteamLobbyUnavailable:
+                        # Keep the socket until the guest's normal reconnect window ends.
+                        await asyncio.sleep(retry_delay)
+                        retry_delay = min(retry_delay * 2, _LOBBY_RETRY_MAX_INTERVAL)
+                    else:
+                        if replacement == route:
+                            break
+                        self.leave()
+                        return
             except (OSError, RuntimeError, ValueError):
-                pass
-            self.leave()
-            return
+                self.leave()
+                return
 
     def leave(self) -> None:
         self._release_lobby()
@@ -544,7 +562,7 @@ class SteamTransport:
         members = set(self.api.lobby_members(self.lobby)) if owner == self._owner else set()
         now = time.monotonic()
         explicit_exit = bool(change & _ROSTER_EXIT)
-        if explicit_exit and departed == self.api.local_id:
+        if change & _ROSTER_DEPARTURE and departed == self.api.local_id:
             # A chat update can arrive before membership changes in the roster API.
             self._local_lobby_exit = change, now + _RELAY_ABSENCE_GRACE
         if self._local_lobby_exit is not None:
@@ -552,7 +570,7 @@ class SteamTransport:
             if now >= expires:
                 self._local_lobby_exit = None
             elif self.api.local_id not in members:
-                retry = (self.lobby if self._guest is not None and local_change & _ROSTER_LEFT
+                retry = (self.lobby if self._guest is not None and local_change & (_ROSTER_LEFT | _ROSTER_DISCONNECTED)
                          and not local_change & _ROSTER_DENIED else None)
                 retain_guest = (retry is not None and self._running_guest_route is not None
                                 and self._running_guest_route.lobby == retry)
@@ -786,7 +804,9 @@ class SteamTransport:
             elif accepted:
                 call.result.set_result(lobby)
             else:
-                call.result.set_exception(SteamTransportError(f"Steam refused the lobby request ({status})."))
+                refusal = (SteamLobbyUnavailable if callback == _CALLBACK_ENTER and lobby in (0, call.lobby)
+                           and status in _LOBBY_ENTER_RETRYABLE else SteamTransportError)
+                call.result.set_exception(refusal(f"Steam refused the lobby request ({status})."))
             return
         if callback == _CALLBACK_INVITE and len(data) == 16:
             lobby, _friend = struct.unpack("<QQ", data)

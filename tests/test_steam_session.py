@@ -1548,9 +1548,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                    "protocol_version": service.PROTOCOL, "game_build": BUILD}
         stop_reason = None
 
-        def membership_lost():
+        def membership_lost(change=2):
             self.platform.members.remove(GUEST)
-            event = (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0)
+            event = (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, change), 0)
             host_api.callbacks.append(event)
             guest_api.callbacks.append(event)
 
@@ -1568,8 +1568,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
                 # Complete the existing Steam call only after both roster
                 # handlers have seen the loss and the host has closed its socket.
-                with patch.object(guest_api, "join_lobby", return_value=26) as rejoin:
-                    membership_lost()
+                with (patch.object(guest_api, "join_lobby", side_effect=(26, 27)) as rejoin,
+                      patch("tools.silverfish.steam_transport._LOBBY_RETRY_INTERVAL", .02)):
+                    membership_lost(change=4)
                     await self.ready(lambda: rejoin.called and not host.transport._host_flows)
                     self.assertFalse(guest.guest_relay_closed(route))
                     self.assertIs(guest.transport._guest, original_relay)
@@ -1579,12 +1580,16 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         reply = inflight.create_task(wire.request(action))
                         await asyncio.sleep(0)
                         handle_request.assert_not_called()
+                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", 0, 0, 0, 5), 26))
+                        await self.ready(lambda: rejoin.call_count == 2)
+                        self.assertFalse(guest.guest_relay_closed(route))
+                        self.assertIs(guest.transport._guest, original_relay)
                         self.platform.members.add(GUEST)
-                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 26))
+                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 27))
                         await self.ready(lambda: guest.transport.lobby == LOBBY)
                     self.assertEqual(reply.result(), {"member": request["guest_id"]})
                     handle_request.assert_called_once_with(request["guest_id"], action)
-                    rejoin.assert_called_once_with(LOBBY)
+                    self.assertEqual([call.args for call in rejoin.call_args_list], [(LOBBY,), (LOBBY,)])
                 self.assertIs(guest.transport._guest, original_relay)
                 self.assertEqual(guest.transport._guest.get_extra_info("sockname"), (route.host, route.port))
                 guest_game.sendto(b"after", wire.address)
