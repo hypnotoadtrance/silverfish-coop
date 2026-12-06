@@ -8,6 +8,7 @@
 namespace silverfish::campaign_npc
 {
     RC::Unreal::AActor* restored_flayer_fixture(RC::Unreal::UWorld*, std::string& source);
+    RC::Unreal::AActor* fresh_flayer_fixture(RC::Unreal::UWorld*, std::string& source, std::string& status);
 #ifdef SILVERFISH_PRIVATE_STOCK_FLAYER_DELAY
     bool release_fixture_flayer_health(RC::Unreal::UWorld*, std::string_view);
     bool waiting_for_fixture_flayer_health(RC::Unreal::UWorld*, unsigned);
@@ -389,11 +390,14 @@ namespace
                 return "stock_flayer_fixture_waiting_detached_guest";
             return dock_combat_loadout(roster.roster->guests.front().pawn, verb, guid, true, nullptr, 4);
         }
-        if (stock_flayer_fixture(world) && request_text == "natural-flayer" && request.action == 75 && role == Role::host)
+        if (stock_flayer_fixture(world) && (request_text == "natural-flayer" || request_text == "spawned-flayer") &&
+            request.action == 75 && role == Role::host)
         {
-            std::string source;
-            auto* natural = npc_identity::restored_flayer_fixture(world, source);
-            if (!natural) return "stock_flayer_fixture_waiting_cohort";
+            std::string source, status{"stock_flayer_fixture_waiting_cohort"};
+            const bool fresh = request_text == "spawned-flayer";
+            auto* natural = fresh ? npc_identity::fresh_flayer_fixture(world, source, status)
+                                  : npc_identity::restored_flayer_fixture(world, source);
+            if (!natural) return status;
             const auto key = npc_identity::resident_npc_key(world, natural);
             if (key.empty()) return "stock_npc_identity_waiting_marker";
             if ((witness.actor.Get() && witness.actor.Get() != natural) || !stock_identity_actor(natural, world, 3) ||

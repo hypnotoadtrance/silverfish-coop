@@ -6123,8 +6123,10 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
 
     if host_side:
         baseline, original = checkpoint(engine)["revision"], fingerprint(engine.profile, engine.session_directory)
-        stage = await fixture_reply(fixture, 75, "natural-flayer", retry=(b"stock_flayer_fixture_waiting_cohort",
-                                   b"stock_npc_identity_waiting_marker"), timeout=18)
+        fresh = settings.get("fresh_flayer_spawn") is True
+        stage = await fixture_reply(fixture, 75, "spawned-flayer" if fresh else "natural-flayer", retry=(
+            b"stock_flayer_fixture_waiting_cohort", b"stock_flayer_fixture_waiting_new_stock_controller",
+            b"stock_npc_identity_waiting_marker"), timeout=18)
         tag, key, npc_class, actor, spawner, approach = stage.decode("ascii").split("\t")
         assert tag == "stock-npc-identity-ready" and npc_class == "/Game/Classes/NPCs/NPC_Flayer.NPC_Flayer_C", stage
         assert spawner.startswith(f"{CROSSROADS}.CrossRoads_P:PersistentLevel.AI_Spawner_Squad_BP_C_"), stage
@@ -6134,7 +6136,8 @@ async def prove_restored_flayer_combat(shared, fixture, identity, *, client=None
         moved = await fixture_reply(fixture, 75, f"natural-approach|{approach}")
         assert moved == b"stock-flayer-guest-approached", moved
         runtime.write_json(origin_file, {**identity, "key": key, "actor": actor, "spawner": spawner,
-                                        "class": npc_class, "loadout": loadout, "approach": approach})
+                                        "class": npc_class, "loadout": loadout, "approach": approach,
+                                        "origin": "stock-spawn" if fresh else "antfarm-restore"})
         await message(shared / "a-restored-flayer-approached.json", match, timeout=12)
         await capture_status(key, "nearby")
         if delayed_health:
