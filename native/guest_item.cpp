@@ -64,6 +64,7 @@ namespace
     using Guid = std::array<std::uint32_t, 4>;
     using AimVector = silverfish::native_guest_item::ShotVector;
     using ShotView = silverfish::native_guest_item::ShotView;
+    using ThrowablePose = silverfish::native_guest_item::ThrowablePose;
     namespace profiles = silverfish::guest_weapon_profiles;
     namespace Hook = Unreal::Hook;
 
@@ -1577,12 +1578,13 @@ namespace
         return result;
     }
 
-    std::optional<AimVector> actor_aim_vector(Unreal::UObject* object, const Unreal::TCHAR* path)
+    std::optional<AimVector> actor_aim_vector(Unreal::UObject* object, const Unreal::TCHAR* path,
+                                              const Unreal::TCHAR* type = aim_vector_type)
     {
         auto* fn = find<Unreal::UFunction>(path);
         auto* result = fn ? Unreal::CastField<Unreal::FStructProperty>(fn->GetReturnProperty()) : nullptr;
         if (!fn || !fn->HasAnyFunctionFlags(Unreal::FUNC_Native) || fn->GetNumParms() != 1 ||
-            fn->GetParmsSize() != sizeof(AimVector) || !aim_vector_field(result, aim_vector_type) ||
+            fn->GetParmsSize() != sizeof(AimVector) || !aim_vector_field(result, type) ||
             result->GetOffset_Internal() != 0) return {};
         AimVector storage{};
         object->ProcessEvent(fn, storage.data());
@@ -3615,6 +3617,67 @@ namespace
         }
     };
 
+    Unreal::UObject* throwable_marker(Unreal::UObject* pawn, bool toss)
+    {
+        auto* marker = object(pawn, toss ? STR("HoldArrow") : STR("Arrow_NadeThrow"));
+        auto* scene = find<Unreal::UClass>(scene_component_type);
+        return live(marker) && scene && marker->IsA(scene) && marker->GetOuterPrivate() == pawn ? marker : nullptr;
+    }
+
+    std::optional<ThrowablePose> throwable_pose(Unreal::UObject* marker)
+    {
+        if (!marker) return {};
+        const auto location = actor_aim_vector(marker, component_location);
+        const auto rotation = actor_aim_vector(marker,
+            STR("/Script/Engine.SceneComponent:K2_GetComponentRotation"), aim_rotator_type);
+        if (!location || !rotation || !std::ranges::all_of(*location, [](double x) { return std::abs(x) <= 1.0e7; }) ||
+            !std::ranges::all_of(*rotation, [](double x) { return std::abs(x) <= 360.0; })) return {};
+        return ThrowablePose{*location, *rotation};
+    }
+
+    struct ScopedThrowablePose
+    {
+        Unreal::FWeakObjectPtr marker;
+        Unreal::FStructProperty *location{}, *rotation{};
+        std::optional<ThrowablePose> previous, installed;
+
+        std::optional<ThrowablePose> relative(Unreal::UObject* component) const
+        {
+            const auto point = read_aim_vector(location, component);
+            const auto angle = read_aim_vector(rotation, component);
+            if (!point || !angle) return {};
+            return ThrowablePose{*point, *angle};
+        }
+
+        bool apply(Unreal::UObject* component, const ThrowablePose& pose)
+        {
+            if (!component) return false;
+            location = field<Unreal::FStructProperty>(component, STR("RelativeLocation"));
+            rotation = field<Unreal::FStructProperty>(component, STR("RelativeRotation"));
+            if (!aim_vector_field(location, aim_vector_type) || !aim_vector_field(rotation, aim_rotator_type)) return false;
+            previous = relative(component);
+            if (!previous || !GuestMuzzleAim::set_pose(component, pose.rotation, false, pose.location)) return false;
+            marker = component;
+            installed = relative(component);
+            if (installed) return true;
+            GuestMuzzleAim::set_pose(component, previous->rotation, true, previous->location);
+            return false;
+        }
+
+        void restore()
+        {
+            auto* component = marker.Get();
+            marker.Reset();
+            if (!live(component) || !installed) return;
+            const auto current = relative(component);
+            // The stock release may move its hand marker. Preserve that authored change.
+            if (current && current->location == installed->location && current->rotation == installed->rotation)
+                GuestMuzzleAim::set_pose(component, previous->rotation, true, previous->location);
+        }
+
+        ~ScopedThrowablePose() { restore(); }
+    };
+
     struct LocalFlareIntent
     {
         Unreal::FWeakObjectPtr pawn, save, equipment;
@@ -3634,6 +3697,7 @@ namespace
         int slot{}, before{}, fuse_ms{-1};
         bool toss{}, consumed{};
         HoldClock::time_point deadline{};
+        std::optional<ThrowablePose> pose;
     };
     thread_local std::deque<ResidentThrowable> resident_throws;
     std::uint64_t flare_sequence{};
@@ -3699,7 +3763,8 @@ namespace
         const auto deadline = HoldClock::now() + std::chrono::seconds(3);
         if (resident)
             resident_throws.push_back({pawn, context.save, actor, context.weapon, RC::to_utf8_string(context.weapon->GetPathName()),
-                guid, ++flare_sequence, inventory.equipment_index, ammo, fuse_ms, toss, false, deadline});
+                guid, ++flare_sequence, inventory.equipment_index, ammo, fuse_ms, toss, false, deadline,
+                throwable_pose(throwable_marker(pawn, toss))});
         else local_flare = {pawn, context.save, context.weapon, guid, ++flare_sequence, toss, fuse_ms, deadline};
         // With an empty ThrownNade, stock restores the hand pose without debiting inventory.
         ThrowableCall cleanup{grenade_throw_path};
@@ -3811,7 +3876,8 @@ namespace
     }
 
     silverfish::native_guest_item::DetachedThrowable spawn_detached_throwable(
-        Context& context, std::string_view guid, std::string_view expected_class, int expected_before, bool toss, int fuse_ms)
+        Context& context, std::string_view guid, std::string_view expected_class, int expected_before, bool toss, int fuse_ms,
+        const std::optional<ThrowablePose>& pose = {})
     {
         using Response = silverfish::native_guest_item::DetachedThrowable;
         const auto refuse = [](std::string_view reason) { return Response{false, reason}; };
@@ -3858,6 +3924,10 @@ namespace
         if (!prior_host_inventory) return refuse("native_guest_flare_refused_storage");
         inventory.equipment->CopyCompleteValue(prior_host_inventory.get(), host_inventory);
 
+        ScopedThrowablePose launch;
+        if (pose && !launch.apply(throwable_marker(context.pawn, toss), *pose))
+            return refuse("native_guest_flare_refused_launch_pose");
+
         if (fuse)
         {
             const auto stock_fuse = fuse->GetPropertyValueInContainer(actor);
@@ -3875,6 +3945,7 @@ namespace
             }
         }
         else call.invoke(actor, toss);
+        launch.restore();
         auto* spawned = object(original_receiver.Get(true), STR("ThrownNade"));
         Unreal::FScriptArrayHelper slots(inventory.equipment, inventory.equipment->ContainerPtrToValuePtr<void>(context.save));
         auto* after = slot < slots.Num() ? slots.GetRawPtr(slot) : nullptr;
@@ -8878,7 +8949,7 @@ std::optional<silverfish::native_guest_item::ThrowableIntent> silverfish::native
         if (entry.pawn.Get() == pawn && entry.save.Get() == save &&
             (entry.consumed || (HoldClock::now() < entry.deadline && consume_local_throwable(entry, pawn, save))))
             return ThrowableIntent{entry.sequence, layout_guid(entry.guid), entry.item_class,
-                entry.before, entry.fuse_ms, entry.toss};
+                entry.before, entry.fuse_ms, entry.toss, entry.pose};
         resident_throws.pop_front();
     }
     return {};
@@ -8902,14 +8973,14 @@ void silverfish::native_guest_item::retire_resident_throwables()
 
 silverfish::native_guest_item::DetachedThrowable silverfish::native_guest_item::throw_detached(
     Unreal::UObject* pawn, Unreal::UObject* save, std::string_view guid, std::string_view item_class,
-    int before, bool toss, int fuse_ms)
+    int before, bool toss, int fuse_ms, const std::optional<ThrowablePose>& pose)
 {
     Context context{};
     if (!Unreal::IsInGameThreadRaw() || !parse_guid(guid, context.guid) || before < 1 ||
         fuse_ms < -1 || fuse_ms > max_throwable_fuse_ms || item_class.empty() ||
         !bind_detached_owner(context, pawn, save).empty() || !ready_pawn(context))
         return {false, "native_guest_flare_refused_owner"};
-    return spawn_detached_throwable(context, guid, item_class, before, toss, fuse_ms);
+    return spawn_detached_throwable(context, guid, item_class, before, toss, fuse_ms, pose);
 }
 
 void silverfish::native_guest_item::register_lua(RC::LuaMadeSimple::Lua& lua)

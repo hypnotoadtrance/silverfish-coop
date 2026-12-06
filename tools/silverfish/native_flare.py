@@ -18,7 +18,8 @@ RECOVER = RESIDENT + "-recover"
 LOCAL_COMMANDS = (RESIDENT, RECOVER)
 RESIDENT_INPUT = RESIDENT.encode("ascii") + b"\t"
 RESIDENT_RESULT = "native_resident_throwable"
-_BODY_LIMIT = 640
+_BODY_LIMIT = 720
+_AXIS = re.compile(r"-?(?:0|[1-9][0-9]{0,7})\.[0-9]{3}")
 _REFUSAL = re.compile(r"(?:native_guest_flare_refused_|mutation_unverified_)[a-z0-9_]{1,100}")
 PIPE_BOMB = "/Game/Classes/Equipment/Gren_PipeBomb.Gren_PipeBomb_C"
 CLASSES = {
@@ -78,11 +79,19 @@ class ThrowableInput(native_inventory_layout.PersonalInput):
     body_key = "throw"
 
 
+def _pose_vector(text, limit):
+    axes = text.split(",")
+    return len(axes) == 3 and all(_AXIS.fullmatch(axis) and abs(float(axis)) <= limit for axis in axes)
+
+
 def _resident_body(body):
-    guid, item, quantity, toss, fuse = body.split("|")
+    guid, item, quantity, toss, fuse, location, rotation = body.split("|")
     if (not native_gold.valid_guid(guid) or not item_class_name(item, 512) or toss not in ("0", "1")
             or not re.fullmatch(r"[1-9][0-9]{0,9}", quantity) or int(quantity) >= 2**31):
         raise ValueError("Invalid stock throwable debit")
+    if (location, rotation) != ("-", "-") and (
+            not _pose_vector(location, 1.0e7) or not _pose_vector(rotation, 360.0)):
+        raise ValueError("Invalid stock throwable launch pose")
     extra = () if fuse == "-1" else (fuse,)
     _fuse_field(item, extra)
     return guid, item, int(quantity), toss, None if not extra else _parse_fuse(fuse)

@@ -72,7 +72,7 @@ class ResidentThrowableReceiptTests(unittest.TestCase):
         self.guid = "A" * 32
 
     def request(self, item, fuse_ms):
-        return "|".join((self.guid, item, "2", "0", str(fuse_ms)))
+        return "|".join((self.guid, item, "2", "0", str(fuse_ms), "100.000,-30.125,50.000", "-40.000,175.125,0.000"))
 
     def test_typed_local_result_carries_current_seat_and_stock_fuse(self):
         item = native_flare.PIPE_BOMB
@@ -85,6 +85,14 @@ class ResidentThrowableReceiptTests(unittest.TestCase):
         self.assertEqual(parsed.target, f"{self.session}@{self.epoch}@14@{body}")
         self.assertIsNone(native_flare.parse_resident_input(line.replace(b"|150", b"|60001")))
         self.assertIsNone(native_flare.parse_resident_input(line.replace(b"|150", b"|-1")))
+        location, rotation = body.rsplit("|", 2)[1:]
+        for invalid in (b"nan,-30.125,50.000", b"10000000.001,-30.125,50.000", b"-",
+                        b"100.000,50.000", b"1e2,-30.125,50.000"):
+            with self.subTest(location=invalid):
+                self.assertIsNone(native_flare.parse_resident_input(line.replace(location.encode(), invalid)))
+        self.assertIsNone(native_flare.parse_resident_input(line.replace(rotation.encode(), b"-361.000,0.000,0.000")))
+        self.assertIsInstance(native_flare.parse_resident_input(
+            line.replace(f"{location}|{rotation}".encode(), b"-|-")), native_flare.ThrowableInput)
 
     def test_exact_debit_and_known_projectile_are_verified_on_both_replies(self):
         for item, projectile_class in native_flare.CLASSES.items():
@@ -113,7 +121,7 @@ class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
         item, projectile_class = next(iter(native_flare.CLASSES.items()))
         guid = "A" * 32
-        request = native_flare.ThrowableInput((session, epoch, scope, OBSERVATORY, pawn), 14, f"{guid}|{item}|2|0|-1")
+        request = native_flare.ThrowableInput((session, epoch, scope, OBSERVATORY, pawn), 14, f"{guid}|{item}|2|0|-1|10.000,20.000,30.000|0.000,90.000,0.000")
         projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
         evidence = {"status": "accepted", "map": OBSERVATORY, "pawn": pawn, "guid": guid,
                     "before": 2, "after": 1, "class_path": item, "projectile": projectile, "toss": "0"}
@@ -158,7 +166,7 @@ class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
         item, projectile_class = next(iter(native_flare.CLASSES.items()))
         guid = "A" * 32
-        body = f"{guid}|{item}|2|0|-1"
+        body = f"{guid}|{item}|2|0|-1|10.000,20.000,30.000|0.000,90.000,0.000"
         request = native_flare.ThrowableInput((session, epoch, scope, OBSERVATORY, pawn), 14, body)
         projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
         evidence = {"status": "accepted", "map": OBSERVATORY, "pawn": pawn, "guid": guid,

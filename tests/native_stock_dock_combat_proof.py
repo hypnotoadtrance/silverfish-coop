@@ -154,16 +154,24 @@ async def guest_flare(shared, fixture, client, identity):
     await fixture_reply(fixture, 194, f"flare-equip|{guid}")
     assert await fixture_reply(fixture, 194, f"flare-read|{guid}", retry=(b"dock_fixture_waiting_",)
                                ) == f"stock-dock-equip-ready\t{guid}\t2".encode("ascii")
-    baseline = time.time()
-    assert await fixture.action(194, f"flare-press|{guid}") == b"stock-dock-flare-input"
-    await asyncio.sleep(.25)
-    assert await fixture.action(194, f"flare-release|{guid}") == b"stock-dock-flare-input"
-    event = await wait_for(lambda: next((row for row in worker_events(client.control, since=baseline)
-                                         if row.get("event", "").startswith("native_throwable_")), None),
-                           "one relayed stock guest flare throw", timeout=10)
-    assert event["event"] == "native_throwable_relayed", event
-    target = f"{identity['session']}@{identity['visit']}@{event['sequence']}@{guid}|{FLARE}|2|0|-1"
-    replay = await client.gameplay_action(native_flare.RESIDENT, event["operation_id"], target)
+    sent = []
+    action = client.gameplay_action
+
+    async def capture(verb, operation, target, *args, **kwargs):
+        reply = await action(verb, operation, target, *args, **kwargs)
+        if verb == native_flare.RESIDENT and guid in target:
+            sent.append((operation, target, reply[native_flare.RESIDENT_RESULT]))
+        return reply
+
+    with patch.object(client, "gameplay_action", capture):
+        assert await fixture.action(194, f"flare-press|{guid}") == b"stock-dock-flare-input"
+        await asyncio.sleep(.25)
+        assert await fixture.action(194, f"flare-release|{guid}") == b"stock-dock-flare-input"
+        await wait_for(lambda: sent, "one relayed stock guest flare throw", timeout=10)
+    (operation, target, receipt), = sent
+    assert receipt["throw"] == target.split("@", 3)[-1]
+    replay = await action(native_flare.RESIDENT, operation, target)
+    assert replay[native_flare.RESIDENT_RESULT] == receipt
     outcome = replay[native_flare.RESIDENT_RESULT]
     assert (outcome["status"], outcome["before"], outcome["after"], outcome["guid"]) == ("applied", 2, 1, guid), outcome
     record(shared, "a-stock-dock-flare-thrown", identity, proof=outcome)

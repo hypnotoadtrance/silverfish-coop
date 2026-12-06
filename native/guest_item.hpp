@@ -58,12 +58,18 @@ namespace silverfish::native_guest_item
     DetachedEquipmentSelection select_detached_equipment(RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, std::string_view guid);
 
+    struct ThrowablePose
+    {
+        ShotVector location, rotation;
+    };
+
     struct ThrowableIntent
     {
         std::uint64_t sequence{};
         std::string guid, item_class;
         int before{}, fuse_ms{-1};
         bool toss{};
+        std::optional<ThrowablePose> pose;
     };
 
     struct DetachedThrowable
@@ -79,7 +85,7 @@ namespace silverfish::native_guest_item
     void consume_resident_throwable(std::uint64_t sequence);
     void retire_resident_throwables();
     DetachedThrowable throw_detached(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, std::string_view guid,
-        std::string_view item_class, int before, bool toss, int fuse_ms);
+        std::string_view item_class, int before, bool toss, int fuse_ms, const std::optional<ThrowablePose>& pose);
 
     bool still_equipped(RC::Unreal::UObject* pawn, RC::Unreal::UObject* save, RC::Unreal::UObject* actor);
 

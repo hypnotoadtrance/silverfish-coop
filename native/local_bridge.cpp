@@ -3274,7 +3274,12 @@ namespace
             auto row = resident_input_prefix("native-resident-throwable", visit, pawn);
             row.append(std::to_string(thrown->sequence)).append("\t").append(thrown->guid)
                 .append("|").append(thrown->item_class).append("|").append(std::to_string(thrown->before))
-                .append(thrown->toss ? "|1|" : "|0|").append(std::to_string(thrown->fuse_ms)).push_back('\n');
+                .append(thrown->toss ? "|1|" : "|0|").append(std::to_string(thrown->fuse_ms));
+            if (const auto& pose = thrown->pose)
+                row.append(std::format("|{:.3f},{:.3f},{:.3f}|{:.3f},{:.3f},{:.3f}", pose->location[0], pose->location[1],
+                    pose->location[2], pose->rotation[0], pose->rotation[1], pose->rotation[2]));
+            else row.append("|-|-");
+            row.push_back('\n');
             if (!silverfish::local_bridge::queue_input(std::move(row))) break;
             items::consume_resident_throwable(thrown->sequence);
         }
@@ -7083,6 +7088,8 @@ namespace
         publish_reply_frame(ticket, std::make_shared<const std::string>(std::move(output)));
     }
 
+    std::optional<silverfish::native_guest_item::ShotVector> parse_shot_vector(std::string_view value);
+
     void dispatch_resident_throwable(std::int64_t ticket, std::span<const std::string_view> fields,
                                      RC::Unreal::UEngine* engine)
     {
@@ -7092,7 +7099,7 @@ namespace
         if (!claim_native_command(ticket, NativeCommand::resident_throwable, fields.size() == 9)) return;
         const auto scope = fields[2], area = fields[3], owner = fields[4], pawn = fields[5];
         const auto serial = fields[6], body = fields[7], operation = fields[8];
-        const auto request = split_fixed_fields<5>(body, '|');
+        const auto request = split_fixed_fields<7>(body, '|');
         const bool recovering = fields[1].ends_with(resident_combat_read_suffix);
         items::DetachedThrowable result{false, recovering ? "native_guest_flare_refused_receipt_missing"
                                                            : "native_guest_flare_refused_scope"};
@@ -7103,8 +7110,14 @@ namespace
         {
             const auto before = title_number<int>((*request)[2]);
             const auto fuse = title_number<int>((*request)[4]);
+            const auto point = parse_shot_vector((*request)[5]);
+            const auto angle = parse_shot_vector((*request)[6]);
+            std::optional<items::ThrowablePose> pose;
+            if (point && angle && std::ranges::all_of(*angle, [](double axis) { return std::abs(axis) <= 360.0; }))
+                pose = items::ThrowablePose{*point, *angle};
+            const bool valid_pose = pose || ((*request)[5] == "-" && (*request)[6] == "-");
             const auto current = host::observe_ordinary(world, std::nullopt);
-            if (before && *before > 0 && fuse && *fuse >= -1 && *fuse <= 60'000 && current &&
+            if (valid_pose && before && *before > 0 && fuse && *fuse >= -1 && *fuse <= 60'000 && current &&
                 current->phase == observation::Phase::hosting && current->scope == scope && current->map == area &&
                 current->connection && !current->connection->pawns.empty() && current->roster)
             {
@@ -7135,7 +7148,8 @@ namespace
                         auto& record = throwable_settlements.emplace_back(ThrowableSettlement{world, member->pawn, save,
                             std::string{operation}, std::string{serial}, std::string{body},
                             {false, "mutation_unverified_native_guest_flare_throw"}});
-                        result = items::throw_detached(member->pawn, save, (*request)[0], (*request)[1], *before, (*request)[3] == "1", *fuse);
+                        result = items::throw_detached(member->pawn, save, (*request)[0], (*request)[1], *before,
+                            (*request)[3] == "1", *fuse, pose);
                         if (result.accepted || result.status.starts_with("mutation_unverified_")) record.reply = result;
                         else throwable_settlements.pop_back();
                     }
