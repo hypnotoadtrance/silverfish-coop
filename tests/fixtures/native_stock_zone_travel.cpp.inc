@@ -1,5 +1,6 @@
 // Included in the isolated stock Pause translation unit for the private travel proof.
 #include "guest_item.hpp"
+#include "enemy_loot.hpp"
 #include "guest_join.hpp"
 #include "datasilo_lift.hpp"
 #include "guest_primary_input.hpp"
@@ -74,6 +75,7 @@ namespace
     constexpr unsigned stock_lab_terminal_off = 240, stock_lab_terminal_read = 241, stock_lab_terminal_burst = 242;
     constexpr unsigned stock_guest_throw_stage = 243, stock_guest_throw_aim = 244, stock_guest_throw_input = 245;
     constexpr unsigned stock_guest_throw_read = 246, stock_guest_throw_restore = 247;
+    constexpr unsigned stock_jump_traits_action = 248;
 
     struct ZoneFixtureRequest
     {
@@ -121,6 +123,30 @@ namespace
         static const bool permitted = (pause_fixture_enabled() || profile_only) &&
             enabled(L"SILVERFISH_COOP_NATIVE_STOCK_ZONE_TRAVEL_PROOF");
         return permitted;
+    }
+
+    std::string stock_jump_traits_fixture(const Seat& seat)
+    {
+        auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
+        if (!live(pawn) || pawn->GetWorld() != seat.world.Get() ||
+            pawn->GetClassPrivate() != find<U::UClass>(STR("/Game/Classes/Player/Player_FP.Player_FP_C")) ||
+            session::world_package(pawn->GetWorld()) != stock_overlaps[0].map)
+            return "stock_jump_traits_pawn_unavailable";
+        auto* save = object_field(pawn, STR("Save"));
+        auto* movement = object_field(pawn, STR("CharacterMovement"));
+        auto* velocity = field<U::FFloatProperty>(movement, STR("JumpZVelocity"));
+        auto* calculate = pawn->GetFunctionByNameInChain(U::FName{STR("Calc_JumpVelocity"), U::FNAME_Find});
+        const U::FName effect{STR("DoubleJump"), U::FNAME_Find};
+        std::int32_t stacks{};
+        if (!velocity || !calculate || calculate->GetOuterPrivate() != pawn->GetClassPrivate() ||
+            calculate->GetNumParms() != 0 || calculate->GetParmsSize() != 0 ||
+            calculate->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || effect.IsNone() ||
+            !silverfish::native_enemy_loot::count_save_passive(save, effect, stacks))
+            return "stock_jump_traits_schema_unavailable";
+        pawn->ProcessEvent(calculate, nullptr);
+        const auto jump = velocity->GetPropertyValueInContainer(movement);
+        return std::isfinite(jump) && jump > 0 ? std::format("stock-jump-traits\t{}\t{:.3f}", stacks, jump) :
+            "stock_jump_traits_velocity_unavailable";
     }
 
     std::optional<FixtureVector> zone_fixture_vector(U::UObject* component, const U::TCHAR* path,
@@ -3078,6 +3104,9 @@ namespace
                 lease->token == request->token && native_scene->identity.role == lease->role &&
                 native_scene->seat.current(*lease))
             {
+                if (request->action == stock_jump_traits_action)
+                    result = stock_jump_traits_fixture(native_scene->seat);
+                else
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
                 if (request->action >= 193 && request->action <= 196 && stock_dock_combat_fixture_enabled())
                     result = stock_dock_combat_fixture_run(native_scene->seat, *request, lease->role);
@@ -3234,7 +3263,7 @@ namespace
 extern "C" __declspec(dllexport) std::uint64_t SilverfishZoneTravelFixtureSubmitV1(
     const char* token, unsigned action, const char* pawn)
 {
-    bool action_enabled = action >= 1 && action <= 4;
+    bool action_enabled = (action >= 1 && action <= 4) || action == stock_jump_traits_action;
     action_enabled |= action >= 198 && action <= 200;
     action_enabled |= action >= disable_stock_wall && action <= enable_runtime_exit;
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
