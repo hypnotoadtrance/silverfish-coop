@@ -134,7 +134,7 @@ _WIPE_TRAVEL_ACTIONS = (native_resident_wipe.CHOOSE, native_resident_wipe.PREPAR
                         native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED, native_resident_wipe.RESUMED)
 _GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
-_LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
+_LOCAL_STOCK_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
 _STOCK_OUTCOME_RETRY_REASONS = frozenset((
     "guest_not_active", "native_actions_busy", "game_snapshot_unavailable",
@@ -9733,12 +9733,11 @@ class Client:
             return self.host_session, self.zone_epoch, area, pawn
         return None
 
-    def resident_stock_door_inputs(self, visit):
-        save_scope = self.last_game.get("save_scope")
-        for session, epoch, scope, area, pawn, sequence, target in self.bridge.stock_door_presses():
-            if visit == (session, epoch, area, pawn) and save_scope == scope:
-                operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
-                yield operation, target, sequence
+    def resident_stock_door_inputs(self, visit, deferred):
+        rows = self.match_resident_stock_presses(visit, deferred, self.bridge.stock_door_presses())
+        for session, epoch, scope, _, _, sequence, target in rows:
+            operation = uuid.uuid5(uuid.NAMESPACE_OID, f"{session}:{epoch}:{scope}:stock-door:{sequence}").hex
+            yield operation, target, sequence
 
     def resident_power_inputs(self, visit):
         if visit is None:
@@ -9758,16 +9757,16 @@ class Client:
         metadata = "@".join((session, epoch, scope, pawn))
         return metadata if native_world_loot.resident_scope(metadata, area) is not None else None
 
-    def match_resident_pickup_presses(self, visit, deferred, arrivals):
+    def match_resident_stock_presses(self, visit, deferred, arrivals):
         if not deferred and not arrivals:
             return
-        # Native join already used this authenticated destination. The worker's stock
-        # view of the same visit can arrive after a pickup wakes the mailbox reader.
+        # A stock press can reach the mailbox before the worker sees its
+        # authenticated pawn and scoped save after joining or reconnecting.
         expected = self.host_session, self.zone_epoch, self.expected_zone
         ready = (*visit[:2], self.last_game.get("save_scope"), *visit[2:]) if visit else None
         now = time.monotonic()
         pending = (deferred.popleft() for _ in range(len(deferred)))
-        incoming = ((now + _LOCAL_STOCK_PICKUP_SCOPE_GRACE, row) for row in arrivals)
+        incoming = ((now + _LOCAL_STOCK_SCOPE_GRACE, row) for row in arrivals)
         for deadline, row in chain(pending, incoming):
             session, epoch, _, area, *_ = row
             if deadline <= now or (session, epoch, area) != expected:
@@ -9778,14 +9777,14 @@ class Client:
                 deferred.append((deadline, row))
 
     def resident_world_loot_inputs(self, visit, deferred):
-        rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_world_loot_presses())
+        rows = self.match_resident_stock_presses(visit, deferred, self.bridge.resident_world_loot_presses())
         for session, epoch, _, _, _, projection, identity, sequence, heard in rows:
             operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:stock-loot:{projection}:{identity}:{sequence}")
             target = f"world-loot:{projection}:{identity}:{sequence}"
             yield operation.hex, target + ":heard" if heard else target
 
     def resident_placed_pickup_inputs(self, visit, deferred):
-        rows = self.match_resident_pickup_presses(visit, deferred, self.bridge.resident_placed_pickup_presses())
+        rows = self.match_resident_stock_presses(visit, deferred, self.bridge.resident_placed_pickup_presses())
         for session, epoch, selected, _, _, source, class_path, sequence, auto_equip in rows:
             operation = uuid.uuid5(self.bridge.input_namespace, f"{session}:{epoch}:{selected}:placed-pickup:{sequence}").hex
             try:
@@ -9948,7 +9947,7 @@ class Client:
         ladder_worker = None
         ladder_visit = None
         pickups = {}
-        deferred_world_loot, deferred_placed_pickups = deque(), deque()
+        deferred_doors, deferred_world_loot, deferred_placed_pickups = deque(), deque(), deque()
         power_slots = asyncio.Semaphore(4)
         power_requests = {}
         drop_requests = {}
@@ -10012,7 +10011,7 @@ class Client:
                 if resident:
                     inputs = [edge for edge in inputs if not native_stock_door.target_actor(edge[1])
                               and not native_world_loot.target_parts(edge[1])]
-                    for operation, target, sequence in self.resident_stock_door_inputs(scope):
+                    for operation, target, sequence in self.resident_stock_door_inputs(scope, deferred_doors):
                         inputs.append((operation, target))
                         door_sequences[operation] = sequence
                     inputs.extend(self.resident_power_inputs(scope))
@@ -10592,7 +10591,14 @@ class Client:
         if native_ladder.target_parts(target):
             return await native_ladder.report(self, scope, operation, target)
         if native_stock_door.target_actor(target):
-            return await self.gameplay_action(native_stock_door.ACTION, operation, target.removeprefix(native_stock_door.TARGET_PREFIX))
+            requested = target.removeprefix(native_stock_door.TARGET_PREFIX)
+            if self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True:
+                # These intents carry the desired hinge state. Reuse the operation
+                # after link loss so the host can return the original settlement.
+                return await self.request_resident_stock_outcome(
+                    scope, self.last_game.get("save_scope"), native_stock_door.ACTION, operation, requested,
+                    slots=contextlib.nullcontext(), retryable=_STOCK_OUTCOME_RETRY_REASONS)
+            return await self.gameplay_action(native_stock_door.ACTION, operation, requested)
         if critter := native_critters.target_id(target):
             result = await self.gameplay_action(native_critters.ACTION, operation, critter)
             if self.stock_interaction_scope() == scope:

@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -603,15 +604,21 @@ class StockDoorActionTests(unittest.IsolatedAsyncioTestCase):
         target = f"{door.TARGET_PREFIX}{self.actor}|open"
         valid = session, self.epoch, save_scope, CROSSROADS, pawn, 3, target
         client = service.Client.__new__(service.Client)
+        client.host_session, client.zone_epoch, client.expected_zone = session, self.epoch, CROSSROADS
         client.last_game = {"save_scope": save_scope}
-        client.bridge = SimpleNamespace(stock_door_presses=lambda: [
+        arrivals = iter(([
             ("e" * 32, *valid[1:]), (session, "e" * 32, *valid[2:]),
             (*valid[:2], "e" * 32, *valid[3:]), (*valid[:3], "/Game/Wrong", *valid[4:]),
             (*valid[:4], "departed pawn", *valid[5:]), valid,
-        ])
+        ], [], []))
+        client.bridge = SimpleNamespace(stock_door_presses=lambda: next(arrivals))
         visit = session, self.epoch, CROSSROADS, pawn
-        self.assertEqual(list(client.resident_stock_door_inputs(None)), [])
-        pressed, = client.resident_stock_door_inputs(visit)
+        deferred = deque()
+        self.assertEqual(list(client.resident_stock_door_inputs(None, deferred)), [])
+        self.assertEqual(len(deferred), 3)
+        pressed, = client.resident_stock_door_inputs(visit, deferred)
         self.assertIsNotNone(party.REQUEST_ID.fullmatch(pressed[0]))
-        self.assertEqual(pressed[1], target)
-        self.assertEqual(list(client.resident_stock_door_inputs(visit)), [pressed])
+        self.assertEqual(pressed[1:], (target, 3))
+        client.zone_epoch = "f" * 32
+        self.assertEqual(list(client.resident_stock_door_inputs(visit, deferred)), [])
+        self.assertFalse(deferred)

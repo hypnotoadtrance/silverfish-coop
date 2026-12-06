@@ -624,6 +624,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             project_resident_stock_doors=AsyncMock(),
             gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
+            stock_explosion_playback=service.native_anomaly_effects.ResidentStockExplosionPlayback(),
             bridge=SimpleNamespace(local_bridge=object()), control=SimpleNamespace(event=Mock()),
             needs_travel=False, server_transitioning=False, viewer_role="guest", gameplay_seen=float("-inf"),
         )

@@ -1901,6 +1901,87 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         settle.set()
         await client.stock_door_requests[actor]
 
+    async def test_resident_door_retries_the_same_press_after_link_loss(self):
+        area = OBSERVATORY
+        actor = f"Door_BP_C {area}.Observitory_P:PersistentLevel.Door_BP_C_1"
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_42"
+        scope = session, epoch, area, pawn
+        operation = "d" * 32
+        target = native_stock_door.TARGET_PREFIX + actor + "|open"
+        reply_lost = asyncio.Event()
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                client = self.guest(AsyncMock())
+                reply_lost.clear()
+                client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+                client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "state": "connected",
+                                    "map": area, "save_scope": save, "pawns": {"local": {"name": pawn}}}
+                client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+                client.bridge.command = AsyncMock()
+                client.project_resident_stock_doors = AsyncMock()
+                closed = dict(locked=False, broken=False, open=False, pitch=0, yaw=0, roll=0, x=0, y=0, z=0)
+                host = SimpleNamespace(
+                    zone_epoch=epoch, stopping=False, transitioning=False, native_checkpoint_unsafe=False,
+                    last_game={"state": "hosting", "map": area, "sequence": 10,
+                               "pawns": {"local": {"name": "host pawn"}}, native_stock_door.KEY: {actor: closed}},
+                    native_recipients=lambda: {"guest": {"connected": True, "pawn": pawn}},
+                    party={"wipe": None, "players": {"guest": {"downed": False}}, "receipts": {}},
+                )
+                bridge = SimpleNamespace(command=AsyncMock(return_value={
+                    **host.last_game, "sequence": 11, native_stock_door.LOCAL_SCOPE: "host pawn",
+                    "ack": {"message": "stock hinged door interaction dispatched closed"},
+                }))
+                actions = native_stock_door.Interactions()
+                attempts = 0
+
+                async def report(request, *, timeout):
+                    nonlocal attempts
+                    attempts += 1
+                    self.assertEqual(request, {"action": native_stock_door.ACTION, "operation_id": operation,
+                                               "target": f"{epoch}@{actor}|open", "zone_epoch": epoch})
+                    future = asyncio.get_running_loop().create_future()
+                    result = await actions.dispatch(host, bridge, "guest", request["target"], operation, future,
+                                                    resident=True)
+                    if attempts == 1:
+                        self.assertIsNone(result)
+                        opened = dict(closed, open=True, yaw=90)
+                        host.last_game.update(sequence=12, native_stock_doors={actor: opened})
+                        actions.settle(host)
+                        self.assertTrue(future.result()["ok"])
+                        client.transport.connected = False
+                        client.last_game["state"] = "disconnected"
+                        reply_lost.set()
+                        raise service.link.LinkError("lost door reply")
+                    self.assertEqual(result, host.party["receipts"]["guest"][0]["result"])
+                    return {"ok": True, **result}
+
+                client.transport.request.side_effect = report
+                task = asyncio.create_task(client.finish_stock_interaction(scope, operation, target, 42))
+                try:
+                    await asyncio.wait_for(reply_lost.wait(), 1)
+                    self.assertFalse(task.done())
+                    client.bridge.command.assert_not_awaited()
+                    if recover:
+                        client.transport.connected = True
+                        client.last_game["state"] = "connected"
+                    else:
+                        client.zone_epoch = "e" * 32
+                    await asyncio.wait_for(task, 1)
+                    self.assertEqual(attempts, 2 if recover else 1)
+                    bridge.command.assert_awaited_once()
+                    self.assertEqual(len(host.party["receipts"]["guest"]), 1)
+                    client.bridge.command.assert_not_awaited()
+                    if recover:
+                        frame = host.party["receipts"]["guest"][0]["result"][native_stock_door.DELTA]
+                        client.project_resident_stock_doors.assert_awaited_once_with(frame, scope, immediate=True)
+                    else:
+                        client.project_resident_stock_doors.assert_not_awaited()
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
     async def test_refused_resident_door_releases_the_exact_preview_sequence(self):
         client = self.guest(AsyncMock())
         area = OBSERVATORY
@@ -3031,7 +3112,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 client.stock_interaction_scope.return_value = None
                 publish(next_epoch, 4)
                 await pass_once()
-                clock[0] += service._LOCAL_STOCK_PICKUP_SCOPE_GRACE + .01
+                clock[0] += service._LOCAL_STOCK_SCOPE_GRACE + .01
                 client.stock_interaction_scope.return_value = (session, next_epoch, OBSERVATORY, pawn)
                 await pass_once()
                 await asyncio.sleep(0)
