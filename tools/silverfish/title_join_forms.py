@@ -1,11 +1,12 @@
 """Build the native title's authenticated Join pages in the embedded worker."""
 
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 import time
 from typing import Protocol
 
 from . import direct_ip
-from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamRoute
+from .steam_transport import PublicLobby, SteamBuildMismatch, SteamLobbyChanged, SteamLobbyUnavailable, SteamRoute
 from .title_form_model import Choice, Field, GuestCharacter, GuestCreation, Page, Selection
 from .title_join_settings import MAX_CHARACTERS, NativeJoinCatalog, TitleJoinSettings, _DraftError
 
@@ -28,6 +29,7 @@ _PAGE_SIZE = 7
 _CHOICE_LABEL_BYTES = 120
 _LOBBY_LIFETIME = 60.0
 _BACK = Choice("back", "Back")
+_STEAM_RECONNECT = "Steam is still reconnecting. Try again shortly."
 _PASSWORD_FAILURES = {
     "direct_password_required": "Enter the host's password.",
     "direct_wrong_password": "Incorrect password. Try again.",
@@ -197,9 +199,13 @@ class JoinForms:
         self._offer = generation
         self._creator_active = False
         if character is None:
-            if self._steam_route_closed():
-                return await self._recover_closed_lobby()
             note = "Character creation could not be completed." if failed else ""
+            if self._steam_route_closed():
+                try:
+                    if not await self._recover_catalogue_route():
+                        return await self._recover_closed_lobby()
+                except SteamLobbyUnavailable:
+                    note = _STEAM_RECONNECT
             return self._catalogue_page(note, focus="new-character")
         return await self._create_character(attempt, character)
 
@@ -207,6 +213,8 @@ class JoinForms:
         previous = self._route
         try:
             replacement = await self._steam.recover_title_route(previous)
+        except SteamLobbyUnavailable:
+            raise
         except (OSError, RuntimeError, ValueError):
             return False
         if replacement is None:
@@ -222,32 +230,31 @@ class JoinForms:
 
     async def _create_character(self, attempt, character):
         self._retry_creation = None
-        recovered = False
-        while True:
-            if self._steam_route_closed():
-                if recovered or not await self._recover_catalogue_route():
-                    return await self._recover_closed_lobby()
-                recovered = True
+        for replay in (False, True):
             try:
+                if self._steam_route_closed() and not await self._recover_catalogue_route():
+                    return await self._recover_closed_lobby()
                 self._catalogue = await self._settings.create_native(
                     self._offer, self._catalogue.import_id, attempt, character
                 )
+            except SteamLobbyUnavailable:
+                self._retry_creation = attempt, character
+                return self._catalogue_page(
+                    "Steam is still reconnecting. Retry to submit your character.", focus="retry-create")
             except _DraftError as error:
-                if self._steam_route_closed():
+                if not replay and self._steam_route_closed():
                     continue
                 reason = str(error)
-                if reason in {"catalog_unavailable", "catalog_invalid", "guest_already_connected"}:
+                if self._steam_route_closed() or reason in {"catalog_unavailable", "catalog_invalid", "guest_already_connected"}:
                     self._retry_creation = (attempt, character)
                     return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
                                                 focus="retry-create")
                 return self._catalogue_page("Could not create this character.", focus="new-character")
-            if not self._steam_route_closed():
+            else:
                 break
-            if recovered or not await self._recover_catalogue_route():
-                return await self._recover_closed_lobby()
-            break
         self._index = 0
-        return self._catalogue_page()
+        note = "Character saved. Select a character to reconnect." if self._steam_route_closed() else ""
+        return self._catalogue_page(note)
 
     def _lobby_page(self, note="", *, focus=""):
         def build_label(row):
@@ -369,10 +376,14 @@ class JoinForms:
             return self._page
         screen = self._page.name
         if key != "retry-create" and self._steam_route_closed():
-            selecting = (screen == "join-catalogue" and key.startswith("character-")
-                         or (screen, key) == ("join-confirm", "confirm"))
-            if not selecting or not await self._recover_catalogue_route():
-                return await self._recover_closed_lobby()
+            needs_catalogue = (screen == "join-catalogue" and (key.startswith("character-") or key == "new-character")
+                               or (screen, key) == ("join-confirm", "confirm"))
+            try:
+                if not needs_catalogue or not await self._recover_catalogue_route():
+                    return await self._recover_closed_lobby()
+            except SteamLobbyUnavailable:
+                self._page = replace(self._page, note=_STEAM_RECONNECT, focus=key)
+                return self._page
         if key == "back":
             return await self._back(screen)
         if key in {"previous", "next"}:

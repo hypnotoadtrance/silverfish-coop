@@ -1158,7 +1158,20 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             self.platform.metadata[_METADATA_KEY] = marker.replace(fingerprint, "f" * 64)
                         try:
                             with patch.object(direct_ip, "connect", wraps=direct_ip.connect) as enroll_again:
-                                page = await forms.resume_creator(generation, attempt, GuestCharacter(name, appearance, profile))
+                                capture = GuestCharacter(name, appearance, profile)
+                                if offset == 0:
+                                    build = self.platform.metadata.pop(_BUILD_KEY)
+                                    try:
+                                        with patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", .2):
+                                            pending = await forms.resume_creator(generation, attempt, capture)
+                                        self.assertEqual((pending.name, pending.focus), ("join-catalogue", "retry-create"))
+                                        self.assertNotIn(name, creations)
+                                        self.assertTrue(seat.transport.guest_can_retry(LOBBY))
+                                    finally:
+                                        self.platform.metadata[_BUILD_KEY] = build
+                                    page = await forms.handle("retry-create", {})
+                                else:
+                                    page = await forms.resume_creator(generation, attempt, capture)
                                 enroll_again.assert_not_awaited()
                             if offset == 2:
                                 self.assertEqual(page.name, "join-steam-unavailable")
@@ -1172,7 +1185,17 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn(name, {choice.label for choice in page.choices},
                                           (page.note, len(creations.get(name, ()))))
                             option, = (choice.key for choice in page.choices if choice.label == name)
-                            await forms.handle(option, {})
+                            if offset == 0:
+                                lose_membership(account)
+                                build = self.platform.metadata.pop(_BUILD_KEY)
+                                try:
+                                    with patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", .2):
+                                        pending = await forms.handle(option, {})
+                                    self.assertEqual((pending.name, pending.focus), ("join-catalogue", option))
+                                    self.assertTrue(seat.transport.guest_can_retry(LOBBY))
+                                finally:
+                                    self.platform.metadata[_BUILD_KEY] = build
+                            self.assertEqual((await forms.handle(option, {})).name, "join-confirm")
                             selected = await forms.handle("confirm", {})
                             draft, _, character = selected.join_settings
                             connection = settings.resolve(generation, draft, character)

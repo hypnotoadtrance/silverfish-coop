@@ -54,6 +54,7 @@ _LOADING_NOTES = {
     ("join-password", "connect"): "Connecting to the host...",
     ("join-trust", "trust"): "Connecting to the host...",
     ("join-steam-retry", "connect"): "Connecting to the host...",
+    ("join-catalogue", "retry-create"): "Checking your character with the host...",
     ("host-menu", "browse"): "Loading co-op saves...",
     ("host-menu", "manage"): "Loading co-op saves...",
     ("host-browse", "retry"): "Loading co-op saves...",

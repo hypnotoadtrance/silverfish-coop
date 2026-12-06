@@ -463,7 +463,9 @@ class SteamTransport:
         except (SteamLobbyUnavailable, asyncio.CancelledError):
             if generation == self._generation:
                 self._release_lobby(retain_guest=retained)
-                if retained:
+                # A title draft can retry its verified lobby even though it
+                # no longer owns a UDP socket from the previous membership.
+                if recovering is not None:
                     self._guest_lobby_left = lobby
             raise
         except BaseException:
