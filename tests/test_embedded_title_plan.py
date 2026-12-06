@@ -51,6 +51,29 @@ class EmbeddedTitlePlanTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "checkpoint has changed"):
                 plan.recover_host(checkpoint)
 
+    async def test_selected_host_resume_keeps_checkpoint_identity_through_startup(self):
+        work = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
+        campaign = work / "campaigns" / "trial"
+        saved = work / "saved"
+        checkpoint = ("d15eb3b4-5b00-4f2b-8b22-dfe8cbdcd015", 5)
+        with (patch("tools.silverfish.title_host_campaigns.saved_campaign",
+                    return_value=(campaign, CROSSROADS)) as verify,
+              patch.object(runtime, "spare_udp_port", return_value=28101),
+              patch.object(startup, "EmbeddedEngine") as engine,
+              patch.object(service, "host_game", new_callable=AsyncMock) as host):
+            engine.return_value.observe_title = AsyncMock()
+            binding = startup._resident_host_plan(
+                work, campaign, work / "bridge", saved, True, "127.0.0.1", 28100, host_options={},
+            )
+            claim = Claim("host", "b" * 32, "c" * 32, binding,
+                          host_settings=("trial", "", ""), stock_resume=True)
+            selected = replace(claim, expected_checkpoint=checkpoint)
+            plan = binding.resolve_claim(selected)
+            verify.assert_called_once_with(campaign, saved, "trial", expected_checkpoint=checkpoint)
+            await plan.start()
+            self.assertTrue(host.call_args.kwargs["resume_existing"])
+            self.assertEqual(host.call_args.kwargs["expected_checkpoint"], checkpoint)
+
     async def test_resident_steam_host_uses_a_loopback_listener_and_a_separate_unreal_port(self):
         work = Path(self.enterContext(TemporaryDirectory())).resolve(strict=True)
         campaign = work / "campaigns" / "trial"

@@ -92,8 +92,11 @@ class HostForms:
         self._catalogue_error = False
         self._draft = _Draft("", self._defaults.bind, str(self._defaults.port))
 
-    def contains(self, name) -> bool:
-        return any(entry.name == name and not entry.deleted for entry in self._campaigns)
+    def selected_campaign(self, name: str) -> CampaignEntry | None:
+        entry = self._selected
+        if self._resume and entry is not None and entry.name == name and not entry.deleted and entry in self._campaigns:
+            return entry
+        return None
 
     async def open(self) -> Page:
         async with self._lock:

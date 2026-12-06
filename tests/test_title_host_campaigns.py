@@ -395,7 +395,7 @@ class PublishedCampaignsTests(unittest.IsolatedAsyncioTestCase):
         catalogue = TitleHostCampaigns(bridge, lambda: (entry,), manage, avatars)
         self.addAsyncCleanup(catalogue.close)
         async with asyncio.timeout(2):
-            while not catalogue.contains(generation, "Camp"):
+            while not catalogue.offered_campaign(generation, "Camp"):
                 catalogue.poll(generation)
                 await asyncio.sleep(.005)
 
@@ -476,8 +476,8 @@ class PublishedCampaignsTests(unittest.IsolatedAsyncioTestCase):
             f"2\t{current}\t2\nNew\tCrossroads\t2025-01-01 00:04:00\n"
             "Current\tDead Bridge\t2025-01-01 00:03:00\n"
         ).encode("ascii"))
-        self.assertTrue(catalogue.contains(current, "Current"))
-        self.assertFalse(catalogue.contains(current, "current"))
-        self.assertFalse(catalogue.contains(old, "stale"))
+        self.assertTrue(catalogue.offered_campaign(current, "Current"))
+        self.assertIsNone(catalogue.offered_campaign(current, "current"))
+        self.assertIsNone(catalogue.offered_campaign(old, "stale"))
         catalogue.poll(None)
         self.assertFalse(catalogue.path.exists())

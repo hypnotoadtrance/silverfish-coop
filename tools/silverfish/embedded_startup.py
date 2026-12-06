@@ -533,9 +533,11 @@ def _resident_host_plan(work, campaign, mailbox, saved, headless, default_bind, 
             raise ValueError("Steam networking is unavailable")
         bind, port = endpoint(address or default_bind, int(port_text) if port_text else default_port)
         if claim.stock_resume:
-            selected, area = saved_campaign(campaign, saved, name)
+            checkpoint = getattr(claim, "expected_checkpoint", None)
+            selected, area = saved_campaign(campaign, saved, name, expected_checkpoint=checkpoint)
             return host_plan(selected, bind, port, claim.direct_password or "", resume_area=area,
-                             steam_access=claim.steam_access, friendly_fire=claim.friendly_fire)
+                             steam_access=claim.steam_access, friendly_fire=claim.friendly_fire,
+                             expected_checkpoint=checkpoint)
         selected = campaign
         if claim.stock_creator and automatic_campaigns:
             # New Game always creates an independent campaign. A name may already

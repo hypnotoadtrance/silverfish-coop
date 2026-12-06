@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import math
 import os
@@ -413,11 +413,15 @@ class TitleSession:
                 if claim.host_settings is None or plan.resolve_claim is None:
                     raise ValueError("The campaign was not offered for resume")
                 name = claim.host_settings[0]
-                contains = (self._native_forms.contains_campaign(name) if self._native_forms is not None else
-                            self._host_campaigns is not None and self._host_campaigns.contains(claim.generation, name))
-                if not contains:
+                entry = None
+                if self._native_forms is not None:
+                    entry = self._native_forms.selected_campaign(name)
+                elif self._host_campaigns is not None:
+                    entry = self._host_campaigns.offered_campaign(claim.generation, name)
+                if entry is None:
                     raise ValueError("The campaign was not offered for resume")
-                plan = await asyncio.to_thread(plan.resolve_claim, claim)
+                checkpoint = str(uuid.UUID(entry.campaign_id)), entry.revision
+                plan = await asyncio.to_thread(plan.resolve_claim, replace(claim, expected_checkpoint=checkpoint))
             elif plan.resolve_claim is not None:
                 plan = plan.resolve_claim(claim)
             if not isinstance(plan, SessionPlan):

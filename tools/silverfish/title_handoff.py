@@ -71,6 +71,7 @@ class Claim:
     steam_access: str | None = None
     friendly_fire: bool = False
     recover_host: bool = False
+    expected_checkpoint: tuple[str, int] | None = None
 
 
 def _stock_title(snapshot):

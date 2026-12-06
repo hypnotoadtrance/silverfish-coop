@@ -318,8 +318,8 @@ class NativeTitleForms:
             bits |= 8
         return self._wire.offer(lease, bits)
 
-    def contains_campaign(self, name):
-        return self._host is not None and self._host.contains(name)
+    def selected_campaign(self, name):
+        return self._host.selected_campaign(name) if self._host is not None else None
 
     async def _back(self):
         self._side = self._page = None

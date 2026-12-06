@@ -64,7 +64,7 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         await self.forms.handle(action(confirmation, "confirm-"), {})
         await self.forms.handle(action(confirmation, "confirm-"), {})
         self.assertEqual(self.operations.count(("delete-save", None)), 1)
-        self.assertFalse(self.forms.contains(ENTRY.name))
+        self.assertIsNone(self.forms.selected_campaign(ENTRY.name))
 
     async def test_manage_characters_preserves_names_when_profile_image_stalls(self):
         account = "76561198000000002"
@@ -117,4 +117,5 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         await self.forms.handle(action(stale, "load-"), {})
         selected = await self.forms.handle("submit", {})
         self.assertEqual(selected.host_settings, (ENTRY.name, "0.0.0.0", "7777"))
-        self.assertTrue(selected.stock_resume and self.forms.contains(ENTRY.name))
+        self.assertTrue(selected.stock_resume)
+        self.assertEqual(self.forms.selected_campaign(ENTRY.name), self.entry)

@@ -15,7 +15,8 @@ from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
 from tools.silverfish.steam_transport import SteamLobbyChanged
 from tools.silverfish.title_form_model import Choice, Page
-from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, REQUEST_FILE, TitleHandoff
+from tools.silverfish.title_handoff import Claim, DESCRIPTOR_FILE, HostDefaults, REQUEST_FILE, TitleHandoff
+from tools.silverfish.title_host_forms import HostForms
 from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSession, host_plan, join_plan
 from tools.silverfish.travel import OBSERVATORY
 
@@ -480,6 +481,36 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                                title_saved_directory=saved, native_forms=forms, selectable_roles=True, poll_interval=.005)
         await session._wait_for_solo_return(40)
         self.assertEqual(forms.snapshot.call_count, 4)
+
+    async def test_native_host_load_rejects_a_checkpoint_replaced_after_submit(self):
+        saved = self.directory / "Saved"
+        saved.mkdir()
+        identity = uuid.uuid4()
+        entry = title_host_campaigns.CampaignEntry("Trial", "Observatory", "", 1, identity.hex, 5)
+        host = HostForms(HostDefaults("Trial", "127.0.0.1", 7777), lambda: (entry,), Mock())
+        forms = NativeTitleForms(Mock(lease=7), Mock(), saved, host=host)
+        child = Child("host")
+        resolve = Mock(side_effect=ValueError("The interrupted campaign checkpoint has changed"))
+        plan = SessionPlan(child.start, lambda: child.state, lambda _: True, resolve_claim=resolve)
+        session = TitleSession(self.bridge, {"host": plan}, resident=True, native_forms=forms,
+                               title_saved_directory=saved, on_title_ready=Mock())
+        await host.open()
+        browse = await host.handle("browse", {})
+        load = next(item.key for item in browse.choices if item.key.startswith("load-"))
+        await host.handle(load, {})
+        selected = await host.handle("submit", {})
+
+        handoff = TitleHandoff(self.directory, in_memory=True)
+        self.assertTrue(handoff.refresh(ready(), {"host": plan}))
+        self.assertIsNone(handoff.queue_form(ready(), selected))
+        self.assertIsNone(handoff.poll(ready(2)))
+        claim = handoff.poll(ready(3))
+        self.assertIsNotNone(claim)
+        self.assertFalse(await session._launch(claim, (1, "title")))
+        resolve.assert_called_once()
+        self.assertEqual(resolve.call_args.args[0].expected_checkpoint, (str(identity), entry.revision))
+        self.assertFalse(child.started.is_set())
+        self.assertEqual(self.status()["last_failure"]["code"], "title_settings_invalid")
 
     async def test_native_failure_notice_offers_contextual_routes_once(self):
         wire = Mock(lease=7)

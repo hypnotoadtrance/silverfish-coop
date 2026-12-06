@@ -284,9 +284,10 @@ class TitleHostCampaigns:
                 return
             self._published = True
 
-    def contains(self, generation: str, name: str) -> bool:
-        return (self._published and generation == self._generation
-                and any(entry.name == name and not entry.deleted for entry in self._entries))
+    def offered_campaign(self, generation: str, name: str) -> CampaignEntry | None:
+        if self._published and generation == self._generation:
+            return next((entry for entry in self._entries if entry.name == name and not entry.deleted), None)
+        return None
 
     async def service(self, generation: str | None) -> None:
         if self._manage is None or not generation or generation != self._generation:
