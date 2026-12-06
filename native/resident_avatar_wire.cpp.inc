@@ -166,12 +166,18 @@
     {
         const auto work = silverfish::steam_frame_timing::WorkTimer{silverfish::steam_frame_timing::Work::party_hud};
         if (members.empty()) { party_surface::clear_party_hud(); return; }
+        if (!party_surface::party_hud_wants_rows(seat.controller)) return;
+        const auto& settings = silverfish::native_session_exit_input::party_hud_preferences();
+        const bool portraits = settings.roster && settings.portraits;
+        const bool resolve_teammates = portraits || settings.markers;
         std::array<party_surface::PartyRow, party_peer_limit> rows{};
         std::array<std::optional<std::int32_t>, observation::host_roster_limit + 1> ids{};
         const auto players = std::span{seat.pawns}.first(std::min(seat.pawns.size(), ids.size()));
-        std::ranges::transform(players, ids.begin(), [&](const auto& pawn) {
+        const auto read_id = [&](const auto& pawn) {
             return silverfish::native_stock_footsteps::player_id(seat.world, pawn.actor);
-        });
+        };
+        if (resolve_teammates) std::ranges::transform(players, ids.begin(), read_id);
+        else ids.front() = read_id(players.front());
         std::size_t count{};
         const auto& local = players.front();
         for (const auto& member : members)
@@ -179,13 +185,13 @@
             if (member.player_id == ids.front() || count == rows.size()) continue;
             std::optional<std::array<double, 3>> marker;
             const observation::Pawn* match{};
-            for (std::size_t index = 1; index < players.size(); ++index)
+            for (std::size_t index = 1; resolve_teammates && index < players.size(); ++index)
             {
                 if (ids[index] != member.player_id) continue;
                 if (match) { match = nullptr; break; }
                 match = &players[index];
             }
-            if (match && match->actor != local.actor)
+            if (settings.markers && match && match->actor != local.actor)
             {
                 const double dx = match->x - local.x, dy = match->y - local.y, dz = match->z - local.z;
                 if (dx * dx + dy * dy + dz * dz > 500. * 500.)
@@ -193,7 +199,7 @@
             }
             auto& row = rows[count++];
             row = {member.name, member.percent, member.downed, marker};
-            if (match)
+            if (portraits && match)
                 if (const auto rig = avatar_view::components(seat.world, member.player_id); rig && rig->pawn == match->actor)
                 {
                     row.pawn = rig->pawn;

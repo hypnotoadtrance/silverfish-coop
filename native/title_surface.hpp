@@ -71,6 +71,7 @@ namespace silverfish::native_title_surface
         RC::Unreal::UObject *head{}, *plumage{}, *eye_material{};
     };
 
+    bool party_hud_wants_rows(RC::Unreal::UObject* controller);
     void show_party_hud(RC::Unreal::UObject* controller, std::span<const PartyRow> rows);
     void clear_party_hud();
     std::array<unsigned, 3> party_hud_counts();

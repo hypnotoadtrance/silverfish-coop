@@ -769,20 +769,30 @@ namespace
 
     ViewportMetrics viewport_size(U::UObject* controller)
     {
-        auto* layout = find(STR("/Script/UMG.Default__WidgetLayoutLibrary"));
-        auto* size = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportSize"));
-        auto* scale = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportScale"));
         struct Size { U::UObject* context; Vec result{}; };
         struct Scale { U::UObject* context; float result{}; };
-        const auto qualifies = [layout](U::UFunction* query, std::size_t extent, std::size_t aligned) {
-            auto* context = input<U::FObjectProperty>(query, STR("WorldContextObject"), 0, sizeof(void*));
-            return layout && layout->HasAnyFlags(U::RF_ClassDefaultObject) && function_shape(query, 2, extent, aligned) &&
-                query->GetOuterPrivate() == layout->GetClassPrivate() && query->HasAnyFunctionFlags(U::FUNC_Static) &&
-                context && context->GetPropertyClass().Get() == find<U::UClass>(object_class);
-        };
-        if (!qualifies(size, sizeof(Size), sizeof(Size)) || !qualifies(scale, offsetof(Scale, result) + sizeof(float), sizeof(Scale)) ||
-            !struct_type(output<U::FStructProperty>(size, offsetof(Size, result), sizeof(Vec)), vector_struct) ||
-            !output<U::FFloatProperty>(scale, offsetof(Scale, result), sizeof(float))) return {};
+        static U::FWeakObjectPtr layout_cache, size_cache, scale_cache;
+        auto* layout = layout_cache.Get();
+        auto* size = U::Cast<U::UFunction>(size_cache.Get());
+        auto* scale = U::Cast<U::UFunction>(scale_cache.Get());
+        if (!layout || !size || !scale)
+        {
+            layout = find(STR("/Script/UMG.Default__WidgetLayoutLibrary"));
+            size = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportSize"));
+            scale = find<U::UFunction>(STR("/Script/UMG.WidgetLayoutLibrary:GetViewportScale"));
+            const auto qualifies = [layout](U::UFunction* query, std::size_t extent, std::size_t aligned) {
+                auto* context = input<U::FObjectProperty>(query, STR("WorldContextObject"), 0, sizeof(void*));
+                return layout && layout->HasAnyFlags(U::RF_ClassDefaultObject) && function_shape(query, 2, extent, aligned) &&
+                    query->GetOuterPrivate() == layout->GetClassPrivate() && query->HasAnyFunctionFlags(U::FUNC_Static) &&
+                    context && context->GetPropertyClass().Get() == find<U::UClass>(object_class);
+            };
+            if (!qualifies(size, sizeof(Size), sizeof(Size)) || !qualifies(scale, offsetof(Scale, result) + sizeof(float), sizeof(Scale)) ||
+                !struct_type(output<U::FStructProperty>(size, offsetof(Size, result), sizeof(Vec)), vector_struct) ||
+                !output<U::FFloatProperty>(scale, offsetof(Scale, result), sizeof(float))) return {};
+            layout_cache = layout;
+            size_cache = size;
+            scale_cache = scale;
+        }
         Size metrics{controller};
         Scale dpi{controller};
         layout->ProcessEvent(size, &metrics);
@@ -1567,15 +1577,16 @@ std::array<unsigned, 3> surface::party_hud_counts()
     return counts;
 }
 
-void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> rows)
+bool surface::party_hud_wants_rows(U::UObject* controller)
 {
-    if (!ready_thread()) return;
-    if (!live(controller) || rows.empty() || rows.size() > party_hud.slots.size() ||
-        party_hud.controller.Get() != controller)
+    if (!ready_thread()) return false;
+    if (!live(controller))
     {
         clear_party_hud();
-        if (!live(controller) || rows.empty() || rows.size() > party_hud.slots.size()) return;
+        return false;
     }
+    const auto* previous = party_hud.controller.Get();
+    if (previous != controller && (previous || party_hud.viewport)) clear_party_hud();
     const auto& settings = silverfish::native_session_exit_input::party_hud_preferences();
     if (!settings.enabled || (!settings.roster && !settings.markers) || menu_is_open(controller))
     {
@@ -1584,8 +1595,16 @@ void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> r
             show(party_hud.view.Get(), Visibility::collapsed);
             party_hud.visible = false;
         }
-        return;
+        return false;
     }
+    return true;
+}
+
+void surface::show_party_hud(U::UObject* controller, std::span<const PartyRow> rows)
+{
+    if (!ready_thread()) return;
+    if (rows.empty() || rows.size() > party_hud.slots.size()) { clear_party_hud(); return; }
+    const auto& settings = silverfish::native_session_exit_input::party_hud_preferences();
     const auto metrics = viewport_size(controller);
     if (!metrics.size) return;
     if (!party_hud.view.Get())
