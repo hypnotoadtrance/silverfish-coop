@@ -371,7 +371,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                   "relay_queue_departed_frames": 10, "relay_queue_wait_total_ns": 200_000_000,
                   "relay_queue_wait_over_20ms_frames": 4, "relay_queue_wait_over_50ms_frames": 1}
         report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 4),
-                      {"receive_unforwarded_bytes": 0})
+                      {"receive_unforwarded_bytes": 0}, peers={}, packet_mix={})
         report.sample(2, {**frame, "transport": totals}, (8, 800, 750, 820_000, 4),
                       {"receive_unforwarded_bytes": 5_000},
                       {"1": (3, 300, 500, 650_000), "2": (5, 500, 250, 170_000)},
@@ -433,6 +433,64 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["overall"]["frame_timing"]["frames"], 2)
         self.assertEqual(report["capture_errors"], {"peer_start": 1, "frame_timing": 1, "frame_close": 1})
         frame.close.assert_called_once()
+
+    async def test_network_report_keeps_the_final_hitch_without_steam_message_totals(self):
+        _, session, _ = await self.start(HOST)
+        output = self.directory / steam_network_report.REPORT_FILE
+        (self.directory / steam_network_report.ENABLE_FILE).touch()
+        frames = Mock()
+        longest = {"interval_us": 52_000, "engine_bracket_us": 48_000, "avatar_projection_us": 350}
+        frames.take.side_effect = [None, {"frames": 2, "total_us": 56_000, "longest": longest}]
+        with Control(self.directory / "run", resident=True) as control:
+            control.status(active=True, state="hosting", game={"map": OBSERVATORY}, link_connected=True)
+            original = session.transport.traffic_counters()
+            with (patch.object(steam_network_report, "content_root", return_value=self.directory),
+                  patch.object(steam_network_report.SteamFrameTiming, "start", return_value=frames),
+                  patch.object(steam_network_report.windows_adapters, "byte_counters",
+                               side_effect=[{1: (0, 0)}, {1: (10, 62_000)}]),
+                  patch.object(session.transport, "traffic_counters",
+                               side_effect=[original, RuntimeError("message counters unavailable")])):
+                async with steam_network_report.capture(self.directory, control.run, session.transport, "host"):
+                    self.assertFalse(output.exists())
+
+        report = runtime.read_json(output)
+        self.assertEqual(report["capture_errors"], {"traffic": 1})
+        overall = report["overall"]
+        self.assertEqual(overall["frame_timing"]["frames"], 2)
+        self.assertEqual(overall["slowest_frame_interval"]["frame_timing"]["longest"], longest)
+        self.assertEqual(overall["slowest_frame_interval"]["map"], OBSERVATORY)
+        self.assertEqual(overall["steam_covered_seconds"], 0)
+        self.assertIsNone(overall["mean_receive_bps"])
+        self.assertIsNone(overall["slowest_frame_interval"]["received_bytes"])
+        timeline = report["sample_timeline"]
+        row, = [dict(zip(timeline["columns"], values, strict=True)) for values in timeline["intervals"]]
+        self.assertIsNone(row["steam_received_bytes"])
+        self.assertEqual(row["adapter_peak_received_bytes"], 62_000)
+        self.assertEqual(row["engine_bracket_us"], 48_000)
+        self.assertEqual(row["avatar_projection_us"], 350)
+
+    def test_network_report_does_not_attribute_a_counter_gap_to_a_single_window(self):
+        report = steam_network_report._Report()
+        frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
+                 "generation": "session", "zone_epoch": "visit"}
+        report.sample(10, frame, (0, 0, 0, 0, 2), {"sdk_receive_bytes": 0})
+        report.sample(11, frame, None, {"sdk_receive_bytes": 1_500_000})
+        report.sample(12, frame, (1, 50, 100, 1_500_000, 2), {"sdk_receive_bytes": 1_500_000})
+        report.sample(13, frame, (2, 100, 110, 1_501_000, 2), {"sdk_receive_bytes": 1_501_000})
+
+        result = report.result("host", VERSION)
+        overall = result["overall"]
+        self.assertEqual(overall["steam_covered_seconds"], 1)
+        self.assertEqual(overall["peak_receive_bps"], 8_000)
+        self.assertEqual(overall["mean_receive_bps"], 8_000)
+        self.assertEqual(overall["peak_sdk_receive_bps"], 12_000_000)
+        self.assertEqual(result["steam_traffic_across_gaps"], {
+            "sent_messages": 1, "sent_bytes": 50, "received_messages": 100, "received_bytes": 1_500_000, "seconds": 2,
+        })
+        timeline = result["sample_timeline"]
+        rows = [dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+        self.assertEqual([row["steam_received_bytes"] for row in rows], [None, None, 1_000])
+        self.assertEqual([row["sdk_received_bytes"] for row in rows], [1_500_000, 0, 1_000])
 
     async def test_network_report_does_not_replace_the_session_error(self):
         _, session, _ = await self.start(HOST)

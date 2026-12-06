@@ -1,7 +1,7 @@
 """Opt-in, per-session Steam message measurements for playtests."""
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from itertools import accumulate
@@ -25,10 +25,12 @@ TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
     "quic_sent_bytes", "quic_received_bytes", "longest_frame_us", "gameplay_heartbeat_replies",
-    "gameplay_heartbeat_max_rtt_us",
+    "gameplay_heartbeat_max_rtt_us", "engine_bracket_us", "resident_session_us", "avatar_projection_us", "party_hud_us",
+    "relay_queue_wait_over_20ms_frames", "quic_timer_late_over_20ms",
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
+UNAVAILABLE_MESSAGE_COUNTS = (None, None, None, None)
 LINK_COUNTERS = (
     "quic_datagrams_sent",
     "quic_datagrams_received",
@@ -98,6 +100,7 @@ LINK_COUNTERS = (
 @dataclass(slots=True)
 class _Traffic:
     seconds: float = 0
+    steam_covered_seconds: float = 0
     samples: int = 0
     sent_messages: int = 0
     sent_bytes: int = 0
@@ -123,24 +126,28 @@ class _Traffic:
 
     def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix,
             frame_timing, adapter_activity, heartbeat_window):
-        sent, send_bytes, received, receive_bytes = counters
         self.seconds += seconds
         self.samples += 1
-        self.sent_messages += sent
-        self.sent_bytes += send_bytes
-        self.received_messages += received
-        self.received_bytes += receive_bytes
+        sent, send_bytes, received, receive_bytes = counters if counters is not None else UNAVAILABLE_MESSAGE_COUNTS
+        if counters is not None:
+            self.steam_covered_seconds += seconds
+            self.sent_messages += sent
+            self.sent_bytes += send_bytes
+            self.received_messages += received
+            self.received_bytes += receive_bytes
         longest = (frame_timing or {}).get("longest", {}).get("interval_us", 0)
         previous_longest = (self.slowest_frame_interval or {}).get("frame_timing", {}).get("longest", {}).get("interval_us", 0)
         frame_peak = longest > previous_longest
         heartbeat_peak = heartbeat_window and heartbeat_window["max_rtt_us"] > self.gameplay_heartbeat.get("max_rtt_us", -1)
-        send_bps = round(send_bytes * 8 / seconds)
-        receive_bps = round(receive_bytes * 8 / seconds)
+        send_bps = round(send_bytes * 8 / seconds) if send_bytes is not None else None
+        receive_bps = round(receive_bytes * 8 / seconds) if receive_bytes is not None else None
         sdk_receive_bytes = steam_activity.get("sdk_receive_bytes", 0)
         sdk_receive_bps = round(sdk_receive_bytes * 8 / seconds)
         # A short final interval can still contain the slowest engine frame.
-        send_peak = seconds >= SAMPLE_SECONDS and (self.peak_send_bps is None or send_bps > self.peak_send_bps)
-        receive_peak = seconds >= SAMPLE_SECONDS and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps)
+        send_peak = (seconds >= SAMPLE_SECONDS and send_bps is not None
+                     and (self.peak_send_bps is None or send_bps > self.peak_send_bps))
+        receive_peak = (seconds >= SAMPLE_SECONDS and receive_bps is not None
+                        and (self.peak_receive_bps is None or receive_bps > self.peak_receive_bps))
         sdk_receive_peak = (seconds >= SAMPLE_SECONDS and sdk_receive_bytes > 0
                             and (self.peak_sdk_receive_bps is None or sdk_receive_bps > self.peak_sdk_receive_bps))
         adapter_receive_bps = (round(adapter_activity["busiest_receive_bytes"] * 8 / seconds)
@@ -235,8 +242,9 @@ class _Traffic:
         return {
             **totals,
             "seconds": round(self.seconds, 3),
-            "mean_send_bps": round(self.sent_bytes * 8 / self.seconds),
-            "mean_receive_bps": round(self.received_bytes * 8 / self.seconds),
+            "steam_covered_seconds": round(self.steam_covered_seconds, 3),
+            "mean_send_bps": round(self.sent_bytes * 8 / self.steam_covered_seconds) if self.steam_covered_seconds else None,
+            "mean_receive_bps": round(self.received_bytes * 8 / self.steam_covered_seconds) if self.steam_covered_seconds else None,
             "peak_heartbeat_rtt_us": self.peak_heartbeat_rtt_us or None,
             "mean_heartbeat_rtt_us": round(heartbeat_rtt / acknowledged)
             if acknowledged and heartbeat_rtt is not None else None,
@@ -267,11 +275,14 @@ class _Report:
         self.groups = {}
         self.timeline = deque(maxlen=MAX_TIMELINE_INTERVALS)
         self.previous = None
+        self.last_steam = None
+        self.steam_gap_totals = Counter()
+        self.steam_gap_seconds = 0.
         self.epoch_offset = time.time() - time.monotonic()
 
     def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None,
                adapter_counters=None, heartbeat_window=None):
-        packets, lobby_members = counters[:4], counters[4]
+        packets, lobby_members = (counters[:4], counters[4]) if counters is not None else (None, None)
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
                 or frame.get("awaiting_zone_guest") or not valid_campaign_package(area)):
@@ -279,29 +290,40 @@ class _Report:
         group = area, lobby_members
         transport = frame.get("transport", {})
         observation = frame.get("generation"), frame.get("zone_epoch")
-        peers = peers or {}
-        packet_mix = packet_mix or {}
-        previous, self.previous = self.previous, (now, packets, group, observation, transport, pressure, peers,
-                                                  packet_mix, adapter_counters)
-        if not previous or now <= previous[0]:
+        previous = self.previous
+        if previous and now <= previous[0]:
             return
-        (last_time, last_packets, last_group, last_observation, last_transport, last_pressure, last_peers,
+        self.previous = (now, group, observation, transport, pressure, peers, packet_mix, adapter_counters)
+        last_steam = self.last_steam
+        if packets is not None:
+            self.last_steam = now, packets
+        if not previous:
+            return
+        (last_time, last_group, last_observation, last_transport, last_pressure, last_peers,
          last_mix, last_adapters) = previous
         elapsed = now - last_time
-        delta = tuple(after - before for after, before in zip(packets, last_packets, strict=True))
-        steam_activity = {key: after - before for key, before in last_pressure.items()
-                          if (after := pressure.get(key, before)) > before}
-        mix_activity = {key: after - last_mix.get(key, 0) for key, after in packet_mix.items()
-                        if after > last_mix.get(key, 0)}
-        if not (lobby_members or last_group[1] or any(delta) or steam_activity or mix_activity
-                or frame_timing or heartbeat_window):
-            return
+        # A counter delta belongs to this window only when both boundaries are known.
+        delta = None
+        if packets is not None and last_steam is not None:
+            steam_time, steam_packets = last_steam
+            amounts = tuple(after - before for after, before in zip(packets, steam_packets, strict=True))
+            if min(amounts) >= 0:
+                if steam_time == last_time:
+                    delta = amounts
+                else:
+                    self.steam_gap_totals.update(dict(zip(MESSAGE_FIELDS, amounts, strict=True)))
+                    self.steam_gap_seconds += now - steam_time
+        steam_activity = {key: after - before for key, before in (last_pressure or {}).items()
+                          if (after := (pressure or {}).get(key, before)) > before}
+        mix_activity = ({key: after - last_mix.get(key, 0) for key, after in packet_mix.items()
+                         if after > last_mix.get(key, 0)} if last_mix is not None and packet_mix is not None else {})
         peer_activity = {}
-        for peer, totals in peers.items():
-            amounts = tuple(after - before for after, before in zip(
-                totals, last_peers.get(peer, EMPTY_MESSAGE_COUNTS), strict=True))
-            if any(amounts):
-                peer_activity[peer] = dict(zip(MESSAGE_FIELDS, amounts, strict=True))
+        if last_peers is not None:
+            for peer, totals in (peers or {}).items():
+                amounts = tuple(after - before for after, before in zip(
+                    totals, last_peers.get(peer, EMPTY_MESSAGE_COUNTS), strict=True))
+                if any(amounts) and min(amounts) >= 0:
+                    peer_activity[peer] = dict(zip(MESSAGE_FIELDS, amounts, strict=True))
         activity = {}
         rtt = 0
         if observation[0] and observation[0] == last_observation[0]:
@@ -314,24 +336,34 @@ class _Report:
                 sample = transport.get("keepalive_rtt_us")
                 if type(sample) is int and sample > 0:
                     rtt = sample
-        if (group != last_group or observation != last_observation
-                or (group not in self.groups and len(self.groups) >= MAX_GROUPS)):
+        adapters = _adapter_activity(last_adapters, adapter_counters)
+        if not (area or lobby_members or last_group[1] or any(delta or ()) or steam_activity or mix_activity
+                or frame_timing or heartbeat_window or activity or adapters):
+            return
+        if observation != last_observation or group != last_group:
+            group = (area, None) if (observation == last_observation and area == last_group[0]
+                                     and (lobby_members is None or last_group[1] is None)) else (None, None)
+        if group not in self.groups and len(self.groups) >= MAX_GROUPS:
             group = None, None
         if group not in self.groups:
             self.groups[group] = _Traffic()
         window_ms = (round((last_time + self.epoch_offset) * 1000), round((now + self.epoch_offset) * 1000))
-        adapters = _adapter_activity(last_adapters, adapter_counters)
-        sdk_before = last_pressure.get("sdk_receive_bytes")
-        sdk_after = pressure.get("sdk_receive_bytes")
+        sdk_before = (last_pressure or {}).get("sdk_receive_bytes")
+        sdk_after = (pressure or {}).get("sdk_receive_bytes")
         sdk_received = None
         if sdk_before is not None and sdk_after is not None and sdk_after >= sdk_before:
             sdk_received = sdk_after - sdk_before
         # Peers can align the same second even when it was only a peak on one PC.
+        _, sent_bytes, _, received_bytes = delta if delta is not None else UNAVAILABLE_MESSAGE_COUNTS
+        longest = (frame_timing or {}).get("longest", {})
         self.timeline.append((
-            *window_ms, *group, delta[1], delta[3], sdk_received, adapters.get("busiest_receive_bytes"),
+            *window_ms, *group, sent_bytes, received_bytes, sdk_received, adapters.get("busiest_receive_bytes"),
             activity.get("quic_payload_bytes_sent"), activity.get("quic_payload_bytes_received"),
-            (frame_timing or {}).get("longest", {}).get("interval_us"),
+            longest.get("interval_us"),
             (heartbeat_window or {}).get("replies"), (heartbeat_window or {}).get("max_rtt_us"),
+            longest.get("engine_bracket_us"), longest.get("resident_session_us"), longest.get("avatar_projection_us"),
+            longest.get("party_hud_us"), activity.get("relay_queue_wait_over_20ms_frames"),
+            activity.get("quic_timer_late_over_20ms"),
         ))
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
                                peer_activity, mix_activity, frame_timing, adapters, heartbeat_window)
@@ -356,6 +388,8 @@ class _Report:
         }
         if "interval_counts" in self.total.frame_timing:
             report["frame_interval_upper_us"] = FRAME_INTERVAL_UPPER_US
+        if self.steam_gap_seconds:
+            report["steam_traffic_across_gaps"] = {**self.steam_gap_totals, "seconds": round(self.steam_gap_seconds, 3)}
         return report
 
 
@@ -384,16 +418,11 @@ async def capture(work, run, transport, role):
         except _CAPTURE_ERRORS:
             failed("adapters")
             adapters = None
-        try:
-            frame = resident_status(run) or {}
-            counters = transport.traffic_counters()
-            pressure = transport.pressure_counters()
-            peers = transport.peer_traffic_counters()
-            mix = packet_mix() if packet_mix is not None else None
-        except _CAPTURE_ERRORS:
-            # Preserve the previous cumulative baseline when a transport sample is unavailable.
-            failed("traffic")
-            return
+        frame = capture_part("status", resident_status, run) or {}
+        counters = capture_part("traffic", transport.traffic_counters)
+        pressure = capture_part("steam_sdk", transport.pressure_counters)
+        peers = capture_part("peers", transport.peer_traffic_counters)
+        mix = capture_part("quic", packet_mix) if packet_mix is not None else None
         timing = capture_part("frame_timing", frames.take) if frames is not None else None
         heartbeat = capture_part("heartbeat", interactions.take_heartbeat_window) if interactions is not None else None
         capture_part("sample", report.sample, time.monotonic(), frame, counters, pressure, peers,
@@ -423,8 +452,7 @@ async def capture(work, run, transport, role):
         if frames is not None:
             capture_part("frame_close", frames.close)
         total = report.total
-        if (total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix
-                or total.frame_timing or total.gameplay_heartbeat):
+        if total.samples or errors:
             # The opt-in report is written once after the session, outside the engine thread.
             result = capture_part("summary", report.result, role, transport.version)
             if result is not None:
