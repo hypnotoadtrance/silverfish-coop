@@ -3526,6 +3526,78 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         transport.set_drop_pose_handler.assert_called_with(None)
         pause.close.assert_called_once_with()
 
+    async def test_resident_world_update_retries_the_notice_without_interrupting_drop_motion(self):
+        host = service.Host.__new__(service.Host)
+        host.stopping = host.transitioning = host.native_checkpoint_unsafe = False
+        host.gameplay_change_scope = host.gameplay_change_state = None
+        host.gameplay_change_avatar_rows = {}
+        host.game_link_connected = Mock(return_value=True)
+        host.zone_epoch = "a" * 32
+        host.stock_doors = native_stock_door.Interactions()
+        host.world_loot = native_world_loot.Projection()
+        host.control = Mock()
+        host.authenticated_guest = {"admitted": ("guest", "character")}.get
+        host.guest_wallet_receipts = {}
+        host.guest_pickup_revisions = {}
+        host.resident_quest_rewards = SimpleNamespace(earned={})
+        host.resident_drops = SimpleNamespace(take_motion=Mock(return_value=[b"pose"]))
+        host.destructible_roster = Mock()
+        host.destructible_roster.observe.return_value = None
+        host.stock_quest_journal = Mock()
+        host.stock_quest_journal.frame.return_value = None
+        host.voice_audio = Mock(revision=0)
+        host.avatar_looks = Mock()
+        host.avatar_looks.source_rows.return_value = {}
+        host.party = {}
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, service.NATIVE_RESIDENT_HOST_STATUS: True}
+        transport = Mock(spec=service.link.HostLink)
+        transport.send_gameplay_change.side_effect = [OSError("relay busy"), OSError("relay busy"), None]
+
+        async def ticks():
+            yield
+            host.last_game["native_wallet"] = 200
+            yield
+            self.assertEqual(transport.send_drop_poses.call_count, 2)
+            yield
+            host.last_game["native_wallet"] = 275
+            yield
+            yield
+
+        with patch.object(service.link, "network_ticks", ticks):
+            await host.relay_gameplay_changes(transport)
+
+        self.assertEqual(transport.send_gameplay_change.call_args_list, [call(host.zone_epoch)] * 3)
+        self.assertEqual(transport.send_drop_poses.call_count, 5)
+        allowed = transport.send_drop_poses.call_args.args[1]
+        self.assertTrue(allowed("admitted"))
+        self.assertFalse(allowed("unauthenticated"))
+        host.control.event.assert_called_once()
+        self.assertEqual(host.control.event.call_args.args, ("host_world_update_retry",))
+        self.assertEqual(host.control.event.call_args.kwargs["lane"], "gameplay-change")
+        self.assertFalse(host.native_checkpoint_unsafe)
+
+    async def test_resident_guest_world_projection_retries_from_the_new_visit(self):
+        client = self.guest(AsyncMock())
+        client.bridge.resident_guest_native_status = True
+        client.zone_epoch = "a" * 32
+        visits = []
+
+        async def project():
+            visits.append(client.zone_epoch)
+            if len(visits) == 1:
+                client.zone_epoch = "b" * 32
+                raise RuntimeError("projection delayed at travel")
+            client.stopping = True
+
+        client.project_world_loot = project
+        client.world_loot_wake.set()
+        await asyncio.wait_for(client.run_world_loot(), 1)
+
+        self.assertEqual(visits, ["a" * 32, "b" * 32])
+        client.control.event.assert_called_once()
+        self.assertEqual(client.control.event.call_args.args, ("guest_world_update_retry",))
+        self.assertEqual(client.control.event.call_args.kwargs["lane"], "loot-projection")
+
     async def test_bridge_idle_wait_wakes_for_a_host_request_without_local_input(self):
         with TemporaryDirectory() as temporary:
             bridge = runtime.Bridge(Path(temporary), Mock())

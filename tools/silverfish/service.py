@@ -6495,12 +6495,31 @@ class Host:
             )
 
     async def relay_gameplay_changes(self, transport) -> None:
+        resident = self.resident_native_host
+        updates_failed = poses_failed = False
         async for _ in link.network_ticks():
             if self.stopping:
                 return
-            self.publish_gameplay_change(transport)
-            if self.resident_native_host and (packets := self.resident_drops.take_motion(self.zone_epoch)):
-                transport.send_drop_poses(packets, lambda guest_id: self.authenticated_guest(guest_id) is not None)
+            try:
+                self.publish_gameplay_change(transport)
+            except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS) as error:
+                if not resident:
+                    raise
+                if not updates_failed:
+                    report_fault(self.control, "host_world_update_retry", error, lane="gameplay-change")
+                updates_failed = True
+            else:
+                updates_failed = False
+            if resident:
+                try:
+                    if packets := self.resident_drops.take_motion(self.zone_epoch):
+                        transport.send_drop_poses(packets, lambda guest_id: self.authenticated_guest(guest_id) is not None)
+                except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS) as error:
+                    if not poses_failed:
+                        report_fault(self.control, "host_world_update_retry", error, lane="drop-motion")
+                    poses_failed = True
+                else:
+                    poses_failed = False
 
     def publish_gameplay_change(self, transport) -> None:
         game, epoch = self.last_game, self.zone_epoch
@@ -10171,10 +10190,26 @@ class Client:
                 self.control.event("native_crate_projection_timing", map=area, **timing)
 
     async def run_world_loot(self) -> None:
+        failed = False
         while not self.stopping:
             await self.world_loot_wake.wait()
             self.world_loot_wake.clear()
-            await self.project_world_loot()
+            if self.stopping:
+                return
+            try:
+                await self.project_world_loot()
+            except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS) as error:
+                if self.bridge.resident_guest_native_status is not True:
+                    raise
+                if not failed:
+                    report_fault(self.control, "guest_world_update_retry", error, lane="loot-projection")
+                failed = True
+                # Re-read the current visit and snapshot on retry. The projection
+                # uses exact actor identities and does not repeat a pickup or drop.
+                await asyncio.sleep(link.STATE_INTERVAL)
+                self.world_loot_wake.set()
+            else:
+                failed = False
 
     async def run_stock_crates(self) -> None:
         mailbox = self.bridge.local_bridge
