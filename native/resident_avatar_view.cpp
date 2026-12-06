@@ -523,6 +523,9 @@ namespace
         else if (!attached(body, movement) &&
             (!attach_component(body, movement, U::FName{}) || !center_body(pawn, movement, body))) return false;
         const bool body_changed = reference(body, STR("SkinnedAsset")) != selected.body;
+        // A new mesh can change the socket bindings while keeping this component alive.
+        // The equipment pass will remount against the new mesh in this frame.
+        if (body_changed && !new_body) silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
         if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
             return false;
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
