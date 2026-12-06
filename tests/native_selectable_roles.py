@@ -965,8 +965,11 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 unavailable.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             unavailable.bind(("127.0.0.1", fault["port"]))
+            busy_read = supervisor._last_failure["request_id"]
             await controls.input("click", "resume-host")
-            await wait_for(lambda: supervisor._notice == "retry-recover-host", "the refused recovery launch", timeout=30)
+            await wait_for(lambda: supervisor._notice == "retry-recover-host" and supervisor._last_failure
+                           and supervisor._last_failure["request_id"] != busy_read,
+                           "the refused recovery launch", timeout=30)
             failed = plan.read_status()
             assert (failed["state"], failed["stop_reason"], failed["cleanup_failed"]) == (
                 "failed", native_session_exit.HOST_SESSION_FAILED, False), failed
