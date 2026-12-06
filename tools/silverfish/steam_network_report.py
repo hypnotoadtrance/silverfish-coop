@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from itertools import accumulate
 import time
@@ -20,6 +20,7 @@ REPORT_FILE = "steam-network-report.json"
 SAMPLE_SECONDS = 1.0
 MAX_GROUPS = 31
 MAX_TIMELINE_INTERVALS = 7_200
+_CAPTURE_ERRORS = (OSError, RuntimeError, ValueError)
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
@@ -364,45 +365,73 @@ async def capture(work, run, transport, role):
         yield
         return
     report = _Report()
-    frames = None
-    with suppress(OSError, ValueError, RuntimeError):
-        frames = SteamFrameTiming.start(content_root(work) / SHIPPING)
+    errors = {}
+
+    def failed(source):
+        errors[source] = errors.get(source, 0) + 1
+
+    def capture_part(source, read, *args, **kwargs):
+        try:
+            return read(*args, **kwargs)
+        except _CAPTURE_ERRORS:
+            failed(source)
+
+    frames = capture_part("frame_start", lambda: SteamFrameTiming.start(content_root(work) / SHIPPING))
 
     async def sample():
-        adapters = None
-        with suppress(OSError, ValueError, RuntimeError):
+        try:
             adapters = await asyncio.to_thread(windows_adapters.byte_counters)
-        report.sample(time.monotonic(), resident_status(run) or {}, transport.traffic_counters(),
-                      transport.pressure_counters(), transport.peer_traffic_counters(), packet_mix=packet_mix(),
-                      frame_timing=frames.take() if frames else None, adapter_counters=adapters,
-                      heartbeat_window=interactions.take_heartbeat_window())
+        except _CAPTURE_ERRORS:
+            failed("adapters")
+            adapters = None
+        try:
+            frame = resident_status(run) or {}
+            counters = transport.traffic_counters()
+            pressure = transport.pressure_counters()
+            peers = transport.peer_traffic_counters()
+            mix = packet_mix() if packet_mix is not None else None
+        except _CAPTURE_ERRORS:
+            # Preserve the previous cumulative baseline when a transport sample is unavailable.
+            failed("traffic")
+            return
+        timing = capture_part("frame_timing", frames.take) if frames is not None else None
+        heartbeat = capture_part("heartbeat", interactions.take_heartbeat_window) if interactions is not None else None
+        capture_part("sample", report.sample, time.monotonic(), frame, counters, pressure, peers,
+                     packet_mix=mix, frame_timing=timing, adapter_counters=adapters, heartbeat_window=heartbeat)
 
     async def watch():
         while True:
             await asyncio.sleep(SAMPLE_SECONDS)
             await sample()
 
+    collectors = ExitStack()
     try:
-        with (transport.measure_peer_traffic(), measure_quic_packet_mix() as packet_mix,
-              interaction_timing.capture() as interactions):
+        capture_part("peer_start", lambda: collectors.enter_context(transport.measure_peer_traffic()))
+        packet_mix = capture_part("quic_start", lambda: collectors.enter_context(measure_quic_packet_mix()))
+        interactions = capture_part("interactions_start", lambda: collectors.enter_context(interaction_timing.capture()))
+        await sample()
+        watcher = asyncio.create_task(watch())
+        try:
+            yield
+        finally:
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
             await sample()
-            watcher = asyncio.create_task(watch())
-            try:
-                yield
-            finally:
-                watcher.cancel()
-                with suppress(asyncio.CancelledError):
-                    await watcher
-                await sample()
     finally:
+        capture_part("collectors_close", collectors.close)
         if frames is not None:
-            frames.close()
+            capture_part("frame_close", frames.close)
         total = report.total
         if (total.sent_messages or total.received_messages or total.steam_activity or total.quic_packet_mix
                 or total.frame_timing or total.gameplay_heartbeat):
             # The opt-in report is written once after the session, outside the engine thread.
-            result = report.result(role, transport.version)
-            if measured := interactions.result():
-                result["interaction_timing"] = measured
-            with suppress(OSError):
-                await asyncio.to_thread(write_json, work / REPORT_FILE, result)
+            result = capture_part("summary", report.result, role, transport.version)
+            if result is not None:
+                if interactions is not None:
+                    if measured := capture_part("interactions", interactions.result):
+                        result["interaction_timing"] = measured
+                if errors:
+                    result["capture_errors"] = errors
+                with suppress(*_CAPTURE_ERRORS):
+                    await asyncio.to_thread(write_json, work / REPORT_FILE, result)

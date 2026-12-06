@@ -410,6 +410,43 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({peer: row["received_bytes"] for peer, row in overall["by_peer"].items()},
                          {"1": 650_000, "2": 170_150})
 
+    async def test_network_report_keeps_traffic_when_frame_timing_fails(self):
+        _, session, _ = await self.start(HOST)
+        output = self.directory / steam_network_report.REPORT_FILE
+        (self.directory / steam_network_report.ENABLE_FILE).touch()
+        frame = Mock()
+        frame.take.side_effect = [OSError("frame sampler unavailable"), {"frames": 2, "total_us": 4000}]
+        frame.close.side_effect = OSError("frame sampler closed")
+        with Control(self.directory / "run", resident=True) as control:
+            control.status(active=True, state="hosting", game={"map": OBSERVATORY}, link_connected=True)
+            with (patch.object(steam_network_report, "content_root", return_value=self.directory),
+                  patch.object(steam_network_report.SteamFrameTiming, "start", return_value=frame),
+                  patch.object(session.transport, "measure_peer_traffic", side_effect=RuntimeError("peer counters unavailable")),
+                  patch.object(steam_network_report.windows_adapters, "byte_counters", return_value={})):
+                async with steam_network_report.capture(self.directory, control.run, session.transport, "host"):
+                    session.transport.received_messages += 1
+                    session.transport.received_bytes += 320
+                    self.assertFalse(output.exists())
+
+        report = runtime.read_json(output)
+        self.assertEqual(report["overall"]["received_bytes"], 320)
+        self.assertEqual(report["overall"]["frame_timing"]["frames"], 2)
+        self.assertEqual(report["capture_errors"], {"peer_start": 1, "frame_timing": 1, "frame_close": 1})
+        frame.close.assert_called_once()
+
+    async def test_network_report_does_not_replace_the_session_error(self):
+        _, session, _ = await self.start(HOST)
+        (self.directory / steam_network_report.ENABLE_FILE).touch()
+        with Control(self.directory / "run", resident=True) as control:
+            control.status(active=True, state="hosting", game={"map": OBSERVATORY}, link_connected=True)
+            original = session.transport.traffic_counters()
+            with (patch.object(steam_network_report.windows_adapters, "byte_counters", return_value={}),
+                  patch.object(session.transport, "traffic_counters",
+                               side_effect=[original, RuntimeError("traffic sample unavailable")])):
+                with self.assertRaisesRegex(ValueError, "original session failure"):
+                    async with steam_network_report.capture(self.directory, control.run, session.transport, "host"):
+                        raise ValueError("original session failure")
+
     async def test_opt_in_steam_report_writes_once_at_session_exit_and_skips_direct_ip(self):
         _, session, _ = await self.start(HOST)
         _, client, _ = await self.start(GUEST)
