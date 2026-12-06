@@ -86,6 +86,7 @@ Run the party and menu checks together on an isolated host and guests. Cover joi
 - Track weather sample order for the current guest pawn and visit independently of the rendered weather lease. An expired lease or a delayed receipt can leave the last host sample on the wire. Ignore a sample the local game has already observed so it consumes no further game-thread work or projection retries.
 - While the current weather projection is fresh, defer visual samples when the local command queue is busy. The next pass can use the newest sample. Queue the first sample of a visit and renewals due within half of the visual lease in the usual order.
 - Keep host control snapshots flowing during a stock Unreal join. If the host starts another transition or authorizes a newer visit, finish waiting on the previous attempt and follow the newer visit. Accept the local join only from the selected guest save scope and a game frame at or after the join command's acknowledgement.
+- Check a gameplay snapshot's map and visit before applying it. If a reply has missing or inconsistent visit fields, keep the previous gameplay view and request a full snapshot through the existing connection.
 - Keep routine campaign changes in memory until the next checkpoint. Save on rest, travel, Save and Quit, or an explicit save request.
 - Keep the latest in-memory drop and reclaim receipts for the current world. If the game thread claims a command and its reply times out, recover the receipt using the same command fields. Readback never repeats the inventory change.
 
