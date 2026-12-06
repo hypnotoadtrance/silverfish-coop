@@ -3628,6 +3628,7 @@ namespace
     struct ResidentThrowable
     {
         Unreal::FWeakObjectPtr pawn, save, actor, type;
+        std::string item_class;
         Guid guid{};
         std::uint64_t sequence{};
         int slot{}, before{}, fuse_ms{-1};
@@ -3697,8 +3698,8 @@ namespace
         if (!iteration.OriginalFunctionCallPrevented()) return;
         const auto deadline = HoldClock::now() + std::chrono::seconds(3);
         if (resident)
-            resident_throws.push_back({pawn, context.save, actor, context.weapon, guid, ++flare_sequence,
-                inventory.equipment_index, ammo, fuse_ms, toss, false, deadline});
+            resident_throws.push_back({pawn, context.save, actor, context.weapon, RC::to_utf8_string(context.weapon->GetPathName()),
+                guid, ++flare_sequence, inventory.equipment_index, ammo, fuse_ms, toss, false, deadline});
         else local_flare = {pawn, context.save, context.weapon, guid, ++flare_sequence, toss, fuse_ms, deadline};
         // With an empty ThrownNade, stock restores the hand pose without debiting inventory.
         ThrowableCall cleanup{grenade_throw_path};
@@ -8872,10 +8873,11 @@ std::optional<silverfish::native_guest_item::ThrowableIntent> silverfish::native
     while (!resident_throws.empty())
     {
         auto& entry = resident_throws.front();
-        auto* type = entry.type.Get();
-        if (entry.pawn.Get() == pawn && entry.save.Get() == save && live(type) &&
-            HoldClock::now() < entry.deadline && (entry.consumed || consume_local_throwable(entry, pawn, save)))
-            return ThrowableIntent{entry.sequence, layout_guid(entry.guid), RC::to_utf8_string(type->GetPathName()),
+        // Only a throw that has yet to spend its charge can expire. Once spent,
+        // keep the report until the bridge accepts it or the player leaves this scope.
+        if (entry.pawn.Get() == pawn && entry.save.Get() == save &&
+            (entry.consumed || (HoldClock::now() < entry.deadline && consume_local_throwable(entry, pawn, save))))
+            return ThrowableIntent{entry.sequence, layout_guid(entry.guid), entry.item_class,
                 entry.before, entry.fuse_ms, entry.toss};
         resident_throws.pop_front();
     }
