@@ -363,7 +363,7 @@ namespace
         return actor_role && actor_role->GetPropertyValueInContainer(actor) == role;
     }
 
-    U::UObject* local_controller(U::UWorld* world, U::UClass* type, int role, bool require_ready = true)
+    U::UObject* local_controller(U::UWorld* world, U::UClass* type, int role)
     {
         static U::FWeakObjectPtr instance_class, local_class;
         auto* game_type = cached_class(instance_class, instance_path);
@@ -378,8 +378,8 @@ namespace
         auto* player = object_value(element, locals.GetRawPtr());
         if (!live(player) || !player->IsA(player_type)) return nullptr;
         auto* controller = object_field(player, STR("PlayerController"));
-        return controlled_actor(controller, type, world, role) && object_field(controller, STR("Player")) == player &&
-            (!require_ready || false_field(controller, STR("Loading"))) ? controller : nullptr;
+        return controlled_actor(controller, type, world, role) &&
+            object_field(controller, STR("Player")) == player ? controller : nullptr;
     }
 
     U::AActor* possessed_pawn(U::UObject* controller, U::UWorld* world, int role)
@@ -582,48 +582,68 @@ std::string session::world_package(U::UWorld* world)
 std::optional<silverfish::session_observation::Snapshot> silverfish::session_observation::observe(
     U::UWorld* world, Seat seat, std::string_view expected_map, bool read_health)
 {
-    if (!available()) return {};
+    std::string_view failure;
+    return observe(world, seat, expected_map, read_health, failure);
+}
+
+std::optional<silverfish::session_observation::Snapshot> silverfish::session_observation::observe(
+    U::UWorld* world, Seat seat, std::string_view expected_map, bool read_health, std::string_view& failure)
+{
+    failure = {};
+    const auto waiting = [&](std::string_view reason) -> std::optional<Snapshot> {
+        failure = reason;
+        return {};
+    };
+    if (!available()) return waiting("The stock connection observer is unavailable");
     static U::FWeakObjectPtr controller_class, net_driver_class, net_connection_class;
     const bool host = seat == Seat::host;
     auto map = stock_world_map(world);
-    if (map.empty() || map == title || (host && expected_map.empty()) || (!expected_map.empty() && map != expected_map)) return {};
+    if (map.empty() || map == title || (host && expected_map.empty()) || (!expected_map.empty() && map != expected_map))
+        return waiting("The stock world is not the authorized destination");
 
     auto* driver_type = cached_class(net_driver_class, net_driver_path);
     auto* connection_type = cached_class(net_connection_class, net_connection_path);
     auto* driver = object_field(world, STR("NetDriver"));
     if (!driver_type || !connection_type || !live(driver) || !driver->IsA(driver_type) ||
-        object_field(driver, STR("World")) != world) return {};
+        object_field(driver, STR("World")) != world) return waiting("The destination net driver is unavailable");
     auto* server_slot = field<U::FObjectProperty>(driver, STR("ServerConnection"));
     auto* clients_slot = field<U::FArrayProperty>(driver, STR("ClientConnections"));
     auto* element = array_element(clients_slot);
-    if (!server_slot || !element) return {};
+    if (!server_slot || !element) return waiting("The stock connection fields are unavailable");
     auto* server = object_value(server_slot, driver);
-    if (host ? server != nullptr : !member_connection(server, connection_type, driver)) return {};
+    if (host ? server != nullptr : !member_connection(server, connection_type, driver))
+        return waiting("The destination net driver has the wrong server connection");
     U::FScriptArrayHelper clients(clients_slot, clients_slot->ContainerPtrToValuePtr<void>(driver));
-    if (clients.Num() < 0 || clients.Num() >= max_players) return {};
+    if (clients.Num() < 0 || clients.Num() >= max_players) return waiting("The destination connection count is invalid");
     const auto timeout = connection_timeout(driver);
-    if (!timeout || !std::isfinite(*timeout)) return {};
+    if (!timeout || !std::isfinite(*timeout)) return waiting("The stock connection timeout is unavailable");
 
     auto* controller_type = cached_class(controller_class, controller_path);
     const auto local_role = host ? 3 : 2;
     auto* controller = controller_type ? local_controller(world, controller_type, local_role) : nullptr;
-    auto* local = controller ? possessed_pawn(controller, world, local_role) : nullptr;
-    if (!local) return {};
+    if (!controller) return waiting("The stock local controller does not belong to the destination connection");
+    if (!false_field(controller, STR("Loading"))) return waiting("The stock local controller is still loading");
+    auto* local = possessed_pawn(controller, world, local_role);
+    if (!local) return waiting("The stock local controller has not possessed its destination pawn");
 
     Snapshot snapshot{world, driver, server, controller, std::move(map), clients.Num(), *timeout};
     snapshot.pawns.reserve(host ? static_cast<std::size_t>(clients.Num()) + 1 : 4);
-    if (!append_pawn(snapshot, local, controller, read_health)) return {};
+    if (!append_pawn(snapshot, local, controller, read_health))
+        return waiting("The stock local pawn could not be read");
     if (host)
     {
         for (int index = 0; index < clients.Num(); ++index)
         {
             auto* connection = object_value(element, clients.GetRawPtr(index));
-            if (!member_connection(connection, connection_type, driver)) return {};
+            if (!member_connection(connection, connection_type, driver))
+                return waiting("A guest connection does not belong to the host net driver");
             auto* peer = object_field(connection, STR("PlayerController"));
             if (!controlled_actor(peer, controller_type, world, 3) || peer == controller ||
-                object_field(peer, STR("Player")) != connection) return {};
+                object_field(peer, STR("Player")) != connection)
+                return waiting("A guest controller does not belong to its host connection");
             auto* pawn = possessed_pawn(peer, world, 3);
-            if (!pawn || !append_pawn(snapshot, pawn, peer, read_health)) return {};
+            if (!pawn || !append_pawn(snapshot, pawn, peer, read_health))
+                return waiting("A guest pawn is unavailable on the host");
         }
     }
     else
@@ -642,7 +662,7 @@ session::HostRosterResult session::observe_host_roster(U::UWorld* world, std::st
     if (map.empty() || map == title || map != expected_map) return {{}, "host_unavailable"};
     static U::FWeakObjectPtr controller_class, net_driver_class, net_connection_class;
     auto* controller_type = cached_class(controller_class, controller_path);
-    auto* controller = controller_type ? local_controller(world, controller_type, 3, false) : nullptr;
+    auto* controller = controller_type ? local_controller(world, controller_type, 3) : nullptr;
     auto* pawn = controller ? possessed_pawn(controller, world, 3) : nullptr;
     if (!pawn || (expected_controller && expected_controller != controller) || (expected_pawn && expected_pawn != pawn))
         return {{}, "host_unavailable"};

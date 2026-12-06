@@ -177,13 +177,28 @@ namespace
         return guest->stage == Stage::leaving || guest->stage == Stage::returning_for_rejoin;
     }
 
-    std::optional<census::Snapshot> observe(U::UWorld* world, bool read_save)
+    std::optional<census::Snapshot> observe(U::UWorld* world, bool read_save, std::string_view* failure = nullptr)
     {
         const auto network = guest->network();
-        if (!world || !network.driver || !network.server) return {};
-        auto current = census::observe(world, census::Seat::guest, guest->map, read_save);
-        if (!current || current->driver != network.driver || current->server_connection != network.server ||
-            current->pawns.empty() || current->pawns.front().guest_slot != 0) return {};
+        if (!world || !network.driver || !network.server)
+        {
+            if (failure) *failure = !guest->error.empty() ? guest->error :
+                "Unreal has not handed off the pending stock guest connection";
+            return {};
+        }
+        auto current = failure ? census::observe(world, census::Seat::guest, guest->map, read_save, *failure) :
+            census::observe(world, census::Seat::guest, guest->map, read_save);
+        if (!current) return {};
+        if (current->driver != network.driver || current->server_connection != network.server)
+        {
+            if (failure) *failure = "The destination connection differs from the accepted pending guest connection";
+            return {};
+        }
+        if (current->pawns.empty() || current->pawns.front().guest_slot != 0)
+        {
+            if (failure) *failure = "The destination census did not qualify a local guest pawn";
+            return {};
+        }
         return current;
     }
 
@@ -894,6 +909,7 @@ bool join::accept_load(U::UWorld* source, std::wstring_view map, bool listen,
     }
     guest->driver = arrival->driver;
     guest->server = arrival->server;
+    guest->error = {};
     return true;
 }
 
@@ -925,7 +941,9 @@ static bool poll_guest(U::UWorld* world, const std::optional<title::Input>& curr
     }
     if (guest->stage == Stage::joining)
     {
-        if (const auto observed = observe(world, false))
+        std::string_view failure;
+        const auto expired = now >= guest->deadline;
+        if (const auto observed = observe(world, false, expired ? &failure : nullptr))
         {
             const auto bound = guest->ordinary
                 ? save::bind_prepared_guest(world, observed->controller, observed->pawns.front().actor, guest->id, guest->save.Get())
@@ -949,9 +967,9 @@ static bool poll_guest(U::UWorld* world, const std::optional<title::Input>& curr
                 }
                 return true;
             }
-            if (now >= guest->deadline) return report_error(bound.reason);
+            return expired && report_error(bound.reason);
         }
-        return now >= guest->deadline && report_error("The native guest did not adopt the stock connection");
+        return expired && report_error(failure);
     }
     if (guest->stage != Stage::connected) return false;
     if (auto observed = observe_bound_guest(world))
