@@ -20,6 +20,7 @@ class TitleSteamJoin(Protocol):
     async def open_lobby(self, lobby: int) -> SteamRoute: ...
     async def take_invite(self) -> SteamRoute | None: ...
     def route_available(self, route: SteamRoute) -> bool: ...
+    async def recover_title_route(self, route: SteamRoute) -> SteamRoute | None: ...
     async def cancel_title_route(self, route: SteamRoute) -> None: ...
 
 
@@ -195,30 +196,56 @@ class JoinForms:
         self._settings.rebind_native(self._offer, generation, self._catalogue.import_id)
         self._offer = generation
         self._creator_active = False
-        if self._steam_route_closed():
-            return await self._recover_closed_lobby()
         if character is None:
+            if self._steam_route_closed():
+                return await self._recover_closed_lobby()
             note = "Character creation could not be completed." if failed else ""
             return self._catalogue_page(note, focus="new-character")
         return await self._create_character(attempt, character)
 
+    async def _recover_creator_route(self):
+        previous = self._route
+        try:
+            replacement = await self._steam.recover_title_route(previous)
+        except (OSError, RuntimeError, ValueError):
+            return False
+        if replacement is None:
+            return False
+        import_id = self._catalogue.import_id
+        try:
+            self._settings.replace_native_route(self._offer, import_id, previous, replacement)
+        except _DraftError:
+            await self._steam.cancel_title_route(replacement)
+            return False
+        self._route = replacement
+        return True
+
     async def _create_character(self, attempt, character):
         self._retry_creation = None
-        try:
-            self._catalogue = await self._settings.create_native(
-                self._offer, self._catalogue.import_id, attempt, character
-            )
-        except _DraftError as error:
+        recovered = False
+        while True:
             if self._steam_route_closed():
+                if recovered or not await self._recover_creator_route():
+                    return await self._recover_closed_lobby()
+                recovered = True
+            try:
+                self._catalogue = await self._settings.create_native(
+                    self._offer, self._catalogue.import_id, attempt, character
+                )
+            except _DraftError as error:
+                if self._steam_route_closed():
+                    continue
+                reason = str(error)
+                if reason in {"catalog_unavailable", "catalog_invalid", "guest_already_connected"}:
+                    self._retry_creation = (attempt, character)
+                    return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
+                                                focus="retry-create")
+                return self._catalogue_page("Could not create this character.", focus="new-character")
+            if not self._steam_route_closed():
+                break
+            if recovered or not await self._recover_creator_route():
                 return await self._recover_closed_lobby()
-            reason = str(error)
-            if reason in {"catalog_unavailable", "catalog_invalid", "guest_already_connected"}:
-                self._retry_creation = (attempt, character)
-                return self._catalogue_page("Could not confirm the new character. Retry to check with the host.",
-                                            focus="retry-create")
-            return self._catalogue_page("Could not create this character.", focus="new-character")
-        if self._steam_route_closed():
-            return await self._recover_closed_lobby()
+            break
         self._index = 0
         return self._catalogue_page()
 
@@ -336,7 +363,7 @@ class JoinForms:
         if not any(choice.key == key for choice in self._page.choices):
             return self._page
         screen = self._page.name
-        if self._steam_route_closed():
+        if key != "retry-create" and self._steam_route_closed():
             return await self._recover_closed_lobby()
         if key == "back":
             return await self._back(screen)

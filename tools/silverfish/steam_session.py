@@ -197,6 +197,14 @@ class _TitleSteamJoin:
         session = self._session
         return not session.pump.done() and session._route_for(route.host, route.port) is route
 
+    async def recover_title_route(self, route: SteamRoute) -> SteamRoute | None:
+        session = self._session
+        async with session._lock:
+            if (session._route is not route or not self._available()
+                    or not session.transport.guest_can_retry(route.lobby)):
+                return None
+            return await self._join(route.lobby, recovering=route)
+
     async def cancel_title_route(self, route: SteamRoute) -> None:
         session = self._session
         async with session._lock:

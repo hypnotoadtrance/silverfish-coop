@@ -904,6 +904,103 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(persisted["characters"][character]["state"],
                              {"creator_appearance": appearance, "creator_profile": profile})
 
+    async def test_steam_creator_recovers_its_exact_relay_and_creation_receipt(self):
+        # Keep the real catalogue idle-timeout path short inside this simulated lobby.
+        self.enterContext(patch.object(link, "PEER_IDLE_TIMEOUT", 2.0))
+        _, host, _ = await self.start(HOST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode("utf-8")).hexdigest()
+        store = self.enterContext(CampaignStore(self.directory / "creator-campaign"))
+        control = self.enterContext(Control(self.directory / "creator-host", resident=True))
+        authority = service.Host(store, control, BUILD, identity, "127.0.0.1", 0, False, None,
+                                 native_backend=None, native_events=False, native_guest=False)
+        enrollment = direct_ip.Enrollment(store, identity, BUILD, service.PROTOCOL, {"native_zones": True},
+                                          "fixture password", steam_profile=host.transport.peer_profile)
+        guests, creations = {}, {}
+
+        def lose_membership(account):
+            seat = guests[account]
+            self.platform.members.remove(account)
+            left = struct.pack("<QQQI4x", LOBBY, account, account, 2)
+            seat.transport._callback(steamworks.LOBBY_CHAT_UPDATE, left, 0)
+            self.assertIsNone(seat.transport.lobby)
+            self.assertTrue(seat.transport.guest_can_retry(LOBBY))
+
+        async def handle(guest_id, request):
+            if request["action"] != "create-character":
+                return authority.guest_request(guest_id, request)
+            reply = await authority.guest_request(guest_id, request)
+            self.assertTrue(reply["ok"])
+            entries = creations.setdefault(request["name"], [])
+            entries.append((guest_id, request["operation_id"], reply["character"]["character_id"]))
+            if request["name"] == "Saved before return" and len(entries) == 1:
+                lose_membership(GUEST + 1)
+                raise TimeoutError("The old relay closed after the save committed")
+            return reply
+
+        server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, authority.admit,
+                                       authority.disconnected, on_request=handle, max_game_guests=2,
+                                       enroll=enrollment)
+        self.addAsyncCleanup(server.close)
+        appearance = "-|-|-|-|-|-|0.12500,0.50000,0.25000,1.00000|-|-|3"
+        profile = "kit0|-|1.0000|-|-|-||-"
+        attempt = "b" * 32
+
+        async with host.playing(role="host"):
+            await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+            with patch.object(service, "staged_build", return_value=BUILD):
+                for offset, name in enumerate(("Finished editing", "Saved before return", "Changed lobby")):
+                    with self.subTest(name=name):
+                        account = GUEST + offset
+                        api, seat, mailbox = await self.start(account, native_title=True)
+                        guests[account] = seat
+                        settings = TitleJoinSettings(self.directory, mailbox, direct_profile=mailbox, native_title=True,
+                                                     endpoint_fingerprint=seat.fingerprint_for, timeout=3)
+                        self.addAsyncCleanup(settings.close)
+                        generation = "a" * 32
+                        forms = JoinForms(settings, lambda: generation, steam=seat.title_join)
+                        self.addAsyncCleanup(forms.close)
+                        api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+                        await self.ready(seat.title_join.poll_invite)
+                        self.assertEqual((await forms.open("steam-invite")).name, "join-password")
+                        connected = await forms.handle("connect", {"password": "fixture password"})
+                        self.assertEqual(connected.name, "join-catalogue")
+                        previous = seat._route
+                        await forms.handle("new-character", {})
+                        generation = "c" * 32
+                        if offset != 1:
+                            lose_membership(account)
+                        marker = self.platform.metadata[_METADATA_KEY]
+                        if offset == 2:
+                            self.platform.metadata[_METADATA_KEY] = marker.replace(fingerprint, "f" * 64)
+                        try:
+                            with patch.object(direct_ip, "connect", wraps=direct_ip.connect) as enroll_again:
+                                page = await forms.resume_creator(generation, attempt, GuestCharacter(name, appearance, profile))
+                                enroll_again.assert_not_awaited()
+                            if offset == 2:
+                                self.assertEqual(page.name, "join-steam-unavailable")
+                                self.assertNotIn(name, creations)
+                                self.assertIsNone(seat.transport.lobby)
+                                continue
+                            self.assertEqual(page.name, "join-catalogue", page.note)
+                            self.assertIsNot(seat._route, previous)
+                            self.assertEqual((seat._route.lobby, seat._route.peer_id, seat._route.fingerprint),
+                                             (LOBBY, HOST, fingerprint))
+                            self.assertIn(name, {choice.label for choice in page.choices},
+                                          (page.note, len(creations.get(name, ()))))
+                            option, = (choice.key for choice in page.choices if choice.label == name)
+                            await forms.handle(option, {})
+                            selected = await forms.handle("confirm", {})
+                            draft, _, character = selected.join_settings
+                            connection = settings.resolve(generation, draft, character)
+                            self.assertEqual(connection.details["port"], seat._route.port)
+                            self.assertEqual(creations[name], [(connection.details["guest_id"], attempt, character)] * (offset + 1))
+                        finally:
+                            self.platform.metadata[_METADATA_KEY] = marker
+                            await forms.close(discard_selection=True)
+        persisted = CampaignStore.read_existing(self.directory / "creator-campaign")
+        self.assertCountEqual((row["name"] for row in persisted["characters"].values()), creations)
+
     async def test_public_selection_requires_the_same_host_and_public_listing(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)

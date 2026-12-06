@@ -19,6 +19,7 @@ from .embedded_engine import _assert_no_reparse, _exact_existing
 from .embedded_startup import INVITE_LIMIT, _read_file
 from .native_player_avatar import character_appearance
 from .native_guest_creator import valid_profile
+from .steam_transport import SteamRoute
 from .title_form_model import GuestCharacter
 from .title_handoff import TOKEN
 
@@ -294,6 +295,18 @@ class TitleJoinSettings:
         draft = self._native_draft(previous_generation, import_id)
         self._generation = generation
         self._imports = {import_id: draft}
+
+    def replace_native_route(self, generation: str, import_id: str, old: SteamRoute, new: SteamRoute) -> None:
+        draft = self._native_draft(generation, import_id)
+        endpoint = draft.connection.session()
+        if ((new.lobby, new.peer_id, new.fingerprint) != (old.lobby, old.peer_id, old.fingerprint)
+                or (endpoint["host"], endpoint["port"]) != (old.host, old.port)
+                or old.host != "127.0.0.1" or new.host != old.host or not 0 < new.port <= 65535
+                or sha256(endpoint["certificate"].encode("utf-8")).hexdigest() != old.fingerprint):
+            raise _DraftError("direct_identity_verification_failed")
+        # The Steam worker has rejoined the same lobby and verified its owner and
+        # certificate. Only the address of the private loopback relay can change.
+        draft.connection = direct_ip.Connection(dict(endpoint, host=new.host, port=new.port))
 
     async def connect_native(self, generation: str, address: str, port: str, password: str = "",
                              fingerprint: str | None = None) -> NativeJoinCatalog:
