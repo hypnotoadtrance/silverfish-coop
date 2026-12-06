@@ -25,6 +25,7 @@ namespace
         std::string_view method;
         Point at{};
         bool health_zero{};
+        std::string volume;
     };
 
     struct Resident
@@ -110,6 +111,31 @@ namespace
         result.crossroads = persistent && volume->GetPathName() == volume_path;
         if (result.crossroads && (std::abs(result.center[2] + 22574.027039) > 1. ||
             result.extent[2] > 1000. || std::min(result.extent[0], result.extent[1]) < 1000.)) return {};
+        return result;
+    }
+
+    std::vector<Geometry> active_volumes(Unreal::UWorld* world)
+    {
+        auto* base = stock::find<Unreal::UClass>(volume_class);
+        if (!base) return {};
+        std::vector<Unreal::AActor*> actors;
+        Unreal::UGameplayStatics::GetAllActorsOfClass(world, base, actors);
+        std::vector<Geometry> result;
+        for (auto* actor : actors)
+        {
+            if (!live(actor) || !actor->GetActorEnableCollision()) continue;
+            auto* box = object(actor, STR("Box"));
+            if (!exact(box, box_class) || box->GetOuterPrivate() != actor ||
+                stock::flag(box, STR("bGenerateOverlapEvents")) == false) continue;
+            stock::Call collision{box, STR("/Script/Engine.PrimitiveComponent:GetCollisionEnabled"), 1, 1};
+            if (auto* mode = collision.param<Unreal::FByteProperty>(STR("ReturnValue"), 0, 1, true))
+            {
+                collision.invoke(box);
+                const auto value = mode->GetPropertyValueInContainer(collision.data.data());
+                if (value == 0 || value == 2 || value == 4) continue; // NoCollision, PhysicsOnly, ProbeOnly
+            }
+            if (auto geometry = volume_geometry(world, actor)) result.push_back(*geometry);
+        }
         return result;
     }
 
@@ -231,13 +257,22 @@ namespace
 
     bool outside_volume(const Geometry& volume, const Member& victim, const Point& at)
     {
-        if (volume.crossroads && at[2] - victim.height <= volume.center[2] + volume.extent[2] + 400.) return false;
         return std::abs(at[0] - volume.center[0]) > volume.extent[0] + victim.radius ||
             std::abs(at[1] - volume.center[1]) > volume.extent[1] + victim.radius ||
             std::abs(at[2] - volume.center[2]) > volume.extent[2] + victim.height;
     }
 
-    std::optional<Point> verified_floor(const Member& victim, const Geometry& ground, std::span<const Member> people,
+    // The authored Crossroads floor clearance only applies to the hazard that caused the fall.
+    bool clear_of_hazards(const Member& victim, const Geometry& cause, std::span<const Geometry> hazards, const Point& at)
+    {
+        if (cause.crossroads && at[2] - victim.height <= cause.center[2] + cause.extent[2] + 400.) return false;
+        return outside_volume(cause, victim, at) && std::ranges::none_of(hazards, [&](const Geometry& hazard) {
+            return hazard.volume != cause.volume && !outside_volume(hazard, victim, at);
+        });
+    }
+
+    std::optional<Point> verified_floor(const Member& victim, const Geometry& ground, std::span<const Geometry> hazards,
+        std::span<const Member> people,
         const Trace& line, const Trace& capsule, const Point& anchor, std::span<const Offset> offsets, double reach)
     {
         for (const auto& [dx, dy] : offsets)
@@ -248,7 +283,7 @@ namespace
             if (!line.query(victim, ground, people, from, to, &at, &normal) || !finite(at) || !finite(normal) ||
                 normal[2] < .7 || at[2] > from[2] - 1. || at[2] < to[2]) continue;
             const Point target{from[0], from[1], at[2] + victim.height + 4.};
-            if (!outside_volume(ground, victim, target) || (reach > 0. && distance_squared(target, anchor) > square(reach)) ||
+            if (!clear_of_hazards(victim, ground, hazards, target) || (reach > 0. && distance_squared(target, anchor) > square(reach)) ||
                 std::ranges::any_of(people, [&](const Member& other) {
                     return other.pawn != victim.pawn && std::abs(target[2] - other.at[2]) < victim.height + other.height &&
                         square(target[0] - other.at[0]) + square(target[1] - other.at[1]) <
@@ -262,24 +297,24 @@ namespace
 
     struct Placement { Point at; std::string_view method; };
     std::optional<Placement> safe_spot(Unreal::UWorld* world, const Member& victim, const Geometry& ground,
-        std::span<const Member> people, Clock::time_point now)
+        std::span<const Geometry> hazards, std::span<const Member> people, Clock::time_point now)
     {
         Trace line, capsule;
         if (!line.bind(false) || !capsule.bind(true)) return {};
         for (const auto& other : people)
             if (other.pawn != victim.pawn && other.grounded && !other.downed)
-                if (const auto spot = verified_floor(victim, ground, people, line, capsule, other.at, near_offsets, 220.))
+                if (const auto spot = verified_floor(victim, ground, hazards, people, line, capsule, other.at, near_offsets, 220.))
                     return Placement{*spot, "teammate"};
         for (const auto& prior : resident.ground)
             if (prior.pawn.Get() == victim.pawn && prior.save.Get() == victim.save && prior.sampled + 30s >= now)
-                if (const auto spot = verified_floor(victim, ground, people, line, capsule, prior.at, fallback_offsets, 0.))
+                if (const auto spot = verified_floor(victim, ground, hazards, people, line, capsule, prior.at, fallback_offsets, 0.))
                     return Placement{*spot, "last-ground"};
         const auto checked_start = [&](Unreal::AActor* start) -> std::optional<Placement> {
             if (!stock::live_actor(start, world) || start->GetLevel() != object(world, STR("PersistentLevel"))) return {};
             const auto at = position(start);
             if (!finite(at) || (ground.crossroads && distance_squared(at, {-15907.666949, 18404.667169, 617.030527}) > 1.))
                 return {};
-            const auto spot = verified_floor(victim, ground, people, line, capsule, at, fallback_offsets, 0.);
+            const auto spot = verified_floor(victim, ground, hazards, people, line, capsule, at, fallback_offsets, 0.);
             return spot ? std::optional{Placement{*spot, "player-start"}} : std::nullopt;
         };
         if (ground.crossroads) return checked_start(stock::find<Unreal::AActor>(start_path));
@@ -292,7 +327,8 @@ namespace
         return {};
     }
 
-    const char* relocate(Unreal::UWorld* world, Member& victim, const Geometry& ground, const Placement& target)
+    const char* relocate(Unreal::UWorld* world, Member& victim, const Geometry& ground,
+        std::span<const Geometry> hazards, const Placement& target)
     {
         auto* pawn = victim.pawn;
         auto* health = field<Unreal::FDoubleProperty>(victim.save, STR("PlayerHealth"));
@@ -309,7 +345,8 @@ namespace
             return "Fall recovery could not move the player to the verified floor";
         const auto current = member(world, pawn, victim.save);
         if (!current || current->movement != victim.movement ||
-            distance_squared(current->at, target.at) > 100. || is_overlap(ground.box, pawn))
+            distance_squared(current->at, target.at) > 100. || !clear_of_hazards(*current, ground, hazards, current->at) ||
+            is_overlap(ground.box, pawn))
             return "Fall recovery could not verify the player's position after moving";
         stop.invoke(victim.movement);
         if (!victim.downed)
@@ -402,6 +439,8 @@ namespace silverfish::native_kill_volume
                     if (row != resident.ground.end()) *row = {person.pawn, person.save, now, person.at};
                 }
             }
+            // Bounds can change as rooms stream or move. Only enumerate them when a rescue is due.
+            const auto hazards = service_due ? active_volumes(world) : std::vector<Geometry>{};
             for (auto& event : visit.active)
             {
                 if (!event.sequence || now < event.retry) continue;
@@ -422,25 +461,28 @@ namespace silverfish::native_kill_volume
                 const auto ground = volume_geometry(world, volume);
                 event.recovery_wait = "Fall recovery is waiting for the hazard bounds";
                 if (!ground) continue;
-                const auto placement = safe_spot(world, *victim, *ground, members, now);
+                const auto placement = safe_spot(world, *victim, *ground, hazards, members, now);
                 event.recovery_wait = "Fall recovery found no clear floor near a teammate, the last ground, or a player start";
                 if (!placement) continue;
                 const bool already_down = victim->downed;
-                event.recovery_wait = relocate(world, *victim, *ground, *placement);
+                event.recovery_wait = relocate(world, *victim, *ground, hazards, *placement);
                 if (event.recovery_wait) continue;
                 auto record = std::ranges::find_if(resident.recovered, [&](const Rescue& prior) {
                     return prior.pawn.Get() == victim->pawn;
                 });
                 if (record == resident.recovered.end())
                     record = std::ranges::min_element(resident.recovered, {}, &Rescue::sequence);
-                *record = {victim->pawn, victim->save, event.sequence, placement->method, placement->at, !already_down};
+                *record = {victim->pawn, victim->save, event.sequence, placement->method, placement->at, !already_down,
+                    RC::to_utf8_string(volume->GetFullName())};
                 event = {};
             }
         }
+        auto* volume = visit.volume.Get();
         for (auto& event : visit.active)
         {
             if (!event.sequence) continue;
             if (!live_crossing(event, world)) { event = {}; continue; }
+            if (!pending && event.volume.Get()) volume = event.volume.Get();
             pending = true;
             if (now >= event.expires && event.expires != Clock::time_point::min())
             {
@@ -449,7 +491,6 @@ namespace silverfish::native_kill_volume
                 resident.warning_until = now + 4s;
             }
         }
-        auto* volume = visit.volume.Get();
         if (!classic && !volume) return;
         const auto state = pending ? "pending" : resident.armed ? "armed" : "arming";
         const auto map = classic ? std::string{crossroads} : silverfish::session_observation::world_package(world);
@@ -463,8 +504,8 @@ namespace silverfish::native_kill_volume
         for (const auto& result : resident.recovered)
             if (auto* pawn = result.pawn.Get(); result.sequence && stock::live_actor(pawn, world) &&
                 result.save.Get() && object(pawn, STR("Save")) == result.save.Get())
-                std::format_to(std::back_inserter(frame), "native-kill-volume-recovered\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\n",
+                std::format_to(std::back_inserter(frame), "native-kill-volume-recovered\t{}\t{}\t{}\t{:.4f}\t{:.4f}\t{:.4f}\t{}\t{}\n",
                     RC::to_utf8_string(pawn->GetFullName()), result.sequence, result.method,
-                    result.at[0], result.at[1], result.at[2], result.health_zero ? "0" : "-");
+                    result.at[0], result.at[1], result.at[2], result.health_zero ? "0" : "-", result.volume);
     }
 }

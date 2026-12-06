@@ -63,6 +63,15 @@ class KillVolumeTests(unittest.IsolatedAsyncioTestCase):
             volume.parse_state([*state[:2], streamed.replace(":PersistentLevel.", ":FakeLevel."), *state[3:]],
                                "hosting", OBSERVATORY)
 
+    def test_recovered_floor_uses_its_own_hazard_while_another_fall_is_pending(self):
+        alternate = "MountedPit_C /ModContent/Rooms/Lower-Lab.Lab:PersistentLevel.MountedPit_C_4"
+        recovery = ["native-kill-volume-recovered", PAWN, "3", "last-ground", "12", "34", "-22575", "0"]
+        report = volume.parse_state(status("pending"), "hosting", CROSSROADS)
+        self.assertEqual(volume.parse_recovered([*recovery, alternate], "hosting", report)["location"][2], -22575)
+        report = volume.parse_state([*status("pending")[:2], alternate, *status("pending")[3:]], "hosting", CROSSROADS)
+        with self.assertRaisesRegex(ValueError, "recovery position"):
+            volume.parse_recovered([*recovery, volume.VOLUME], "hosting", report)
+
     def test_unresolved_crossing_preserves_previous_checkpoint(self):
         host = Host.__new__(Host)
         host.last_game = {"state": "hosting", "map": CROSSROADS, volume.KEY: {"state": "pending"}}
