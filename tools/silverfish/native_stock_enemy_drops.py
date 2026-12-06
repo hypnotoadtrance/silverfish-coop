@@ -213,15 +213,39 @@ def active_frames(data, members):
     return frames
 
 
-def published(data, game, *, pinned=()):
-    from .native_guest_drop_record import valid_position
+class Publication:
+    """Share a read-only nearby stock drop frame across the host and guest snapshots."""
+
+    def __init__(self):
+        self.ledger = self.scope = None
+        self.visible = {}
+
+    def frame(self, data, game, *, pinned=()):
+        from .native_guest_drop_record import valid_position
+
+        ledger = data.get(STATE)
+        if not ledger:
+            if self.ledger is not None:
+                self.ledger = self.scope = None
+                self.visible = {}
+            return self.visible
+
+        points = tuple(tuple(position) for pawn in game.get("pawns", {}).values()
+                       if valid_position(position := pawn.get("location")))
+        area = game.get("map")
+        pinned = frozenset(pinned)
+        scope = area, points, pinned
+        # Stock captures and claims replace the ledger before publishing them.
+        # Position and pin membership can change without a ledger update.
+        if ledger is not self.ledger or scope != self.scope:
+            self.visible = _visible_drops(ledger, area, points, pinned)
+            self.ledger, self.scope = ledger, scope
+        return self.visible
+
+
+def _visible_drops(ledger, area, points, pinned):
     from .native_world_loot import stock_enemy_identity
 
-    ledger = data.get(STATE)
-    if not ledger:
-        return {}
-    points = [row["location"] for row in game.get("pawns", {}).values() if valid_position(row.get("location"))]
-    area = game.get("map")
     visible = {}
     for guid, row in ledger.items():
         if row["map"] != area or row["claimed_by"] is not None:

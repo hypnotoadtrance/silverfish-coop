@@ -429,6 +429,7 @@ class Host:
                                if native_guest and native_zones and native_backend == "cpp" else None)
         self.stack_drop_projection = native_guest_drop_projection.Projection()
         self.world_loot = native_world_loot.Projection()
+        self.stock_drop_publication = native_stock_enemy_drops.Publication()
         self.prop_carry = native_prop_carry.Host(self)
         self.prop_carry_bridge = None
         self.loose_pickups = native_loose_pickup.Visibility()
@@ -1379,7 +1380,7 @@ class Host:
             view[native_enemy_loot.STATE_KEY] = native_enemy_loot.published(rolls)
             if frame := native_enemy_loot.shell_frame(self):
                 view[native_enemy_shells.FRAME_KEY] = frame
-        if drops := native_stock_enemy_drops.published(self.party, self.last_game, pinned=self.world_loot.moving):
+        if drops := self.stock_drop_publication.frame(self.party, self.last_game, pinned=self.world_loot.moving):
             view[native_stock_enemy_drops.STATE] = drops
         if moving := self.world_loot.moving_ids(area, self.zone_epoch):
             view[native_world_loot.MOVING] = sorted(moving)
@@ -6464,7 +6465,7 @@ class Host:
                         active=can_project,
                         enemy_frame=native_enemy_loot.shell_frame(self) if world_items else None,
                         enemy_rolls=self.party.get(native_enemy_loot.STATE_KEY),
-                        stock_enemy_drops=native_stock_enemy_drops.published(
+                        stock_enemy_drops=self.stock_drop_publication.frame(
                             self.party, self.last_game, pinned=self.world_loot.moving),
                         player_drops=native_guest_drop.visible_drops(self.party, self.last_game.get("map"))
                         if shared_pickups else None,

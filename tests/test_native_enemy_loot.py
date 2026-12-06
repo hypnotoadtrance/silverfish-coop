@@ -33,12 +33,38 @@ class StockEnemyDropSchedulingTests(unittest.IsolatedAsyncioTestCase):
             other_map: dict(row, map=DEAD_BRIDGE, visual_id=moving_id),
         }}
         game = {"map": CROSSROADS, "pawns": {"local": {"location": [0.0, 0.0, 0.0]}}}
+        publication = drops.Publication()
         with patch.object(native_world_loot, "stock_enemy_identity", wraps=native_world_loot.stock_enemy_identity) as identity:
-            self.assertEqual(set(drops.published(ledger, game)), {near})
+            self.assertEqual(set(publication.frame(ledger, game)), {near})
             identity.assert_not_called()
-            self.assertEqual(set(drops.published(ledger, game, pinned={fallback_id})), {near, moving})
-            self.assertEqual(set(drops.published(ledger, game, pinned={moving_id})), {near, unpinned})
+            self.assertEqual(set(publication.frame(ledger, game, pinned={fallback_id})), {near, moving})
+            self.assertEqual(set(publication.frame(ledger, game, pinned={moving_id})), {near, unpinned})
             self.assertNotIn(near, [call.args[0] for call in identity.call_args_list])
+
+    def test_stock_drop_publication_reuses_only_matching_world_and_ledger(self):
+        drops = native_stock_enemy_drops
+        publication = drops.Publication()
+        guid = "a" * 32
+        drop = {"map": CROSSROADS, "class_path": "ammo", "ammo": 6, "claimed_by": None,
+                "transform": {"position": [2000., 0., 0.]}, "visual_id": "b" * 32}
+        party_state = {drops.STATE: {guid: drop}}
+        feet = [0., 0., 0.]
+        game = {"map": CROSSROADS, "pawns": {"local": {"location": feet}}}
+        pins = {}
+        first = publication.frame(party_state, game, pinned=pins)
+        self.assertEqual(set(first), {guid})
+        self.assertIs(publication.frame(party_state, {**game, "sequence": 2}, pinned=pins), first)
+
+        feet[0] = -1.
+        self.assertEqual(publication.frame(party_state, game, pinned=pins), {})
+        pins[drop["visual_id"]] = object()
+        self.assertEqual(publication.frame(party_state, game, pinned=pins), first)
+        self.assertEqual(publication.frame(party_state, {**game, "map": DEAD_BRIDGE}, pinned=pins), {})
+        self.assertEqual(publication.frame(party_state, game, pinned=pins), first)
+
+        claimed = {drops.STATE: {guid: {**drop, "claimed_by": "host"}}}
+        self.assertEqual(publication.frame(claimed, game, pinned=pins), {})
+        self.assertIsNot(publication.frame(party_state, game, pinned=pins), first)
 
     async def test_refused_stock_capture_keeps_host_and_other_drops_live(self):
         drops = native_stock_enemy_drops
