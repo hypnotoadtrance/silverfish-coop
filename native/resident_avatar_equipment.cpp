@@ -621,6 +621,12 @@ namespace
     };
     std::unordered_map<std::int32_t, VisorView> visors;
 
+    bool current_weapon_body(U::UWorld* world, std::int32_t player, const View& view)
+    {
+        const auto avatar = silverfish::resident_avatar_view::components(world, player);
+        return avatar && avatar->pawn == view.pawn.Get() && avatar->body == view.body.Get();
+    }
+
     bool only_owner(U::UObject* component, bool value)
     {
         Call call{component, STR("/Script/Engine.PrimitiveComponent:SetOnlyOwnerSee"), 1};
@@ -1013,6 +1019,7 @@ bool equipment::play_cycle(U::UWorld* world, U::AActor* listener, std::string_vi
     auto* pawn = view.pawn.Get();
     auto* rig = view.weapon_rig.Get();
     if (view.world.Get() != world || view.visit != visit || view.held != weapon || pawn == listener ||
+        !current_weapon_body(world, player, view) ||
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
         !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
     return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle);
@@ -1028,6 +1035,7 @@ bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_v
     auto* pawn = view.pawn.Get();
     auto* rig = view.weapon_rig.Get();
     if (view.world.Get() != world || view.visit != visit || view.held != weapon || pawn == listener ||
+        !current_weapon_body(world, player, view) ||
         (view.stance != appearance::Held::handgun && view.stance != appearance::Held::long_gun) ||
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
         !reflect::live(rig) || rig->GetOuterPrivate() != pawn || reflect::owner(rig) != pawn) return false;
@@ -1043,19 +1051,29 @@ bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_v
 
 void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const appearance::Descriptor> peers)
 {
-    const auto expired = [&](auto& entry)
+    // Restore any consumable's temporary equipment visibility before removing the old mounts.
+    retain_consumables(world, visit, peers);
+    const auto admitted = [&](auto& entry)
     {
-        auto& view = entry.second;
-        const bool current = view.world.Get() == world && view.visit == visit &&
+        const auto& view = entry.second;
+        return view.world.Get() == world && view.visit == visit &&
             std::ranges::any_of(peers, [&](const auto& peer) {
                 return peer.player_id == entry.first && peer.session == view.session && peer.visit == view.visit;
             });
-        if (!current) retire(view);
-        return !current;
     };
-    std::erase_if(views, expired);
-    std::erase_if(visors, expired);
-    retain_consumables(world, visit, peers);
+    std::erase_if(views, [&](auto& entry) {
+        if (admitted(entry) && current_weapon_body(world, entry.first, entry.second)) return false;
+        retire(entry.second);
+        return true;
+    });
+    std::erase_if(visors, [&](auto& entry) {
+        auto& visor = entry.second;
+        const auto avatar = admitted(entry) ? resident_avatar_view::components(world, entry.first) : std::nullopt;
+        if (avatar && avatar->pawn == visor.pawn.Get() && (avatar->helmet ? avatar->helmet : avatar->body) == visor.helmet.Get())
+            return false;
+        retire(visor);
+        return true;
+    });
 }
 
 void equipment::retire_for_pawn(U::AActor* pawn)
