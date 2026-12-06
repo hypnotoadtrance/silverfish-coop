@@ -7442,6 +7442,7 @@ class Client:
         self.guest_ui = native_guest_ui.GuestView()
         self.guest_inventory_bootstrap = native_guest_inventory.GuestBootstrap()
         self.guest_personal_actions = native_inventory_layout.GuestPersonalActions()
+        self.projectile_prop_acks = native_resident_combat.GuestProjectilePropAcks()
         self.guest_wallet = native_wallet.GuestWallet()
         self.guest_quest_rewards = native_rewards.GuestRewards()
         self.guest_reputation = native_stock_reputation.GuestReputation()
@@ -10863,6 +10864,7 @@ class Client:
             else:
                 await self.project_world_loot()
             personal_pending = await self.guest_personal_actions.poll(self, active and inventory_ready)
+            await self.projectile_prop_acks.sync(self, active and inventory_ready)
             if (not await self.cooked_meals.sync(self, active)
                     and not self.bridge.resident_personal_input_pending()
                     and self.guest_personal_actions.can_project_health(self.gameplay.get(native_guest_ui.HEALTH))):

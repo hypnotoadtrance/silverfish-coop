@@ -3,7 +3,7 @@ import time
 import unittest
 from uuid import UUID
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish import (
     native_guest_inventory, native_inventory_layout as layout, native_resident_combat as combat, runtime,
@@ -270,43 +270,71 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         proof = combat.parse_reply(receipt, fields)
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(receipt.replace("prop:19", "prop:65536"), fields)
-        client = SimpleNamespace(bridge=SimpleNamespace(command=AsyncMock()))
+        client = SimpleNamespace(projectile_prop_acks=combat.GuestProjectilePropAcks())
         await record.project(client, proof)
-        client.bridge.command.assert_awaited_once_with(combat.PROP_ACK, SESSION, EPOCH, "2", "19", timeout=.75)
+        self.assertEqual(client.projectile_prop_acks.scope, record.scope)
+        self.assertEqual(dict(client.projectile_prop_acks.pending), {2: ("19", 0.)})
         ack = OP, combat.PROP_ACK, SESSION, EPOCH, "2", "19"
         ack_reply = "\t".join((combat.PROP_ACK + "-reply", "1", OP, *ack[2:], "accepted")) + "\n"
         self.assertEqual(combat.parse_reply(ack_reply, ack), {"status": "accepted"})
         with self.assertRaises(combat.ShotReceiptError):
             combat.parse_reply(ack_reply.replace("\t19\t", "\t18\t"), ack)
 
-    async def test_projectile_prop_retries_a_busy_local_bridge_without_another_host_request(self):
+    async def test_projectile_prop_ack_retry_leaves_later_reports_available(self):
         save = OWNER.replace("-", "")
         record = combat.ProjectilePropInput((SESSION, EPOCH, save, AREA, PAWN), 2, PROP_CONTACT)
         namespace = UUID(int=1)
         operation = record.operation(namespace)
         proof = {"session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER, "sequence": 2,
                  "operation_id": operation, "contact": PROP_CONTACT, "status": "applied", "effect": "prop:19"}
+        shot = combat.ShotInput(record.scope, 3, SHOT)
+        shot_proof = {"session": SESSION, "visit": EPOCH, "map": AREA, "character": OWNER, "sequence": 3,
+                      "operation_id": shot.operation(namespace), "shot": SHOT, "status": "applied", "effect": "-"}
+        second_prop = combat.ProjectilePropInput(record.scope, 4, PROP_CONTACT)
+        second_proof = {**proof, "operation_id": second_prop.operation(namespace), "sequence": 4, "effect": "prop:20"}
         client = SimpleNamespace(
             last_game={"native_resident_guest_status": True, "save_scope": save},
             stock_interaction_scope=Mock(return_value=(SESSION, EPOCH, AREA, PAWN)),
             invite={"character_id": OWNER}, control=SimpleNamespace(event=Mock()),
-            gameplay_action=AsyncMock(return_value={record.result_key: proof}),
-            bridge=SimpleNamespace(input_namespace=namespace, command=AsyncMock(side_effect=[
-                LocalCommandDeferred("local bridge busy"), {"status": "accepted"},
+            projectile_prop_acks=combat.GuestProjectilePropAcks(),
+            gameplay_action=AsyncMock(side_effect=[
+                {record.result_key: proof}, {shot.result_key: shot_proof}, {second_prop.result_key: second_proof},
+            ]),
+            bridge=SimpleNamespace(input_namespace=namespace, local_bridge=object(), command=AsyncMock(side_effect=[
+                LocalCommandDeferred("local bridge busy"), {"status": "accepted"}, {"status": "accepted"},
             ])),
         )
         worker = layout.GuestPersonalActions()
+        acknowledgments = client.projectile_prop_acks
+        with patch.object(combat.time, "monotonic", return_value=10.) as clock:
+            self.assertFalse(await worker._send(client, record))
+            await acknowledgments.sync(client, True)
+            self.assertFalse(await worker._send(client, shot))
+            self.assertFalse(await worker._send(client, second_prop))
+            await acknowledgments.sync(client, True)
+            self.assertEqual(tuple(acknowledgments.pending), (2,))
+            clock.return_value = 10.3
+            await acknowledgments.sync(client, True)
+        self.assertEqual(len(acknowledgments.pending), 0)
+        self.assertEqual(client.gameplay_action.await_args_list, [
+            call(combat.CONTACT, operation, record.target),
+            call(combat.SHOT, shot.operation(namespace), shot.target),
+            call(combat.CONTACT, second_prop.operation(namespace), second_prop.target),
+        ])
+        self.assertEqual(client.bridge.command.await_args_list, [
+            call(combat.PROP_ACK, SESSION, EPOCH, str(sequence), reference,
+                 timeout=.18, update_status=False, skip_if_busy=True)
+            for sequence, reference in ((2, "19"), (4, "20"), (2, "19"))
+        ])
 
-        self.assertTrue(await worker._send(client, record))
+        acknowledgments.queue(record.scope, 5, "21")
+        client.stock_interaction_scope.return_value = None
+        await acknowledgments.sync(client, False)
+        self.assertIn(5, acknowledgments.pending)
         client.stock_interaction_scope.return_value = SESSION, "4" * 32, AREA, PAWN
-        self.assertTrue(await worker._send(client, record))
-        client.bridge.command.assert_awaited_once()
-        client.stock_interaction_scope.return_value = SESSION, EPOCH, AREA, PAWN
-        self.assertFalse(await worker._send(client, record))
-        client.gameplay_action.assert_awaited_once_with(combat.CONTACT, operation, record.target)
-        self.assertEqual(client.bridge.command.await_count, 2)
-        first, second = client.bridge.command.await_args_list
-        self.assertEqual(first, second)
+        await acknowledgments.sync(client, True)
+        self.assertFalse(acknowledgments.pending)
+        self.assertEqual(client.bridge.command.await_count, 3)
 
     async def test_projectile_detonation_uses_existing_shot_sequence_and_exact_replay(self):
         record = combat.parse_input("\t".join((combat.CONTACT, SESSION, EPOCH, OWNER.replace("-", ""),

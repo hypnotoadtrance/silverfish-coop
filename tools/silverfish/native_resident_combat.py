@@ -35,6 +35,7 @@ _MAX_PROJECTILES = 32
 _DETONATION = "!blast"
 _PROP = "!prop"
 _MAX_PROPS_PER_PROJECTILE = 4
+_MAX_PENDING_PROP_ACKS = 192
 _PROP_EFFECT = re.compile(r"prop:([1-9][0-9]{0,4})")
 _PELLET_ORDINAL = re.compile(r"#(?:0|[1-9][0-9]?)")
 _PELLET_EFFECT = re.compile(rf"pellets:[dikx]{{1,{_MAX_PROJECTILES}}}")
@@ -59,7 +60,49 @@ class ContactInput(native_inventory_layout.PersonalInput):
 class ProjectilePropInput(ContactInput):
     async def project(self, client, proof):
         _, reference = proof["effect"].split(":", 1)
-        await client.bridge.command(PROP_ACK, *self.scope[:2], str(self.sequence), reference, timeout=.75)
+        client.projectile_prop_acks.queue(self.scope, self.sequence, reference)
+
+
+class GuestProjectilePropAcks:
+    """Match predicted props to confirmed host replicas outside inventory report ordering."""
+
+    def __init__(self):
+        self.scope = None
+        self.pending = OrderedDict()
+
+    def queue(self, scope, sequence, reference):
+        if scope != self.scope:
+            self.scope = scope
+            self.pending.clear()
+        self.pending[sequence] = reference, 0.
+        if len(self.pending) > _MAX_PENDING_PROP_ACKS:
+            self.pending.popitem(last=False)
+
+    async def sync(self, client, active):
+        if not active or not self.pending or client.bridge.local_bridge is None:
+            return
+        scope = native_inventory_layout.GuestPersonalActions.current_scope(client)
+        if scope is None:
+            return
+        if scope != self.scope:
+            self.scope = scope
+            self.pending.clear()
+            return
+        now = time.monotonic()
+        due = next((sequence for sequence, (_, retry_at) in self.pending.items() if retry_at <= now), None)
+        if due is None:
+            return
+        reference, retry_at = self.pending[due]
+        try:
+            await client.bridge.command(PROP_ACK, *scope[:2], str(due), reference,
+                                        timeout=.18, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            if self.scope == scope and self.pending.get(due) == (reference, retry_at):
+                self.pending[due] = reference, time.monotonic() + .25
+                self.pending.move_to_end(due)
+        else:
+            if self.scope == scope and self.pending.get(due) == (reference, retry_at):
+                del self.pending[due]
 
 
 class MeleeContactInput(native_inventory_layout.PersonalInput):
