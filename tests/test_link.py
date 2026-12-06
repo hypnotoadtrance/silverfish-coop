@@ -702,9 +702,13 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             for index in range(1, 9)
         )
         for batch in ((poses[0],), poses):
-            with patch.object(protocol, "transmit", wraps=protocol.transmit) as transmit:
-                self.client.send_drop_poses(batch)
-                transmit.assert_called_once_with()
+            before = self.client.statistics()["quic_datagrams_sent"]
+            self.client.send_drop_poses(batch)
+            self.assertIsNotNone(protocol._transmit_task)
+            self.assertEqual(self.client.statistics()["quic_datagrams_sent"], before)
+            await asyncio.sleep(0)
+            self.assertIsNone(protocol._transmit_task)
+            self.assertEqual(self.client.statistics()["quic_datagrams_sent"], before + 1)
             for pose in batch:
                 self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, pose))
             self.assertTrue(received.empty())
@@ -760,10 +764,10 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         guest_id = self.request["guest_id"]
         upstream, downstream = self.client._protocol, self.host._protocols[guest_id]
         peers = ((upstream, self.client.send_avatar_pose),
-                 (downstream, lambda packet: self.host.send_avatar_pose(packet, lambda current: current == guest_id)))
+                 (downstream, lambda packet: downstream._forward_presentation(link._AVATAR_POSE_HEADER, packet)))
         with patch.object(upstream._loop, "time", return_value=upstream._loop.time()):
             for protocol, send in peers:
-                with self.subTest(seat=type(protocol).__name__), patch.object(protocol, "transmit"):
+                with self.subTest(seat=type(protocol).__name__), patch.object(protocol, "transmit") as transmit:
                     send(b"old body pose")
                     protocol._forward_presentation(link._PROP_POSE_HEADER, b"grip pose")
                     for _ in range(link._MAX_QUEUED_FRAMES - 2):
@@ -772,6 +776,8 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
                     unrelated = list(pending)[1:]
                     send(b"latest body pose")
                     self.assertEqual(list(pending), [link._AVATAR_POSE_HEADER + b"latest body pose", *unrelated])
+                    transmit.assert_not_called()
+                    self.assertIsNotNone(protocol._transmit_task)
         for seat in (self.client, self.host):
             stats = seat.statistics()
             self.assertEqual(stats["avatar_pose_datagrams_queued"], 1)
@@ -2198,11 +2204,12 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertLess(batched[key] - before_batch[key], legacy[key] - before[key])
         await receive()
 
-    async def test_deferred_loot_motion_respects_route_changes_and_keeps_cues_immediate(self):
+    async def test_deferred_loot_and_poses_respect_route_changes_and_keep_cues_immediate(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         guest_id = self.request["guest_id"]
         protocol = self.host._protocols[guest_id]
         self.host.send_loot_motion((b"before a travel hold",), lambda _: True)
+        self.assertEqual(self.host.send_avatar_views(lambda _: b"stale avatar"), {guest_id})
         with self.host.hold_game_routes():
             self.host.send_loot_motion((b"during a travel hold",), lambda _: True)
         self.host.send_loot_motion((b"before a route change",), lambda _: True)
@@ -2212,17 +2219,23 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.host.send_loot_motion((b"owner eligibility lost",), lambda _: allowed)
         allowed = False
         self.host.send_loot_motion((b"live motion",), lambda _: True)
+        self.host.send_avatar_pose(b"superseded avatar", lambda _: True)
+        self.assertEqual(self.host.send_avatar_views(lambda _: b"live avatar"), {guest_id})
         before = self.host.statistics()
         self.host.send_weapon_shots((b"immediate cue",), lambda _: True)
         self.assertGreater(self.host.statistics()["quic_datagrams_sent"], before["quic_datagrams_sent"])
         self.assertEqual(self.host.statistics()["loot_motion_datagrams_queued"], before["loot_motion_datagrams_queued"] + 1)
+        self.assertEqual(self.host.statistics()["avatar_pose_datagrams_queued"], before["avatar_pose_datagrams_queued"] + 1)
+        self.assertEqual(self.host.statistics()["avatar_pose_datagrams_replaced"],
+                         before["avatar_pose_datagrams_replaced"] + 1)
         await asyncio.wait_for(self.client.wait_weapon_shots(), 1)
         self.assertEqual(self.client.take_weapon_shots(), [b"immediate cue"])
         self.assertEqual([frame for _, frame in self.client.take_loot_motion()], [b"live motion"])
+        self.assertEqual(self.client.take_avatar_pose(), b"live avatar")
 
         before = self.host.statistics()
         self.host.send_loot_motion((b"expired motion",) * (link._MAX_QUEUED_FRAMES + 1), lambda _: True)
-        self.assertEqual(len(protocol._deferred_loot_motion), link._MAX_QUEUED_FRAMES)
+        self.assertEqual(len(protocol._deferred_presentation), link._MAX_QUEUED_FRAMES)
         with patch.object(protocol._loop, "time", return_value=protocol._loop.time() + link._GAME_QUEUE_AGE + .001):
             protocol.transmit()
         self.assertEqual(self.host.statistics()["loot_motion_datagrams_queued"], before["loot_motion_datagrams_queued"])

@@ -180,6 +180,7 @@ _GAMEPLAY_CHANGE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 6)
 _DROP_POSE_HEADER = _FRAGMENT_HEADER.pack(0, 0, 7)
 _HEARTBEAT_HEADER = _FRAGMENT_HEADER.pack(0, 0, 8)
 _HEARTBEAT_SEQUENCE = struct.Struct("!Q")
+_POSE_HEADERS = frozenset((_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _DROP_POSE_HEADER))
 _DATAGRAM_FRAME_KINDS = {
     _WEAPON_SHOT_HEADER: "weapon_shot",
     _LOOT_MOTION_HEADER: "loot_motion",
@@ -1363,7 +1364,12 @@ class _LinkProtocol(QuicConnectionProtocol):
     def _forward_presentation(self, header: bytes, data: bytes) -> bool:
         if not self._queue_presentation(header, data):
             return False
-        self.transmit()
+        if header in _POSE_HEADERS:
+            # Like game UDP, poses can share the next event-loop send pass.
+            # Interaction streams and time-sensitive cues still send immediately.
+            self._transmit_soon()
+        else:
+            self.transmit()
         return True
 
     def _queue_presentation(self, header: bytes, data: bytes) -> bool:
@@ -1388,7 +1394,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                 self._game_enqueued.appendleft(now)
                 self._stats.relay_queue_max_frames = max(self._stats.relay_queue_max_frames, len(pending))
             return True
-        if header in (_PROP_POSE_HEADER, _AVATAR_POSE_HEADER, _GAMEPLAY_CHANGE_HEADER, _DROP_POSE_HEADER):
+        if header in _POSE_HEADERS or header == _GAMEPLAY_CHANGE_HEADER:
             key = frame[:len(header) + _DROP_POSE_KEY_SIZE] if header == _DROP_POSE_HEADER else header
             for index, queued in enumerate(pending):
                 if queued.startswith(key):
@@ -1555,36 +1561,39 @@ class _HostProtocol(_LinkProtocol):
         self._actions: dict[int, _IncomingAction] = {}
         self._end_ack: asyncio.Event | None = None
         self._end_ack_bytes = bytearray()
-        self._deferred_loot_motion: list[tuple[bytes, _GameRoute, int, float, Callable[[str], bool]]] = []
+        self._deferred_presentation: list[tuple[bytes, bytes, _GameRoute, int, float, Callable[[str], bool] | None]] = []
         self._latest_heartbeat = 0
 
-    def defer_loot_motion(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
+    def defer_presentation(self, header: bytes, frames: Sequence[bytes],
+                           allowed: Callable[[str], bool] | None = None) -> bool:
         guest_id = self.guest_id
         route = self.host._guest_routes.get(guest_id) if guest_id is not None else None
         if route is None:
-            return
-        pending = self._deferred_loot_motion
+            return False
+        pending = self._deferred_presentation
         before = len(pending)
         generation = self.host._game_route_generation
         expires = self._loop.time() + _GAME_QUEUE_AGE
         for frame in frames[:_MAX_QUEUED_FRAMES - before]:
             if 0 < len(frame) <= _FRAGMENT_SIZE:
-                pending.append((frame, route, generation, expires, allowed))
+                pending.append((header, frame, route, generation, expires, allowed))
         if len(pending) > before:
             self._transmit_soon()
+            return True
+        return False
 
     def transmit(self) -> None:
-        if self._deferred_loot_motion:
-            pending, self._deferred_loot_motion = self._deferred_loot_motion, []
+        if self._deferred_presentation:
+            pending, self._deferred_presentation = self._deferred_presentation, []
             guest_id = self.guest_id
             if (guest_id is not None and not self.host._closed and self.host._protocols.get(guest_id) is self
                     and self.host._native_route_permitted(guest_id)):
                 route = self.host._guest_routes.get(guest_id)
                 now = self._loop.time()
-                for frame, original, generation, expires, allowed in pending:
+                for header, frame, original, generation, expires, allowed in pending:
                     if (now < expires and original is route and generation == self.host._game_route_generation
-                            and allowed(guest_id)):
-                        self._queue_presentation(_LOOT_MOTION_HEADER, frame)
+                            and (allowed is None or allowed(guest_id))):
+                        self._queue_presentation(header, frame)
         super().transmit()
 
     def datagram_received(self, data: bytes, addr: Any) -> None:
@@ -2173,7 +2182,7 @@ class HostLink:
             if (self.connected(guest_id) and guest_id in self._guest_routes
                     and self._native_route_permitted(guest_id)
                     and (frame := frame_for(guest_id)) is not None
-                    and protocol._forward_presentation(_AVATAR_POSE_HEADER, frame)):
+                    and protocol.defer_presentation(_AVATAR_POSE_HEADER, (frame,))):
                 queued.add(guest_id)
         return queued
 
@@ -2202,9 +2211,7 @@ class HostLink:
             handler(guest_id, data)
 
     def send_loot_motion(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
-        for guest_id, protocol in self._protocols.items():
-            if self.connected(guest_id) and self._native_route_permitted(guest_id) and allowed(guest_id):
-                protocol.defer_loot_motion(frames, allowed)
+        self._send_presentation(_LOOT_MOTION_HEADER, frames, allowed)
 
     def send_gameplay_change(self, epoch: str, *, allowed: Callable[[str], bool] | None = None) -> None:
         """Hint that the current visit has newer authoritative snapshot state."""
@@ -2214,6 +2221,9 @@ class HostLink:
     def _send_presentation(self, header: bytes, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
         for guest_id, protocol in self._protocols.items():
             if self.connected(guest_id) and self._native_route_permitted(guest_id) and allowed(guest_id):
+                if header in _POSE_HEADERS or header == _LOOT_MOTION_HEADER:
+                    protocol.defer_presentation(header, frames, allowed)
+                    continue
                 queued = False
                 for data in frames:
                     if protocol._queue_presentation(header, data):
@@ -2842,7 +2852,7 @@ class ClientLink:
                     queued = protocol._queue_presentation(_DROP_POSE_HEADER, data)
         finally:
             if queued:
-                protocol.transmit()
+                protocol._transmit_soon()
 
     def send_prop_pose(self, data: bytes) -> bool:
         """Queue one transient prop pose on the current authenticated game link."""
