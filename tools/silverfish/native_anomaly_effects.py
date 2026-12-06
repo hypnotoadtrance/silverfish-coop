@@ -328,18 +328,18 @@ class ResidentStockExplosionPlayback:
             self.lease = visit, save
             self.played.clear()
             self.retry_at.clear()
+        cues = [row for row in cues if type(row) is list and len(row) in (5, 6) and type(row[0]) is int]
         if self.retry_at:
-            now = time.monotonic()
-            current = {row[0] for row in cues if type(row) is list and row and type(row[0]) is int}
-            self.retry_at = {serial: until for serial, until in self.retry_at.items()
-                             if serial in current and now < until}
+            current = {row[0] for row in cues}
+            self.retry_at = {serial: until for serial, until in self.retry_at.items() if serial in current}
+            # Try newly received effects first. Retry the oldest eligible effects next.
+            cues.sort(key=lambda row: self.retry_at.get(row[0], 0.))
+        now = time.monotonic()
         for row in cues:
-            if type(row) is not list or len(row) not in (5, 6):
-                continue
             serial, kind, position, scale, volume = row[:5]
             shape = row[5] if len(row) == 6 else None
             if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
-                    or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played or serial in self.retry_at
+                    or not 0 < serial < 2**31 or serial in self.played or self.retry_at.get(serial, 0.) > now
                     or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
                     or type(volume) not in (int, float) or not 0 <= volume <= 10):
                 continue
@@ -370,6 +370,7 @@ class ResidentStockExplosionPlayback:
             if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
                 return
             if result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}:
+                self.retry_at.pop(serial, None)
                 self.played.append(serial)
             else:
                 self.retry_at[serial] = time.monotonic() + .25

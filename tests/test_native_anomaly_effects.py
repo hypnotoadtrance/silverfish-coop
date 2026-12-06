@@ -70,6 +70,27 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempted, [7, 8, 9, 7, 8])
         self.assertEqual(list(playback.played), [9, 7, 8])
 
+    async def test_new_explosion_cues_get_a_first_attempt_during_a_retry_backlog(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        session, epoch, save, pawn = "a" * 32, "b" * 32, "c" * 32, "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        accepted = {STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}}
+        async def play(name, *args, **kwargs):
+            return accepted if args[-1].startswith("8|") else {}
+        client.bridge.command = AsyncMock(side_effect=play)
+        frame = {"map": area, "epoch": epoch, "cues": [
+            [serial, "fueldrum", [serial, 0, 10], 1, 1] for serial in range(1, 9)
+        ]}
+        playback = ResidentStockExplosionPlayback()
+        for tick in range(12):
+            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31 + tick / 20):
+                await playback.project(client, frame, visit)
+        attempted = [int(row.args[-1].partition("|")[0]) for row in client.bridge.command.await_args_list]
+        self.assertEqual(attempted[:8], list(range(1, 9)))
+        self.assertEqual(attempted[8:], [1, 2, 3, 4])
+        self.assertEqual(list(playback.played), [8])
+
     async def test_resident_stock_explosions_accept_one_receipt_per_source_for_the_current_visit(self):
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
