@@ -338,7 +338,26 @@ class CloudBackups:
             elif existing != identity:
                 raise CampaignFormatError("The cloud backup conflicts with a saved host identity.")
 
-        return CampaignStore.restore_backup(save, checkpoint, install, max_read_bytes=_MENU_CHECKPOINT_BYTES)
+        def remove_deleted_generations(characters):
+            kept = {frame["slot"] for frame in native_host_save.references(checkpoint)}
+            slots = set()
+            for character in characters:
+                frame = character["state"].get("native_guest_save")
+                slot = frame.get("slot") if isinstance(frame, dict) else None
+                if isinstance(slot, str) and native_host_save.SLOT.fullmatch(slot) and slot not in kept:
+                    slots.add(slot)
+            for slot in slots:
+                try:
+                    path = native_host_save.slot_path(storage, slot)
+                    _exact(path, stat.S_ISREG)
+                    path.unlink(missing_ok=True)
+                except FileNotFoundError:
+                    continue
+                except _ERRORS as error:
+                    _LOG.warning("Could not remove a deleted guest save generation %s: %s", slot, error)
+
+        return CampaignStore.restore_backup(save, checkpoint, install, remove_deleted_generations,
+                                            max_read_bytes=_MENU_CHECKPOINT_BYTES)
 
     async def backup_after_host(self, campaign, session):
         """Archive the last durable checkpoint when hosting ends."""

@@ -324,7 +324,8 @@ class CampaignStore:
         return data
 
     @classmethod
-    def restore_backup(cls, directory, checkpoint, install_generations, *, max_read_bytes):
+    def restore_backup(cls, directory, checkpoint, install_generations, remove_deleted_generations,
+                       *, max_read_bytes):
         """Publish a newer backup after its native files are committed.
 
         Read both local revisions without requiring their native files. A
@@ -342,10 +343,17 @@ class CampaignStore:
             if any(value["campaign_id"] != checkpoint["campaign_id"] or value["revision"] >= checkpoint["revision"]
                    for value in local):
                 return False
+            deleted = {key for key, row in checkpoint["characters"].items() if row["state"].get(DELETED) is True}
+            removed = [row for value in local for key, row in value["characters"].items()
+                       if key in deleted and row["state"].get(DELETED) is not True]
             install_generations()
-            if local:
+            if removed:
+                cls._write(previous, checkpoint)
+            elif local:
                 cls._write(previous, max(local, key=lambda value: value["revision"]))
             cls._write(primary, checkpoint)
+            if removed:
+                remove_deleted_generations(removed)
             return True
 
     @staticmethod

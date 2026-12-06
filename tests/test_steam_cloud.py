@@ -129,10 +129,23 @@ class CloudBackupTests(unittest.TestCase):
         self.assertEqual((primary.read_bytes(), previous.read_bytes()), before)
 
     def test_deletion_revision_survives_an_older_cloud_backup(self):
+        with CampaignStore(self.campaign / "save") as store:
+            other_guest = store.issue_guest("Another guest")
+            other_character = store.create_character(name="Traveler", **other_guest)["character_id"]
+            other_frame = dict(self.generation(self.first, b"another guest inventory"),
+                               character_id=other_character)
+            store.checkpoint(self.world, {}, unleased_states={
+                other_character: {"native_guest_save": other_frame},
+            })
         self.assertTrue(self.first.publish(self.campaign))
         old = self.backup.read_bytes()
         self.download.write_bytes(old)
         self.second.restore()
+        storage = native_host_save.SaveScope(self.second.profile, self.campaign_hex)
+        removed_slot = native_host_save.slot_path(storage, self.guest_frame["slot"])
+        kept_slot = native_host_save.slot_path(storage, other_frame["slot"])
+        self.assertTrue(removed_slot.is_file())
+        kept_bytes = kept_slot.read_bytes()
         saved = self.first.profile / "Saved"
         entry, = campaign_entries(self.campaign, saved)
         manage_campaign(self.campaign, saved, entry, "delete-character", self.character, self.first)
@@ -140,6 +153,11 @@ class CloudBackupTests(unittest.TestCase):
         self.second.restore()
         deleted = self.checkpoint(self.second, self.restored)
         self.assertEqual(deleted["characters"][self.character]["state"], {DELETED: True})
+        self.assertEqual(deleted["characters"][other_character]["state"], {"native_guest_save": other_frame})
+        fallback = CampaignStore.decode((self.restored / "save/campaign.previous.json").read_bytes())
+        self.assertEqual(fallback, deleted)
+        self.assertFalse(removed_slot.exists())
+        self.assertEqual(kept_slot.read_bytes(), kept_bytes)
         with ZipFile(self.backup) as archive:
             self.assertNotIn(self.guest_frame["slot"] + ".sav", archive.namelist())
         self.download.write_bytes(old)
