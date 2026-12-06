@@ -25,6 +25,8 @@ MAX_COMPRESSED = MAX_BODY + 64 * 1024
 _MAX_INDEX = (MAX_COMPRESSED - 1) // CHUNK_BYTES
 _SNAPSHOT_LEASE = 30.0
 _RETRY_INTERVAL = 0.75
+_TRANSFER_EXPIRED = "native_guest_inventory_transfer_expired"
+_CHUNK_UNAVAILABLE = "native_guest_inventory_chunk_unavailable"
 _TOKEN = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _INDEX = re.compile(r"(?:0|[1-9][0-9]{0,3})")
@@ -83,7 +85,7 @@ class Transfer:
         begin = index * CHUNK_BYTES
         end = min(begin + CHUNK_BYTES, len(self.compressed))
         if begin >= end:
-            raise ValueError("native_guest_inventory_chunk_unavailable")
+            raise ValueError(_CHUNK_UNAVAILABLE)
         self.expires = time.monotonic() + _SNAPSHOT_LEASE
         return {RESULT: {
             "version": 1, "session": self.visit.session, "epoch": self.visit.epoch, "map": self.visit.area,
@@ -133,7 +135,7 @@ class HostSnapshots:
         if transfer and transfer.visit == visit and transfer.token == operation:
             return transfer.frame(index)
         if index != 0:
-            raise RuntimeError("native_guest_inventory_transfer_expired")
+            raise RuntimeError(_TRANSFER_EXPIRED)
 
         body = await bridge.capture_guest_inventory(session, epoch, visit.area, character, visit.pawn)
         if not _valid_body(body):
@@ -166,8 +168,9 @@ class Incoming:
         self.header = None
         self.pending = 0
         self.index = 0
+        self.completed = None
 
-    def take(self, frame):
+    def take(self, frame) -> None:
         visit = self.visit
         if (not isinstance(frame, dict) or type(frame.get("version")) is not int or frame["version"] != 1
                 or type(frame.get("index")) is not int or frame["index"] != self.index
@@ -206,11 +209,12 @@ class Incoming:
         self.hasher.update(fragment)
         self.index += 1
         if self.pending:
-            return None
+            return
         contents = bytes(self.body)
         if len(contents) != raw or self.hasher.hexdigest() != digest or not _valid_body(contents):
             raise ValueError("native_guest_inventory_body_mismatch")
-        return revision, contents
+        self.body.clear()
+        self.completed = revision, contents
 
 
 class GuestBootstrap:
@@ -250,6 +254,10 @@ class GuestBootstrap:
         return self.hydrated == visit or client.last_game.get(HYDRATED_SAVE) is True
 
     async def close(self):
+        self.attempt = None
+        await self._cancel_running()
+
+    async def _cancel_running(self):
         running, self.running = self.running, None
         if running is not None:
             _, task = running
@@ -259,12 +267,13 @@ class GuestBootstrap:
 
     async def refresh(self):
         await self.close()
-        self.hydrated = self.attempt = None
+        self.hydrated = None
 
     async def sync(self, client):
         visit = self.visit(client)
         if self.running is not None and self.running[0] != visit:
-            await self.close()
+            # A temporary transport gap can hide the visit while it is still resumable.
+            await self._cancel_running()
         if self.running is not None:
             _, task = self.running
             if task.done():
@@ -273,32 +282,41 @@ class GuestBootstrap:
             return
         if visit is None or self._ready(client, visit):
             return
-        if self.attempt is None or self.attempt[0] != visit:
-            self.attempt = visit, uuid.uuid4().hex
+        if self.attempt is None or self.attempt.visit != visit:
+            self.attempt = Incoming(visit, uuid.uuid4().hex)
             self.next_attempt = 0.0
             self.last_error = None
         if time.monotonic() >= self.next_attempt:
-            self.running = visit, asyncio.create_task(self._hydrate(client, visit, self.attempt[1]))
+            self.running = visit, asyncio.create_task(self._hydrate(client, self.attempt))
 
-    async def _hydrate(self, client, visit, operation):
+    async def _hydrate(self, client, incoming):
+        visit = incoming.visit
         try:
-            incoming = Incoming(visit, operation)
-            while self.visit(client) == visit:
+            while incoming.completed is None:
+                if self.visit(client) != visit:
+                    return
                 target = f"{visit.session}@{visit.epoch}@{incoming.index}"
-                reply = await client.transport.request({"action": ACTION, "operation_id": operation, "target": target,
-                                                       "zone_epoch": visit.epoch}, timeout=5)
+                reply = await client.transport.request(
+                    {"action": ACTION, "operation_id": incoming.operation, "target": target, "zone_epoch": visit.epoch},
+                    timeout=5,
+                )
                 if self.visit(client) != visit:
                     return
                 if not isinstance(reply, dict) or reply.get("ok") is not True:
                     reason = reply.get("error") if isinstance(reply, dict) else None
+                    if reason in (_TRANSFER_EXPIRED, _CHUNK_UNAVAILABLE):
+                        self.attempt = Incoming(visit, uuid.uuid4().hex)
                     raise RuntimeError(reason or "native_guest_inventory_bootstrap_unavailable")
-                result = incoming.take(reply.get(RESULT))
-                if result is not None:
-                    revision, body = result
-                    break
-            else:
-                return
+                try:
+                    incoming.take(reply.get(RESULT))
+                except ValueError:
+                    self.attempt = Incoming(visit, uuid.uuid4().hex)
+                    raise
 
+            if self.visit(client) != visit:
+                return
+            # Keep the verified capture until the stock game confirms it.
+            revision, body = incoming.completed
             scope = uuid.UUID(visit.character).hex
             receipt = await client.bridge.project_guest_inventory(
                 visit.session, visit.epoch, visit.area, scope, visit.pawn, revision, body,
@@ -319,8 +337,11 @@ class GuestBootstrap:
                 with contextlib.suppress(OSError):
                     client.control.event("native_guest_inventory_bootstrap_unavailable", reason=reason)
             return
+        if self.visit(client) != visit:
+            return
         self.hydrated = visit
+        self.attempt = None
         with contextlib.suppress(OSError):
             client.control.event("native_guest_inventory_bootstrapped", session=visit.session, epoch=visit.epoch,
                                  area=visit.area, pawn=visit.pawn, revision=revision, state=receipt["state"])
-        return self.visit(client) == visit
+        return True

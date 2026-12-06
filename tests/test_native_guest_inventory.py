@@ -92,6 +92,99 @@ class GuestInventoryBootstrapTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(boot.ready(client))
         await boot.close()
 
+    async def test_interrupted_snapshot_resumes_at_the_missing_chunk(self):
+        requested = []
+
+        async def interrupt(payload, *, timeout):
+            operation, index = payload["operation_id"], int(payload["target"].rsplit("@", 1)[1])
+            requested.append((operation, index))
+            if len(requested) == 3:
+                raise TimeoutError("third chunk reply was lost")
+            return await self.request(payload, timeout=timeout)
+
+        client, boot = self.client(interrupt), inventory.GuestBootstrap()
+        with patch.object(inventory, "CHUNK_BYTES", 256), patch.object(inventory, "_RETRY_INTERVAL", 0):
+            await boot.sync(client)
+            await boot.running[1]
+            self.assertFalse(boot.ready(client))
+            client.bridge.project_guest_inventory.assert_not_awaited()
+
+            client.transport.game_access = False
+            await boot.sync(client)
+            client.transport.game_access = True
+            await boot.sync(client)
+            await boot.running[1]
+
+        self.assertTrue(boot.ready(client))
+        operation = requested[0][0]
+        expected_indices = [0, 1, 2, *range(2, len(requested) - 1)]
+        self.assertEqual(requested, [(operation, index) for index in expected_indices])
+        self.host_bridge.capture_guest_inventory.assert_awaited_once()
+        client.bridge.project_guest_inventory.assert_awaited_once_with(
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 1, BODY)
+        await boot.close()
+
+    async def test_expired_partial_snapshot_restarts_with_a_new_capture(self):
+        requested = []
+
+        async def expire(payload, *, timeout):
+            operation, index = payload["operation_id"], int(payload["target"].rsplit("@", 1)[1])
+            requested.append((operation, index))
+            if len(requested) == 2:
+                self.source.transfers[OWNER].expires = 0
+            try:
+                return await self.request(payload, timeout=timeout)
+            except RuntimeError as error:
+                return {"ok": False, "error": str(error)}
+
+        client, boot = self.client(expire), inventory.GuestBootstrap()
+        with patch.object(inventory, "CHUNK_BYTES", 256), patch.object(inventory, "_RETRY_INTERVAL", 0):
+            await boot.sync(client)
+            await boot.running[1]
+            client.bridge.project_guest_inventory.assert_not_awaited()
+            self.host_bridge.capture_guest_inventory.return_value = BODY_WITH_STASH
+
+            await boot.sync(client)
+            await boot.sync(client)
+            await boot.running[1]
+
+        first, second, third = requested[:3]
+        self.assertEqual((first[1], second[1], third[1]), (0, 1, 0))
+        self.assertEqual(first[0], second[0])
+        self.assertNotEqual(first[0], third[0])
+        self.assertTrue(boot.ready(client))
+        self.assertEqual(self.host_bridge.capture_guest_inventory.await_count, 2)
+        client.bridge.project_guest_inventory.assert_awaited_once_with(
+            SESSION, EPOCH, AREA, uuid.UUID(OWNER).hex, PAWN, 2, BODY_WITH_STASH)
+        await boot.close()
+
+    async def test_lost_projection_reply_reuses_the_verified_snapshot(self):
+        client, boot = self.client(self.request), inventory.GuestBootstrap()
+        project = client.bridge.project_guest_inventory
+        apply = project.side_effect
+
+        async def lose_reply(*arguments):
+            if project.await_count == 1:
+                raise TimeoutError("projection reply was lost")
+            return {**await apply(*arguments), "state": "already_applied"}
+
+        project.side_effect = lose_reply
+        with patch.object(inventory, "CHUNK_BYTES", 256), patch.object(inventory, "_RETRY_INTERVAL", 0):
+            await boot.sync(client)
+            await boot.running[1]
+            self.assertFalse(boot.ready(client))
+            requests = client.transport.request.await_count
+
+            await boot.sync(client)
+            await boot.sync(client)
+            await boot.running[1]
+
+        self.assertTrue(boot.ready(client))
+        self.assertEqual(client.transport.request.await_count, requests)
+        self.assertEqual(project.await_count, 2)
+        self.assertEqual(project.await_args_list[0], project.await_args_list[1])
+        await boot.close()
+
     async def test_unknown_or_unbounded_character_record_is_refused_before_transfer(self):
         for row in (b"character-profile\t2\t2829\n", b"character-profile\t1\t282\n",
                     b"character-profile\t1\t" + b"A0" * 8193 + b"\n"):
