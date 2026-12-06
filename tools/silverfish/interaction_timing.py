@@ -63,6 +63,7 @@ class _Capture:
         self.busy = {}
         self.pending = {}
         self.heartbeat_window = {}
+        self.snapshot_window = {}
 
     def gameplay_heartbeat(self, elapsed_us):
         window = self.heartbeat_window
@@ -74,6 +75,13 @@ class _Capture:
 
     def take_heartbeat_window(self):
         window, self.heartbeat_window = self.heartbeat_window, {}
+        return window
+
+    def snapshot_started(self, trigger):
+        self.snapshot_window[trigger] = self.snapshot_window.get(trigger, 0) + 1
+
+    def take_snapshot_window(self):
+        window, self.snapshot_window = self.snapshot_window, {}
         return window
 
     @staticmethod

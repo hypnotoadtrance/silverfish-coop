@@ -6593,8 +6593,6 @@ class Host:
                     return character in changed_receipts or bool(changed_looks - {character})
 
                 transport.send_gameplay_change(epoch, allowed=affected_guest)
-            if interaction_timing.active.get() is not None:
-                self.control.event("host_gameplay_change_notice", zone_epoch=epoch)
         self.gameplay_change_scope, self.gameplay_change_state = scope, state
         self.gameplay_change_avatar_rows = avatar_rows
         self.gameplay_change_receipts = receipts
@@ -7684,7 +7682,7 @@ class Client:
             if self.pending_game_join and self._finish_pending_game_join(visit, snapshot):
                 return
             self.last_game = snapshot or self.last_game
-            self.control.event("native_game_join_timeout", zone_epoch=self.zone_epoch,
+            self.control.event("native_game_join_timeout", retain_fault=True, zone_epoch=self.zone_epoch,
                                phase=self.last_game.get("state"), map=self.last_game.get("map"),
                                diagnostic=self.last_game.get("diagnostic"),
                                sent=self.transport.game_packets_sent, received=self.transport.game_packets_received,
@@ -9001,14 +8999,15 @@ class Client:
             avatar = resident_avatar.local_row(self.last_game, guest_scope=avatar_scope)
             if (self.zone_epoch, avatar) == self.last_avatar_sent:
                 avatar = None
-        if not (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
-                or voice_changed or avatar or departure) and (
-                edges_only or now < self.next_snapshot):
-            if not self.gameplay_change_ready():
+        trigger = "periodic"
+        if edges_only or now < self.next_snapshot:
+            if (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
+                    or voice_changed or avatar or departure):
+                trigger = "local_update"
+            elif self.gameplay_change_ready():
+                trigger = "host_hint"
+            else:
                 return
-            if interaction_timing.active.get() is not None:
-                self.control.event("guest_gameplay_change_refresh", zone_epoch=self.zone_epoch,
-                                   ahead_ms=round(max(0., self.next_snapshot - now) * 1000, 1))
         if active and isinstance(self.transport, link.ClientLink) and self.transport.gameplay_changed(self.zone_epoch):
             self.transport.consume_gameplay_change()
         self._cancel_gameplay_change_wakeup()
@@ -9068,6 +9067,8 @@ class Client:
         self.last_lighter_sent = lighter_update
         self.last_visor_sent = visor_update
         self.snapshot_request = asyncio.create_task(self._request_gameplay_snapshot(request))
+        if capture := interaction_timing.active.get():
+            capture.snapshot_started(trigger)
 
     async def refresh_gameplay(self, *, project: bool = True, wait: bool = True) -> None:
         if self.check_host_end():

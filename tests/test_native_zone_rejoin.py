@@ -1149,3 +1149,4 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
         self.assertTrue(all(call.args == ({"action": "snapshot"},) for call in transport.request.await_args_list))
         names = [call.args[0] for call in control.event.call_args_list]
         self.assertEqual(names, ["zone_rejoin_requested", "native_game_join_timeout", "native_zone_empty_join_retry"])
+        self.assertTrue(control.event.call_args_list[1].kwargs["retain_fault"])

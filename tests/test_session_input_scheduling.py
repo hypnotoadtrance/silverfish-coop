@@ -4219,7 +4219,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         client.last_snapshot_started, client.next_snapshot = 100.0, 100.5
         clock = Mock(return_value=100.04)
 
-        with patch.object(service, "time", SimpleNamespace(monotonic=clock)):
+        with (patch.object(service, "time", SimpleNamespace(monotonic=clock)),
+              interaction_timing.capture() as timing):
             await client.refresh_gameplay(project=False, wait=False)
             self.assertIsNone(client.snapshot_request)
             client.wake_for_gameplay_change()
@@ -4246,6 +4247,15 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             await client.refresh_gameplay(project=False)
             self.assertFalse(client.gameplay_change_ready())
             self.assertEqual(client.next_snapshot, 100.65)
+            self.assertEqual(timing.take_snapshot_window(), {"host_hint": 1})
+
+            clock.return_value = 100.20
+            client.last_game["player_local_sprint"] = True
+            await client.refresh_gameplay(project=False)
+            self.assertEqual(timing.take_snapshot_window(), {"local_update": 1})
+            clock.return_value = 100.71
+            await client.refresh_gameplay(project=False)
+            self.assertEqual(timing.take_snapshot_window(), {"periodic": 1})
 
     async def test_world_change_wakes_at_the_snapshot_deadline_without_starting_a_request(self):
         request = AsyncMock()

@@ -1958,15 +1958,23 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.connect_guest())["accepted"])
         visit = "a" * 32
         arrived = asyncio.Event()
-        self.client.set_gameplay_change_handler(arrived.set)
+        notify = Mock(side_effect=arrived.set)
+        self.client.set_gameplay_change_handler(notify)
+        protocol = self.host._protocols[guest_id]
+        self.host.send_gameplay_change("c" * 32)
         with self.host.hold_game_routes():
             self.host.send_gameplay_change(visit)
+            protocol.transmit()
         self.assertFalse(self.client.gameplay_changed(visit))
         self.assertFalse(arrived.is_set())
 
         self.host.restrict_game_routes({guest_id})
-        self.host.send_gameplay_change(visit)
-        await asyncio.wait_for(arrived.wait(), 1)
+        with patch.object(protocol, "transmit", wraps=protocol.transmit) as send:
+            self.host.send_gameplay_change("b" * 32)
+            self.host.send_gameplay_change(visit)
+            send.assert_not_called()
+            await asyncio.wait_for(arrived.wait(), 1)
+        notify.assert_called_once_with()
         self.assertFalse(self.client.gameplay_changed("b" * 32))
         self.assertTrue(self.client.gameplay_changed(visit))
         self.client.consume_gameplay_change()

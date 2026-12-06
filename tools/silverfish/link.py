@@ -2234,7 +2234,7 @@ class HostLink:
     def _send_presentation(self, header: bytes, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
         for guest_id, protocol in self._protocols.items():
             if self.connected(guest_id) and self._native_route_permitted(guest_id) and allowed(guest_id):
-                if header in _POSE_HEADERS or header == _LOOT_MOTION_HEADER:
+                if header in _POSE_HEADERS or header in (_LOOT_MOTION_HEADER, _GAMEPLAY_CHANGE_HEADER):
                     protocol.defer_presentation(header, frames, allowed)
                     continue
                 queued = False

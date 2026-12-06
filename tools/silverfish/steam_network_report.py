@@ -21,12 +21,14 @@ SAMPLE_SECONDS = 1.0
 MAX_GROUPS = 31
 MAX_TIMELINE_INTERVALS = 7_200
 _CAPTURE_ERRORS = (OSError, RuntimeError, ValueError)
+_SNAPSHOT_TRIGGERS = ("periodic", "local_update", "host_hint")
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
     "quic_sent_bytes", "quic_received_bytes", "longest_frame_us", "gameplay_heartbeat_replies",
     "gameplay_heartbeat_max_rtt_us", "engine_bracket_us", "resident_session_us", "avatar_projection_us", "party_hud_us",
     "relay_queue_wait_over_20ms_frames", "quic_timer_late_over_20ms",
+    *(f"snapshot_started_{trigger}" for trigger in _SNAPSHOT_TRIGGERS),
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -123,9 +125,10 @@ class _Traffic:
     slowest_frame_interval: dict | None = None
     gameplay_heartbeat: dict[str, int] = field(default_factory=dict)
     slowest_gameplay_heartbeat_interval: dict | None = None
+    snapshot_triggers: dict[str, int] = field(default_factory=dict)
 
     def add(self, seconds, window_ms, counters, rtt, group, link_activity, steam_activity, peers, packet_mix,
-            frame_timing, adapter_activity, heartbeat_window):
+            frame_timing, adapter_activity, heartbeat_window, snapshot_window):
         self.seconds += seconds
         self.samples += 1
         sent, send_bytes, received, receive_bytes = counters if counters is not None else UNAVAILABLE_MESSAGE_COUNTS
@@ -168,6 +171,8 @@ class _Traffic:
                 interval["adapter_activity"] = adapter_activity
             if heartbeat_window:
                 interval["gameplay_heartbeat"] = heartbeat_window
+            if snapshot_window:
+                interval["snapshot_triggers"] = snapshot_window
             if send_peak:
                 self.peak_send_bps = send_bps
                 self.peak_send_interval = interval
@@ -199,6 +204,8 @@ class _Traffic:
         self.peak_heartbeat_rtt_us = max(self.peak_heartbeat_rtt_us, rtt)
         for key, amount in link_activity.items():
             self.link_activity[key] = self.link_activity.get(key, 0) + amount
+        for key, amount in (snapshot_window or {}).items():
+            self.snapshot_triggers[key] = self.snapshot_triggers.get(key, 0) + amount
         for key, amount in steam_activity.items():
             self.steam_activity[key] = self.steam_activity.get(key, 0) + amount
         for key, amount in packet_mix.items():
@@ -281,7 +288,7 @@ class _Report:
         self.epoch_offset = time.time() - time.monotonic()
 
     def sample(self, now, frame, counters, pressure, peers=None, *, packet_mix=None, frame_timing=None,
-               adapter_counters=None, heartbeat_window=None):
+               adapter_counters=None, heartbeat_window=None, snapshot_window=None):
         packets, lobby_members = (counters[:4], counters[4]) if counters is not None else (None, None)
         area = frame.get("game", {}).get("map")
         if (not frame.get("link_connected") or frame.get("state") not in ("hosting", "connected")
@@ -338,7 +345,7 @@ class _Report:
                     rtt = sample
         adapters = _adapter_activity(last_adapters, adapter_counters)
         if not (area or lobby_members or last_group[1] or any(delta or ()) or steam_activity or mix_activity
-                or frame_timing or heartbeat_window or activity or adapters):
+                or frame_timing or heartbeat_window or snapshot_window or activity or adapters):
             return
         if observation != last_observation or group != last_group:
             group = (area, None) if (observation == last_observation and area == last_group[0]
@@ -364,11 +371,13 @@ class _Report:
             longest.get("engine_bracket_us"), longest.get("resident_session_us"), longest.get("avatar_projection_us"),
             longest.get("party_hud_us"), activity.get("relay_queue_wait_over_20ms_frames"),
             activity.get("quic_timer_late_over_20ms"),
+            *((snapshot_window or {}).get(trigger, 0) if snapshot_window is not None else None
+              for trigger in _SNAPSHOT_TRIGGERS),
         ))
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,
-                               peer_activity, mix_activity, frame_timing, adapters, heartbeat_window)
+                               peer_activity, mix_activity, frame_timing, adapters, heartbeat_window, snapshot_window)
         self.total.add(elapsed, window_ms, delta, rtt, group, activity, steam_activity, peer_activity, mix_activity,
-                       frame_timing, adapters, heartbeat_window)
+                       frame_timing, adapters, heartbeat_window, snapshot_window)
 
     def result(self, role, version):
         report = {
@@ -425,8 +434,10 @@ async def capture(work, run, transport, role):
         mix = capture_part("quic", packet_mix) if packet_mix is not None else None
         timing = capture_part("frame_timing", frames.take) if frames is not None else None
         heartbeat = capture_part("heartbeat", interactions.take_heartbeat_window) if interactions is not None else None
+        snapshots = capture_part("snapshots", interactions.take_snapshot_window) if interactions is not None else None
         capture_part("sample", report.sample, time.monotonic(), frame, counters, pressure, peers,
-                     packet_mix=mix, frame_timing=timing, adapter_counters=adapters, heartbeat_window=heartbeat)
+                     packet_mix=mix, frame_timing=timing, adapter_counters=adapters, heartbeat_window=heartbeat,
+                     snapshot_window=snapshots)
 
     async def watch():
         while True:

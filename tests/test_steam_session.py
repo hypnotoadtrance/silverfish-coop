@@ -255,11 +255,18 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                   "snapshot_responses_oversized": 1}
         report.sample(1, {**frame, "transport": dict.fromkeys(totals, 0)}, (0, 0, 0, 0, 2), {})
         report.sample(2, {**frame, "transport": {**totals, "keepalive_rtt_us": 25_000}},
-                      (5, 1000, 3, 600, 2), {})
-        observed = report.result("guest", VERSION)["by_map_and_lobby_size"][0]
+                      (5, 1000, 3, 600, 2), {}, snapshot_window={"host_hint": 9, "periodic": 2})
+        result = report.result("guest", VERSION)
+        observed = result["by_map_and_lobby_size"][0]
         self.assertEqual(observed["link_activity"], totals)
         self.assertEqual(observed["mean_heartbeat_rtt_us"], 66_000)
         self.assertEqual(observed["peak_receive_interval"]["link_activity"], totals)
+        self.assertEqual(observed["snapshot_triggers"], {"host_hint": 9, "periodic": 2})
+        self.assertEqual(observed["peak_receive_interval"]["snapshot_triggers"], observed["snapshot_triggers"])
+        timeline = result["sample_timeline"]
+        row = dict(zip(timeline["columns"], timeline["intervals"][0], strict=True))
+        self.assertEqual([row[f"snapshot_started_{key}"] for key in ("host_hint", "periodic", "local_update")],
+                         [9, 2, 0])
 
     def test_network_report_keeps_slow_heartbeat_even_after_a_newer_ack(self):
         report = steam_network_report._Report()
