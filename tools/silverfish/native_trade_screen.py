@@ -13,6 +13,8 @@ PRESENCE = "native-trade-screen-presence"
 MAX_SEQUENCE = (1 << 53) - 1
 HANDOFF_RECHECK_SECONDS = .12
 _RENEW_SECONDS = 3
+_CLOSE_WINDOW_SECONDS = 12
+_CLOSE_RETRY_SECONDS = .25
 
 
 def valid_sequence(value):
@@ -50,9 +52,18 @@ class Window:
     visit: tuple
     kind: str
     sequence: int
+    save: str | None = None
 
     def target(self, edge):
         return "@".join((*self.visit[:2], self.kind, str(self.sequence), edge))
+
+
+@dataclass
+class PendingClose:
+    window: Window
+    operation: str
+    expires: float
+    retry_at: float
 
 
 class GuestPresence:
@@ -64,15 +75,16 @@ class GuestPresence:
 
     @staticmethod
     def _window(game, visit):
+        save = game.get("save_scope")
         barter = game.get("native_resident_barter_session")
         screen = getattr(barter, "screen", None)
         if (screen is not None and screen.visit_key == visit and barter.state in {"opening", "ready", "confirming"}
                 and valid_sequence(screen.opened)):
-            return Window(visit, "barter", screen.opened)
+            return Window(visit, "barter", screen.opened, save)
         shop = game.get("native_shop_view", {})
         if (shop.get("stock") and shop.get("state") in {"pending", "ready", "buying", "selling", "unloading"}
                 and (shop.get("map"), shop.get("pawn")) == visit[2:] and valid_sequence(shop.get("sequence"))):
-            return Window(visit, "shop", shop["sequence"])
+            return Window(visit, "shop", shop["sequence"], save)
         return None
 
     async def close(self):
@@ -81,13 +93,21 @@ class GuestPresence:
             await asyncio.gather(self.task, return_exceptions=True)
         self.__init__()
 
-    async def _send(self, client, window, edge):
+    async def _send(self, client, window, edge, operation):
         try:
-            await client.gameplay_action(PRESENCE, uuid.uuid4().hex, window.target(edge))
+            await client.gameplay_action(PRESENCE, operation, window.target(edge))
         except (OSError, RuntimeError, ValueError):
-            # The next pulse renews a live window. An unacknowledged close
-            # falls back to expiry when the guest has lost the connection.
-            return
+            return False
+        return True
+
+    async def _send_close(self, client, pending):
+        window = pending.window
+        closed = await self._send(client, window, "close", pending.operation)
+        if self.pending_close.get(window.kind) is pending:
+            if closed:
+                del self.pending_close[window.kind]
+            else:
+                pending.retry_at = time.monotonic() + _CLOSE_RETRY_SECONDS
 
     def poll(self, client, visit, settling):
         if self.task is not None and self.task.done():
@@ -95,23 +115,25 @@ class GuestPresence:
             self.task = None
         if visit is None:
             return
+        now = time.monotonic()
+        save = client.last_game.get("save_scope")
         observed = self._window(client.last_game, visit)
-        if self.window is not None and self.window.visit != visit:
+        if self.window is not None and (self.window.visit, self.window.save) != (visit, save):
             self.window = None
         for kind, earlier in tuple(self.pending_close.items()):
-            if earlier.visit != visit:
+            if (earlier.window.visit, earlier.window.save) != (visit, save) or now >= earlier.expires:
                 del self.pending_close[kind]
         if observed != self.window and (self.window is None or not settling):
             if self.window is not None:
-                self.pending_close[self.window.kind] = self.window
+                self.pending_close[self.window.kind] = PendingClose(
+                    self.window, uuid.uuid4().hex, now + _CLOSE_WINDOW_SECONDS, now)
             self.window = observed
-            self.next_touch = time.monotonic() + _RENEW_SECONDS
+            self.next_touch = now + _RENEW_SECONDS
 
         if self.task is not None:
             return
-        if self.pending_close:
-            _, closing = self.pending_close.popitem()
-            self.task = asyncio.create_task(self._send(client, closing, "close"))
-        elif self.window is not None and time.monotonic() >= self.next_touch:
-            self.task = asyncio.create_task(self._send(client, self.window, "touch"))
-            self.next_touch = time.monotonic() + _RENEW_SECONDS
+        if self.window is not None and now >= self.next_touch:
+            self.task = asyncio.create_task(self._send(client, self.window, "touch", uuid.uuid4().hex))
+            self.next_touch = now + _RENEW_SECONDS
+        elif pending := next((close for close in self.pending_close.values() if now >= close.retry_at), None):
+            self.task = asyncio.create_task(self._send_close(client, pending))

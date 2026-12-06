@@ -137,6 +137,39 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             await view.task
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@barter@9@touch")
 
+    async def test_trade_close_recovers_the_same_release_after_guest_link_loss(self):
+        visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")
+        for next_save in ("c" * 32, "d" * 32):
+            with self.subTest(next_save=next_save):
+                view = native_trade_screen.GuestPresence()
+                self.addAsyncCleanup(view.close)
+                send = AsyncMock(side_effect=[TimeoutError("lost close"), {}])
+                client = SimpleNamespace(last_game={"save_scope": "c" * 32, "native_shop_view": {
+                    "state": "ready", "stock": True, "sequence": 3, "map": visit[2], "pawn": visit[3],
+                }}, gameplay_action=send)
+                clock = Mock(return_value=100.0)
+                with patch.object(native_trade_screen, "time", SimpleNamespace(monotonic=clock)):
+                    view.poll(client, visit, False)
+                    client.last_game.pop("native_shop_view")
+                    view.poll(client, visit, False)
+                    await view.task
+                    close = send.await_args
+                    self.assertEqual(close.args[2], f"{visit[0]}@{visit[1]}@shop@3@close")
+                    view.poll(client, None, False)
+                    send.assert_awaited_once()
+
+                    clock.return_value += 1
+                    client.last_game["save_scope"] = next_save
+                    view.poll(client, visit, False)
+                    if next_save == "c" * 32:
+                        self.assertIsNotNone(view.task)
+                        await view.task
+                        self.assertEqual(send.await_args_list, [close, close])
+                        view.poll(client, visit, False)
+                        self.assertEqual(send.await_count, 2)
+                    else:
+                        send.assert_awaited_once()
+
     async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
         visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
         host = object()
