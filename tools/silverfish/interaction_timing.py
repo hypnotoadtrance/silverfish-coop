@@ -47,9 +47,17 @@ class _Queued:
     started_ns: int | None = None
 
 
+@dataclass
+class _WireDurations:
+    durations: _Durations = field(default_factory=_Durations)
+    request_bytes: int = 0
+    reply_bytes: int = 0
+
+
 class _Capture:
     def __init__(self):
         self.guest = {}
+        self.guest_wire = {}
         self.queue = {}
         self.settlement = {}
         self.busy = {}
@@ -84,6 +92,22 @@ class _Capture:
         finally:
             self._record(self.guest, category, started, perf_counter_ns(), accepted)
 
+    def guest_wire_request(self, snapshot, request_bytes, reply_bytes, threshold, started, ended, accepted):
+        if snapshot:
+            size = "snapshot"
+        elif accepted is None:
+            size = "incomplete_interaction"
+        elif request_bytes > threshold:
+            size = "large_request_and_reply" if reply_bytes > threshold else "large_request"
+        else:
+            size = "large_reply" if reply_bytes > threshold else "small_interaction"
+        row = self.guest_wire.get(size)
+        if row is None:
+            row = self.guest_wire[size] = _WireDurations()
+        row.durations.add(started, ended, accepted)
+        row.request_bytes += request_bytes
+        row.reply_bytes += reply_bytes
+
     def host_busy(self, category):
         self.busy[category] = self.busy.get(category, 0) + 1
 
@@ -112,6 +136,11 @@ class _Capture:
         }
         if self.busy:
             tables["host_queue_busy"] = self.busy.copy()
+        if self.guest_wire:
+            tables["guest_wire_round_trip"] = {
+                size: {**row.durations.result(), "request_bytes": row.request_bytes, "reply_bytes": row.reply_bytes}
+                for size, row in self.guest_wire.items()
+            }
         return {"bucket_upper_bounds_us": _BOUNDS_US, **tables} if tables else {}
 
 

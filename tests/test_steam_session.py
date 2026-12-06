@@ -555,7 +555,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host_timing["host_queue_wait"]["pickup"]["accepted"], 1)
         self.assertEqual(host_timing["host_settlement"]["pickup"]["accepted"], 1)
         self.assertEqual(guest_timing["guest_round_trip"]["pickup"]["accepted"], 1)
+        self.assertGreaterEqual(guest_timing["guest_wire_round_trip"]["small_interaction"]["accepted"], 1)
         self.assertNotIn("guest_round_trip", host_timing)
+        self.assertNotIn("guest_wire_round_trip", host_timing)
         self.assertNotIn("host_settlement", guest_timing)
         guest_heartbeat = runtime.read_json(reports["guest"])["overall"]["gameplay_heartbeat"]
         self.assertGreaterEqual(guest_heartbeat["replies"], 1)

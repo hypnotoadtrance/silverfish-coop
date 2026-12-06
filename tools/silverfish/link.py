@@ -2424,11 +2424,17 @@ class _ClientProtocol(_LinkProtocol):
             raise LinkError("too many application requests pending")
         stream_id = self._quic.get_next_available_stream_id()
         action = self._actions[stream_id] = _OutgoingAction(self._loop.create_future(), snapshot=snapshot)
+        timing = interaction_timing.active.get() if self.game_access else None
+        started = perf_counter_ns() if timing is not None else None
+        accepted = None
         try:
             self._send_action_stream(stream_id, body, snapshot=snapshot)
             self._stats.snapshot_requests_issued += snapshot
             async with asyncio.timeout(timeout):
-                return await action.response
+                result = await action.response
+            if timing is not None:
+                accepted = result.get("ok") is True
+            return result
         except (TimeoutError, asyncio.CancelledError) as error:
             if snapshot and self.authorized and not self.terminated:
                 # Stop the obsolete reply without promising rollback of a request
@@ -2444,6 +2450,9 @@ class _ClientProtocol(_LinkProtocol):
             self._actions.pop(stream_id, None)
             if not action.response.done():
                 action.response.cancel()
+            if timing is not None:
+                timing.guest_wire_request(snapshot, len(body), len(action.body), _FRAGMENT_SIZE,
+                                          started, perf_counter_ns(), accepted)
 
     def _read_action_response(self, event: events.StreamDataReceived) -> None:
         stream_id = event.stream_id

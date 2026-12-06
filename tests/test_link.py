@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from aioquic.quic.events import ConnectionTerminated, DatagramFrameReceived, StreamDataReceived
 from cryptography.hazmat.primitives import serialization
 
-from tools.silverfish import link, native_resident_inventory_drop, party
+from tools.silverfish import interaction_timing, link, native_resident_inventory_drop, party
 from tools.silverfish.campaign import CampaignStore
 from tools.silverfish.link import (
     LinkError,
@@ -207,6 +207,46 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         returned, endpoint = await self.client_inbox.next()
         self.assertEqual(returned, reply)
         self.assertEqual(endpoint, self.client.address)
+
+    async def test_guest_wire_timing_groups_encoded_requests_and_replies(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        padding = Random(45).randbytes(2100).hex()
+        blocked = asyncio.Event()
+
+        async def respond(_guest, payload):
+            if payload["action"] == "timeout":
+                await blocked.wait()
+            return {"ok": True, "extra": padding if payload.get("large_reply") else ""}
+
+        self.application_handler = respond
+        with interaction_timing.capture() as capture:
+            try:
+                for large_request, large_reply in ((False, False), (True, False), (False, True), (True, True)):
+                    self.assertTrue((await self.client.request({
+                        "action": "interact", "extra": padding if large_request else "", "large_reply": large_reply,
+                    }))["ok"])
+                self.assertTrue((await self.client.request({"action": "snapshot"}))["ok"])
+                with self.assertRaises(link.ActionTimeout):
+                    await self.client.request({"action": "timeout"}, timeout=.05)
+            finally:
+                blocked.set()
+
+        result = capture.result()
+        rows = result["guest_wire_round_trip"]
+        self.assertEqual(set(rows), {"small_interaction", "large_request", "large_reply", "large_request_and_reply",
+                                    "snapshot", "incomplete_interaction"})
+        for name, request_large, reply_large in (("small_interaction", False, False), ("large_request", True, False),
+                                                ("large_reply", False, True), ("large_request_and_reply", True, True)):
+            row = rows[name]
+            self.assertEqual(row["accepted"], 1)
+            self.assertEqual(row["request_bytes"] > 1024, request_large)
+            self.assertEqual(row["reply_bytes"] > 1024, reply_large)
+        self.assertEqual(rows["snapshot"]["accepted"], 1)
+        self.assertEqual(rows["incomplete_interaction"]["incomplete"], 1)
+        self.assertEqual(rows["incomplete_interaction"]["reply_bytes"], 0)
+        self.assertNotIn(padding, repr(result))
+        await self.client.request({"action": "interact"})
+        self.assertEqual(capture.result(), result)
 
     async def test_quic_packet_mix_is_opt_in_and_classifies_both_directions(self):
         self.assertIsNone(link._configuration(is_client=True).quic_logger)
