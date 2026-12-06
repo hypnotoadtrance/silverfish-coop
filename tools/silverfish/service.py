@@ -1633,6 +1633,8 @@ class Host:
                                                  timeout=POSITION_MAX_AGE)
             except TimeoutError:
                 return {"ok": False, "error": "game_snapshot_unavailable"}
+            if resident_travel:
+                self._raise_if_returned_to_title(snapshot)
             self.last_game, self.last_seen = snapshot, time.monotonic()
             expected_host = source_frame.get("pawns", {}).get("local", {})
             observed_host = snapshot.get("pawns", {}).get("local", {})
@@ -1811,13 +1813,17 @@ class Host:
                 if not native_enemy_loot.pending(self) or await native_enemy_loot.observe(self, bridge):
                     return defer_departure(native_enemy_loot.PENDING)
             stage = "destination_listener"
-            observed = await bridge.wait_for(
-                lambda game: game.get("state") == "hosting" and game.get("map") == destination
-                and (not resident_travel or game.get(NATIVE_RESIDENT_HOST_STATUS) is True
-                     and game.get("save_scope") == self.native_profile.id
-                     and game["sequence"] > departure["sequence"]),
-                timeout=22,
-            )
+
+            def destination_ready(game):
+                if resident_travel:
+                    if game["sequence"] <= departure["sequence"]:
+                        return False
+                    self._raise_if_returned_to_title(game)
+                    if game.get(NATIVE_RESIDENT_HOST_STATUS) is not True or game.get("save_scope") != self.native_profile.id:
+                        return False
+                return game.get("state") == "hosting" and game.get("map") == destination
+
+            observed = await bridge.wait_for(destination_ready, timeout=22)
             await asyncio.to_thread(verify_loopback_socket, bridge.process.pid, self.internal_port)
             stage = "arrival"
             if wipe_travel:
@@ -1948,13 +1954,17 @@ class Host:
                 arrival_pawn = observed.get("pawns", {}).get("local", {}).get("name")
 
                 def listener_ready(frame):
+                    sequence = frame.get("sequence")
+                    if type(sequence) is not int or sequence < arrival_sequence:
+                        return False
+                    if self.resident_native_host:
+                        self._raise_if_returned_to_title(frame)
                     try:
                         census = _census(frame)
                     except ValueError:
                         return False
                     pawn = frame.get("pawns", {}).get("local", {}).get("name")
-                    return (census.map == destination and census.sequence >= arrival_sequence
-                            and census.driver != source_driver and not census.connections
+                    return (census.map == destination and census.driver != source_driver and not census.connections
                             and isinstance(pawn, str) and bool(pawn)
                             and (arrival_pawn is None or pawn == arrival_pawn))
 
@@ -4224,15 +4234,18 @@ class Host:
             return None
         return pawn
 
-    def observe_host_frame(self, state: dict | None) -> None:
-        if state is None or state.get("sequence") == self.last_game.get("sequence"):
-            return
+    def _raise_if_returned_to_title(self, state: dict) -> None:
         if (state.get("map") == MENU and (state.get("mode"), state.get("state")) in {
                 ("host", "opening"), ("idle", "ready")}
                 and state.get("server_connection") is False and state.get("remote_clients") == 0):
             self.session_stop_reason = native_session_exit.HOST_RETURNED_TO_TITLE
             self.stopping = True
             raise RuntimeError("The active co-op host returned to the title")
+
+    def observe_host_frame(self, state: dict | None) -> None:
+        if state is None or state.get("sequence") == self.last_game.get("sequence"):
+            return
+        self._raise_if_returned_to_title(state)
         self.last_game = self.world_loot.with_resident_readbacks(state, self.control.generation, self.zone_epoch)
         self.last_seen = time.monotonic()
         if self.resident_native_host and not self.transitioning:

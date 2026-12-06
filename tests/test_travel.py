@@ -7,11 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
-from tools.silverfish import native_enemy_loot, native_loot, native_map_preflight, native_world_loot
+from tools.silverfish import native_enemy_loot, native_loot, native_map_preflight, native_session_exit, native_world_loot
 from tools.silverfish.authored_routes import AUTHORED_ROUTES
 from tools.silverfish.link import HostLink
 from tools.silverfish.native_roster import RosterEnrollment
-from tools.silverfish.runtime import Bridge, NATIVE_RESIDENT_HOST_STATUS
+from tools.silverfish.runtime import Bridge, MENU, NATIVE_RESIDENT_HOST_STATUS
 from tools.silverfish.service import Host
 
 from tools.silverfish.travel import PLAYTEST_MAPS, travel_decision
@@ -574,6 +574,69 @@ class DepartureGateTests(unittest.IsolatedAsyncioTestCase):
         )
         host.flush_native_world.assert_not_awaited()
         bridge.command.assert_awaited_once()
+
+    async def test_resident_travel_recovers_immediately_after_falling_back_to_title(self):
+        host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
+        host.settle_checkpoint_reports = AsyncMock(return_value=True)
+        host.reopen_zone_guests = AsyncMock()
+        title = {"sequence": 5, "map": MENU, "mode": "host", "state": "opening",
+                 "server_connection": False, "remote_clients": 0}
+
+        async def checkpoint(_bridge, *, require_guest_frames):
+            self.assertEqual(require_guest_frames, {guest_frame["character_id"]})
+            host.last_game = source(2)
+            return 10
+
+        async def wait_for(predicate, *, timeout):
+            if bridge.wait_for.await_count == 1:
+                self.assertTrue(predicate(source(3)))
+                return source(3)
+            self.assertFalse(predicate(dict(title, sequence=4)))
+            self.assertFalse(predicate(dict(title, remote_clients=1)))
+            self.assertFalse(predicate(dict(title, map=route.destination)))
+            predicate(title)
+            self.fail("A confirmed stock title sample should trigger recovery at once")
+
+        host.checkpoint_native.side_effect = checkpoint
+        bridge.wait_for.side_effect = wait_for
+        bridge.command.return_value = {"sequence": 4, "ack": {"message": "zone travel requested"}}
+        bridge.snapshot.return_value = title
+
+        with patch("tools.silverfish.service.verify_loopback_socket") as verify_listener:
+            with self.assertRaisesRegex(RuntimeError, "active co-op host returned to the title"):
+                await host.travel_authored(bridge, None, route, exit_crossing=17)
+
+        self.assertEqual(host.session_stop_reason, native_session_exit.HOST_RETURNED_TO_TITLE)
+        self.assertTrue(host.stopping)
+        self.assertFalse(host.transitioning)
+        host.checkpoint_native.assert_awaited_once()
+        host.reopen_zone_guests.assert_not_awaited()
+        verify_listener.assert_not_called()
+        bridge.command.assert_awaited_once_with(*arguments)
+        failure, = [entry.kwargs for entry in host.control.event.call_args_list if entry.args == ("zone_travel_failed",)]
+        self.assertEqual((failure["stage"], failure["observed_map"]), ("destination_listener", MENU))
+
+    async def test_destination_roster_wait_stops_when_the_host_returns_to_title(self):
+        host, bridge, route, _, guest_frame, _ = self.resident_crossing()
+        host.enrollment = RosterEnrollment()
+        host.reopen_zone_guests = AsyncMock()
+        host.last_game = {**self.frame(route.destination, 5, 0), NATIVE_RESIDENT_HOST_STATUS: True}
+        title = {"sequence": 6, "map": MENU, "mode": "idle", "state": "ready",
+                 "server_connection": False, "remote_clients": 0}
+
+        async def wait_for(predicate, *, timeout):
+            self.assertFalse(predicate(dict(title, sequence=4)))
+            predicate(title)
+            self.fail("A confirmed stock title sample should end the roster wait")
+
+        bridge.wait_for.side_effect = wait_for
+        with self.assertRaisesRegex(RuntimeError, "active co-op host returned to the title"):
+            await host.reopen_travel_roster(bridge, None, host.roles(), {}, host.last_game, "d1",
+                                            committed={guest_frame["character_id"]: guest_frame})
+
+        self.assertEqual(host.session_stop_reason, native_session_exit.HOST_RETURNED_TO_TITLE)
+        self.assertTrue(host.stopping)
+        host.reopen_zone_guests.assert_not_awaited()
 
     async def test_refused_resident_crossing_releases_that_crossing_without_retiring_the_roster(self):
         host, bridge, route, source, guest_frame, arguments = self.resident_crossing()
