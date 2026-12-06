@@ -403,6 +403,18 @@ U::UObject* guest::find_live(const session::HostRoster& roster, U::UObject* stoc
     return entry && binding_live(*entry, roster) ? entry->detached.Get() : nullptr;
 }
 
+U::UObject* guest::find_retained(const session::HostRoster& roster, U::UObject* stock, std::string_view scope,
+    std::string_view character)
+{
+    auto* instance = exact_host(roster, stock, scope);
+    if (!instance || !exact_campaign(instance, stock, scope) || character_id(character).empty()) return nullptr;
+    auto* entry = by_character(character);
+    if (!entry || !entry->retained || entry->world.Get() != roster.world || entry->map != roster.map ||
+        (entry->bound && !binding_live(*entry, roster))) return nullptr;
+    auto* detached = entry->detached.Get();
+    return unique_save(roster, detached, U::Cast<U::AActor>(entry->pawn.Get())) ? detached : nullptr;
+}
+
 bool guest::travel_checkpoint_matches(const session::HostRoster& roster, U::UObject* stock,
     std::string_view scope, std::span<const TravelSave> guests, bool allow_rebound,
     std::span<const std::string_view> absent)

@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from test_party_members import connection, snapshot
 from tools.silverfish import native_rewards, party
@@ -101,6 +101,41 @@ class NativeRewardDurabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(rewards.frame(self.host, self.grace))
         rewards.earned[self.active] = 4
         self.assertEqual(rewards.frame(self.host, self.active)["earned"], 4)
+
+    async def test_lost_xp_receipt_can_settle_against_the_retained_save_after_departure(self):
+        host, owner = self.host, self.active
+        rewards = host.resident_quest_rewards = native_rewards.ResidentRewards()
+        host.transitioning = False
+        pawn = next(pawn for pawn, character in self.pawns.items() if character == owner)
+        host.native_recipients = Mock(return_value={owner: {"connected": True, "pawn": pawn}})
+        host.pending_guest_saves[owner] = (pawn, {})
+        calls = []
+
+        async def grant(action, area, target, character, operation, amount, *, timeout):
+            self.assertEqual((action, area, character, amount), (native_rewards.RESIDENT, CROSSROADS, owner, "1"))
+            calls.append((target, operation))
+            if len(calls) == 1:
+                self.live_xp[owner] += 1
+                raise TimeoutError("lost grant confirmation")
+            self.assertEqual((target, operation), ("-", calls[0][1]))
+            return 10, 11, 1
+
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=grant))
+        with patch("tools.silverfish.native_inventory.retain_guest_save", new_callable=AsyncMock, return_value=True):
+            await rewards.settle(host, bridge)
+            with self.assertRaisesRegex(party.RuleError, "native_quest_xp_settlement_pending"):
+                await host.checkpoint_native(bridge)
+            host.native_recipients.return_value = {}
+            rewards.retry_after.clear()
+            await rewards.settle(host, bridge)
+            await rewards.settle(host, bridge)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.live_xp[owner], 11)
+        self.assertFalse(rewards.active)
+        self.assertNotIn(native_rewards.PENDING, host.party["players"][owner])
+        self.assertEqual(host.party["players"][self.grace][native_rewards.PENDING], 1)
+        self.assertIn(owner, host.pending_guest_saves)
 
     async def test_grace_keeps_queued_xp_until_the_same_guest_reconnects(self):
         self.members.disconnect(self.disconnected)

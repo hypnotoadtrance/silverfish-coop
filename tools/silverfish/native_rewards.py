@@ -6,6 +6,7 @@ import time
 import uuid
 
 from . import party
+from .local_bridge import LocalCommandNotSubmitted
 
 
 PENDING = "native_quest_xp_pending"
@@ -16,6 +17,11 @@ PROJECT_REPLY = PROJECT + "-reply"
 FRAME = "native_earned_quest_xp"
 HOST_EARNED = "native_guest_earned_quest_xp"
 MAX_XP = 2**31 - 1
+UNCONFIRMED = "native_quest_xp_settlement_pending"
+
+
+class GrantRefused(RuntimeError):
+    """The game reported no change for this request."""
 
 
 def queue(player: dict, amount: int) -> None:
@@ -50,7 +56,13 @@ def parse_resident_reply(raw, fields):
     if len(row) != 13 or tuple(row[:7]) != (RESIDENT_REPLY, "1", fields[0], *fields[2:6]):
         raise RuntimeError("The native quest XP receipt did not match the guest and operation")
     if row[7] != "accepted":
-        raise RuntimeError(row[8])
+        reason = row[8]
+        if row[7] == "error" and reason in (
+                "stock_quest_xp_scope_unavailable", "stock_quest_xp_receipt_capacity", "guest_quest_xp_save_not_detached",
+                "guest_quest_xp_delta_out_of_range", "guest_quest_xp_flags_unavailable",
+                "guest_quest_xp_balance_out_of_range", "guest_quest_xp_write_rolled_back"):
+            raise GrantRefused(reason)
+        raise RuntimeError(reason)
     before, after, earned_before, earned_after = map(int, row[9:13])
     if (not 0 <= before < after <= MAX_XP or not 0 <= earned_before < earned_after <= MAX_XP
             or after - before != int(fields[6]) or earned_after - earned_before != after - before):
@@ -97,20 +109,27 @@ class ResidentRewards:
         from .native_inventory import retain_guest_save
 
         now = time.monotonic()
-        for character, recipient in host.native_recipients().items():
+        recipients = host.native_recipients()
+        for character in dict.fromkeys((*recipients, *self.active)):
+            recipient = recipients.get(character)
             player = host.party["players"].get(character)
             amount = player.get(PENDING, 0) if player else 0
-            if not recipient["connected"] or amount <= 0 or now < self.retry_after.get(character, 0):
+            if amount <= 0 or now < self.retry_after.get(character, 0):
                 continue
-            if character not in self.active:
-                self.active[character] = uuid.uuid4().hex, amount
-            operation, granted = self.active[character]
-            pawn = recipient["pawn"]
+            recovery = self.active.get(character)
+            connected = recipient is not None and recipient["connected"]
+            if not connected and (recovery is None or character not in host.pending_guest_saves):
+                continue
+            pawn = recipient["pawn"] if connected else "-"
             try:
-                if not await retain_guest_save(host, bridge, character, pawn):
+                if connected and not await retain_guest_save(host, bridge, character, pawn):
                     raise RuntimeError("native_quest_xp_save_retention_unavailable")
+                operation, granted = recovery if recovery else (uuid.uuid4().hex, amount)
+                self.active[character] = operation, granted
                 before, after, earned = await bridge.command(RESIDENT, area, pawn, character, operation, str(granted), timeout=3)
             except (OSError, RuntimeError, ValueError) as error:
+                if recovery is None and isinstance(error, (GrantRefused, LocalCommandNotSubmitted)):
+                    self.active.pop(character, None)
                 self.retry_after[character] = time.monotonic() + 2
                 host.control.event("native_resident_quest_xp_deferred", character_id=character, reason=str(error))
                 continue

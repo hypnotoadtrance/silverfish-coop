@@ -105,6 +105,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -8929,7 +8930,9 @@ namespace
                     host->connection && !host->connection->pawns.empty())
                 {
                     auto* canonical = host->connection->pawns.front().save;
-                    auto* save = saves::find_live(*host->roster, canonical, host->scope, character, pawn);
+                    // A retry can outlive the pawn. Use only the detached save retained before the request.
+                    auto* save = pawn == "-" ? saves::find_retained(*host->roster, canonical, host->scope, character)
+                        : saves::find_live(*host->roster, canonical, host->scope, character, pawn);
                     if (save)
                     {
                         auto cached = std::ranges::find_if(resident_quest_xp_receipts, [&](const auto& receipt) {
@@ -8942,12 +8945,28 @@ namespace
                         }
                         else
                         {
-                            if (resident_quest_xp_receipts.size() >= 64) resident_quest_xp_receipts.pop_front();
-                            auto& entry = resident_quest_xp_receipts.emplace_back(
-                                ResidentQuestXpReceipt{save, std::string{operation}, *amount, {}});
-                            result = contract::grant_detached_quest_xp(save, canonical, *amount);
-                            if (result.applied || result.message.starts_with("mutation_unverified_")) entry.result = result;
-                            else resident_quest_xp_receipts.pop_back();
+                            auto& receipts = resident_quest_xp_receipts;
+                            if (receipts.size() >= 64)
+                            {
+                                // The latest receipt for each live save may still be awaiting acknowledgement.
+                                for (auto old = receipts.begin(); old != receipts.end(); ++old)
+                                {
+                                    auto* previous_save = old->save.Get();
+                                    if (previous_save && std::none_of(std::next(old), receipts.end(), [=](const auto& newer) {
+                                            return newer.save.Get() == previous_save;
+                                        })) continue;
+                                    receipts.erase(old);
+                                    break;
+                                }
+                            }
+                            if (receipts.size() < 64)
+                            {
+                                auto& entry = receipts.emplace_back(ResidentQuestXpReceipt{save, std::string{operation}, *amount, {}});
+                                result = contract::grant_detached_quest_xp(save, canonical, *amount);
+                                if (result.applied || result.message.starts_with("mutation_unverified_")) entry.result = result;
+                                else receipts.pop_back();
+                            }
+                            else result.message = "stock_quest_xp_receipt_capacity";
                         }
                     }
                 }

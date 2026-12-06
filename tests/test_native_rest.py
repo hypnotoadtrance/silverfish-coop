@@ -96,7 +96,7 @@ class NativeRestTests(IsolatedAsyncioTestCase):
         host.project_guest_sprints = AsyncMock()
         host.remember_resident_guest_states = Mock()
         host.guest_inventory_snapshots = SimpleNamespace(transfers={})
-        host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock())
+        host.resident_quest_rewards = SimpleNamespace(settle=AsyncMock(), active={})
         host.resident_party = SimpleNamespace(visit=None)
         host.resident_wipe = SimpleNamespace(draft=None)
         host.resident_sealed_packages = SimpleNamespace(pending=None, poll_host=AsyncMock())

@@ -72,6 +72,26 @@ class ResidentRewardTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "exact increase"):
             native_rewards.parse_resident_reply("\t".join(row) + "\n", fields)
 
+    async def test_rejected_xp_keeps_the_award_queued_without_fencing_the_checkpoint(self):
+        player = {native_rewards.PENDING: 1}
+        host = SimpleNamespace(transitioning=False, native_checkpoint_unsafe=False, stopping=False,
+                               last_game={"state": "hosting", "map": OBSERVATORY},
+                               party={"players": {"guest": player}},
+                               native_recipients=lambda: {"guest": {"connected": True, "pawn": PAWN}},
+                               control=SimpleNamespace(event=Mock()))
+        rewards = native_rewards.ResidentRewards()
+
+        async def refuse(*args, **kwargs):
+            fields = ("a" * 32, *args)
+            reply = (native_rewards.RESIDENT_REPLY, "1", fields[0], *fields[2:6],
+                     "error", "stock_quest_xp_scope_unavailable", "0", "0", "0", "0")
+            return native_rewards.parse_resident_reply("\t".join(reply) + "\n", fields)
+
+        with patch("tools.silverfish.native_inventory.retain_guest_save", new_callable=AsyncMock, return_value=True):
+            await rewards.settle(host, SimpleNamespace(command=refuse))
+        self.assertFalse(rewards.active)
+        self.assertEqual(player[native_rewards.PENDING], 1)
+
     def test_guest_xp_projection_preserves_local_balance_and_rejects_extra_credit(self):
         fields = ("a" * 32, native_rewards.PROJECT, "b" * 32, VISIT, OBSERVATORY, "c" * 32, PAWN, "8")
         row = [native_rewards.PROJECT_REPLY, "1", fields[0], *fields[2:], "accepted", "", "3", "5", "6", "8"]

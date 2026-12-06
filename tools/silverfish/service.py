@@ -994,6 +994,9 @@ class Host:
                                 require_guest_frames: frozenset[str] = frozenset(),
                                 dig_token: str | None = None, typed_inventory: bool = False,
                                 retain_guest_saves: frozenset[str] = frozenset()) -> int:
+        # A detached save can already contain XP while its party award is still queued.
+        if (rewards := getattr(self, "resident_quest_rewards", None)) and rewards.active:
+            raise party.RuleError(native_rewards.UNCONFIRMED)
         # The live claim may already have copied the items while its ledger receipt is pending.
         if self.resident_bags.pending:
             raise party.RuleError(native_resident_bags.PENDING)
@@ -6162,11 +6165,13 @@ class Host:
             if not self.stopping:
                 # Leave stock checkpoint inputs in their queues while admitted guest
                 # requests still need the current save and map.
-                if (not self.native_checkpoint_unsafe and self.native_requests.empty()
+                xp_pending = bool(self.resident_quest_rewards.active)
+                if (not self.native_checkpoint_unsafe and not xp_pending and self.native_requests.empty()
                         and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge, transport)
-                if (not self.stopping and (self.native_requests.empty() or self.native_checkpoint_unsafe)
+                if (not self.stopping and not xp_pending
+                        and (self.native_requests.empty() or self.native_checkpoint_unsafe)
                         and not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
                     # A transport that already owns the checkpoint guard has to be
@@ -6175,7 +6180,7 @@ class Host:
                     if not self.stopping and not self.native_checkpoint_unsafe and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_requests(bridge, transport)
-                if (not self.stopping and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
+                if (not self.stopping and not xp_pending and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
                         and not buried_pending and not self.resident_package_handoff.pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)

@@ -153,7 +153,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                     mindcore_carry=Mock(spec_set=native_mindcore_carry.Authority),
                     sync_native_health_limits=Mock(), project_guest_sprints=AsyncMock(), remember_resident_guest_states=Mock(),
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
-                    resident_quest_rewards=SimpleNamespace(settle=AsyncMock()), resident_wipe=worker,
+                    resident_quest_rewards=SimpleNamespace(settle=AsyncMock(), active={}), resident_wipe=worker,
                     resident_sealed_packages=SimpleNamespace(pending=None, poll_host=AsyncMock()),
                     resident_package_handoff=SimpleNamespace(pending=None, poll=AsyncMock()),
                     resident_placed_pickups=SimpleNamespace(pending=None), service_resident_placed_pickups=AsyncMock(),
