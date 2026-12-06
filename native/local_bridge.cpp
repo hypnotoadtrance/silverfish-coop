@@ -7416,8 +7416,27 @@ namespace
         silverfish::native_stock_door::Seat host;
     };
 
+    using ResidentDamageGuests = std::array<death::ResidentGuest, observation::host_roster_limit>;
+
+    std::span<const death::ResidentGuest> resident_damage_guests(ResidentDamageGuests& peers,
+        std::span<const silverfish::native_host_guest_save::LiveGuest> live)
+    {
+        std::ranges::transform(live, peers.begin(), [](const auto& member) {
+            return death::ResidentGuest{member.connection, member.controller, member.pawn, member.save, member.character};
+        });
+        return std::span{peers}.first(live.size());
+    }
+
+    death::ResidentHost resident_damage_host(const silverfish::native_host_resume::OrdinaryObservation& host)
+    {
+        const auto& connection = *host.connection;
+        const auto& local = connection.pawns.front();
+        return {connection.world, connection.driver, connection.controller, local.actor, local.save,
+                host.scope, resident_party_enabled(), resident_friendly_fire_scope == host.scope};
+    }
+
     std::optional<ResidentGuestSave> resident_guest_save(RC::Unreal::UWorld* world,
-        std::string_view character, std::string_view pawn)
+        std::string_view character, std::string_view pawn, bool player_contact = false)
     {
         namespace session = silverfish::session_observation;
         namespace host = silverfish::native_host_resume;
@@ -7431,6 +7450,16 @@ namespace
         auto* save = guests::find_live(roster, stock, observed->scope, character, pawn);
         const auto member = std::ranges::find(roster.guests, pawn, &session::RosterMember::pawn_name);
         if (!save || member == roster.guests.end()) return {};
+        // A hit can arrive after a guest's save is bound and before the next
+        // periodic damage roster update. Use the same admitted roster here.
+        if (player_contact && resident_friendly_fire_scope == observed->scope)
+        {
+            const auto live = guests::live_guests(roster, stock, observed->scope);
+            ResidentDamageGuests peers;
+            if (live.size() > peers.size() ||
+                !death::observe_resident_host(resident_damage_host(*observed), resident_damage_guests(peers, live)))
+                return {};
+        }
         return ResidentGuestSave{member->pawn, save, resident_door_seat(connection, stock)};
     }
 
@@ -7913,7 +7942,8 @@ namespace
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
-            if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
+            const bool player_contact = contact && !recovering && body.find("|player:") != body.npos;
+            if (const auto guest = resident_guest_save(world, fields[3], fields[2], player_contact))
                 outcome = settle_resident_shot(*guest, action, fields[4], *sequence, operation, body, recovering);
         }
         std::string output;
@@ -8022,7 +8052,8 @@ namespace
             native_scope_id(fields[4]) && sequence && *sequence > 0 && *sequence < (1ll << 53) &&
             operation.starts_with("op:") && native_scope_id(operation.substr(3)))
         {
-            if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
+            const bool player_contact = !recovering && body.find("|player:") != body.npos;
+            if (const auto guest = resident_guest_save(world, fields[3], fields[2], player_contact))
                 outcome = settle_resident_melee(*guest, fields[4], *sequence, operation, body, recovering);
         }
         std::string output;
@@ -9340,8 +9371,7 @@ namespace
         }
         const auto& local = connection.pawns.front();
         const auto live = guests::live_guests(*host.roster, local.save, host.scope);
-        std::array<death::ResidentGuest, observation::host_roster_limit> peers;
-        const bool party_enabled = resident_party_enabled();
+        ResidentDamageGuests peers;
         if (live.size() > peers.size())
         {
             health::retire_resident_host_vitals();
@@ -9349,12 +9379,8 @@ namespace
             return {};
         }
         project_resident_guest_sprints(host, live);
-        std::ranges::transform(live, peers.begin(), [](const auto& member) {
-            return death::ResidentGuest{member.connection, member.controller, member.pawn, member.save, member.character};
-        });
-        const death::ResidentHost resident{connection.world, connection.driver, connection.controller, local.actor, local.save,
-            host.scope, party_enabled, resident_friendly_fire_scope == host.scope};
-        const auto members = std::span{peers}.first(live.size());
+        const auto resident = resident_damage_host(host);
+        const auto members = resident_damage_guests(peers, live);
         const auto visit = death::observe_resident_host(resident, members);
         if (!visit)
         {
@@ -9366,7 +9392,7 @@ namespace
         silverfish::native_player_callouts::observe_host(connection, live, host.scope);
         silverfish::native_player_callouts::append_status(frame);
         silverfish::native_guest_hurt::append_host(frame, connection.world);
-        if (!party_enabled) return {};
+        if (!resident.intercept_fatal) return {};
         std::array<RC::Unreal::AActor*, observation::host_roster_limit + 1> pawns;
         pawns[0] = local.actor;
         std::ranges::transform(live, pawns.begin() + 1, &guests::LiveGuest::pawn);
