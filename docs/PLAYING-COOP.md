@@ -39,7 +39,8 @@ Host container pickups take effect immediately. The live campaign writes a check
 The host uses the stock sleep screen at a compatible bed to advance time for the party and save the campaign. The last bed becomes the party’s rest destination. Beds that use stock sleep behavior can live in the persistent level or a streamed sublevel. Install matching content on every PC. If the saved bed’s sublevel is unavailable when the party returns, the game uses the map’s stock spawn. The host gives guests a short window to finish actions already in progress before committing rest.
 
 Inventory drops fall from the game's stock release point. After an eligible drop settles, either player can grab and
-move it. Release the item before someone tries to pick it up. The pickup preserves the original item and its loaded ammo.
+move it. Release the item before someone tries to pick it up. The Nearby card for a shared drop shows the original
+magazine or stack count. Pickup preserves the original item and its loaded ammo.
 
 A downed teammate is marked with an exclamation point. Get close, look at them, and hold **Interact** for five seconds to revive them. Release Interact, look away, or move out of range to cancel the hold.
 
