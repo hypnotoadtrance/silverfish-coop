@@ -381,6 +381,31 @@ class SteamTransport:
                                            version, compatible, host_id, marker[2]))
         return tuple(results)
 
+    async def _restore_running_membership(self, route: SteamRoute, generation: int) -> None:
+        lobby = route.lobby
+        marker = f"{_METADATA_VERSION}:{route.peer_id}:{route.fingerprint}"
+        expected_build = f"{self.version}:{self._build}"
+        deadline = time.monotonic() + _LOBBY_TIMEOUT
+        while generation == self._generation and self.lobby == lobby:
+            owner = self.api.lobby_owner(lobby)
+            received_marker = self.api.lobby_data(lobby, _METADATA_KEY)
+            build = self.api.lobby_data(lobby, _BUILD_KEY)
+            if (owner and owner != route.peer_id) or (received_marker and received_marker != marker):
+                raise SteamLobbyChanged("This Steam lobby no longer identifies the campaign you left.")
+            if build and build != expected_build:
+                raise SteamBuildMismatch(self._lobby_build(lobby)[0])
+            if owner == route.peer_id and received_marker == marker and build == expected_build:
+                members = set(self.api.lobby_members(lobby))
+                if (len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
+                        and {owner, self.api.local_id} <= members and self.api.lobby_owner(lobby) == owner):
+                    self._owner, self._members = owner, members
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SteamLobbyUnavailable("Steam has not restored the lobby details yet.")
+            await asyncio.sleep(min(_ROSTER_INTERVAL, remaining))
+        raise SteamLobbyChanged("The Steam lobby closed while restoring the game connection.")
+
     async def join(self, lobby: int, *, public_listing: PublicLobby | None = None,
                    recovering: SteamRoute | None = None) -> SteamRoute:
         """Join a Steam lobby and bind the local endpoint for catalogue and gameplay."""
@@ -390,7 +415,14 @@ class SteamTransport:
         lobby = await self._lobby_call(lobby)
         self.lobby = lobby
         generation = self._generation
+        retained = (recovering is not None and recovering is self._running_guest_route
+                    and self._guest_lobby_left == lobby and self._guest is not None and public_listing is None)
         try:
+            if retained:
+                # The relay stays paused until both campaign identity and membership are visible.
+                await self._restore_running_membership(recovering, generation)
+                self._guest_lobby_left = None
+                return recovering
             owner = self.api.lobby_owner(lobby)
             marker = self.api.lobby_data(lobby, _METADATA_KEY)
             version, member, fingerprint = marker.split(":", 2) if marker.count(":") == 2 else ("", "", "")
@@ -416,21 +448,22 @@ class SteamTransport:
             self._refresh_roster()
             if not self._allowed(owner):
                 raise SteamTransportError("The Steam lobby host is unavailable.")
-            transport = None
-            if (recovering is not None and recovering is self._running_guest_route
-                    and self._guest_lobby_left == lobby):
-                transport = self._guest
-            if transport is None:
-                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
-                )
-                ignore_peer_resets(transport)
-                if generation != self._generation:
-                    transport.close()
-                    raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
+            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
+            )
+            ignore_peer_resets(transport)
+            if generation != self._generation:
+                transport.close()
+                raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
             self._guest = transport
             self._guest_lobby_left = None
             return SteamRoute(lobby, owner, _LOOPBACK, transport.get_extra_info("sockname")[1], fingerprint)
+        except (SteamLobbyUnavailable, asyncio.CancelledError):
+            if generation == self._generation:
+                self._release_lobby(retain_guest=retained)
+                if retained:
+                    self._guest_lobby_left = lobby
+            raise
         except BaseException:
             if generation == self._generation:
                 self.leave()
@@ -818,6 +851,10 @@ class SteamTransport:
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
+                if (peer == self.api.local_id and change & _ROSTER_DENIED
+                        and self._owner is None and self._guest_lobby_left == lobby):
+                    self.leave()
+                    return
                 if change & _ROSTER_ENTERED:
                     if peer == self.api.local_id:
                         self._local_lobby_exit = None
