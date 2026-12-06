@@ -1174,6 +1174,16 @@ std::string journal::guest_rows(U::UWorld* world)
 #include "stock_quest_dialogue.inc"
 #include "stock_quest_photo_hooks.inc"
 
+std::optional<bool> journal::track_stock_callback_flags(U::UObject* save, const std::function<bool()>& callback)
+{
+    if (!U::IsInGameThreadRaw()) return {};
+    const U::FWeakObjectPtr original{save};
+    DialogueFlagMap flags;
+    const auto before = flags.bind(save) ? flags.copy() : PropertyValue{nullptr, {nullptr}};
+    if (!callback()) return {};
+    return before && original.Get() == save && flags.bind(save) && observe_trigger_rewards(flags, before, {}, true);
+}
+
 void journal::clear(U::UWorld* world)
 {
     if (U::IsInGameThreadRaw() && (!world || last.world.Get() == world))

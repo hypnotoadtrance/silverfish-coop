@@ -157,14 +157,20 @@
                     }
                     continue;
                 }
-                if (!row.points) return failed;
                 const auto previous = read(name);
-                if (update == FlagUpdate::observe && previous.value_or(0) < *row.points) continue;
-                auto next = static_cast<std::int64_t>(*row.points);
-                if (update == FlagUpdate::add) next += previous.value_or(0);
-                const bool changes = update == FlagUpdate::replace || update == FlagUpdate::add ||
-                    (update == FlagUpdate::settle && previous.value_or(0) < next);
-                if (changes && (!std::in_range<int>(next) || !write(name, static_cast<int>(next)))) return failed;
+                if (update == FlagUpdate::observe)
+                {
+                    if (row.points ? previous.value_or(0) < *row.points : previous.has_value()) continue;
+                }
+                else
+                {
+                    if (!row.points) return failed;
+                    auto next = static_cast<std::int64_t>(*row.points);
+                    if (update == FlagUpdate::add) next += previous.value_or(0);
+                    const bool changes = update == FlagUpdate::replace || update == FlagUpdate::add ||
+                        (update == FlagUpdate::settle && previous.value_or(0) < next);
+                    if (changes && (!std::in_range<int>(next) || !write(name, static_cast<int>(next)))) return failed;
+                }
                 if (!stock_advantage_name(name.ToString()).empty()) continue;
                 const auto label = RC::to_wstring(std::string{dialogue_marker} + row.name);
                 const U::FName marker{label.c_str(), U::FNAME_Add};

@@ -1672,6 +1672,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         return read_result() && proof.cash_after == proof.cash_before + proof.cash &&
             proof.xp_after == proof.xp_before + proof.xp;
     };
+    bool callback_flags_tracked = true;
     try
     {
         if (start)
@@ -1735,25 +1736,29 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 if (!still_bound() || !configure(room->board) || !still_bound() || !verify_payout())
                     return unverified("mutation_unverified_board_turnin_callback_scope");
                 const auto paid_cash = proof.cash_after, paid_xp = proof.xp_after;
-                for (const auto& callback : callbacks)
-                {
-                    if (!still_bound()) return unverified("mutation_unverified_board_turnin_callback_scope");
-                    const auto current = turn_in_callbacks(room->board.actor, room->world, true);
-                    if (!current || !std::ranges::any_of(*current, [&](const TurnInCallback& binding) {
-                            return same_callback(callback, binding);
-                        }))
-                        return unverified("mutation_unverified_board_turnin_callback_scope");
-                    auto parameter = *key;
-                    callback.receiver.Get()->ProcessEvent(static_cast<U::UFunction*>(callback.function.Get()), &parameter);
-                }
-                if (!still_bound() || !read_result()) return unverified();
-                // The verified stock payout and the synchronous authored bonus share one receipt.
-                const auto extra_cash = static_cast<std::int64_t>(proof.cash_after) - paid_cash;
-                const auto extra_xp = static_cast<std::int64_t>(proof.xp_after) - paid_xp;
-                if (extra_cash < 0 || extra_xp < 0 || !std::in_range<int>(proof.cash + extra_cash) ||
-                    !std::in_range<int>(proof.xp + extra_xp)) return unverified();
-                proof.callback_cash = static_cast<int>(extra_cash);
-                proof.callback_xp = static_cast<int>(extra_xp);
+                const auto tracked = journal::track_stock_callback_flags(room->save, [&] {
+                    for (const auto& callback : callbacks)
+                    {
+                        if (!still_bound()) return false;
+                        const auto current = turn_in_callbacks(room->board.actor, room->world, true);
+                        if (!current || !std::ranges::any_of(*current, [&](const TurnInCallback& binding) {
+                                return same_callback(callback, binding);
+                            })) return false;
+                        auto parameter = *key;
+                        callback.receiver.Get()->ProcessEvent(static_cast<U::UFunction*>(callback.function.Get()), &parameter);
+                    }
+                    if (!still_bound() || !read_result()) return false;
+                    // The verified stock payout and the synchronous authored bonus share one receipt.
+                    const auto extra_cash = static_cast<std::int64_t>(proof.cash_after) - paid_cash;
+                    const auto extra_xp = static_cast<std::int64_t>(proof.xp_after) - paid_xp;
+                    if (extra_cash < 0 || extra_xp < 0 || !std::in_range<int>(proof.cash + extra_cash) ||
+                        !std::in_range<int>(proof.xp + extra_xp)) return false;
+                    proof.callback_cash = static_cast<int>(extra_cash);
+                    proof.callback_xp = static_cast<int>(extra_xp);
+                    return true;
+                });
+                if (!tracked) return unverified("mutation_unverified_board_turnin_callback_scope");
+                callback_flags_tracked = *tracked;
             }
         }
         if (callbacks.empty() && (!still_bound() || !verify_payout())) return unverified();
@@ -1765,7 +1770,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         return unverified();
     }
     proof.state = "applied";
-    return result(proof, "Verified stock board contract action");
+    return result(proof, callback_flags_tracked ? "Verified stock board contract action" :
+        "Verified stock board contract action with callback flag tracking unavailable");
 }
 
 board_contract::DetachedQuestXpResult board_contract::grant_detached_quest_xp(U::UObject* detached_save,

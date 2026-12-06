@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -76,6 +77,9 @@ namespace silverfish::native_stock_quest_journal
     };
 
     bool valid_dialogue_flag(std::string_view name);
+    // Null means the callback could not be verified. False means its outcome
+    // was verified but the journal could not register the changed flags.
+    std::optional<bool> track_stock_callback_flags(RC::Unreal::UObject* save, const std::function<bool()>& callback);
 
     // Capture the offer while the authored rows are still bound to the current board.
     void describe_offers(RC::Unreal::FStructProperty* offer_type, std::span<QuestTemplate> offers);

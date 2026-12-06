@@ -206,7 +206,7 @@
     }
 
     bool observe_trigger_rewards(const DialogueFlagMap& flags, const PropertyValue& before,
-        std::span<const U::FName> configured)
+        std::span<const U::FName> configured, bool include_removed = false)
     {
         if (!before || !usable(flags.live, flag_limit)) return false;
         auto* prior = static_cast<U::FScriptMap*>(before.get());
@@ -225,6 +225,19 @@
             // Reputation already has its own projection. Authored flags and faction advantages
             // use the campaign flag projection, with the names written by the stock function.
             if (journal::valid_dialogue_flag(name)) observed.push_back({std::move(name), points});
+        }
+        if (include_removed)
+        {
+            for (int index = 0; index < prior->GetMaxIndex(); ++index)
+            {
+                if (!prior->IsValidIndex(index)) continue;
+                const auto* entry = prior->GetData(index, flags.flags.layout);
+                if (!entry) return false;
+                const auto key = flags.flags.key->GetPropertyValue(entry);
+                if (flags.flags.find_value(flags.live, key)) continue;
+                auto name = RC::to_utf8_string(key.ToString());
+                if (journal::valid_dialogue_flag(name)) observed.push_back({std::move(name), std::nullopt});
+            }
         }
         if (observed.empty()) return true;
         const auto replacement = flags.stage(observed, FlagUpdate::observe);
