@@ -635,6 +635,66 @@ namespace
         return live_object(package) && loaded_streaming_level(world, package->GetFName()) == level;
     }
 
+    std::vector<Unreal::FWeakObjectPtr> inactive_streamed_level_controllers;
+
+    Unreal::UWorld* controller_gameplay_world(Unreal::UObject* actor)
+    {
+        // UE4SS's actor GetWorld follows the UObject outers to the sublevel asset world.
+        // Use the same world context resolution as the stock Blueprint instead.
+        auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
+        silverfish::weather_reflection::Call call{
+            statics, STR("/Script/Engine.GameplayStatics:GetPlayerController"), 3, 0x18, true};
+        if (!call.object(STR("WorldContextObject"), 0, STR("/Script/CoreUObject.Object")) ||
+            !call.param<Unreal::FIntProperty>(STR("PlayerIndex"), 8, sizeof(std::int32_t)) ||
+            !call.object(STR("ReturnValue"), 0x10, STR("/Script/Engine.PlayerController"), true)) return nullptr;
+        call.copy_at(0, actor);
+        call.invoke(statics);
+        auto* controller = call.output(0x10);
+        return live_object(controller) ? actor_world(controller) : nullptr;
+    }
+
+    bool guard_streamed_level_controller(Iteration& iteration, Unreal::UObject* actor, Unreal::UFunction* function)
+    {
+        static const Unreal::FName controller_name{STR("LevelControler_BP_C")};
+        auto* type = actor->GetClassPrivate();
+        if (!type || type->GetFName() != controller_name || function->GetOuterPrivate() != type) return false;
+
+        static const Unreal::FName begin{STR("ReceiveBeginPlay")};
+        static const Unreal::FName tick{STR("ReceiveTick")};
+        static const Unreal::FName end{STR("ReceiveEndPlay")};
+        const auto event = function->GetFName();
+        if (event != begin && event != tick && event != end) return false;
+
+        auto& inactive = inactive_streamed_level_controllers;
+        const auto is_controller = [actor](const auto& controller) { return controller.GetEvenIfUnreachable() == actor; };
+        if (event != begin)
+        {
+            const auto found = std::ranges::find_if(inactive, is_controller);
+            if (found == inactive.end()) return false;
+            iteration.PreventOriginalFunctionCall();
+            if (event == end && iteration.OriginalFunctionCallPrevented()) inactive.erase(found);
+            return iteration.OriginalFunctionCallPrevented();
+        }
+
+        if (!silverfish::native_host_resume::ordinary_active() && !silverfish::native_guest_join::ordinary_active())
+            return false;
+        if (!live_object(actor) || !actor->HasAnyFlags(Unreal::RF_WasLoaded) ||
+            type != find<Unreal::UClass>(STR("/Game/Classes/Actors/LevelControler_BP.LevelControler_BP_C"))) return false;
+        auto* world = controller_gameplay_world(actor);
+        auto* persistent = live_object(world) ? read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world) : nullptr;
+        if (!live_object(persistent) || static_cast<Unreal::AActor*>(actor)->GetLevel() == persistent ||
+            !active_exit_level(actor, world, false)) return false;
+
+        // This stock controller bootstraps the whole map. A streamed copy would overwrite the
+        // current map label and run its loading screen, player initialization, and explosives save.
+        std::erase_if(inactive, [](const auto& controller) { return !controller.Get(); });
+        if (std::ranges::find_if(inactive, is_controller) == inactive.end()) inactive.emplace_back(actor);
+        iteration.PreventOriginalFunctionCall();
+        if (iteration.OriginalFunctionCallPrevented()) return true;
+        std::erase_if(inactive, is_controller);
+        return false;
+    }
+
     bool exit_token(RC::StringViewType text)
     {
         return !text.empty() && std::ranges::all_of(text, [](RC::CharType c) {
@@ -2769,8 +2829,12 @@ namespace silverfish::native_zone
     void install_hooks()
     {
         if (!enabled()) return;
-        callbacks[0] = Hook::RegisterProcessEventPreCallback(intercept,
-            {false, false, owner, STR("Stock level exit event")});
+        callbacks[0] = Hook::RegisterProcessEventPreCallback(
+            [](Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, void* parameters) {
+                if (context && function && installed.load(std::memory_order_acquire) && Unreal::IsInGameThreadRaw() &&
+                    guard_streamed_level_controller(iteration, context, function)) return;
+                intercept(iteration, context, function, parameters);
+            }, {false, false, owner, STR("Stock map lifecycle and level exit events")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& iteration, Unreal::UObject* context, Unreal::FFrame& frame, void*) {
                 intercept(iteration, context, frame.Node(), frame.Locals());
@@ -2788,6 +2852,7 @@ namespace silverfish::native_zone
     {
         installed.store(false, std::memory_order_release);
         clear_scope();
+        inactive_streamed_level_controllers.clear();
         for (auto& id : callbacks)
         {
             if (id != Hook::ERROR_ID) Hook::UnregisterCallback(id);
