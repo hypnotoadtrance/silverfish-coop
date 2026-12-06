@@ -580,7 +580,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
             drop_id = published["drop_id"]
             await wait_for(lambda: host.resident_drops.motion.get(drop_id, (None, None))[1] ==
                            native_resident_inventory_drop.Motion.SETTLED, "the original drop motion to settle", timeout=7)
-            reference = await host.resident_drops.bind_stock_body(host, engine, drop_id)
+            reference = await host.resident_drops.bind_stock_body(host, engine.bridge, drop_id)
             assert reference, "The exact drop escrow did not bind a stock body"
             actor, item_class, rounds, *_ = await _action(
                 fixture, 118, f"inspect-body|{reference}", "stock-drop-replica")
@@ -589,7 +589,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
             await _projected(host, identity, case, drop_id, actor=actor)
             _write(shared, identity, case, "typed-body-replica", reference=reference, drop_id=drop_id)
             grabbed, released = await _confirm_typed_body_carry(
-                shared, identity, engine, host, case, actor, pawn, reference, drop_id, dropped)
+                shared, identity, engine.bridge, host, case, actor, pawn, reference, drop_id, dropped)
             replica = await _read(shared, identity, case, "typed-body-observed")
             assert (replica["reference"], replica["lease"]) == (reference, grabbed["lease"])
             await wait_for(lambda: host.resident_drops.motion.get(drop_id, (None, None))[1] ==
