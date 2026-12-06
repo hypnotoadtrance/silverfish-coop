@@ -8383,7 +8383,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
             else:
                 await run_optional(shared, identity, "a", prove_guest_wipe(shared, fixture, client, identity),
                                    name="wipe", area=OBSERVATORY, timeout=85)
-    if combat_ready and any(os.environ.get(flag) == "1" for flag in (STOCK_MELEE_FLAG, STOCK_FIRE_FLAG)):
+    if os.environ.get(STOCK_MELEE_FLAG) == "1" or (combat_ready and os.environ.get(STOCK_FIRE_FLAG) == "1"):
+        from ._native_stock_door_live_fixture import run_optional
+
         async def late_melee():
             # Complete the other proofs before a stock sweep can anger a nearby NPC.
             assert identity["map"] == OBSERVATORY, identity
@@ -9653,7 +9655,9 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
                     shared, guest, "b", prove_host_wipe(shared, fixture, engine, host, guest, character, pawn, checkpoint),
                     name="wipe", area=OBSERVATORY, timeout=85,
                 )
-    if combat_ready and any(os.environ.get(flag) == "1" for flag in (STOCK_MELEE_FLAG, STOCK_FIRE_FLAG)):
+    if os.environ.get(STOCK_MELEE_FLAG) == "1" or (combat_ready and os.environ.get(STOCK_FIRE_FLAG) == "1"):
+        from ._native_stock_door_live_fixture import run_optional
+
         async def late_melee():
             nonlocal pawn
             assert guest["map"] == OBSERVATORY and engine.pid == identity["pid"] != guest["pid"], guest
