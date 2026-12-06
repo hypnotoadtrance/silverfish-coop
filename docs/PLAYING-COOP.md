@@ -112,7 +112,9 @@ The `peak_adapter_receive_interval` keeps the busiest hardware adapter's receive
 
 The host's `snapshot_journal_deltas_encoded` and guest's `snapshot_journal_deltas_decoded` count snapshot replies carrying a journal patch. The host's `snapshot_journal_delta_encoded_bytes` measures those entire encoded replies, including any other gameplay changes they carried.
 
-The `sample_timeline` keeps up to 7,200 recent intervals. Read each row in the order listed in `columns`. Match overlapping Unix timestamps from each PC to compare accepted Steam traffic, SDK and adapter reads, QUIC traffic, the longest game-thread frame, and gameplay heartbeat timing even when only one PC recorded a peak. An unavailable reading is null. In long captures, `omitted_intervals` counts earlier rows removed from the timeline. The detailed peaks and totals still cover the entire session.
+The `sample_timeline` keeps up to 7,200 recent intervals. Read each row in the order listed in `columns`. Match overlapping Unix timestamps from each PC to compare accepted Steam traffic, SDK and adapter reads, QUIC traffic, the longest game-thread frame, and gameplay heartbeat timing. The timeline also includes sampled mod work on that frame and counts of delayed QUIC timers and relay queue entries. An unavailable reading is null. In long captures, `omitted_intervals` counts earlier rows removed from the timeline. The detailed peaks and totals include those earlier measurements.
+
+If a Steam message counter fails, the report keeps other sources for that interval. `steam_covered_seconds` is the time used for the accepted message totals and average rates. If a later read recovers, `steam_traffic_across_gaps` records the bytes and elapsed time across the missing intervals. Those bytes cannot be assigned to a particular timeline row or one-second peak. `capture_errors` counts the failed reads by source.
 
 ### Steam Cloud backups
 
