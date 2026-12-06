@@ -29,6 +29,7 @@ class DropCase:
     drawn: bool = False
     retire_original: bool = False
     grip: bool = False
+    retire_bound: bool = False
 
     @property
     def seed_quantity(self):
@@ -57,6 +58,8 @@ CASES = (
     DropCase("sidearm-held-guest", "a", "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C", 1, 4, drawn=True),
     DropCase("ammo-retire-host", "b", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
     DropCase("ammo-retire-guest", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9, retire_original=True),
+    DropCase("ammo-retire-bound", "a", "/Game/Classes/Items/Ammo_Pistol_BP.Ammo_Pistol_BP_C", 9, 9,
+             retire_original=True, retire_bound=True),
     DropCase("rifle-grip-host", "b", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4, grip=True),
     DropCase("rifle-grip-guest", "a", "/Game/Classes/Weapons/Wep_Obrez_01.Wep_Obrez_01_C", 1, 4, grip=True),
 )
@@ -213,7 +216,7 @@ async def _receipt(worker, event, case, owner, guid):
 
 def _typed_body_probe(shared, case):
     settings = runtime.read_json(shared / "native-selectable-role-settings.json")
-    return (case.kind in ("rifle", "rifle-quick", "utility", "ammo-split-guest")
+    return (case.kind in ("rifle", "rifle-quick", "utility", "ammo-split-guest", "ammo-retire-bound")
             and settings.get("stock_typed_drop_body") is True)
 
 
@@ -321,8 +324,12 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     if case.retire_original:
         visible = await _read(shared, identity, case, "other-visible")
         assert visible["drop_id"] == published["drop_id"]
-        assert not await _action(fixture, 118, f"destroy-original|{actor}", "stock-drop-original-destroyed")
-        await _retired(fixture, actor)
+        if case.retire_bound:
+            await _retired(fixture, projected_actor)
+            _write(shared, identity, case, "other-retired", drop_id=published["drop_id"], verified=True)
+        else:
+            assert not await _action(fixture, 118, f"destroy-original|{actor}", "stock-drop-original-destroyed")
+            await _retired(fixture, actor)
         _drop_delta(before, await _inventory(fixture, case), seed, case)
         return
     await _read(shared, identity, case, "claim")
@@ -623,7 +630,23 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
                    magazine=int(rounds), held_claim_refused=True, replica=replica, grabbed=grabbed, released=released)
 
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=settled)
-        if case.claimant == "b":
+        if case.retire_bound:
+            adopted = await _read(shared, identity, case, "origin-adopted")
+            assert adopted["drop_id"] == published["drop_id"]
+            _write(shared, identity, case, "other-visible", drop_id=published["drop_id"], actor=actor)
+            # Hold the worker's retirement so a delayed pickup still reaches native with a live escrow.
+            with patch.object(host.resident_drops, "retire_original", return_value=False):
+                assert not await _action(fixture, 118, f"destroy-bound|{reference}", "stock-drop-bound-destroyed")
+                try:
+                    await engine.bridge.command(native_resident_inventory_drop.COMMAND, "claim", "host",
+                        host.last_game["pawns"]["local"]["name"], drop_id, f"SFCoop_{drop_id}", dropped,
+                        uuid.uuid4().hex, timeout=2, update_status=False)
+                except native_resident_inventory_drop.DropRefused as error:
+                    assert str(error) == "native_drop_unavailable", error
+                else:
+                    raise AssertionError("The destroyed stock body still had a claimable escrow")
+                await _retired(fixture, actor)
+        elif case.claimant == "b":
             claim_job = tasks.create_task(_claim(shared, identity, fixture, host, case, receiver))
         if case.retire_original:
             def retired():
@@ -695,6 +718,8 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
 async def _run(shared, identity, side, run):
     outcomes = []
     for case in CASES:
+        if case.retire_bound and not _typed_body_probe(shared, case):
+            continue
         name = f"inventory-drop-{case.kind}"
         await run_optional(shared, identity, side, run(case), name=name, area=OBSERVATORY, timeout=55)
         outcome = await message(shared / f"{side}-stock-{name}-outcome.json",

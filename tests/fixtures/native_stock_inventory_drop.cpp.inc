@@ -31,7 +31,7 @@ namespace
     {
         if (name == "rifle" || name == "rifle-grip-host" || name == "rifle-grip-guest")
             return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
-        if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest")
+        if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest" || name == "ammo-retire-bound")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
         if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};
         if (name == "ammo-split-guest")
@@ -520,6 +520,20 @@ namespace
                     return "stock_drop_fixture_original_unqualified";
                 actor->K2_DestroyActor();
                 return "stock-drop-original-destroyed";
+            }
+            if (first == "destroy-bound" && role == Role::host)
+            {
+                namespace props = silverfish::native_stock_prop_motion;
+                unsigned reference{};
+                const auto parsed = std::from_chars(rest.data(), rest.data() + rest.size(), reference);
+                if (parsed.ec != std::errc{} || parsed.ptr != rest.data() + rest.size())
+                    return "stock_drop_fixture_bound_reference_unqualified";
+                auto* actor = props::resolve_stock_drop_body(world, silverfish::native_save_scope::selected_id(), reference);
+                if (!stock_actor(actor, world, 3) || !silverfish::native_guest_drop_projection::owns_actor(actor))
+                    return "stock_drop_fixture_bound_reference_unqualified";
+                actor->K2_DestroyActor();
+                return props::resolve_stock_drop_body(world, silverfish::native_save_scope::selected_id(), reference)
+                    ? "stock_drop_fixture_bound_destroy_unverified" : "stock-drop-bound-destroyed";
             }
             if (first == "selected" || first == "released")
             {

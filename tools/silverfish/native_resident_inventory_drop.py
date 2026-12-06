@@ -360,7 +360,8 @@ class HostDrops:
         try:
             reply = await bridge.command(
                 COMMAND, "bind", "host", local, drop_id, row["escrow"]["slot"], row["guid"],
-                origin.actor if origin.owner == "host" else "-", *pose, timeout=2, update_status=False,
+                origin.actor if origin.owner == "host" else "-", *pose, native_world_loot.player_drop_identity(drop_id),
+                timeout=2, update_status=False,
             )
         except DropRefused:
             return None
@@ -392,28 +393,29 @@ class HostDrops:
         if self.applying or self.pending:
             return False
         for drop_id, origin in self.actors.items():
-            if (origin.visit, origin.owner) != owner or native_world_loot.player_drop_identity(drop_id) != identity:
+            bound = self.bodies.get(drop_id, (None,))[0] == epoch
+            if (origin.visit, "host" if bound else origin.owner) != owner or native_world_loot.player_drop_identity(drop_id) != identity:
                 continue
-            if (self.bodies.get(drop_id, (None,))[0] == origin.visit or
-                    self.body_binding and self.body_binding[0] == drop_id and not self.body_binding[1].done()):
+            if self.body_binding and self.body_binding[0] == drop_id and not self.body_binding[1].done():
                 return False
             ledger = host.party.get(record.STATE, {})
             row = ledger.get(drop_id)
-            if (not row or row.get("enemy") or row["owner"] != character or row["claim_id"] is not None
+            if (not row or row.get("enemy") or row["owner"] != origin.owner or row["claim_id"] is not None
                     or row["map"] != host.last_game.get("map")):
                 return False
-            if row["escrow"].get("pending") is True:
+            if bound or row["escrow"].get("pending") is True:
                 self.retired_slots.add(row["escrow"]["slot"])
             del ledger[drop_id]
             del self.actors[drop_id]
             self.motion.pop(drop_id, None)
             self.outgoing.pop(drop_id, None)
+            self.bodies.pop(drop_id, None)
             self.body_attempts.pop(drop_id, None)
             self.retired_origins[identity] = owner
             if len(self.retired_origins) > record.MAX_DROPS:
                 self.retired_origins.popitem(last=False)
             host.pending_host_save = True
-            host.control.event("native_resident_inventory_drop_retired", drop_id=drop_id, owner=character,
+            host.control.event("native_resident_inventory_drop_retired", drop_id=drop_id, owner=origin.owner,
                                guid=row["guid"], map=row["map"])
             return True
         return False

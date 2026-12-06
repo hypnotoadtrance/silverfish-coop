@@ -2948,9 +2948,12 @@ namespace
             personal_use::consume_resident_transport(intent->sequence);
     }
 
+    void append_destroyed_drop_bodies(const world_loot::ResidentSeat&, std::vector<world_loot::ResidentOwnedMotion>&);
+
     void publish_resident_drop_motion(const world_loot::ResidentSeat& seat, std::string_view prefix)
     {
-        const auto samples = world_loot::resident_owned_motion(seat);
+        auto samples = world_loot::resident_owned_motion(seat);
+        if (seat.host) append_destroyed_drop_bodies(seat, samples);
         const auto now = BridgeClock::now();
         std::erase_if(resident_drop_motion, [&](const auto& previous) {
             return std::ranges::find(samples, previous.first, &world_loot::ResidentOwnedMotion::id) == samples.end();
@@ -5641,11 +5644,31 @@ namespace
     thread_local std::vector<ResidentEscrow> resident_escrows;
     struct ResidentDropBodyBinding
     {
-        RC::Unreal::FWeakObjectPtr world, stock;
-        std::string scope, slot, guid;
+        RC::Unreal::FWeakObjectPtr world, stock, actor;
+        std::string scope, slot, guid, identity;
         unsigned reference{};
     };
     thread_local std::vector<ResidentDropBodyBinding> resident_drop_bodies;
+
+    bool destroyed_drop_body(const ResidentDropBodyBinding& body)
+    {
+        auto* actor = body.actor.Get();
+        return !actor || actor->IsUnreachable() ||
+            silverfish::weather_reflection::flag(actor, STR("bActorIsBeingDestroyed")) == true;
+    }
+
+    void append_destroyed_drop_bodies(const world_loot::ResidentSeat& seat,
+        std::vector<world_loot::ResidentOwnedMotion>& samples)
+    {
+        for (const auto& body : resident_drop_bodies)
+        {
+            if (body.world.Get() != seat.world || body.stock.Get() != seat.save || body.scope != seat.scope ||
+                !destroyed_drop_body(body)) continue;
+            auto sample = std::ranges::find(samples, body.identity, &world_loot::ResidentOwnedMotion::id);
+            if (sample == samples.end()) samples.push_back({.id = body.identity, .gone = true});
+            else sample->gone = true;
+        }
+    }
 
     template <typename Result>
     struct ResidentMutationReceipt
@@ -5912,6 +5935,11 @@ namespace
                 if (!save::reference_detached_guest_save(entry->instance.Get(), entry->save.Get(), false))
                     return {false, changed, "native_loot_escrow_release_unverified"};
                 resident_escrows.erase(entry);
+                if (!retiring)
+                    std::erase_if(resident_drop_bodies, [&](const auto& body) {
+                        return body.slot == slot && body.world.Get() == roster.world && body.stock.Get() == stock &&
+                            body.scope == scope && destroyed_drop_body(body);
+                    });
                 changed = true;
             }
         }
@@ -6616,8 +6644,11 @@ namespace
                 bound->scope != scope || bound->guid != guid)
                 return {false, "native_drop_escrow_scope"};
             body = motion::resolve_stock_drop_body(roster.world, scope, bound->reference);
-            if (body && (resident_local_holds_drop(roster.pawn, body) ||
-                silverfish::native_stock_host_guest_prop::ordinary_guest_holds_item(roster.world, body, stock)))
+            if (!body || destroyed_drop_body(*bound)) return {false, "native_drop_unavailable"};
+            if (resident_local_holds_drop(roster.pawn, body) ||
+                silverfish::native_stock_host_guest_prop::ordinary_guest_holds_item(roster.world, body, stock) ||
+                silverfish::native_anomaly_fields::ordinary_observer_holds_item(
+                    roster.world, motion::carry_item_body(roster.world, body, true)))
                 return {false, "native_drop_held"};
         }
 
@@ -6662,7 +6693,7 @@ namespace
         RC::Unreal::UObject* stock, std::string_view scope, std::span<const std::string_view> fields)
     {
         namespace motion = silverfish::native_stock_prop_motion;
-        const auto slot = fields[6], guid = fields[7], original = fields[8];
+        const auto slot = fields[6], guid = fields[7], original = fields[8], identity = fields[18];
         discard_resident_escrows(roster.world);
         if (std::ranges::any_of(resident_drop_claims, [&](const auto& claim) {
             return claim.stock.Get() == stock && claim.scope == scope && claim.slot == slot;
@@ -6670,7 +6701,8 @@ namespace
         const auto prior = std::ranges::find(resident_drop_bodies, slot, &ResidentDropBodyBinding::slot);
         if (prior != resident_drop_bodies.end())
             return prior->stock.Get() == stock && prior->scope == scope && prior->guid == guid &&
-                motion::resolve_stock_drop_body(roster.world, scope, prior->reference) ? prior->reference : 0;
+                prior->identity == identity && (destroyed_drop_body(*prior) ||
+                    motion::resolve_stock_drop_body(roster.world, scope, prior->reference)) ? prior->reference : 0;
         const auto entry = find_resident_escrow(slot);
         if (entry == resident_escrows.end() || !entry->adopted || !entry->drop || !entry->pickup_flag.empty() ||
             !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != fields[5] ||
@@ -6704,8 +6736,8 @@ namespace
         }
         const auto reference = motion::publish_stock_drop_body(roster.world, actor, scope);
         if (reference)
-            resident_drop_bodies.push_back({roster.world, stock, std::string{scope}, std::string{slot},
-                                            std::string{guid}, reference});
+            resident_drop_bodies.push_back({roster.world, stock, actor, std::string{scope}, std::string{slot},
+                                            std::string{guid}, std::string{identity}, reference});
         else if (!local && actor)
         {
             actor->SetActorEnableCollision(false);
@@ -6724,7 +6756,7 @@ namespace
         namespace save = silverfish::native_save_scope;
         const bool adopt = (fields.size() >= 12 && fields.size() <= 14) && fields[2] == "adopt";
         const bool claim = (fields.size() == 9 || (fields.size() == 10 && !fields[9].empty())) && fields[2] == "claim";
-        const bool bind = fields.size() == 18 && fields[2] == "bind" && fields[3] == "host";
+        const bool bind = fields.size() == 19 && fields[2] == "bind" && fields[3] == "host" && native_scope_id(fields[18]);
         if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim || bind)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto scope = save::selected_id();

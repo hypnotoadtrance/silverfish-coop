@@ -202,10 +202,11 @@ namespace
             static_cast<U::AActor*>(seat.pawn.Get()));
         if (!roster.roster) return nullptr;
         const auto& guests = roster.roster->guests;
-        auto remote = std::ranges::find_if(guests, [&](const auto& member) {
-            return name.empty() ? member.pawn && member.pawn == stock_merchant_seed.pawn.Get() :
-                member.pawn_name == name;
-        });
+        const auto remote = name.empty() && guests.size() == 1 ? guests.begin() :
+            std::ranges::find_if(guests, [&](const auto& member) {
+                return name.empty() ? member.pawn && member.pawn == stock_merchant_seed.pawn.Get() :
+                    member.pawn_name == name;
+            });
         if (remote == guests.end() || remote->state != session::RosterMemberState::ready || !remote->pawn)
             return nullptr;
         auto* detached = object_field(remote->pawn, STR("Save"));

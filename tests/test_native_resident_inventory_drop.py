@@ -330,6 +330,23 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.scope.move(self.host, "host", EPOCH, identity, 2, drops.Motion.HELD, POSE))
             self.assertTrue(self.scope.view(self.host, CHARACTER)[OPERATION]["held"])
 
+    async def test_host_retires_guest_drop_once_after_it_becomes_a_shared_stock_body(self):
+        await self.publish(CHARACTER)
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        self.scope.bodies[OPERATION] = EPOCH, 17
+        self.assertFalse(self.scope.retire_original(self.host, CHARACTER, EPOCH, identity))
+        self.assertTrue(self.scope.retire_original(self.host, "host", EPOCH, identity))
+        self.assertTrue(self.scope.retire_original(self.host, "host", EPOCH, identity))
+        self.assertFalse(self.scope.bodies)
+        self.assertEqual(self.scope.view(self.host, CHARACTER), {})
+        await self.scope.reconcile(self.host, self.bridge)
+        self.bridge.command.assert_awaited_with("native-loot-release-escrows", f"SFCoop_{OPERATION}",
+                                               timeout=2, update_status=False)
+        events = [call for call in self.host.control.event.call_args_list
+                  if call.args[0] == "native_resident_inventory_drop_retired"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kwargs["owner"], CHARACTER)
+
     async def test_destroyed_original_retires_its_escrow_once_without_a_grant(self):
         origin = await self.publish(CHARACTER)
         identity = native_world_loot.player_drop_identity(OPERATION)
