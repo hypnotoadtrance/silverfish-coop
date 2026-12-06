@@ -74,6 +74,8 @@ Steam relay carries the connection without a publicly reachable UDP port. The ho
 
 The group confirms Steam joining and Public lobby discovery in its playtests. Automated tests also cover the lobby modes, Steam's Join Game callback, and skipping the password prompt for an open lobby. Verify the updated password flow and rejoining after a guest crash in the next two-PC Steam playtest. If Steam is unavailable, check the `steam-coop-status.json` file in the current game bridge for the initialization result.
 
+If a guest stalls while entering the map, check their `events.jsonl` under the latest `run` folder in `%LOCALAPPDATA%\SilverfishCoop\Resident\clients`. Include the `diagnostic` text from the latest `native_game_join_timeout` event and say whether the host could see the guest's pawn.
+
 ### Network timing
 
 The network worker targets a 20 Hz heartbeat on active Steam and Direct IP connections. It also checks host world changes every 50 ms. Requests and action cues can still send as soon as they are ready. Unreal applies gameplay changes on its game thread, so low frame rates can still delay when an update appears in the world.
