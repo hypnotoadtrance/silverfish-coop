@@ -52,6 +52,7 @@ DIALOGUE_TURNIN_INPUT = DIALOGUE_TURNIN.encode("ascii") + b"\t"
 DIALOGUE_TURNIN_RESULT = "native_resident_dialogue_turnin"
 DIALOGUE_TURNIN_LIMIT = 609
 _ACTIVATION_RECEIPT_LIMIT = 16
+_HOST_DIALOGUE_RECEIPT_LIMIT = 128
 
 
 class PhotoInput(native_inventory_layout.PersonalInput):
@@ -479,7 +480,7 @@ class HostView:
         self.scope = None
         self.next_capture = 0.
         self.note_revision = 0
-        self.note_operations = {}
+        self.dialogue_receipts = {}
         self.activation_revision = 0
 
     async def refresh(self, host, bridge):
@@ -522,6 +523,12 @@ class HostView:
                 or not host.resident_native_host or bridge.local_bridge is None
                 or host.party.get("wipe") or time.monotonic() - host.last_seen > 3):
             raise party.RuleError("stock_dialogue_scope_unavailable")
+        identity = guest_id, character, native_visit, target
+        if (previous := self.dialogue_receipts.get(operation)) is not None:
+            previous_identity, receipt = previous
+            if previous_identity != identity:
+                raise party.RuleError("operation_id_conflict")
+            return {DIALOGUE_RESULT: receipt.copy()}
         try:
             reply = await bridge.command(DIALOGUE, visit.area, operation, activation,
                                          str(native_visit), character, visit.pawn, timeout=2, update_status=False)
@@ -536,16 +543,15 @@ class HostView:
         receipt = {"session": session, "visit": epoch, "map": visit.area, "character": character,
                    "sequence": sequence, "operation_id": operation, "activation": activation, "status": outcome}
         if activation.startswith("!note|"):
-            if operation not in self.note_operations:
-                self.note_revision += 1
-                if len(self.note_operations) >= 128:
-                    del self.note_operations[next(iter(self.note_operations))]
-                self.note_operations[operation] = self.note_revision
-            receipt["note_revision"] = self.note_operations[operation]
+            self.note_revision += 1
+            receipt["note_revision"] = self.note_revision
         elif not activation.startswith("!"):
             self.activation_revision += 1
             receipt["activation_revision"] = self.activation_revision
-        return {DIALOGUE_RESULT: receipt}
+        if len(self.dialogue_receipts) >= _HOST_DIALOGUE_RECEIPT_LIMIT:
+            del self.dialogue_receipts[next(iter(self.dialogue_receipts))]
+        self.dialogue_receipts[operation] = identity, receipt
+        return {DIALOGUE_RESULT: receipt.copy()}
 
     async def record_photo(self, host, bridge, guest_id, character, operation, target):
         parsed = native_inventory_layout.scoped_target(target, _PHOTO_BODY_LIMIT)

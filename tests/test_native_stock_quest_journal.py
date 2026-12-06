@@ -751,6 +751,37 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                                                 timeout=2, update_status=False)
         self.assertEqual(view.next_capture, 0.)
 
+    async def test_dialogue_replay_keeps_the_original_receipt_and_journal_revision(self):
+        view = journal.HostView()
+        host = self.photo_host()
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(return_value={journal.DIALOGUE_RESULT: "applied"}))
+        records = (
+            (journal.DialogueInput(PHOTO_SCOPE, 7, "CustomContact|/CustomCampaign/Quests/Shared.Shared|1"),
+             "activation_revision"),
+            (journal.DialogueInput(PHOTO_SCOPE, 8, "!note|#Contact;Dispatch;Meet at the relay"), "note_revision"),
+        )
+        with patch.object(journal.time, "monotonic", return_value=20.1):
+            for index, (record, revision) in enumerate(records, start=1):
+                with self.subTest(revision=revision):
+                    operation = record.operation(UUID(CHARACTER))
+                    first = await view.record_dialogue(host, bridge, "photographer", CHARACTER, operation, record.target)
+                    self.assertEqual(first[journal.DIALOGUE_RESULT][revision], 1)
+                    view.next_capture = 21.
+
+                    # The peer can recover the same character with a replacement pawn.
+                    host.native_recipients = lambda: {CHARACTER: {"connected": True, "pawn": "replacement pawn"}}
+                    repeated = await view.record_dialogue(host, bridge, "photographer", CHARACTER, operation, record.target)
+                    self.assertEqual(repeated, first)
+                    self.assertEqual(view.next_capture, 21.)
+                    self.assertEqual(bridge.command.await_count, index)
+
+                    changed = journal.DialogueInput(PHOTO_SCOPE, record.sequence + 20, record.body)
+                    with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+                        await view.record_dialogue(host, bridge, "photographer", CHARACTER, operation, changed.target)
+                    with self.assertRaisesRegex(party.RuleError, "stock_dialogue_scope_unavailable"):
+                        await view.record_dialogue(host, bridge, "unqualified", CHARACTER, operation, record.target)
+                    self.assertEqual(bridge.command.await_count, index)
+
     async def test_guest_retries_quest_reports_until_the_same_host_visit_is_ready(self):
         actor = f"{PHOTO_LEVEL}.Quest_Trigger_BP_C_1"
         step = journal.DialogueInput(PHOTO_SCOPE, 7, f"!step|{actor}|Jmr_CrossRoads|1|2")
