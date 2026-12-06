@@ -314,7 +314,7 @@ class ResidentStockExplosionPlayback:
     def __init__(self):
         self.lease = None
         self.played = deque(maxlen=4 * MAX_CUES)
-        self.retry = None
+        self.retry_at = {}
 
     async def project(self, client, frame, visit):
         if not _current_roster(client, frame, visit):
@@ -327,14 +327,19 @@ class ResidentStockExplosionPlayback:
         if self.lease != (visit, save):
             self.lease = visit, save
             self.played.clear()
-            self.retry = None
+            self.retry_at.clear()
+        if self.retry_at:
+            now = time.monotonic()
+            current = {row[0] for row in cues if type(row) is list and row and type(row[0]) is int}
+            self.retry_at = {serial: until for serial, until in self.retry_at.items()
+                             if serial in current and now < until}
         for row in cues:
             if type(row) is not list or len(row) not in (5, 6):
                 continue
             serial, kind, position, scale, volume = row[:5]
             shape = row[5] if len(row) == 6 else None
             if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
-                    or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played
+                    or type(serial) is not int or not 0 < serial < 2**31 or serial in self.played or serial in self.retry_at
                     or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
                     or type(volume) not in (int, float) or not 0 <= volume <= 10):
                 continue
@@ -351,8 +356,6 @@ class ResidentStockExplosionPlayback:
                     continue
             elif len(row) != 5:
                 continue
-            if self.retry and self.retry[0] == serial and time.monotonic() < self.retry[1]:
-                continue
             location = "|".join(f"{axis:.3f}" for axis in position)
             payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
             if kind == AUTHORED_GRENADE:
@@ -364,11 +367,12 @@ class ResidentStockExplosionPlayback:
                     timeout=.35, update_status=False, skip_if_busy=True)
             except (OSError, RuntimeError, ValueError):
                 result = {}
-            if (client.stock_interaction_scope() == visit and client.last_game.get("save_scope") == save
-                    and result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}):
+            if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
+                return
+            if result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}:
                 self.played.append(serial)
             else:
-                self.retry = (serial, time.monotonic() + .25)
+                self.retry_at[serial] = time.monotonic() + .25
             return
 
 

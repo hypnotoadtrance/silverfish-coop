@@ -50,6 +50,26 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             "1|grenadeauthored|10.000|20.000|30.000|1.00000|0.80000|" + "|".join(media),
             timeout=.35, update_status=False, skip_if_busy=True)
 
+    async def test_pending_explosion_cues_back_off_independently(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        session, epoch, save, pawn = "a" * 32, "b" * 32, "c" * 32, "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        accepted = {STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}}
+        client.bridge.command = AsyncMock(side_effect=[{}, OSError("bus busy"), accepted, accepted, accepted])
+        frame = {"map": area, "epoch": epoch, "cues": [
+            [7, "fueldrum", [100, -200, 31.5], 1, 1],
+            [8, "vortex", [100, -200, 31.5], 1, 1],
+            [9, "electrode", [0, 10, 20], 1, 1],
+        ]}
+        playback = ResidentStockExplosionPlayback()
+        for now in (31, 31.05, 31.1, 31.15, 31.25, 31.31, 31.4):
+            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
+                await playback.project(client, frame, visit)
+        attempted = [int(row.args[-1].partition("|")[0]) for row in client.bridge.command.await_args_list]
+        self.assertEqual(attempted, [7, 8, 9, 7, 8])
+        self.assertEqual(list(playback.played), [9, 7, 8])
+
     async def test_resident_stock_explosions_accept_one_receipt_per_source_for_the_current_visit(self):
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
