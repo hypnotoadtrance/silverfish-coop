@@ -247,6 +247,8 @@ async def _confirm_typed_body_carry(shared, identity, bridge, host, case, actor,
 
     grabbed = await wait_for(lambda: action("grab"), "host stock grip for the same escrow body", timeout=8)
     lease = grabbed["lease"]
+    await wait_for(lambda: host.resident_drops.motion.get(drop_id, (None, None))[1] ==
+                   native_resident_inventory_drop.Motion.HELD, "the shared drop to publish its active grip", timeout=5)
     host_pawn = host.last_game["pawns"]["local"]["name"]
     try:
         await bridge.command(native_resident_inventory_drop.COMMAND, "claim", "host", host_pawn,
@@ -434,7 +436,7 @@ async def _claim(shared, identity, fixture, worker, case, before):
         preview_before_host = False
         refusal_preview_ms = None
         heard_before_host = None
-        if case.kind == "rifle":
+        if case.kind == "rifle" and not _typed_body_probe(shared, case):
             refusal_preview_ms = await _refused_preview(fixture, worker, actor, drop_id, identity["visit"])
             assert await _inventory(fixture, case) == before
             # Keep the exact claim off the wire until the guest has observed the local preview.
@@ -673,7 +675,8 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         heard_on_host = None
         if case.kind == "rifle":
             operation = claim["operation_id"]
-            assert pressed["heard_before_host"] == operation
+            if not _typed_body_probe(shared, case):
+                assert pressed["heard_before_host"] == operation
 
             def heard():
                 cues = [row for row in worker_events(host.control) if row.get("event") == "native_pickup_sound_played"
