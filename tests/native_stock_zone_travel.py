@@ -3768,12 +3768,13 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             released = asyncio.Event()
             send = worker.gameplay_action
             start = time.time()
-            typed = []
+            reports_by_operation = {}
 
             async def after_local_step(action, operation, target, *args, **kwargs):
-                body = target.rsplit("@", 1)[-1]
-                if action == native_stock_quest_journal.DIALOGUE and body.startswith(report_body + "|"):
-                    typed.append(body)
+                body = target.rsplit("@", 1)[-1] if target else ""
+                if action == native_stock_quest_journal.DIALOGUE and (
+                        body == report_body or body.startswith(report_body + "|")):
+                    reports_by_operation[operation] = body
                     await released.wait()
                 return await send(action, operation, target, *args, **kwargs)
 
@@ -3785,12 +3786,13 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
                     assert await wall_tape_rewards(fixture) == rewards_before
                 finally:
                     released.set()
-            receipt = await wait_for(lambda: next((row for row in worker_events(worker.control, since=start)
-                if row.get("event") == "native_stock_dialogue_relayed"), None), "the forced quest report", timeout=12)
+                receipt = await wait_for(lambda: next((row for row in worker_events(worker.control, since=start)
+                    if row.get("event") == "native_stock_dialogue_relayed" and row.get("operation_id") in reports_by_operation),
+                    None), "the forced quest report", timeout=12)
             assert receipt["status"] == "applied", receipt
             scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
-            assert len(typed) == 1, typed
-            report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], typed[0])
+            assert receipt["operation_id"] in reports_by_operation, receipt
+            report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], reports_by_operation[receipt["operation_id"]])
             for operation in (receipt["operation_id"], uuid.uuid4().hex):
                 replay = await worker.gameplay_action(report.action, operation, report.target)
                 assert replay[report.result_key]["status"] == "already-applied", replay
@@ -3919,14 +3921,20 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         report_body = f"!step|{actor}|{WALL_TAPE_QUEST}|1|2"
         released = asyncio.Event()
         send = client.gameplay_action
-        typed = []
+        reports_by_operation = {}
 
         async def after_local_step(action, operation, target, *args, **kwargs):
-            body = target.rsplit("@", 1)[-1]
-            if action == native_stock_quest_journal.DIALOGUE and body.startswith(report_body + "|"):
-                typed.append(body)
+            body = target.rsplit("@", 1)[-1] if target else ""
+            if action == native_stock_quest_journal.DIALOGUE and (
+                    body == report_body or body.startswith(report_body + "|")):
+                reports_by_operation[operation] = body
                 await released.wait()
             return await send(action, operation, target, *args, **kwargs)
+
+        def relay():
+            reports = [row for row in worker_events(client.control, since=start)
+                       if row.get("event") == "native_stock_dialogue_relayed" and row.get("operation_id") in reports_by_operation]
+            return reports[0] if len(reports) == 1 else None
 
         with patch.object(client, "gameplay_action", new=after_local_step):
             try:
@@ -3939,16 +3947,10 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
                 assert await wall_tape_rewards(fixture) == before
             finally:
                 released.set()
-
-        def relay():
-            reports = [row for row in worker_events(client.control, since=start)
-                       if row.get("event") == "native_stock_dialogue_relayed"]
-            return reports[0] if len(reports) == 1 else None
-
-        receipt = await wait_for(relay, "the guest's stock tape objective to be accepted", timeout=12)
+            receipt = await wait_for(relay, "the guest's stock tape objective to be accepted", timeout=12)
         assert receipt["status"] == "applied", receipt
-        assert len(typed) == 1, typed
-        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], typed[0])
+        assert receipt["operation_id"] in reports_by_operation, receipt
+        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], reports_by_operation[receipt["operation_id"]])
         replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
         assert replay[report.result_key]["status"] == "already-applied", replay
         # A second peer can report the same occurrence with a different operation ID.
