@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from . import native_npc_barter as stock
 from . import native_resident_barter as host
-from . import party
+from . import native_trade_screen, party
 from .native_gold import valid_guid
 
 
@@ -325,6 +325,7 @@ class GuestBarter:
         screen = menu.screen
         operation = uuid.uuid4().hex
         catalog = None
+        busy_rechecked = False
         while _opening(client, menu):
             if not _same_visit(client, menu):
                 await asyncio.sleep(.15)
@@ -335,6 +336,11 @@ class GuestBarter:
                 except (OSError, RuntimeError, ValueError) as error:
                     # The catalog is read-only. Retry the same request if its response was lost.
                     if str(error) == stock.HOST_TRADING:
+                        if not busy_rechecked:
+                            busy_rechecked = True
+                            operation = uuid.uuid4().hex
+                            await asyncio.sleep(native_trade_screen.HANDOFF_RECHECK_SECONDS)
+                            continue
                         await self._close_busy_menu(client, menu)
                         return
                     if str(error).startswith("barter_refused_"):

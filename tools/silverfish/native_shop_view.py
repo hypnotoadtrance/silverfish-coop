@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 
-from . import native_inventory, native_menu_transaction
+from . import native_inventory, native_menu_transaction, native_trade_screen
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
@@ -321,7 +321,7 @@ class ShopView:
                                          operation_id=operation, catalog_in_reply=catalog is not None,
                                          **{TRADE_REPORTS[action]: result[TRADE_REPORTS[action]]})
                 self.settling_visit = None
-            await self._render(client, scope, operation, event, catalog=catalog)
+            await self._render(client, scope, operation, event, catalog=catalog, opening=kind == "open")
         except (KeyError, TypeError, ValueError, OSError, RuntimeError) as error:
             self.rendered = None
             client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error))
@@ -542,11 +542,24 @@ class ShopView:
         except (KeyError, TypeError, ValueError):
             return None
 
-    async def _render(self, client, scope, operation, event, *, catalog=None):
+    async def _render(self, client, scope, operation, event, *, catalog=None, opening=False):
         resident = client.last_game.get("native_resident_guest_status") is True
         if resident and not self._screen_current(client, scope):
             return
-        listing = catalog if catalog is not None else await self._listing(client, scope, operation, recover=resident)
+        listing = catalog
+        if listing is None:
+            save = client.last_game.get("save_scope")
+            try:
+                listing = await self._listing(client, scope, operation, recover=resident)
+            except ValueError as error:
+                if not (resident and opening and str(error) == HOST_TRADING):
+                    raise
+                await asyncio.sleep(native_trade_screen.HANDOFF_RECHECK_SECONDS)
+                if client.last_game.get("save_scope") != save or not self._screen_current(client, scope):
+                    return
+                # The first refusal can be cached. Recheck the same screen with a new read.
+                retry = uuid.uuid5(uuid.UUID(hex=operation), "trade-handoff").hex
+                listing = await self._listing(client, scope, retry, recover=True)
         if resident and not self._screen_current(client, scope):
             return
         revision = listing.get("stock_revision")

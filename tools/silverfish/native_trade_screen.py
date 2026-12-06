@@ -11,6 +11,7 @@ from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 
 PRESENCE = "native-trade-screen-presence"
 MAX_SEQUENCE = (1 << 53) - 1
+HANDOFF_RECHECK_SECONDS = .12
 _RENEW_SECONDS = 3
 
 

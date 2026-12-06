@@ -60,9 +60,48 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
                     gameplay_action=AsyncMock(side_effect=ValueError(refusal)),
                 )
                 await ShopView().sync(client, True, events=[event])
-                client.gameplay_action.assert_awaited_once()
+                self.assertEqual(client.gameplay_action.await_count, 2 if feedback else 1)
                 self.assertEqual(client.gameplay_action.await_args.kwargs, {"merchant": actor, "screen": 1})
                 command.assert_awaited_once_with(native_shop_view.UNAVAILABLE, "1", "2", area, *feedback, timeout=2)
+
+    async def test_open_rechecks_the_same_window_after_a_trade_handoff(self):
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        pawn = "stock guest"
+        scope = session, epoch, 1, area, pawn, actor
+        operation = "d" * 32
+        catalog = dict(map=area, actor=actor, count=0, wallet_after=10, offers=[])
+        for change in (None, "screen", "save"):
+            with self.subTest(change=change):
+                game = dict(map=area, save_scope=save, native_resident_guest_status=True,
+                            pawns={"local": {"name": pawn}},
+                            native_shop_view=dict(sequence=1, stock=True, state="pending",
+                                                  map=area, pawn=pawn, actor=actor))
+                async def read(action, identifier, target, **options):
+                    if identifier == operation:
+                        if change == "screen":
+                            game["native_shop_view"]["sequence"] += 1
+                        elif change == "save":
+                            game["save_scope"] = "e" * 32
+                        raise ValueError(native_finite_shop.HOST_TRADING)
+                    return {"native_finite_shop": catalog}
+
+                send = AsyncMock(side_effect=read)
+                client = SimpleNamespace(host_session=session, zone_epoch=epoch, last_game=game,
+                                         stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                         gameplay_action=send)
+                view = ShopView()
+                with patch.object(view, "_render_stock", new_callable=AsyncMock) as render:
+                    await view._render(client, scope, operation, 2, opening=True)
+                if change:
+                    send.assert_awaited_once()
+                    render.assert_not_awaited()
+                else:
+                    first, second = send.await_args_list
+                    self.assertNotEqual(first.args[1], second.args[1])
+                    self.assertEqual(first.kwargs, second.kwargs)
+                    self.assertEqual(second.kwargs, {"merchant": actor, "screen": 1})
+                    render.assert_awaited_once_with(client, scope, operation, 2, 10, [], None)
 
     async def test_trade_presence_defers_close_until_the_confirmed_trade_settles(self):
         visit = ("a" * 32, "b" * 32, GUNSMITH, "guest pawn")

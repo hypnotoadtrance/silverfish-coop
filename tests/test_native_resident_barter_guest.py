@@ -154,12 +154,31 @@ class GuestBarterTests(unittest.IsolatedAsyncioTestCase):
         self.client.gameplay_action.side_effect = ValueError(stock.HOST_TRADING)
         await self.view.sync(self.client, True)
         await self.view.task
-        self.client.gameplay_action.assert_awaited_once()
+        self.assertEqual(self.client.gameplay_action.await_count, 2)
         self.assertEqual(self.client.bridge.command.await_args.args,
                          (guest.BUSY, SESSION, VISIT, OBSERVATORY, SAVE, "3", OWNER, "-"))
         fields = (BRIDGE_ID, *self.client.bridge.command.await_args.args)
         reply = "\t".join((guest.REPLY, "1", BRIDGE_ID, *fields[2:], "accepted", "-")) + "\n"
         self.assertEqual(guest.parse_reply(reply, fields), ACCEPT)
+
+    async def test_open_barter_rechecks_after_another_guest_releases_the_trader(self):
+        original = self.client.gameplay_action.side_effect
+        self.assertTrue(callable(original))
+
+        async def handoff(action, operation, target, **options):
+            if self.client.gameplay_action.await_count == 1:
+                raise ValueError(stock.HOST_TRADING)
+            return await original(action, operation, target, **options)
+
+        self.client.gameplay_action.side_effect = handoff
+        await self.view.sync(self.client, True)
+        await self.view.task
+        first, second = self.client.gameplay_action.await_args_list
+        self.assertEqual(first.args[0], host.CATALOG)
+        self.assertNotEqual(first.args[1], second.args[1])
+        self.assertEqual(first.args[2:], second.args[2:])
+        self.assertEqual(first.kwargs, second.kwargs)
+        self.assertEqual(self.client.bridge.command.await_args.args[0], guest.PAINT)
 
     async def test_busy_confirmation_identifies_the_exact_pending_trade(self):
         await self.open_view()
