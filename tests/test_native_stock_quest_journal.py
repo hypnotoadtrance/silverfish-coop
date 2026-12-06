@@ -318,11 +318,10 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                     await view.refresh(client)
                     world[journal.KEY] = second
                     await view.refresh(client)
-                    world[journal.KEY] = first
                     clock.return_value = 10.5
                     await view.refresh(client)
                     self.assertEqual(command.await_count, 2)
-                    clock.return_value = 11.2
+                    world[journal.KEY] = first
                     await view.refresh(client)
 
                 self.assertEqual(applied, "Jmr_CrossRoads|1|3")
@@ -567,6 +566,23 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, page, timeout=1)
             await view.refresh(client)
             self.assertEqual(client.bridge.command.await_count, 1)
+
+    async def test_replacement_save_can_project_before_previous_save_note_arrives(self):
+        view = journal.GuestView()
+        frame = {"map": OBSERVATORY, "epoch": VISIT, "rows": {}}
+        client = SimpleNamespace(stock_interaction_scope=lambda: (SESSION, VISIT, OBSERVATORY, PHOTO_PAWN),
+                                 last_game={"save_scope": NONCE}, gameplay_seen=10.,
+                                 gameplay={"host_world": {journal.KEY: frame}},
+                                 bridge=Mock(command=AsyncMock()), control=Mock())
+        payload = "Jmr_CrossRoads|1|3"
+        with patch.object(journal.time, "monotonic", return_value=10.1):
+            view.expect_note(client, 2)
+            await view.refresh(client)
+            client.bridge.command.assert_not_awaited()
+            frame.update(rows={"Jmr_CrossRoads": [1, 3]})
+            client.last_game = {"save_scope": "b" * 32}
+            await view.refresh(client)
+            client.bridge.command.assert_awaited_once_with(journal.PROJECT, VISIT, OBSERVATORY, payload, timeout=1)
 
     async def test_activation_receipts_reconcile_only_after_the_matching_host_snapshot(self):
         view = journal.GuestView()

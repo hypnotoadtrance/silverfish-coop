@@ -580,7 +580,7 @@ class GuestView:
         self.applied = None
         self.scope = None
         self.retry_at = 0.
-        self.partial_payload = None
+        self.retry_projection = None
         self.note_scope = None
         self.note_revision = 0
         self.checked_notes = []
@@ -588,9 +588,9 @@ class GuestView:
         self.activation_receipts = {}
 
     def expect_note(self, client, revision):
-        scope = client.stock_interaction_scope()
-        if self.note_scope != scope:
-            self.note_scope, self.note_revision = scope, 0
+        binding = self._binding(client)
+        if self.note_scope != binding:
+            self.note_scope, self.note_revision = binding, 0
         self.note_revision = max(self.note_revision, revision)
 
     @staticmethod
@@ -611,13 +611,13 @@ class GuestView:
             return
         _, visit, area, _ = scope
         if self.scope != binding:
-            self.scope, self.applied, self.retry_at, self.partial_payload = binding, None, 0., None
+            self.scope, self.applied, self.retry_at, self.retry_projection = binding, None, 0., None
         if self.activation_scope != binding:
             self.activation_receipts.clear()
         frame = client.gameplay.get("host_world", {}).get(KEY)
         if not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, visit):
             return
-        if self.note_scope == scope and (type(frame.get("note_revision")) is not int
+        if self.note_scope == binding and (type(frame.get("note_revision")) is not int
                                         or frame["note_revision"] < self.note_revision):
             return
         rows = frame.get("rows")
@@ -666,10 +666,9 @@ class GuestView:
         payload = _encode(rows, templates, displays, flags, notes, trackers, fallbacks=fallbacks)
         if self.applied == payload and not extra:
             return
-        if time.monotonic() < self.retry_at:
-            # A partial receipt can pace identical retries without delaying new progress.
-            if self.partial_payload is None or (self.partial_payload == payload and not extra):
-                return
+        projection = (payload, extra)
+        if self.retry_projection == projection and time.monotonic() < self.retry_at:
+            return
         try:
             if len(payload) > 1024:
                 reply = await client.bridge.command(PROJECT, visit, area, "body", *extra, timeout=1,
@@ -684,7 +683,7 @@ class GuestView:
             if not isinstance(error, (LocalCommandNotSubmitted, LocalCommandInvalidPayload)):
                 self.applied = None
             self.retry_at = time.monotonic() + 1
-            self.partial_payload = None
+            self.retry_projection = projection
             client.control.event("native_stock_guest_journal_unavailable", reason=str(error))
             return
         if self.scope == binding and self._binding(client) == binding:
@@ -697,8 +696,8 @@ class GuestView:
                 # A partial readback may already have changed the guest's journal.
                 self.applied = None
                 self.retry_at = time.monotonic() + 1
-                self.partial_payload = payload
+                self.retry_projection = (payload, ())
             else:
                 self.applied = payload
                 self.retry_at = 0.
-                self.partial_payload = None
+                self.retry_projection = None
