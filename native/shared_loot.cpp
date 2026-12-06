@@ -16,6 +16,7 @@
 #include "stock_prop_motion.hpp"
 #include "stock_temporary_activations.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>

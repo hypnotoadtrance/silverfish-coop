@@ -251,15 +251,18 @@
                 name += session_observation::world_package(parent) + '|';
             return name + RC::to_utf8_string(actor->GetPathName());
         }
-        name += "runtime:" +
-            RC::to_utf8_string(world.substr(0, world.find(STR('.')))) + ":" + std::to_string(profile.runtime_id);
+        const auto parent_package = RC::to_utf8_string(world.substr(0, world.find(STR('.'))));
+        name += "runtime:" + parent_package + ":" + std::to_string(profile.runtime_id);
         auto* level = static_cast<Unreal::AActor*>(actor)->GetLevel();
         if (level != object_field(runtime_crates.world.Get(), STR("PersistentLevel")))
         {
             if (!live(level)) return {};
-            auto path = RC::to_utf8_string(level->GetPathName());
-            if (!path.starts_with('/') || !path.ends_with(":PersistentLevel") ||
-                path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_/.:") != path.npos)
+            const auto path = RC::to_utf8_string(level->GetPathName());
+            constexpr std::string_view suffix = ":PersistentLevel";
+            if (!path.ends_with(suffix)) return {};
+            const auto object = std::string_view{path}.substr(0, path.size() - suffix.size());
+            const auto package = object.substr(0, object.find('.'));
+            if (!content_paths::object_path(object, 512) || !world_path::package(package) || package == parent_package)
                 return {};
             name.append("|").append(path);
         }
