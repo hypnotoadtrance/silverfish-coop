@@ -998,15 +998,17 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.stock_interaction_scope = lambda: scope
         client.provisional_crate_rolls = {}
         client.stock_pickup_slots = asyncio.Semaphore(1)
+        client.stopping = client.needs_travel = client.suspended = False
         result = {"native_loot_claim": {**self.item, "claimed_by": str(owner)}, "native_loot_crate": self.crate,
                   native_inventory_grant.PICKUP: {"guid": guid, "text": "(Ammo=1)", "owner": str(owner),
                                                   "epoch": self.epoch, "map": OBSERVATORY, "revision": 1}}
-        client.gameplay_action = AsyncMock(side_effect=[link.LinkError("lost response"), result])
+        client.gameplay_action = AsyncMock(side_effect=[link.LinkError("lost response"),
+                                                        link.LinkError("lost replay response"), result])
         target = f"world-loot:{projection.epoch}:{identity}:1"
         applied = await client.apply_stock_interaction(scope, operation, target)
         self.assertEqual(applied["native_loot_claim"]["guid"], guid)
-        self.assertEqual(client.gameplay_action.await_count, 2)
-        self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])
+        self.assertEqual(client.gameplay_action.await_count, 3)
+        self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 3)
         self.assertIn(identity, projection.retired)
         self.assertNotIn(identity, client.last_game[native_world_loot.KEY])
         self.assertEqual(client.guest_ui.pickup_revisions[guid], 1)

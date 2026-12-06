@@ -744,14 +744,16 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
         claim = {"actor": CASH_SOURCE, "class_path": SMALL_STACK.class_path, "epoch": EPOCH,
                  "owner": OWNER, "wallet_credit": CASH["cash"]}
         client = SimpleNamespace(
+            _same_stock_input_visit=Mock(return_value=True), suspended=False,
             stock_interaction_scope=lambda: scope, stock_pickup_slots=asyncio.Semaphore(2),
             invite={"character_id": OWNER}, control=Mock(),
             resident_placed_pickup_view=Mock(spec=pickup.GuestView, retire=AsyncMock()),
             gameplay_action=AsyncMock(side_effect=[party.RuleError(pickup.BRIDGE_BUSY),
                                                   {native_loose_pickup.PROOF: claim}]),
         )
+        client.request_resident_pickup = service.Client.request_resident_pickup.__get__(client)
         value = pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)
-        await service.Client.finish_resident_placed_pickup(client, scope, OPERATION, value)
+        await service.Client.finish_resident_placed_pickup(client, scope, SAVE, OPERATION, value)
         self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])
         client.resident_placed_pickup_view.retire.assert_awaited_once_with(client, scope, CASH_SOURCE, SMALL_STACK.class_path)
 

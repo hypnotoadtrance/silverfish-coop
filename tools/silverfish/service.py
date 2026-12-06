@@ -136,6 +136,11 @@ _GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
+_STOCK_PICKUP_RETRY_REASONS = frozenset((
+    native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY, resident_drops.PENDING,
+    "guest_not_active", "native_actions_busy", "game_snapshot_unavailable", "native_loot_bridge_busy",
+    "native_placed_pickup_owner_unavailable",
+))
 # Cap early refreshes during bursts without changing the ordinary snapshot fallback.
 _GAMEPLAY_CHANGE_INTERVAL = link.STATE_INTERVAL
 GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start", "native-quest-turnin", "native-quest-list",
@@ -9721,38 +9726,54 @@ class Client:
             except ValueError:
                 continue
 
-    async def finish_resident_placed_pickup(self, scope, operation, target):
+    def _same_stock_input_visit(self, scope, save_scope):
+        game = self.last_game
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        return (not self.stopping and not self.needs_travel and self.expected_zone == scope[2]
+                and (self.host_session, self.zone_epoch, game.get("map"), pawn, game.get("save_scope"))
+                == (*scope, save_scope) and game.get("state") in ("connected", "disconnected"))
+
+    async def request_resident_pickup(self, scope, save_scope, action, operation, target, **options):
+        delay = .12
+        while self._same_stock_input_visit(scope, save_scope):
+            # Keep the consumed stock press and its operation ID through link
+            # loss so the host can return the original result on reattach.
+            if not self.suspended and self.stock_interaction_scope() == scope:
+                async with self.stock_pickup_slots:
+                    if (self._same_stock_input_visit(scope, save_scope) and not self.suspended
+                            and self.stock_interaction_scope() == scope):
+                        try:
+                            return await self.gameplay_action(action, operation, target, **options)
+                        except link.LinkError:
+                            pass
+                        except RuntimeError as error:
+                            if str(error) != "game_connection_unavailable":
+                                raise
+                        except ValueError as error:
+                            if str(error) not in _STOCK_PICKUP_RETRY_REASONS:
+                                raise
+            await asyncio.sleep(delay)
+            delay = min(.65, delay * 2)
+        raise ValueError("The stock pickup visit changed")
+
+    async def finish_resident_placed_pickup(self, scope, save_scope, operation, target):
         _, source, class_path = native_resident_placed_pickup.parse_target(target)
         view = self.resident_placed_pickup_view
         try:
-            for delay in (0., .12, .28, .45):
-                if delay:
-                    await asyncio.sleep(delay)
-                async with self.stock_pickup_slots:
-                    if self.stock_interaction_scope() != scope:
-                        return
-                    try:
-                        reply = await self.gameplay_action(native_resident_placed_pickup.ACTION, operation, target)
-                        break
-                    except ValueError as error:
-                        if str(error) not in (native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY):
-                            raise
-                    except link.LinkError:
-                        continue
-            else:
-                self.control.event("native_resident_placed_pickup_reply_deferred", operation_id=operation, source=source)
-                return
+            reply = await self.request_resident_pickup(
+                scope, save_scope, native_resident_placed_pickup.ACTION, operation, target)
         except (OSError, RuntimeError, ValueError) as error:
-            if self.stock_interaction_scope() == scope:
-                with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    if str(error) == "native_placed_pickup_already_claimed":
-                        await view.retire(self, scope, source, class_path)
-                    else:
-                        await view.restore(self, scope, source, class_path)
+            if not self._same_stock_input_visit(scope, save_scope) or self.stock_interaction_scope() != scope:
+                return
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                if str(error) == "native_placed_pickup_already_claimed":
+                    await view.retire(self, scope, source, class_path)
+                else:
+                    await view.restore(self, scope, source, class_path)
             self.control.event("interaction_rejected", operation_id=operation, reason=str(error))
             return
 
-        if self.stock_interaction_scope() != scope:
+        if not self._same_stock_input_visit(scope, save_scope) or self.stock_interaction_scope() != scope:
             return
         claimed = reply.get(native_loose_pickup.PROOF, {})
         inventory = reply.get(native_inventory_grant.PICKUP)
@@ -9780,15 +9801,8 @@ class Client:
             self.control.event("native_resident_placed_pickup_projection_deferred", operation_id=operation, reason=str(error))
 
     async def finish_resident_drop_report(self, scope, save_scope, operation, target):
-        def same_visit():
-            game = self.last_game
-            pawn = game.get("pawns", {}).get("local", {}).get("name")
-            return (not self.stopping and not self.needs_travel and self.expected_zone == scope[2]
-                    and (self.host_session, self.zone_epoch, game.get("map"), pawn, game.get("save_scope"))
-                    == (*scope, save_scope) and game.get("state") in ("connected", "disconnected"))
-
         delay = .1
-        while same_visit():
+        while self._same_stock_input_visit(scope, save_scope):
             # The stock event was consumed when it entered this worker. Keep its
             # operation until the same pawn can send it again after a link interruption.
             if not self.suspended and self.stock_interaction_scope() == scope:
@@ -9801,7 +9815,7 @@ class Client:
                 except ValueError as error:
                     if str(error) not in (resident_drops.PENDING, "guest_not_active", "native_actions_busy",
                                           "game_snapshot_unavailable", "native_drop_scope_unavailable"):
-                        if (same_visit() and self.stock_interaction_scope() == scope
+                        if (self._same_stock_input_visit(scope, save_scope) and self.stock_interaction_scope() == scope
                                 and (metadata := self.resident_world_loot_metadata(scope))):
                             actor = json.loads(target)["actor"]
                             with contextlib.suppress(OSError, RuntimeError):
@@ -9954,10 +9968,11 @@ class Client:
                                         scope, save_scope, operation, target, source, latest_drop_source.get(source)))
                                     drop_requests[operation] = latest_drop_source[source] = task
                         self.publish_resident_drop_motion(scope, selected, drop_requests)
-                    for operation, target in placed_pickups:
-                        key = scope, target
-                        if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:
-                            pickups[key] = asyncio.create_task(self.finish_resident_placed_pickup(scope, operation, target))
+                        for operation, target in placed_pickups:
+                            key = scope, target
+                            if key not in pickups and len(pickups) < _LOCAL_STOCK_INPUT_BACKLOG:
+                                pickups[key] = asyncio.create_task(self.finish_resident_placed_pickup(
+                                    scope, selected, operation, target))
                 if scope is not None:
                     for operation, target in inputs:
                         loot = native_world_loot.target_parts(target)
@@ -10287,18 +10302,18 @@ class Client:
                     settlement, origin = acknowledgement, roll_id
                     target = f"{claim}@{origin}@{scope[1]}"
 
-        retry_link = resident and action in (
+        recoverable = resident and action in (
             native_loot.CLAIM, resident_drops.CLAIM, native_resident_placed_pickup.ACTION)
+        save_scope = self.last_game.get("save_scope")
         while True:
             try:
+                if recoverable:
+                    return await self.request_resident_pickup(
+                        scope, save_scope, action, operation, target, defer_pickup_cue=True)
                 async with self.stock_pickup_slots:
                     if self.stock_interaction_scope() != scope:
                         raise ValueError("The stock pickup visit changed")
                     return await self.gameplay_action(action, operation, target, defer_pickup_cue=True)
-            except link.LinkError:
-                if not retry_link or self.stock_interaction_scope() != scope:
-                    raise
-                retry_link = False
             except ValueError as error:
                 if settlement is None or str(error) != native_loot.CLAIM_ORIGIN_PENDING:
                     raise

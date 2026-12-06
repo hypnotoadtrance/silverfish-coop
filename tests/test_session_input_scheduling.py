@@ -2271,15 +2271,18 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         identity = native_world_loot.crate_identity(origin, guid)
         pending = ValueError(native_loot.CLAIM_ORIGIN_PENDING)
         missing = service.link.LinkError("lost pickup reply")
+        busy = ValueError("native_actions_busy")
         result = {"picked": guid}
         attempt = call(native_loot.CLAIM, "claim", f"{claim}@{origin}@{epoch}", defer_pickup_cue=True)
 
         for sequence in ((missing, pending, result), (pending, missing, result),
-                         (missing, pending, missing), (pending, missing, pending)):
+                         (missing, pending, missing, busy, result), (pending, missing, pending)):
             with self.subTest(sequence=sequence):
                 client = self.guest(AsyncMock())
                 client.stock_interaction_scope = Mock(return_value=scope)
-                client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True}
+                client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+                client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "state": "connected", "map": OBSERVATORY,
+                                    "save_scope": "e" * 32, "pawns": {"local": {"name": scope[3]}}}
                 client.stock_pickup_slots = asyncio.Semaphore(1)
                 settlement = asyncio.get_running_loop().create_future()
                 client.provisional_crate_rolls[crate] = (scope, {"id": origin}, settlement)
@@ -2786,6 +2789,80 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(client.world_loot_wake.is_set(), changed is None)
                 client.bridge.command.assert_not_called()
 
+    async def test_resident_placed_pickup_recovers_a_lost_reply_only_in_the_original_visit(self):
+        pickup = native_resident_placed_pickup
+        session, epoch, save, operation = (key * 32 for key in "abcd")
+        level = f"{OBSERVATORY}.Observitory_P:PersistentLevel"
+        pawn = f"Player_FP_C {level}.Player_FP_C_1"
+        scope = session, epoch, OBSERVATORY, pawn
+        source = f"{level}.Bandage_BP_C_2"
+        item_class = "/Game/Classes/Items/Bandage_BP.Bandage_BP_C"
+        target = pickup.target(epoch, source, item_class)
+        claim = {"actor": source, "class_path": item_class, "map": OBSERVATORY,
+                 "epoch": epoch, "owner": "guest", "guid": "e" * 32, "mode": 0}
+        inventory = {"guid": claim["guid"]}
+        reply = {"ok": True, service.native_loose_pickup.PROOF: claim,
+                 service.native_inventory_grant.PICKUP: inventory}
+
+        for changed in (None, "save", "pawn", "epoch"):
+            with self.subTest(changed=changed):
+                client = self.guest(AsyncMock())
+                client.transport.game_access = True
+                client.host_session, client.zone_epoch, client.expected_zone = scope[:3]
+                client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": save,
+                                    "pawns": {"local": {"name": pawn}}}
+                client.resident_placed_pickup_view = SimpleNamespace(retire=AsyncMock(), present_claim=AsyncMock(),
+                                                                     restore=AsyncMock())
+                client.guest_ui.present_pickup = AsyncMock(return_value=(None, True))
+                receipts = {}
+                lost = asyncio.Event()
+
+                async def request(payload, *, timeout):
+                    self.assertEqual((payload["action"], payload["operation_id"], payload["target"]),
+                                     (pickup.ACTION, operation, target))
+                    if client.transport.request.await_count == 3:
+                        return {"ok": False, "error": "native_actions_busy"}
+                    if operation in receipts:
+                        return receipts[operation]
+                    if client.transport.request.await_count == 1:
+                        return {"ok": False, "error": pickup.PENDING}
+                    receipts[operation] = reply
+                    client.last_game["state"] = "disconnected"
+                    client.transport.connected = client.transport.game_access = False
+                    lost.set()
+                    raise service.link.LinkError("connection interrupted after the host committed the pickup")
+
+                client.transport.request.side_effect = request
+                task = asyncio.create_task(client.finish_resident_placed_pickup(scope, save, operation, target))
+                try:
+                    await asyncio.wait_for(lost.wait(), 1)
+                    await asyncio.sleep(1.05)
+                    self.assertFalse(task.done())
+                    self.assertEqual(client.transport.request.await_count, 2)
+                    client.guest_ui.present_pickup.assert_not_awaited()
+                    client.transport.connected = client.transport.game_access = True
+                    client.last_game["state"] = "connected"
+                    if changed == "pawn":
+                        client.last_game["pawns"]["local"]["name"] = pawn + "0"
+                    elif changed == "save":
+                        client.last_game["save_scope"] = "f" * 32
+                    elif changed == "epoch":
+                        client.zone_epoch = "f" * 32
+                    await asyncio.wait_for(task, 1.25)
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+                self.assertEqual(receipts, {operation: reply})
+                self.assertEqual(client.transport.request.await_count, 4 if changed is None else 2)
+                client.resident_placed_pickup_view.restore.assert_not_awaited()
+                if changed is None:
+                    client.guest_ui.present_pickup.assert_awaited_once_with(client, scope, operation, claim, inventory, ANY)
+                    client.resident_placed_pickup_view.retire.assert_awaited_once_with(client, scope, source, item_class)
+                else:
+                    client.guest_ui.present_pickup.assert_not_awaited()
+                    client.resident_placed_pickup_view.retire.assert_not_awaited()
+
     async def test_resident_stock_wake_feeds_pickup_and_crate_through_one_fifo_drain(self):
         client = self.guest(AsyncMock())
         client.bridge = bridge = runtime.Bridge(Path("unused"), None)
@@ -2856,7 +2933,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         bridge.local_bridge.read_input.assert_called_once()
         client.finish_crate_interaction.assert_awaited_once_with(scope, ANY, crate, 2, "resident_stock_input", None)
         client.finish_resident_placed_pickup.assert_awaited_once_with(
-            scope, ANY, service.native_resident_placed_pickup.target(epoch, source, class_path),
+            scope, selected, ANY, service.native_resident_placed_pickup.target(epoch, source, class_path),
         )
 
     async def test_resident_pickup_wake_keeps_current_receipts_until_the_worker_observes_the_exact_visit(self):
@@ -2932,7 +3009,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                     f"world-loot:{projection}:{item}:2",
                 )
                 client.finish_resident_placed_pickup.assert_awaited_once_with(
-                    current, uuid.uuid5(bridge.input_namespace, f"{session}:{active}:{selected}:placed-pickup:2").hex, placed,
+                    current, selected, uuid.uuid5(bridge.input_namespace, f"{session}:{active}:{selected}:placed-pickup:2").hex, placed,
                 )
 
                 # Once the destination changes, an already buffered receipt cannot use the stale view.
