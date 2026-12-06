@@ -182,6 +182,8 @@ The invitation fingerprint covers the game build, co-op runtime, and mod release
 
 After an unexpected return to title, open the role's `run/status.json` inside the co-op workspace. For a bug report, copy `recent_faults` along with your mod build and what you were doing. Those entries record worker names, exception types, and code locations. The host uses `campaigns/<campaign>/run`, and guests use `clients/<profile>/run`.
 
+If the game closes to desktop, copy the newest report folder from `%LOCALAPPDATA%\SilverFish\Saved\Crashes` before relaunching. Include its `CrashContext.runtime-xml` and `UEMinidump.dmp`, the matching log under `Saved\Logs` if present, and `SilverFish\Binaries\Win64\ue4ss\UE4SS.log` from the game installation if its timestamp matches the session. Include the mod build, map, number of connected players, and the actions in progress. For trading, note which NPCs had open menus and whether anyone had just changed equipment.
+
 Use the guest's `stop` action to close that guest instance. Use the host's `checkpoint` and `stop` actions for a saved shutdown.
 
 ## Party HUD
