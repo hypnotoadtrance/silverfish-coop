@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 from uuid import UUID
 
-from tools.silverfish import native_board_contract as board, native_stock_quest_journal as journal, party, runtime
+from tools.silverfish import (
+    native_board_contract as board, native_inventory_layout as layout, native_stock_quest_journal as journal, party, runtime,
+)
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY
 
@@ -679,6 +681,60 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.assert_awaited_once_with(journal.DIALOGUE, PHOTO_MAP, operation, activation, *PHOTO_BINDING,
                                                 timeout=2, update_status=False)
         self.assertEqual(view.next_capture, 0.)
+
+    async def test_guest_retries_quest_reports_until_the_same_host_visit_is_ready(self):
+        actor = f"{PHOTO_LEVEL}.Quest_Trigger_BP_C_1"
+        step = journal.DialogueInput(PHOTO_SCOPE, 7, f"!step|{actor}|Jmr_CrossRoads|1|2")
+        photo = journal.PhotoInput(PHOTO_SCOPE, 8, PHOTO_BODY)
+        for record, refusal, method in (
+            (step, "stock_dialogue_scope_unavailable", "record_dialogue"),
+            (photo, "stock_photo_scope_unavailable", "record_photo"),
+        ):
+            with self.subTest(action=record.action):
+                relay = layout.GuestPersonalActions()
+                self.addAsyncCleanup(relay.close)
+                host = self.photo_host()
+                host.last_seen = journal.time.monotonic()
+                host.last_game.pop(journal.PHOTO_VISIT)
+                dispatch = getattr(journal.HostView(), method)
+                host_bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+                    {record.result_key: refusal}, {record.result_key: "applied"},
+                ]))
+
+                async def deliver(action, operation, target):
+                    self.assertEqual(action, record.action)
+                    return await dispatch(host, host_bridge, "photographer", CHARACTER, operation, target)
+
+                inputs = iter([[record]])
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": PHOTO_SCOPE[2]},
+                    stock_interaction_scope=lambda: (SESSION, VISIT, PHOTO_MAP, PHOTO_PAWN),
+                    invite={"character_id": CHARACTER},
+                    control=Mock(),
+                    stock_quest_journal=SimpleNamespace(applied=True),
+                    bridge=SimpleNamespace(local_bridge=object(), input_namespace=UUID(CHARACTER),
+                                           resident_personal_inputs=lambda **_: next(inputs, []),
+                                           wake_guest_update=Mock()),
+                    gameplay_action=AsyncMock(side_effect=deliver),
+                )
+                self.assertTrue(await relay.poll(client, True))
+                self.assertTrue(await relay.task)
+                host_bridge.command.assert_not_awaited()
+                host.last_game[journal.PHOTO_VISIT] = PHOTO_NATIVE_VISIT
+                self.assertTrue(await relay.poll(client, True))
+                relay.next_retry = 0.
+                self.assertTrue(await relay.poll(client, True))
+                self.assertTrue(await relay.task)
+                self.assertEqual(host_bridge.command.await_count, 1)
+                self.assertTrue(await relay.poll(client, True))
+                relay.next_retry = 0.
+                self.assertTrue(await relay.poll(client, True))
+                self.assertFalse(await relay.task)
+                self.assertFalse(await relay.poll(client, True))
+                expected = call(record.action, record.operation(UUID(CHARACTER)), record.target)
+                self.assertEqual(client.gameplay_action.await_args_list, [expected] * 3)
+                self.assertEqual(host_bridge.command.await_args_list, [host_bridge.command.await_args] * 2)
+                self.assertTrue(client.stock_quest_journal.applied)
 
     async def test_dialogue_turnin_keeps_the_selection_and_visit_through_stock_settlement(self):
         speaker = f"NPC_Guide_C {PHOTO_LEVEL}.NPC_Guide_C_1"

@@ -46,8 +46,8 @@ _RETRYABLE = {
     "native_passive_tick_host_unavailable", "native_passive_tick_owner", "native_passive_tick_reply_unavailable",
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
     "native_guest_flare_receipt_unavailable",
-    "stock_photo_owner_unavailable", "stock_photo_reply_unavailable",
-    "stock_dialogue_reply_unavailable",
+    "stock_photo_owner_unavailable", "stock_photo_reply_unavailable", "stock_photo_scope_unavailable",
+    "stock_dialogue_reply_unavailable", "stock_dialogue_scope_unavailable",
     "native_sealed_package_owner_unavailable", "native_sealed_package_reply_unavailable",
 }
 

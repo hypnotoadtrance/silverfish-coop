@@ -126,11 +126,9 @@ std::uint64_t journal::observe_host_photo(const census::Snapshot& host)
 {
     if (!U::IsInGameThreadRaw()) return 0;
     auto* save = host_save(host);
-    if (!save)
-    {
-        photo_host = {};
-        return 0;
-    }
+    // An incomplete sample suspends settlement. Keep the receipts until a
+    // qualified binding changes or the resident session clears the journal.
+    if (!save) return 0;
     auto* pawn = host.pawns.front().actor;
     if (photo_host.world.Get() != host.world || photo_host.save.Get() != save ||
         photo_host.pawn.Get() != pawn || photo_host.controller.Get() != host.controller ||
