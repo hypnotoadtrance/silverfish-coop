@@ -6578,6 +6578,14 @@ namespace
         return error;
     }
 
+    bool resident_local_holds_drop(RC::Unreal::UObject* pawn, RC::Unreal::UObject* actor)
+    {
+        namespace rf = silverfish::weather_reflection;
+        auto* box = rf::object_field(actor, STR("Box"));
+        return box && (rf::object_field(pawn, STR("HeldObject")) == actor ||
+            rf::object_field(rf::object_field(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == box);
+    }
+
     escrow::ClaimResult claim_resident_drop(const silverfish::session_observation::HostRoster& roster,
         RC::Unreal::UObject* stock, RC::Unreal::UObject* pawn, RC::Unreal::UObject* owner,
         std::string_view scope, std::span<const std::string_view> fields)
@@ -6605,7 +6613,7 @@ namespace
                 bound->scope != scope || bound->guid != guid)
                 return {false, "native_drop_escrow_scope"};
             body = motion::resolve_stock_drop_body(roster.world, scope, bound->reference);
-            if (body && (motion::ordinary_host_holds_item(roster.world, body, stock) ||
+            if (body && (resident_local_holds_drop(roster.pawn, body) ||
                 silverfish::native_stock_host_guest_prop::ordinary_guest_holds_item(roster.world, body, stock)))
                 return {false, "native_drop_held"};
         }
@@ -6651,17 +6659,19 @@ namespace
         RC::Unreal::UObject* stock, std::string_view scope, std::span<const std::string_view> fields)
     {
         namespace motion = silverfish::native_stock_prop_motion;
-        namespace rf = silverfish::weather_reflection;
         const auto slot = fields[6], guid = fields[7], original = fields[8];
         discard_resident_escrows(roster.world);
-        const auto entry = find_resident_escrow(slot);
-        if (entry == resident_escrows.end() || !entry->adopted || !entry->drop || !entry->pickup_flag.empty() ||
-            !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != fields[5] ||
-            entry->rows.size() != 1 || entry->rows.front().guid != guid) return 0;
+        if (std::ranges::any_of(resident_drop_claims, [&](const auto& claim) {
+            return claim.stock.Get() == stock && claim.scope == scope && claim.slot == slot;
+        })) return 0;
         const auto prior = std::ranges::find(resident_drop_bodies, slot, &ResidentDropBodyBinding::slot);
         if (prior != resident_drop_bodies.end())
             return prior->stock.Get() == stock && prior->scope == scope && prior->guid == guid &&
                 motion::resolve_stock_drop_body(roster.world, scope, prior->reference) ? prior->reference : 0;
+        const auto entry = find_resident_escrow(slot);
+        if (entry == resident_escrows.end() || !entry->adopted || !entry->drop || !entry->pickup_flag.empty() ||
+            !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != fields[5] ||
+            entry->rows.size() != 1 || entry->rows.front().guid != guid) return 0;
         if (resident_drop_bodies.size() >= 64 || !motion::can_publish_adopted_loot(roster.world, scope)) return 0;
         std::array<double, 9> pose{};
         for (std::size_t index = 0; index < pose.size(); ++index)
@@ -6679,8 +6689,7 @@ namespace
                 silverfish::native_transport::find_resident_dropped_actor(roster.world, roster.pawn, original));
             auto* box = motion::carry_item_body(roster.world, actor, true);
             if (!box || RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != entry->rows.front().class_path ||
-                rf::object_field(roster.pawn, STR("HeldObject")) == actor ||
-                rf::object_field(rf::object_field(roster.pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == box)
+                resident_local_holds_drop(roster.pawn, actor))
                 return 0;
         }
         else

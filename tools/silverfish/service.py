@@ -5928,6 +5928,7 @@ class Host:
             except party.RuleError as error:
                 if str(error) != resident_drops.PENDING:
                     self.control.event("native_resident_inventory_drop_refused", reason=str(error))
+        self.resident_drops.schedule_stock_body(self, bridge)
         rows = self.resident_drops.view(self, "host")
         game = self.last_game
         rolls = native_loot.published_for_host(self, area)

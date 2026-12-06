@@ -281,6 +281,20 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
         local_settled.set()
     _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
     projected_actor = actor
+    if case.kind == "rifle" and _typed_body_probe(shared, case):
+        receipt = await _receipt(worker, PUBLISHED, case, "host", guid)
+        key = receipt["drop_id"]
+        await _action(fixture, 119, f"nearby-0|{actor}", "stock-drop-positioned")
+        assert not await _action(fixture, 118, f"grab-original|{actor}", "stock-drop-grip-held")
+        try:
+            observed = worker.resident_drops.motion
+            await wait_for(lambda: observed.get(key, (None, None))[1] == native_resident_inventory_drop.Motion.HELD,
+                           "the original stock grip to reach the drop ledger", timeout=5)
+            await asyncio.sleep(native_resident_inventory_drop.BODY_SETTLE_DELAY + .15)
+            assert key not in worker.resident_drops.bodies
+            _write(shared, identity, case, "local-grip-preserved", drop_id=key, actor=actor)
+        finally:
+            assert not await _action(fixture, 118, f"release-original|{actor}", "stock-drop-grip-released")
     if case.owner == "a" and _typed_body_probe(shared, case):
         projected_actor = await _inspect_typed_body(shared, identity, fixture, case, worker)
         assert projected_actor != actor
@@ -578,10 +592,11 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         settled = born["settled"]
         if _typed_body_probe(shared, case):
             drop_id = published["drop_id"]
-            await wait_for(lambda: host.resident_drops.motion.get(drop_id, (None, None))[1] ==
-                           native_resident_inventory_drop.Motion.SETTLED, "the original drop motion to settle", timeout=7)
-            reference = await host.resident_drops.bind_stock_body(host, engine.bridge, drop_id)
-            assert reference, "The exact drop escrow did not bind a stock body"
+            if case.kind == "rifle":
+                preserved = await _read(shared, identity, case, "local-grip-preserved")
+                assert preserved["drop_id"] == drop_id
+            _, reference = await wait_for(lambda: host.resident_drops.bodies.get(drop_id),
+                                          "the ordinary host tick to bind the settled drop body", timeout=9)
             actor, item_class, rounds, *_ = await _action(
                 fixture, 118, f"inspect-body|{reference}", "stock-drop-replica")
             assert (item_class, int(rounds)) == (case.class_path, case.rounds)
@@ -643,6 +658,16 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
         no_save(engine, checkpoint, revision, before)
         assert await _receipt(host, PUBLISHED, case, owner, dropped) == published
         assert await _receipt(host, CLAIMED, case, owner, dropped) == claim
+        if _typed_body_probe(shared, case):
+            local = host.last_game["pawns"]["local"]["name"]
+            try:
+                await engine.bridge.command(native_resident_inventory_drop.COMMAND, "claim", "host", local,
+                                            claim["drop_id"], f"SFCoop_{claim['drop_id']}", dropped,
+                                            uuid.uuid4().hex, timeout=2, update_status=False)
+            except native_resident_inventory_drop.DropRefused as error:
+                assert str(error) == "native_drop_already_claimed", error
+            else:
+                raise AssertionError("The native escrow allowed a second claim of an already collected drop")
         heard_on_host = None
         if case.kind == "rifle":
             operation = claim["operation_id"]

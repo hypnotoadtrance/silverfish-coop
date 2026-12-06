@@ -1,6 +1,7 @@
 """Settle whole and split stock inventory drops and reclaims in memory."""
 
 from collections import OrderedDict
+import asyncio
 from dataclasses import dataclass
 from enum import IntEnum
 from hashlib import sha256
@@ -37,6 +38,9 @@ HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
 POSE_TAG = b"SFD1"
 _POSE = struct.Struct("!16s16sQB9f")
 HOLD_TIMEOUT = 2.0
+BODY_SETTLE_DELAY = .45
+BODY_RETRY_DELAY = 1.0
+BODY_BIND_ATTEMPTS = 3
 MAX_REPORT_BYTES = 16 * 1024
 ACTIONS = (REPORT, CLAIM)
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
@@ -300,12 +304,39 @@ class HostDrops:
         self.retired_slots = set()
         self.retired_origins = OrderedDict()
         self.bodies = {}
+        self.body_binding = None
+        self.body_attempts = {}
 
-    async def bind_stock_body(self, host, bridge, drop_id):
-        epoch, game = host.zone_epoch, host.last_game
+    def schedule_stock_body(self, host, bridge):
+        if self.body_binding and not self.body_binding[1].done():
+            return
+        self.body_binding = None
+        if (self.applying or self.pending or host.native_checkpoint_unsafe or host.transitioning or host.stopping
+                or not any(peer.get("connected") for peer in host.native_recipients().values())):
+            return
+        now, epoch, area = time.monotonic(), host.zone_epoch, host.last_game.get("map")
+        rows = host.party.get(record.STATE, {})
+        for drop_id, (_, motion, _, deadline) in self.motion.items():
+            if (motion != Motion.SETTLED or now < deadline - HOLD_TIMEOUT + BODY_SETTLE_DELAY
+                    or drop_id in self.bodies):
+                continue
+            origin, row = self.actors.get(drop_id), rows.get(drop_id)
+            if (not origin or origin[0] != epoch or not row or row["map"] != area
+                    or row["claim_id"] is not None or row.get("enemy") or not row["escrow"].get("pending")):
+                continue
+            attempts, retry = self.body_attempts.get(drop_id, (0, 0.))
+            if attempts >= BODY_BIND_ATTEMPTS or now < retry:
+                continue
+            self.body_attempts[drop_id] = attempts + 1, now + BODY_RETRY_DELAY
+            self.body_binding = drop_id, asyncio.create_task(self.bind_stock_body(host, bridge, drop_id, epoch))
+            break
+
+    async def bind_stock_body(self, host, bridge, drop_id, epoch):
+        game = host.last_game
         row = host.party.get(record.STATE, {}).get(drop_id)
         origin = self.actors.get(drop_id)
-        if (self.applying or self.pending or host.transitioning or host.stopping or game.get("state") != "hosting"
+        if (host.zone_epoch != epoch or self.applying or self.pending or host.transitioning or host.stopping
+                or game.get("state") != "hosting"
                 or not row or row["map"] != game.get("map") or row["claim_id"] is not None or row.get("enemy")
                 or not origin or origin[0] != epoch):
             return None
@@ -318,7 +349,6 @@ class HostDrops:
         if not local:
             return None
         pose = tuple(str(value) for name in ("position", "rotation", "scale") for value in sample[2][name])
-        self.applying = True
         try:
             reply = await bridge.command(
                 COMMAND, "bind", "host", local, drop_id, row["escrow"]["slot"], row["guid"],
@@ -326,15 +356,22 @@ class HostDrops:
             )
         except DropRefused:
             return None
-        finally:
-            self.applying = False
+        except (OSError, RuntimeError, TimeoutError, ValueError):
+            # The native bind is idempotent. A later pass can recover its exact
+            # reference if a competing bridge command or a lost reply interrupted this attempt.
+            return None
         if (host.zone_epoch, host.last_game.get("map"), reply["map"]) != (epoch, row["map"], row["map"]):
+            return None
+        current = host.party.get(record.STATE, {}).get(drop_id)
+        if not current or current["claim_id"] is not None:
             return None
         reference = reply["reference"]
         self.bodies[drop_id] = epoch, reference
         # The previous reporter may be on a different machine and clock.
         self.motion.pop(drop_id, None)
         self.outgoing.pop(drop_id, None)
+        host.control.event("native_resident_inventory_drop_body_bound", drop_id=drop_id, guid=row["guid"],
+                           owner=row["owner"], reference=reference)
         return reference
 
     def retire_original(self, host, character, epoch, identity):
@@ -349,7 +386,8 @@ class HostDrops:
         for drop_id, (visit, donor, _) in self.actors.items():
             if (visit, donor) != owner or native_world_loot.player_drop_identity(drop_id) != identity:
                 continue
-            if self.bodies.get(drop_id, (None,))[0] == visit:
+            if (self.bodies.get(drop_id, (None,))[0] == visit or
+                    self.body_binding and self.body_binding[0] == drop_id and not self.body_binding[1].done()):
                 return False
             ledger = host.party.get(record.STATE, {})
             row = ledger.get(drop_id)
@@ -362,6 +400,7 @@ class HostDrops:
             del self.actors[drop_id]
             self.motion.pop(drop_id, None)
             self.outgoing.pop(drop_id, None)
+            self.body_attempts.pop(drop_id, None)
             self.retired_origins[identity] = owner
             if len(self.retired_origins) > record.MAX_DROPS:
                 self.retired_origins.popitem(last=False)
@@ -596,6 +635,7 @@ class HostDrops:
             self.motion.pop(drop_id, None)
             self.outgoing.pop(drop_id, None)
             self.bodies.pop(drop_id, None)
+            self.body_attempts.pop(drop_id, None)
             if original["escrow"].get("pending") is True:
                 self.retired_slots.add(slot)
 

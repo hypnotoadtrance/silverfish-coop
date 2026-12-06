@@ -86,6 +86,7 @@ namespace
     {
         U::FWeakObjectPtr object, box, display_type, item_base;
         U::FWeakObjectPtr interaction, begin, converter, add_inventory;
+        U::FWeakObjectPtr waiting_stock_body;
         bool begin_veto{}, stock_original{}, enemy_original{}, restored_stock_drop{};
         unsigned stock_reference{};
     };
@@ -262,8 +263,20 @@ namespace
 
     void restore_pickup_preview(Projection& entry);
 
+    void reveal_waiting_stock_body(Projection& entry)
+    {
+        auto* actor = static_cast<U::AActor*>(entry.actor.waiting_stock_body.Get());
+        entry.actor.waiting_stock_body.Reset();
+        if (mutable_actor(actor))
+        {
+            actor->SetActorHiddenInGame(false);
+            actor->SetActorEnableCollision(true);
+        }
+    }
+
     void clear(Projection& entry, bool retire_original = false)
     {
+        reveal_waiting_stock_body(entry);
         auto& [projection, lease] = entry;
         if (projection.stock_reference)
         {
@@ -1546,15 +1559,31 @@ namespace
 
         if (entry.actor.object.Get() != actor)
         {
-            if (owner_holds_original(entry, entry.actor.object.Get()))
-                return "stock_drop_projection_stock_body_original_held";
+            bool original_held = owner_holds_original(entry, entry.actor.object.Get());
             if (local_original && local_original != actor)
             {
                 auto* pawn = next.pawn.Get();
-                if (local_original->GetClassPrivate() != type ||
-                    object(pawn, STR("HeldObject")) == local_original ||
-                    object(object(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == object(local_original, STR("Box")))
-                    return "stock_drop_projection_stock_body_original_held";
+                auto* local_box = object(local_original, STR("Box"));
+                if (local_original->GetClassPrivate() != type || !local_box)
+                    return "stock_drop_projection_original_unqualified";
+                original_held |= object(pawn, STR("HeldObject")) == local_original ||
+                    object(object(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == local_box;
+            }
+            if (original_held)
+            {
+                // The source can start a stock grip after its last settled report.
+                // Keep that local grip, then switch to the one shared pickup source.
+                if (!next.host && entry.actor.waiting_stock_body.Get() != actor)
+                {
+                    reveal_waiting_stock_body(entry);
+                    if (actor->GetActorEnableCollision() && boolean(actor, STR("bHidden"), false))
+                    {
+                        entry.actor.waiting_stock_body = actor;
+                        actor->SetActorHiddenInGame(true);
+                        actor->SetActorEnableCollision(false);
+                    }
+                }
+                return "stock_drop_projection_stock_body_original_held";
             }
             Projection attached;
             attached.lease = next;

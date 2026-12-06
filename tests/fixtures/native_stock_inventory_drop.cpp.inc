@@ -1,15 +1,8 @@
 // Included after the private stock placed pickup fixture.
 #include <charconv>
 #include <map>
-#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
-namespace silverfish::stock_drop_fixture
-{
-    loot_escrow::StockDropBody materialize(RC::Unreal::UWorld*, RC::Unreal::UObject*, RC::Unreal::UObject*,
-        std::string_view, const std::array<double, 9>&);
-    unsigned publish(RC::Unreal::UWorld*, RC::Unreal::AActor*);
-    RC::Unreal::AActor* resolve(RC::Unreal::UWorld*, unsigned);
-}
-#endif
+#include "save_scope.hpp"
+#include "stock_prop_motion.hpp"
 namespace
 {
     constexpr auto stock_drop_screen_class = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C");
@@ -442,9 +435,6 @@ namespace
         return grabbed ? "stock-drop-grip-held" : "stock_drop_fixture_grip_unverified";
     }
 
-#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
-    U::FWeakObjectPtr materialized_drop;
-
     std::string stock_drop_replica_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn,
         const ZoneFixtureRequest& request, std::string_view action, std::string_view id)
     {
@@ -452,7 +442,10 @@ namespace
         const auto parsed = std::from_chars(id.data(), id.data() + id.size(), reference);
         if (parsed.ec != std::errc{} || parsed.ptr != id.data() + id.size() || !reference)
             return "stock_drop_fixture_replica_reference_unqualified";
-        auto* actor = silverfish::stock_drop_fixture::resolve(world, reference);
+        namespace props = silverfish::native_stock_prop_motion;
+        auto* connection = object_field(object_field(world, STR("NetDriver")), STR("ServerConnection"));
+        auto* actor = connection ? props::resolve_guest_stock_drop_body(world, connection, reference)
+            : props::resolve_stock_drop_body(world, silverfish::native_save_scope::selected_id(), reference);
         if (!actor) return "stock_drop_waiting_body_replica";
         auto* box = object_field(actor, STR("Box"));
         auto* ammo = field<U::FIntProperty>(actor, STR("Ammo"));
@@ -476,45 +469,6 @@ namespace
             return stock_drop_grip(pawn, actor, action == "release-body");
         return "stock_drop_fixture_replica_action_unqualified";
     }
-
-    std::string stock_drop_body_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save,
-        std::string_view action, std::string_view name)
-    {
-        auto* current = U::Cast<U::AActor>(materialized_drop.Get());
-        if (action == "build-body")
-        {
-            if (current) return "stock_drop_fixture_body_exists";
-            const auto position = pawn->K2_GetActorLocation();
-            const auto body = silverfish::stock_drop_fixture::materialize(world, pawn, save, name,
-                {position.X() + 100., position.Y(), position.Z(), 0., 0., 0., 1., 1., 1.});
-            if (!body.item) return std::string(body.error);
-            materialized_drop = body.item->actor;
-            return std::format("stock-drop-body\t{}\t{}\t{}\t{}", body.item->actor_name, body.item->row.guid,
-                body.item->row.class_path, body.item->ammo);
-        }
-        if (!current || current->GetWorld() != world || object_field(current, STR("Owner")) != pawn ||
-            RC::to_utf8_string(current->GetFullName()) != name) return "stock_drop_fixture_body_unqualified";
-        if (action == "grab-body" || action == "release-body")
-            return stock_drop_grip(pawn, current, action == "release-body");
-        if (action == "share-body")
-        {
-            const auto reference = silverfish::stock_drop_fixture::publish(world, current);
-            return reference ? std::format("stock-drop-reference\t{}", reference)
-                             : "stock_drop_fixture_body_publish_failed";
-        }
-        if (action == "destroy-body")
-        {
-            if (object_field(pawn, STR("HeldObject")) == current && !stock_host_prop_grab(pawn, true))
-                return "stock_drop_fixture_body_release_failed";
-            current->SetActorEnableCollision(false);
-            current->SetActorHiddenInGame(true);
-            current->K2_DestroyActor();
-            materialized_drop.Reset();
-            return "stock-drop-body-destroyed";
-        }
-        return "stock_drop_fixture_body_action_unqualified";
-    }
-#endif
 
     std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
@@ -556,13 +510,9 @@ namespace
                     return "stock_drop_fixture_grip_original_unqualified";
                 return stock_drop_grip(local, actor, first == "release-original");
             }
-#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
             if (first == "inspect-body" ||
                 (role == Role::client && (first == "approach-body" || first == "grab-body" || first == "release-body")))
                 return stock_drop_replica_fixture(seat, world, local, request, first, rest);
-            if (role == Role::host && first.ends_with("-body"))
-                return stock_drop_body_fixture(world, local, personal, first, rest);
-#endif
             if (first == "destroy-original")
             {
                 auto* actor = stock_drop_actor(world, rest);
