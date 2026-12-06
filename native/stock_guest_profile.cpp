@@ -500,7 +500,8 @@ namespace
             const auto boundary = names.find(',');
             const auto trait = names.substr(0, boundary);
             if (!ascii_token(trait, 64) || wire.traits.size() >= 16) return {};
-            if (std::ranges::find(wire.traits, trait) == wire.traits.end()) wire.traits.push_back(trait);
+            // The stock creator stores one entry for each selected stack.
+            wire.traits.push_back(trait);
             if (boundary == names.npos) break;
             names.remove_prefix(boundary + 1);
             if (names.empty()) return {};
@@ -691,7 +692,6 @@ namespace
 
         U::FScriptArrayHelper destination(traits_array, traits_array->ContainerPtrToValuePtr<void>(stock.data));
         destination.EmptyValues();
-        std::string expected_traits;
         for (const auto effect : wire.traits)
         {
             const auto wide = RC::to_wstring(effect);
@@ -701,8 +701,6 @@ namespace
                  !has_trait(options, STR("Passives_Negative_165_C3D32CC74CE1CB554D397A9D0460B056"), value) &&
                  (!preset || !preset_trait(*preset, value)))) return false;
             trait->SetPropertyValue(destination.GetRawPtr(destination.AddValue()), value);
-            if (!expected_traits.empty()) expected_traits.push_back(',');
-            expected_traits.append(effect);
         }
         const auto wide = RC::to_wstring(wire.name);
         const U::FText value{wide.c_str()};
@@ -710,7 +708,7 @@ namespace
         alignas(8) std::array<std::byte, U::FText::MaxStorageSize> buffer{};
         value.CopyBorrowedTo(buffer.data());
         name->CopyCompleteValue(name->ContainerPtrToValuePtr<void>(stock.data), buffer.data());
-        return saved_name(stock) == wire.name && trait_names(stock) == expected_traits;
+        return saved_name(stock) == wire.name && trait_names(stock) == wire.profile[6];
     }
 
     std::optional<std::vector<U::UClass*>> starting_items(std::string_view recipe, const std::optional<Character>& preset)

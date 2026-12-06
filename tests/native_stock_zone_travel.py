@@ -2558,20 +2558,23 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
     latest = ""
     detached = ""
     previous = ""
+    revealed = False
     try:
         async with asyncio.timeout(9):
             while True:
                 latest = (await fixture.action(STOCK_AVATAR_READ_ACTION, str(target))).decode("ascii")
                 if latest.startswith("avatar\t"):
                     (_, player, pawn, pawn_visible, body_visible, owns_body, head_visible, attached,
-                     neck_distance, head_radius, tail) = latest.split("\t")
+                     neck_distance, head_radius, tail, stock_visible) = latest.split("\t")
                     assert player == str(target) and named_actor(OBSERVATORY, pawn, "Player_FP_C"), latest
                     aligned = (head_visible == attached == "true" and 1 <= float(head_radius) <= 75
                                and 0 <= float(neck_distance) <= float(head_radius) + 25)
-                    if pawn_visible == body_visible == "true" and (owns_body == "false" or aligned):
-                        if owns_body == "false":
-                            assert not detached, latest
-                            return
+                    if pawn_visible == body_visible == owns_body == "true" and aligned and stock_visible == "false":
+                        if not revealed:
+                            outcome = await fixture.action(STOCK_AVATAR_READ_ACTION, f"show-stock@{target}")
+                            assert outcome == b"stock-avatar-replica-revealed", outcome
+                            revealed = True
+                            continue
                         if detached:
                             assert previous.split("\t")[2] == pawn, latest
                             if detached == "stock-avatar-head-detached" or tail == "true":

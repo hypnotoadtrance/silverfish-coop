@@ -83,7 +83,7 @@ namespace
         std::uint64_t revision{};
         std::optional<appearance::Appearance> applied;
         Clock::time_point next_attempt{}, head_retry{}, next_attachment_check{};
-        bool seen{}, owns_body{}, hide_plumage{}, has_plumage{}, has_tail{}, has_helmet{};
+        bool seen{}, owns_body{}, hides_stock_mesh{}, hide_plumage{}, has_plumage{}, has_tail{}, has_helmet{};
         EyeMaterial eyes;
     };
 
@@ -362,6 +362,12 @@ namespace
         destroy(entry.head_pivot, pawn);
         if (entry.owns_body) destroy(entry.body, pawn);
         else entry.body = U::FWeakObjectPtr{};
+        auto* movement = entry.movement.Get();
+        if (entry.hides_stock_mesh && reflect::live(pawn) && reflect::live(movement) && owner(movement) == pawn &&
+            reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false &&
+            reflect::flag(movement, STR("bVisible")) == false)
+            visibility(movement, true);
+        entry.hides_stock_mesh = false;
         entry.applied.reset();
         entry.owns_body = false;
         entry.revision = 0;
@@ -625,7 +631,9 @@ namespace
             live.visible->GetPropertyValueInContainer(movement) && !live.hidden->GetPropertyValueInContainer(movement) &&
             !live.owner_only->GetPropertyValueInContainer(movement) &&
             reflect::flag(movement, STR("bOwnerNoSee")) == false && reflect::flag(pawn, STR("bHidden")) == false;
-        if (visible_stock)
+        // A listen host's native replica may already have a visible default mesh.
+        // Keep it as a fallback until the admitted player's appearance is available.
+        if (visible_stock && !target && !entry.revision)
         {
             if (entry.owns_body) retire(entry);
             entry.body = movement;
@@ -641,6 +649,8 @@ namespace
             if (!inspect || attachments_current(entry, movement))
             {
                 if (target) entry.revision = revision;
+                if (entry.revision && visible_stock && visibility(movement, false))
+                    entry.hides_stock_mesh = true;
                 if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
                 {
                     auto* body = entry.body.Get();
@@ -671,6 +681,8 @@ namespace
         }
         entry.applied = look;
         entry.revision = revision;
+        if (revision && visible_stock && visibility(movement, false))
+            entry.hides_stock_mesh = true;
         entry.next_attempt = {};
     }
 }

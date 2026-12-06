@@ -2,6 +2,7 @@
 
 import asyncio
 import ctypes
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -61,6 +62,8 @@ _LOADING_NOTES = {
 }
 _CREATOR_STAGES = {"opening", "creating", "returning", "captured", "cancelled", "failed"}
 _CREATOR_COMPLETE = {"captured", "cancelled", "failed"}
+_CREATOR_STATUS_WAIT = 20.0
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +84,12 @@ class GuestCreatorStatus:
     character: GuestCharacter | None = field(default=None, repr=False)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _CreatorVisit:
     attempt: str
     directory: Path
-    submitted_at: float
+    missing_since: float | None = None
+    page: Page | None = None
 
 
 def _line(value, limit):
@@ -412,14 +416,24 @@ class NativeTitleForms:
             await task
         if self._creator is not None:
             visit = self._creator
+            if visit.page is not None:
+                self._present_creator(visit)
+                return
             try:
                 receipt = self._wire.creator_status(visit.attempt)
             except ValueError:
-                self._task = asyncio.create_task(self._resume_creator(visit, None))
-                return
-            if (receipt and receipt.stage in _CREATOR_COMPLETE
-                    or receipt is None and time.monotonic() - visit.submitted_at > 20):
-                self._task = asyncio.create_task(self._resume_creator(visit, receipt))
+                receipt = None
+            if receipt is not None:
+                visit.missing_since = None
+                if receipt.stage in _CREATOR_COMPLETE:
+                    self._task = asyncio.create_task(self._resume_creator(visit, receipt))
+            else:
+                now = time.monotonic()
+                if visit.missing_since is None:
+                    visit.missing_since = now
+                elif now - visit.missing_since >= _CREATOR_STATUS_WAIT:
+                    _LOG.warning("The stock guest editor did not publish its return receipt")
+                    self._task = asyncio.create_task(self._resume_creator(visit, None))
             return
         event = self._wire.action(self._lease)
         if event is not None:
@@ -520,7 +534,7 @@ class NativeTitleForms:
 
     async def _open_creator(self, serial):
         directory = await asyncio.to_thread(_creator_directory, self._saved)
-        visit = _CreatorVisit(uuid.uuid4().hex, directory, time.monotonic())
+        visit = _CreatorVisit(uuid.uuid4().hex, directory)
         if not self._wire.begin_creator(self._lease, serial, directory.name, visit.attempt):
             await asyncio.to_thread(_remove_empty_scope, directory)
             await self._back()
@@ -532,10 +546,18 @@ class NativeTitleForms:
         try:
             await asyncio.to_thread(_remove_empty_scope, visit.directory)
             character = receipt.character if receipt is not None else None
-            page = await self._join.resume_creator(self._generation, visit.attempt, character,
-                                                   failed=receipt is None or receipt.stage == "failed")
-            await self._present(0, page)
-        except (OSError, TypeError, ValueError, RuntimeError):
+            visit.page = await self._join.resume_creator(self._generation, visit.attempt, character,
+                                                         failed=receipt is None or receipt.stage == "failed")
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            _LOG.warning("Could not resume multiplayer after character creation (%s)", type(error).__name__)
             await self._back()
-        finally:
+            visit.page = Page(_NOTICE_PAGE, "Multiplayer", (*self._multiplayer_choices(), Choice("back", "Back")),
+                              note="Could not return to the character list. Reopen the lobby to check your character.")
+        self._present_creator(visit)
+
+    def _present_creator(self, visit):
+        # The title can still be mounting after the editor's return. Keep the
+        # outcome across a rejected UI reply without reissuing character creation.
+        if self._wire.reply(self._lease, 0, visit.page):
+            self._page = visit.page
             self._creator = None

@@ -1469,6 +1469,55 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         async with guest.playing(replacement.host, replacement.port, role="guest"):
             self.assertEqual(guest.transport.lobby, reopened)
 
+    async def test_long_guest_creator_waits_for_capture_and_retries_title_presentation(self):
+        settings = Mock(spec=TitleJoinSettings)
+        import_id, character_id = "c" * 32, "d" * 32
+        settings.connect_native = AsyncMock(return_value=NativeJoinCatalog(import_id, (), None, ""))
+        settings.create_native = AsyncMock(
+            return_value=NativeJoinCatalog(import_id, ((character_id, "Scout"),), None, "")
+        )
+        saved = self.directory / "private-profile" / "Saved"
+        saved.mkdir(parents=True)
+        wire = Mock(lease=7)
+        controller = NativeTitleForms(wire, Mock(), saved, settings=settings)
+        self.addAsyncCleanup(controller.close)
+        handoff = Mock()
+        now = 100.0
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with patch("tools.silverfish.native_title_forms.time", clock):
+            await controller.offer("a" * 32, ("join",), {})
+            await controller._handle(Action(1, "multiplayer", "join", {}), handoff)
+            await controller._handle(Action(2, "join-address", "connect",
+                                            {"address": "127.0.0.1", "port": "32123"}), handoff)
+            await controller._handle(Action(3, "join-catalogue", "new-character", {}), handoff)
+            attempt = controller.creator_attempt
+            self.assertIsNotNone(attempt)
+
+            # A long editor visit can be followed by a temporary gap in the receipt.
+            now += 180
+            wire.lease = 8
+            await controller.offer("b" * 32, ("join",), {})
+            wire.creator_status.return_value = None
+            await controller.service(handoff)
+            self.assertIsNone(controller._task)
+            self.assertEqual(controller.creator_attempt, attempt)
+
+            capture = GuestCharacter("Scout", "appearance", "profile")
+            wire.creator_status.return_value = GuestCreatorStatus(attempt, "captured", "", "", 1, capture)
+            wire.reply.return_value = False
+            await controller.service(handoff)
+            await controller._task
+            self.assertEqual(controller.creator_attempt, attempt)
+            settings.create_native.assert_awaited_once_with("b" * 32, import_id, attempt, capture)
+
+            wire.reply.return_value = True
+            await controller.service(handoff)
+            self.assertIsNone(controller.creator_attempt)
+            lease, serial, page = wire.reply.call_args.args
+            self.assertEqual((lease, serial, page.name), (8, 0, "join-catalogue"))
+            self.assertIn("Scout", {choice.label for choice in page.choices})
+            settings.create_native.assert_awaited_once()
+
     async def test_native_character_creator_reports_closed_host_and_accepts_a_fresh_invite(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)

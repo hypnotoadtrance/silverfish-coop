@@ -1408,7 +1408,9 @@ namespace
     std::string stock_avatar_fixture_read(const Seat& seat, std::string_view player)
     {
         const bool detach = player.starts_with("detach@");
+        const bool reveal_stock = player.starts_with("show-stock@");
         if (detach) player.remove_prefix(7);
+        if (reveal_stock) player.remove_prefix(11);
         std::int32_t id{};
         const auto parsed = std::from_chars(player.data(), player.data() + player.size(), id);
         if (parsed.ec != std::errc{} || parsed.ptr != player.data() + player.size() || id < 0)
@@ -1423,6 +1425,27 @@ namespace
             return live(component) && bool_field(component, STR("bVisible"), true) &&
                 bool_field(component, STR("bHiddenInGame"), false) && bool_field(component, STR("bOnlyOwnerSee"), false);
         };
+        auto* stock_body = object_field(view->pawn, STR("Mesh"));
+        if (reveal_stock)
+        {
+            namespace reflection = silverfish::weather_reflection;
+            if (!view->owns_body || stock_body == view->body || !live(stock_body) ||
+                stock_body->GetOuterPrivate() != view->pawn) return "stock_avatar_replica_unavailable";
+            reflection::Call owner_only{stock_body, STR("/Script/Engine.PrimitiveComponent:SetOnlyOwnerSee"), 1, 1};
+            reflection::Call owner_hidden{stock_body, STR("/Script/Engine.PrimitiveComponent:SetOwnerNoSee"), 1, 1};
+            reflection::Call hidden{stock_body, STR("/Script/Engine.SceneComponent:SetHiddenInGame"), 2, 2};
+            reflection::Call show{stock_body, STR("/Script/Engine.SceneComponent:SetVisibility"), 2, 2};
+            if (!owner_only.set_bool(STR("bNewOnlyOwnerSee"), 0, false) ||
+                !owner_hidden.set_bool(STR("bNewOwnerNoSee"), 0, false) ||
+                !hidden.set_bool(STR("NewHidden"), 0, false) || !hidden.set_bool(STR("bPropagateToChildren"), 1, false) ||
+                !show.set_bool(STR("bNewVisibility"), 0, true) || !show.set_bool(STR("bPropagateToChildren"), 1, false))
+                return "stock_avatar_replica_visibility_unavailable";
+            owner_only.invoke(stock_body);
+            owner_hidden.invoke(stock_body);
+            hidden.invoke(stock_body);
+            show.invoke(stock_body);
+            return visible(stock_body) ? "stock-avatar-replica-revealed" : "stock_avatar_replica_not_visible";
+        }
         auto* socket = field<U::FNameProperty>(view->head_pivot, STR("AttachSocketName"));
         const bool attached = socket && object_field(view->head, STR("AttachParent")) == view->head_pivot &&
             object_field(view->head_pivot, STR("AttachParent")) == view->body &&
@@ -1473,11 +1496,11 @@ namespace
         const auto neck = zone_fixture_vector(view->head_pivot, get_location);
         const double distance = head && neck ? std::hypot(head->center[0] - (*neck)[0],
             head->center[1] - (*neck)[1], head->center[2] - (*neck)[2]) : -1.;
-        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{:.3f}\t{}", id,
+        return std::format("avatar\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3f}\t{:.3f}\t{}\t{}", id,
             RC::to_utf8_string(view->pawn->GetFullName()), pawn_visible,
             visible(view->body) && live(object_field(view->body, STR("SkinnedAsset"))), view->owns_body,
             visible(view->head) && live(object_field(view->head, STR("StaticMesh"))), attached, distance,
-            head ? head->radius : -1.f, tail != nullptr);
+            head ? head->radius : -1.f, tail != nullptr, visible(stock_body));
     }
 
     bool stock_jammer_fixture_enabled()
