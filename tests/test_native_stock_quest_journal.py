@@ -626,6 +626,40 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(reference=other), self.assertRaisesRegex(RuntimeError, "match its request"):
                 journal.parse_photo_reply(wire((*reply[:7], other, *reply[8:])), command)
 
+    def test_streamed_photo_keeps_the_exact_recipe_in_its_receipt(self):
+        actor, component, quest = PHOTO_SOURCE
+        reference = f"{quest}#/CustomCampaign/Quests/Photography.Photography"
+        report = "1,1,1,1,a;DiscoveredSite:1;SurveyCredit:2"
+        input_fields = (journal.PHOTO, *PHOTO_SCOPE, "7")
+
+        def read(claim):
+            body = f"{actor}|{component}|{claim}"
+            return journal.parse_photo_input(wire((*input_fields, body)).removesuffix("\n").encode("ascii"))
+
+        claim = f"{reference};{report}"
+        record = read(claim)
+        self.assertEqual(record, journal.PhotoInput(PHOTO_SCOPE, 7, f"{actor}|{component}|{claim}"))
+        command = (NONCE, journal.PHOTO, PHOTO_MAP, NEXT_VISIT, actor, component, claim, *PHOTO_BINDING)
+        receipt = (journal.PHOTO + "-reply", "1", NONCE, *command[2:], "already-applied")
+        self.assertEqual(journal.parse_photo_reply(wire(receipt), command), {journal.PHOTO_RESULT: "already-applied"})
+        with self.assertRaisesRegex(RuntimeError, "match its request"):
+            journal.parse_photo_reply(wire((*receipt[:7], reference, *receipt[8:])), command)
+
+        for malformed in (
+            "1,1,2,1,a;DiscoveredSite:1;SurveyCredit:2",
+            "1,-1,1,1,a;DiscoveredSite:1;SurveyCredit:2",
+            "1,1,1,1,a;-;SurveyCredit:1,surveycredit:2",
+            "1,1,1,1,a;-;SurveyCredit:2147483648",
+            "1,1,1,1,a;-;SilverfishCoop_Photo_Once:1",
+            "1,1,1,1,a;-;SurveyCredit:2;extra",
+        ):
+            with self.subTest(report=malformed):
+                self.assertIsNone(read(f"{reference};{malformed}"))
+
+        self.assertIsNotNone(read("!flags;0,0,0,0,m;-;SurveyCredit:2"))
+        self.assertIsNone(read("!flags;0,0,0,1,m;-;SurveyCredit:2"))
+        self.assertIsNone(read("!flags;0,0,0,0,m;-;-"))
+
     def test_flag_only_photo_binds_the_actor_without_a_quest_reference(self):
         actor, component, _ = PHOTO_SOURCE
         target = f"{actor}|{component}|!flags"

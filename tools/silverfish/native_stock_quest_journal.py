@@ -16,7 +16,8 @@ ROW = "native-stock-quest-row"
 KEY = "native_stock_quest_journal"
 FLAG_ROW = "native-stock-dialogue-flag"
 MAX_ROWS = 128
-MAX_FLAGS = 128 + MAX_ROWS
+MAX_DIALOGUE_FLAGS = 128
+MAX_FLAGS = MAX_DIALOGUE_FLAGS + MAX_ROWS
 MAX_EFFECTS = 8
 NOTE_ROW = "native-stock-journal-note"
 _NOTES_UNAVAILABLE = "#~"
@@ -36,7 +37,8 @@ PHOTO = "native-resident-stock-photo"
 PHOTO_INPUT = PHOTO.encode("ascii") + b"\t"
 PHOTO_RESULT = "native_resident_stock_photo"
 PHOTO_VISIT = "native_stock_photo_visit"
-_PHOTO_BODY_LIMIT = 578 + 1 + TABLE_OBJECT_PATH_LIMIT
+_PHOTO_REFERENCE_LIMIT = 768
+_PHOTO_BODY_LIMIT = 384 + 1 + 96 + 1 + _PHOTO_REFERENCE_LIMIT
 _PHOTO_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,95}")
 _PHOTO_REFUSAL = re.compile(r"stock_photo_[a-z_]{1,48}")
 DIALOGUE = "native-resident-stock-dialogue"
@@ -263,12 +265,43 @@ def _photo_target(body):
     fields = body.split("|")
     if len(fields) != 3 or not actor_package(fields[0]) or not _PHOTO_COMPONENT.fullmatch(fields[1]):
         return None
-    if fields[2] == "!flags":
-        return tuple(fields)
-    quest, separator, source = fields[2].partition("#")
-    if quest_id(quest) and (not separator or table_object_path(source)):
-        return tuple(fields)
-    return None
+    if len(fields[2]) > _PHOTO_REFERENCE_LIMIT:
+        return None
+    reference, typed, report = fields[2].partition(";")
+    quest, separator, source = reference.partition("#")
+    flags_only = reference == "!flags"
+    if (not flags_only and (not quest_id(quest) or separator and not table_object_path(source))
+            or typed and not _photo_report(report, flags_only)):
+        return None
+    return tuple(fields)
+
+
+def _photo_report(value, flags_only):
+    groups = value.split(";")
+    if len(groups) != 3:
+        return False
+    fields = groups[0].split(",")
+    if len(fields) != 5 or fields[3] not in ("0", "1") or fields[4] not in ("a", "m"):
+        return False
+    before, increment, required = map(_integer, fields[:3])
+    if flags_only:
+        if (before, increment, required, fields[3]) != (0, 0, 0, "0") or groups[2] == "-":
+            return False
+    elif before is None or before < 1 or increment is None or increment < 1 or required not in (-1, before):
+        return False
+    for group in groups[1:]:
+        if group == "-":
+            continue
+        rows = group.split(",")
+        if len(rows) > MAX_DIALOGUE_FLAGS:
+            return False
+        keys = set()
+        for row in rows:
+            name, separator, points = row.partition(":")
+            if not separator or not _flag_name(name) or name.lower() in keys or _integer(points) is None:
+                return False
+            keys.add(name.lower())
+    return True
 
 
 def parse_photo_input(raw):

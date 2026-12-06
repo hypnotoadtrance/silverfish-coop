@@ -141,9 +141,12 @@ std::uint64_t journal::observe_host_photo(const census::Snapshot& host)
 }
 
 std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64_t visit, std::string_view operation,
-    std::string_view actor, std::string_view component, std::string_view reference)
+    std::string_view actor, std::string_view component, std::string_view claim)
 {
-    if (!U::IsInGameThreadRaw() || operation.size() != 32 || !valid_photo_reference(reference) || !photo_component_name(component) ||
+    const auto separator = claim.find(';');
+    const auto reference = claim.substr(0, separator);
+    if (!U::IsInGameThreadRaw() || operation.size() != 32 || claim.size() > photo_reference_limit ||
+        !valid_photo_reference(reference) || !photo_component_name(component) ||
         actor.empty() || actor.front() != '/' || actor.size() > 384)
         return "stock_photo_invalid_target";
     auto* save = host_save(host);
@@ -151,7 +154,7 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
         return "stock_photo_scope_unavailable";
     for (const auto& receipt : photo_host.receipts)
         if (receipt.operation == operation)
-            return receipt.actor == actor && receipt.component == component && receipt.reference == reference ?
+            return receipt.actor == actor && receipt.component == component && receipt.reference == claim ?
                 "already-applied" : "stock_photo_operation_conflict";
 
     DialogueFlagMap flags;
@@ -160,21 +163,40 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     if (marker.spent(flags)) return "stock_photo_target_consumed";
     const auto path = RC::to_wstring(std::format("{}.{}", actor, component));
     auto* target = find<U::UObject>(path.c_str());
+    if (!target)
+        if (auto* streamed = silverfish::native_zone::find_streamed_level_actor(host.world, actor))
+        {
+            const auto name = RC::to_wstring(component);
+            target = U::FUObjectHashTables::Get().StaticFindObjectFast(nullptr, streamed,
+                U::FName{name.c_str(), U::FNAME_Find});
+        }
     auto* owner = stock_photo_actor(target, host.world);
-    if (!owner || RC::to_utf8_string(owner->GetPathName()) != actor) return "stock_photo_target_unavailable";
+    const bool loaded = owner && RC::to_utf8_string(owner->GetPathName()) == actor;
+    const auto report = separator == claim.npos ? std::nullopt : read_photo_report(claim.substr(separator + 1),
+        reference == photo_flag_reference);
+    if (separator != claim.npos && !report) return "stock_photo_invalid_target";
+    if (!loaded && (!report || !unloaded_trigger_level(host.world, actor))) return "stock_photo_target_unavailable";
+
     QuestMap quests;
     if (!quests.bind(save)) return "stock_photo_scope_unavailable";
-    const auto objective = photo_objective(target, save, quests);
+    const auto objective = loaded ? photo_objective(target, save, quests) : reported_photo(quests, save, reference, *report);
     if (!objective || objective->reference != reference ||
         (!objective->flag_only() && !objective->can_advance()))
         return "stock_photo_objective_unavailable";
-    const auto authored = photo_flags(target);
+    const auto authored = loaded ? photo_flags(target) : std::optional{report->flags};
     if (!authored || (objective->flag_only() && authored->rewards.empty()) || !authored->expected(flags))
         return "stock_photo_flags_unavailable";
+    if (loaded && report && (objective->increment != report->increment || objective->required_step != report->required ||
+        objective->once != report->once || objective->step < report->before || *authored != report->flags))
+        return "stock_photo_invalid_target";
 
-    reflected::Call retire{target, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*)};
-    if (objective->once && !retire.object(STR("Object"), 0, STR("/Script/CoreUObject.Object")))
-        return "stock_photo_retirement_unavailable";
+    std::optional<reflected::Call> retire;
+    if (loaded && objective->once)
+    {
+        retire.emplace(target, STR("/Script/Engine.ActorComponent:K2_DestroyComponent"), 1, sizeof(void*));
+        if (!retire->object(STR("Object"), 0, STR("/Script/CoreUObject.Object")))
+            return "stock_photo_retirement_unavailable";
+    }
     PropertyValue staged{nullptr, {nullptr}};
     if (!authored->rewards.empty())
     {
@@ -189,7 +211,7 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
     }
 
     photo_host.receipts.push_back({std::string{operation}, std::string{actor}, std::string{component},
-        std::string{reference}});
+        std::string{claim}});
     const int next = objective->step + objective->increment;
     const auto rollback = [&] {
         if (!objective->flag_only()) quests.step->SetPropertyValueInContainer(objective->row, objective->step);
@@ -218,10 +240,10 @@ std::string_view journal::settle_photo(const census::Snapshot& host, std::uint64
         throw;
     }
     if (photo_host.receipts.size() > photo_receipt_limit) photo_host.receipts.pop_front();
-    if (objective->once)
+    if (retire)
     {
-        retire.copy_at(0, owner);
-        retire.invoke(target);
+        retire->copy_at(0, owner);
+        retire->invoke(target);
     }
     return "applied";
 }

@@ -7,6 +7,7 @@
         STR("/Game/Classes/Maps/Maps_OverWorld/Quarry_01_P.Quarry_01_P:PersistentLevel.StaticMeshActor_1147");
     constexpr std::size_t photo_queue_limit = 16;
     constexpr std::size_t photo_receipt_limit = 128;
+    constexpr std::size_t photo_reference_limit = 768;
     constexpr std::string_view photo_flag_reference = "!flags";
 
     struct PhotoObjective
@@ -45,6 +46,7 @@
             if (!journal::valid_dialogue_flag(key)) return {};
             rows.push_back({std::move(key), value->GetPropertyValueInContainer(entry)});
         }
+        std::ranges::sort(rows, {}, &journal::DialogueFlag::name);
         return rows;
     }
 
@@ -52,6 +54,7 @@
     {
         std::vector<journal::DialogueFlag> prerequisites, rewards;
         FlagUpdate update;
+        bool operator==(const PhotoFlags&) const = default;
 
         std::optional<std::vector<journal::DialogueFlag>> expected(const DialogueFlagMap& flags) const
         {
@@ -89,6 +92,104 @@
             overwrite->GetPropertyValueInContainer(component) ? FlagUpdate::settle : FlagUpdate::add};
     }
 
+    bool photo_definition(QuestMap& quests, const void* recipe)
+    {
+        if (!recipe) return false;
+        auto* kind = field<U::FByteProperty>(quests.type, STR("QuestType_47_1031681D471E9929E30B17985E174BBE"));
+        auto* objectives = field<U::FArrayProperty>(quests.type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
+        return kind && objectives && kind->GetPropertyValueInContainer(recipe) == 2 &&
+            quests.track->GetPropertyValueInContainer(recipe).IsNone() &&
+            U::FScriptArrayHelper(objectives, objectives->ContainerPtrToValuePtr<void>(recipe)).Num() == 0;
+    }
+
+    struct PhotoReport
+    {
+        int before{}, increment{}, required{};
+        bool once{};
+        PhotoFlags flags;
+    };
+
+    std::string photo_report(const PhotoObjective& objective, const PhotoFlags& flags)
+    {
+        std::string result = std::format(";{},{},{},{},{}", objective.step, objective.increment,
+            objective.required_step, static_cast<int>(objective.once), flags.update == FlagUpdate::add ? "a" : "m");
+        for (const auto* group : {&flags.prerequisites, &flags.rewards})
+        {
+            result.push_back(';');
+            if (group->empty()) result.push_back('-');
+            for (const auto& row : *group)
+            {
+                if (result.back() != ';') result.push_back(',');
+                result.append(std::format("{}:{}", row.name, *row.points));
+            }
+        }
+        return result;
+    }
+
+    std::optional<PhotoReport> read_photo_report(std::string_view body, bool flag_only)
+    {
+        const auto split_fields = [](std::string_view input, char delimiter, auto& result) {
+            std::size_t count{};
+            for (const auto field : std::views::split(input, delimiter))
+            {
+                if (count == result.size()) return false;
+                result[count++] = std::string_view{field.begin(), field.end()};
+            }
+            return count == result.size();
+        };
+        std::array<std::string_view, 3> groups{};
+        std::array<std::string_view, 5> fields{};
+        if (!split_fields(body, ';', groups) || !split_fields(groups[0], ',', fields)) return {};
+        const auto before = number(fields[0]), advance = number(fields[1]), required = number(fields[2]);
+        if (!before || !advance || !required || (fields[3] != "0" && fields[3] != "1") ||
+            (fields[4] != "a" && fields[4] != "m")) return {};
+        if (flag_only ? (*before || *advance || *required || fields[3] != "0") :
+            (*before < 1 || *advance < 1 || (*required != -1 && *required != *before))) return {};
+        PhotoReport result{*before, *advance, *required, fields[3] == "1",
+            {{}, {}, fields[4] == "a" ? FlagUpdate::add : FlagUpdate::settle}};
+        const auto read_flags = [](std::string_view group, auto& rows) {
+            if (group == "-") return true;
+            std::vector<std::string> keys;
+            for (const auto field : std::views::split(group, ','))
+            {
+                auto row = parse_dialogue_flag(std::string_view{field.begin(), field.end()}, ':', false);
+                if (!row || rows.size() == journal::dialogue_flag_limit) return false;
+                auto key = row->name;
+                for (auto& letter : key)
+                    if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
+                if (std::ranges::find(keys, key) != keys.end()) return false;
+                keys.push_back(std::move(key));
+                rows.push_back(std::move(*row));
+            }
+            std::ranges::sort(rows, {}, &journal::DialogueFlag::name);
+            return !rows.empty();
+        };
+        if (!read_flags(groups[1], result.flags.prerequisites) || !read_flags(groups[2], result.flags.rewards) ||
+            (flag_only && result.flags.rewards.empty())) return {};
+        return result;
+    }
+
+    std::optional<PhotoObjective> reported_photo(QuestMap& quests, U::UObject* save, std::string_view reference,
+        const PhotoReport& report)
+    {
+        if (reference == photo_flag_reference) return PhotoObjective{std::string{reference}, {}};
+        const auto source = reference.find('#');
+        const auto id = reference.substr(0, source);
+        const auto key = known_name(id);
+        if (!key) return {};
+        auto* table = source == reference.npos ? stock_table(quests) : nullptr;
+        const auto* recipe = source == reference.npos ? (table ? table->FindRowUnchecked(*key) : nullptr) :
+            journal::loaded_template(quests.type, id, reference.substr(source + 1));
+        if (!photo_definition(quests, recipe)) return {};
+        auto* row = quests.entries.find_value(quests.entries.data(save), *key);
+        if (!row || !quests.same_definition(recipe, row)) return {};
+        const auto step = quests.step->GetPropertyValueInContainer(row);
+        const auto final = quests.final->GetPropertyValueInContainer(recipe);
+        if (step < report.before || report.before >= final || report.increment > final - report.before) return {};
+        return PhotoObjective{std::string{reference}, *key, step, final, report.increment, report.required,
+            report.once, false, row};
+    }
+
     std::optional<PhotoObjective> photo_objective(U::UObject* component, U::UObject* save, QuestMap& quests)
     {
         auto* tracked = field<U::FStructProperty>(component, STR("TrackedQuest"));
@@ -100,11 +201,8 @@
         auto* once = field<U::FBoolProperty>(component, STR("Only_Proc_once"));
         auto* distance = field<U::FDoubleProperty>(component, STR("MaxVisibleDistance"));
         auto* threshold = field<U::FDoubleProperty>(component, STR("SuccessThreshold"));
-        auto* kind = field<U::FByteProperty>(quests.type, STR("QuestType_47_1031681D471E9929E30B17985E174BBE"));
-        auto* objectives = field<U::FArrayProperty>(quests.type, STR("Objective_Items_56_9FD46BE9431873A188AED4B08F0AF083"));
         if (!handle || handle != find<U::UScriptStruct>(STR("/Script/Engine.DataTableRowHandle")) ||
-            !name || !source || !required || !increment || !once || !kind || !objectives ||
-            !distance || !threshold)
+            !name || !source || !required || !increment || !once || !distance || !threshold)
             return {};
 
         const auto range = distance->GetPropertyValueInContainer(component);
@@ -125,8 +223,7 @@
         auto reference = wire_id(key);
         const auto* recipe = reference.empty() ? nullptr : table->FindRowUnchecked(key);
         auto* row = recipe ? quests.entries.find_value(quests.entries.data(save), key) : nullptr;
-        if (!recipe || kind->GetPropertyValueInContainer(recipe) != 2 ||
-            !quests.track->GetPropertyValueInContainer(recipe).IsNone()) return {};
+        if (!photo_definition(quests, recipe)) return {};
         auto* stock = stock_table(quests);
         if (table != stock)
         {
@@ -135,8 +232,6 @@
             reference += '#';
             reference += path;
         }
-        const U::FScriptArrayHelper items(objectives, objectives->ContainerPtrToValuePtr<void>(recipe));
-        if (items.Num() != 0) return {};
         const auto final = quests.final->GetPropertyValueInContainer(recipe);
         return PhotoObjective{std::move(reference), key, row ? quests.step->GetPropertyValueInContainer(row) : 0,
             final, increment->GetPropertyValueInContainer(component), required->GetPropertyValueInContainer(component),
@@ -401,6 +496,14 @@
             auto results = authored->expected(flags);
             if (!results) return false;
             expected = std::move(*results);
+        }
+        if (guest && actor->GetLevel() != object(world, STR("PersistentLevel")))
+        {
+            const auto report = photo_report(*objective, *authored);
+            // Leave space for the scoped input record and the guest's exact pawn.
+            if (objective->reference.size() + report.size() <= photo_reference_limit &&
+                body.size() + report.size() + photo_guest.map.size() + photo_guest.pawn.size() <= 1370)
+                body += report;
         }
         capture = PhotoCapture{component, channel, objective->key, objective->step + objective->increment,
             objective->final, objective->once, std::move(body), std::move(expected)};

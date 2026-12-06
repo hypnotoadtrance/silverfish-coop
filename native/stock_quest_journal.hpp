@@ -128,5 +128,5 @@ namespace silverfish::native_stock_quest_journal
     std::string_view settle_dialogue(const session_observation::Snapshot& host, std::uint64_t visit,
         std::string_view operation, std::string_view activation, RC::Unreal::AActor* guest);
     std::string_view settle_photo(const session_observation::Snapshot& host, std::uint64_t visit, std::string_view operation,
-        std::string_view actor, std::string_view component, std::string_view reference);
+        std::string_view actor, std::string_view component, std::string_view claim);
 }
