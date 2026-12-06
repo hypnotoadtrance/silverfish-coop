@@ -248,6 +248,21 @@ class ResidentAvatarRowsTests(unittest.TestCase):
                 game[key] = original
                 self.assertEqual(host.avatar_looks.rows(host, host_look=True), ())
 
+    def test_host_look_cannot_override_a_conflicting_live_playerstate(self):
+        host = resident_host()
+        host.zone_epoch = VISIT
+        look = look_row(12, 1)
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, "save_scope": SAVE,
+                          "pawns": {"local": {"name": HOST_PAWN}},
+                          native_footsteps.PLAYER_ROWS: {HOST_PAWN: 12},
+                          avatar.LOCAL: {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, HOST_PAWN), "row": look}}
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), (look,))
+        host.last_game[native_footsteps.PLAYER_ROWS][HOST_PAWN] = 13
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), ())
+        refreshed = look_row(13, 2)
+        host.last_game[avatar.LOCAL]["row"] = refreshed
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), (refreshed,))
+
     def test_appearance_changes_wake_only_guests_whose_snapshot_changes(self):
         guests = ("guest1", "guest2", "guest3")
         pawns = {character: PAWN_PREFIX + str(player) for player, character in enumerate(guests, 2)}
@@ -402,3 +417,56 @@ class ResidentAvatarProjectionTests(unittest.IsolatedAsyncioTestCase):
         client._schedule_gameplay_snapshot(edges_only=True)
         self.assertIsNone(client.snapshot_request)
         self.assertEqual(request.await_count, 3)
+
+    async def test_guest_recovers_an_acknowledged_look_discarded_by_the_host(self):
+        row = look_row(23, 5)
+        host = resident_host()
+        host.zone_epoch = VISIT
+        host.last_seen = time.monotonic()
+        players = {GUEST_PAWN: 23}
+        host.last_game = {"state": "hosting", "map": OBSERVATORY, runtime.NATIVE_RESIDENT_HOST_STATUS: True,
+                          native_footsteps.PLAYER_ROWS: players}
+        host.roles = lambda: {"guest": "guest-character"}
+        host.authenticated_guest = lambda peer: ("guest", "guest-character") if peer == "guest-link" else None
+        host.native_recipients = lambda: {"guest-character": {"pawn": GUEST_PAWN, "connected": True}}
+        host.guest_lease_ids = lambda: {"guest-character": "admitted-lease"}
+        host.store.character_names.side_effect = lambda _: {}
+        host.public_gameplay = Mock(side_effect=lambda **_: {"players": {}})
+
+        async def snapshot(payload, *, timeout):
+            return host.guest_request("guest-link", payload)
+
+        transport = SimpleNamespace(address=("127.0.0.1", 7777), connected=True, session_end=None,
+                                    request=AsyncMock(side_effect=snapshot))
+        client = service.Client(Mock(), transport, {"character_id": "guest-character"}, Mock())
+        self.addAsyncCleanup(client.cancel_gameplay_snapshot)
+        client.host_session, client.zone_epoch, client.expected_zone = SESSION, VISIT, OBSERVATORY
+        client.guest_inventory_bootstrap.ready = Mock(return_value=True)
+        client.last_game = {"state": "connected", "map": OBSERVATORY, "save_scope": SAVE,
+                            runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": GUEST_PAWN}},
+                            avatar.LOCAL: {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, GUEST_PAWN), "row": row}}
+
+        request = {"action": "snapshot", "zone_epoch": VISIT, avatar.REPORT: row}
+        self.assertEqual((await client._request_gameplay_snapshot(request))[0][avatar.ACK], 5)
+        self.assertEqual(client.last_avatar_sent, (VISIT, row))
+        base, _ = await client._request_gameplay_snapshot({"action": "snapshot", service.gameplay_snapshot.BASE: ""})
+        self.assertNotIn(avatar.ACK, base)
+        poll = {"action": "snapshot", service.gameplay_snapshot.BASE: base[service.gameplay_snapshot.REVISION]}
+
+        players.clear()
+        self.assertNotIn(avatar.ACK, (await client._request_gameplay_snapshot(poll))[0])
+        self.assertEqual(client.last_avatar_sent, (VISIT, row))
+        players[GUEST_PAWN] = 24
+        self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+        players[GUEST_PAWN] = 23
+        reply, _ = await client._request_gameplay_snapshot(poll)
+        self.assertIn(service.gameplay_snapshot.DELTA, reply)
+        self.assertEqual(reply[avatar.ACK], avatar.REQUEST_LOOK)
+        self.assertIsNone(client.last_avatar_sent)
+        client._schedule_gameplay_snapshot(edges_only=True)
+        self.assertIsNotNone(client.snapshot_request)
+        await client.snapshot_request
+        transport.request.assert_awaited_with(request, timeout=2)
+        self.assertEqual(client.last_avatar_sent, (VISIT, row))
+        self.assertEqual(host.avatar_looks.rows(host, host_look=False), (row,))
+        self.assertNotIn(avatar.ACK, (await client._request_gameplay_snapshot(poll))[0])

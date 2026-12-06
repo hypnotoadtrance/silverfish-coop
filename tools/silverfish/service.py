@@ -3007,8 +3007,11 @@ class Host:
                 gameplay[native_package_handoff_journal.FRAME] = package
             if self.resident_native_host and (board_inventory := self.board_inventory.frame(self, character, pawn)):
                 gameplay[native_board_contract.INVENTORY_KEY] = board_inventory
-            if self.resident_native_host and (looks := self.avatar_looks.frame(self, character, recipients=recipients)):
-                gameplay[resident_avatar.FRAME] = looks
+            if self.resident_native_host and self.last_game.get("state") == "hosting":
+                if looks := self.avatar_looks.frame(self, character, recipients=recipients):
+                    gameplay[resident_avatar.FRAME] = looks
+                if self.avatar_looks.needs_guest_look(self, character, member):
+                    reply[resident_avatar.ACK] = resident_avatar.REQUEST_LOOK
             if self.resident_native_host and (display := party_hud.frame(self, character, recipients=recipients)):
                 gameplay[party_hud.KEY] = display
             if revision := self.guest_pickup_revisions.get(character):
@@ -8934,13 +8937,19 @@ class Client:
         self._schedule_gameplay_snapshot(edges_only=True)
 
     async def _request_gameplay_snapshot(self, request: dict) -> tuple[dict, float]:
+        avatar_binding = self.stock_interaction_scope(), self.last_game.get("save_scope")
         try:
             reply = await self.transport.request(request, timeout=2)
             row = request.get(resident_avatar.REPORT)
-            epoch = request.get("zone_epoch")
-            if (row is not None and reply.get("ok") and reply.get("zone_epoch") == epoch == self.zone_epoch
-                    and reply.get(resident_avatar.ACK) == resident_avatar.decode_row(row)[1]):
-                self.last_avatar_sent = epoch, row
+            ack = reply.get(resident_avatar.ACK)
+            if (type(ack) is int and reply.get("ok") and reply.get("zone_epoch") == self.zone_epoch
+                    and avatar_binding[0] is not None and avatar_binding ==
+                    (self.stock_interaction_scope(), self.last_game.get("save_scope"))):
+                if ack == resident_avatar.REQUEST_LOOK and row is None:
+                    self.last_avatar_sent = None
+                elif (row is not None and request.get("zone_epoch") == self.zone_epoch
+                      and ack == resident_avatar.decode_row(row)[1]):
+                    self.last_avatar_sent = self.zone_epoch, row
             return reply, time.monotonic()
         finally:
             self.bridge.wake_guest_update()

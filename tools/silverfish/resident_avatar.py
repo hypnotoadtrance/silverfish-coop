@@ -16,6 +16,7 @@ LOCAL = "native_resident_avatar_local"
 FRAME = "native_resident_avatar_view"
 REPORT = "resident_avatar_look"
 ACK = "resident_avatar_look_ack"
+REQUEST_LOOK = 0
 PROJECT = "native-resident-avatar-project"
 LIMIT = 16
 ROW_LIMIT = 2496
@@ -131,17 +132,22 @@ class HostLooks:
     def _host_row(self, game, players):
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         binding = game.get("save_scope"), pawn
+        observed = players.get(pawn)
         if (row := local_row(game)) is not None:
-            self.host_look = binding, decode_row(row)[0], row
-            return row
+            player, _ = decode_row(row)
+            if type(observed) is not int or observed == player:
+                self.host_look = binding, player, row
+                return row
         if self.host_look is not None:
             previous, player, row = self.host_look
-            observed = players.get(pawn)
             if binding != previous or (type(observed) is int and observed != player):
                 self.host_look = None
             elif type(observed) is int:
                 return row
         return None
+
+    def needs_guest_look(self, host, character, member):
+        return character not in self.guests and self._owner(host, character, member) is not None
 
     def source_rows(self, host, *, recipients=None):
         """Current authored looks keyed by guest character, with None for the host."""
