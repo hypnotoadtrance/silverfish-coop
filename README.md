@@ -40,7 +40,7 @@ Development builds can break compatibility with older co-op campaigns. When a re
 
 ## Screenshots
 
-These menus were captured in-game from an isolated RC based on `rc-c1909a7`, using a sample campaign and simulated Steam lobbies. [Source at capture](https://github.com/hypnotoadtrance/silverfish-coop/commit/c1909a7fec851b3db9a76da70a69850b09df75c9)
+These menus were captured in an isolated game running a capture build based on `rc-4e3a112`. The campaign, Steam lobbies, and update notice use sample data. [Source at capture](https://github.com/hypnotoadtrance/silverfish-coop/commit/4e3a1121169af3adc6ca4099b77a0b41cf3349af)
 
 | Title menu | Multiplayer |
 | --- | --- |
@@ -63,6 +63,10 @@ These menus were captured in-game from an isolated RC based on `rc-c1909a7`, usi
 | Joining a Steam lobby | Character selection after joining an open lobby |
 | --- | --- |
 | ![The Steam join screen shows connection status and a focused Cancel button](docs/screenshots/join-cancel.png) | ![The character picker shows a saved character, New Character, and Back after selecting a passwordless Public lobby](docs/screenshots/join-character.png) |
+
+When a newer build is available, the Multiplayer menu offers a link to its GitHub release.
+
+![The Co-op Update notice offers Open on GitHub and Back](docs/screenshots/update-notice.png)
 
 ### Party HUD and Multiplayer Options
 
