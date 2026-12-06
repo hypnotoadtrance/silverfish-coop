@@ -279,7 +279,6 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     settled = await _settled_world(fixture, actor, birth)
     if local_settled is not None:
         local_settled.set()
-    _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
     projected_actor = actor
     if case.kind == "rifle" and _typed_body_probe(shared, case):
         receipt = await _receipt(worker, PUBLISHED, case, "host", guid)
@@ -295,6 +294,9 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
             _write(shared, identity, case, "local-grip-preserved", drop_id=key, actor=actor)
         finally:
             assert not await _action(fixture, 118, f"release-original|{actor}", "stock-drop-grip-released")
+    # The host case uses the same fixture mailbox as a host-origin drop. Wait
+    # until local grip input has finished before starting its next fixture action.
+    _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
     if case.owner == "a" and _typed_body_probe(shared, case):
         projected_actor = await _inspect_typed_body(shared, identity, fixture, case, worker)
         assert projected_actor != actor
