@@ -10,6 +10,7 @@ from tools.silverfish import native_finite_shop, native_shop_view, native_trade_
 from tools.silverfish.guest_weapon_profiles import NINE_MM_BALL
 from tools.silverfish.link import ActionTimeout
 from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from tools.silverfish.native_guest_inventory import HostSnapshots, Visit
 from tools.silverfish.native_finite_shop import GUNSMITH, MERCHANTS, matching_report
 from tools.silverfish.native_shop_view import ShopView
 
@@ -96,6 +97,36 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             view.poll(client, visit, False)
             await view.task
             self.assertEqual(send.await_args.args[2], f"{visit[0]}@{visit[1]}@barter@9@touch")
+
+    async def test_trade_close_retries_same_screen_after_local_bridge_contention(self):
+        visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
+        host = object()
+        for kind in ("shop", "barter"):
+            for error in (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+                with self.subTest(kind=kind, error=error):
+                    command = AsyncMock(side_effect=[error("missed close"), {}])
+                    bridge = SimpleNamespace(local_bridge=object(), command=command)
+                    window = native_trade_screen.Window((visit.session, visit.epoch, visit.area, visit.pawn), kind, 6)
+                    with patch.object(HostSnapshots, "visit", return_value=visit):
+                        result = await native_trade_screen.perform(host, bridge, "guest", visit.character,
+                                                                  window.target("close"))
+                    self.assertEqual(result, {})
+                    self.assertEqual(command.await_count, 2)
+                    self.assertEqual(command.await_args_list[0], command.await_args_list[1])
+                    command.assert_awaited_with(native_trade_screen.PRESENCE, visit.area, visit.pawn, kind,
+                                                "6", "close", timeout=.5, update_status=False)
+
+    async def test_trade_presence_does_not_retry_a_renewal_or_a_close_after_travel(self):
+        visit = Visit("a" * 32, "b" * 32, GUNSMITH, "guest character", "guest pawn")
+        window = native_trade_screen.Window((visit.session, visit.epoch, visit.area, visit.pawn), "shop", 6)
+        for edge in ("touch", "close"):
+            with self.subTest(edge=edge):
+                command = AsyncMock(side_effect=LocalCommandNotSubmitted("missed request"))
+                bridge = SimpleNamespace(local_bridge=object(), command=command)
+                with patch.object(HostSnapshots, "visit", side_effect=[visit, None]):
+                    with self.assertRaises(LocalCommandNotSubmitted):
+                        await native_trade_screen.perform(object(), bridge, "guest", visit.character, window.target(edge))
+                command.assert_awaited_once()
 
     async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)

@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 
 from . import party
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 
 
 PRESENCE = "native-trade-screen-presence"
@@ -31,9 +32,15 @@ async def perform(host, bridge, guest_id, character, target):
     visit = HostSnapshots.visit(host, guest_id, character, session, epoch)
     if visit is None or bridge.local_bridge is None:
         raise party.RuleError("finite_shop_refused_trade_scope")
-    # This is a lease update, so it can wait until the next pulse if the
-    # game thread is already serving an inventory operation.
-    await bridge.command(PRESENCE, visit.area, visit.pawn, kind, raw, edge, timeout=.5, update_status=False)
+    command = (PRESENCE, visit.area, visit.pawn, kind, raw, edge)
+    try:
+        await bridge.command(*command, timeout=.5, update_status=False)
+    except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError):
+        # A failed renewal can wait for the next pulse. Closing has no next
+        # pulse, and repeating the same close cannot affect a newer screen.
+        if edge != "close" or HostSnapshots.visit(host, guest_id, character, session, epoch) != visit:
+            raise
+        await bridge.command(*command, timeout=.5, update_status=False)
     return {}
 
 
