@@ -9019,13 +9019,20 @@ class Client:
                 if self.snapshot_request is not pending:
                     return
                 self.snapshot_request = None
-                if reply.get("ok"):
+                if reply.get("ok") is True:
+                    area, epoch = reply.get("zone"), reply.get("zone_epoch")
+                    transitioning = reply.get("travel_in_progress", False)
+                    if (not isinstance(area, str) or not area or not isinstance(epoch, str) or not epoch
+                            or type(transitioning) is not bool
+                            or (epoch == self.zone_epoch and self.expected_zone and area != self.expected_zone)):
+                        self.gameplay_snapshots.clear()
+                        raise link.LinkError("invalid_gameplay_snapshot_visit")
                     gameplay = self.gameplay_snapshots.read(
                         reply, projection_only=(native_resident_placed_pickup.FRAME,))
-                    self.stock_door_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
-                    self.stock_switch_view.reconcile(gameplay, reply["zone"], reply["zone_epoch"])
+                    self.stock_door_view.reconcile(gameplay, area, epoch)
+                    self.stock_switch_view.reconcile(gameplay, area, epoch)
                     self.stock_switch_view.note_media_clock(reply, received_at)
-                    visit = self.host_session, reply["zone_epoch"], reply["zone"]
+                    visit = self.host_session, epoch, area
                     self.loose_pickup_view.reconcile(gameplay, visit)
                     self.crate_roll_view.reconcile(gameplay, visit)
                     self.gameplay = gameplay
@@ -9033,15 +9040,14 @@ class Client:
                     if viewer in ("guest", "guest2", "guest3", "guest4"):
                         self.viewer_role = viewer
                     self.gameplay_seen = received_at
-                    self.server_transitioning = bool(reply.get("travel_in_progress"))
+                    self.server_transitioning = transitioning
                     reservation = reply.get("native_return_reservation")
                     self.native_return_reservation = reservation if type(reservation) is int else None
                     self.native_return_retry_allowed = reply.get("native_return_retry_allowed") is True
-                    epoch = reply["zone_epoch"]
                     if self.zone_epoch and epoch != self.zone_epoch:
                         self.needs_travel = True
                         self.loot_tracking = None
-                        self.empty_zone_retry.note_transition(self.host_session, epoch, reply["zone"])
+                        self.empty_zone_retry.note_transition(self.host_session, epoch, area)
                         self.control.event("zone_rejoin_requested", zone_epoch=epoch)
                     self.zone_epoch = epoch
                     nonce = reply.get(_DEPARTURE_OFFER)
@@ -9050,7 +9056,7 @@ class Client:
                     ) else None
                     if self.departure_ready != self.departure_offer:
                         self.departure_ready = None
-                    self.expected_zone = reply["zone"]
+                    self.expected_zone = area
                     self.zone_fade_from = reply.get("zone_fade_from")
                     self.update_map_package_check(native_map_preflight.challenge(reply.get(native_map_preflight.CHALLENGE)))
                     await self.sync_zone_loading(reply.get("loading_zone"))

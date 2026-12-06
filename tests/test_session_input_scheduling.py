@@ -3186,6 +3186,49 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.gameplay, {})
         self.assertIsNone(client.snapshot_request)
 
+    async def test_incomplete_snapshot_keeps_current_visit_and_requests_a_fresh_baseline(self):
+        source, destination = OBSERVATORY, CROSSROADS
+        epoch, later = "a" * 32, "b" * 32
+        full = {"ok": True, "gameplay": {"players": {}}, "zone_epoch": epoch, "zone": source,
+                gameplay_snapshot.REVISION: "c" * 32}
+        refreshed = {**full, "gameplay": {"players": {"host": {"health": 80}}},
+                     gameplay_snapshot.REVISION: "d" * 32}
+        valid = {**full, "zone_epoch": later, "zone": destination, gameplay_snapshot.REVISION: "e" * 32}
+        incomplete = {key: value for key, value in valid.items() if key != "zone"}
+        for bad in (incomplete, {**valid, "zone_epoch": []}, {**valid, "zone_epoch": epoch},
+                    {**valid, "travel_in_progress": "False"}):
+            with self.subTest(bad=bad):
+                request = AsyncMock(side_effect=(full, bad, refreshed, valid))
+                client = self.guest(request)
+                client.last_game = {"state": "connected", "map": source}
+                await client.refresh_gameplay(project=False)
+                old_state = client.gameplay
+                old_seen = client.gameplay_seen
+                self.assertEqual(client.gameplay_snapshots.base, full[gameplay_snapshot.REVISION])
+
+                client.next_snapshot = 0
+                await client.refresh_gameplay(project=False)
+                self.assertIs(client.gameplay, old_state)
+                self.assertEqual(client.gameplay_seen, old_seen)
+                self.assertEqual((client.zone_epoch, client.expected_zone), (epoch, source))
+                self.assertFalse(client.needs_travel)
+                self.assertIsNone(client.gameplay_snapshots.base)
+                client.control.event.assert_any_call("gameplay_snapshot_unavailable", error_type="LinkError",
+                                                     reason="invalid_gameplay_snapshot_visit")
+
+                client.next_snapshot = 0
+                await client.refresh_gameplay(project=False)
+                self.assertNotIn(gameplay_snapshot.BASE, request.await_args.args[0])
+                self.assertEqual(client.gameplay, refreshed["gameplay"])
+                self.assertEqual((client.zone_epoch, client.expected_zone), (epoch, source))
+                self.assertFalse(client.needs_travel)
+
+                client.next_snapshot = 0
+                await client.refresh_gameplay(project=False)
+                self.assertEqual(request.await_args.args[0][gameplay_snapshot.BASE], refreshed[gameplay_snapshot.REVISION])
+                self.assertEqual((client.zone_epoch, client.expected_zone), (later, destination))
+                self.assertTrue(client.needs_travel)
+
     async def test_zone_loading_hint_is_idempotent_until_abort_or_departure(self):
         source, destination = sorted(PLAYTEST_MAPS)
         reply = {"ok": True, "gameplay": {}, "zone_epoch": "current", "zone": source,
