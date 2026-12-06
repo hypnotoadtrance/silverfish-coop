@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 import random
 import string
 import time
@@ -9,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish import native_resident_barter as barter
-from tools.silverfish import party
+from tools.silverfish import party, runtime
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -129,6 +130,20 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
 
     async def perform(self, action=barter.EXCHANGE, target=EXCHANGE_TARGET, operation=OPERATION):
         return await self.adapter.perform(self.host, self.bridge, "guest", CHARACTER, action, target, operation)
+
+    async def test_resident_bridge_accepts_catalog_and_exchange_with_a_window_sequence(self):
+        bridge = runtime.Bridge(Path("unused"), None)
+        for make_reply in (catalog_reply, exchange_reply):
+            raw, fields = make_reply()
+            with self.subTest(action=fields[1]):
+                command = AsyncMock(return_value=raw)
+                bridge.local_bridge = SimpleNamespace(command=command)
+                result = await bridge.command(*fields[1:], "19", command_id=BRIDGE_ID, timeout=1, update_status=False)
+                self.assertEqual(result, barter.parse_reply(raw, fields))
+                self.assertEqual(command.await_args.args[0].decode(), "\t".join((*fields, "19")) + "\n")
+                for malformed in ("0", "019", "9007199254740992", "invalid"):
+                    with self.assertRaises(barter.BarterReplyError):
+                        barter.parse_reply(raw, (*fields, malformed))
 
     async def test_exchange_recovers_after_lost_native_reply_and_preserves_worker_receipt(self):
         report = barter.parse_reply(*exchange_reply())

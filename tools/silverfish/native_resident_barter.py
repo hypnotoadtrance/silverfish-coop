@@ -14,7 +14,7 @@ from . import native_finite_shop, native_guest_inventory, native_inventory, nati
 from .content_paths import actor_package, item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_gold import valid_guid
-from .native_trade_screen import valid_sequence
+from .native_trade_screen import MAX_SEQUENCE, valid_sequence
 
 
 CATALOG = "native-resident-barter-catalog"
@@ -133,7 +133,16 @@ def _exchange(rows, request):
 
 def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     action = fields[1] if len(fields) >= 2 else None
-    if (action not in ACTIONS or len(fields) != (6 if action == CATALOG else 11)
+    required = 6 if action == CATALOG else 11
+    if len(fields) == required + 1:
+        try:
+            native_npc_barter.integer(fields[-1], 1, MAX_SEQUENCE)
+        except (TypeError, ValueError) as error:
+            raise BarterReplyError("Invalid native NPC barter window sequence") from error
+        # The native command uses the sequence to arbitrate access. Its reply
+        # uses the command ID and the original catalog or exchange fields.
+        fields = fields[:-1]
+    if (action not in ACTIONS or len(fields) != required
             or not isinstance(raw, str) or len(raw) > MAX_LOCAL_REPLY or not raw.endswith("\n")
             or len(raw.encode("utf-8")) > MAX_LOCAL_REPLY):
         raise BarterReplyError("Invalid native NPC barter reply bounds")
