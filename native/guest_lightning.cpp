@@ -1003,6 +1003,40 @@ unsigned silverfish::native_weapon_cues::play(U::AActor* pawn, std::string_view 
     return (particles ? Effect::particles : 0u) | (heard ? Effect::audio : 0u) | (has_sound ? Effect::sound : 0u);
 }
 
+bool silverfish::native_weapon_cues::play_throw_sound(U::AActor* pawn, U::UObject* sound, const Vector& point)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn) || !live(sound)) return false;
+    constexpr auto sound_type = STR("/Script/Engine.SoundBase");
+    auto* base = find<U::UClass>(sound_type);
+    auto* statics = find(STR("/Script/Engine.Default__GameplayStatics"));
+    silverfish::weather_reflection::Call play{statics, STR("/Script/Engine.GameplayStatics:PlaySoundAtLocation"), 11, 0x70, true};
+    if (!base || !sound->IsA(base) || !play.object(STR("WorldContextObject"), 0, object_class) ||
+        !play.object(STR("Sound"), 8, sound_type) || !play.structure(STR("Location"), 0x10, sizeof(Vector), vector_type) ||
+        !play.param<U::FFloatProperty>(STR("VolumeMultiplier"), 0x40, sizeof(float)) ||
+        !play.param<U::FFloatProperty>(STR("PitchMultiplier"), 0x44, sizeof(float))) return false;
+    play.copy_at(0, static_cast<U::UObject*>(pawn));
+    play.copy_at(8, sound);
+    play.copy_at(0x10, point);
+    play.copy_at(0x40, 1.f);
+    play.copy_at(0x44, 1.f);
+    play.invoke(statics);
+    return true;
+}
+
+bool silverfish::native_weapon_cues::play_throw_sound(U::AActor* pawn, std::string_view path, const Vector& point)
+{
+    if (!U::IsInGameThreadRaw() || !live(pawn) || !content_paths::asset(path, 192)) return false;
+    const U::FWeakObjectPtr seat{pawn};
+    const auto exact_path = RC::to_wstring(path);
+    auto* sound = find(exact_path.c_str());
+    if (!sound)
+    {
+        for (const auto* type : {sound_cue_class, STR("/Script/Engine.SoundWave"), STR("/Script/MetasoundEngine.MetaSoundSource")})
+            if ((sound = asset(exact_path.c_str(), type, true))) break;
+    }
+    return seat.Get() == pawn && play_throw_sound(pawn, sound, point);
+}
+
 bool silverfish::native_weapon_cues::play_impact(U::AActor* pawn, std::string_view path, const Vector& point, bool npc)
 {
     if (!U::IsInGameThreadRaw() || !live(pawn) || !path.starts_with("/Game/Assets/Sounds/") ||

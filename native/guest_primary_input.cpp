@@ -2032,7 +2032,27 @@ namespace
             if (npc && source->IsA(npc) && role && role->GetPropertyValueInContainer(source) == 3 &&
                 attenuation && attenuation == find<U::UObject>(falloff)) kind = "npc-impact";
         }
-        if (kind.empty()) return;
+        std::optional<int> thrower;
+        if (!attenuation && kind.empty() && silverfish::native_host_resume::ordinary_active())
+        {
+            auto* family = find<U::UClass>(STR("/Game/Classes/Equipment/Grenade_Master_BP.Grenade_Master_BP_C"));
+            if (family && source->IsA(family))
+            {
+                auto* user = U::Cast<U::AActor>(object_field(source, STR("Player_Ref")));
+                auto* state = live(user) ? object_field(user, STR("PlayerState")) : nullptr;
+                auto* player = field<U::FIntProperty>(state, STR("PlayerId"));
+                auto* role = field<U::FByteProperty>(user, STR("Role"));
+                if (player && role && role->GetPropertyValueInContainer(user) == 3 &&
+                    user->GetWorld() == pawn->GetWorld() && object_field(user, STR("EquipedItem")) == source &&
+                    object_field(source, STR("User")) == user &&
+                    (sound == object_field(source, STR("Sound_Prime")) || sound == object_field(source, STR("Sound_Throw"))))
+                {
+                    const auto id = player->GetPropertyValueInContainer(state);
+                    if (id >= 0) thrower = id;
+                }
+            }
+        }
+        if (kind.empty() && !thrower) return;
         const auto matches = [function, arguments](const U::TCHAR* name, int offset, float expected) {
             auto* property = input<U::FFloatProperty>(function, name, offset);
             return property && property->GetPropertyValueInContainer(arguments) == expected;
@@ -2040,10 +2060,14 @@ namespace
         if (!matches(STR("VolumeMultiplier"), 0x40, 1.f) || !matches(STR("PitchMultiplier"), 0x44, 1.f) ||
             !matches(STR("StartTime"), 0x48, 0.f)) return;
         const auto path = RC::to_utf8_string(sound->GetPathName());
-        if (!path.starts_with("/Game/Assets/Sounds/") || !silverfish::content_paths::asset(std::string_view{path}, 192)) return;
+        if ((!thrower && !path.starts_with("/Game/Assets/Sounds/")) ||
+            !silverfish::content_paths::asset(std::string_view{path}, 192)) return;
         const auto point = read_stock_vector(input<U::FStructProperty>(function, STR("Location"), 16), arguments,
             STR("/Script/CoreUObject.Vector"));
-        if (point) silverfish::native_guest_primary_input::publish_resident_weapon_cue(weapon_cue_source.map,
+        if (!point) return;
+        if (thrower) silverfish::native_guest_primary_input::publish_resident_weapon_cue(weapon_cue_source.map,
+            std::format("throw-sound|{}|{:.2f}|{:.2f}|{:.2f}|{}", path, (*point)[0], (*point)[1], (*point)[2], *thrower));
+        else silverfish::native_guest_primary_input::publish_resident_weapon_cue(weapon_cue_source.map,
             std::format("{}|{}|{:.2f}|{:.2f}|{:.2f}", kind, path, (*point)[0], (*point)[1], (*point)[2]));
     }
 

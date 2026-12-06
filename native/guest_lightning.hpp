@@ -6,7 +6,7 @@
 #include <string_view>
 
 namespace RC::LuaMadeSimple { class Lua; }
-namespace RC::Unreal { class AActor; class UWorld; }
+namespace RC::Unreal { class AActor; class UObject; class UWorld; }
 
 namespace silverfish::native_weapon_cues
 {
@@ -15,6 +15,8 @@ namespace silverfish::native_weapon_cues
     unsigned play(RC::Unreal::AActor* pawn, std::string_view weapon,
         const std::array<double, 3>& point, const std::array<double, 3>& rotation,
         double scale, double volume, double pitch_shift);
+    bool play_throw_sound(RC::Unreal::AActor* pawn, RC::Unreal::UObject* sound, const std::array<double, 3>& point);
+    bool play_throw_sound(RC::Unreal::AActor* pawn, std::string_view asset, const std::array<double, 3>& point);
     bool play_impact(RC::Unreal::AActor* pawn, std::string_view asset,
         const std::array<double, 3>& point, bool npc);
 }

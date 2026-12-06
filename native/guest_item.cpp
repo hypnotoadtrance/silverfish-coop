@@ -5,6 +5,7 @@
 #include "guest_armor.hpp"
 #include "guest_consumable.hpp"
 #include "guest_join.hpp"
+#include "guest_lightning.hpp"
 #include "guest_melee.hpp"
 #include "guest_weapon_registry.hpp"
 #include "interaction_input.hpp"
@@ -3834,6 +3835,9 @@ namespace
             removed->GetOffset_Internal() != 4 ||
             !removed->HasAllPropertyFlags(Unreal::CPF_Parm | Unreal::CPF_OutParm)) return false;
         amount->SetPropertyValueInContainer(params.data(), 1);
+        const auto origin = actor_aim_vector(actor, STR("/Script/Engine.Actor:K2_GetActorLocation"));
+        const std::array<Unreal::FWeakObjectPtr, 2> cues{
+            object(actor, STR("Sound_Prime")), object(actor, STR("Sound_Throw"))};
         // Complete the stock release on the next game tick, after SpawnNade's
         // parent graph has returned. The guest need not wait for a network reply.
         actor->ProcessEvent(method, params.data());
@@ -3850,7 +3854,11 @@ namespace
                  inventory.ammo->GetPropertyValueInContainer(after) != record.before - 1 ||
                  !live(record.actor.Get()) || ammo->GetPropertyValueInContainer(actor) != record.before - 1)
             return false;
-        return record.consumed = true;
+        record.consumed = true;
+        if (origin)
+            for (const auto& cue : cues)
+                silverfish::native_weapon_cues::play_throw_sound(static_cast<Unreal::AActor*>(pawn), cue.Get(), *origin);
+        return true;
     }
 
     int take_flare(const Lua& lua)

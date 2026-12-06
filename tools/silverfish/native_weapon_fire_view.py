@@ -132,12 +132,18 @@ def valid_dry_fire(cue):
     return (type(cue) is list and len(cue) == 5 and type(cue[0]) is int and 0 < cue[0] < 10**15
             and cue[1] == "dry" and valid_position(cue[2:]))
 
+def valid_throw_sound(cue):
+    return (type(cue) is list and len(cue) == 7 and type(cue[0]) is int and 0 < cue[0] < 10**15
+            and cue[1] == "throw-sound" and asset_name(cue[2]) and len(cue[2]) <= 192 and valid_position(cue[3:6])
+            and type(cue[6]) is int and 0 <= cue[6] <= 2147483647)
+
+
 def valid_resident_cue(cue, area):
     if valid_cycle(cue, resident=True):
         return True
     return (valid_dry_fire(cue) or valid_shot(cue, resident=True) or valid_bolt_flight(cue)
             or valid_melee(cue) or valid_npc_melee(cue, resident=True) or valid_impact(cue) or valid_bullet_decal(cue, area)
-            or (valid_use(cue) and len(cue) == 7))
+            or valid_throw_sound(cue) or (valid_use(cue) and len(cue) == 7))
 
 def valid_bolt_flight(cue):
     return (type(cue) is list and len(cue) == 11 and type(cue[0]) is int and 0 < cue[0] < 10**15
@@ -178,14 +184,14 @@ def _captured(data, *, resident=False):
             if valid_melee(cue) or valid_npc_melee(cue, resident=resident):
                 cues.append(cue)
             continue
-        if len(fields) in (6, 7) and fields[1] in ("consume", "npc-impact", "melee-impact"):
+        if len(fields) in (6, 7) and fields[1] in ("consume", "npc-impact", "melee-impact", "throw-sound"):
             try:
                 cue = [int(fields[0]), fields[1], fields[2], *map(float, fields[3:6])]
                 if len(fields) == 7:
                     cue.append(int(fields[6]))
             except ValueError:
                 continue
-            if valid_use(cue) or valid_impact(cue):
+            if valid_use(cue) or valid_impact(cue) or (resident and valid_throw_sound(cue)):
                 cues.append(cue)
             continue
         if len(fields) == 13 and fields[1] == "bullet-decal":
@@ -358,7 +364,7 @@ async def relay_resident_host(host, bridge, transport, *, footsteps=None, ready=
                     continue
                 cue = _resident_decode(data, scope)
                 if (cue is None or cue[0] <= last_remote.get(sender, 0)
-                        or cue[1] in {"npc-impact", "npc-melee"} or _STOCK_TURRET.fullmatch(cue[1])):
+                        or cue[1] in {"npc-impact", "npc-melee", "throw-sound"} or _STOCK_TURRET.fullmatch(cue[1])):
                     continue
                 speaker = (cue[6] if cue[1] == "consume" else cue[2] if cue[1] in {"melee", "cycle"}
                            else cue[11] if len(cue) == 19 else None)
@@ -431,7 +437,7 @@ class Playback:
         limit = _RESIDENT_LIMIT if resident_session is not None else LIMIT
         for serial, (path, *parameters) in sorted(selected.items())[-limit:]:
             values = (map(str, parameters) if path in ("melee", "npc-melee", "npc-impact", "melee-impact",
-                                                       "bullet-decal", "cycle", "consume", "door-motion")
+                                                       "bullet-decal", "cycle", "consume", "door-motion", "throw-sound")
                       else (str(value) if index == 9 and len(parameters) == 17 and resident_session is not None
                             else f"{value:.2f}" for index, value in enumerate(parameters)))
             arguments.append("|".join((str(serial), path, *values)))
@@ -481,6 +487,9 @@ class Playback:
                               weapon=source[2], clip=source[3])
                 continue
             hit = re.fullmatch(r"([0-9]{1,15}):([A-Za-z_]+)", receipt)
+            if hit and hit[2] == "throw_sound" and (source := selected.get(int(hit[1]))) and source[0] == "throw-sound":
+                control.event("native_avatar_throw_sound_played", serial=int(hit[1]), sound=source[1], player_id=source[5])
+                continue
             if hit and hit[2] == "bolt_flight" and (source := selected.get(int(hit[1]))) and source[0] == "bolt-flight":
                 control.event("native_short_bolt_flight_played", serial=int(hit[1]), origin=source[1:4], finish=source[4:7])
                 continue

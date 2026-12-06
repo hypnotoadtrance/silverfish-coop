@@ -8711,6 +8711,20 @@ namespace
                     }
                     continue;
                 }
+                if (const auto use = split_fixed_fields<7>(text, '|'); use && (*use)[1] == "throw-sound")
+                {
+                    const auto serial = unsigned_field((*use)[0]);
+                    const auto source = title_number<std::int32_t>((*use)[6]);
+                    const auto location = weather_axes(std::span{*use}.subspan<3, 3>(), 1.0e7);
+                    const auto local = silverfish::native_stock_footsteps::player_id(world, pawn);
+                    if (serial && *serial && *serial < 1'000'000'000'000'000 && source && *source >= 0 &&
+                        local && *local != *source && location && effects::play_throw_sound(pawn, (*use)[2], *location))
+                    {
+                        if (!message.empty()) message.push_back(',');
+                        message.append(std::format("{}:throw_sound", *serial));
+                    }
+                    continue;
+                }
                 if (const auto use = split_fixed_fields<7>(text, '|'); use && (*use)[1] == "consume")
                 {
                     namespace equipment = silverfish::resident_avatar_equipment;

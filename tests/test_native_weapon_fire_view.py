@@ -42,6 +42,27 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_captured(record), (self.area, []))
         self.assertEqual(_captured(record, resident=True)[1][0][1], mounted)
 
+    async def test_resident_throw_sound_carries_its_source_and_only_accepts_the_current_visit(self):
+        sound = "/Frontier-Pack/Sounds/Throw.Throw"
+        record = f"{self.area}\n1|throw-sound|{sound}|1.5|2|3|42\n2|throw-sound|{sound}|1|2|3|-1\n"
+        self.assertEqual(_captured(record), (self.area, []))
+        area, cues = _captured(record, resident=True)
+        self.assertEqual(cues, [[1, "throw-sound", sound, 1.5, 2., 3., 42]])
+        pawn, save = "Player_FP_C CurrentPawn", "2" * 32
+        game = {"state": "connected", "map": area, "pawns": {"local": {"name": pawn}}, "save_scope": save}
+        control = Mock()
+        bridge = SimpleNamespace(command=AsyncMock(return_value={
+            "state": "connected", "map": area, "pawn": pawn, "ack": {"message": "1:throw_sound"}}))
+        packet = lambda visit: json.dumps([area, visit, cues[0]]).encode("ascii")
+        playback = Playback()
+        await playback.sync(bridge, control, game, [packet("3" * 32), packet(self.epoch)], self.epoch,
+                            resident_session=self.epoch)
+        await playback.sync(bridge, control, game, [packet(self.epoch)], self.epoch, resident_session=self.epoch)
+        bridge.command.assert_awaited_once_with(
+            RESIDENT_PLAY, area, self.epoch, f"{self.epoch}@{save}@{pawn}", f"1|throw-sound|{sound}|1.5|2.0|3.0|42",
+            timeout=.15, update_status=False, skip_if_busy=True)
+        control.event.assert_called_once_with("native_avatar_throw_sound_played", serial=1, sound=sound, player_id=42)
+
     async def test_native_shot_has_one_cue_with_the_exact_recoil_source(self):
         weapon = "/Game/Classes/Weapons/Wep_RustyPistol.Wep_RustyPistol_C"
         shot = f"4|{weapon}|1|2|3|0|0|0|1|1|0|14|-2|1|0|5|0|0|0.32"
@@ -99,7 +120,7 @@ class ItemUseCueTests(unittest.IsolatedAsyncioTestCase):
             receive = transport.set_weapon_shot_handler.call_args.args[0]
             for cue in ([1, "melee", 27, "slash", .7, 0], [2, "melee", 13, "slash", .7, 0],
                         [3, "npc-impact", sound, 1, 2, 3], [4, turret, 1, 2, 3, 0, 0, 0, 1, 1, 0],
-                        [5, "melee-impact", sound, 1, 2, 3]):
+                        [5, "melee-impact", sound, 1, 2, 3], [6, "throw-sound", sound, 1, 2, 3, 13]):
                 receive("peer", json.dumps([self.area, self.epoch, cue]).encode())
             yield None
 
