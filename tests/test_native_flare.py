@@ -1,9 +1,10 @@
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import native_flare
+from tools.silverfish import native_flare, native_inventory_layout
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
@@ -107,6 +108,51 @@ class ResidentThrowableReceiptTests(unittest.TestCase):
 
 
 class StockFlareRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_throw_keeps_its_operation_through_a_temporary_owner_gap(self):
+        session, epoch, scope, owner = (char * 32 for char in "1234")
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"
+        item, projectile_class = next(iter(native_flare.CLASSES.items()))
+        guid = "A" * 32
+        request = native_flare.ThrowableInput((session, epoch, scope, OBSERVATORY, pawn), 14, f"{guid}|{item}|2|0|-1")
+        projectile = f"{OBSERVATORY}.Observitory_P:PersistentLevel.{projectile_class}_44"
+        evidence = {"status": "accepted", "map": OBSERVATORY, "pawn": pawn, "guid": guid,
+                    "before": 2, "after": 1, "class_path": item, "projectile": projectile, "toss": "0"}
+        visit = SimpleNamespace(area=OBSERVATORY, pawn=pawn)
+        for gate in ("worker owner", "native scope", "after settlement", "downed"):
+            with self.subTest(gate=gate):
+                host = SimpleNamespace(
+                    resident_native_host=True, last_game={"save_scope": scope},
+                    party={"players": {owner: {"downed": gate == "downed"}}, "pending_spawns": set()},
+                    queue_guest_save=Mock(),
+                )
+                bridge = SimpleNamespace(local_bridge=object(), input_namespace=uuid.NAMESPACE_OID, command=AsyncMock())
+                bridge.command.side_effect = ([{"status": "native_guest_flare_refused_scope"}, evidence]
+                                              if gate == "native scope" else [evidence, evidence])
+
+                async def submit(action, operation, target):
+                    self.assertEqual(action, native_flare.RESIDENT)
+                    return await native_flare.perform_resident(host, bridge, "guest", owner, operation, target)
+
+                client = SimpleNamespace(
+                    stock_interaction_scope=lambda: (session, epoch, OBSERVATORY, pawn),
+                    last_game={"native_resident_guest_status": True, "save_scope": scope},
+                    bridge=bridge, invite={"character_id": owner}, gameplay_action=AsyncMock(side_effect=submit),
+                    control=Mock(),
+                )
+                lookups = {"worker owner": [None, visit, visit], "native scope": [visit, visit, visit],
+                           "after settlement": [visit, None, visit, visit], "downed": [visit]}[gate]
+                actions = native_inventory_layout.GuestPersonalActions()
+                with patch.object(native_flare.native_guest_inventory.HostSnapshots, "visit", side_effect=lookups):
+                    retry = await actions._send(client, request)
+                    if gate == "downed":
+                        self.assertFalse(retry)
+                        bridge.command.assert_not_awaited()
+                        continue
+                    self.assertTrue(retry)
+                    self.assertFalse(await actions._send(client, request))
+                self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])
+                host.queue_guest_save.assert_called_once_with(owner, pawn)
+
     async def test_resident_throw_receipt_retires_guest_queue_head(self):
         session, epoch, scope, owner, operation = (char * 32 for char in "12345")
         pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_3"

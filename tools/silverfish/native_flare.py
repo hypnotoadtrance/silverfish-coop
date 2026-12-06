@@ -134,9 +134,11 @@ async def perform_resident(host, bridge, guest_id, character, operation, selecti
         raise party.RuleError("native_guest_flare_refused_arguments") from error
     lookup = native_guest_inventory.HostSnapshots.visit
     visit = lookup(host, guest_id, character, session, epoch)
-    member = host.party["players"].get(character, {})
-    if (not host.resident_native_host or not bridge.local_bridge or visit is None or host.party.get("wipe")
-            or member.get("downed", True) or character in host.party["pending_spawns"]):
+    member = host.party["players"].get(character)
+    if (not host.resident_native_host or not bridge.local_bridge or visit is None or member is None
+            or character in host.party["pending_spawns"]):
+        raise party.RuleError("native_guest_flare_owner_unavailable")
+    if host.party.get("wipe") or member.get("downed", True):
         raise party.RuleError("native_guest_flare_refused_owner")
     scope = host.last_game.get("save_scope")
     arguments = (scope, visit.area, character, visit.pawn, str(sequence), body, f"op:{operation}")
@@ -146,10 +148,13 @@ async def perform_resident(host, bridge, guest_id, character, operation, selecti
         raise party.RuleError("native_guest_flare_receipt_unavailable") from error
     except (RuntimeError, ValueError) as error:
         raise party.RuleError("native_guest_flare_receipt_invalid") from error
+    if evidence["status"] == "native_guest_flare_refused_scope":
+        raise party.RuleError("native_guest_flare_owner_unavailable")
     if evidence["status"] != "accepted":
         raise party.RuleError(evidence["status"])
     if lookup(host, guest_id, character, session, epoch) != visit:
-        raise party.RuleError("native_guest_flare_refused_scope")
+        # The native receipt remains available for the original operation.
+        raise party.RuleError("native_guest_flare_owner_unavailable")
     host.queue_guest_save(character, visit.pawn)
     if evidence["after"] == 0:
         host.native_pickup.forget_committed_row(character, evidence["guid"])
