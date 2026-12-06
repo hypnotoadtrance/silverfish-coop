@@ -304,14 +304,6 @@
         return element->GetObjectPropertyValue(target_entries.GetRawPtr(0)) == mesh;
     }
 
-    struct StreamedPhoto
-    {
-        std::string reference;
-        PhotoReport report;
-        double threshold{};
-        std::vector<journal::DialogueFlag> before_flags;
-    };
-
     struct PhotoCapture
     {
         U::UObject* component{};
@@ -322,7 +314,6 @@
         std::string body;
         std::vector<journal::DialogueFlag> expected_flags;
         bool flag_write_observed{};
-        std::optional<StreamedPhoto> streamed;
     };
 
     struct DialogueActivation
@@ -470,27 +461,6 @@
                 photo_host.save.Get()) ? photo_host.save.Get() : nullptr;
     }
 
-    U::FDoubleProperty* photo_visibility(U::UFunction* function)
-    {
-        auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
-        if (!visibility || !visibility->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) ||
-            visibility->GetSize() != sizeof(double) || visibility->GetOffset_Internal() < 0 ||
-            visibility->GetOffset_Internal() + visibility->GetSize() > function->GetParmsSize()) return nullptr;
-        return visibility;
-    }
-
-    std::optional<double> read_photo_visibility(U::UFunction* function, const void* args, U::FFrame* frame)
-    {
-        auto* visibility = photo_visibility(function);
-        if (!visibility) return {};
-        if (!frame) return args ? std::optional{visibility->GetPropertyValueInContainer(args)} : std::nullopt;
-        for (auto [out, remaining] = std::pair{frame->OutParms(), 8}; out && remaining > 0;
-             out = out->NextOutParm, --remaining)
-            if (out->Property == visibility && out->PropAddr)
-                return visibility->GetPropertyValue(out->PropAddr);
-        return {};
-    }
-
     bool begin_photo(U::UObject* component, U::UFunction* function, int channel)
     {
         if (!exact_shutter(function)) return false;
@@ -527,34 +497,20 @@
             if (!results) return false;
             expected = std::move(*results);
         }
-        std::optional<StreamedPhoto> streamed;
         if (guest && actor->GetLevel() != object(world, STR("PersistentLevel")))
         {
             const auto report = photo_report(*objective, *authored);
             // Leave space for the scoped input record and the guest's exact pawn.
             if (objective->reference.size() + report.size() <= photo_reference_limit &&
                 body.size() + report.size() + photo_guest.map.size() + photo_guest.pawn.size() <= 1370)
-            {
                 body += report;
-                if (!objective->flag_only() && photo_visibility(function))
-                {
-                    auto* threshold = field<U::FDoubleProperty>(component, STR("SuccessThreshold"));
-                    auto before_flags = authored->rewards;
-                    for (auto& reward : before_flags)
-                        reward.points = flags.read(U::FName{RC::to_wstring(reward.name).c_str(), U::FNAME_Find});
-                    streamed.emplace(objective->reference,
-                        PhotoReport{objective->step, objective->increment, objective->required_step, objective->once, *authored},
-                        threshold->GetPropertyValueInContainer(component), std::move(before_flags));
-                }
-            }
         }
         capture = PhotoCapture{component, channel, objective->key, objective->step + objective->increment,
-            objective->final, objective->once, std::move(body), std::move(expected), false, std::move(streamed)};
+            objective->final, objective->once, std::move(body), std::move(expected)};
         return false;
     }
 
-    void complete_photo(U::UObject* component, U::UFunction* function, const void* parameters, U::FFrame* frame,
-        int channel, bool ran, bool flag_write)
+    void complete_photo(U::UObject* component, U::UFunction* function, int channel, bool ran, bool flag_write)
     {
         const bool guest = !photo_guest.session.empty();
         auto& active = guest ? photo_guest.capture : photo_host.capture;
@@ -568,49 +524,24 @@
         if (!ran) return;
         auto* save = guest ? guest_save(world, photo_guest.visit, photo_guest.map) : current_photo_host_save(world);
         if (!save || (guest && save != photo_guest.save.Get())) return;
-        QuestMap quests;
-        void* local_step{};
-        DialogueFlagMap flags;
         if (capture->key.IsNone())
         {
             if (!capture->flag_write_observed) return;
         }
         else
         {
+            QuestMap quests;
             if (!quests.bind(save)) return;
-            auto* row = quests.entries.find_value(quests.entries.data(save), capture->key);
-            if (!row || quests.final->GetPropertyValueInContainer(row) != capture->final) return;
-            if (quests.step->GetPropertyValueInContainer(row) != capture->expected)
-            {
-                // Some streamed targets return a qualified shot without advancing the local journal.
-                // Only recover the exact direct step captured before the stock shutter ran.
-                if (!capture->streamed) return;
-                const auto& streamed = *capture->streamed;
-                const auto score = read_photo_visibility(function, parameters, frame);
-                if (!score || !std::isfinite(*score) || *score < streamed.threshold || *score > 1.) return;
-                const auto& report = streamed.report;
-                const auto objective = reported_photo(quests, save, streamed.reference, report);
-                if (!objective || !objective->can_advance() || objective->row != row || objective->step != report.before) return;
-                if (!report.flags.prerequisites.empty() || !report.flags.rewards.empty())
-                {
-                    if (!flags.bind(save) || !flags.matches(streamed.before_flags) ||
-                        report.flags.expected(flags) != std::optional{capture->expected_flags}) return;
-                }
-                local_step = row;
-            }
+            const auto* row = quests.entries.find_value(quests.entries.data(save), capture->key);
+            if (!row || quests.step->GetPropertyValueInContainer(row) != capture->expected ||
+                quests.final->GetPropertyValueInContainer(row) != capture->final) return;
         }
-        if (!local_step && !capture->expected_flags.empty() && (!flags.bind(save) || !flags.matches(capture->expected_flags))) return;
+        DialogueFlagMap flags;
+        if (!capture->expected_flags.empty() && (!flags.bind(save) || !flags.matches(capture->expected_flags))) return;
         if (guest)
-        {
             photo_guest.pending.emplace_back(std::format("native-resident-stock-photo\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 photo_guest.session, photo_guest.visit, photo_guest.scope, photo_guest.map, photo_guest.pawn,
                 ++photo_guest.serial, capture->body));
-            if (local_step)
-            {
-                // The shared receipt applies campaign rewards. Only preview the guest's journal step here.
-                quests.step->SetPropertyValueInContainer(local_step, capture->expected);
-            }
-        }
         else if (capture->once || !capture->expected_flags.empty())
         {
             if (!flags.live && !flags.bind(save)) return;

@@ -19,7 +19,10 @@ void journal::install_photo_hooks()
             if (call.OriginalFunctionCallPrevented()) return;
             begin_scripted_aggression(component, function, channel);
             if (relay_dialogue_turnin(call, component, function) || !begin_photo(component, function, channel)) return;
-            if (auto* visibility = photo_visibility(function))
+            auto* visibility = field<U::FDoubleProperty>(function, STR("Visibility"));
+            if (visibility && visibility->HasAllPropertyFlags(U::CPF_Parm | U::CPF_OutParm) &&
+                visibility->GetOffset_Internal() >= 0 &&
+                visibility->GetOffset_Internal() + visibility->GetSize() <= function->GetParmsSize())
             {
                 if (args) visibility->SetPropertyValueInContainer(args, 0.0);
                 if (frame)
@@ -49,8 +52,7 @@ void journal::install_photo_hooks()
             complete_quest_trigger(component, function, channel, ran);
             complete_scripted_aggression(component, function, parameters, channel, ran);
             if (photo_guest.capture || photo_host.capture)
-                complete_photo(component, function, parameters, frame, channel, ran,
-                    script_mutation(function) == ScriptMutation::flag);
+                complete_photo(component, function, channel, ran, script_mutation(function) == ScriptMutation::flag);
         }
         catch (const std::exception&)
         {
