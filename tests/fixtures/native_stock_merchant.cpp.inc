@@ -199,18 +199,23 @@ namespace
     {
         auto* world = static_cast<U::UWorld*>(seat.world.Get());
         const auto roster = session::observe_host_roster(world, stock_merchant_map, seat.controller.Get(),
-            static_cast<U::AActor*>(seat.pawn.Get()), 1);
-        if (!roster.roster || roster.roster->guests.size() != 1) return nullptr;
-        const auto& remote = roster.roster->guests.front();
-        auto* detached = object_field(remote.pawn, STR("Save"));
+            static_cast<U::AActor*>(seat.pawn.Get()));
+        if (!roster.roster) return nullptr;
+        const auto& guests = roster.roster->guests;
+        auto remote = std::ranges::find_if(guests, [&](const auto& member) {
+            return name.empty() ? member.pawn && member.pawn == stock_merchant_seed.pawn.Get() :
+                member.pawn_name == name;
+        });
+        if (remote == guests.end() || remote->state != session::RosterMemberState::ready || !remote->pawn)
+            return nullptr;
+        auto* detached = object_field(remote->pawn, STR("Save"));
         auto* canonical = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
-        return remote.state == session::RosterMemberState::ready && (name.empty() || remote.pawn_name == name) &&
-            remote.pawn && detached != canonical && exact(detached, stock_merchant_save) &&
-            bool_field(remote.pawn, STR("Dead"), false) ? remote.pawn : nullptr;
+        return detached != canonical && exact(detached, stock_merchant_save) &&
+            bool_field(remote->pawn, STR("Dead"), false) ? remote->pawn : nullptr;
     }
 
     bool stock_merchant_approach(const Seat& seat, U::AActor* pawn, U::AActor* shop, const FixtureVector& point,
-        bool retry, std::size_t& next, double floor_trace_height = 300.)
+        bool retry, std::size_t& next, double floor_trace_height = 300., U::AActor* other_shopper = nullptr)
     {
 #ifdef SILVERFISH_PRIVATE_STOCK_CRATE
         auto* capsule = object_field(pawn, STR("CapsuleComponent"));
@@ -228,7 +233,10 @@ namespace
         constexpr std::array offsets{
             std::array{0., -110.}, std::array{110., 0.}, std::array{0., 110.}, std::array{-110., 0.},
             std::array{70., 70.}, std::array{-70., -70.}, std::array{140., 70.}, std::array{-140., -70.},
+            std::array{95., -110.}, std::array{-95., -110.}, std::array{0., -195.},
         };
+        const auto occupied = other_shopper ? other_shopper->K2_GetActorLocation() : U::FVector{};
+        const auto trace_top = other_shopper ? occupied.Z() - half_height + 45. : point[2] + floor_trace_height;
         const auto original = pawn->K2_GetActorLocation();
         const auto facing = pawn->K2_GetActorRotation();
         for (std::size_t attempt = 0; attempt < offsets.size(); ++attempt)
@@ -237,10 +245,12 @@ namespace
             const auto& offset = offsets[candidate];
             const auto x = point[0] + offset[0], y = point[1] + offset[1];
             if (retry && std::hypot(x - original.X(), y - original.Y()) < 65.) continue;
-            const auto ground = floor.ground(pawn, seat.pawn.Get(), shop, x, y, point[2] + floor_trace_height,
+            if (other_shopper && std::hypot(x - occupied.X(), y - occupied.Y()) < 78.) continue;
+            const auto ground = floor.ground(pawn, seat.pawn.Get(), shop, x, y, trace_top,
                 point[2] - 380.);
             if (!ground) continue;
             const auto z = *ground + half_height + 2.;
+            if (other_shopper && std::abs(z - occupied.Z()) > 24.) continue;
             if (std::hypot(offset[0], offset[1], z - point[2]) >= reach - 10. ||
                 !pawn->K2_TeleportTo(U::FVector{x, y, z}, facing)) continue;
             const auto actual = pawn->K2_GetActorLocation();
@@ -529,8 +539,11 @@ namespace
             auto* detached = object_field(remote, STR("Save"));
             const bool retry = stock_merchant_seed.world.Get() == world && stock_merchant_seed.pawn.Get() == remote &&
                 stock_merchant_seed.detached_save.Get() == detached;
+            auto* previous = stock_merchant_seed.world.Get() == world ?
+                static_cast<U::AActor*>(stock_merchant_seed.pawn.Get()) : nullptr;
             auto next = retry ? stock_merchant_seed.next_approach : 0;
-            if (!stock_merchant_approach(seat, remote, counter, *point, retry, next))
+            if (!stock_merchant_approach(seat, remote, counter, *point, retry, next, 300.,
+                    previous != remote ? previous : nullptr))
                 return "stock_shop_fixture_floor_unavailable";
             if (!retry)
             {
