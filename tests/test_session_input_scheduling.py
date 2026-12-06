@@ -1270,8 +1270,11 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             "owner": "alice", "guid": "B" * 32, "quantity": 1, "class_path": record.ITEM,
             "map": OBSERVATORY, "location": [0, 0, 0], "claim_id": None,
         }}
-        host.resident_drops.actors[drop] = (host.zone_epoch, "alice", "stock actor")
-        host.resident_drops.motion[drop] = 9, False
+        host.resident_drops.actors[drop] = service.resident_drops.DropOrigin(host.zone_epoch, "alice", "stock actor", 4)
+        host.resident_drops.bodies[drop] = host.zone_epoch, 27
+        host.resident_drops.motion[drop] = 9, service.resident_drops.Motion.SETTLED, {
+            "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1],
+        }, 0.
         with (patch.object(service.native_guest_drop, "visible_drops",
                            wraps=service.native_guest_drop.visible_drops) as drops,
               patch.object(service.native_inventory_death, "visible_bags",
@@ -1285,6 +1288,8 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         other = host.snapshot_for_guest("other-id", "guest2")["gameplay"]
         self.assertEqual(set(other["native_backpacks"]), {"bob-bag"})
         self.assertNotIn("local_actor", other[record.STATE][drop])
+        self.assertEqual(other[record.STATE][drop]["stock_reference"], 27)
+        self.assertEqual(other[record.STATE][drop]["stock_ammo"], 4)
         public = host.public_gameplay()
         self.assertEqual(set(public["native_backpacks"]), {"alice-bag", "bob-bag"})
         self.assertNotIn("pose_sequence", public[record.STATE][drop])
@@ -1342,7 +1347,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         legacy_request = {"action": "snapshot", snapshot.BASE: "", snapshot.ROW_UPDATES: True}
         legacy = service.Host.guest_request(host, "legacy", legacy_request)
         moved, claimed = tuple(drops)[:2]
-        stock_drops.actors[moved] = epoch, "guest", "the-origin-actor"
+        stock_drops.actors[moved] = service.resident_drops.DropOrigin(epoch, "guest", "the-origin-actor", 4)
         pose = {"position": [514., 127., 215.], "rotation": [0., 30., 90.], "scale": [1., 1., 1.]}
         self.assertTrue(stock_drops.move(host, "guest", epoch, native_world_loot.player_drop_identity(moved),
                                         17, False, pose))

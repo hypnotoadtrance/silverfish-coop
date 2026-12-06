@@ -2285,7 +2285,7 @@ namespace
         {
             auto* actor = actor_property->GetObjectPropertyValue(actors.GetRawPtr(i));
             shown.push_back(actor);
-            const auto count = silverfish::native_guest_drop_projection::nearby_stack_count(actor, pawn);
+            const auto count = silverfish::native_guest_drop_projection::nearby_ammo_count(actor, pawn);
             auto* item = items.GetRawPtr(i);
             if (count && rows.matches_actor(item, actor))
                 rows.ammo->SetPropertyValueInContainer(item, *count);
@@ -2295,7 +2295,7 @@ namespace
         for (auto* actor : silverfish::native_guest_drop_projection::visible_nearby_actors(pawn, shown))
         {
             if (items.Num() >= 2048) break;
-            const auto count = silverfish::native_guest_drop_projection::nearby_stack_count(actor, pawn);
+            const auto count = silverfish::native_guest_drop_projection::nearby_ammo_count(actor, pawn);
             const auto index = items.AddValue();
             if (make_projected_floor_row(rows, items.GetRawPtr(index), actor, count))
                 actor_property->SetObjectPropertyValue(actors.GetRawPtr(actors.AddValue()), actor);
@@ -2321,7 +2321,7 @@ namespace
         {
             if (rows.identity(items.GetRawPtr(i)) != wanted) continue;
             auto* actor = actor_property->GetObjectPropertyValue(actors.GetRawPtr(i));
-            const auto count = silverfish::native_guest_drop_projection::nearby_stack_count(
+            const auto count = silverfish::native_guest_drop_projection::nearby_ammo_count(
                 actor, object(screen, STR("PlayerFP")));
             return {actor, live(actor) && rows.matches_actor(items.GetRawPtr(i), actor, count)};
         }

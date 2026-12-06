@@ -6818,9 +6818,13 @@ namespace
             if (binding.empty()) return {};
             if (binding.starts_with(prefix))
             {
-                const auto reference = title_number<unsigned>(binding.substr(prefix.size()));
-                if (!reference || !*reference || *reference > 65535) return {};
+                const auto encoded = split_fixed_fields<2>(binding.substr(prefix.size()), ':');
+                if (!encoded) return {};
+                const auto reference = title_number<unsigned>((*encoded)[0]);
+                const auto ammo = title_number<int>((*encoded)[1]);
+                if (!reference || !*reference || *reference > 65535 || !ammo || *ammo < -1) return {};
                 item.stock_reference = *reference;
+                item.stock_ammo = *ammo;
                 if (shared) item.local_actor = fields[14];
             }
             else if (owned) item.local_actor = binding;

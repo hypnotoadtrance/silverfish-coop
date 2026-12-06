@@ -114,6 +114,7 @@ namespace
         Position rotation{}, scale{1, 1, 1};
         double visual_z{};
         int stack_count{};
+        std::optional<int> stock_ammo;
         Clock::time_point expiry{};
         std::int64_t intent{}, last_press{};
         std::uint64_t last_stock_press{};
@@ -1606,6 +1607,7 @@ namespace
         lease.expiry = next.expiry;
         lease.source = next.source;
         lease.stack_count = next.stack_count;
+        lease.stock_ammo = next.stock_ammo;
         lease.visible = true;
         if (lease.claimable != next.claimable)
         {
@@ -1792,6 +1794,7 @@ namespace silverfish::native_guest_drop_projection
             next.scale = item.scale;
             next.visual_z = item.position[2];
             next.stack_count = item.count;
+            next.stock_ammo = item.stock_ammo;
             next.follows_motion = item.moving;
             next.claimable = !item.held || !item.local_actor.empty();
             const char* failure{};
@@ -1986,14 +1989,16 @@ namespace silverfish::native_guest_drop_projection
         return visible;
     }
 
-    std::optional<int> nearby_stack_count(U::UObject* actor, U::UObject* pawn)
+    std::optional<int> nearby_ammo_count(U::UObject* actor, U::UObject* pawn)
     {
         auto* entry = projection_for(actor);
-        if (!entry || !entry->lease.claimable || !entry->lease.stack_count || !entry->lease.visible ||
+        if (!entry || !entry->lease.claimable || !entry->lease.visible ||
             entry->lease.pawn.Get() != pawn || !scope_current(entry->lease) || !managed_item(*entry, actor) ||
             owner_holds_original(*entry, actor)) return {};
+        if (entry->actor.stock_reference) return entry->lease.stock_ammo;
         auto* defaults = actor->GetClassPrivate()->GetClassDefaultObject().Get();
-        return boolean(defaults, STR("Stacks"), true) ? std::optional{entry->lease.stack_count} : std::nullopt;
+        return entry->lease.stack_count && boolean(defaults, STR("Stacks"), true)
+            ? std::optional{entry->lease.stack_count} : std::nullopt;
     }
 
     bool queue_nearby_pickup(U::UObject* actor, U::UObject* pawn)

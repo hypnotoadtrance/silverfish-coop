@@ -627,9 +627,11 @@ class Projection:
         if resident is None:
             player_drops, preview_ids = self._merge_drop_previews(preview_visit, player_drops, carried, now)
         else:
-            bound = {player_drop_identity(key): row["stock_reference"]
+            bound = {player_drop_identity(key): (row["stock_reference"], row["stock_ammo"])
                      for key, row in (player_drops or {}).items()
-                     if type(row.get("stock_reference")) is int and 0 < row["stock_reference"] <= 65535}
+                     if native_guest_drop_record.valid_id(key) and isinstance(row, dict)
+                     and type(row.get("stock_reference")) is int and 0 < row["stock_reference"] <= 65535
+                     and type(row.get("stock_ammo")) is int and -1 <= row["stock_ammo"] < 2**31}
             for drop_id, actor in (resident_drop_actors or {}).items():
                 row = (player_drops or {}).get(drop_id)
                 if row is None:
@@ -674,7 +676,8 @@ class Projection:
             pose = map(str, chain(transform["position"], transform["rotation"], transform["scale"]))
             fields = (identity, item.class_path, *mode, *pose, str(item.stack_count))
             if identity in bound:
-                fields += (f"stock-reference={bound[identity]}",)
+                reference, ammo = bound[identity]
+                fields += (f"stock-reference={reference}:{ammo}",)
             if identity in owned:
                 fields += (owned[identity],)
             return "|".join(fields)

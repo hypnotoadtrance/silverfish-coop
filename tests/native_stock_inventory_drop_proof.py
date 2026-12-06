@@ -213,7 +213,8 @@ async def _receipt(worker, event, case, owner, guid):
 
 def _typed_body_probe(shared, case):
     settings = runtime.read_json(shared / "native-selectable-role-settings.json")
-    return case.kind in ("rifle", "rifle-quick") and settings.get("stock_typed_drop_body") is True
+    return (case.kind in ("rifle", "rifle-quick", "utility", "ammo-split-guest")
+            and settings.get("stock_typed_drop_body") is True)
 
 
 async def _inspect_typed_body(shared, identity, fixture, case, worker):
@@ -433,6 +434,8 @@ async def _claim(shared, identity, fixture, worker, case, before):
         else:
             raise AssertionError(f"Drop {drop_id} ({actor}) absent from Nearby at floor-checked approaches {approaches!r}")
         assert valid_guid(guid) and (not case.stackable or int(shown) == case.quantity), (guid, shown)
+        if _typed_body_probe(shared, case):
+            assert int(shown) == case.rounds, (case.kind, actor, shown, case.rounds)
         preview_before_host = False
         refusal_preview_ms = None
         heard_before_host = None

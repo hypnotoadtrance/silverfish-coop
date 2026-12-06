@@ -48,6 +48,7 @@ namespace silverfish::native_guest_drop_projection
         bool held{};
         std::string_view local_actor;
         unsigned stock_reference{};
+        std::optional<int> stock_ammo;
     };
 
     struct ResidentProjection
@@ -102,6 +103,6 @@ namespace silverfish::native_guest_drop_projection
     bool owns_actor(RC::Unreal::UObject* actor);
     std::vector<RC::Unreal::UObject*> visible_nearby_actors(RC::Unreal::UObject* pawn,
                                                            std::span<RC::Unreal::UObject* const> shown);
-    std::optional<int> nearby_stack_count(RC::Unreal::UObject* actor, RC::Unreal::UObject* pawn);
+    std::optional<int> nearby_ammo_count(RC::Unreal::UObject* actor, RC::Unreal::UObject* pawn);
     bool queue_nearby_pickup(RC::Unreal::UObject* actor, RC::Unreal::UObject* pawn);
 }
