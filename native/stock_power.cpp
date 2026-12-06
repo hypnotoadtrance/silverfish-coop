@@ -765,6 +765,7 @@ namespace
         std::optional<Power::State> published;
         Clock::time_point media_sample_at{};
         bool retain_power{};
+        bool break_confirmed{}, restore_break{};
     };
 
     struct HostView
@@ -1218,6 +1219,39 @@ namespace
         return state(device) == expected;
     }
 
+    bool apply_lamp_break(const Device& device, const Power::State& current, GuestMirror* mirror)
+    {
+        if (current.lamp == Lamp::broken) return true;
+        if (current.lamp != Lamp::intact || !device.broken) return false;
+        const auto original_collision = collision_mode(device.hit);
+        const auto original_visibility = flag(device.glass, STR("bVisible"));
+        const bool gas = device.profile->kind == Kind::gas_lamp;
+        auto* original_material = gas ? gas_glass_material(device.mesh) : nullptr;
+        auto* invisible = gas ? invisible_glass_material() : nullptr;
+        const U::FWeakObjectPtr actor{device.actor}, glass{device.glass}, mesh{device.mesh}, hit{device.hit};
+        if (!original_collision || (gas && (!original_material || !invisible)) ||
+            !set_power(device, false, false, false) || actor.Get() != device.actor ||
+            (gas ? mesh.Get() != device.mesh : glass.Get() != device.glass) || hit.Get() != device.hit) return false;
+        const bool hid_glass = gas ? set_gas_glass_material(device.mesh, invisible) : set_visible(device.glass, false);
+        if (!hid_glass || !set_collision(device.hit, 0))
+        {
+            if (gas) set_gas_glass_material(device.mesh, original_material);
+            else set_visible(device.glass, original_visibility);
+            set_collision(device.hit, *original_collision);
+            set_power(device, current.powered, false, false);
+            return false;
+        }
+        if (mirror)
+        {
+            mirror->projected_break = true;
+            mirror->glass_visible = original_visibility;
+            mirror->sphere_collision = *original_collision;
+            mirror->gas_glass_material = original_material;
+        }
+        device.broken->SetPropertyValueInContainer(device.actor, true);
+        return true;
+    }
+
     std::string_view project(const Power::Seat& seat, const Device& device, Power::State expected, bool cue)
     {
         const auto current = state(device);
@@ -1257,31 +1291,7 @@ namespace
         if (expected.lamp < Lamp::broken)
             return set_power(device, expected.powered, false, cue) ? std::string_view{} : "stock_switch_toggle_unverified";
         if (mirror->retired) return {};
-        if (current.lamp == Lamp::intact)
-        {
-            const auto original_collision = collision_mode(device.hit);
-            const auto original_visibility = flag(device.glass, STR("bVisible"));
-            const bool gas = device.profile->kind == Kind::gas_lamp;
-            auto* original_material = gas ? gas_glass_material(device.mesh) : nullptr;
-            auto* invisible = gas ? invisible_glass_material() : nullptr;
-            if (!original_collision || (gas && (!original_material || !invisible)) ||
-                !set_power(device, false, false, false))
-                return "stock_switch_lamp_break_unverified";
-            const bool hid_glass = gas ? set_gas_glass_material(device.mesh, invisible) : set_visible(device.glass, false);
-            if (!hid_glass || !set_collision(device.hit, 0))
-            {
-                if (gas) set_gas_glass_material(device.mesh, original_material);
-                else set_visible(device.glass, original_visibility);
-                set_collision(device.hit, *original_collision);
-                set_power(device, current.powered, false, false);
-                return "stock_switch_lamp_break_unverified";
-            }
-            mirror->projected_break = true;
-            mirror->glass_visible = original_visibility;
-            mirror->sphere_collision = *original_collision;
-            mirror->gas_glass_material = original_material;
-            device.broken->SetPropertyValueInContainer(device.actor, true);
-        }
+        if (!apply_lamp_break(device, current, mirror)) return "stock_switch_lamp_break_unverified";
         if (expected.lamp == Lamp::removed)
         {
             mirror->hidden = flag(device.actor, STR("bHidden"));
@@ -1308,7 +1318,11 @@ namespace
         if (actor_path(name).empty()) return;
         const auto previous = std::ranges::find(host.entries, name, &Enrollment::name);
         if (previous != host.entries.end())
-            *previous = Enrollment{actor, actor->GetLevel(), device.profile, std::move(name), {}};
+        {
+            const bool restore_break = previous->profile == device.profile && previous->break_confirmed;
+            *previous = Enrollment{.actor = actor, .level = actor->GetLevel(), .profile = device.profile,
+                .name = std::move(name), .break_confirmed = restore_break, .restore_break = restore_break};
+        }
         else if (host.entries.size() < max_actors)
             host.entries.push_back({actor, actor->GetLevel(), device.profile, std::move(name), {}});
     }
@@ -1389,6 +1403,7 @@ namespace silverfish::native_stock_power
         {
             previous->actor.Reset();
             previous->level = level;
+            previous->break_confirmed = previous->restore_break = false;
         }
         else if (host.entries.size() < max_actors)
             host.entries.push_back({{}, level, kind, std::move(name), {}});
@@ -1527,11 +1542,20 @@ namespace silverfish::native_stock_power
             auto* actor = entry.actor.Get();
             std::optional<State> current;
             const bool visible = visible_level(level, seat.world);
+            if (!visible && entry.break_confirmed) entry.restore_break = true;
             if (visible)
             {
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
+                    // A streamed level can recreate its authored lamp with intact
+                    // glass. Restore the confirmed break before publishing that actor.
+                    if (entry.restore_break)
+                    {
+                        if (!apply_lamp_break(*device, state(*device), nullptr)) continue;
+                        entry.restore_break = false;
+                    }
                     auto settled = observed_state(*device);
+                    entry.break_confirmed = device->profile->breakable_lamp() && settled.lamp == Lamp::broken;
                     entry.retain_power = can_retain_power(*device);
                     if (entry.retain_power && settled.lamp < Lamp::broken)
                     {
@@ -1560,7 +1584,11 @@ namespace silverfish::native_stock_power
                         !settled.powered && settled.lamp == Lamp::intact) current.reset();
                 }
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
+                {
+                    if (entry.restore_break) continue;
+                    entry.break_confirmed = false;
                     current = State{false, Lamp::removed};
+                }
             }
             const bool retain_device = !visible && entry.retain_power && entry.published && entry.published->lamp < Lamp::broken;
             if (current != entry.published && publish(entry.name, current, retain_device))
@@ -1570,7 +1598,7 @@ namespace silverfish::native_stock_power
         if (prune)
         {
             std::erase_if(host.entries, [](const auto& entry) {
-                return !entry.published && (!live(entry.level.Get()) ||
+                return !entry.published && !entry.break_confirmed && (!live(entry.level.Get()) ||
                     (!entry.profile->breakable_lamp() && !live(entry.actor.Get())));
             });
             host.next_entry = host.entries.empty() ? 0 : host.next_entry % host.entries.size();
