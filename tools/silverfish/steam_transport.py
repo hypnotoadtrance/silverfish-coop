@@ -261,6 +261,10 @@ class SteamTransport:
         pending = next(iter(self._calls.values()), None)
         return pending is not None and (requested is None or pending.lobby != requested or not pending.result.done())
 
+    @property
+    def friends_can_join(self) -> bool:
+        return self.lobby is not None and self._join_presence
+
     async def _lobby_call(self, requested: int | None, *, access: str = "friends") -> int:
         if self._closed or self._opening or self.lobby is not None:
             raise SteamTransportError("A Steam lobby is already active or opening.")

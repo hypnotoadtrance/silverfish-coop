@@ -2337,6 +2337,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         token = "a" * 32
         presses = {"b" * 32}
         panel = Mock()
+        accepted_offers = []
+
+        def offer(current, state):
+            if panel.offer_pause_steam_invite.call_count == 1:
+                return False  # The native pause lease changed just before publishing.
+            accepted_offers.append((current, state))
+            return True
 
         def take_press(current):
             if current not in presses:
@@ -2345,14 +2352,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             return True
 
         panel.take_pause_steam_invite.side_effect = take_press
+        panel.offer_pause_steam_invite.side_effect = offer
         async with session.playing(role="host"), session.host_panel(
             mailbox, "127.0.0.1", 32123, "fixture certificate", Mock(), access="invite",
             pause_token=lambda: token, native_invite=panel,
         ):
-            await self.ready(lambda: panel.take_pause_steam_invite.called)
-            panel.offer_pause_steam_invite.assert_called_once_with(token, "ready")
+            await self.ready(lambda: accepted_offers == [(token, "ready")])
+            self.assertEqual(panel.offer_pause_steam_invite.call_count, 2)
             self.assertIsNone(api.invited)
             self.assertIsNone(api.presence)
+            api.overlay = False
+            presses.add(token)
+            await self.ready(lambda: (token, "overlay") in accepted_offers)
+            self.assertNotIn((token, "friends"), accepted_offers)
+            self.assertIsNone(api.presence)
+            api.invited = None
+            api.overlay = True
             presses.add(token)
             await self.ready(lambda: api.invited == LOBBY)
             panel.offer_pause_steam_invite.assert_any_call(token, "opening")

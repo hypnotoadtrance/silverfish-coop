@@ -443,6 +443,7 @@ class SteamSession:
     async def _host_panel(self, bridge, address, port, fingerprint, control, access, pause_token, *, native_invite=None):
         retry_at = 0.0
         lobby_unavailable = False
+        last_offer = None
 
         async def open_lobby():
             nonlocal retry_at, lobby_unavailable
@@ -462,13 +463,20 @@ class SteamSession:
             return "ready"
 
         def publish_offer(token, state):
+            nonlocal last_offer
+            if (token, state) == last_offer:
+                return
             if native_invite is not None:
-                native_invite.offer_pause_steam_invite(token, state)
+                if not native_invite.offer_pause_steam_invite(token, state):
+                    return
             elif token is None:
                 _remove(bridge, HOST_OFFER, HOST_INVITE)
             else:
-                with suppress(OSError):
+                try:
                     runtime.write_text(bridge / HOST_OFFER, f"1\t{token}\t{state}\n", newline="\n")
+                except OSError:
+                    return
+            last_offer = token, state
 
         def take_invite(token):
             if native_invite is not None:
@@ -476,21 +484,22 @@ class SteamSession:
             request = _read(bridge, HOST_INVITE, take=True)
             return token is not None and request == f"1\t{token}\tinvite\n".encode("ascii")
 
-        last_token = None
         _status(bridge, "opening_lobby", access=access)
         offer_state = await open_lobby()
         while not self.pump.done():
             token = pause_token()
-            if token != last_token:
-                last_token = token
-                publish_offer(token, offer_state)
+            if self.transport.lobby is None:
+                offer_state = "retry"
+            publish_offer(token, offer_state)
             if take_invite(token):
                 try:
                     publish_offer(token, "opening")
                     offer_state = await open_lobby() if self.transport.lobby is None else "ready"
                     if offer_state == "ready" and (native_invite is None or pause_token() == token):
                         overlay = self.transport.show_invites()
-                        offer_state = "ready" if overlay else "friends"
+                        offer_state = "ready"
+                        if not overlay:
+                            offer_state = "friends" if self.transport.friends_can_join else "overlay"
                         _status(bridge, "lobby_open", access=access, overlay=overlay)
                 except (OSError, ValueError, RuntimeError):
                     offer_state = "overlay"
@@ -498,16 +507,13 @@ class SteamSession:
                     with suppress(OSError):
                         control.event("steam_invite_unavailable")
                 finally:
-                    publish_offer(token, offer_state)
+                    publish_offer(pause_token(), offer_state)
             elif (self.transport.lobby is None and time.monotonic() >= retry_at
                   and not self.transport.waiting_for_lobby_callback(None)):
                 # Steam membership can end while the campaign listener is still running.
                 # Publish a replacement on that listener without restarting the save.
-                recovered_state = await open_lobby()
-                current_token = pause_token()
-                if current_token != last_token or recovered_state != offer_state:
-                    publish_offer(current_token, recovered_state)
-                last_token, offer_state = current_token, recovered_state
+                offer_state = await open_lobby()
+                publish_offer(pause_token(), offer_state)
             await asyncio.sleep(.15)
         publish_offer(None, offer_state)
         _status(bridge, "unavailable", reason="steam_offline")
