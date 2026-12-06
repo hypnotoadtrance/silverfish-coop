@@ -176,6 +176,7 @@ namespace
         std::string frame;
         if (rows && rows->startup)
         {
+            silverfish::native_title_menu::observe_stock_title(*input);
             frame.append("schema\t1\nseq\t").append(std::to_string(sequence));
             frame.append("\nsession\tidle\tready\t/Game/Classes/Maps/MainMenu_P\t0\t0\n");
             frame.append(rows->title).append("\n").append(*rows->startup).append("\n");

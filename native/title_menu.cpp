@@ -328,6 +328,13 @@ void menu::travel(bool entering_title)
     awaiting_title = entering_title;
 }
 
+void menu::observe_stock_title(const title::Input& input)
+{
+    // An engine fallback can restore the stock title without arming the menu's travel probe.
+    if (!awaiting_title && (script_hook != H::ERROR_ID || event_hook != H::ERROR_ID) && !belongs_to(input))
+        mount(input);
+}
+
 void menu::tick(U::UEngine* engine)
 {
     if (script_hook == H::ERROR_ID && event_hook == H::ERROR_ID) return;
