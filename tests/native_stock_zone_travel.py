@@ -7740,11 +7740,11 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
         started = time.time()
         if thrown == "inventory":
             from ._native_stock_inventory_drop_proof_fixture import (
-                DropCase, _action, _drop_delta, _inventory, _menu, _position, _projected, _receipt,
+                CASES, _action, _drop_delta, _inventory, _menu, _position, _projected, _receipt,
                 _settled_world, PUBLISHED,
             )
 
-            case = DropCase("observer-bolt", "b", "/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C", 1, 0)
+            case = next(case for case in CASES if case.kind == "rifle")
             seed = uuid.uuid4().hex.upper()
             backpack = await _inventory(fixture, case, seed=seed)
             assert backpack.get(seed) == case.seed_quantity, backpack
@@ -7842,9 +7842,9 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
         assert projected["guid"] == claim["inventory_guid"] and len(births()) == len(claims()) == 1
     else:
         if thrown == "inventory":
-            from ._native_stock_inventory_drop_proof_fixture import DropCase, _projected, _retired, _world
+            from ._native_stock_inventory_drop_proof_fixture import CASES, _projected, _retired, _world
 
-            case = DropCase("observer-bolt", "b", "/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C", 1, 0)
+            case = next(case for case in CASES if case.kind == "rifle")
             offering = (await wait_phase("observer", "inventory-offering"))["drop"]
             actor = (await _projected(worker, identity, case, offering["drop_id"]))["actor"]
             assert await _world(fixture, actor) is not None

@@ -27,8 +27,6 @@ namespace
     std::optional<StockDropKind> stock_drop_kind(std::string_view name)
     {
         if (name == "rifle") return StockDropKind{false, stock_merchant_obrez, stock_merchant_obrez_asset, stock_merchant_rounds};
-        if (name == "observer-bolt") return StockDropKind{false, STR("/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C"),
-            STR("/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt"), 0};
         if (name == "ammo" || name == "ammo-retire-host" || name == "ammo-retire-guest")
             return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, stock_drop_ammo_units};
         if (name == "ammo-large") return StockDropKind{true, stock_drop_ammo_class, stock_drop_ammo_asset, 203};
@@ -99,7 +97,7 @@ namespace
     bool stock_drop_seed(U::UObject* save, U::AActor* pawn, const MerchantItems& items,
         const StockDropKind& kind, const MerchantGuid& guid)
     {
-        if (std::wstring_view{kind.klass} == stock_merchant_obrez && kind.slot < 0)
+        if (!kind.stack && kind.slot < 0)
             return stock_merchant_seed_rifle(save, pawn, items, guid) == guid;
         auto* backpack = items.array(save, STR("PlayerBackpack"));
         auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;
