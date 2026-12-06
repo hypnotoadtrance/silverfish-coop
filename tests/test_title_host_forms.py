@@ -92,6 +92,39 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         selected = await forms.handle(character.key, {})
         self.assertEqual(selected.note, "Created by Steam Friend")
 
+    async def test_focus_survives_back_and_deletion_on_later_pages(self):
+        entries = tuple(replace(ENTRY, name=f"FieldTrip{index}", campaign_id=f"{index:032x}")
+                        for index in range(1, 7))
+        characters = [(f"{index:08x}-aaaa-4aaa-aaaa-aaaaaaaaaaaa", "Scout", "Steam Friend", "-")
+                      for index in range(1, 7)]
+
+        def manage(entry, operation, character):
+            self.assertEqual(entry.campaign_id, entries[-1].campaign_id)
+            if operation == "delete-character":
+                characters[:] = [row for row in characters if row[0] != character]
+                return ()
+            return tuple(characters)
+
+        forms = HostForms(HostDefaults("FieldTrip", "0.0.0.0", 7777), lambda: entries, manage)
+        await forms.open()
+        await forms.handle("manage", {})
+        page = await forms.handle("next", {})
+        selected = [choice for choice in page.choices if choice.key.startswith("save-")][-1]
+        self.assertEqual(selected.detail, "Observatory · 2026-11-28 09:00:00")
+        await forms.handle(selected.key, {})
+        self.assertEqual((await forms.handle("back", {})).focus, selected.key)
+        await forms.handle(selected.key, {})
+        await forms.handle("characters", {})
+        page = await forms.handle("next", {})
+        target = "character-" + characters[-1][0]
+        await forms.handle(target, {})
+        self.assertEqual((await forms.handle("back", {})).focus, target)
+        await forms.handle(target, {})
+        confirmation = await forms.handle("delete-character", {})
+        refreshed = await forms.handle(action(confirmation, "confirm-"), {})
+        self.assertEqual((refreshed.note, refreshed.focus), ("Character deleted.", "character-" + characters[-1][0]))
+        self.assertNotIn(target, {choice.key for choice in refreshed.choices})
+
     async def test_steam_new_game_keeps_secrets_out_of_pages_and_resume_revalidates(self):
         await self.forms.open()
         await self.forms.handle("new", {})
@@ -119,3 +152,18 @@ class HostFormsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selected.host_settings, (ENTRY.name, "0.0.0.0", "7777"))
         self.assertTrue(selected.stock_resume)
         self.assertEqual(self.forms.selected_campaign(ENTRY.name), self.entry)
+
+    async def test_load_reselects_updated_campaign_and_does_not_focus_a_replacement(self):
+        await self.forms.open()
+        page = await self.forms.handle("browse", {})
+        choice = action(page, "load-")
+        await self.forms.handle(choice, {})
+        self.assertEqual((await self.forms.handle("back", {})).focus, choice)
+        await self.forms.handle(choice, {})
+        self.entry = replace(ENTRY, revision=ENTRY.revision + 1)
+        self.assertEqual((await self.forms.handle("submit", {})).focus, choice)
+        await self.forms.handle(choice, {})
+        self.entry = replace(self.entry, campaign_id="2" * 32)
+        page = await self.forms.handle("submit", {})
+        self.assertEqual((page.name, page.focus), ("host-browse", "back"))
+        self.assertIsNone(self.forms.selected_campaign(ENTRY.name))

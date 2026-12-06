@@ -175,15 +175,26 @@ class HostForms:
             self._campaigns = ()
             self._catalogue_error = True
 
-    def _campaign_list(self, *, managing, note=""):
+    def _campaign_list(self, *, managing, note="", restore_focus=False):
         entries = self._campaigns if managing else tuple(entry for entry in self._campaigns if not entry.deleted)
+        selected = self._selected if restore_focus else None
+        selected_index = next((index for index, entry in enumerate(entries)
+                               if selected and (entry.name, entry.campaign_id) == (selected.name, selected.campaign_id)), None)
+        if selected_index is not None:
+            self._campaign_page = selected_index // _PAGE_SIZE
         self._campaign_page, visible, navigation = self._window(entries, self._campaign_page)
         prefix = "save-" if managing else "load-"
         first = self._campaign_page * _PAGE_SIZE
         self._campaign_choices = {f"{prefix}{entry.campaign_id}-{index}": entry
                                   for index, entry in enumerate(visible, first)}
+        focus = ""
+        if selected_index is not None:
+            focus = f"{prefix}{selected.campaign_id}-{selected_index}"
+        elif selected is not None:
+            focus = "back"
         choices = [Choice(key, _clip(_campaign_label(entry), 32),
-                          detail="Deleted" if entry.deleted else _clip(entry.saved_at, 19))
+                          detail=_clip(entry.saved_at if _AUTOMATIC_NAME.fullmatch(entry.name)
+                                       and not entry.deleted else _campaign_summary(entry), 64))
                    for key, entry in self._campaign_choices.items()]
         if self._catalogue_error:
             choices.append(Choice("retry", "Retry"))
@@ -191,7 +202,7 @@ class HostForms:
         elif not entries:
             note = note or "No saved co-op campaigns."
         name, heading = ("host-manage", "Manage Saves") if managing else ("host-browse", "Load Co-op Campaign")
-        return self._show(name, heading, choices + navigation + [Choice("back", "Back")], note=note)
+        return self._show(name, heading, choices + navigation + [Choice("back", "Back")], note=note, focus=focus)
 
     def _save(self, note="", focus=""):
         entry = self._selected
@@ -200,7 +211,14 @@ class HostForms:
         return self._show("host-save", _clip(_campaign_label(entry), 40), choices,
                           note=note or _campaign_summary(entry), focus=focus)
 
-    async def _character_list(self, note=""):
+    async def _character_list(self, note="", *, focus_position=None):
+        focus = ""
+        if focus_position is not None:
+            focus = "back"
+            if self._characters:
+                index = min(focus_position, len(self._characters) - 1)
+                self._character_page = index // _PAGE_SIZE
+                focus = "character-" + self._characters[index].id
         self._character_page, visible, navigation = self._window(self._characters, self._character_page)
         avatars = await character_profile_images(self._profile_avatars, (character.account for character in visible))
         choices = [Choice("character-" + character.id, _clip(character.name, 56),
@@ -209,7 +227,7 @@ class HostForms:
         if not self._characters:
             note = (note + " " if note else "") + "No guest characters in this save."
         return self._show("host-characters", "Manage Characters", choices + navigation + [Choice("back", "Back")],
-                          note=note or _clip(_campaign_label(self._selected), 40))
+                          note=note or _clip(_campaign_label(self._selected), 40), focus=focus)
 
     def _character_page_view(self):
         return self._show("host-character", _clip(self._character.name, 40),
@@ -227,7 +245,7 @@ class HostForms:
         return self._show("host-confirm", title + "?", (Choice("back", "Cancel"), Choice(confirmation.key, title)),
                           note=note, focus="back")
 
-    async def _read_characters(self, note="", *, refresh=True):
+    async def _read_characters(self, note="", *, refresh=True, focus_position=None):
         try:
             rows = await asyncio.to_thread(self._manage, self._selected, "characters", None)
             self._characters = tuple(_Character(*row) for row in rows)
@@ -242,10 +260,10 @@ class HostForms:
                                    and entry.campaign_id == previous.campaign_id and not entry.deleted), None)
             if self._selected is None:
                 return self._campaign_list(managing=True, note=_SAVE_CHANGED)
-            return await self._read_characters(note, refresh=False)
+            return await self._read_characters(note, refresh=False, focus_position=focus_position)
         except (OSError, CampaignError, ValueError, RuntimeError):
             return self._save(_SAVE_ERROR, focus="characters")
-        return await self._character_list(note)
+        return await self._character_list(note, focus_position=focus_position)
 
     async def _delete(self, confirmation):
         action = "delete-character" if confirmation.character else "delete-save"
@@ -275,7 +293,8 @@ class HostForms:
                                   and entry.campaign_id == campaign.campaign_id
                                   and not entry.deleted), None)
             if self._selected is not None:
-                return await self._read_characters("Character deleted.")
+                position = self._characters.index(confirmation.character)
+                return await self._read_characters("Character deleted.", focus_position=position)
             return self._campaign_list(managing=True, note="Character deleted.")
         return self._campaign_list(managing=True, note="Save deleted.")
 
@@ -292,7 +311,8 @@ class HostForms:
         if self._resume:
             await self._refresh_campaigns()
             if self._selected not in self._campaigns or self._selected.deleted:
-                return self._campaign_list(managing=False, note="This co-op save changed. Select it again.")
+                return self._campaign_list(managing=False, note="This co-op save changed. Select it again.",
+                                           restore_focus=True)
             name = self._selected.name
         else:
             name = draft.campaign
@@ -360,7 +380,7 @@ class HostForms:
         if key == "submit":
             return await self._submit()
         if key == "back":
-            return self._campaign_list(managing=False) if self._resume else self._menu("new")
+            return self._campaign_list(managing=False, restore_focus=True) if self._resume else self._menu("new")
         if key == "network":
             return self._network()
         if key == "friendly-fire":
@@ -396,7 +416,7 @@ class HostForms:
                     return await self._campaign_action(key, managing=self._page.name == "host-manage")
                 case "host-save":
                     if key == "back":
-                        return self._campaign_list(managing=True)
+                        return self._campaign_list(managing=True, restore_focus=True)
                     return await self._read_characters() if key == "characters" else self._confirm()
                 case "host-characters":
                     if key == "back":
@@ -408,7 +428,9 @@ class HostForms:
                     self._character = next(character for character in self._characters if character.id == token)
                     return self._character_page_view()
                 case "host-character":
-                    return await self._character_list() if key == "back" else self._confirm(character=self._character)
+                    if key == "back":
+                        return await self._character_list(focus_position=self._characters.index(self._character))
+                    return self._confirm(character=self._character)
                 case "host-confirm":
                     confirmation, self._confirmation = self._confirmation, None
                     if key == "back":
