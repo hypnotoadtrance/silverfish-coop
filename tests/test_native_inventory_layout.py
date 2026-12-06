@@ -11,6 +11,7 @@ from tools.silverfish import native_inventory_layout as layout, native_resident_
 from tools.silverfish import link, native_loot
 from tools.silverfish import native_resident_combat as combat
 from tools.silverfish import native_resident_passives as passives, party
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 
 
 AREA = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"
@@ -662,6 +663,69 @@ class NativeInventoryLayoutTests(unittest.IsolatedAsyncioTestCase):
         host.checkpoint_native.assert_not_awaited()
         self.assertFalse(host.stopping)
         self.assertFalse(host.native_checkpoint_unsafe)
+
+    async def test_stock_item_reports_survive_pre_mutation_scope_gaps(self):
+        cases = (
+            (consumable.ConsumableInput(SCOPE, 1, MEAL), "native_personal_consumable_scope"),
+            (consumable.ContainerInput(SCOPE, 1, KIT), "native_personal_consumable_container_scope"),
+            (consumable.ContainerInput(SCOPE, 1, MAIL), "native_personal_consumable_mail_scope"),
+        )
+        for event, scope_error in cases:
+            with self.subTest(scope=scope_error):
+                player = {"native_inventory": {FIRST: {}, SECOND: {}, THIRD: {}}}
+                host = SimpleNamespace(
+                    resident_native_host=True, native_checkpoint_unsafe=False, transitioning=False, stopping=False,
+                    control=SimpleNamespace(generation=SESSION, event=Mock()), zone_epoch=VISIT,
+                    last_seen=time.monotonic(), last_game={"map": AREA, "state": "hosting"},
+                    authenticated_guest=lambda _: ("guest", OWNER), guest_lease_ids=lambda: {OWNER: "lease"},
+                    native_recipients=lambda: {OWNER: {"connected": True, "pawn": PAWN}},
+                    party={"wipe": None, "players": {OWNER: player}, "pending_spawns": {OWNER: {}}},
+                    native_pickup=SimpleNamespace(forget_committed_row=Mock()), checkpoint_native=AsyncMock(),
+                )
+                bridge = SimpleNamespace(local_bridge=object(), input_namespace=NAMESPACE, command=AsyncMock(
+                    side_effect=[
+                        {"status": scope_error},
+                        {"status": "applied", "map": AREA, "pawn": PAWN, "character": OWNER, "health_after": 24},
+                    ]))
+                settler = consumable.HostConsumables()
+                operations = []
+
+                async def deliver(action, operation, target):
+                    operations.append(operation)
+                    return await settler.apply(host, bridge, "peer", OWNER, operation, target)
+
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": SAVE},
+                    stock_interaction_scope=lambda: (SESSION, VISIT, AREA, PAWN),
+                    invite={"character_id": OWNER}, control=Mock(), bridge=bridge, gameplay_action=deliver,
+                )
+                relay = layout.GuestPersonalActions()
+                relay.pending.append(event)
+                retain = AsyncMock(side_effect=[TimeoutError(), LocalCommandNotSubmitted(),
+                                                LocalCommandReplyUnavailable(),
+                                                RuntimeError("The guest retention roster is unavailable"),
+                                                True, True])
+                with patch.object(consumable.native_inventory, "retain_guest_save", retain):
+                    self.assertTrue(await relay._send(client, event))
+                    retain.assert_not_awaited()
+                    host.party["pending_spawns"].clear()
+                    for _ in range(4):
+                        self.assertTrue(await relay._send(client, event))
+                    bridge.command.assert_not_awaited()
+                    self.assertTrue(await relay._send(client, event))
+                    self.assertEqual(relay.can_project_health({"sequence": 23}), not event.affects_health)
+                    self.assertFalse(await relay._send(client, event))
+                    self.assertFalse(await relay._send(client, event))
+
+                self.assertEqual(operations, [event.operation(NAMESPACE)] * 8)
+                self.assertEqual(bridge.command.await_count, 2)
+                self.assertEqual(bridge.command.await_args_list[0].args, bridge.command.await_args_list[1].args)
+                host.checkpoint_native.assert_not_awaited()
+                if event.affects_health:
+                    self.assertEqual(relay.health_after, 24)
+                    self.assertFalse(relay.can_project_health({"sequence": 24}))
+                else:
+                    self.assertEqual(relay.health_after, 0)
 
     async def test_container_settlement_replays_exact_receipt_and_scopes_unverified_mutation(self):
         host = SimpleNamespace(

@@ -1,10 +1,12 @@
+from collections import deque
 import time
+import uuid
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import native_guest_consumable as consumable, native_guest_drop_record, native_inventory, party
-from tools.silverfish.local_bridge import LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -119,6 +121,73 @@ class PersonalConsumableTests(unittest.IsolatedAsyncioTestCase):
                             await consumable.use_cooked_meal(host, bridge, CHARACTER, target, OPERATION)
                         bridge.command.assert_awaited_once()
                 host.checkpoint_native.assert_not_awaited()
+
+    async def test_resident_guest_meal_keeps_one_report_through_temporary_owner_gaps(self):
+        host = self.host()
+        host.resident_native_host = True
+        host.party["pending_spawns"][CHARACTER] = {}
+        session, save = "9" * 32, CHARACTER.replace("-", "")
+        scope = session, EPOCH, OBSERVATORY, PAWN
+        effect = "20,0,1.25,0,-2"
+        native_input = b"\t".join((consumable.COOKED_MEAL_INPUT[:-1], session.encode(),
+                                    EPOCH.encode(), save.encode(), OBSERVATORY.encode(), PAWN.encode(),
+                                    b"1", effect.encode()))
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            RuntimeError("guest_cooked_meal_owner_unavailable"),
+            {**host.last_game, "ack": {"message": "cooked meal 75 100 101.25 40 1"}},
+        ]))
+        seen = []
+        inputs = deque([native_input])
+
+        async def deliver(action, operation, target):
+            seen.append((action, operation, target))
+            return await consumable.use_cooked_meal(host, bridge, CHARACTER, target, operation)
+
+        guest = SimpleNamespace(
+            host_session=session, zone_epoch=EPOCH, expected_zone=OBSERVATORY, suspended=False,
+            stock_interaction_scope=lambda: scope, transport=SimpleNamespace(game_access=True),
+            last_game={"native_resident_guest_status": True, "save_scope": save},
+            bridge=SimpleNamespace(input_namespace=uuid.uuid4(), native_cooked_meals=lambda: (inputs.popleft(),) if inputs else (),
+                                   wake_guest_update=Mock()),
+            gameplay_action=deliver, gameplay_seen=10, next_snapshot=10.0,
+            cancel_gameplay_snapshot=AsyncMock(), control=Mock(),
+        )
+        relay = consumable.GuestCookedMeals()
+        pin = AsyncMock(side_effect=[TimeoutError(), LocalCommandNotSubmitted(),
+                                    LocalCommandReplyUnavailable(), True, True])
+        with patch.object(native_inventory, "retain_guest_save", pin):
+            self.assertTrue(await relay.sync(guest, True))
+            for attempt in range(5):
+                try:
+                    await relay.request
+                except party.RuleError:
+                    pass
+                else:
+                    self.fail("The meal completed during a pre-mutation refusal")
+                self.assertTrue(await relay.sync(guest, True))
+                self.assertTrue(relay.pending)
+                guest.cancel_gameplay_snapshot.assert_not_awaited()
+                if attempt == 0:
+                    pin.assert_not_awaited()
+                    host.party["pending_spawns"].clear()
+                if attempt < 4:
+                    bridge.command.assert_not_awaited()
+                relay.retry_after = 0
+                self.assertTrue(await relay.sync(guest, True))
+            result = await relay.request
+            self.assertTrue(await relay.sync(guest, True))
+            self.assertFalse(relay.pending)
+            guest.cancel_gameplay_snapshot.assert_awaited_once()
+            guest.gameplay_seen += 1
+            self.assertFalse(await relay.sync(guest, True))
+
+        self.assertEqual(result["cooked_meal"]["food"], 75)
+        self.assertEqual(len(seen), 6)
+        self.assertEqual(seen, [seen[0]] * 6)
+        self.assertEqual(await deliver(*seen[0]), result)
+        self.assertEqual(bridge.command.await_count, 2)
+        self.assertEqual(bridge.command.await_args_list[0], bridge.command.await_args_list[1])
+        host.checkpoint_native.assert_not_awaited()
 
     async def test_receipt_replay_applies_only_once_and_keeps_checkpoint_deferred(self):
         host = self.host()

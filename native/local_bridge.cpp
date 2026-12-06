@@ -7108,7 +7108,7 @@ namespace
         const bool container = body.starts_with("kit|");
         const bool mail = body.starts_with("mail|");
         std::string outcome = passive ? "native_passive_tick_owner" :
-            is_meal ? "guest_cooked_meal_refused_scope" :
+            is_meal ? "guest_cooked_meal_owner_unavailable" :
             recovering ? "native_personal_consumable_reply_unavailable" : "native_personal_consumable_scope";
         const auto body_limit = container ? resident_container_body_limit :
             passive || is_meal || mail ? std::size_t{768} : consumables::max_personal_use_body;

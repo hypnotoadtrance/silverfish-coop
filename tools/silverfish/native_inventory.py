@@ -12,6 +12,7 @@ from .guest_weapon_profiles import (
     MAX_TAKE_AMMO_ROUNDS, TAKE_AMMO_MAGAZINES,
     compatible_magazine_round,
 )
+from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_gold import valid_guid
 
 
@@ -156,6 +157,22 @@ async def retain_guest_save(host, bridge, character: str, pawn: str, *, timeout=
             return True
     host.queue_guest_save(character, pawn)
     return True
+
+
+async def try_retain_guest_save(host, bridge, character: str, pawn: str) -> bool:
+    """Treat a brief bridge interruption as a pre-mutation retry."""
+    try:
+        return await retain_guest_save(host, bridge, character, pawn)
+    except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable):
+        return False
+    except RuntimeError as error:
+        if str(error) not in {
+            "An exact authoritative co-op guest is required",
+            "The exact guest inventory could not be retained",
+            "The guest retention roster is unavailable",
+        }:
+            raise
+        return False
 
 
 def parse_local_take_ammo(raw, fields):

@@ -372,11 +372,8 @@ class HostCombat:
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_weapon_shot_sequence_expired")
 
-        try:
-            retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
-        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
-            raise party.RuleError("native_weapon_shot_owner_unavailable") from error
-        if not retained or lookup(host, guest_id, character, session, epoch) != visit:
+        if (not await native_inventory.try_retain_guest_save(host, bridge, character, visit.pawn)
+                or lookup(host, guest_id, character, session, epoch) != visit):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
         arguments = (visit.pawn, character, epoch, str(sequence), body, f"op:{operation}")

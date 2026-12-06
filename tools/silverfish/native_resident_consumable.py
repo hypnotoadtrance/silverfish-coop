@@ -206,9 +206,10 @@ class HostConsumables:
             raise party.RuleError("native_personal_consumable_verification_required")
 
         player = host.party["players"].get(character)
-        if not player or player.get("downed") or character in host.party["pending_spawns"]:
+        if not player or player.get("downed"):
             raise party.RuleError("native_personal_consumable_player_unavailable")
-        if (not await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
+        if (character in host.party["pending_spawns"]
+                or not await native_inventory.try_retain_guest_save(host, bridge, character, visit.pawn)
                 or lookup_visit(host, guest_id, character, session, epoch) != visit):
             raise party.RuleError("native_personal_consumable_host_unavailable")
 

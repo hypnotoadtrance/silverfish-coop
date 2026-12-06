@@ -40,6 +40,12 @@ COOKED_MEAL = "native-guest-cooked-meal"
 RESIDENT_COOKED_MEAL = "native-resident-cooked-meal"
 COOKED_MEAL_REPLY = RESIDENT_COOKED_MEAL + "-reply"
 COOKED_MEAL_INPUT = RESIDENT_COOKED_MEAL.encode("ascii") + b"\t"
+_COOKED_MEAL_OWNER_UNAVAILABLE = "guest_cooked_meal_owner_unavailable"
+_COOKED_MEAL_RETRYABLE = {
+    "game_snapshot_unavailable", "game_connection_unavailable", "guest_not_active", "native_actions_busy",
+    "native_guest_save_scope_changed", "guest_cooked_meal_unavailable",
+    "guest_cooked_meal_working_save_unavailable", _COOKED_MEAL_OWNER_UNAVAILABLE,
+}
 PERSONAL_KEY = "native_guest_personal_consumable"
 PERSONAL_ENTRY = "use-personal-consumable"
 PERSONAL_PREVIEW = "native-guest-personal-consumable-preview"
@@ -274,7 +280,7 @@ class GuestCookedMeals:
                 settled = False
                 self.retry_after = time.monotonic() + .8
             except (RuntimeError, ValueError) as error:
-                if str(error) in {"native_actions_busy", "game_connection_unavailable"}:
+                if str(error) in _COOKED_MEAL_RETRYABLE:
                     settled = False
                     self.retry_after = time.monotonic() + .8
                 else:
@@ -313,7 +319,7 @@ def parse_cooked_meal_reply(raw, fields):
 
 
 async def use_cooked_meal(host, bridge, character, target, operation):
-    from .native_inventory import retain_guest_save
+    from .native_inventory import try_retain_guest_save
 
     if (not isinstance(target, str) or len(target) > 192
             or not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation)):
@@ -349,9 +355,11 @@ async def use_cooked_meal(host, bridge, character, target, operation):
     player = host.party["players"].get(character)
     owner = host.native_recipients().get(character, {})
     pawn = owner.get("pawn") if owner.get("connected") else None
-    if not player or player["downed"] or host.party["wipe"] is not None or not pawn or character in host.party["pending_spawns"]:
-        raise party.RuleError("guest_cooked_meal_owner_unavailable")
-    if not await retain_guest_save(host, bridge, character, pawn):
+    if not player or player["downed"] or host.party["wipe"] is not None:
+        raise party.RuleError("guest_cooked_meal_player_unavailable")
+    if not pawn or character in host.party["pending_spawns"]:
+        raise party.RuleError(_COOKED_MEAL_OWNER_UNAVAILABLE)
+    if not await try_retain_guest_save(host, bridge, character, pawn):
         raise party.RuleError("guest_cooked_meal_working_save_unavailable")
     if epoch != host.zone_epoch or host.native_recipients().get(character, {}).get("pawn") != pawn:
         raise party.RuleError("guest_cooked_meal_visit_changed")
@@ -376,6 +384,10 @@ async def use_cooked_meal(host, bridge, character, target, operation):
         del outcomes[key]
         raise party.RuleError("native_actions_busy") from error
     except (OSError, RuntimeError, ValueError) as error:
+        if str(error) == _COOKED_MEAL_OWNER_UNAVAILABLE:
+            # The dispatcher could not bind an owner and never submitted the meal.
+            del outcomes[key]
+            raise party.RuleError(_COOKED_MEAL_OWNER_UNAVAILABLE) from error
         if str(error) == "guest_cooked_meal_refused_scope":
             outcomes[key] = target, str(error)
             raise
