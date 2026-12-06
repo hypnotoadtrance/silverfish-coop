@@ -814,9 +814,13 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
     auto* head = entry->head.Get();
     if (!reflect::live(pawn) || pawn->GetWorld() != world || !reflect::live(body) ||
         !live.ready() || live.destroying->GetPropertyValueInContainer(pawn)) return {};
-    // Commands can arrive before the next avatar update has retired a replaced mesh.
+    // Commands can arrive before the avatar pass repairs a detached body or
+    // retires a replaced movement mesh. Child equipment can still be attached
+    // to that body, so check both ends of the rig.
     auto* movement = entry->movement.Get();
-    if (!movement || current_movement_mesh(pawn) != movement) return {};
+    if (!movement || current_movement_mesh(pawn) != movement || body->GetOuterPrivate() != pawn ||
+        (entry->owns_body ? !attached(body, movement) : body != movement) ||
+        !reflect::live(read(live.skin, body))) return {};
     return Components{pawn, body, head, entry->owns_body,
         entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get(), entry->head_pivot.Get()};
 }
