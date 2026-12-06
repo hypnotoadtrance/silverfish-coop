@@ -2559,7 +2559,7 @@ namespace
         bool restore_on_load{};
     };
     thread_local std::vector<ResidentPower> resident_power;
-    thread_local std::deque<ResidentPower> resident_retained_lamps;
+    thread_local std::deque<ResidentPower> resident_retained_power;
     thread_local std::uint64_t resident_power_census{};
 
     struct ResidentCrateRoll
@@ -2596,7 +2596,7 @@ namespace
         clear_resident_footsteps();
         resident_doors = {};
         resident_power.clear();
-        resident_retained_lamps.clear();
+        resident_retained_power.clear();
         resident_power_census = 0;
         power::clear_scope();
         silverfish::native_anomaly_fields::clear_ordinary_breakables();
@@ -2755,11 +2755,11 @@ namespace
     {
         auto* row = track_resident_power(actor);
         if (!row) return nullptr;
-        const auto retained = std::ranges::find(resident_retained_lamps, actor, &ResidentPower::actor);
-        if (retained != resident_retained_lamps.end())
+        const auto retained = std::ranges::find(resident_retained_power, actor, &ResidentPower::actor);
+        if (retained != resident_retained_power.end())
         {
             row->version = std::max(row->version, retained->version);
-            resident_retained_lamps.erase(retained);
+            resident_retained_power.erase(retained);
         }
         if (row->state != state)
         {
@@ -2821,24 +2821,24 @@ namespace
         else
         {
             power::observe_host(seat, [&](std::string_view actor, const std::optional<power::State>& state,
-                                           bool retain_lamp)
+                                           bool retain_device)
             {
                 if (state) return publish_resident_host_power(actor, *state, sequence) != nullptr;
                 const auto row = std::ranges::find(resident_power, actor, &ResidentPower::actor);
                 if (row == resident_power.end()) return true;
                 resident_power_census = std::max({resident_power_census, sequence, row->version});
                 const auto path = actor.substr(actor.find(' ') + 1);
-                if (retain_lamp && row->state && row->state->lamp == power::LampCondition::intact &&
+                if (retain_device && row->state && row->state->lamp < power::LampCondition::broken &&
                     path.substr(0, path.find('.')) != area)
                 {
-                    if (resident_retained_lamps.size() >= resident_power_limit) resident_retained_lamps.pop_front();
-                    resident_retained_lamps.push_back(std::move(*row));
+                    if (resident_retained_power.size() >= resident_power_limit) resident_retained_power.pop_front();
+                    resident_retained_power.push_back(std::move(*row));
                 }
                 resident_power.erase(row);
                 return true;
             }, [](std::string_view actor) -> std::optional<bool> {
-                const auto row = std::ranges::find(resident_retained_lamps, actor, &ResidentPower::actor);
-                if (row != resident_retained_lamps.end() && row->restore_on_load)
+                const auto row = std::ranges::find(resident_retained_power, actor, &ResidentPower::actor);
+                if (row != resident_retained_power.end() && row->restore_on_load)
                     return row->state->powered;
                 return {};
             });
@@ -2851,7 +2851,7 @@ namespace
         if (!seat.server)
         {
             auto room = resident_power_limit - resident_power.size();
-            for (auto row = resident_retained_lamps.rbegin(); room && row != resident_retained_lamps.rend(); ++row, --room)
+            for (auto row = resident_retained_power.rbegin(); room && row != resident_retained_power.rend(); ++row, --room)
                 append_power_state(frame, area, row->actor, *row->state, row->version, "native-stock-switch-retained");
         }
     }
@@ -8101,25 +8101,27 @@ namespace
             {
                 local = RC::to_utf8_string(guest->host.pawn->GetFullName());
                 const auto version = static_cast<std::uint64_t>(sequence) + 1;
-                const auto retained = std::ranges::find(resident_retained_lamps, name, &ResidentPower::actor);
+                const auto retained = std::ranges::find(resident_retained_power, name, &ResidentPower::actor);
                 const auto path = name.substr(name.find(' ') + 1);
                 const auto package = path.substr(0, path.find('.'));
-                if (retained != resident_retained_lamps.end() && package != area &&
+                if (retained != resident_retained_power.end() && package != area &&
                     !silverfish::native_zone::streamed_level_loaded(world, package) &&
                     door::qualified_guest(guest->host, guest->pawn, guest->save))
                 {
-                    // Only an exact, previously observed intact lamp enters this cache.
+                    // These exact placed devices have independent stock power controls.
                     auto row = std::move(*retained);
                     const bool desired = fields[5] == "1";
                     if (row.state->powered != desired)
                     {
                         row.state->powered = desired;
+                        row.state->media.clear();
+                        row.state->media_origin_ms = 0;
                         row.version = std::max(version, row.version + 1);
                     }
                     row.restore_on_load = true;
-                    resident_retained_lamps.erase(retained);
+                    resident_retained_power.erase(retained);
                     append_power_state(rows, area, name, *row.state, row.version);
-                    resident_retained_lamps.push_back(std::move(row));
+                    resident_retained_power.push_back(std::move(row));
                     error = {};
                 }
                 else if (resident_power.size() < resident_power_limit ||

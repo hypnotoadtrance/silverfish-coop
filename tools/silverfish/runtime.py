@@ -2777,7 +2777,7 @@ class Bridge:
                     row = native_stock_switch.parse(fields, data.get("state"), data.get("map"))
                     entries = data.setdefault(native_stock_switch.RETAINED, {})
                     if fields[2] in entries:
-                        raise ValueError("Duplicate retained stock lamp")
+                        raise ValueError("Duplicate retained stock power device")
                     entries[fields[2]] = row
                 elif fields[0] == native_stock_switch.CENSUS_TAG:
                     if (len(fields) != 3 or fields[1] != data.get("map") or data.get("state") != "hosting"

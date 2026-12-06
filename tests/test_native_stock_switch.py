@@ -250,6 +250,65 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(bridge._parse_status(status(9, row)))
         self.assertIsNone(bridge._parse_status(status(9, lamp(first, 1, 6), lamp(first, 1, 6))))
 
+    async def test_streamed_candle_and_media_keep_power_and_playback_until_host_returns(self):
+        area, session, save, epoch = OBSERVATORY, "a" * 32, "b" * 32, "c" * 32
+        room = "/CommunityMaps/Harbor-Room.Harbor:PersistentLevel."
+        candle = f"Custom-Candle_C {room}Custom-Candle_C_1"
+        radio = f"Custom-Radio_C {room}Custom-Radio_C_2"
+        television = f"Custom-TV_C {room}Custom-TV_C_3"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_2"
+        origin = 1_795_000_000_000
+
+        def power(tag, actor, version, enabled=True, filename=None):
+            base = (tag, area, actor, str(int(enabled)), "0", "0", "0", "-", "-")
+            return (*base, *((f"media={filename}", f"t={origin}") if filename else ()), f"v={version}")
+
+        muted = power(switches.RETAINED_TAG, radio, 10, enabled=False)
+        rows = (power(switches.RETAINED_TAG, candle, 4),
+                power(switches.RETAINED_TAG, radio, 5, filename="Même chanson.wav"),
+                power(switches.RETAINED_TAG, television, 6, filename="TV.mov"))
+        header = (f"schema\t1\nseq\t9\nsession\thost\thosting\t{area}\t1\t0\n"
+                  f"native-save-scope\t{save}\nnative-resident-host-status\t1\n"
+                  f"{switches.CENSUS_TAG}\t{area}\t9\n")
+        bridge = runtime.Bridge(None, None)
+        host_view = switches.HostView()
+        game = bridge._parse_status(header + "".join("\t".join(row) + "\n" for row in rows))
+        host_view.observe(game, epoch)
+        frame = host_view.frame(game, epoch)
+        self.assertEqual(frame["switches"], game[switches.RETAINED])
+        self.assertEqual(frame["switches"][radio][switches.MEDIA_ORIGIN], origin)
+        self.assertEqual(frame["switches"][television]["media"], "TV.mov")
+        self.assertEqual(frame["sequence"], 9)
+
+        current = {"state": "connected", "map": area, "save_scope": save, "sequence": 11,
+                   "pawns": {"local": {"name": pawn}}, runtime.NATIVE_RESIDENT_GUEST_STATUS: True}
+        command = AsyncMock(return_value=dict(current, **{doors.LOCAL_SCOPE: pawn, switches.KEY: frame["switches"]}))
+        guest = SimpleNamespace(last_game=current, stock_interaction_scope=lambda: (session, epoch, area, pawn),
+                                bridge=SimpleNamespace(command=command))
+        view = switches.GuestView()
+        view.note_media_clock({"zone": area, "zone_epoch": epoch, switches.MEDIA_CLOCK: origin + 5000}, received_at=10.0)
+        with patch.object(switches.time, "monotonic", return_value=10.25):
+            projected = await view.project_resident(guest, frame)
+        self.assertEqual(projected[switches.KEY], frame["switches"])
+        command.assert_awaited_once_with(
+            switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}", "-",
+            f"{candle}|1|-|4", f"{radio}|1|media=Même chanson.wav|5|{origin}:5250",
+            f"{television}|1|media=TV.mov|6|{origin}:5250", timeout=2, update_status=False,
+        )
+
+        after = bridge._parse_status(header + "\t".join(muted) + "\n"
+                                     + "\t".join(power(switches.TAG, candle, 11, enabled=False)) + "\n")
+        host_view.observe(after, epoch)
+        newest = host_view.frame(after, epoch)["switches"]
+        self.assertFalse(newest[radio]["powered"] or newest[candle]["powered"])
+        self.assertNotIn("media", newest[radio])
+        self.assertNotIn(switches.MEDIA_ORIGIN, newest[radio])
+        self.assertEqual(host_view.frame(after, "d" * 32)["switches"], after[switches.KEY])
+        for extra in (f"door={television}", "removed"):
+            invalid = (*rows[0][:-1], extra, rows[0][-1])
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                switches.parse(invalid, "hosting", area)
+
     def test_power_history_reserves_snapshot_space_for_live_devices(self):
         view = switches.HostView()
         epoch = "a" * 32

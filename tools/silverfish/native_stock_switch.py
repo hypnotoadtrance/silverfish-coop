@@ -143,8 +143,9 @@ def parse(fields, phase, area):
             raise ValueError("Invalid stock media origin")
         state[MEDIA_ORIGIN] = origin
     if fields[0] == RETAINED_TAG and (phase != "hosting" or not observed or package == area
-                                      or state.get("lamp") != "intact" or lights or fields[7] != "-"):
-        raise ValueError("Invalid retained stock lamp state")
+                                      or state.get("lamp") in _TERMINAL_LAMP_STATES or "door" in state
+                                      or lights or fields[7] != "-" or any(angles)):
+        raise ValueError("Invalid retained stock power state")
     if observed is not None:
         state[OBSERVED] = observed
     return state
@@ -200,12 +201,12 @@ class HostView:
         if (room <= 0 or game.get("state") != "hosting"
                 or (game.get("map"), epoch, game.get("save_scope")) != self.scope):
             return frame
-        # Give live devices and confirmed damage priority over unloaded intact lamps.
+        # Give live devices and confirmed damage priority over unloaded independent devices.
         retained = {actor: self.terminal[actor] for actor in reversed(self.terminal) if actor not in rows}
-        for actor, lamp in game.get(RETAINED, {}).items():
+        for actor, state in game.get(RETAINED, {}).items():
             older = retained.get(actor)
-            if actor not in rows and (older is None or older[OBSERVED] < lamp[OBSERVED]):
-                retained[actor] = lamp
+            if actor not in rows and (older is None or older[OBSERVED] < state[OBSERVED]):
+                retained[actor] = state
         if not retained:
             return frame
         return {"map": game["map"], "epoch": epoch, **frame, "switches": rows | dict(list(retained.items())[:room])}

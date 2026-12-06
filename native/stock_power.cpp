@@ -46,6 +46,8 @@ namespace
         Kind kind;
         bool breakable_lamp() const { return kind == Kind::lantern || kind == Kind::gas_lamp; }
         bool flame() const { return breakable_lamp() || kind == Kind::candle; }
+        bool media() const { return kind == Kind::radio || kind == Kind::television; }
+        bool standalone_power() const { return flame() || media(); }
         bool circuit() const { return kind == Kind::circuit || kind == Kind::light_switch || kind == Kind::interlock; }
         bool linked_light() const { return kind == Kind::point_light || kind == Kind::spot_light; }
         bool alarm() const { return kind == Kind::alarm || kind == Kind::container_alarm; }
@@ -749,6 +751,12 @@ namespace
         return live(device.actor) && state(device).powered == desired;
     }
 
+    bool can_retain_power(const Device& device)
+    {
+        return device.profile->standalone_power() && device.hit &&
+            (device.profile->kind != Kind::television || flag(device.actor, STR("Working")));
+    }
+
     struct Enrollment
     {
         U::FWeakObjectPtr actor, level;
@@ -756,6 +764,7 @@ namespace
         std::string name;
         std::optional<Power::State> published;
         Clock::time_point media_sample_at{};
+        bool retain_power{};
     };
 
     struct HostView
@@ -1480,8 +1489,8 @@ namespace silverfish::native_stock_power
     }
 
     void observe_host(const Seat& seat,
-        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish,
-        const std::function<std::optional<bool>(std::string_view)>& deferred_lamp_power)
+        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_device)>& publish,
+        const std::function<std::optional<bool>(std::string_view)>& deferred_power)
     {
         if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return;
         const auto now = Clock::now();
@@ -1523,13 +1532,13 @@ namespace silverfish::native_stock_power
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
                     auto settled = observed_state(*device);
-                    if (settled.lamp == Lamp::intact)
+                    entry.retain_power = can_retain_power(*device);
+                    if (entry.retain_power && settled.lamp < Lamp::broken)
                     {
-                        if (const auto power = deferred_lamp_power(entry.name))
+                        if (const auto power = deferred_power(entry.name))
                         {
                             // The guest already played the interaction while this room was unloaded.
-                            set_power(*device, *power, true, false);
-                            if (!live(actor)) continue;
+                            if (!set_power(*device, *power, true, false) || !live(actor)) continue;
                             settled = observed_state(*device);
                         }
                     }
@@ -1553,9 +1562,8 @@ namespace silverfish::native_stock_power
                 else if (entry.profile->breakable_lamp() && (!live(actor) || flag(actor, STR("bActorIsBeingDestroyed"))))
                     current = State{false, Lamp::removed};
             }
-            const bool retain_lamp = !visible && entry.profile->breakable_lamp() &&
-                entry.published && entry.published->lamp == Lamp::intact;
-            if (current != entry.published && publish(entry.name, current, retain_lamp))
+            const bool retain_device = !visible && entry.retain_power && entry.published && entry.published->lamp < Lamp::broken;
+            if (current != entry.published && publish(entry.name, current, retain_device))
                 entry.published = std::move(current);
             prune |= !live(level) || (!entry.profile->breakable_lamp() && !live(actor));
         }
@@ -1629,6 +1637,7 @@ namespace silverfish::native_stock_power
             auto existing = std::ranges::find(host.entries, actor, &Enrollment::name);
             // The interaction receipt can publish a device before its next discovery pass.
             Enrollment observed{device->actor, level, device->profile, std::string{actor}, observed_state(*device)};
+            observed.retain_power = can_retain_power(*device);
             if (existing != host.entries.end()) *existing = std::move(observed);
             else if (host.entries.size() < max_actors) host.entries.push_back(std::move(observed));
         }
@@ -1673,7 +1682,7 @@ namespace silverfish::native_stock_power
                 return Projection::deferred;
         }
         if (!project(seat, *device, expected, false).empty()) return Projection::deferred;
-        if (device->profile->kind == Kind::radio || device->profile->kind == Kind::television)
+        if (device->profile->media())
             project_media(seat, *device, actor, expected, version, media_position_ms);
         return Projection::applied;
     }
