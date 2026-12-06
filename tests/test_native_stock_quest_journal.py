@@ -473,6 +473,30 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(malformed=malformed):
                 self.assertIsNone(report("-", 0, -7, table, malformed))
 
+    def test_streamed_trigger_report_carries_its_condition_and_typed_rewards(self):
+        actor = "/QuestMod/Maps/Annex.Annex:PersistentLevel.Quest_Trigger_BP_C_1"
+        table = "/QuestMod/Tables/Contracts.Contracts"
+        rewards = "-;2:9;2:5;a;Map_Ready:7"
+        forced_rewards = "3;2:9;2:5;a;Map_Ready:7"
+
+        def report(path, before, after, source, effects, required):
+            body = f"!step|{path}|MountedQuest|{before}|{after}|{source}|{effects}|{required}"
+            raw = "\t".join((journal.DIALOGUE, *PHOTO_SCOPE, "12", body)).encode()
+            return journal.parse_dialogue_input(raw)
+
+        expected = f"!step|{actor}|MountedQuest|1|2|{table}|{rewards}|-1"
+        self.assertEqual(report(actor, 1, 2, table, rewards, -1).body, expected)
+        self.assertIsNotNone(report(actor, 1, 2, "", "", 1))
+        self.assertIsNotNone(report(actor, 0, -7, table, forced_rewards, 0))
+        for invalid in (
+            ("-", 1, 2, table, rewards, -1), (actor, 1, 2, table, rewards, 2),
+            (actor, 1, 2, table, rewards, "01"), (actor, 1, 2, table, forced_rewards, -1),
+            (actor, 0, -7, table, "", 0), (actor, 1, 2, "/QuestMod/Bad", rewards, -1),
+            (actor.replace(":PersistentLevel.", "."), 1, 2, table, rewards, -1),
+        ):
+            with self.subTest(report=invalid):
+                self.assertIsNone(report(*invalid))
+
     def test_scripted_aggression_reports_only_the_stock_trigger_identity(self):
         actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.NPC_AgroTrigger_BP_C_1"
 

@@ -170,12 +170,11 @@
             recipe.increment <= recipe.final - step && (recipe.required == -1 || recipe.required == step);
     }
 
-    std::string encode_runtime_trigger_rewards(const QuestTriggerRecipe& recipe, bool forced)
+    std::string encode_trigger_rewards(const TriggerRewards& rewards, std::optional<int> xp)
     {
-        const auto& rewards = recipe.rewards;
         const auto& flags = rewards.effects.flags;
-        if (!forced && flags.empty() && rewards.advantages.empty() && rewards.effects.reputation.empty()) return {};
-        std::string body = forced ? std::to_string(*recipe.forced_xp) : "-";
+        if (!xp && flags.empty() && rewards.advantages.empty() && rewards.effects.reputation.empty()) return {};
+        std::string body = xp ? std::to_string(*xp) : "-";
         const auto append_group = [&](const auto& rows, auto append) {
             body.push_back(';');
             if (rows.empty()) body.push_back('-');
@@ -267,9 +266,13 @@
             if (!flags.bind(save) || !(flags_before = flags.copy())) return;
         }
         auto report = std::format("{}|{}|{}|{}", path, id, before, after);
-        auto rewards = spawned && !host ? encode_runtime_trigger_rewards(*recipe, forced) : std::string{};
-        if (!recipe->table.empty() || !rewards.empty()) report.append("|").append(recipe->table);
-        if (!rewards.empty()) report.append("|").append(rewards);
+        const auto placed = !spawned && !host ? quest_trigger_rewards(actor, true) : std::nullopt;
+        const auto xp = forced ? recipe->forced_xp : std::nullopt;
+        const auto rewards = placed ? encode_trigger_rewards(*placed, xp) :
+            spawned && !host ? encode_trigger_rewards(recipe->rewards, xp) : std::string{};
+        if (!recipe->table.empty() || !rewards.empty() || placed) report.append("|").append(recipe->table);
+        if (!rewards.empty() || placed) report.append("|").append(rewards);
+        if (placed) report.append("|").append(std::to_string(recipe->required));
         capture = QuestTriggerCapture{actor, recipe->key, channel, after, recipe->final, std::move(report),
             recipe->rewards.present, forced, std::move(recipe->table), false,
             std::move(recipe->rewards.flags), std::move(flags_before)};
@@ -582,8 +585,14 @@
         return forced || rewards.present;
     }
 
-    std::string_view settle_runtime_trigger(U::UWorld* world, U::UObject* save, std::string_view id, int before, int after,
-        std::string_view table, std::string_view effects)
+    struct StreamedTrigger
+    {
+        std::string_view occurrence;
+        int required;
+    };
+
+    std::string_view settle_reported_trigger(U::UWorld* world, U::UObject* save, std::string_view id, int before, int after,
+        std::string_view table, std::string_view effects, std::optional<StreamedTrigger> streamed = {})
     {
         constexpr std::string_view unavailable = "stock_dialogue_trigger_unavailable";
         const bool forced = before == 0 && after == nullified_quest_step;
@@ -609,14 +618,25 @@
                     std::string{table}}, false);
         }
         if (!row || !journal.track->GetPropertyValueInContainer(row).IsNone() || after > final) return unavailable;
-        // Without a shared actor ID, the witnessed step is absolute. A
-        // repeated report must never add another increment or pay again.
         const int current = journal.step->GetPropertyValueInContainer(row);
-        if (current < 1 || current >= after) return "already-applied";
-        if (current != before) return "stock_dialogue_trigger_out_of_order";
+        if (current < 1 || current >= final) return "already-applied";
+        const int advance = after - before;
+        if (streamed)
+        {
+            if (std::ranges::find(photo_host.trigger_occurrences, streamed->occurrence) != photo_host.trigger_occurrences.end() ||
+                (current > before && streamed->required != -1)) return "already-applied";
+            if (current < before || advance > final - current) return "stock_dialogue_trigger_out_of_order";
+        }
+        else
+        {
+            // A spawned trigger has no shared actor ID. Its reported step is absolute.
+            if (current >= after) return "already-applied";
+            if (current != before) return "stock_dialogue_trigger_out_of_order";
+        }
         if (rewards.present)
         {
-            const auto receipt = std::format("runtime-reward-unverified|{}|{}|{}|{}", id, before, after, table);
+            const auto receipt = streamed ? std::format("trigger-reward-unverified|{}", streamed->occurrence) :
+                std::format("runtime-reward-unverified|{}|{}|{}|{}", id, before, after, table);
             if (std::ranges::find(photo_host.trigger_occurrences, receipt) != photo_host.trigger_occurrences.end())
                 return "stock_dialogue_trigger_unverified";
             DialogueFlagMap flags;
@@ -630,36 +650,64 @@
             if (!applied || !still_bound || journal.entries.find_value(journal.entries.data(save), *key) != row)
             {
                 if (still_bound && flags.restore(previous)) return unavailable;
-                if (still_bound) remember_quest_trigger(receipt);
+                if (still_bound) remember_quest_trigger(streamed ? streamed->occurrence : std::string_view{receipt});
                 return "stock_dialogue_trigger_unverified";
             }
         }
-        journal.step->SetPropertyValueInContainer(row, after);
+        journal.step->SetPropertyValueInContainer(row, current + advance);
+        if (streamed) remember_quest_trigger(streamed->occurrence);
         return "applied";
+    }
+
+    bool unloaded_trigger_level(U::UWorld* world, std::string_view path)
+    {
+        constexpr std::string_view separator{":PersistentLevel."};
+        const auto level = path.find(separator);
+        if (level == path.npos) return false;
+        const auto owner = path.substr(0, level);
+        const auto actor = path.substr(level + separator.size());
+        if (!silverfish::content_paths::object_path(owner, 384) || actor.empty() ||
+            !std::ranges::all_of(actor, silverfish::content_paths::asset_token<char>)) return false;
+        const auto package = owner.substr(0, owner.find('.'));
+        const auto current = RC::to_utf8_string(world->GetPathName());
+        return silverfish::world_path::package(package) && package != std::string_view{current}.substr(0, current.find('.')) &&
+            !silverfish::native_zone::streamed_level_loaded(world, package);
     }
 
     std::string_view settle_quest_trigger(U::UWorld* world, U::UObject* save, std::string_view body)
     {
-        std::array<std::string_view, 6> fields{};
+        std::array<std::string_view, 7> fields{};
         std::size_t count{};
         for (const auto part : std::views::split(body, '|'))
         {
             if (count == fields.size()) return "stock_dialogue_trigger_invalid";
             fields[count++] = {part.begin(), part.end()};
         }
-        const auto [path, id, old_step, new_step, table, rewards] = fields;
+        const auto [path, id, old_step, new_step, table, rewards, required_text] = fields;
         const auto before = number(old_step), after = number(new_step);
         const bool forced = before == 0 && after == nullified_quest_step;
         if (count < 4 || (!table.empty() && !valid_table_path(table)) || (count == 5 && table.empty()) ||
-            (count == 6 && (path != runtime_trigger || rewards.empty())) ||
+            (count == 6 && (path != runtime_trigger || rewards.empty())) || (count == 7 && path == runtime_trigger) ||
             path.empty() || path.size() > 384 || !valid_id(id) ||
             !before || !after || (!forced && (*before < 1 || *after <= *before)) ||
             std::to_string(*before) != old_step || std::to_string(*after) != new_step)
             return "stock_dialogue_trigger_invalid";
         if (path == runtime_trigger)
-            return settle_runtime_trigger(world, save, id, *before, *after, table, rewards);
+            return settle_reported_trigger(world, save, id, *before, *after, table, rewards);
+        const auto required = count == 7 ? number(required_text) : std::nullopt;
+        if (count == 7 && (!required || std::to_string(*required) != required_text ||
+                (!forced && *required != -1 && *required != *before)))
+            return "stock_dialogue_trigger_invalid";
+        // Use the same occurrence key for typed reports, old reports, and local stock signals.
+        const auto suffix = required_text.size() + rewards.size() + (table.empty() ? 3 : 2);
+        const auto occurrence = count == 7 ? body.substr(0, body.size() - suffix) : body;
         auto* actor = quest_trigger_actor(placed_script_actor(world, path), world);
-        if (!actor) return "stock_dialogue_trigger_unavailable";
+        if (!actor)
+        {
+            if (required && unloaded_trigger_level(world, path))
+                return settle_reported_trigger(world, save, id, *before, *after, table, rewards, StreamedTrigger{occurrence, *required});
+            return "stock_dialogue_trigger_unavailable";
+        }
         QuestMap journal;
         const auto recipe = quest_trigger_recipe(actor, save, journal);
         if (!recipe || recipe->wrong_definition || has_world_objective_handler(recipe->key, recipe->table) ||
@@ -671,11 +719,12 @@
             if (recipe->row) return "already-applied";
             return complete_forced_trigger(world, actor, save, journal, *recipe, false);
         }
-        if (!recipe->row || !active_trigger_step(*recipe, *before) || *after - *before != recipe->increment)
+        if (!recipe->row || !active_trigger_step(*recipe, *before) || *after - *before != recipe->increment ||
+            (required && *required != recipe->required))
             return "stock_dialogue_trigger_unavailable";
         const int current = journal.step->GetPropertyValueInContainer(recipe->row);
         if (current < *before) return current < 1 ? "already-applied" : "stock_dialogue_trigger_out_of_order";
-        if (std::ranges::find(photo_host.trigger_occurrences, body) != photo_host.trigger_occurrences.end() ||
+        if (std::ranges::find(photo_host.trigger_occurrences, occurrence) != photo_host.trigger_occurrences.end() ||
             current >= recipe->final) return "already-applied";
 
         // Wildcard steps can come from several distinct placed objectives. Apply each observed
@@ -683,7 +732,7 @@
         if (current != *before && recipe->required != -1) return "already-applied";
         if (recipe->increment > recipe->final - current) return "stock_dialogue_trigger_out_of_order";
         auto& occurrences = photo_host.trigger_occurrences;
-        occurrences.emplace_back(body);
+        occurrences.emplace_back(occurrence);
         if (recipe->rewards.present)
         {
             auto result = std::string_view{"stock_dialogue_trigger_unverified"};

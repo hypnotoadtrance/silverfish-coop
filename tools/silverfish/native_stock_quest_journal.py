@@ -219,7 +219,7 @@ def _dialogue_outcome(body):
         return len(body[7:]) <= 384 and actor_package(body[7:]) is not None
     if isinstance(body, str) and body.startswith("!step|"):
         fields = body[6:].split("|")
-        if (len(fields) not in (4, 5, 6) or (len(fields) == 5 and not fields[4])
+        if (len(fields) not in (4, 5, 6, 7) or (len(fields) == 5 and not fields[4])
                 or (len(fields) >= 5 and fields[4] and not table_object_path(fields[4]))):
             return False
         path, quest, source, destination = fields[:4]
@@ -227,6 +227,12 @@ def _dialogue_outcome(body):
         if not quest_id(quest) or before is None or after is None:
             return False
         forced = (before, after) == (0, -7)
+        if len(fields) == 7:
+            required = _integer(fields[6])
+            rewards = fields[5]
+            return (actor_package(path) is not None and required is not None
+                    and (forced or (0 < before < after and required in (-1, before)))
+                    and ((not rewards and not forced) or _runtime_trigger_rewards(rewards, forced)))
         if len(fields) == 6:
             return (path == "-" and (forced or 0 < before < after)
                     and _runtime_trigger_rewards(fields[5], forced))

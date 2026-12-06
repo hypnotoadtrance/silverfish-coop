@@ -3768,9 +3768,12 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             released = asyncio.Event()
             send = worker.gameplay_action
             start = time.time()
+            typed = []
 
             async def after_local_step(action, operation, target, *args, **kwargs):
-                if action == native_stock_quest_journal.DIALOGUE and target.endswith("@" + report_body):
+                body = target.rsplit("@", 1)[-1]
+                if action == native_stock_quest_journal.DIALOGUE and body.startswith(report_body + "|"):
+                    typed.append(body)
                     await released.wait()
                 return await send(action, operation, target, *args, **kwargs)
 
@@ -3786,7 +3789,8 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
                 if row.get("event") == "native_stock_dialogue_relayed"), None), "the forced quest report", timeout=12)
             assert receipt["status"] == "applied", receipt
             scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
-            report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], report_body)
+            assert len(typed) == 1, typed
+            report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], typed[0])
             for operation in (receipt["operation_id"], uuid.uuid4().hex):
                 replay = await worker.gameplay_action(report.action, operation, report.target)
                 assert replay[report.result_key]["status"] == "already-applied", replay
@@ -3915,9 +3919,12 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         report_body = f"!step|{actor}|{WALL_TAPE_QUEST}|1|2"
         released = asyncio.Event()
         send = client.gameplay_action
+        typed = []
 
         async def after_local_step(action, operation, target, *args, **kwargs):
-            if action == native_stock_quest_journal.DIALOGUE and target.endswith("@" + report_body):
+            body = target.rsplit("@", 1)[-1]
+            if action == native_stock_quest_journal.DIALOGUE and body.startswith(report_body + "|"):
+                typed.append(body)
                 await released.wait()
             return await send(action, operation, target, *args, **kwargs)
 
@@ -3940,7 +3947,8 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
 
         receipt = await wait_for(relay, "the guest's stock tape objective to be accepted", timeout=12)
         assert receipt["status"] == "applied", receipt
-        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], report_body)
+        assert len(typed) == 1, typed
+        report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], typed[0])
         replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
         assert replay[report.result_key]["status"] == "already-applied", replay
         # A second peer can report the same occurrence with a different operation ID.
