@@ -128,7 +128,8 @@
     void stop_use(UseProp& use)
     {
         auto* pawn = U::Cast<U::AActor>(use.pawn.Get());
-        if (reflect::live(pawn))
+        auto* world = U::Cast<U::UWorld>(use.world.Get());
+        if (reflect::live(world) && reflect::live_actor(pawn, world))
         {
             if (auto* prop = use.prop.Get()) retire_component(prop, pawn);
             for (auto& weak : use.hidden)

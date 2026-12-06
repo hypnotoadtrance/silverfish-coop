@@ -657,13 +657,14 @@ namespace
 
     void retire(View& view)
     {
-        stop_weapon_cycle(view.weapon_rig.Get(), view.cycle);
-        view.weapon_rig.Reset();
-        view.recoil = {};
-        restore_masks(view);
         auto* pawn = U::Cast<U::AActor>(view.pawn.Get());
-        if (reflect::live(pawn))
+        auto* world = U::Cast<U::UWorld>(view.world.Get());
+        if (reflect::live(world) && reflect::live_actor(pawn, world))
         {
+            auto* rig = view.weapon_rig.Get();
+            if (reflect::live(rig) && rig->GetOuterPrivate() == pawn && reflect::owner(rig) == pawn)
+                stop_weapon_cycle(rig, view.cycle);
+            restore_masks(view);
             extinguish(pawn, view.lighter);
             retire_flashlight(pawn, view.held_light);
             retire_flashlight(pawn, view.offhand_light);
@@ -671,6 +672,13 @@ namespace
             for (auto& weak : view.components | std::views::reverse)
                 if (auto* component = weak.Get()) retire_component(component, pawn);
         }
+        // Actor teardown owns its components. Drop our state without
+        // restoring visibility or changing animation ticks on that pawn.
+        view.cycle = {};
+        view.weapon_rig.Reset();
+        view.recoil = {};
+        view.masks.clear();
+        view.stock_actor.Reset();
         view.components.clear();
         view.mesh_fields.clear();
         view.optics.clear();
