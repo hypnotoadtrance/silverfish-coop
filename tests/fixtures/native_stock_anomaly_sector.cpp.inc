@@ -93,6 +93,20 @@
 
     U::FWeakObjectPtr observer_offering_item;
     std::optional<AnomalyFixturePose> observer_pickup_pose;
+    std::optional<AnomalyFixturePose> observer_thrower_pose;
+    std::optional<GuestPropGrip> observer_throw_view;
+
+    bool aim_observer_fixture(U::AActor* pawn, U::UObject* controller, U::UObject* camera,
+                              const U::FVector& target, melee_fixture::StockCameraPose& before)
+    {
+        const auto eye = zone_fixture_vector(camera, host_prop_location);
+        if (!eye) return false;
+        const auto dx = target.X() - (*eye)[0], dy = target.Y() - (*eye)[1], dz = target.Z() - (*eye)[2];
+        constexpr double degrees = 180. / std::numbers::pi;
+        const FixtureVector angles{std::atan2(dz, std::hypot(dx, dy)) * degrees, std::atan2(dy, dx) * degrees, 0.};
+        return stock_melee_control(controller, angles) &&
+            melee_fixture::apply_stock_camera_pose(camera, controller, melee_fixture::StockCameraPose{angles, {}}, before);
+    }
 
     std::string stock_observer_offering(const Seat& seat, U::UWorld* world, U::AActor* local,
                                         std::string_view verb, Role role)
@@ -101,7 +115,8 @@
         auto* observer = U::Cast<U::AActor>(anomaly_sector_actors[1].Get());
         if (!stock_actor(observer, world, host ? 3 : 1)) return "observer_fixture_body_unavailable";
         auto* offering = U::Cast<U::AActor>(observer_offering_item.Get());
-        if (host && verb == "observer-stage")
+        const bool from_throw = verb == "observer-stage-throw";
+        if (host && (verb == "observer-stage" || from_throw))
         {
             constexpr auto path = STR("/Game/Classes/Items/Item_Jewely.Item_Jewely_C");
             auto* type = load_simmi_script_class(path);
@@ -129,6 +144,48 @@
             if (!lane || !silverfish::native_actor_pose::set_location_rotation(observer, *lane, {0., 0., 0.}))
                 return "observer_fixture_ground_unavailable";
             const auto at = observer->K2_GetActorLocation();
+            if (from_throw)
+            {
+                namespace motion = silverfish::native_stock_prop_motion;
+                auto* base = load_simmi_script_class(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
+                if (!base) return "observer_fixture_stock_item_class_unavailable";
+                std::vector<U::AActor*> candidates;
+                U::UGameplayStatics::GetAllActorsOfClass(world, base, candidates);
+                for (auto* candidate : candidates)
+                {
+                    if (!motion::authored_item_body(world, candidate, true) || !candidate->GetActorEnableCollision() ||
+                        !bool_field(candidate, STR("bHidden"), false) ||
+                        object_field(local, STR("HeldObject")) == candidate || object_field(guest, STR("HeldObject")) == candidate)
+                        continue;
+                    auto* value = field<U::FIntProperty>(candidate, STR("Value"));
+                    if (!value) continue;
+                    using silverfish::weather_reflection::Call;
+                    Call replicate{candidate, STR("/Script/Engine.Actor:SetReplicates"), 1, 1};
+                    Call movement{candidate, STR("/Script/Engine.Actor:SetReplicateMovement"), 1, 1};
+                    if (!replicate.set_bool(STR("bInReplicates"), 0, true) ||
+                        !movement.set_bool(STR("bInReplicateMovement"), 0, true))
+                        return "observer_fixture_offering_replication_unavailable";
+                    const FixtureVector source{at.X() + 265., at.Y(), at.Z()};
+                    const auto old_guest = guest->K2_GetActorLocation();
+                    const auto facing = guest->K2_GetActorRotation();
+                    const auto ground = floor.ground(local, local, observer, source[0] + 120., source[1],
+                                                     source[2] + 30., source[2] - 215.);
+                    if (!ground || !guest->K2_TeleportTo(U::FVector{source[0] + 120., source[1], *ground + 94.}, facing))
+                        continue;
+                    observer_thrower_pose = AnomalyFixturePose{guest, old_guest, facing};
+                    if (!silverfish::native_actor_pose::set_location_rotation(candidate, source, {0., 0., 0.}) ||
+                        !stock_fixture_publish_guest_pose(seat, guest)) return "observer_fixture_throw_lane_unverified";
+                    value->SetPropertyValueInContainer(candidate, 2500);
+                    replicate.invoke(candidate);
+                    movement.invoke(candidate);
+                    melee_calls::invoke_empty(candidate, STR("/Script/Engine.Actor:ForceNetUpdate"));
+                    observer_offering_item = candidate;
+                    const auto staged = guest->K2_GetActorLocation();
+                    return std::format("observer-throw-staged\t{}\t{:.3f}\t{:.3f}\t{:.3f}\t{:.3f},{:.3f},{:.3f}",
+                        RC::to_utf8_string(candidate->GetFullName()), staged.X(), staged.Y(), staged.Z(), at.X(), at.Y(), at.Z());
+                }
+                return "observer_fixture_authored_physics_item_unavailable";
+            }
             auto* item = stock_weather_spawn(world, local, type, U::FVector{at.X() + 265., at.Y(), at.Z()},
                 1, [&](U::AActor* actor) {
                     auto* value = field<U::FIntProperty>(actor, STR("Value"));
@@ -154,10 +211,91 @@
         }
         if (host && verb == "observer-consumed")
             return stock_actor(offering, world, 3) ? "observer-offering-present" : "observer-offering-consumed";
+        if (host && verb == "observer-reset-thrower")
+        {
+            const auto prior = std::exchange(observer_thrower_pose, std::nullopt);
+            return !prior || stock_fixture_restore_guest_pose(seat, U::Cast<U::AActor>(prior->pawn.Get()), prior->origin, prior->facing)
+                ? "observer-thrower-restored" : "observer_fixture_thrower_restore_failed";
+        }
+        if (!host && verb == "observer-throw-target")
+        {
+            const auto at = observer->K2_GetActorLocation();
+            return std::format("{:.3f},{:.3f},{:.3f}", at.X(), at.Y(), at.Z());
+        }
 
         const auto delimiter = verb.find('|');
         const auto action = verb.substr(0, delimiter);
         const auto argument = delimiter == verb.npos ? std::string_view{} : verb.substr(delimiter + 1);
+        if (!host && action == "observer-throw-view-restore")
+        {
+            const auto prior = std::exchange(observer_throw_view, std::nullopt);
+            return !prior || stock_guest_prop_restore_view(local, seat.controller.Get(), prior->camera.Get(), *prior)
+                ? "observer-throw-view-restored" : "observer_fixture_throw_view_restore_failed";
+        }
+        if (!host && action == "observer-grab")
+        {
+            auto* item = stock_drop_actor(world, argument);
+            auto* body = silverfish::native_stock_prop_motion::authored_item_body(world, item, false);
+            if (!body) return "observer-fixture-waiting-offering";
+            auto* controller = seat.controller.Get();
+            auto* camera = object_field(local, STR("Camera"));
+            const auto control = stock_melee_control_rotation(controller);
+            const auto at = item->K2_GetActorLocation();
+            const auto feet = local->K2_GetActorLocation();
+            if (std::hypot(at.X() - feet.X(), at.Y() - feet.Y(), at.Z() - feet.Z()) > 210.)
+                return "observer-fixture-waiting-offering";
+            if (!control || !live(camera) || observer_throw_view || object_field(local, STR("HeldObject")))
+                return "observer_fixture_grab_not_ready";
+            GuestPropGrip view{world, local, item, object_field(local, STR("PhysicsHandle")), camera,
+                *control, {}, local->K2_GetActorRotation()};
+            if (!aim_observer_fixture(local, controller, camera, at, view.before)) return "observer_fixture_grab_aim_failed";
+            observer_throw_view = view;
+            const bool visible = stock_melee_focus(local, item);
+            auto* focused = field<U::FObjectProperty>(local, STR("ActorBeingLookedAt"));
+            auto* component = field<U::FObjectProperty>(local, STR("InteractionTarget_Component"));
+            auto* distance = field<U::FDoubleProperty>(local, STR("ActorLookedAt_Distance"));
+            auto* range = field<U::FDoubleProperty>(local, STR("InteractionRange"));
+            const auto eye = zone_fixture_vector(camera, host_prop_location);
+            if (!focused || !component || !distance || !range || !eye)
+                return "observer_fixture_grab_focus_schema";
+            const auto reach = range->GetPropertyValueInContainer(local);
+            const auto separation = std::hypot(at.X() - (*eye)[0], at.Y() - (*eye)[1], at.Z() - (*eye)[2]);
+            if (!std::isfinite(reach) || !std::isfinite(separation) || separation <= 1. || separation >= reach)
+                return "observer_fixture_grab_out_of_reach";
+            const U::FWeakObjectPtr previous_target{object_field(local, STR("ActorBeingLookedAt"))};
+            const U::FWeakObjectPtr previous_component{object_field(local, STR("InteractionTarget_Component"))};
+            const auto previous_distance = distance->GetPropertyValueInContainer(local);
+            const auto put = [local](U::FObjectProperty* property, U::UObject* value) {
+                property->SetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(local), value);
+            };
+            if (!visible)
+            {
+                put(focused, item);
+                put(component, body);
+                distance->SetPropertyValueInContainer(local, separation);
+            }
+            const bool grabbed = stock_host_prop_grab(local, false, false) && object_field(local, STR("HeldObject")) == item;
+            if (!visible)
+            {
+                put(focused, previous_target.Get());
+                put(component, previous_component.Get());
+                distance->SetPropertyValueInContainer(local, previous_distance);
+            }
+            if (!grabbed)
+                return "observer_fixture_grab_unverified";
+            return "observer-grab-dispatched";
+        }
+        if (!host && action == "observer-throw")
+        {
+            auto* item = stock_drop_actor(world, argument);
+            if (!item || !observer_throw_view || observer_throw_view->actor.Get() != item ||
+                object_field(local, STR("HeldObject")) != item) return "observer_fixture_not_holding_offering";
+            melee_fixture::StockCameraPose prior;
+            if (!aim_observer_fixture(local, seat.controller.Get(), observer_throw_view->camera.Get(),
+                                      observer->K2_GetActorLocation(), prior)) return "observer_fixture_throw_aim_failed";
+            return stock_host_prop_grab(local, false, false, true) && !object_field(local, STR("HeldObject"))
+                ? "observer-throw-dispatched" : "observer_fixture_throw_unverified";
+        }
         if (!host && action == "observer-inventory")
             return quick_slot_fixture_run(seat, ZoneFixtureRequest{{}, std::string{argument}, 133, 0}, role);
         if (!host && action == "observer-restore")

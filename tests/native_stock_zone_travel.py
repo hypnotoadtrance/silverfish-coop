@@ -7721,7 +7721,7 @@ async def prove_stock_pyro_contact(fixture, *, engine, wait_phase, record):
                published=published, stock_hits=hits)
 
 
-async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase, record):
+async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase, record, thrown=False):
     worker = fixture.worker
 
     async def action(verb, key=None):
@@ -7738,8 +7738,28 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
 
     if engine:
         started = time.time()
-        assert await action("stage") == b"observer-offering-staged"
-        assert await action("impact") == b"observer-offering-contact"
+        if thrown:
+            staged = (await action("stage-throw")).decode("utf8").split("\t")
+            assert len(staged) == 6 and staged[0] == "observer-throw-staged", staged
+            actor, position = staged[1], [float(value) for value in staged[2:5]]
+            pawn = worker.native_recipients()[identity["character"]]["pawn"]
+
+            def edge(kind, lease=None):
+                return next((row for row in worker_events(worker.control, since=started)
+                             if row.get("event") == "native_prop_carry_action"
+                             and (row.get("actor"), row.get("pawn"), row.get("edge")) == (actor, pawn, kind)
+                             and (lease is None or row.get("lease") == lease)), None)
+
+            record("observer", "throw-staged", actor=actor, position=position,
+                   target=[float(value) for value in staged[5].split(",")])
+            grab = await wait_for(lambda: edge("grab"), "the Observer offering's stock grip", timeout=12)
+            record("observer", "grip-confirmed", grab=grab)
+            throw = await wait_for(lambda: edge("throw", grab["lease"]), "the Observer offering's stock throw", timeout=12)
+            assert throw["sequence"] > grab["sequence"] and throw["release_pose_reported"], throw
+            record("observer", "throw-confirmed", throw=throw)
+        else:
+            assert await action("stage") == b"observer-offering-staged"
+            assert await action("impact") == b"observer-offering-contact"
         await await_reply("consumed", b"observer-offering-consumed", b"observer-offering-present")
 
         def births():
@@ -7776,6 +7796,26 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
         projected = await wait_phase("observer", "reward-collected")
         assert projected["guid"] == claim["inventory_guid"] and len(births()) == len(claims()) == 1
     else:
+        if thrown:
+            staged = await wait_phase("observer", "throw-staged")
+            from ._native_stock_guest_prop_proof_fixture import await_stock_guest_prop_approach
+
+            await await_stock_guest_prop_approach(worker, staged["position"], identity=identity,
+                                                  label="the guest's Observer offering approach")
+            try:
+                await await_reply("grab", b"observer-grab-dispatched", b"observer-fixture-waiting-offering", staged["actor"])
+                await wait_phase("observer", "grip-confirmed")
+                async with asyncio.timeout(6):
+                    while True:
+                        target = [float(axis) for axis in (await action("throw-target")).decode("ascii").split(",")]
+                        if math.dist(target, staged["target"]) < 50:
+                            break
+                        await asyncio.sleep(.08)
+                pressed = await action("throw", staged["actor"])
+                assert pressed == b"observer-throw-dispatched", pressed
+                await wait_phase("observer", "throw-confirmed")
+            finally:
+                assert await action("throw-view-restore") == b"observer-throw-view-restored"
         drop = (await wait_phase("observer", "reward-published"))["drop"]
         item_id = native_world_loot.player_drop_identity(drop["drop_id"])
 
@@ -7807,6 +7847,8 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
 
 
 async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, engine=None, checkpoint=None):
+    thrown = runtime.read_json(shared / SELECTABLE_SETTINGS).get("observer_guest_throw") is True
+
     async def wait_phase(kind, phase):
         return await message(shared / f"anomaly-map-{kind}-{phase}.json",
                              lambda row: quick_slot_match(identity, row), timeout=16)
@@ -7833,10 +7875,13 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                 record(kind, "host-published")
                 await wait_phase(kind, "guest-replica")
                 if kind == "observer":
-                    await prove_stock_observer_offering(fixture, identity, engine=engine, wait_phase=wait_phase, record=record)
+                    await prove_stock_observer_offering(fixture, identity, engine=engine,
+                                                        wait_phase=wait_phase, record=record, thrown=thrown)
                 elif kind == "pyrogeist":
                     await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
             finally:
+                if kind == "observer" and thrown:
+                    assert await fixture.action(243, "observer-reset-thrower") == b"observer-thrower-restored"
                 await invoke(index, "clear", b"anomaly-sector-cleared")
         else:
             await invoke(index, "spawn", b"anomaly-sector-spawn\t0")
@@ -7848,7 +7893,8 @@ async def prove_stock_anomaly_map(shared, fixture, identity, *, client=None, eng
                                "the Observatory guest's Angler color update", timeout=8)
             record(kind, "guest-replica")
             if kind == "observer":
-                await prove_stock_observer_offering(fixture, identity, engine=engine, wait_phase=wait_phase, record=record)
+                await prove_stock_observer_offering(fixture, identity, engine=engine,
+                                                    wait_phase=wait_phase, record=record, thrown=thrown)
             elif kind == "pyrogeist":
                 await prove_stock_pyro_contact(fixture, engine=engine, wait_phase=wait_phase, record=record)
     if engine:
