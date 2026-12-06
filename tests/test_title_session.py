@@ -823,6 +823,70 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(session._recover_host)
                     self.assertEqual(self.status()["state"], "cleanup_unverified")
 
+    async def test_stalled_or_cancelled_host_recovery_reoffers_resume_only_from_a_safe_title(self):
+        saved = self.directory.resolve() / "Saved"
+        saved.mkdir()
+        cases = (
+            ("startup_stalled", "ready"),
+            ("startup_stalled", "owned"),
+            ("startup_timeout", "ready"),
+            ("start_cancelled", "ready"),
+            ("start_cancelled", "owned"),
+            ("start_cancelled", "cleaned"),
+        )
+        for failure, outcome in cases:
+            with self.subTest(failure=failure, outcome=outcome):
+                child = Child("host")
+                child.publish("stopped")  # The previous attempt left a status behind.
+                started, finished = asyncio.Event(), asyncio.Event()
+                original = self.bridge.sequence
+
+                async def start():
+                    if outcome == "cleaned":
+                        child.state = None
+                        child.publish("starting")
+                    started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        if outcome == "cleaned":
+                            child.publish("stopped")
+                        finished.set()
+
+                def snapshot():
+                    frame = self.bridge.snapshot()
+                    frame["save_scope"] = "c" * 32 if outcome == "owned" else None
+                    frame[native_title_entry.STARTUP_KEY] = dict(
+                        map=frame["map"], sequence=frame["sequence"], saved_directory=str(saved))
+                    return frame
+
+                plan = SessionPlan(start, lambda: child.state, lambda _: True)
+                forms = NativeTitleForms(Mock(lease=7), Mock(), saved)
+                forms.snapshot = snapshot
+                session = TitleSession(self.bridge, {"host": plan}, resident=True, native_forms=forms,
+                                       title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005,
+                                       startup_timeout=.04 if failure == "startup_timeout" else .5,
+                                       stall_timeout=.5 if failure == "startup_timeout" else .04)
+                recover = session._recover_host = Mock(return_value=plan)
+                claim = Claim("host", "a" * 32, "b" * 32, plan, recover_host=True)
+                with patch.object(title_session, "_TITLE_RETURN_WAIT", .08):
+                    attempt = asyncio.create_task(session._launch(claim, (original, "title")))
+                    await asyncio.wait_for(started.wait(), 1)
+                    if failure == "start_cancelled":
+                        self.assertTrue(session.cancel_start())
+                    unsafe = await asyncio.wait_for(attempt, 1)
+                self.assertTrue(finished.is_set())
+                self.assertEqual(unsafe, outcome == "owned")
+                recover.assert_called_once_with()
+                if unsafe:
+                    self.assertIsNone(session._recover_host)
+                    self.assertEqual(self.status()["state"], "cleanup_unverified")
+                else:
+                    self.assertIs(session._recover_host, recover)
+                    self.assertEqual(self.status()["last_failure"]["code"], failure)
+                    self.assertEqual(session._notice, "recover-host" if failure == "start_cancelled"
+                                     else "retry-recover-host")
+
     async def test_unreachable_host_reopens_join_routes_after_stock_title_is_ready(self):
         await self._verify_guest_join_recovery("host_unreachable", "reconnect-join", "Could not reconnect")
 

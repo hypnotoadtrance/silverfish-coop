@@ -599,10 +599,10 @@ class TitleSession:
                           and (child_generation is None or status["generation"] == child_generation)
                           and status.get("state") in {"failed", "stopped"} and status.get("cleanup_failed") is not True)
         unsafe = (current or child_generation is not None) and not cleanup_proven
-        # An engine startup failure can precede the host worker's first status.
-        # A previous status cannot prove cleanup, so require fresh unowned title frames.
-        recovery_before_status = (claim.recover_host and error == "launch_failed" and not current
-                                  and child_generation is None)
+        # Native startup can acquire a lease before the host worker publishes status.
+        # Require fresh unowned title frames after any interrupted recovery in this window.
+        recovery_before_status = (claim.recover_host and not current and child_generation is None
+                                  and error in {"launch_failed", "startup_stalled", "startup_timeout", "start_cancelled"})
         if self._resident and (cleanup_proven or recovery_before_status):
             try:
                 await self._wait_for_solo_return(original_title[0])
@@ -634,22 +634,22 @@ class TitleSession:
                             identity, revision = campaign.get("campaign_id"), campaign.get("revision")
                             if isinstance(identity, str) and type(revision) is int and revision > 0:
                                 self._recover_host = partial(plan.recover_host, (identity, revision))
-        if self._resident and not unsafe and not retired and error != "start_cancelled":
-            self._notice = f"start-{claim.action}"
-            if self._native_forms is not None:
-                if claim.recover_host and (cleanup_proven or recovery_before_status):
-                    # The advancing stock title proved the native save scope is unowned.
-                    self._recover_host = recover_host
-                    self._notice = "retry-recover-host"
-                elif (claim.action == "join" and cleanup_proven
-                      and status.get("stop_reason") == native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED):
-                    self._notice = "retry-initial-join"
-                elif error == "steam_lobby_closed":
-                    self._notice = "steam-closed-join"
-                elif admission_reason is not None:
-                    self._notice = f"refusal-{admission_reason}-join"
+        if self._resident and not unsafe and not retired:
+            if claim.recover_host and (cleanup_proven or recovery_before_status):
+                self._recover_host = recover_host
+                self._notice = "recover-host" if error == "start_cancelled" else "retry-recover-host"
+            elif error != "start_cancelled":
+                self._notice = f"start-{claim.action}"
+                if self._native_forms is not None:
+                    if (claim.action == "join" and cleanup_proven
+                            and status.get("stop_reason") == native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED):
+                        self._notice = "retry-initial-join"
+                    elif error == "steam_lobby_closed":
+                        self._notice = "steam-closed-join"
+                    elif admission_reason is not None:
+                        self._notice = f"refusal-{admission_reason}-join"
         self._last_failure = dict(attempt, code="cleanup_unverified" if unsafe else error)
-        if recovery_before_status:
+        if recovery_before_status and error == "launch_failed":
             self._last_failure["error_type"] = type(task.exception()).__name__
         if not unsafe and admission_reason is not None:
             self._last_failure["reason"] = admission_reason
