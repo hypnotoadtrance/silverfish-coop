@@ -5636,6 +5636,13 @@ namespace
         int split_remaining{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
+    struct ResidentDropBodyBinding
+    {
+        RC::Unreal::FWeakObjectPtr world, stock;
+        std::string scope, slot, guid;
+        unsigned reference{};
+    };
+    thread_local std::vector<ResidentDropBodyBinding> resident_drop_bodies;
 
     template <typename Result>
     struct ResidentMutationReceipt
@@ -5669,6 +5676,7 @@ namespace
     {
         namespace save = silverfish::native_save_scope;
         std::erase_if(resident_drop_claims, [world](const auto& claim) { return !world || claim.world.Get() != world; });
+        std::erase_if(resident_drop_bodies, [world](const auto& body) { return !world || body.world.Get() != world; });
         std::erase_if(resident_escrows, [world](const auto& entry) {
             if (world && entry.world.Get() == world) return false;
             return save::reference_detached_guest_save(entry.instance.Get(), entry.save.Get(), false);
@@ -6588,6 +6596,20 @@ namespace
             return cached.result;
         }
 
+        namespace motion = silverfish::native_stock_prop_motion;
+        const auto bound = std::ranges::find(resident_drop_bodies, slot, &ResidentDropBodyBinding::slot);
+        RC::Unreal::AActor* body{};
+        if (bound != resident_drop_bodies.end())
+        {
+            if (bound->world.Get() != roster.world || bound->stock.Get() != stock ||
+                bound->scope != scope || bound->guid != guid)
+                return {false, "native_drop_escrow_scope"};
+            body = motion::resolve_stock_drop_body(roster.world, scope, bound->reference);
+            if (body && (motion::ordinary_host_holds_item(roster.world, body, stock) ||
+                silverfish::native_stock_host_guest_prop::ordinary_guest_holds_item(roster.world, body, stock)))
+                return {false, "native_drop_held"};
+        }
+
         RC::Unreal::UObject* scratch{};
         if (const auto entry = find_resident_escrow(slot); entry != resident_escrows.end())
         {
@@ -6610,9 +6632,75 @@ namespace
             std::string{guid}, {false, "mutation_unverified_native_drop_claim"}, std::string{pickup_flag}});
         attempt.result = escrow::claim_dropped_stock_row(roster.world, pawn, owner, stock, scratch, guid, pickup_flag);
         auto result = attempt.result;
-        if (result.accepted) silverfish::stock_enemy_drops::retire_claimed_ordinary_drop(roster.world, roster.pawn, guid);
+        if (result.accepted)
+        {
+            if (body)
+            {
+                body->SetActorEnableCollision(false);
+                body->SetActorHiddenInGame(true);
+                body->K2_DestroyActor();
+            }
+            if (bound != resident_drop_bodies.end()) resident_drop_bodies.erase(bound);
+            silverfish::stock_enemy_drops::retire_claimed_ordinary_drop(roster.world, roster.pawn, guid);
+        }
         else if (!result.status.starts_with("mutation_unverified_")) resident_drop_claims.pop_back();
         return result;
+    }
+
+    unsigned bind_resident_drop_body(const silverfish::session_observation::HostRoster& roster,
+        RC::Unreal::UObject* stock, std::string_view scope, std::span<const std::string_view> fields)
+    {
+        namespace motion = silverfish::native_stock_prop_motion;
+        namespace rf = silverfish::weather_reflection;
+        const auto slot = fields[6], guid = fields[7], original = fields[8];
+        discard_resident_escrows(roster.world);
+        const auto entry = find_resident_escrow(slot);
+        if (entry == resident_escrows.end() || !entry->adopted || !entry->drop || !entry->pickup_flag.empty() ||
+            !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != fields[5] ||
+            entry->rows.size() != 1 || entry->rows.front().guid != guid) return 0;
+        const auto prior = std::ranges::find(resident_drop_bodies, slot, &ResidentDropBodyBinding::slot);
+        if (prior != resident_drop_bodies.end())
+            return prior->stock.Get() == stock && prior->scope == scope && prior->guid == guid &&
+                motion::resolve_stock_drop_body(roster.world, scope, prior->reference) ? prior->reference : 0;
+        if (resident_drop_bodies.size() >= 64 || !motion::can_publish_adopted_loot(roster.world, scope)) return 0;
+        std::array<double, 9> pose{};
+        for (std::size_t index = 0; index < pose.size(); ++index)
+        {
+            const auto number = title_number<double>(fields[9 + index]);
+            if (!number || !std::isfinite(*number)) return 0;
+            pose[index] = *number;
+        }
+        const bool local = entry->character == "host";
+        RC::Unreal::AActor* actor{};
+        if (local)
+        {
+            if (original == "-" || original.size() > 768) return 0;
+            actor = RC::Unreal::Cast<RC::Unreal::AActor>(
+                silverfish::native_transport::find_resident_dropped_actor(roster.world, roster.pawn, original));
+            auto* box = motion::carry_item_body(roster.world, actor, true);
+            if (!box || RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()) != entry->rows.front().class_path ||
+                rf::object_field(roster.pawn, STR("HeldObject")) == actor ||
+                rf::object_field(rf::object_field(roster.pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == box)
+                return 0;
+        }
+        else
+        {
+            if (original != "-") return 0;
+            const auto materialized = escrow::materialize_stock_drop(roster.world, roster.pawn, stock, entry->save.Get(), guid, pose);
+            if (!materialized.item) return 0;
+            actor = RC::Unreal::Cast<RC::Unreal::AActor>(materialized.item->actor);
+        }
+        const auto reference = motion::publish_stock_drop_body(roster.world, actor, scope);
+        if (reference)
+            resident_drop_bodies.push_back({roster.world, stock, std::string{scope}, std::string{slot},
+                                            std::string{guid}, reference});
+        else if (!local && actor)
+        {
+            actor->SetActorEnableCollision(false);
+            actor->SetActorHiddenInGame(true);
+            actor->K2_DestroyActor();
+        }
+        return reference;
     }
 
     void dispatch_resident_drop_escrow(std::int64_t ticket, std::span<const std::string_view> fields,
@@ -6624,16 +6712,18 @@ namespace
         namespace save = silverfish::native_save_scope;
         const bool adopt = (fields.size() >= 12 && fields.size() <= 14) && fields[2] == "adopt";
         const bool claim = (fields.size() == 9 || (fields.size() == 10 && !fields[9].empty())) && fields[2] == "claim";
-        if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim)) return;
+        const bool bind = fields.size() == 18 && fields[2] == "bind" && fields[3] == "host";
+        if (!claim_native_command(ticket, NativeCommand::resident_drop_escrow, adopt || claim || bind)) return;
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto scope = save::selected_id();
         const auto game = world && resident_status_sequence(status) && native_scope_id(scope)
             ? host::observe_ordinary(world, std::nullopt) : std::nullopt;
         const auto area = session::world_package(world);
         escrow::ClaimResult result{false, "native_drop_owner_unavailable"};
+        unsigned reference{};
         if (game && game->phase == session::Phase::hosting && game->roster && game->connection &&
             !game->connection->pawns.empty() && game->scope == scope && native_scope_id(fields[5]) &&
-            stock_generation(fields[6]) && (adopt || native_scope_id(fields[8])))
+            stock_generation(fields[6]) && (adopt || bind || native_scope_id(fields[8])))
         {
             const auto& roster = *game->roster;
             const auto& local = game->connection->pawns.front();
@@ -6666,6 +6756,11 @@ namespace
                     const auto error = adopt_resident_drop(roster, local.save, pawn, owner, scope, fields);
                     result = {error.empty(), error.empty() ? "adopted" : error};
                 }
+                else if (bind)
+                {
+                    reference = bind_resident_drop_body(roster, local.save, scope, fields);
+                    result = {reference != 0, reference ? "bound" : "native_drop_body_unavailable"};
+                }
                 else
                 {
                     result = claim_resident_drop(roster, local.save, pawn, owner, scope, fields);
@@ -6678,6 +6773,8 @@ namespace
         std::string reply;
         append_loot_columns(reply, {"native-resident-drop-escrow-reply", "1", fields[0], fields[2], area,
             fields[5], fields[6], result.accepted ? "accepted" : "error", result.status});
+        if (reference)
+            append_loot_columns(reply, {"native-stock-drop-reference", std::to_string(reference)});
         if (result.accepted && result.inventory)
         {
             append_loot_columns(reply, {"native-pickup-inventory-row", result.inventory->guid, result.inventory->text});
@@ -6690,18 +6787,37 @@ namespace
 
     std::optional<world_loot::ResidentItem> parse_resident_loot_item(std::string_view raw)
     {
-        auto owned = split_fixed_fields<14>(raw, '|');
-        const auto remote = owned ? std::nullopt : split_fixed_fields<13>(raw, '|');
-        const auto row = owned ? std::span<const std::string_view>{*owned}.first(13)
+        const auto shared = split_fixed_fields<15>(raw, '|');
+        const auto owned = shared ? std::nullopt : split_fixed_fields<14>(raw, '|');
+        const auto remote = shared || owned ? std::nullopt : split_fixed_fields<13>(raw, '|');
+        const auto fields = shared ? std::span<const std::string_view>{*shared}
+            : owned ? std::span<const std::string_view>{*owned}
             : remote ? std::span<const std::string_view>{*remote} : std::span<const std::string_view>{};
+        if (fields.empty()) return {};
+        const auto row = fields.first(13);
         if (row.empty() || (row[2] != "carry" && row[2] != "moving" && row[2] != "held")) return {};
         const auto count = title_number<int>(row.back());
-        if (!count || *count < 0 || (owned && owned->back().empty())) return {};
+        if (!count || *count < 0) return {};
         world_loot::ResidentItem item{row[0], row[1]};
         item.count = *count;
         item.moving = row[2] != "carry";
         item.held = row[2] == "held";
-        if (owned) item.local_actor = owned->back();
+        if (fields.size() > 13)
+        {
+            constexpr std::string_view prefix{"stock-reference="};
+            auto binding = fields[13];
+            if (binding.empty()) return {};
+            if (binding.starts_with(prefix))
+            {
+                const auto reference = title_number<unsigned>(binding.substr(prefix.size()));
+                if (!reference || !*reference || *reference > 65535) return {};
+                item.stock_reference = *reference;
+                if (shared) item.local_actor = fields[14];
+            }
+            else if (owned) item.local_actor = binding;
+            else return {};
+        }
+        if (shared && item.local_actor.empty()) return {};
         std::size_t index = 3;
         for (auto* group : {&item.position, &item.rotation, &item.scale})
             for (auto& component : *group)

@@ -8,6 +8,8 @@
 #include "resident_avatar_equipment.hpp"
 #include "interaction_input.hpp"
 #include "session_observation.hpp"
+#include "stock_host_guest_prop.hpp"
+#include "stock_prop_motion.hpp"
 #include "transport_items.hpp"
 #include "stock_enemy_drops.hpp"
 #include "weather_reflection.hpp"
@@ -50,6 +52,7 @@ namespace
     namespace input = silverfish::native_interaction_input;
     namespace items = silverfish::native_guest_drop_items;
     namespace guest = silverfish::native_guest_join;
+    namespace props = silverfish::native_stock_prop_motion;
     namespace projection = silverfish::native_guest_drop_projection;
     using Lua = RC::LuaMadeSimple::Lua;
     using Iteration = Hooks::TCallbackIterationData<void>;
@@ -84,6 +87,7 @@ namespace
         U::FWeakObjectPtr object, box, display_type, item_base;
         U::FWeakObjectPtr interaction, begin, converter, add_inventory;
         bool begin_veto{}, stock_original{}, enemy_original{}, restored_stock_drop{};
+        unsigned stock_reference{};
     };
 
     struct ResidentVisit
@@ -261,6 +265,12 @@ namespace
     void clear(Projection& entry, bool retire_original = false)
     {
         auto& [projection, lease] = entry;
+        if (projection.stock_reference)
+        {
+            restore_pickup_preview(entry);
+            entry = {};
+            return; // The host escrow retires the replicated body after the inventory claim.
+        }
         if (projection.stock_original && !retire_original)
         {
             restore_pickup_preview(entry);
@@ -323,7 +333,7 @@ namespace
     void conceal(Projection& entry)
     {
         auto& [projection, lease] = entry;
-        if (!lease.visible || projection.stock_original) return;
+        if (!lease.visible || projection.stock_original || projection.stock_reference) return;
         if (lease.simulating)
         {
             clear(entry);
@@ -378,7 +388,8 @@ namespace
             if (!entry.actor.object.Get() && !lost_original(entry)) continue;
             // A scoped stock original must survive an expired projection lease so
             // the next confirmed frame can retire it if another seat claimed it.
-            const bool retained_original = entry.lease.resident && entry.actor.stock_original;
+            const bool retained_original = entry.lease.resident &&
+                (entry.actor.stock_original || entry.actor.stock_reference);
             if (!same_scene(entry.lease) || (!retained_original && now >= entry.lease.expiry + hidden_retention))
                 clear(entry);
             else if (!scope_current(entry.lease)) conceal(entry);
@@ -498,6 +509,10 @@ namespace
 
     bool managed_item(const Projection& entry, U::UObject* actor)
     {
+        if (entry.actor.stock_reference)
+            return mutable_actor(actor) && live(entry.actor.box.Get()) && object(actor, STR("Box")) == entry.actor.box.Get() &&
+                props::carry_item_body(static_cast<U::UWorld*>(entry.lease.world.Get()), actor, entry.lease.host) ==
+                    entry.actor.box.Get();
         if (!entry.actor.stock_original) return inert(actor);
         auto* owner = entry.lease.pawn.Get();
         return mutable_actor(actor) && live(owner) && (entry.actor.enemy_original || object(actor, STR("Owner")) == owner) &&
@@ -508,12 +523,16 @@ namespace
 
     bool owner_holds_original(const Projection& entry, U::UObject* actor)
     {
-        if (!entry.lease.resident || !entry.actor.stock_original || entry.actor.enemy_original) return false;
+        if (!entry.lease.resident || (!entry.actor.stock_original && !entry.actor.stock_reference) ||
+            entry.actor.enemy_original) return false;
         auto* pawn = entry.lease.pawn.Get();
         auto* body = entry.actor.box.Get();
         auto* handle = object(pawn, STR("PhysicsHandle"));
-        return live(actor) && live(body) && live(handle) && handle->GetOuterPrivate() == pawn &&
-            object(pawn, STR("HeldObject")) == actor && object(handle, STR("GrabbedComponent")) == body;
+        if (live(actor) && live(body) && live(handle) && handle->GetOuterPrivate() == pawn &&
+            object(pawn, STR("HeldObject")) == actor && object(handle, STR("GrabbedComponent")) == body) return true;
+        return entry.actor.stock_reference && entry.lease.host &&
+            silverfish::native_stock_host_guest_prop::ordinary_guest_holds_item(
+                static_cast<U::UWorld*>(entry.lease.world.Get()), actor, entry.lease.resident->save.Get());
     }
 
     void intercept(Projection& entry, Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args, U::FFrame* frame)
@@ -546,7 +565,7 @@ namespace
         auto* item_base = U::Cast<U::UClass>(projection.item_base.Get());
         if (!owner || !item_base || !owner->IsChildOf(item_base) ||
             !actor->GetClassPrivate()->IsChildOf(owner) || function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
-        if (projection.stock_original && function != projection.interaction.Get()) return;
+        if ((projection.stock_original || projection.stock_reference) && function != projection.interaction.Get()) return;
         call.PreventOriginalFunctionCall();
         if (!call.OriginalFunctionCallPrevented()) return;
         if (function == projection.begin.Get()) projection.begin_veto = true;
@@ -565,15 +584,44 @@ namespace
         enqueue_pickup(lease);
     }
 
+    bool unbound_stock_drop(U::UObject* actor)
+    {
+        if (!mutable_actor(actor) || actor->HasAnyFlags(U::RF_WasLoaded) || projection_for(actor)) return false;
+        auto* world = actor->GetWorld();
+        if (byte(actor, STR("Role"), 3))
+            return props::registered_stock_drop_body(world, actor);
+        // A remote item can arrive before its reference or loot frame. Player-owned
+        // simulated runtime item bodies only become pickup sources once bound.
+        if (!guest::ordinary_active() || !byte(actor, STR("Role"), 1)) return false;
+        auto* owner = object(actor, STR("Owner"));
+        auto* pawn = find<U::UClass>(pawn_path);
+        if (!live(owner) || !pawn || owner->GetClassPrivate() != pawn) return false;
+        auto* driver = object(world, STR("NetDriver"));
+        return world && owner->GetWorld() == world && live(object(driver, STR("ServerConnection"))) &&
+            props::carry_item_body(world, actor, false);
+    }
+
     void intercept_projection_call(Iteration& call, U::UObject* receiver, U::UFunction* function, const void* args,
                                    U::FFrame* frame)
     {
-        if (!ready() || !active_projection_slots || !receiver || !function || call.OriginalFunctionCallPrevented()) return;
+        if (!ready() || !receiver || !function || call.OriginalFunctionCallPrevented()) return;
         static const U::FName convert{STR("ItemActorToStruct")};
         static const U::FName add{STR("AddItemToInventory")};
         const auto name = function->GetFName();
-        if (name != convert && name != add)
+        if (name == convert || name == add)
         {
+            const auto* path = name == convert ? convert_path : add_path;
+            const auto* parameter_name = name == convert ? STR("ItemActor") : STR("Item");
+            if (function == find<U::UFunction>(path) &&
+                unbound_stock_drop(read(parameter<U::FObjectProperty>(function, parameter_name, 0, 8), args)))
+            {
+                call.PreventOriginalFunctionCall();
+                return;
+            }
+        }
+        else
+        {
+            if (!active_projection_slots) return;
             // A projection may inherit or override any Blueprint function from the stock item family.
             if (function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net)) return;
             static const U::FName item_base{STR("Item_Master_BP_C")};
@@ -1483,6 +1531,65 @@ namespace
             static_cast<std::size_t>(&entry - projections.data()) + 1);
         return nullptr;
     }
+
+    const char* upsert_shared_stock_drop(Projection& entry, Lease next, U::AActor* actor,
+        U::UClass* type, unsigned reference, U::AActor* local_original)
+    {
+        auto* world = static_cast<U::UWorld*>(next.world.Get());
+        auto* box = props::carry_item_body(world, actor, next.host);
+        const auto* bound = projection_for(actor);
+        if (!box || actor->GetClassPrivate() != type || (bound && bound != &entry))
+            return "stock_drop_projection_stock_body_pending";
+        if (entry.actor.stock_reference &&
+            (entry.actor.stock_reference != reference || entry.actor.object.Get() != actor))
+            return "stock_drop_projection_stock_body_changed";
+
+        if (entry.actor.object.Get() != actor)
+        {
+            if (owner_holds_original(entry, entry.actor.object.Get()))
+                return "stock_drop_projection_stock_body_original_held";
+            if (local_original && local_original != actor)
+            {
+                auto* pawn = next.pawn.Get();
+                if (local_original->GetClassPrivate() != type ||
+                    object(pawn, STR("HeldObject")) == local_original ||
+                    object(object(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == object(local_original, STR("Box")))
+                    return "stock_drop_projection_stock_body_original_held";
+            }
+            Projection attached;
+            attached.lease = next;
+            if (!stock_schema(attached, type, find<U::UClass>(item_path)))
+                return "stock_drop_projection_original_schema_unavailable";
+            if (local_original && local_original != entry.actor.object.Get() && local_original != actor)
+            {
+                local_original->SetActorEnableCollision(false);
+                local_original->SetActorHiddenInGame(true);
+                local_original->K2_DestroyActor();
+            }
+            clear(entry, true);
+            if (mutable_actor(entry.actor.object.Get())) return "stock_drop_projection_retirement_pending";
+            entry = std::move(attached);
+            entry.actor.object = actor;
+            entry.actor.box = box;
+        }
+
+        auto& lease = entry.lease;
+        lease.expiry = next.expiry;
+        lease.source = next.source;
+        lease.stack_count = next.stack_count;
+        lease.visible = true;
+        if (lease.claimable != next.claimable)
+        {
+            lease.claimable = next.claimable;
+            lease.intent = 0;
+            restore_pickup_preview(entry);
+        }
+        entry.actor.stock_original = false;
+        entry.actor.stock_reference = reference;
+        active_projection_slots = std::max(active_projection_slots,
+            static_cast<std::size_t>(&entry - projections.data()) + 1);
+        return nullptr;
+    }
 }
 
 bool silverfish::native_actor_pose::set_location_rotation(U::AActor* actor, const Position& position, const Position& rotation)
@@ -1546,7 +1653,8 @@ namespace silverfish::native_guest_drop_projection
         {
             auto& lease = entry.lease;
             auto* actor = static_cast<U::AActor*>(entry.actor.object.Get());
-            if ((!entry.actor.stock_original && !entry.actor.restored_stock_drop) || !resident_scope_matches(lease, seat) ||
+            if ((!entry.actor.stock_original && !entry.actor.restored_stock_drop &&
+                 !(seat.host && entry.actor.stock_reference)) || !resident_scope_matches(lease, seat) ||
                 !scope_current(lease)) continue;
             if (lost_original(entry))
             {
@@ -1590,6 +1698,8 @@ namespace silverfish::native_guest_drop_projection
                 !std::ranges::all_of(item.scale, [](double scale) { return scale != 0 && std::abs(scale) <= 100; }) ||
                 item.local_actor.size() > 768 ||
                 std::ranges::find(items.first(index), item.id, &ResidentItem::id) != items.first(index).end() ||
+                (item.stock_reference && std::ranges::find(
+                    items.first(index), item.stock_reference, &ResidentItem::stock_reference) != items.first(index).end()) ||
                 (!item.local_actor.empty() && std::ranges::find(
                     items.first(index), item.local_actor, &ResidentItem::local_actor) != items.first(index).end()))
                 return {"stock_drop_projection_transform_unqualified"};
@@ -1656,7 +1766,18 @@ namespace silverfish::native_guest_drop_projection
             next.follows_motion = item.moving;
             next.claimable = !item.held || !item.local_actor.empty();
             const char* failure{};
-            if (item.local_actor.empty())
+            if (item.stock_reference)
+            {
+                next.claimable = !item.held;
+                auto* actor = seat.host ? props::resolve_stock_drop_body(seat.world, seat.scope, item.stock_reference)
+                    : props::resolve_guest_stock_drop_body(seat.world, baseline.connection.Get(), item.stock_reference);
+                auto* local_original = item.local_actor.empty() ? nullptr :
+                    native_transport::find_resident_dropped_actor(seat.world, seat.pawn, item.local_actor);
+                failure = upsert_shared_stock_drop(*slot, std::move(next), actor, type, item.stock_reference,
+                    static_cast<U::AActor*>(local_original));
+                if (failure && slot->lease.resident) slot->lease.expiry = baseline.expiry;
+            }
+            else if (item.local_actor.empty())
                 failure = slot->actor.stock_original ? "stock_drop_projection_original_missing"
                                                      : upsert(*slot, std::move(next));
             else if (seat.host && item.local_actor.starts_with(stock_enemy_drops::ordinary_drop_prefix))

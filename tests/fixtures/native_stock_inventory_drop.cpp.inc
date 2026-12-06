@@ -467,7 +467,8 @@ namespace
                 "stock-drop-positioned", &next);
         }
         if (action == "inspect-body")
-            return std::format("stock-drop-replica\t{}\t{}\t{}\t{}\t{}",
+            return std::format("stock-drop-replica\t{}\t{}\t{}\t{}\t{}\t{}",
+                RC::to_utf8_string(actor->GetFullName()),
                 RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()),
                 ammo->GetPropertyValueInContainer(actor), bool_field(actor, STR("Physics"), true),
                 !bool_field(actor, STR("bHidden"), false), actor->GetActorEnableCollision());
@@ -556,8 +557,8 @@ namespace
                 return stock_drop_grip(local, actor, first == "release-original");
             }
 #if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
-            if (role == Role::client &&
-                (first == "approach-body" || first == "inspect-body" || first == "grab-body" || first == "release-body"))
+            if (first == "inspect-body" ||
+                (role == Role::client && (first == "approach-body" || first == "grab-body" || first == "release-body")))
                 return stock_drop_replica_fixture(seat, world, local, request, first, rest);
             if (role == Role::host && first.ends_with("-body"))
                 return stock_drop_body_fixture(world, local, personal, first, rest);
@@ -600,7 +601,9 @@ namespace
             const auto owner = nearby ? std::string_view{"local"} : first;
             auto* target = rest == "campfire" ? U::Cast<U::AActor>(find<U::UObject>(stock_drop_campfire))
                 : stock_drop_actor(world, rest);
-            if ((!stock_actor(target, world, role == Role::host ? 3 : 2) && !stock_actor(target, world, 3)) ||
+            const bool shared = role == Role::client && stock_actor(target, world, 1) &&
+                silverfish::native_guest_drop_projection::owns_actor(target);
+            if ((!shared && !stock_actor(target, world, role == Role::host ? 3 : 2) && !stock_actor(target, world, 3)) ||
                 (owner != "local" && role != Role::host) ||
                 (nearby && (bool_field(target, STR("bHidden"), true) || !target->GetActorEnableCollision())))
                 return "stock_drop_waiting_position_target";

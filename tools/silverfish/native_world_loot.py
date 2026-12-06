@@ -623,9 +623,13 @@ class Projection:
         now = time.monotonic()
         preview_ids = set()
         owned = {}
+        bound = {}
         if resident is None:
             player_drops, preview_ids = self._merge_drop_previews(preview_visit, player_drops, carried, now)
         else:
+            bound = {player_drop_identity(key): row["stock_reference"]
+                     for key, row in (player_drops or {}).items()
+                     if type(row.get("stock_reference")) is int and 0 < row["stock_reference"] <= 65535}
             for drop_id, actor in (resident_drop_actors or {}).items():
                 row = (player_drops or {}).get(drop_id)
                 if row is None:
@@ -640,7 +644,7 @@ class Projection:
                             player_drops=player_drops, stock_enemy_drops=stock_enemy_drops,
                             mushroom_frame=mushroom_frame, enemy_motion=enemy_motion, carried=carried,
                             quest_package=quest_package if phase == "connected" else None,
-                            pinned=self.moving_ids(area, zone), owned=owned, resident=resident is not None,
+                            pinned=self.moving_ids(area, zone), owned=owned.keys() | bound.keys(), resident=resident is not None,
                             local_crates=local_crates) if active else {}
         for identity in self.retired:
             self.items.pop(identity, None)
@@ -669,6 +673,8 @@ class Projection:
             transform = item.transform
             pose = map(str, chain(transform["position"], transform["rotation"], transform["scale"]))
             fields = (identity, item.class_path, *mode, *pose, str(item.stack_count))
+            if identity in bound:
+                fields += (f"stock-reference={bound[identity]}",)
             if identity in owned:
                 fields += (owned[identity],)
             return "|".join(fields)

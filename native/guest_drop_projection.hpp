@@ -47,6 +47,7 @@ namespace silverfish::native_guest_drop_projection
         bool moving{};
         bool held{};
         std::string_view local_actor;
+        unsigned stock_reference{};
     };
 
     struct ResidentProjection

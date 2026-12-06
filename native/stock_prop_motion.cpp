@@ -1333,8 +1333,21 @@ namespace silverfish::native_stock_prop_motion
     unsigned publish_stock_drop_body(U::UWorld* world, U::AActor* actor, std::string_view scope)
     {
         if (!can_publish_adopted_loot(world, scope) || !carry_item_body(world, actor, true) ||
-            actor->HasAnyFlags(U::RF_WasLoaded) || !publish_rigid_motion(actor)) return 0;
-        return publish_reference(world, actor, stock_drop_reference_height);
+            actor->HasAnyFlags(U::RF_WasLoaded)) return 0;
+        const auto reference = publish_reference(world, actor, stock_drop_reference_height);
+        if (!reference || publish_rigid_motion(actor)) return reference;
+        const auto found = references.entries.find(reference);
+        retire_marker(found->second.marker.Get(), world);
+        references.entries.erase(found);
+        return 0;
+    }
+
+    bool registered_stock_drop_body(U::UWorld* world, U::UObject* actor)
+    {
+        return U::IsInGameThreadRaw() && live(actor) && references.world.Get() == world &&
+            std::ranges::any_of(references.entries, [actor](const auto& item) {
+                return item.second.height == stock_drop_reference_height && item.second.actor.Get() == actor;
+            });
     }
 
     bool publish_adopted_loot(U::UWorld* world, U::UObject* actor, std::string_view scope)
@@ -1346,7 +1359,7 @@ namespace silverfish::native_stock_prop_motion
     {
         if (!U::IsInGameThreadRaw() || !held || held->world.Get() != world || held->actor.Get() != actor ||
             held->save.Get() != save || native_save_scope::selected_id() != held->scope) return false;
-        auto* box = authored_item_body(world, actor, true);
+        auto* box = carry_item_body(world, actor, true);
         auto* pawn = held->pawn.Get();
         auto* handle = held->handle.Get();
         return box && box == held->root.Get() && live(pawn) && object_field(pawn, STR("Save")) == save &&

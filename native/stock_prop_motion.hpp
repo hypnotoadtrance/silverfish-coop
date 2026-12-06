@@ -61,6 +61,7 @@ namespace silverfish::native_stock_prop_motion
     // Stock inventory bodies use their own marker range. Weapon, projectile and
     // anomaly lookups continue to resolve regular runtime props only.
     unsigned publish_stock_drop_body(RC::Unreal::UWorld*, RC::Unreal::AActor*, std::string_view scope);
+    bool registered_stock_drop_body(RC::Unreal::UWorld*, RC::Unreal::UObject*);
     RC::Unreal::UObject* carry_item_body(RC::Unreal::UWorld*, RC::Unreal::UObject*, bool authority);
     unsigned guest_stock_drop_reference(RC::Unreal::UWorld*, RC::Unreal::UObject* connection, RC::Unreal::UObject* actor);
     RC::Unreal::AActor* resolve_stock_drop_body(RC::Unreal::UWorld*, std::string_view scope, unsigned reference);
