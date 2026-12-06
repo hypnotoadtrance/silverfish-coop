@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from tools.silverfish import native_kill_volume as volume, party
 from tools.silverfish.runtime import Bridge
 from tools.silverfish.service import Host
-from tools.silverfish.travel import CROSSROADS, NOTHING
+from tools.silverfish.travel import CROSSROADS, NOTHING, OBSERVATORY
 
 
 PAWN = volume.PAWN + "12"
@@ -47,6 +47,21 @@ class KillVolumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.snapshot()[volume.RECOVERED][PAWN]["sequence"], 2)
             path.write_text("\n".join("\t".join(row) for row in (*core, first, other)) + "\n", encoding="ascii")
             self.assertIsNone(bridge.snapshot())
+
+    def test_streamed_stock_volume_uses_the_playable_world_and_its_exact_pawn(self):
+        streamed = "MountedPit_C /ModContent/Rooms/Lower-Lab.Lab:PersistentLevel.MountedPit_C_4"
+        state = ["native-kill-volume", OBSERVATORY, streamed, "pending", "1", "0", "-"]
+        report = volume.parse_state(state, "hosting", OBSERVATORY)
+        self.assertTrue(volume.pending({volume.KEY: report}))
+        self.assertEqual(report["volume"], streamed)
+        pawn = f"Player_FP_C {OBSERVATORY}.Observitory_P:PersistentLevel.Player_FP_C_27"
+        recovery = ["native-kill-volume-recovered", pawn, "1", "player-start", "11", "23", "42", "0"]
+        self.assertEqual(volume.parse_recovered(recovery, "hosting", report)["pawn"], pawn)
+        with self.assertRaises(ValueError):
+            volume.parse_recovered([recovery[0], PAWN, *recovery[2:]], "hosting", report)
+        with self.assertRaises(ValueError):
+            volume.parse_state([*state[:2], streamed.replace(":PersistentLevel.", ":FakeLevel."), *state[3:]],
+                               "hosting", OBSERVATORY)
 
     def test_unresolved_crossing_preserves_previous_checkpoint(self):
         host = Host.__new__(Host)

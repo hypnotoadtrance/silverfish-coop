@@ -1,8 +1,11 @@
 #include "kill_volume.hpp"
 
+#include "guest_join.hpp"
+#include "host_resume.hpp"
 #include "native_death.hpp"
 #include "resident_party_view.hpp"
 #include "save_scope.hpp"
+#include "session_observation.hpp"
 #include "weather_reflection.hpp"
 
 #include <algorithm>
@@ -11,6 +14,8 @@
 #include <cstring>
 #include <format>
 #include <optional>
+#include <ranges>
+#include <vector>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +27,7 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FFrame.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
+#include <Unreal/GameplayStatics.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
@@ -56,6 +62,7 @@ namespace
         Unreal::FWeakObjectPtr pawn;
         Unreal::FWeakObjectPtr controller;
         Unreal::FWeakObjectPtr save;
+        Unreal::FWeakObjectPtr volume;
     };
 
     struct Visit
@@ -154,14 +161,37 @@ namespace
         return result->GetPropertyValueInContainer(&args);
     }
 
-    Unreal::UObject* listen_or_client_driver(Unreal::UWorld* world)
+    Unreal::UObject* network_driver(Unreal::UWorld* world)
     {
-        if (!live(world) || world->GetPathName() != world_path) return nullptr;
+        if (!live(world)) return nullptr;
         auto* driver = object(world, STR("NetDriver"));
         if (!live(driver) || object(driver, STR("World")) != world ||
             !field<Unreal::FObjectProperty>(driver, STR("ServerConnection"))) return nullptr;
         if (!authority_enabled && !live(object(driver, STR("ServerConnection")))) return nullptr;
         return driver;
+    }
+
+    Unreal::UObject* listen_or_client_driver(Unreal::UWorld* world)
+    {
+        return live(world) && world->GetPathName() == world_path ? network_driver(world) : nullptr;
+    }
+
+    Unreal::UObject* ordinary_driver(Unreal::UWorld* world)
+    {
+        if (silverfish::native_save_scope::selected_id().empty()) return nullptr;
+        auto* driver = network_driver(world);
+        if (!driver) return nullptr;
+        const bool guest = object(driver, STR("ServerConnection")) != nullptr;
+        return (guest ? silverfish::native_guest_join::ordinary_active() :
+            silverfish::native_host_resume::ordinary_active()) ? driver : nullptr;
+    }
+
+    Unreal::UObject* volume_level(Unreal::UObject* volume, Unreal::UWorld* world)
+    {
+        if (!live(volume)) return nullptr;
+        auto* level = static_cast<Unreal::AActor*>(volume)->GetLevel();
+        return live(level) && volume->GetOuterPrivate() == level &&
+            (object(world, STR("PersistentLevel")) == level || object(level, STR("OwningWorld")) == world) ? level : nullptr;
     }
 
     bool live_crossing(const Crossing& event, Unreal::UWorld* world)
@@ -201,6 +231,46 @@ namespace
         empty->pawn = pawn;
         empty->controller = controller;
         empty->save = object(pawn, STR("Save"));
+        empty->volume = volume;
+    }
+
+    bool intercept_ordinary_overlap(Iteration& iteration, Unreal::UObject* context,
+        Unreal::UFunction* function, const void* args)
+    {
+        const auto* player_type = find<Unreal::UClass>(pawn_class);
+        auto* pawn = read_object(argument(function, STR("OtherActor"), sizeof(void*)), args);
+        if (!live(pawn) || !player_type || !pawn->IsA(player_type)) return false;
+        auto* world = static_cast<Unreal::AActor*>(pawn)->GetWorld();
+        auto* driver = ordinary_driver(world);
+        auto* base = driver ? find<Unreal::UClass>(volume_class) : nullptr;
+        if (!base || !live(context) || !context->IsA(base) || function->GetOuterPrivate() != base ||
+            function != find<Unreal::UFunction>(overlap_path)) return false;
+        auto* level = volume_level(context, world);
+        if (!level) return false;
+        auto* box = object(context, STR("Box"));
+        auto* capsule = object(pawn, STR("CapsuleComponent"));
+        auto* other = read_object(argument(function, STR("OtherComp"), sizeof(void*) * 2), args);
+        if (function->GetNumParms() != 6 || function->GetReturnProperty() ||
+            !exact(box, box_class) || box->GetOuterPrivate() != context ||
+            !exact(capsule, capsule_class) || capsule->GetOuterPrivate() != pawn ||
+            box != read_object(argument(function, STR("OverlappedComponent"), 0), args) ||
+            !live(other) || (other != capsule && silverfish::weather_reflection::owner(other) != pawn)) return false;
+        iteration.PreventOriginalFunctionCall();
+        if (!iteration.OriginalFunctionCallPrevented()) return false;
+        reset_visit(world, driver);
+        ++visit.overlaps;
+
+        // Overlap work from a departing sublevel can arrive after visibility
+        // or collision is gone. It must not reopen the campaign or down anyone.
+        if (other != capsule || !authority_enabled || object(driver, STR("ServerConnection")) || !authority(context) ||
+            !authority(pawn) || (level != object(world, STR("PersistentLevel")) &&
+                silverfish::weather_reflection::flag(level, STR("bIsVisible")) != true) ||
+            !is_overlap(box, pawn)) return true;
+        auto* controller = object(pawn, STR("Controller"));
+        if (exact(controller, controller_class) && authority(controller) &&
+            controller->GetWorld() == world && object(controller, STR("Pawn")) == pawn)
+            enqueue(world, context, pawn, controller);
+        return true;
     }
 
     void intercept(Iteration& iteration, Unreal::UObject* context, Unreal::UFunction* function, const void* args)
@@ -211,6 +281,7 @@ namespace
         static const Unreal::FName reload{STR("Load_GameState")};
         const auto name = function->GetFName();
         if (name != overlap && name != reload) return;
+        if (name == overlap && intercept_ordinary_overlap(iteration, context, function, args)) return;
         auto* world = context->GetWorld();
         auto* driver = listen_or_client_driver(world);
         if (!driver) return;
@@ -351,11 +422,11 @@ namespace silverfish::native_kill_volume
         hooks[0] = Hook::RegisterProcessEventPreCallback(
             [](Iteration& iteration, Unreal::UObject* object, Unreal::UFunction* function, void* args) {
                 intercept(iteration, object, function, args);
-            }, {false, false, owner, STR("Guard CrossRoads stock KillVolume callbacks")});
+            }, {false, false, owner, STR("Guard stock KillVolume callbacks")});
         hooks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& iteration, Unreal::UObject* object, Unreal::FFrame& frame, void*) {
                 intercept(iteration, object, frame.Node(), frame.Locals());
-            }, {false, false, owner, STR("Guard CrossRoads stock KillVolume Blueprint calls")});
+            }, {false, false, owner, STR("Guard stock KillVolume Blueprint calls")});
         if (!installed()) uninstall_hooks();
     }
 

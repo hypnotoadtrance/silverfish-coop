@@ -1,9 +1,12 @@
-"""Validate recovery from the authored CrossRoads KillVolume."""
+"""Validate stock kill-volume recovery within the active co-op map."""
 
 import math
+import re
 import time
 
 from . import party
+from .content_paths import actor_package, named_actor
+from .native_map_preflight import valid_campaign_package
 from .travel import CROSSROADS
 
 
@@ -24,25 +27,32 @@ def _pawn_name(value):
 
 
 def parse_state(fields, phase, area):
-    if len(fields) != 7 or (area, *fields[1:3]) != (CROSSROADS, CROSSROADS, VOLUME) or phase not in ("hosting", "connected"):
-        raise ValueError("Invalid CrossRoads KillVolume state scope")
+    if (len(fields) != 7 or fields[1] != area or not valid_campaign_package(area)
+            or phase not in ("hosting", "connected")):
+        raise ValueError("Invalid stock KillVolume state scope")
+    volume = fields[2]
+    kind, _, path = volume.partition(" ")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}_C", kind) or not actor_package(path):
+        raise ValueError("Invalid stock KillVolume actor")
     state, overlaps, reloads, fault = fields[3:7]
     if (state not in ("arming", "armed", "pending", "fault") or phase != "hosting" and state in ("pending", "fault")
             or (fault not in FAULTS if state == "fault" else fault != "-") or not all(
                 field.isascii() and field.isdigit() and len(field) < 13 for field in (overlaps, reloads))):
-        raise ValueError("Invalid CrossRoads KillVolume state")
-    return {"map": area, "volume": VOLUME, "state": state, "overlaps_vetoed": int(overlaps),
+        raise ValueError("Invalid stock KillVolume state")
+    return {"map": area, "volume": volume, "state": state, "overlaps_vetoed": int(overlaps),
             "reloads_vetoed": int(reloads), "fault": None if fault == "-" else fault}
 
 
 def parse_recovered(fields, phase, report):
-    if (len(fields) not in (7, 8) or phase != "hosting" or not report or report["state"] == "arming" or not _pawn_name(fields[1])
+    if (len(fields) not in (7, 8) or phase != "hosting" or not report or report["state"] == "arming"
+            or not named_actor(report["map"], fields[1], "Player_FP_C")
             or not fields[2].isascii() or not fields[2].isdigit() or not 0 < len(fields[2]) < 13
             or fields[3] not in ("teammate", "last-ground", "player-start") or (len(fields) == 8 and fields[7] not in ("0", "0.0", "-"))):
-        raise ValueError("Invalid CrossRoads KillVolume recovery scope")
+        raise ValueError("Invalid stock KillVolume recovery scope")
     location = [float(component) for component in fields[4:7]]
-    if int(fields[2]) <= 0 or not all(math.isfinite(value) and abs(value) < 1e8 for value in location) or location[2] <= -22074:
-        raise ValueError("Invalid CrossRoads KillVolume recovery position")
+    if (int(fields[2]) <= 0 or not all(math.isfinite(value) and abs(value) < 1e8 for value in location)
+            or (report["volume"] == VOLUME and location[2] <= -22074)):
+        raise ValueError("Invalid stock KillVolume recovery position")
     return {"pawn": fields[1], "sequence": int(fields[2]), "placement": fields[3], "location": location,
             "native_health_at_down": 0 if len(fields) == 8 and fields[7] != "-" else None}
 
