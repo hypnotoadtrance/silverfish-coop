@@ -8137,6 +8137,7 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
 {
     constexpr std::string_view wrong_owner = "guest_inventory_bootstrap_stats_owner";
     constexpr std::string_view bad_schema = "guest_inventory_bootstrap_stats_schema";
+    constexpr std::string_view not_ready = "guest_inventory_bootstrap_stats_not_ready";
     Context context;
     if (!bind_hydrated_inventory_owner(context, pawn, save)) return wrong_owner;
     Inventory inventory;
@@ -8152,8 +8153,10 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
     const bool helmet = inventory.row_class(inventory.helmet->ContainerPtrToValuePtr<void>(save)) != nullptr;
     const bool armor = inventory.row_class(inventory.armor->ContainerPtrToValuePtr<void>(save)) != nullptr;
     const bool update_disguise = armor || disguise->GetPropertyValueInContainer(pawn) != 0;
-    if (armor && object(pawn, STR("As Game Instance FP")) != context.instance)
-        return "guest_inventory_bootstrap_stats_not_ready";
+    // Stock dynamic stats use this pawn reference for movement and passives,
+    // even when neither armor slot contains an item.
+    const auto instance_ready = [&] { return object(pawn, STR("As Game Instance FP")) == context.instance; };
+    if (!instance_ready()) return not_ready;
 
     struct Refresh
     {
@@ -8202,7 +8205,10 @@ std::string_view silverfish::native_guest_item::refresh_inventory_bootstrap_stat
         if (!action.function) continue;
         action.owner->ProcessEvent(action.function, nullptr);
         if (!still_current()) return wrong_owner;
+        if (!instance_ready()) return not_ready;
     }
+    // Calc_CarryWeight selects the local stock player before compiling passives.
+    if (object(context.instance, STR("As Player FP")) != pawn) return not_ready;
     const auto weight = carry->GetPropertyValueInContainer(pawn);
     return std::isfinite(weight) && weight >= 0.0 ? "" : "guest_inventory_bootstrap_stats_readback";
 }

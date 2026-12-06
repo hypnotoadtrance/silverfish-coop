@@ -125,7 +125,7 @@ namespace
         return permitted;
     }
 
-    std::string stock_jump_traits_fixture(const Seat& seat)
+    std::string stock_jump_traits_fixture(const Seat& seat, std::string_view mode)
     {
         auto* pawn = U::Cast<U::AActor>(seat.pawn.Get());
         if (!live(pawn) || pawn->GetWorld() != seat.world.Get() ||
@@ -143,7 +143,38 @@ namespace
             calculate->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) || effect.IsNone() ||
             !silverfish::native_enemy_loot::count_save_passive(save, effect, stacks))
             return "stock_jump_traits_schema_unavailable";
-        pawn->ProcessEvent(calculate, nullptr);
+        if (mode == "bootstrap")
+        {
+            auto* instance = seat.instance.Get();
+            auto* binding = field<U::FObjectProperty>(pawn, STR("As Game Instance FP"));
+            auto* food = field<U::FDoubleProperty>(save, STR("PlayerFood"));
+            if (!seat.connection.Get() || !live(instance) || !binding || !food ||
+                object_field(instance, STR("SaveSlot_Ref")) != save ||
+                object_field(pawn, STR("As Game Instance FP")) != instance)
+                return "stock_jump_traits_bootstrap_unavailable";
+
+            using silverfish::native_guest_item::refresh_inventory_bootstrap_stats;
+            auto* property = binding->ContainerPtrToValuePtr<void>(pawn);
+            binding->SetObjectPropertyValue(property, nullptr);
+            const auto pending = refresh_inventory_bootstrap_stats(pawn, save);
+            binding->SetObjectPropertyValue(property, instance);
+            const auto restored = refresh_inventory_bootstrap_stats(pawn, save);
+            if (pending != "guest_inventory_bootstrap_stats_not_ready") return "stock_jump_traits_accepted_early";
+            if (!restored.empty()) return std::string{restored};
+
+            const auto original_food = food->GetPropertyValueInContainer(save);
+            food->SetPropertyValueInContainer(save, 100.);
+            pawn->ProcessEvent(calculate, nullptr);
+            const auto fed = velocity->GetPropertyValueInContainer(movement);
+            food->SetPropertyValueInContainer(save, 0.);
+            pawn->ProcessEvent(calculate, nullptr);
+            const auto hungry = velocity->GetPropertyValueInContainer(movement);
+            food->SetPropertyValueInContainer(save, original_food);
+            pawn->ProcessEvent(calculate, nullptr);
+            return std::format("stock-jump-bootstrap\t{}\t{:.3f}\t{:.3f}", stacks, fed, hungry);
+        }
+        if (!mode.empty() && mode != "read") return "stock_jump_traits_unknown_probe";
+        if (mode.empty()) pawn->ProcessEvent(calculate, nullptr);
         const auto jump = velocity->GetPropertyValueInContainer(movement);
         return std::isfinite(jump) && jump > 0 ? std::format("stock-jump-traits\t{}\t{:.3f}", stacks, jump) :
             "stock_jump_traits_velocity_unavailable";
@@ -3105,7 +3136,7 @@ namespace
                 native_scene->seat.current(*lease))
             {
                 if (request->action == stock_jump_traits_action)
-                    result = stock_jump_traits_fixture(native_scene->seat);
+                    result = stock_jump_traits_fixture(native_scene->seat, request->pawn);
                 else
 #ifdef SILVERFISH_PRIVATE_STOCK_DOCK_COMBAT
                 if (request->action >= 193 && request->action <= 196 && stock_dock_combat_fixture_enabled())
