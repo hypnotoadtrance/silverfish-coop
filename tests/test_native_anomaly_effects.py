@@ -91,6 +91,51 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempted[8:], [1, 2, 3, 4])
         self.assertEqual(list(playback.played), [8])
 
+    async def test_received_explosion_cue_can_retry_after_its_snapshot_retires(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        session, epoch, save, pawn = "a" * 32, "b" * 32, "c" * 32, "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        accepted = {STOCK_EXPLOSION_VIEW: {"map": area, "epoch": epoch}}
+        client.bridge.command = AsyncMock(side_effect=[{}, accepted])
+        frame = {"map": area, "epoch": epoch, "cues": [[7, "fueldrum", [100, -200, 31.5], 1, 1]]}
+        playback = ResidentStockExplosionPlayback()
+
+        for now, snapshot in ((31, frame), (31.1, None), (31.25, None)):
+            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
+                await playback.project(client, snapshot, visit)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=31.4):
+            await playback.project(client, frame, visit)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        self.assertEqual(client.bridge.command.await_args_list[0], client.bridge.command.await_args_list[1])
+        self.assertEqual(list(playback.played), [7])
+
+    async def test_expired_explosion_cues_do_not_restart_until_a_new_visit(self):
+        area = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"
+        session, epoch, save, pawn = "a" * 32, "b" * 32, "c" * 32, "Player_FP_C_2"
+        visit = session, epoch, area, pawn
+        client = Mock(last_game={"save_scope": save}, gameplay_seen=30, stock_interaction_scope=lambda: visit)
+        client.bridge.command = AsyncMock(return_value={})
+        cue = [7, "fueldrum", [100, -200, 31.5], 1, 1]
+        frame = {"map": area, "epoch": epoch, "cues": [cue]}
+        playback = ResidentStockExplosionPlayback()
+        for now in (31, 32.25, 32.4):
+            with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=now):
+                await playback.project(client, frame, visit)
+        self.assertEqual(client.bridge.command.await_count, 1)
+        self.assertFalse(playback.played)
+
+        next_visit = session, "d" * 32, area, pawn
+        client.stock_interaction_scope = lambda: next_visit
+        client.gameplay_seen = 33
+        with patch("tools.silverfish.native_anomaly_effects.time.monotonic", return_value=33.1):
+            await playback.project(client, None, next_visit)
+            self.assertEqual(client.bridge.command.await_count, 1)
+            await playback.project(client, {**frame, "epoch": next_visit[1]}, next_visit)
+        self.assertEqual(client.bridge.command.await_count, 2)
+        self.assertEqual(client.bridge.command.await_args.args[3], next_visit[1])
+
     async def test_resident_stock_explosions_accept_one_receipt_per_source_for_the_current_visit(self):
         area, pawn = "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", "Player_FP_C_2"
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32

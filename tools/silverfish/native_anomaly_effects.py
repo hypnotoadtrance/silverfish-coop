@@ -310,71 +310,102 @@ def valid_grenade_media(media):
     )
 
 
+def _stock_explosion_payload(row):
+    if type(row) is not list or len(row) not in (5, 6):
+        return None
+    serial, kind, position, scale, volume = row[:5]
+    shape = row[5] if len(row) == 6 else None
+    if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
+            or type(serial) is not int or not 0 < serial < 2**31
+            or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
+            or type(volume) not in (int, float) or not 0 <= volume <= 10):
+        return None
+    if (kind in ("charge", *NATIVE_PROP_BREAKS) and (scale, volume) != (1, 1)
+            or kind == "wandering" and (scale, volume) != (1, .6)
+            or kind in OBSERVER_CUES and scale != 2):
+        return None
+    if kind == GLASS_THREAD:
+        if (not valid_glass_shape(shape) or (scale, volume) != (1, 1)
+                or math.dist(position, shape[4:]) > shape[3] + 2):
+            return None
+    elif kind == AUTHORED_GRENADE:
+        if not valid_grenade_media(shape):
+            return None
+    elif len(row) != 5:
+        return None
+    location = "|".join(f"{axis:.3f}" for axis in position)
+    payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
+    if kind == AUTHORED_GRENADE:
+        payload += "|" + "|".join(shape)
+    elif shape:
+        payload += "|" + "|".join(f"{value:.3f}" for value in shape)
+    return serial, payload
+
+
 class ResidentStockExplosionPlayback:
     def __init__(self):
         self.lease = None
         self.played = deque(maxlen=4 * MAX_CUES)
+        self.expired = deque(maxlen=4 * MAX_CUES)
+        self.pending = {}
         self.retry_at = {}
 
+    def _expire(self, serial):
+        self.pending.pop(serial)
+        self.retry_at.pop(serial, None)
+        self.expired.append(serial)
+
     async def project(self, client, frame, visit):
-        if not _current_roster(client, frame, visit):
+        save = client.last_game.get("save_scope")
+        if visit is None or client.stock_interaction_scope() != visit or not valid_id(save):
             return
         session, epoch, area, pawn = visit
-        save = client.last_game.get("save_scope")
-        cues = frame.get("cues")
-        if not valid_id(save) or not isinstance(cues, list) or len(cues) > MAX_CUES:
-            return
         if self.lease != (visit, save):
             self.lease = visit, save
             self.played.clear()
+            self.expired.clear()
+            self.pending.clear()
             self.retry_at.clear()
-        cues = [row for row in cues if type(row) is list and len(row) in (5, 6) and type(row[0]) is int]
-        if self.retry_at:
-            current = {row[0] for row in cues}
-            self.retry_at = {serial: until for serial, until in self.retry_at.items() if serial in current}
-            # Try newly received effects first. Retry the oldest eligible effects next.
-            cues.sort(key=lambda row: self.retry_at.get(row[0], 0.))
         now = time.monotonic()
-        for row in cues:
-            serial, kind, position, scale, volume = row[:5]
-            shape = row[5] if len(row) == 6 else None
-            if (type(kind) is not str or kind not in STOCK_EXPLOSION_CUES
-                    or not 0 < serial < 2**31 or serial in self.played or self.retry_at.get(serial, 0.) > now
-                    or not valid_position(position) or type(scale) not in (int, float) or not 0 < scale <= 10
-                    or type(volume) not in (int, float) or not 0 <= volume <= 10):
-                continue
-            if (kind in ("charge", *NATIVE_PROP_BREAKS) and (scale, volume) != (1, 1)
-                    or kind == "wandering" and (scale, volume) != (1, .6)
-                    or kind in OBSERVER_CUES and scale != 2):
-                continue
-            if kind == GLASS_THREAD:
-                if (not valid_glass_shape(shape) or (scale, volume) != (1, 1)
-                        or math.dist(position, shape[4:]) > shape[3] + 2):
-                    continue
-            elif kind == AUTHORED_GRENADE:
-                if not valid_grenade_media(shape):
-                    continue
-            elif len(row) != 5:
-                continue
-            location = "|".join(f"{axis:.3f}" for axis in position)
-            payload = f"{serial}|{kind}|{location}|{scale:.5f}|{volume:.5f}"
-            if kind == AUTHORED_GRENADE:
-                payload += "|" + "|".join(shape)
-            elif shape:
-                payload += "|" + "|".join(f"{value:.3f}" for value in shape)
-            try:
-                result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
-                    timeout=.35, update_status=False, skip_if_busy=True)
-            except (OSError, RuntimeError, ValueError):
-                result = {}
-            if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
-                return
-            if result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}:
-                self.retry_at.pop(serial, None)
-                self.played.append(serial)
-            else:
-                self.retry_at[serial] = time.monotonic() + .25
+        for serial, (_, expires) in tuple(self.pending.items()):
+            if expires <= now:
+                self._expire(serial)
+        if now - client.gameplay_seen >= 3:
             return
+        if isinstance(frame, dict) and (frame.get("map"), frame.get("epoch")) == (area, epoch):
+            cues = frame.get("cues")
+            if isinstance(cues, list) and len(cues) <= MAX_CUES:
+                for row in cues:
+                    if (type(row) is not list or not row or type(row[0]) is not int
+                            or row[0] in self.pending or row[0] in self.played or row[0] in self.expired):
+                        continue
+                    if parsed := _stock_explosion_payload(row):
+                        serial, payload = parsed
+                        if len(self.pending) >= MAX_CUES:
+                            self._expire(next(iter(self.pending)))
+                        # Retain an observed cue for one stock publication window even
+                        # when a newer host snapshot has already retired its row.
+                        self.pending[serial] = payload, now + 1.25
+
+        eligible = (serial for serial in self.pending if self.retry_at.get(serial, 0.) <= now)
+        # Prefer a new cue to eligible retries, then serve the oldest retry.
+        serial = min(eligible, key=lambda serial: self.retry_at.get(serial, 0.), default=None)
+        if serial is None:
+            return
+        payload, _ = self.pending[serial]
+        try:
+            result = await client.bridge.command(RESIDENT_STOCK_EXPLOSION, area, session, epoch, save, pawn, payload,
+                timeout=.35, update_status=False, skip_if_busy=True)
+        except (OSError, RuntimeError, ValueError):
+            result = {}
+        if client.stock_interaction_scope() != visit or client.last_game.get("save_scope") != save:
+            return
+        if result.get(STOCK_EXPLOSION_VIEW) == {"map": area, "epoch": epoch}:
+            self.pending.pop(serial)
+            self.retry_at.pop(serial, None)
+            self.played.append(serial)
+        else:
+            self.retry_at[serial] = time.monotonic() + .25
 
 
 def valid_angler_colors(row):

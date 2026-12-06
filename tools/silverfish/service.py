@@ -9170,7 +9170,8 @@ class Client:
                 await self.drum_fire_playback.project(self, ground_fire, visit)
             if mobile := self.gameplay.get(native_anomaly_effects.MOBILE_CANISTERS):
                 await self.mobile_canister_playback.project_resident(self, mobile, visit)
-            if anomaly_cues := self.gameplay.get(native_anomaly_effects.KEY):
+            anomaly_cues = self.gameplay.get(native_anomaly_effects.KEY)
+            if anomaly_cues or self.stock_explosion_playback.pending:
                 await self.stock_explosion_playback.project(self, anomaly_cues, visit)
             if electrodes := self.gameplay.get(native_anomaly_effects.ELECTRODE_ROSTER):
                 await self.electrode_playback.project(self, electrodes, visit)
