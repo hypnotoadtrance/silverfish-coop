@@ -627,10 +627,12 @@ namespace
         static const appearance::Appearance stock_look;
         const auto& look = target ? target->look : entry.applied ? *entry.applied : stock_look;
         const auto revision = target ? target->revision : entry.revision;
-        const bool visible_stock = reflect::live(read(live.skin, movement)) &&
-            live.visible->GetPropertyValueInContainer(movement) && !live.hidden->GetPropertyValueInContainer(movement) &&
-            !live.owner_only->GetPropertyValueInContainer(movement) &&
-            reflect::flag(movement, STR("bOwnerNoSee")) == false && reflect::flag(pawn, STR("bHidden")) == false;
+        // The observer does not own this pawn. An owner-hidden mesh can still
+        // render remotely, and can receive its asset after the custom body.
+        const bool shows_stock = live.visible->GetPropertyValueInContainer(movement) &&
+            !live.hidden->GetPropertyValueInContainer(movement) && !live.owner_only->GetPropertyValueInContainer(movement) &&
+            reflect::flag(pawn, STR("bHidden")) == false;
+        const bool visible_stock = shows_stock && reflect::live(read(live.skin, movement));
         // A listen host's native replica may already have a visible default mesh.
         // Keep it as a fallback until the admitted player's appearance is available.
         if (visible_stock && !target && !entry.revision)
@@ -649,7 +651,7 @@ namespace
             if (!inspect || attachments_current(entry, movement))
             {
                 if (target) entry.revision = revision;
-                if (entry.revision && visible_stock && visibility(movement, false))
+                if (entry.revision && shows_stock && visibility(movement, false))
                     entry.hides_stock_mesh = true;
                 if (entry.head_retry != Clock::time_point{} && frame.now >= entry.head_retry)
                 {
@@ -681,7 +683,7 @@ namespace
         }
         entry.applied = look;
         entry.revision = revision;
-        if (revision && visible_stock && visibility(movement, false))
+        if (revision && shows_stock && visibility(movement, false))
             entry.hides_stock_mesh = true;
         entry.next_attempt = {};
     }

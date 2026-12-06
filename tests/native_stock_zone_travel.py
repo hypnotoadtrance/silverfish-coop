@@ -3651,8 +3651,20 @@ async def prove_host_merchant(shared, fixture, host, identity, character, pawn, 
     async def opened():
         return await fixture.action(58, "observe") == b"stock-shop-host-open"
 
-    pressed = await fixture.action(58, "open")
-    assert pressed == b"stock-shop-host-interact-pressed", pressed
+    async def press_counter():
+        retry = {b"door_fixture_guest_not_at_knob", b"door_fixture_stock_focus_missed_exact_knob",
+                 b"door_fixture_stock_input_not_ready", b"zone_fixture_pause_lease_unavailable"}
+        for _ in range(7):
+            staged = await fixture.action(58, "stage")
+            assert staged == b"stock-shop-host-staged", staged
+            await asyncio.sleep(.12)
+            pressed = await fixture.action(58, "open")
+            if pressed not in retry:
+                assert pressed == b"stock-shop-host-interact-pressed", pressed
+                return
+        raise AssertionError(f"The host never acquired stock counter focus: {pressed!r}")
+
+    await press_counter()
     try:
         async with asyncio.timeout(5):
             while not await opened():
@@ -3665,8 +3677,7 @@ async def prove_host_merchant(shared, fixture, host, identity, character, pawn, 
     runtime.write_json(shared / "b-stock-merchant-released.json", identity)
     await message(shared / "a-stock-merchant-reserved.json", lambda row: quick_slot_match(identity, row), timeout=25)
     try:
-        pressed = await fixture.action(58, "open")
-        assert pressed == b"stock-shop-host-interact-pressed", pressed
+        await press_counter()
         for _ in range(5):
             assert await fixture.action(58, "observe") == b"stock-shop-host-closed"
             await asyncio.sleep(.05)

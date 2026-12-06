@@ -554,18 +554,17 @@ namespace
                 return ObjectArray(seat.controller.Get(), STR("MenuStack")).size() == 0 ?
                     "stock-shop-host-closed" : "stock_shop_fixture_unrelated_host_menu";
             }
-            if (request.pawn != "open" || ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
+            if (ObjectArray(seat.controller.Get(), STR("MenuStack")).size() != 0)
                 return "stock_shop_fixture_host_menu_busy";
-            std::size_t approach = 2;
-            for (int attempt = 0; attempt < 4; ++attempt)
+            if (request.pawn == "stage")
             {
-                if (!stock_merchant_approach(seat, pawn, counter, *point, true, approach))
-                    return "stock_shop_fixture_host_floor_unavailable";
-                const auto pressed = silverfish::stock_door_fixture::press_host(pawn, box, *point, stock_merchant_flag);
-                if (pressed == "stock_interact_pressed") return "stock-shop-host-interact-pressed";
-                if (pressed != "door_fixture_stock_focus_missed_exact_knob") return std::string(pressed);
+                static std::size_t approach = 2;
+                return stock_merchant_approach(seat, pawn, counter, *point, true, approach)
+                    ? "stock-shop-host-staged" : "stock_shop_fixture_host_floor_unavailable";
             }
-            return "stock_shop_fixture_host_focus_unavailable";
+            if (request.pawn != "open") return "stock_shop_fixture_host_action_unavailable";
+            const auto pressed = silverfish::stock_door_fixture::press_host(pawn, box, *point, stock_merchant_flag);
+            return pressed == "stock_interact_pressed" ? "stock-shop-host-interact-pressed" : std::string(pressed);
         }
         if (request.action == 58 && role == Role::client)
         {
