@@ -1,6 +1,9 @@
 """Prove ordinary Lua-free Host, Guest, and Host roles on one process."""
 
 import asyncio
+from contextlib import contextmanager
+import ctypes
+from ctypes import wintypes
 import math
 import os
 from pathlib import Path
@@ -896,6 +899,26 @@ async def prove_unlisted_host_resume(shared, title, mailbox, saved_directory, se
     })
 
 
+@contextmanager
+def locked_generation(path):
+    """Hold a real sharing lock on an isolated generation while the title tries to read it."""
+    assert path.is_file()
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                       wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = (wintypes.HANDLE,), wintypes.BOOL
+    handle = create(str(path), 0x80000000, 0, None, 3, 0x80, None)  # Read, exclusive share, existing file.
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        assert close(handle)
+
+
 async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign, shared, neutral):
     from tools.silverfish.embedded_engine import _current_startup
     from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
@@ -927,6 +950,17 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
     try:
         page_revision, _, page = await controls.page("multiplayer-recovery", keys=("resume-host",))
         assert page["focus"] == "resume-host", page
+        scope = native_host_save.SaveScope(title.profile, fault["scope"])
+        saved_generation = native_host_save.slot_path(scope, fault["restored"]["slot"])
+        with locked_generation(saved_generation):
+            await controls.input("click", "resume-host")
+            await wait_for(lambda: (supervisor._last_failure or {}).get("code") == "checkpoint_read_busy",
+                           "the blocked checkpoint read")
+            assert plan.read_status() == stopped and not await asyncio.to_thread(owns_udp_port, title.pid, fault["port"])
+            page_revision, _, retry = await controls.page(
+                "multiplayer-recovery", keys=("resume-host",), after=page_revision)
+            assert retry["focus"] == "resume-host", retry
+        assert {path: list(value) for path, value in fingerprint(title.profile, campaign).items()} == fault["fingerprint"]
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unavailable:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 unavailable.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -952,7 +986,7 @@ async def resume_after_unsafe_checkpoint(title, host, selection, saved, campaign
     runtime.write_json(shared / "a-host-unsafe-recovery-proof.json", {
         **evidence, "verified": True, "pid": title.pid, "scope": fault["scope"], "revision": revision,
         "port": fault["port"], "interrupted": fault["session"], "resumed": resumed["session"], "title_sequence": returned,
-        "failed_resume_retried": True,
+        "failed_resume_retried": True, "locked_generation_retry": True,
     })
     return resumed, after
 

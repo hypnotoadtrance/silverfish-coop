@@ -9,6 +9,7 @@ import uuid
 
 from test_title_handoff import ready
 from tools.silverfish import native_title_entry, runtime, service, title_host_campaigns, title_session
+from tools.silverfish.campaign import CampaignReadBusyError
 from tools.silverfish.control import Control
 from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.native_title_forms import Action, NativeTitleForms
@@ -756,6 +757,29 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(await asyncio.wait_for(task, 1))
                     self.assertEqual(recover.call_count, 2)
                     self.assertIsNone(session._recover_host)
+
+    async def test_checkpoint_read_lock_keeps_the_recovery_choice_without_starting_the_game(self):
+        saved = self.directory / "Saved"
+        saved.mkdir()
+        child = Child("host")
+        plan = child.plan()
+        forms = NativeTitleForms(Mock(lease=7), Mock(), saved)
+        forms.snapshot = self.bridge.snapshot
+        session = TitleSession(self.bridge, {"host": plan}, resident=True, native_forms=forms,
+                               title_saved_directory=saved, on_title_ready=Mock(), poll_interval=.005)
+        resolve = session._recover_host = Mock(side_effect=[CampaignReadBusyError("locked stock generation"),
+                                                           ValueError("The interrupted campaign checkpoint has changed")])
+        claim = Claim("host", "a" * 32, "b" * 32, plan, recover_host=True)
+        self.assertFalse(await session._launch(claim, (1, "title")))
+        self.assertEqual(self.status()["last_failure"]["code"], "checkpoint_read_busy")
+        self.assertEqual(session._notice, "retry-recover-host")
+        self.assertIs(session._recover_host, resolve)
+        self.assertEqual(child.calls, 0)
+
+        self.assertFalse(await session._launch(claim, (1, "title")))
+        self.assertEqual(self.status()["last_failure"]["code"], "title_settings_invalid")
+        self.assertIsNone(session._recover_host)
+        self.assertEqual(child.calls, 0)
 
     async def test_early_host_recovery_failure_requires_a_fresh_unowned_title_to_retry(self):
         saved = self.directory.resolve() / "Saved"

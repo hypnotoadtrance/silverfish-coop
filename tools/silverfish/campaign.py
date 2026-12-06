@@ -28,7 +28,7 @@ DEFAULT_RECONNECT_GRACE = 90.0
 _CREDENTIAL_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 _DIGEST_RE = re.compile(r"[a-f0-9]{64}")
 _WINDOWS_REPLACE_RETRY_DELAYS = (0.025, 0.05, 0.1, 0.2)
-_WINDOWS_REPLACE_RETRY_ERRORS = frozenset({5, 32, 33})  # Access denied, sharing violation, lock violation.
+_WINDOWS_FILE_ACCESS_ERRORS = frozenset({5, 32, 33})  # Access denied, sharing violation, lock violation.
 
 
 DELETED = "coop_deleted"
@@ -40,6 +40,18 @@ class CampaignError(RuntimeError):
 
 class StoreBusyError(CampaignError):
     """Another host process already owns this campaign directory."""
+
+
+class CampaignReadBusyError(CampaignError):
+    """Windows denied a read of a campaign file."""
+
+
+def raise_if_checkpoint_busy(error: OSError) -> None:
+    code = getattr(error, "winerror", None)
+    # Python file opens can expose an exclusive Windows handle as EACCES
+    # without the original sharing or lock violation code.
+    if code in _WINDOWS_FILE_ACCESS_ERRORS or (os.name == "nt" and code is None and error.errno == errno.EACCES):
+        raise CampaignReadBusyError("A co-op checkpoint file is currently unreadable") from error
 
 
 class CampaignFormatError(CampaignError):
@@ -295,6 +307,9 @@ class CampaignStore:
                 if len(body) > max_read_bytes:
                     raise CampaignFormatError("The campaign checkpoint exceeds the title picker size limit.")
                 body = body.decode("utf-8")
+        except OSError as error:
+            raise_if_checkpoint_busy(error)
+            raise
         except (ValueError, RecursionError) as exc:
             raise CampaignFormatError(f"Invalid campaign JSON in {path.name}.") from exc
         return CampaignStore.decode(body)
@@ -396,7 +411,7 @@ class CampaignStore:
                 try:
                     os.replace(temp_path, path)
                 except OSError as error:
-                    if delay is None or getattr(error, "winerror", None) not in _WINDOWS_REPLACE_RETRY_ERRORS:
+                    if delay is None or getattr(error, "winerror", None) not in _WINDOWS_FILE_ACCESS_ERRORS:
                         raise
                     time.sleep(delay)
                 else:

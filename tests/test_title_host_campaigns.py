@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime
+import errno
 import os
 from pathlib import Path
 import threading
@@ -10,7 +11,9 @@ from unittest.mock import patch
 import uuid
 
 from tools.silverfish import embedded_startup, native_host_save
-from tools.silverfish.campaign import CampaignError, CampaignFormatError, CampaignStore, CharacterError, StoreBusyError
+from tools.silverfish.campaign import (
+    CampaignError, CampaignFormatError, CampaignReadBusyError, CampaignStore, CharacterError, StoreBusyError,
+)
 from tools.silverfish.title_handoff import Claim, HostDefaults, TitleHandoff
 from tools.silverfish.title_host_campaigns import (
     FILE, MAX_CHARACTERS, CampaignEntry, TitleHostCampaigns, campaign_entries, manage_campaign, saved_campaign,
@@ -91,6 +94,49 @@ class SavedCampaignTests(unittest.TestCase):
                 saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=different)
         self.assertEqual(slot.read_bytes(), before)
         self.assertEqual(CampaignStore.read_existing(directory / "save"), saved)
+
+    def test_a_busy_checkpoint_or_generation_cannot_roll_back_to_the_previous_save(self):
+        directory, previous = self.checkpoint("Recovery", area=OBSERVATORY)
+        with CampaignStore(directory / "save") as store:
+            checkpoint = store.status()
+            area = CROSSROADS
+            storage = native_host_save.checkpoint_profile(self.profile, checkpoint)
+            current = native_host_save.slot_path(storage, native_host_save.new_slot())
+            current.write_bytes(b"GVAS" + bytes([1]) * 40)
+            world = {**checkpoint["world"], "map": area,
+                     "native_host_save": native_host_save.record(storage, current.stem, area)}
+            store.save_world(world)
+        index = directory / "save" / "campaign.json"
+        saved = CampaignStore.read_existing(directory / "save")
+        expected = saved["campaign_id"], saved["revision"]
+        files = (current, previous, index, index.with_name("campaign.previous.json"))
+        baseline = [file.read_bytes() for file in files]
+        original = Path.open
+
+        for blocked in (index, current):
+            for winerror in ((None, 32, 33) if os.name == "nt" else (32, 33)):
+                with self.subTest(file=blocked.name, winerror=winerror):
+                    def open_file(file, *args, **kwargs):
+                        if file == blocked:
+                            failure = PermissionError(errno.EACCES, "simulated Windows file lock")
+                            if winerror is not None:
+                                failure.winerror = winerror
+                            raise failure
+                        return original(file, *args, **kwargs)
+
+                    with patch.object(Path, "open", open_file):
+                        with self.assertRaises(CampaignReadBusyError):
+                            saved_campaign(self.campaign, self.saved, "Recovery")
+                        with self.assertRaises(CampaignReadBusyError):
+                            saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=expected)
+                    self.assertEqual(saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=expected),
+                                     (directory, CROSSROADS))
+                    self.assertEqual([file.read_bytes() for file in files], baseline)
+
+        current.write_bytes(b"GVAS" + bytes([2]) * 40)
+        self.assertEqual(saved_campaign(self.campaign, self.saved, "Recovery"), (directory, OBSERVATORY))
+        with self.assertRaisesRegex(ValueError, "interrupted campaign checkpoint has changed"):
+            saved_campaign(self.campaign, self.saved, "Recovery", expected_checkpoint=expected)
 
     def test_manage_save_and_character_only_changes_the_selected_coop_checkpoint(self):
         directory, slot = self.checkpoint("Expedition")

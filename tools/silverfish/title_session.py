@@ -12,6 +12,7 @@ import time
 import uuid
 
 from . import native_session_exit, native_title_entry, runtime
+from .campaign import CampaignReadBusyError
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
 from .join_admission import JoinRefused
@@ -421,10 +422,17 @@ class TitleSession:
                 plan = plan.resolve_claim(claim)
             if not isinstance(plan, SessionPlan):
                 raise ValueError("Expected a resolved title session plan")
-        except (OSError, TypeError, ValueError, RuntimeError):
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            code = "title_settings_invalid"
             if self._resident:
-                self._notice = f"start-{claim.action}"
-            self._last_failure = dict(attempt, code="title_settings_invalid")
+                if claim.recover_host and isinstance(error, CampaignReadBusyError):
+                    # The resolver only reads the checkpoint and has not started a host.
+                    self._recover_host = recover_host
+                    self._notice = "retry-recover-host"
+                    code = "checkpoint_read_busy"
+                else:
+                    self._notice = f"start-{claim.action}"
+            self._last_failure = dict(attempt, code=code)
             self._publish("failed", attempt=attempt)
             return False
         finally:

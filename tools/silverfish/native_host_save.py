@@ -10,7 +10,7 @@ import stat
 import uuid
 
 from . import native_stock_enemy_drops
-from .campaign import CampaignFormatError
+from .campaign import CampaignFormatError, raise_if_checkpoint_busy
 from .content_paths import item_class_name
 from .authored_loot import (
     CRATES, crate_area, loot_capacity, random_lid, resident_dumpster, valid_item_transform, valid_lid_angle, valid_loot_trait_calls,
@@ -112,8 +112,8 @@ def slot_path(profile: Profile, slot: str) -> Path:
 
 def record(profile: Profile, slot: str, map_name: str, *, flush: bool = False,
            expected_size: int | None = None) -> dict:
-    path = slot_path(profile, slot)
     try:
+        path = slot_path(profile, slot)
         with path.open("r+b" if flush else "rb") as stream:
             if flush:
                 os.fsync(stream.fileno())
@@ -128,6 +128,8 @@ def record(profile: Profile, slot: str, map_name: str, *, flush: bool = False,
             stream.seek(0)
             digest = file_digest(stream, "sha256").hexdigest()
     except OSError as error:
+        # A locked generation has not failed verification. Keep its newer checkpoint eligible.
+        raise_if_checkpoint_busy(error)
         raise CampaignFormatError(f"Cannot read the isolated Unreal save generation {slot}") from error
     return {"slot": slot, "map": map_name, "size": size, "sha256": digest}
 
