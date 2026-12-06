@@ -3814,20 +3814,31 @@ namespace
         if (!projectile || !strength || !strength->IsFloatingPoint()) return {};
         const double speed = strength->GetFloatingPointPropertyValue(strength->ContainerPtrToValuePtr<void>(actor));
         if (!std::isfinite(speed) || speed <= 0 || speed > 10'000) return {};
-        auto* component = object(projectile->GetClassDefaultObject().Get(), STR("DisplayMesh"));
-        if (!live(component))
+        const auto component_class = find<Unreal::UClass>(STR("/Script/Engine.StaticMeshComponent"));
+        const auto mesh_class = find<Unreal::UClass>(STR("/Script/Engine.StaticMesh"));
+        const auto template_mesh = [component_class, mesh_class](Unreal::UObject* component, Unreal::UObject* outer) {
+            // Blueprint component templates are archetypes. Qualify the owner and class
+            // and read the asset reference without treating the template as a live actor.
+            constexpr auto destroyed = static_cast<Unreal::EObjectFlags>(Unreal::RF_BeginDestroyed | Unreal::RF_FinishDestroyed);
+            if (!component_class || !mesh_class || !outer || !component || component->GetOuterPrivate() != outer ||
+                component->GetClassPrivate() != component_class || component->IsUnreachable() || component->HasAnyFlags(destroyed))
+                return static_cast<Unreal::UObject*>(nullptr);
+            auto* mesh = object(component, STR("StaticMesh"));
+            return live(mesh) && mesh->GetClassPrivate() == mesh_class ? mesh : nullptr;
+        };
+        Unreal::UObject* mesh = nullptr;
+        for (auto* family = projectile; family && !mesh; family = family->GetSuperClass())
         {
-            for (auto* family = projectile; family; family = family->GetSuperClass())
+            const auto path = family->GetPathName() + STR(":DisplayMesh_GEN_VARIABLE");
+            mesh = template_mesh(find<Unreal::UObject>(path.c_str()), family);
+            if (!mesh)
             {
-                const auto path = family->GetPathName() + STR(":DisplayMesh_GEN_VARIABLE");
-                component = find<Unreal::UObject>(path.c_str());
-                if (live(component) && component->GetOuterPrivate() == family) break;
-                component = nullptr;
-                if (family->GetPathName() == grenade_projectile_base) break;
+                auto* defaults = family->GetClassDefaultObject().Get();
+                mesh = template_mesh(object(defaults, STR("DisplayMesh")), defaults);
             }
+            if (family->GetPathName() == grenade_projectile_base) break;
         }
-        auto* mesh = object(component, STR("StaticMesh"));
-        if (!live(mesh) || mesh->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.StaticMesh"))) return {};
+        if (!mesh) return {};
         constexpr auto degrees = std::numbers::pi / 180.;
         const auto pitch = pose->rotation[0] * degrees;
         const auto yaw = pose->rotation[1] * degrees;
