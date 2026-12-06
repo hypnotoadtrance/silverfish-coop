@@ -4,7 +4,7 @@ import re
 import time
 
 from . import native_guest_inventory, native_inventory_layout, party
-from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, quest_id, table_object_path
+from .content_paths import TABLE_OBJECT_PATH_LIMIT, actor_package, asset_name, quest_id, table_object_path
 from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted
 
 
@@ -165,7 +165,10 @@ def _plain_note_byte(byte):
 def _note(code, minimum=1):
     if not isinstance(code, str) or not code.startswith("#") or len(code) > MAX_NOTE_BYTES or not code.isascii():
         return False
-    parts = code[1:].split(";")
+    text, image_marker, image = code[1:].partition("^")
+    if image_marker and not asset_name(image):
+        return False
+    parts = text.split(";")
     if not minimum <= len(parts) - 1 <= 16:
         return False
     for part in parts:
@@ -442,13 +445,18 @@ def parse_reply(raw, fields, body=None):
             if encoded != payload:
                 raise RuntimeError("The stock guest journal readback did not match the host rows")
         else:
-            got = set() if encoded == "-" else set(encoded.split(","))
+            got = {entry for entry in encoded.split(",") if not entry.startswith("#")} if encoded != "-" else set()
+            expected = {entry for entry in wanted if not entry.startswith("#")}
             notes = [entry for entry in wanted if entry.startswith("#")]
-            omitted = [entry.split("|", 4) for entry in set(wanted) - got]
-            # A complete set of runtime rows can still be missing local display assets.
-            if ((not omitted and not (rows.get("fallbacks") or rows.get("displays")))
-                    or notes != rows.get("notes", []) or not got <= set(wanted)
-                    or any(fields[0].startswith(("!", "#")) or len(fields) < 4
+            displayed = rows.get("notes", [])
+            omitted = [entry.split("|", 4) for entry in expected - got]
+            # The only allowed change to a note is a texture that is still loading locally.
+            missing_image = notes != displayed
+            notes_match = len(notes) == len(displayed) and all(
+                current == note or current == note.partition("^")[0] for note, current in zip(notes, displayed))
+            if ((not omitted and not (missing_image or rows.get("fallbacks") or rows.get("displays")))
+                    or not notes_match or not got <= expected
+                    or any(fields[0].startswith("!") or len(fields) < 4
                            or not (_mounted_source(fields[3]) or runtime_source(fields[3])) for fields in omitted)):
                 raise RuntimeError("The stock guest journal partial readback omitted a stock row or changed content")
             rows["partial"] = True

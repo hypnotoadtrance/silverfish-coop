@@ -3,6 +3,22 @@
     constexpr int narrative_sections = 16;
     constexpr std::string_view unavailable_notes = "#~";
 
+    U::UObject* load_narrative_texture(U::FObjectProperty* property, std::string_view path)
+    {
+        auto* texture_type = find<U::UClass>(STR("/Script/Engine.Texture2D"));
+        auto* package = texture_type ? texture_type->GetOuterPrivate() : nullptr;
+        if (!package || !texture_type->IsChildOf(property->GetPropertyClass().Get())) return nullptr;
+        auto* registry = U::UAssetRegistryHelpers::GetAssetRegistry().ObjectPointer;
+        if (!live(registry) || registry->GetClassPrivate() != find<U::UClass>(STR("/Script/AssetRegistry.AssetRegistryImpl")))
+            return nullptr;
+        const auto wide = RC::to_wstring(path);
+        auto cooked = static_cast<U::UAssetRegistry*>(registry)->GetAssetByObjectPath(U::FName{wide.c_str(), U::FNAME_Add});
+        if (cooked.PackageName().IsNone() || cooked.AssetClassPath().GetPackageName() != package->GetFName() ||
+            cooked.AssetClassPath().GetAssetName() != texture_type->GetFName()) return nullptr;
+        auto* loaded = U::UAssetRegistryHelpers::GetAsset(cooked);
+        return live(loaded) && loaded->GetClassPrivate() == texture_type && loaded->GetPathName() == wide ? loaded : nullptr;
+    }
+
     struct NarrativeRow
     {
         U::UScriptStruct* type{};
@@ -41,12 +57,19 @@
                 if (!text || code.size() + text->size() + 1 > journal::note_row_limit) return {};
                 code.append(";").append(*text);
             }
+            const auto asset = display_asset(image, image->ContainerPtrToValuePtr<void>(row), false);
+            if (asset != "-" && code.size() + asset.size() + 1 <= journal::note_row_limit)
+                code.append("^").append(asset);
             return code;
         }
 
-        bool write(void* row, std::string_view code, int minimum) const
+        bool write(void* row, std::string_view code, int minimum, bool* pending_image = nullptr, bool load_image = false) const
         {
             if (!code.starts_with('#') || code.size() > journal::note_row_limit) return false;
+            const auto delimiter = code.find('^');
+            const auto asset = delimiter == code.npos ? std::string_view{"-"} : code.substr(delimiter + 1);
+            if (delimiter != code.npos && !silverfish::content_paths::asset(asset)) return false;
+            code = code.substr(0, delimiter);
             const auto separator = code.find(';');
             if (separator == code.npos) return false;
             const auto title = decode_display_text(code.substr(1, separator - 1), true);
@@ -60,7 +83,11 @@
                 if (!text || !write_runtime_text(paragraph, paragraphs.GetRawPtr(paragraphs.AddValues(1)), *text))
                     return false;
             }
-            return paragraphs.Num() >= minimum;
+            if (paragraphs.Num() < minimum) return false;
+            auto* texture = local_display_asset(image, asset, false, pending_image);
+            if (!texture && load_image && asset != "-") texture = load_narrative_texture(image, asset);
+            image->SetObjectPropertyValue(image->ContainerPtrToValuePtr<void>(row), texture);
+            return true;
         }
     };
 
@@ -104,7 +131,7 @@
             return value;
         }
 
-        PropertyValue stage(std::span<const std::string> codes) const
+        PropertyValue stage(std::span<const std::string> codes, bool& pending_image) const
         {
             PropertyValue failed{nullptr, {property}};
             const auto current = capture();
@@ -118,7 +145,7 @@
                 auto* target = prepared.GetRawPtr(prepared.AddValues(1));
                 if (const auto prior = std::ranges::find(*current, code); prior != current->end())
                     row->CopyCompleteValue(target, existing.GetRawPtr(static_cast<int>(prior - current->begin())));
-                else if (!schema.write(target, code, 1))
+                else if (!schema.write(target, code, 1, &pending_image))
                     return failed;
             }
             return value;

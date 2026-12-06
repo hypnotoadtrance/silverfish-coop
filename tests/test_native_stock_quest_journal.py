@@ -420,6 +420,25 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(malformed=malformed[:70]):
                 self.assertIsNone(journal.parse_dialogue_input(raw(malformed)))
 
+    def test_narrative_page_retries_an_unloaded_image_without_changing_its_text(self):
+        plain = "#Contact;Contact;Meet at the relay"
+        illustrated = plain + "^/FieldNotes/Textures/Relay.Relay"
+        payload = journal._encode({}, notes=(illustrated,))
+        fields = (NONCE, journal.PROJECT, VISIT, OBSERVATORY, payload)
+        reply = journal.parse_reply(projected((journal.NOTE_ROW, plain), status="partial"), fields)
+        self.assertTrue(reply[journal.KEY]["partial"])
+        self.assertEqual(reply[journal.KEY]["notes"], [plain])
+        reply = journal.parse_reply(projected((journal.NOTE_ROW, illustrated)), fields)
+        self.assertEqual(reply[journal.KEY]["notes"], [illustrated])
+        for invalid in ("#Contact;Contact;Different text", plain + "^/FieldNotes/Other.Other", ""):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "partial readback"):
+                rows = ((journal.NOTE_ROW, invalid),) if invalid else ()
+                journal.parse_reply(projected(*rows, status="partial"), fields)
+        for invalid in (plain + "^", illustrated + "^/FieldNotes/Other.Other", plain + "^../../Relay.Relay"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(journal._note(invalid))
+        self.assertTrue(journal._note(plain + "%5ERelay"))
+
     def test_trigger_progress_uses_the_live_object_path_and_stock_transitions(self):
         actor = f"{OBSERVATORY}.Observitory_P:PersistentLevel.Quest_Trigger_BP_C_1"
 

@@ -38,6 +38,8 @@
 #include <Unreal/Hooks.hpp>
 #include <Unreal/Property/FTextProperty.hpp>
 #include <Unreal/UnrealInitializer.hpp>
+#include <Unreal/UAssetRegistry.hpp>
+#include <Unreal/UAssetRegistryHelpers.hpp>
 #include <Unreal/UObjectHashTables.hpp>
 #include <Unreal/World.hpp>
 #ifndef NOMINMAX
@@ -768,10 +770,11 @@ namespace
         const bool preserve_notes = notes.size() == 1 && notes.front() == unavailable_notes;
         NarrativeJournal pages;
         PropertyValue staged_pages{nullptr, {nullptr}};
+        bool pending_image{};
         if (!preserve_notes)
         {
             if (!pages.bind(save)) return {"native_quest_journal_note_schema_unavailable"};
-            staged_pages = pages.stage(notes);
+            staged_pages = pages.stage(notes, pending_image);
             if (!staged_pages) return {"native_quest_journal_invalid_notes"};
         }
         ProjectionState next{world, save, std::string{visit}, std::string{map},
@@ -819,13 +822,20 @@ namespace
         }
         if (staged_pages && (guest_save(world, visit, map) != save || !pages.apply(staged_pages)))
             return {"native_quest_journal_note_readback_mismatch"};
+        if (pending_image)
+        {
+            // Report the page that was installed so the worker can retry the missing texture.
+            auto rendered = pages.capture();
+            if (!rendered) return {"native_quest_journal_note_readback_mismatch"};
+            next.notes = std::move(*rendered);
+        }
         if (activation_scope)
             std::erase_if(photo_guest.dialogue, [&](const auto& activation) {
                 return std::ranges::binary_search(settled, activation.sequence) ||
                     std::ranges::any_of(next.rows, [&](const auto& row) { return row.id == activation.quest.id; });
             });
         last = std::move(next);
-        return {!deferred_definition && last.rows.size() == quest_count ? "applied" : "partial",
+        return {!deferred_definition && !pending_image && last.rows.size() == quest_count ? "applied" : "partial",
             last.rows.size() + last.flags.size() + last.notes.size()};
     }
 }

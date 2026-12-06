@@ -44,10 +44,14 @@
         if (!live(instance) || !journal.bind(save)) return "stock_dialogue_journal_unavailable";
         auto* entry = narrative_parameter(instance, function, journal.schema);
         if (!entry) return "stock_dialogue_journal_unavailable";
-        const auto previous = journal.copy();
         PropertyValue arguments{entry->AllocateAndInitializeValue(), {entry}};
-        if (!previous || !arguments || !journal.schema.write(arguments.get(), code, 2))
+        if (!arguments || !journal.schema.write(arguments.get(), code, 2, nullptr, true))
             return "stock_dialogue_journal_invalid";
+        if (current_photo_host_save(world) != save || !journal.bind(save) ||
+            instance != object(world, STR("OwningGameInstance")))
+            return "stock_dialogue_journal_unavailable";
+        const auto previous = journal.copy();
+        if (!previous) return "stock_dialogue_journal_unavailable";
 
         // Stock appends a section or adds a page and sends the normal journal notice.
         try
