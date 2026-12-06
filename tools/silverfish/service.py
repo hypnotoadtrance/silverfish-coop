@@ -497,6 +497,7 @@ class Host:
         self.next_zone_heartbeat = 0.0
         self._zone_roster = None
         self.native_checkpoint_unsafe = False
+        self.pending_shop_trade: native_finite_shop.PendingTrade | None = None
         self.resident_matrix_mutating = None
         self.resident_dream_uncommitted = None
         self.resident_dream_presenting = False
@@ -997,6 +998,8 @@ class Host:
         # A detached save can already contain XP while its party award is still queued.
         if (rewards := getattr(self, "resident_quest_rewards", None)) and rewards.active:
             raise party.RuleError(native_rewards.UNCONFIRMED)
+        if getattr(self, "pending_shop_trade", None) is not None:
+            raise party.RuleError(native_finite_shop.PENDING)
         if (barter := getattr(self, "resident_barter", None)) and barter.pending:
             raise party.RuleError(native_resident_barter.PENDING)
         # The live claim may already have copied the items while its ledger receipt is pending.
@@ -6125,6 +6128,8 @@ class Host:
                 except (OSError, ValueError, RuntimeError) as error:
                     self.control.event("native_runtime_loot_retirement_deferred", reason=str(error))
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
+            if self.pending_shop_trade is not None:
+                await native_finite_shop.reconcile(self, bridge)
             if self.resident_barter.pending:
                 await self.resident_barter.reconcile(self, bridge)
             if self.mindcore_carry:
@@ -6182,7 +6187,8 @@ class Host:
             if not self.stopping:
                 # Leave stock checkpoint inputs in their queues while admitted guest
                 # requests still need the current save and map.
-                settlement_pending = self.resident_quest_rewards.active or self.resident_barter.pending
+                settlement_pending = (self.resident_quest_rewards.active or self.resident_barter.pending
+                                      or self.pending_shop_trade is not None)
                 if (not self.native_checkpoint_unsafe and not settlement_pending and self.native_requests.empty()
                         and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):

@@ -283,6 +283,77 @@ class NativeInventoryTransactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_unconfirmed_cash_trade_recovers_without_host_exit_after_guest_disconnect(self):
+        area, action = OBSERVATORY, "native-finite-shop-buy"
+        actor = native_finite_shop.MERCHANTS[area]
+        for refusal in (None, "finite_shop_refused_host_is_trading"):
+            with self.subTest(refusal=refusal):
+                host = self.host_without_fresh_guest_frame(area)
+                host.resident_native_host = True
+                host.last_game.update(save_scope="3" * 32, native_guest_save_retention=True)
+                host.pending_guest_saves = {GUEST: (PAWN,)}
+                listing = dict(self.shop_frame(area, PAWN, "listed"), **{native_finite_shop.REPLY: True})
+                item = listing["native_finite_shop"]["offers"][0]["class_path"]
+                did_mutate = 0
+
+                async def game(command, *arguments, timeout, command_id=None, update_status=True):
+                    nonlocal did_mutate
+                    if command == native_finite_shop.ACTIONS[0]:
+                        return listing
+                    if command == action:
+                        did_mutate += 1
+                        raise TimeoutError("mutation reply lost")
+                    if update_status:
+                        raise TimeoutError("immediate receipt read lost")
+                    header = f"{native_finite_shop.REPLY}\t1\t{command_id}\thosting\t{area}"
+                    if refusal:
+                        raw = f"{header}\terror\t{refusal}\n"
+                    else:
+                        raw = (
+                            f"{header}\taccepted\tverified\n"
+                            f"native-finite-shop\tpurchased\t{area}\t{PAWN}\t{actor}\t1000\t875\t500\t625\t1\n"
+                            f"native-finite-shop-item\t{GUID}\t{item}\t1\t125\t125\tlimited\t0\t1\t0\t0\n"
+                            f"{native_finite_shop.PURCHASED_ROW}\t{GUID}\t{item}\t(Ammo=0)\n"
+                            "wallet\t913\n"
+                        )
+                    return native_finite_shop.parse_resident_reply(raw, (command_id, command, *arguments))
+
+                bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=game))
+                arguments = host, bridge, GUEST, action, f"{GUID}@125"
+                for operation in (OPERATION_ID, OPERATION_ID, "9" * 32):
+                    with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+                        await native_finite_shop.perform(*arguments, operation, merchant=actor)
+                self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+                self.assertFalse(host.party["receipts"])
+                with self.assertRaisesRegex(party.RuleError, native_finite_shop.PENDING):
+                    await Host.checkpoint_native(host, bridge)
+                self.assertEqual(bridge.command.await_count, 4)
+                host.last_game["save_scope"] = "4" * 32
+                await native_finite_shop.reconcile(host, bridge)
+                self.assertEqual(bridge.command.await_count, 4)
+                host.last_game["save_scope"] = "3" * 32
+                recipients = host.native_recipients
+                host.native_recipients = lambda: {}
+                await native_finite_shop.reconcile(host, bridge)
+                self.assertIsNone(host.pending_shop_trade)
+                self.assertEqual(host.party["economy"]["wallet"], 1000 if refusal else 913)
+                host.native_recipients = recipients
+                if refusal:
+                    with self.assertRaisesRegex(party.RuleError, refusal):
+                        await native_finite_shop.perform(*arguments, OPERATION_ID, merchant=actor)
+                else:
+                    result = await native_finite_shop.perform(*arguments, OPERATION_ID, merchant=actor)
+                    self.assertEqual(result["native_finite_purchase"]["inventory_row"]["guid"], GUID)
+                    self.assertEqual(result["native_finite_purchase"]["wallet_after"], 875)
+                self.assertEqual(did_mutate, 1)
+                self.assertEqual(bridge.command.await_count, 5)
+                command, *reads = bridge.command.await_args_list[1:]
+                self.assertEqual(len(reads), 3)
+                for read in reads:
+                    self.assertEqual(read.args, (native_finite_shop.RECOVER, *command.args))
+                    self.assertEqual(read.kwargs["command_id"], command.kwargs["command_id"])
+                host.checkpoint_native.assert_not_awaited()
+
     def test_resident_purchase_refuses_missing_duplicate_mismatched_or_truncated_typed_item(self):
         actor = native_finite_shop.MERCHANTS[OBSERVATORY]
         weapon = "/Game/Classes/Weapons/Wep_Revolver_9mm.Wep_Revolver_9mm_C"

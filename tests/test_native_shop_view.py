@@ -219,6 +219,34 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
             await view._project_transfer(client, scope, "sell", "E" * 32, {"native_finite_sale": proof})
         self.assertEqual(command.await_count, 1)
 
+    async def test_guest_retries_pending_cash_trade_only_in_the_original_save(self):
+        from tools.silverfish import native_menu_transaction
+
+        visit = "a" * 32, "b" * 32, GUNSMITH, "exact stock guest"
+        save = "c" * 32
+        receipt = {"native_finite_purchase": {}}
+        for stale in (False, True):
+            with self.subTest(stale=stale):
+                game = {"map": GUNSMITH, "save_scope": save}
+                client = SimpleNamespace(last_game=game, stock_interaction_scope=lambda: visit)
+
+                async def send():
+                    if request.await_count == 1:
+                        if stale:
+                            game["save_scope"] = "d" * 32
+                        raise ValueError(native_finite_shop.PENDING)
+                    return receipt
+
+                request = AsyncMock(side_effect=send)
+                if stale:
+                    with self.assertRaisesRegex(RuntimeError, "belongs to another visit"):
+                        await native_menu_transaction.request(client, visit, save, request, pending=native_finite_shop.PENDING)
+                    request.assert_awaited_once()
+                else:
+                    result = await native_menu_transaction.request(client, visit, save, request, pending=native_finite_shop.PENDING)
+                    self.assertEqual(result, receipt)
+                    self.assertEqual(request.await_count, 2)
+
     async def test_committed_purchase_recovers_when_the_link_drops_and_the_shop_closes(self):
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]

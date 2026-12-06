@@ -21,13 +21,31 @@ async def wait_for_visit(client, visit, save, *, screen=None):
     raise RuntimeError("The guest action belongs to another visit")
 
 
-async def request(client, visit, save, send, *, screen=None):
+async def request(client, visit, save, send, *, screen=None, pending=None):
     """Retry a read or an idempotent mutation using the original request closure."""
     await wait_for_visit(client, visit, save, screen=screen)
+    async def send_current():
+        try:
+            return await send()
+        except LinkError:
+            await wait_for_visit(client, visit, save, screen=screen)
+            return await send()
+
     try:
-        result = await send()
-    except LinkError:
-        await wait_for_visit(client, visit, save, screen=screen)
-        result = await send()
+        result = await send_current()
+    except ValueError as error:
+        if str(error) != pending:
+            raise
+        async with asyncio.timeout(8):
+            while True:
+                await asyncio.sleep(.25)
+                await wait_for_visit(client, visit, save, screen=screen)
+                try:
+                    result = await send_current()
+                except ValueError as retry:
+                    if str(retry) != pending:
+                        raise
+                else:
+                    break
     await wait_for_visit(client, visit, save, screen=screen)
     return result

@@ -10142,7 +10142,15 @@ namespace
         {
             if (receipt && receipt->identity.front() == fields[0] &&
                 std::ranges::equal(std::span{receipt->identity}.subspan(1), fields.subspan(2)))
-                return receipt->result;
+            {
+                if (!receipt->result.accepted) return receipt->result;
+                if (const auto wallet = wallets::Wallet::read_balances(Receipt::save(connection)))
+                {
+                    auto recovered = receipt->result;
+                    append_loot_columns(recovered.rows, {"wallet", std::to_string(wallet->cash)});
+                    return recovered;
+                }
+            }
             return {false, "native_finite_shop_receipt_unavailable", {}};
         }
         const bool mutation = merchant_mutation(verb);

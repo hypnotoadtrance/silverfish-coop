@@ -1,9 +1,13 @@
 """Settle the exact authored finite merchant against the shared stock wallet."""
 
 import asyncio
+import contextlib
 import math
 import re
 import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 from . import native_loot, native_trade_screen, party
 from .content_paths import actor_package, item_class_name
@@ -36,6 +40,9 @@ TRADE_REPORTS = {
     "native-finite-shop-sell": "native_finite_sale",
 }
 RECOVER = "native-finite-shop-recover"
+PENDING = "native_finite_shop_unconfirmed"
+_RECEIPT_UNAVAILABLE = "native_finite_shop_receipt_unavailable"
+_REFUSAL = "native_finite_shop_refusal"
 COMPACT_ACTIONS = (*ACTIONS, "native-finite-shop-buy-quantity", RECOVER, native_trade_screen.PRESENCE)
 REPLY = "native-finite-shop-reply"
 PURCHASED_ROW = "native-finite-shop-purchased-row"
@@ -112,19 +119,22 @@ def parse_resident_reply(raw, fields):
         raise LocalCommandReplyUnavailable("The native merchant receipt did not match its command")
     _, _, _, phase, area, accepted, message = rows[0]
     if accepted == "error" and len(rows) == 1:
+        if fields[1] == RECOVER and message == _RECEIPT_UNAVAILABLE:
+            raise LocalCommandReplyUnavailable(message)
         raise RuntimeError(message or "The native merchant request was refused")
     if fields[1] == native_trade_screen.PRESENCE:
         if accepted != "accepted" or len(rows) != 1 or area != fields[2]:
             raise LocalCommandReplyUnavailable("The trade window acknowledgement belonged to another visit")
         return {REPLY: True, "map": area}
-    if fields[1] == RECOVER:
+    recovering = fields[1] == RECOVER
+    if recovering:
         fields = (fields[0], *fields[2:])
     if accepted != "accepted" or len(rows) < 2 or len(rows[1]) != 10 or rows[1][0] != "native-finite-shop":
         raise LocalCommandReplyUnavailable("The native merchant receipt omitted the stock report")
     try:
         report = parse_summary(rows[1])
         revisions = {}
-        purchased = remainder = None
+        purchased = remainder = current_wallet = None
         if not 0 <= report["count"] <= 128 or not stock_merchant(area, report["actor"]):
             raise ValueError("Invalid merchant catalog identity")
         for row in rows[2:]:
@@ -137,6 +147,10 @@ def parse_resident_reply(raw, fields):
             elif row[0] == "native-finite-shop-stock-revision" and len(row) == 4:
                 rev = parse_stock_revision(row, phase, area, resident=True)
                 revisions[rev["actor"]] = rev["revision"]
+            elif recovering and row[0] == "wallet" and len(row) == 2 and current_wallet is None:
+                current_wallet = int(row[1])
+                if not 0 <= current_wallet <= MAX_PRICE:
+                    raise ValueError("Invalid current merchant wallet")
             else:
                 raise ValueError("Unexpected stock merchant row")
         if len(report["offers"]) != report["count"] or (report["map"], report["pawn"]) != (area, fields[2]):
@@ -158,7 +172,10 @@ def parse_resident_reply(raw, fields):
             report["inventory_remainder"] = remainder
     except ValueError as error:
         raise LocalCommandReplyUnavailable("The native merchant receipt did not verify its stock rows") from error
-    return {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
+    result = {"state": phase, "map": area, "native_finite_shop": report, STOCK_REVISION: revisions, REPLY: True}
+    if current_wallet is not None:
+        result["native_wallet"] = current_wallet
+    return result
 
 
 def matching_report(snapshot: dict, area: str, pawn: str, expected_state: str, *, guest: bool, merchant=None,
@@ -204,6 +221,49 @@ async def read_trade_catalog(bridge, transfer: dict) -> dict | None:
             or listing["merchant_cash_before"] != listing["merchant_cash_after"]):
         return None
     return dict(listing, stock_revision=revision)
+
+
+@dataclass
+class PendingTrade:
+    visit: tuple[str, str, str]
+    command_id: str
+    read: tuple[str, ...]
+    finish: Callable[[dict], Awaitable[dict]]
+    refuse: Callable[[str], None]
+    retry_at: float = 0
+    verdict_error: str | None = None
+
+    def current(self, host):
+        game = host.last_game
+        return (host.pending_shop_trade is self and not (host.stopping or host.transitioning or host.native_checkpoint_unsafe)
+                and (host.zone_epoch, game.get("map"), game.get("save_scope"), game.get("state")) == (*self.visit, "hosting"))
+
+
+async def reconcile(host, bridge):
+    pending = host.pending_shop_trade
+    if pending is None or pending.retry_at > time.monotonic() or not pending.current(host):
+        return
+    pending.retry_at = time.monotonic() + 1
+    try:
+        snapshot = await bridge.command(*pending.read, timeout=.75, command_id=pending.command_id, update_status=False)
+    except (OSError, RuntimeError, ValueError) as error:
+        if not pending.current(host) or not str(error).startswith("finite_shop_refused_"):
+            return
+        pending.refuse(str(error))
+    else:
+        # The host can still collect cash or make a local trade while we wait.
+        if not pending.current(host) or type(snapshot.get("native_wallet")) is not int:
+            return
+        try:
+            await pending.finish(snapshot)
+        except (RuntimeError, ValueError) as error:
+            reason = str(error)
+            if pending.verdict_error != reason:
+                pending.verdict_error = reason
+                with contextlib.suppress(OSError):
+                    host.control.event("native_finite_shop_receipt_unverified", reason=reason, command_id=pending.command_id)
+            return
+    host.pending_shop_trade = None
 
 
 async def perform(host, bridge, character: str, action: str, target: str | None, operation_id: str, *,
@@ -281,7 +341,11 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
             if receipt["id"] == operation_id:
                 if receipt["request"] != fingerprint:
                     raise party.RuleError("operation_id_conflict")
+                if refusal := receipt["result"].get(_REFUSAL):
+                    raise party.RuleError(refusal)
                 return receipt["result"]
+        if getattr(host, "pending_shop_trade", None) is not None:
+            raise party.RuleError(PENDING)
     if sale:
         preflight = "native-finite-shop-sale-quote"
         arguments = (pawn, guid)
@@ -347,24 +411,13 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         raise party.RuleError("native_finite_shop_guest_retention_unavailable")
     if not defer_save:
         await host.checkpoint_native(bridge)
-    host.native_checkpoint_unsafe = True
-    try:
-        try:
-            invocation = "native-finite-shop-buy-quantity" if not sale and selected_quantity is not None else action
-            arguments = pawn, guid, str(quantity), str(price), str(wallet), *merchant_args
-            if resident:
-                snapshot = await command_with_receipt(bridge, (invocation, *arguments),
-                                                      (RECOVER, invocation, *arguments), timeout=7)
-            else:
-                snapshot = await bridge.command(invocation, *arguments, timeout=7)
-        except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
-            host.native_checkpoint_unsafe = False
-            raise party.RuleError("finite_shop_refused_bridge_busy") from error
-        except RuntimeError as error:
-            if str(error).startswith("finite_shop_refused_"):
-                host.native_checkpoint_unsafe = False
-                raise party.RuleError(str(error)) from error
-            raise
+
+    def record(state, result):
+        receipts = state["receipts"].setdefault(character, [])
+        receipts.append({"id": operation_id, "request": fingerprint, "result": result})
+        del receipts[:-party.RECENT_ACTIONS]
+
+    async def finish_trade(snapshot):
         proof = matching_report(snapshot, area, pawn, "sold" if sale else "purchased", guest=guest, merchant=merchant,
                                 resident=resident)
         if resident and not sale and (not snapshot.get(REPLY) or "inventory_row" not in proof):
@@ -405,13 +458,11 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         if not snapshot.get(REPLY):
             host.last_game, host.last_seen = snapshot, time.monotonic()
         candidate = party.load_party(host.party)
-        candidate["economy"].update(wallet=proof["wallet_after"], native_wallet_active=True)
+        candidate["economy"].update(wallet=snapshot.get("native_wallet", proof["wallet_after"]), native_wallet_active=True)
         if sale:
             candidate["players"][character].get("native_inventory", {}).pop(guid, None)
         result = {result_name: proof}
-        receipts = candidate["receipts"].setdefault(character, [])
-        receipts.append({"id": operation_id, "request": fingerprint, "result": result})
-        del receipts[:-party.RECENT_ACTIONS]
+        record(candidate, result)
         revision = None
         if defer_save:
             if not guest:
@@ -419,14 +470,47 @@ async def perform(host, bridge, character: str, action: str, target: str | None,
         else:
             required = frozenset({character}) if guest else frozenset()
             revision = await host.checkpoint_native(bridge, candidate, require_guest_frames=required)
+        host.party = candidate
+        if sale:
+            host.native_pickup.forget_committed_row(character, guid)
+        with contextlib.suppress(OSError):
+            host.control.event(f"{result_name}_committed", character_id=character, revision=revision,
+                               guid=guid, quantity=quantity, wallet=candidate["economy"]["wallet"], price=price)
+        return result
+
+    invocation = "native-finite-shop-buy-quantity" if not sale and selected_quantity is not None else action
+    arguments = pawn, guid, str(quantity), str(price), str(wallet), *merchant_args
+    read = RECOVER, invocation, *arguments
+    command_id = uuid.uuid4().hex if resident else None
+    host.native_checkpoint_unsafe = True
+    try:
+        try:
+            if resident:
+                snapshot = await command_with_receipt(bridge, (invocation, *arguments), read, timeout=7,
+                                                      command_id=command_id)
+            else:
+                snapshot = await bridge.command(invocation, *arguments, timeout=7)
+        except (LocalCommandInvalidPayload, LocalCommandNotSubmitted) as error:
+            host.native_checkpoint_unsafe = False
+            raise party.RuleError("finite_shop_refused_bridge_busy") from error
+        except LocalCommandReplyUnavailable as error:
+            if not resident or getattr(bridge, "local_bridge", None) is None:
+                raise
+            host.pending_shop_trade = PendingTrade(
+                visit, command_id, read, finish_trade, lambda reason: record(host.party, {_REFUSAL: reason}),
+            )
+            host.native_checkpoint_unsafe = False
+            host.control.event(PENDING, character_id=character, operation_id=operation_id)
+            raise party.RuleError(PENDING) from error
+        except RuntimeError as error:
+            if str(error).startswith("finite_shop_refused_"):
+                host.native_checkpoint_unsafe = False
+                raise party.RuleError(str(error)) from error
+            raise
+        result = await finish_trade(snapshot)
     except (OSError, RuntimeError, ValueError, asyncio.CancelledError):
         if host.native_checkpoint_unsafe:
             host.stopping = True
         raise
-    host.party = candidate
-    if sale:
-        host.native_pickup.forget_committed_row(character, guid)
     host.native_checkpoint_unsafe = False
-    host.control.event(f"{result_name}_committed", character_id=character, revision=revision,
-                       guid=guid, quantity=quantity, price=price, wallet=proof["wallet_after"])
     return result

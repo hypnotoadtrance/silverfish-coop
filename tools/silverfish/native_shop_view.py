@@ -11,7 +11,7 @@ from . import native_inventory, native_menu_transaction, native_trade_screen
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
-    CASTAWAY_ACTOR, HOST_TRADING, MAX_PRICE, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
+    CASTAWAY_ACTOR, HOST_TRADING, MAX_PRICE, PENDING, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
     stock_merchant, valid_stock_revision,
 )
 from .native_gold import valid_guid
@@ -306,7 +306,8 @@ class ShopView:
 
                 try:
                     if resident:
-                        result = await native_menu_transaction.request(client, self.settling_visit, game.get("save_scope"), send)
+                        result = await native_menu_transaction.request(
+                            client, self.settling_visit, game.get("save_scope"), send, pending=PENDING)
                     else:
                         result = await send()
                 except ValueError as error:

@@ -58,11 +58,11 @@ class LocalCommandInvalidPayload(ValueError):
     """The worker rejected a command before submitting it to the game."""
 
 
-async def command_with_receipt(bridge, apply, read, *, timeout):
+async def command_with_receipt(bridge, apply, read, *, timeout, command_id=None):
     """Recover the exact native receipt without executing the mutation again."""
     if getattr(bridge, "local_bridge", None) is None:
         return await bridge.command(*apply, timeout=timeout)
-    command_id = uuid.uuid4().hex
+    command_id = command_id or uuid.uuid4().hex
     try:
         return await bridge.command(*apply, timeout=timeout, command_id=command_id)
     except (TimeoutError, LocalCommandReplyUnavailable):
