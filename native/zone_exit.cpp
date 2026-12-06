@@ -97,7 +97,7 @@ namespace
     constexpr double approach_displacement_squared = 800.0 * 800.0;
     constexpr double max_distance_squared = 1500.0 * 1500.0;
     constexpr double max_interaction_squared = 350.0 * 350.0;
-    constexpr std::size_t max_remote_players = 4;
+    constexpr auto max_remote_players = Session::resident_party_guest_limit;
 
     struct CountdownRoute
     {
@@ -2380,10 +2380,14 @@ namespace silverfish::native_zone
                 observe_resident_walls(world, local);
                 return false;
             }
-            if (std::ranges::equal(scope.roster.players(), roster.guests,
-                [](const RemotePlayer& current, const Session::RosterMember& member) {
-                    return current.pawn.Get() == member.pawn && current.controller.Get() == member.controller &&
-                        current.connection.Get() == member.connection;
+            // The driver can reorder its connections while the party checkpoints.
+            // Preserve a crossing when the exact pawn/controller/connection triples still match.
+            if (std::ranges::is_permutation(scope.roster.players(), roster.guests, {},
+                [](const RemotePlayer& member) {
+                    return std::array{member.pawn.Get(), member.controller.Get(), member.connection.Get()};
+                },
+                [](const Session::RosterMember& member) {
+                    return std::array<Unreal::UObject*, 3>{member.pawn, member.controller, member.connection};
                 }))
             {
                 scope.accepting = !game_roster_failure(scope);

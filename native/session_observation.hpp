@@ -77,6 +77,7 @@ namespace silverfish::session_observation
     };
 
     inline constexpr std::size_t host_roster_limit = 16;
+    inline constexpr std::size_t resident_party_guest_limit = 4;
     enum class RosterMemberState { joining, ready };
 
     // Roster object pointers are borrowed for the synchronous game-thread caller.

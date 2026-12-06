@@ -607,11 +607,17 @@ namespace
         return merchant_mutation(action) && count >= 7 && count <= 9;
     }
 
+    constexpr std::size_t resident_travel_first_guest = 9;
+    constexpr std::size_t resident_dream_first_guest = 11;
+    constexpr auto resident_travel_guest_limit = silverfish::session_observation::resident_party_guest_limit;
+
     std::size_t native_field_limit(NativeCommand action)
     {
         if (resident_loot_command(action)) return 69;
         if (action == NativeCommand::reload_project) return 21;
         if (action == NativeCommand::resident_storm) return 18;
+        if (action == NativeCommand::resident_host_dream_travel)
+            return resident_dream_first_guest + 2 * resident_travel_guest_limit;
         if (action == NativeCommand::resident_prop_host) return prop_handoff_fields;
         if (action == NativeCommand::resident_package_handoff)
             return 9 + 3 * silverfish::session_observation::host_roster_limit;
@@ -5004,7 +5010,7 @@ namespace
         if (action == NativeCommand::resident_host_matrix_travel)
         {
             constexpr std::size_t first_guest = 8;
-            std::array<guests::TravelSave, 3> saves;
+            std::array<guests::TravelSave, resident_travel_guest_limit> saves;
             if (fields.count < first_guest || fields.count > first_guest + 2 * saves.size() ||
                 (fields.count - first_guest) % 2 || !stock_generation(value[7]))
                 return reject("matrix_travel_arguments_invalid");
@@ -5021,8 +5027,8 @@ namespace
         }
         if (action == NativeCommand::resident_host_dream_travel)
         {
-            constexpr std::size_t first_guest = 11;
-            std::array<guests::TravelSave, 3> saves;
+            constexpr auto first_guest = resident_dream_first_guest;
+            std::array<guests::TravelSave, resident_travel_guest_limit> saves;
             if (fields.count < first_guest || fields.count > first_guest + 2 * saves.size() ||
                 (fields.count - first_guest) % 2 || !stock_generation(value[10]))
                 return reject("scripted_travel_dream_arguments_invalid");
@@ -5041,15 +5047,17 @@ namespace
                 std::span{saves}.first(count));
         }
         if (action == NativeCommand::resident_host_scripted_travel &&
-            fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
+            fields.count >= resident_travel_first_guest &&
+            fields.count <= resident_travel_first_guest + 2 * resident_travel_guest_limit &&
+            (fields.count - resident_travel_first_guest) % 2 == 0)
         {
             const bool inspect_same_map = value[8] == "-" && fields.count == 9 && value[3] == value[4];
             if (!inspect_same_map && !stock_generation(value[8])) return reject("travel_source_changed");
-            std::array<guests::TravelSave, 3> saves;
-            const auto count = (fields.count - 9) / 2;
+            std::array<guests::TravelSave, resident_travel_guest_limit> saves;
+            const auto count = (fields.count - resident_travel_first_guest) / 2;
             for (std::size_t i = 0; i < count; ++i)
             {
-                const auto index = 9 + 2 * i;
+                const auto index = resident_travel_first_guest + 2 * i;
                 if (value[index].size() != 36 || !stock_generation(value[index + 1]))
                     return reject("travel_source_changed");
                 saves[i] = {value[index], value[index + 1]};
@@ -5058,7 +5066,9 @@ namespace
                 value[3], value[4], value[5], value[8], std::span{saves}.first(count));
         }
         if (action == NativeCommand::resident_host_travel &&
-            fields.count >= 9 && fields.count <= 15 && fields.count % 2 == 1)
+            fields.count >= resident_travel_first_guest &&
+            fields.count <= resident_travel_first_guest + 2 * resident_travel_guest_limit &&
+            (fields.count - resident_travel_first_guest) % 2 == 0)
         {
             const auto ticket = unsigned_field(value[6]);
             const auto step = value[7] == "-" ? std::nullopt : title_number<std::int32_t>(value[7]);
@@ -5069,11 +5079,11 @@ namespace
             if (!request || request->source != value[3] || request->destination != value[4] ||
                 request->entrance != value[5] || request->travel_time_step != step)
                 return reject("exit_crossing_unavailable");
-            std::array<guests::TravelSave, 3> saves;
-            const auto count = (fields.count - 9) / 2;
+            std::array<guests::TravelSave, resident_travel_guest_limit> saves;
+            const auto count = (fields.count - resident_travel_first_guest) / 2;
             for (std::size_t i = 0; i < count; ++i)
             {
-                const auto index = 9 + 2 * i;
+                const auto index = resident_travel_first_guest + 2 * i;
                 if (value[index].size() != 36 || !stock_generation(value[index + 1]))
                     return reject("travel_source_changed");
                 saves[i] = {value[index], value[index + 1]};

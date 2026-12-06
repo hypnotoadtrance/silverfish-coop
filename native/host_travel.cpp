@@ -645,7 +645,7 @@ std::optional<travel::Arrival> travel::warp_entrance_party(const session::HostRo
 {
     diagnostic = "scripted_travel_warp_roster_unavailable";
     if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
-        roster.guests.size() > 3) return {};
+        roster.guests.size() > session::resident_party_guest_limit) return {};
     const auto anchor = visible_entrance(roster.world, tag, diagnostic);
     if (!anchor)
     {
@@ -663,7 +663,7 @@ static std::optional<travel::Arrival> warp_qualified_party(const session::HostRo
     using travel::Arrival;
     diagnostic = "scripted_travel_warp_roster_unavailable";
     if (!available() || !current_stock_host(roster.world, roster.controller, roster.driver) ||
-        roster.guests.size() > 3) return {};
+        roster.guests.size() > session::resident_party_guest_limit) return {};
     const auto marker_current = [&] {
         if (matrix || returning) return current_stock_host(roster.world, roster.controller, roster.driver).has_value();
         auto* actor = U::Cast<U::AActor>(anchor.actor.Get());

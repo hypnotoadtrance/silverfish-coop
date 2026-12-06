@@ -424,7 +424,7 @@ namespace wipe_inventory = silverfish::native_resident_wipe_inventory;
         namespace guests = silverfish::native_host_guest_save;
         const auto refusal = [](std::string_view error) { return save::TitleResult{false, false, error}; };
         constexpr std::size_t first_guest = 8;
-        std::array<guests::TravelSave, 4> saves;
+        std::array<guests::TravelSave, resident_travel_guest_limit> saves;
         std::array<std::string_view, saves.size()> absent_guests;
         if (!resident_party_enabled() || !resident_wipe || !world || fields.count < first_guest ||
             fields.count > first_guest + 2 * saves.size() || (fields.count - first_guest) % 2)
