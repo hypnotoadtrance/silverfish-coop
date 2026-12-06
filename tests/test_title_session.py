@@ -577,8 +577,10 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_native_join_failure_returns_to_title_with_the_reason_and_can_retry(self):
         for error, code, hint in ((JoinRefused("wipe_in_progress"), "join_refused", "after they respawn"),
+                                  (JoinRefused("host_map_unavailable"), "join_refused", "Install the same map"),
+                                  (JoinRefused("host_map_unconfirmed"), "join_refused", "could not check the host's map"),
                                   (SteamLobbyChanged(), "steam_lobby_closed", "The Steam lobby closed")):
-            with self.subTest(code=code):
+            with self.subTest(code=code, reason=getattr(error, "reason", None)):
                 child = Child("join")
                 saved = self.directory.resolve()
                 wire = Mock(lease=7)
@@ -614,11 +616,11 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
                         returned.assert_awaited_once()
                         self.assertNotEqual(forms._generation, initial)
                         page = wire.reply.call_args.args[-1]
-                        self.assertIn(hint, page.note)
+                        self.assertIn(hint.casefold(), page.note.casefold())
                         self.assertEqual(page.focus, "join")
                         expected = dict(action="join", code=code, generation=initial, request_id=request)
                         if code == "join_refused":
-                            expected["reason"] = "wipe_in_progress"
+                            expected["reason"] = error.reason
                         self.assertEqual(self.status()["last_failure"], expected)
                         self.assertFalse(self.descriptor_path.exists())
                     finally:

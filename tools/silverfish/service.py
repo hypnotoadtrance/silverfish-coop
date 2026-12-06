@@ -7535,8 +7535,14 @@ class Client:
             installed = self.dynamic_maps and await native_map_preflight.wait_for_package(
                 self.bridge, destination, source_current=lambda: self.transport.game_access)
             if installed is not True or not self.transport.game_access:
+                if not self.transport.game_access:
+                    reason = "host_unavailable"
+                else:
+                    reason = "host_map_unavailable" if installed is False else "host_map_unconfirmed"
                 await self.transport.disconnect()
-                raise RuntimeError(f"The host's map is unavailable on this guest: {destination}")
+                package = destination if native_map_preflight.valid_campaign_package(destination) else None
+                self.control.event("guest_map_preflight_refused", package=package, reason=reason)
+                raise JoinRefused(reason)
             self.allowed_maps |= {destination}
         if self.zone_epoch and result["zone_epoch"] != self.zone_epoch:
             self.needs_travel = True

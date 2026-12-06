@@ -17,6 +17,7 @@ from tools.silverfish import (
     runtime, service,
 )
 from tools.silverfish.authored_loot import full_name
+from tools.silverfish.join_admission import JoinRefused
 from tools.silverfish.multi_host import MultiHost
 from tools.silverfish.travel import CROSSROADS, OBSERVATORY, PLAYTEST_MAPS
 
@@ -32,11 +33,11 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
     async def test_join_mounted_map_keeps_admission_until_registry_confirms_package(self):
         area = "/CommunityPack/Maps/Shelter"
         changes = (
-            (("unavailable", "world"), True, False),
-            (("missing",), False, False),
-            (("world",), False, True),
+            (("unavailable", "world"), None, False),
+            (("missing",), "host_map_unavailable", False),
+            (("world",), "host_unavailable", True),
         )
-        for statuses, joined, disconnected in changes:
+        for statuses, reason, disconnected in changes:
             with self.subTest(statuses=statuses, disconnected=disconnected):
                 client = self.guest(AsyncMock())
                 client.invite.update(guest_id="peer", credential="secret", game_build="build")
@@ -55,17 +56,33 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
                 admission = {"accepted": True, "session_id": "a" * 32, "zone_epoch": "b" * 32,
                              "character_id": "guest", "zone": area}
                 with patch.object(service, "open_admission", AsyncMock(return_value=admission)):
-                    if joined:
+                    if reason is None:
                         self.assertEqual(await client.connect(), admission)
                         self.assertIn(area, client.allowed_maps)
                         self.assertEqual(client.expected_zone, area)
                         client.transport.disconnect.assert_not_awaited()
                     else:
-                        with self.assertRaisesRegex(RuntimeError, "map is unavailable"):
+                        with self.assertRaises(JoinRefused) as refused:
                             await client.connect()
+                        self.assertEqual(refused.exception.reason, reason)
                         self.assertNotIn(area, client.allowed_maps)
                         client.transport.disconnect.assert_awaited_once()
+                        client.control.event.assert_called_once_with("guest_map_preflight_refused", package=area, reason=reason)
                 self.assertEqual(client.bridge.command.await_count, len(statuses))
+
+        client = self.guest(AsyncMock())
+        client.invite.update(guest_id="peer", credential="secret", game_build="build")
+        client.transport.runtime_id = None
+        client.transport.game_access = True
+        client.transport.disconnect = AsyncMock()
+        client.dynamic_maps = True
+        with (patch.object(service, "open_admission", AsyncMock(return_value=admission)),
+              patch.object(service.native_map_preflight, "wait_for_package", AsyncMock(return_value=None))):
+            with self.assertRaises(JoinRefused) as refused:
+                await client.connect()
+        self.assertEqual(refused.exception.reason, "host_map_unconfirmed")
+        self.assertNotIn(area, client.allowed_maps)
+        client.transport.disconnect.assert_awaited_once()
 
     async def test_guest_worker_failure_does_not_interrupt_session_or_leave_cleanup(self):
         client = self.guest(AsyncMock())

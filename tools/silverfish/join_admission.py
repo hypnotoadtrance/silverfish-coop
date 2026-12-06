@@ -5,6 +5,8 @@ ENROLLMENT_WAIT = 45.0
 
 REFUSAL_MESSAGES = {
     "host_unavailable": "The host's campaign is unavailable. Join again after the host reopens it.",
+    "host_map_unavailable": "The host's map is unavailable on this PC. Install the same map and content mods as the host, then rejoin.",
+    "host_map_unconfirmed": "Could not check the host's map. Wait for your game to finish loading, then try joining again.",
     "travel_in_progress": "The party is changing maps. Join again after it arrives.",
     "wipe_in_progress": "The party is recovering from a wipe. Join again after they respawn.",
     "party_full": "The campaign is full. Join again when a slot opens.",
