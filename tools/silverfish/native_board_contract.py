@@ -93,7 +93,7 @@ def require_visit(host, visit):
 
 
 def parse(fields):
-    if len(fields) not in (21, 22, 23, 24):
+    if not 21 <= len(fields) <= 25:
         raise ValueError("Invalid native board result")
     proof = dict(zip(("verb", "mode", "map", "pawn", "board", "quest", "state"), fields[1:8], strict=True))
     proof.update(zip(("step_before", "step_after", "expected_step"),
@@ -134,7 +134,15 @@ def parse(fields):
             or rewards and (proof["verb"] != "turnin" or proof["state"] == "already")):
         raise ValueError("Invalid stock board reward classes")
     proof["item_rewards"] = rewards
-    proof["followups"] = _parse_followups(fields[23] if len(fields) == 24 else "-", proof)
+    proof["followups"] = _parse_followups(fields[23] if len(fields) >= 24 else "-", proof)
+    if len(fields) == 25:
+        if ((proof["verb"], proof["mode"], proof["state"]) != ("turnin", "apply", "applied")
+                or not re.fullmatch(r"(?:0|[1-9][0-9]{0,9}),(?:0|[1-9][0-9]{0,9})", fields[24])):
+            raise ValueError("Invalid board callback reward")
+        cash, xp = map(int, fields[24].split(","))
+        if not (cash or xp) or max(proof["cash"] + cash, proof["xp"] + xp) >= 2**31:
+            raise ValueError("Invalid board callback reward totals")
+        proof["callback_rewards"] = cash, xp
     return proof
 
 
@@ -459,9 +467,9 @@ def _receipt(actor, before, result):
         raise RuntimeError("The stock board action differs from its inspected item rewards")
     if result.get("followups", []) != before.get("followups", []):
         raise RuntimeError("The stock board action differs from its inspected follow-ups")
-    cash, xp = result["cash"], result["xp"]
-    # A separate stock action can change the balance between inspection and apply.
-    # Use the game-thread balance at apply time and verify the exact reward delta.
+    bonus_cash, bonus_xp = result.get("callback_rewards", (0, 0))
+    cash, xp = result["cash"] + bonus_cash, result["xp"] + bonus_xp
+    # Use the apply-time balances to verify both the inspected payout and the authored bonus.
     if (result["cash_after"] - result["cash_before"], result["xp_after"] - result["xp_before"]) != (cash, xp):
         raise RuntimeError("The stock board action did not reconcile cash and XP")
     record = {"quest_id": result["quest"], "step": step, "actor": actor}

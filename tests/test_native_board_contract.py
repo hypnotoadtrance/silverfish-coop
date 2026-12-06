@@ -22,18 +22,23 @@ VISIT = "12" * 16
 
 
 def result(quest, verb, mode, before, expected, *, cash=0, xp=0, guid="-", board_name=BOARD,
-           raw_units=1, remaining=0, consumed=None, additional="-", rewards="-", followups=None, area=SHOPKEEP):
+           raw_units=1, remaining=0, consumed=None, additional="-", rewards="-", followups=None, area=SHOPKEEP,
+           callback=(0, 0)):
     applied = mode == "apply" and expected is not None
+    bonus_cash, bonus_xp = callback
     if consumed is None:
         consumed = guid if applied else "-"
     fields = (board.COMMAND, verb, mode, area, PAWN, board_name, quest,
               "already" if expected is None else "applied" if applied else "qualified", "-" if before is None else str(before),
               str(expected) if applied else "-" if before is None else str(before),
-              "-" if expected is None else str(expected), "17", str(17 + cash if applied else 17), "3", str(3 + xp if applied else 3),
+              "-" if expected is None else str(expected), "17", str(17 + cash + bonus_cash if applied else 17),
+              "3", str(3 + xp + bonus_xp if applied else 3),
               str(cash), str(xp), guid, str(raw_units) if guid != "-" else "-",
               str(remaining) if guid != "-" else "-", consumed, additional, rewards)
-    if followups is not None:
-        fields = (*fields, followups)
+    if followups is not None or callback != (0, 0):
+        fields = (*fields, followups or "-")
+    if callback != (0, 0):
+        fields = (*fields, f"{bonus_cash},{bonus_xp}")
     return {"state": "hosting", "map": area, board.KEY: board.parse(fields)}
 
 
@@ -349,6 +354,38 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.command.await_count, 5)
         host.checkpoint_native.assert_not_awaited()
         host.checkpoint.assert_not_called()
+
+    async def test_board_callback_bonus_settles_with_stock_payout_and_replays_once(self):
+        host = self.host()
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            result(EYE, "turnin", "inspect", 2, board.COMPLETE, cash=100, xp=1),
+            result(EYE, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, callback=(23, 2)),
+            result(EYE, "turnin", "inspect", board.COMPLETE, None),
+        ]))
+        paid = await board.perform(host, bridge, "guest", "turnin", EYE)
+        replay = await board.perform(host, bridge, "guest", "turnin", EYE)
+        self.assertEqual((paid["step"], paid["cash"], paid["xp"], paid["wallet"]),
+                         (board.COMPLETE, 123, 3, 140))
+        self.assertEqual(replay, {**paid, "effect": "native_quest_already_settled"})
+        self.assertEqual(host.party["economy"]["wallet"], 140)
+        self.assertEqual(host.party["players"]["guest"][native_rewards.PENDING], 3)
+        self.assertEqual(host.party["players"]["host"]["quest_xp"], 3)
+        self.assertFalse(host.stopping or host.native_checkpoint_unsafe)
+        self.assertEqual(bridge.command.await_count, 3)
+        host.checkpoint_native.assert_not_awaited()
+
+    def test_board_callback_bonus_requires_an_applied_turnin_and_exact_balances(self):
+        for verb, mode in (("turnin", "inspect"), ("start", "apply")):
+            with self.subTest(verb=verb, mode=mode):
+                with self.assertRaisesRegex(ValueError, "board callback reward"):
+                    result(EYE, verb, mode, 2 if verb == "turnin" else None,
+                           board.COMPLETE if verb == "turnin" else 1, callback=(23, 2))
+        before = result(EYE, "turnin", "inspect", 2, board.COMPLETE, cash=100, xp=1)[board.KEY]
+        applied = result(EYE, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, callback=(23, 2))[board.KEY]
+        with self.assertRaisesRegex(RuntimeError, "did not reconcile cash and XP"):
+            board._receipt("guest", before, {**applied, "cash_after": applied["cash_after"] + 1})
+        with self.assertRaisesRegex(RuntimeError, "differs from its inspected recipe"):
+            board._receipt("guest", before, {**applied, "cash": applied["cash"] + 1})
 
     async def test_black_market_turnin_checks_the_live_dead_drop_before_returning_a_retained_receipt(self):
         host = self.host()

@@ -1083,6 +1083,7 @@ namespace
         std::string_view state = "already";
         std::optional<int> before, after, expected;
         int cash_before{}, cash_after{}, xp_before{}, xp_after{}, cash{}, xp{};
+        int callback_cash{}, callback_xp{};
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
         std::vector<silverfish::loot_escrow::StockRow> guest_awards, guest_remainders;
@@ -1114,10 +1115,13 @@ namespace
             std::string_view verb, std::string_view mode) const
         {
             const Deposit* first = deposits.empty() ? nullptr : &deposits.front();
-            return std::format("native-board-contract\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            auto row = std::format("native-board-contract\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 verb, mode, map, pawn, board, quest, state, number(before), number(after), number(expected), cash_before, cash_after,
                 xp_before, xp_after, cash, xp, first ? guid_text(first->item.guid) : "-", first ? number(first->item.units) : "-",
                 first ? number(first->remaining) : "-", first ? guid_text(first->consumed) : "-", additional(true), rewards, followups);
+            if (callback_cash || callback_xp) row.append(std::format("\t{},{}", callback_cash, callback_xp));
+            row.push_back('\n');
+            return row;
         }
     };
 
@@ -1656,12 +1660,15 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
         return world_lease.Get() == room->world && save_lease.Get() == room->save && board_lease.Get() == room->board.actor &&
             unchanged(*room, host, pawn, board, source);
     };
-    const auto verify_result = [&] {
+    const auto read_result = [&] {
         const auto* row = active.get(*key);
         proof.after = row ? std::optional{fields.step->GetPropertyValueInContainer(row)} : std::nullopt;
         proof.cash_after = flag_value(flags, cash_key()).value_or(0);
         proof.xp_after = flag_value(flags, xp_key()).value_or(0);
-        return proof.after == proof.expected && proof.cash_after == proof.cash_before + proof.cash &&
+        return proof.after == proof.expected;
+    };
+    const auto verify_payout = [&] {
+        return read_result() && proof.cash_after == proof.cash_before + proof.cash &&
             proof.xp_after == proof.xp_before + proof.xp;
     };
     try
@@ -1700,7 +1707,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 if (!actual || *actual != owned) return unverified();
             }
             if (std::ranges::any_of(qualifying->followups, [](const auto& next) { return !next.table.empty(); }) &&
-                (!still_bound() || !verify_result())) return unverified();
+                (!still_bound() || !verify_payout())) return unverified();
             for (const auto& next : qualifying->followups)
             {
                 const auto* row = active.get(next.key);
@@ -1723,8 +1730,9 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 return unverified("mutation_unverified_scientist_drive_update");
             if (!callbacks.empty())
             {
-                if (!still_bound() || !verify_result() || !configure(room->board))
+                if (!still_bound() || !configure(room->board) || !still_bound() || !verify_payout())
                     return unverified("mutation_unverified_board_turnin_callback_scope");
+                const auto paid_cash = proof.cash_after, paid_xp = proof.xp_after;
                 for (const auto& callback : callbacks)
                 {
                     if (!still_bound()) return unverified("mutation_unverified_board_turnin_callback_scope");
@@ -1736,9 +1744,17 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                     auto parameter = *key;
                     callback.receiver.Get()->ProcessEvent(static_cast<U::UFunction*>(callback.function.Get()), &parameter);
                 }
+                if (!still_bound() || !read_result()) return unverified();
+                // The verified stock payout and the synchronous authored bonus share one receipt.
+                const auto extra_cash = static_cast<std::int64_t>(proof.cash_after) - paid_cash;
+                const auto extra_xp = static_cast<std::int64_t>(proof.xp_after) - paid_xp;
+                if (extra_cash < 0 || extra_xp < 0 || !std::in_range<int>(proof.cash + extra_cash) ||
+                    !std::in_range<int>(proof.xp + extra_xp)) return unverified();
+                proof.callback_cash = static_cast<int>(extra_cash);
+                proof.callback_xp = static_cast<int>(extra_xp);
             }
         }
-        if (!still_bound() || !verify_result()) return unverified();
+        if (callbacks.empty() && (!still_bound() || !verify_payout())) return unverified();
         for (const auto& effect : expected_effects)
             if (flag_value(flags, effect.key) != effect.amount) return unverified();
     }
