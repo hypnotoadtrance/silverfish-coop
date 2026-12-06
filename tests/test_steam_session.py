@@ -864,6 +864,94 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest.transport.lobby)
         self.assertEqual(list(mailbox.iterdir()), [])
 
+    async def test_native_title_waits_for_lobby_details_before_binding_a_guest_relay(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="public")
+        listing = await guest.title_join.public_lobbies()
+        self.assertEqual([row.lobby for row in listing], [LOBBY])
+        read = guest_api.lobby_data
+        delayed = asyncio.Event()
+        roster_delayed = asyncio.Event()
+        metadata_ready = False
+        roster_ready = False
+
+        def metadata(lobby, key):
+            if not metadata_ready and key in {_METADATA_KEY, _BUILD_KEY}:
+                delayed.set()
+                return ""
+            return read(lobby, key)
+
+        def members(lobby):
+            if not roster_ready:
+                roster_delayed.set()
+                return {HOST}
+            return set(self.platform.members)
+
+        with (patch.object(guest_api, "lobby_data", side_effect=metadata),
+              patch.object(guest_api, "lobby_members", side_effect=members)):
+            task = asyncio.create_task(guest.title_join.open_lobby(LOBBY))
+            try:
+                await asyncio.wait_for(delayed.wait(), 1)
+                self.assertFalse(task.done())
+                self.assertIsNone(guest.transport._guest)
+                metadata_ready = True
+                await asyncio.wait_for(roster_delayed.wait(), 1)
+                self.assertFalse(task.done())
+                self.assertIsNone(guest._route)
+                roster_ready = True
+                route = await asyncio.wait_for(task, 1)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+        self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, fingerprint))
+        await guest.title_join.cancel_title_route(route)
+        self.assertIsNone(guest.transport.lobby)
+
+    async def test_native_title_preserves_a_new_invite_while_the_previous_lobby_opens(self):
+        host_api, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        await host.transport.host(32124, fingerprint="e" * 64, access="invite")
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(guest.title_join.poll_invite)
+        enter = guest_api.join_lobby
+        opening = asyncio.Event()
+        newer = LOBBY + 1
+
+        def hold_callback(lobby):
+            handle = enter(lobby)
+            opening.set()
+            return handle
+
+        with patch.object(guest_api, "join_lobby", side_effect=hold_callback):
+            first = asyncio.create_task(guest.title_join.take_invite())
+            try:
+                await asyncio.wait_for(opening.wait(), 1)
+                guest.transport._callback(_CALLBACK_INVITE, struct.pack("<QQ", newer, HOST), 0)
+                route = await asyncio.wait_for(first, 1)
+            finally:
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+        self.assertEqual(route.lobby, LOBBY)
+        self.assertFalse(guest.title_join.poll_invite())
+        await guest.title_join.cancel_title_route(route)
+        self.assertTrue(guest.title_join.poll_invite())
+        host.transport.leave()
+
+        def create_replacement(*, access):
+            self.platform.members.add(HOST)
+            host_api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, newer), 25))
+            return 25
+
+        fingerprint = "f" * 64
+        with patch.object(host_api, "create_lobby", side_effect=create_replacement):
+            await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        replacement = await guest.title_join.take_invite()
+        self.assertEqual((replacement.lobby, replacement.peer_id, replacement.fingerprint), (newer, HOST, fingerprint))
+        await guest.title_join.cancel_title_route(replacement)
+
     async def test_native_public_protected_lobby_prompts_only_after_the_host_requests_password(self):
         _, host, _ = await self.start(HOST, native_title=True)
         _, guest, mailbox = await self.start(GUEST, native_title=True)

@@ -302,6 +302,8 @@ For remote avatars, reuse the stock NPC poses and animations for actions that NP
 
 ## Steam title and save routing
 
+After Steam accepts a guest's lobby entry, wait for its owner, build, campaign marker, and complete membership before opening the title relay. The running guest recovery uses the same checks and keeps its existing endpoint. A confirmed change to the selected Public lobby or pinned campaign is rejected. Preserve newer Steam invites received during a title lookup so cancelling an earlier draft leaves the newer invite available.
+
 The target is the original Steam installation and one running game process per player. The stock title offers Singleplayer and Multiplayer. Both modes use the player's existing graphics, audio, input, and other local preferences. Singleplayer uses its existing campaign save path. Multiplayer selects the private co-op campaign save directory before opening Host or Join and keeps that selection through play, checkpointing, and travel. Returning to Singleplayer requires closing the co-op network session, draining its saves, and restoring the stock title's save selection.
 
 The stock `Find_MostRecentSaveFile` first enumerates `GetProjectSavedDirectory()/SaveGames/` for `.sav` files, then checks and loads each candidate by slot. Manage Saves also enumerates that directory. Stock save and delete paths address slots directly. The co-op route needs to cover physical enumeration and campaign slot reads and writes, and handle the stock `Config` slot explicitly so changing modes preserves the player's local preferences. Both modes can use the same campaign slot names and stock save format in separate directories.

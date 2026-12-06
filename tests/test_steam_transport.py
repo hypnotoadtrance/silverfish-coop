@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from tools.silverfish import link, steam_transport as relay, steamworks
 from tools.silverfish.steam_transport import (
     SteamBuildMismatch,
+    SteamLobbyUnavailable,
     SteamTransport,
     SteamTransportError,
     _CALLBACK_CREATED,
@@ -806,8 +807,15 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
         platform = Platform()
         host, guest = await self.start(platform.client(HOST)), await self.start(platform.client(GUEST))
         await host.host(32124, fingerprint=FINGERPRINT, access="invite")
-        for data, version in (("", None), (f"rc-abc1234:{BUILD}", "rc-abc1234"),
-                              (f"{VERSION}:{'1' * 64}", VERSION)):
+        platform.metadata[_BUILD_KEY] = ""
+        with patch.object(relay, "_LOBBY_TIMEOUT", .05):
+            with self.assertRaisesRegex(SteamLobbyUnavailable, "not provided the lobby details"):
+                await guest.join(LOBBY)
+        self.assertIsNone(guest.lobby)
+        self.assertIsNone(guest._guest)
+        self.assertEqual(platform.members, {HOST})
+
+        for data, version in ((f"rc-abc1234:{BUILD}", "rc-abc1234"), (f"{VERSION}:{'1' * 64}", VERSION)):
             with self.subTest(data=data):
                 platform.metadata[_BUILD_KEY] = data
                 with self.assertRaises(SteamBuildMismatch) as refused:

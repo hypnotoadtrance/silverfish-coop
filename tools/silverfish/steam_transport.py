@@ -344,8 +344,8 @@ class SteamTransport:
     def _display_name(value: str) -> str:
         return "".join(char for char in value if char.isprintable()).strip()[:26] or "Silverfish player"
 
-    def _lobby_build(self, lobby: int) -> tuple[str | None, bool]:
-        version, _, fingerprint = self.api.lobby_data(lobby, _BUILD_KEY).partition(":")
+    def _lobby_build(self, metadata: str) -> tuple[str | None, bool]:
+        version, _, fingerprint = metadata.partition(":")
         if not MOD_VERSION.fullmatch(version) or not _FINGERPRINT.fullmatch(fingerprint):
             return None, False
         return version, (version, fingerprint) == (self.version, self._build)
@@ -376,35 +376,57 @@ class SteamTransport:
             # Steam only exposes GetLobbyOwner to members. join() verifies the owner after entry.
             marker = _DISCOVERY_MARKER.fullmatch(self.api.lobby_data(lobby, _METADATA_KEY))
             if marker and _steam_id(host_id := int(marker[1])) and host_id != self.api.local_id:
-                version, compatible = self._lobby_build(lobby)
+                version, compatible = self._lobby_build(self.api.lobby_data(lobby, _BUILD_KEY))
                 results.append(PublicLobby(lobby, self._display_name(self.api.lobby_data(lobby, _HOST_NAME)),
                                            version, compatible, host_id, marker[2]))
         return tuple(results)
 
-    async def _restore_running_membership(self, route: SteamRoute, generation: int) -> None:
-        lobby = route.lobby
-        marker = f"{_METADATA_VERSION}:{route.peer_id}:{route.fingerprint}"
-        expected_build = f"{self.version}:{self._build}"
+    async def _wait_for_guest_membership(self, lobby: int, generation: int, *,
+                                         public_listing: PublicLobby | None,
+                                         recovering: SteamRoute | None) -> tuple[int, str]:
+        expected = None
+        if public_listing is not None:
+            expected = public_listing.owner, public_listing.fingerprint
+        elif recovering is not None:
+            expected = recovering.peer_id, recovering.fingerprint
         deadline = time.monotonic() + _LOBBY_TIMEOUT
         while generation == self._generation and self.lobby == lobby:
             owner = self.api.lobby_owner(lobby)
-            received_marker = self.api.lobby_data(lobby, _METADATA_KEY)
+            marker = self.api.lobby_data(lobby, _METADATA_KEY)
+            identity = _DISCOVERY_MARKER.fullmatch(marker)
+            advertised = (int(identity[1]), identity[2]) if identity else None
+            if (owner and (not _steam_id(owner) or owner == self.api.local_id)
+                    or marker and (advertised is None or not _steam_id(advertised[0])
+                                   or advertised[0] == self.api.local_id)):
+                raise SteamTransportError("The Steam lobby is not a compatible Silverfish co-op session.")
+            if expected is not None and ((owner and owner != expected[0])
+                                         or (advertised is not None and advertised != expected)):
+                if recovering is not None:
+                    raise SteamLobbyChanged("This Steam lobby no longer identifies the campaign you left.")
+                raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
+            if owner and advertised is not None and owner != advertised[0]:
+                raise SteamTransportError("The Steam lobby is not a compatible Silverfish co-op session.")
+
             build = self.api.lobby_data(lobby, _BUILD_KEY)
-            if (owner and owner != route.peer_id) or (received_marker and received_marker != marker):
-                raise SteamLobbyChanged("This Steam lobby no longer identifies the campaign you left.")
-            if build and build != expected_build:
-                raise SteamBuildMismatch(self._lobby_build(lobby)[0])
-            if owner == route.peer_id and received_marker == marker and build == expected_build:
+            if build:
+                version, compatible = self._lobby_build(build)
+                if not compatible:
+                    raise SteamBuildMismatch(version)
+            if owner and advertised is not None and build:
+                if public_listing is not None and self.api.lobby_data(lobby, _PUBLIC_KEY) != _METADATA_VERSION:
+                    raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
                 members = set(self.api.lobby_members(lobby))
                 if (len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
                         and {owner, self.api.local_id} <= members and self.api.lobby_owner(lobby) == owner):
                     self._owner, self._members = owner, members
-                    return
+                    return advertised
+
+            # Steam may announce successful entry before all lobby data is populated.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise SteamLobbyUnavailable("Steam has not restored the lobby details yet.")
+                raise SteamLobbyUnavailable("Steam has not provided the lobby details yet.")
             await asyncio.sleep(min(_ROSTER_INTERVAL, remaining))
-        raise SteamLobbyChanged("The Steam lobby closed while restoring the game connection.")
+        raise SteamLobbyChanged("The Steam lobby closed while preparing the game connection.")
 
     async def join(self, lobby: int, *, public_listing: PublicLobby | None = None,
                    recovering: SteamRoute | None = None) -> SteamRoute:
@@ -418,36 +440,12 @@ class SteamTransport:
         retained = (recovering is not None and recovering is self._running_guest_route
                     and self._guest_lobby_left == lobby and self._guest is not None and public_listing is None)
         try:
+            owner, fingerprint = await self._wait_for_guest_membership(
+                lobby, generation, public_listing=public_listing, recovering=recovering,
+            )
             if retained:
-                # The relay stays paused until both campaign identity and membership are visible.
-                await self._restore_running_membership(recovering, generation)
                 self._guest_lobby_left = None
                 return recovering
-            owner = self.api.lobby_owner(lobby)
-            marker = self.api.lobby_data(lobby, _METADATA_KEY)
-            version, member, fingerprint = marker.split(":", 2) if marker.count(":") == 2 else ("", "", "")
-            if (
-                not _steam_id(owner)
-                or owner == self.api.local_id
-                or version != _METADATA_VERSION
-                or member != str(owner)
-                or not _FINGERPRINT.fullmatch(fingerprint)
-                or self.api.lobby_owner(lobby) != owner
-            ):
-                raise SteamTransportError("The Steam lobby is not a compatible Silverfish co-op session.")
-            host_version, compatible = self._lobby_build(lobby)
-            if not compatible:
-                raise SteamBuildMismatch(host_version)
-            if public_listing is not None and (
-                    (owner, fingerprint) != (public_listing.owner, public_listing.fingerprint)
-                    or self.api.lobby_data(lobby, _PUBLIC_KEY) != _METADATA_VERSION):
-                raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
-            if recovering is not None and (owner, fingerprint) != (recovering.peer_id, recovering.fingerprint):
-                raise SteamLobbyChanged("This Steam lobby no longer identifies the campaign you left.")
-            self._owner = owner
-            self._refresh_roster()
-            if not self._allowed(owner):
-                raise SteamTransportError("The Steam lobby host is unavailable.")
             transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
                 lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
             )
