@@ -637,6 +637,38 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(send.call_count, 1)
             self.assertLess(len(send.call_args.args[0]), 160)
 
+    async def test_heartbeat_leaves_with_a_bulk_stream_under_a_tight_budget(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.host._protocols[self.request["guest_id"]]
+        quic = protocol._quic
+        pending = quic._datagrams_pending
+        game = Random(7).randbytes(link._FRAGMENT_SIZE)
+        bulk = bytes(2 * link._STREAM_RESERVATION_BYTES)
+        now = protocol._loop.time()
+        original_departed = protocol._stats.relay_queue_departed_frames
+        with (patch.object(protocol._loop, "time", return_value=now) as clock,
+              patch.object(quic._loss._pacer, "next_send_time", return_value=None),
+              patch.object(quic, "_write_ack_frame"),
+              patch.object(quic, "_write_connection_limits"),
+              patch.object(protocol, "_transmit_soon"),
+              patch.object(protocol._transport, "sendto") as send):
+            protocol.forward_game_packet(game)
+            game_pending = list(pending)
+            clock.return_value += .01
+            self.assertTrue(protocol._queue_presentation(link._HEARTBEAT_HEADER, link._HEARTBEAT_SEQUENCE.pack(10)))
+            stream_id = quic.get_next_available_stream_id()
+            with patch.object(protocol, "transmit"):
+                protocol._send_action_stream(stream_id, bulk)
+            with patch.object(quic._loss._cc, "congestion_window", quic._loss.bytes_in_flight + 160):
+                protocol.transmit()
+            self.assertEqual(list(pending), game_pending)
+            self.assertEqual(list(protocol._game_enqueued), [now])
+            self.assertEqual(protocol._next_game_expiry, now + link._GAME_QUEUE_AGE)
+            self.assertEqual(protocol._stats.relay_queue_departed_frames, original_departed + 1)
+            self.assertGreater(quic._streams[stream_id].sender.highest_offset, 0)
+            self.assertEqual(protocol._stats.large_interaction_priority_passes, 1)
+            self.assertEqual(send.call_count, 1)
+
     async def test_prop_pose_replaces_pending_pose_without_growing_the_queue(self):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol

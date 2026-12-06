@@ -1254,14 +1254,22 @@ class _LinkProtocol(QuicConnectionProtocol):
                 ready.add(stream_id)
         return ready
 
-    def _transmit_priority_streams(self, pending: deque[bytes], stream_ids: set[int]) -> None:
+    def _transmit_priority_streams(
+        self, pending: deque[bytes], stream_ids: set[int], *, heartbeat_at: float | None = None
+    ) -> None:
         quic = self._quic
         queue = quic._streams_queue
+        heartbeat = heartbeat_at is not None and bool(pending) and pending[0].startswith(_HEARTBEAT_HEADER)
         quic._streams_queue = [stream for stream in queue if stream.stream_id in stream_ids]
-        quic._datagrams_pending = deque()
+        quic._datagrams_pending = deque((pending[0],)) if heartbeat else deque()
         try:
-            super().transmit()
+            if heartbeat:
+                self._transmit_datagrams(heartbeat_at)
+            else:
+                super().transmit()
         finally:
+            if heartbeat and not quic._datagrams_pending:
+                pending.popleft()
             quic._datagrams_pending = pending
             # Keep aioquic's order and finished-stream removals for the streams it serviced.
             deferred = [stream for stream in queue if stream.stream_id not in stream_ids]
@@ -1273,11 +1281,11 @@ class _LinkProtocol(QuicConnectionProtocol):
         sender = stream.sender
         before = sender.next_offset, sender._pending_eof
         remote_limit = stream.max_stream_data_remote
-        # Give one large action or snapshot a bounded pass ahead of datagrams.
-        # aioquic still applies the peer's flow limits and normal congestion control.
+        # Share the reservation with a queued heartbeat before sending bulk data.
+        # Leave Unreal datagrams for the next pass and keep QUIC's flow limits.
         stream.max_stream_data_remote = min(remote_limit, before[0] + _STREAM_RESERVATION_BYTES)
         try:
-            self._transmit_priority_streams(pending, {stream_id})
+            self._transmit_priority_streams(pending, {stream_id}, heartbeat_at=now)
         finally:
             stream.max_stream_data_remote = remote_limit
         if before == (sender.next_offset, sender._pending_eof):
@@ -1465,6 +1473,11 @@ class _LinkProtocol(QuicConnectionProtocol):
             oldest = min(reserved, key=lambda stream_id: (self._reserved_streams[stream_id].ready_at, stream_id))
             if self._transmit_stream_reservation(oldest, pending, now):
                 return
+        self._transmit_datagrams(now)
+
+    def _transmit_datagrams(self, now: float) -> None:
+        pending = self._quic._datagrams_pending
+        queued = len(pending)
         timing = self._heartbeat_timing
         trace = self._packet_mix_trace
         measured_frames = tuple(pending) if trace is not None and trace.capture.active and pending else ()
@@ -1480,8 +1493,7 @@ class _LinkProtocol(QuicConnectionProtocol):
             super().transmit()
         finally:
             # aioquic consumes only the front of the pending datagram queue.
-            pending = self._quic._datagrams_pending
-            departed = len(self._game_enqueued) - len(pending)
+            departed = queued - len(self._quic._datagrams_pending)
             if pulse is not None:
                 timing.finish_handoff(pulse[1], departed > pulse[0])
             if measured_frames and departed > 0:
@@ -1503,7 +1515,7 @@ class _LinkProtocol(QuicConnectionProtocol):
                 stats.relay_queue_departed_frames += departed
                 stats.relay_queue_wait_total_ns += int(waited * 1_000_000_000)
                 stats.relay_queue_wait_max_ns = max(stats.relay_queue_wait_max_ns, int((now - oldest) * 1_000_000_000))
-            if not pending:
+            if not self._game_enqueued:
                 self._next_game_expiry = None
 
     def _admission_payload(self, event: events.StreamDataReceived) -> bytes | None:
