@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import ipaddress
 import re
@@ -172,6 +172,8 @@ class SteamTransport:
         self.pending_invites: asyncio.Queue[SteamInvite] = asyncio.Queue(maxsize=4)
         self.lobby: int | None = None
         self._guest_lobby_left: int | None = None
+        self._running_guest_route: SteamRoute | None = None
+        self._running_guest_departure = asyncio.Event()
         self._local_lobby_exit: tuple[int, float] | None = None
         self._owner_lobby_exit: float | None = None
         self._host: tuple[str, int] | None = None
@@ -406,14 +408,20 @@ class SteamTransport:
             self._refresh_roster()
             if not self._allowed(owner):
                 raise SteamTransportError("The Steam lobby host is unavailable.")
-            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
-            )
-            ignore_peer_resets(transport)
-            if generation != self._generation:
-                transport.close()
-                raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
+            transport = None
+            if (recovering is not None and recovering is self._running_guest_route
+                    and self._guest_lobby_left == lobby):
+                transport = self._guest
+            if transport is None:
+                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: _Udp(self._guest_udp), local_addr=(_LOOPBACK, 0),
+                )
+                ignore_peer_resets(transport)
+                if generation != self._generation:
+                    transport.close()
+                    raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
             self._guest = transport
+            self._guest_lobby_left = None
             return SteamRoute(lobby, owner, _LOOPBACK, transport.get_extra_info("sockname")[1], fingerprint)
         except BaseException:
             if generation == self._generation:
@@ -440,7 +448,38 @@ class SteamTransport:
                 return str(peer), name or "Steam player"
         return None
 
+    @asynccontextmanager
+    async def maintain_guest_relay(self, route: SteamRoute):
+        """Keep the running game's UDP address across a confirmed, recoverable departure."""
+        self._running_guest_route = route
+        self._running_guest_departure.clear()
+        recovery = asyncio.create_task(self._recover_running_guest(route))
+        try:
+            yield
+        finally:
+            self._running_guest_route = None
+            recovery.cancel()
+            with suppress(asyncio.CancelledError):
+                await recovery
+
+    async def _recover_running_guest(self, route: SteamRoute) -> None:
+        while True:
+            await self._running_guest_departure.wait()
+            self._running_guest_departure.clear()
+            if self.lobby is not None or self._guest_lobby_left != route.lobby:
+                continue
+            try:
+                if await self.join(route.lobby, recovering=route) == route:
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                pass
+            self.leave()
+            return
+
     def leave(self) -> None:
+        self._release_lobby()
+
+    def _release_lobby(self, *, retain_guest: bool = False) -> None:
         self._generation += 1
         self._guest_lobby_left = None
         self._local_lobby_exit = None
@@ -449,16 +488,17 @@ class SteamTransport:
         for call in self._calls.values():
             if not call.result.done():
                 call.result.set_exception(SteamTransportError("The Steam lobby request was cancelled."))
-        if self._guest is not None:
-            self._guest.close()
-            self._guest = None
+        if not retain_guest:
+            if self._guest is not None:
+                self._guest.close()
+                self._guest = None
+            self._guest_flows.clear()
+            self._guest_sources.clear()
         for flow in self._host_flows.values():
             flow.transport.close()
         self._host_flows.clear()
         for key in tuple(self._opening_host_flows):
             self._cancel_opening_host_flow(key)
-        self._guest_flows.clear()
-        self._guest_sources.clear()
         self._members.clear()
         self._missing_relay_peers.clear()
         self._owner = None
@@ -514,8 +554,12 @@ class SteamTransport:
             elif self.api.local_id not in members:
                 retry = (self.lobby if self._guest is not None and local_change & _ROSTER_LEFT
                          and not local_change & _ROSTER_DENIED else None)
-                self.leave()
+                retain_guest = (retry is not None and self._running_guest_route is not None
+                                and self._running_guest_route.lobby == retry)
+                self._release_lobby(retain_guest=retain_guest)
                 self._guest_lobby_left = retry
+                if retain_guest:
+                    self._running_guest_departure.set()
                 return
         if explicit_exit and departed == self._owner and departed != self.api.local_id:
             self._owner_lobby_exit = now + _RELAY_ABSENCE_GRACE

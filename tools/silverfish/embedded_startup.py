@@ -664,6 +664,8 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
                         active_connection = rebind_steam_connection(connection, route)
                     if route is not None:
                         host_route_closed = partial(steam.guest_relay_closed, route)
+                        if native_title:
+                            await scope.enter_async_context(steam.transport.maintain_guest_relay(route))
                 engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=directory,
                                         resident_role=ResidentRole.GUEST)
                 await engine.observe_title()

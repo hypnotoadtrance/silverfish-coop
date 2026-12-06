@@ -31,7 +31,7 @@ from tools.silverfish.title_session import STATUS_FILE, SessionPlan, TitleSessio
 from tools.silverfish.travel import OBSERVATORY
 
 from tests.test_party_members import connection as native_connection, snapshot as native_census
-from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, VERSION, Platform
+from tests.test_steam_transport import BUILD, GUEST, HOST, LOBBY, VERSION, Inbox, Platform
 from tests.test_title_handoff import ready as stock_title
 
 
@@ -1429,6 +1429,86 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)
 
+    async def test_running_steam_guest_recovers_its_existing_link_after_losing_membership(self):
+        host_api, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        identity = link.make_server_identity()
+        fingerprint = sha256(identity.certificate_pem.encode()).hexdigest()
+        loop = asyncio.get_running_loop()
+        host_game, host_packets = await loop.create_datagram_endpoint(Inbox, local_addr=("127.0.0.1", 0))
+        guest_game, guest_packets = await loop.create_datagram_endpoint(Inbox, local_addr=("127.0.0.1", 0))
+        self.addCleanup(host_game.close)
+        self.addCleanup(guest_game.close)
+        admit = Mock(return_value={"accepted": True, "character_id": "fixture-character"})
+        handle_request = Mock(side_effect=lambda member, _: {"member": member})
+        server = await link.start_host("127.0.0.1", 0, *host_game.get_extra_info("sockname"), identity, admit,
+                                       on_request=handle_request)
+        wire = await link.start_client()
+        self.addAsyncCleanup(server.close)
+        self.addAsyncCleanup(wire.close)
+        await host.transport.host(server.address[1], fingerprint=fingerprint, access="public")
+        await guest.title_join.public_lobbies()
+        route = await guest.title_join.open_lobby(LOBBY)
+        request = {"guest_id": "fixture-guest", "credential": "x" * 32, "character_id": "fixture-character",
+                   "protocol_version": service.PROTOCOL, "game_build": BUILD}
+        stop_reason = None
+
+        def membership_lost():
+            self.platform.members.remove(GUEST)
+            event = (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0)
+            host_api.callbacks.append(event)
+            guest_api.callbacks.append(event)
+
+        async with guest.playing(route.host, route.port, role="guest",
+                                 guest_stop_reason=lambda: stop_reason):
+            async with guest.transport.maintain_guest_relay(route):
+                self.assertTrue((await wire.connect(route.host, route.port, identity.certificate_pem,
+                                                    request))["accepted"])
+                original_protocol = wire._protocol
+                original_relay = guest.transport._guest
+                original_game_endpoint = server.guest_endpoint(request["guest_id"])
+                guest_game.sendto(b"before", wire.address)
+                self.assertEqual(await host_packets.receive(), (b"before", original_game_endpoint))
+                self.assertTrue(host.transport._host_flows)
+
+                # Complete the existing Steam call only after both roster
+                # handlers have seen the loss and the host has closed its socket.
+                with patch.object(guest_api, "join_lobby", return_value=26) as rejoin:
+                    membership_lost()
+                    await self.ready(lambda: rejoin.called and not host.transport._host_flows)
+                    self.assertFalse(guest.guest_relay_closed(route))
+                    self.assertIs(guest.transport._guest, original_relay)
+                    self.assertIsNone(guest.transport.lobby)
+                    action = {"action": "test-connection"}
+                    async with asyncio.TaskGroup() as inflight:
+                        reply = inflight.create_task(wire.request(action))
+                        await asyncio.sleep(0)
+                        handle_request.assert_not_called()
+                        self.platform.members.add(GUEST)
+                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 26))
+                        await self.ready(lambda: guest.transport.lobby == LOBBY)
+                    self.assertEqual(reply.result(), {"member": request["guest_id"]})
+                    handle_request.assert_called_once_with(request["guest_id"], action)
+                    rejoin.assert_called_once_with(LOBBY)
+                self.assertIs(guest.transport._guest, original_relay)
+                self.assertEqual(guest.transport._guest.get_extra_info("sockname"), (route.host, route.port))
+                guest_game.sendto(b"after", wire.address)
+                self.assertEqual(await host_packets.receive(), (b"after", original_game_endpoint))
+                host_game.sendto(b"still admitted", original_game_endpoint)
+                self.assertEqual((await guest_packets.receive())[0], b"still admitted")
+                self.assertIs(wire._protocol, original_protocol)
+                admit.assert_called_once()
+
+                newer = LOBBY + 1
+                guest.transport.queue_invite(newer)
+                self.platform.metadata[_METADATA_KEY] = f"1:{HOST}:{'f' * 64}"
+                membership_lost()
+                await self.ready(lambda: guest.guest_relay_closed(route))
+                self.assertIsNone(guest.transport._guest)
+                stop_reason = native_session_exit.HOST_UNREACHABLE
+        self.assertTrue(guest.title_join.poll_invite())
+        self.assertEqual(guest.title_join._invite[0], newer)
+
     async def test_confirmed_steam_lobby_closure_releases_the_running_guest(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
@@ -1444,8 +1524,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         player.host_session = "a" * 32
         player.game_visit = player.host_session, "b" * 32, OBSERVATORY
         player.service_requests = AsyncMock()
-        async with guest.playing(route.host, route.port, role="guest",
-                                 guest_stop_reason=lambda: player.session_stop_reason):
+        async with (guest.playing(route.host, route.port, role="guest",
+                                  guest_stop_reason=lambda: player.session_stop_reason),
+                    guest.transport.maintain_guest_relay(route)):
             self.platform.members.remove(HOST)
             guest.transport._refresh_roster()
             self.assertEqual(guest.transport.lobby, LOBBY)
@@ -1603,6 +1684,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, fingerprint))
                     self.assertEqual(connection.details["port"], route.port)
                     self.assertFalse(host_route_closed())
+                    self.assertIs(guest.transport._running_guest_route, route)
                     verified = await service._character_catalog(connection.session(), None, None)
                     self.assertEqual(verified["characters"], [{"character_id": character, "name": created.name}])
                     return "guest_left"
@@ -1614,6 +1696,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 start.assert_awaited_once()
                 engine.observe_title.assert_awaited_once()
                 enroll_again.assert_not_awaited()
+        self.assertIsNone(guest.transport._running_guest_route)
         self.assertIsNone(guest.transport.lobby)
 
     async def test_failed_saved_character_recovery_keeps_a_newer_steam_invite(self):
