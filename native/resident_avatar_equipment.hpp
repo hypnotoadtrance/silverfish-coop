@@ -21,6 +21,7 @@ namespace silverfish::resident_avatar_equipment
         const std::array<double, 3>& angles, double recovery);
     void retain(RC::Unreal::UWorld* world, std::string_view visit,
         std::span<const resident_avatar_appearance::Descriptor> peers);
+    void retire_for_pawn(RC::Unreal::AActor* pawn);
     void clear();
 
     void observe_consumable_use(RC::Unreal::UObject* item, RC::Unreal::UFunction* function,

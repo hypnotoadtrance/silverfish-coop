@@ -1058,6 +1058,21 @@ void equipment::retain(U::UWorld* world, std::string_view visit, std::span<const
     retain_consumables(world, visit, peers);
 }
 
+void equipment::retire_for_pawn(U::AActor* pawn)
+{
+    if (!pawn || !U::IsInGameThreadRaw()) return;
+    // Stop consumables first so their visibility cleanup still has its original mounts.
+    for (auto& use : consumables)
+        if (use.pawn.Get() == pawn) stop_use(use);
+    const auto attached_to_pawn = [pawn](auto& entry) {
+        if (entry.second.pawn.Get() != pawn) return false;
+        retire(entry.second);
+        return true;
+    };
+    std::erase_if(views, attached_to_pawn);
+    std::erase_if(visors, attached_to_pawn);
+}
+
 void equipment::clear()
 {
     clear_consumables();

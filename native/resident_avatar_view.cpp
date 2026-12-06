@@ -1,5 +1,6 @@
 #include "resident_avatar_view.hpp"
 
+#include "resident_avatar_equipment.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
 
@@ -352,6 +353,8 @@ namespace
     void retire(Peer& entry)
     {
         auto* pawn = U::Cast<U::AActor>(entry.pawn.Get());
+        // The roster can outlive this rig. Stop its attached presentation before removing the body.
+        silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
         destroy(entry.tail, pawn);
         destroy(entry.helmet, pawn);
         destroy(entry.plumage, pawn);
