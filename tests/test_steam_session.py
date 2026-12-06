@@ -1429,6 +1429,46 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(settings.disarm_native.call_count, 2)
         self.assertEqual(settings.connect_native.await_count, 2)
 
+    async def test_confirmed_steam_lobby_closure_releases_the_running_guest(self):
+        _, host, _ = await self.start(HOST, native_title=True)
+        guest_api, guest, _ = await self.start(GUEST, native_title=True)
+        fingerprint = "e" * 64
+        await host.transport.host(32124, fingerprint=fingerprint, access="invite")
+        guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", LOBBY, HOST), 0))
+        await self.ready(guest.title_join.poll_invite)
+        route = await guest.title_join.take_invite()
+        gameplay = SimpleNamespace(address=("127.0.0.1", 31000), connected=True, session_end=None)
+        bridge = Mock(resident_guest_native_status=True, snapshot=Mock(return_value=None))
+        bridge.process.poll.return_value = None
+        player = service.Client(Mock(), gameplay, {}, bridge, host_route_closed=lambda: guest.guest_relay_closed(route))
+        player.host_session = "a" * 32
+        player.game_visit = player.host_session, "b" * 32, OBSERVATORY
+        player.service_requests = AsyncMock()
+        async with guest.playing(route.host, route.port, role="guest",
+                                 guest_stop_reason=lambda: player.session_stop_reason):
+            self.platform.members.remove(HOST)
+            guest.transport._refresh_roster()
+            self.assertEqual(guest.transport.lobby, LOBBY)
+            self.assertFalse(player.check_host_unreachable())
+            self.platform.members.add(HOST)
+            guest.transport._refresh_roster()
+
+            replacement = LOBBY + 1
+            guest_api.callbacks.append((_CALLBACK_INVITE, struct.pack("<QQ", replacement, HOST), 0))
+            await self.ready(lambda: not guest.transport.pending_invites.empty())
+            host.transport.leave()
+            guest_api.callbacks.append(
+                (steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2), 0),
+            )
+            await self.ready(lambda: guest.transport.lobby is None)
+            self.assertTrue(gameplay.connected, "QUIC has not timed out yet")
+            await asyncio.wait_for(player.run_session(), 1)
+            self.assertEqual(player.session_stop_reason, native_session_exit.HOST_UNREACHABLE)
+            player.control.event.assert_called_once_with(native_session_exit.HOST_UNREACHABLE,
+                                                        disconnected_seconds=0.0, host_route_closed=True)
+        self.assertTrue(guest.title_join.poll_invite())
+        self.assertEqual(guest.title_join._invite[0], replacement)
+
     async def test_native_recovery_keeps_same_lobby_invite_after_the_guest_loses_membership(self):
         _, host, _ = await self.start(HOST, native_title=True)
         guest_api, guest, _ = await self.start(GUEST, native_title=True)
@@ -1554,13 +1594,15 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 lose_membership()
                 engine = Mock(observe_title=AsyncMock())
 
-                async def start_game(work, directory, connection, headless, character_id, *, resident_engine):
+                async def start_game(work, directory, connection, headless, character_id, *, resident_engine,
+                                     host_route_closed):
                     self.assertEqual((work, directory, headless, character_id, resident_engine),
                                      (self.directory, profile, False, character, engine))
                     route = guest._route
                     self.assertIsNot(route, selected_relay)
                     self.assertEqual((route.lobby, route.peer_id, route.fingerprint), (LOBBY, HOST, fingerprint))
                     self.assertEqual(connection.details["port"], route.port)
+                    self.assertFalse(host_route_closed())
                     verified = await service._character_catalog(connection.session(), None, None)
                     self.assertEqual(verified["characters"], [{"character_id": character, "name": created.name}])
                     return "guest_left"

@@ -248,6 +248,11 @@ class SteamSession:
         route = self._route_for(address, port)
         return route.fingerprint if route is not None else None
 
+    def guest_relay_closed(self, route: SteamRoute) -> bool:
+        # An incomplete roster pauses forwarding without closing the route.
+        return (self._role == "guest" and self._route is route
+                and (self.pump.done() or not self.transport.guest_can_retry(route.lobby)))
+
     async def profile_avatars(self, accounts) -> dict[str, str]:
         pending = {account for account in accounts if valid_steam_account(account)}
         avatars = {}

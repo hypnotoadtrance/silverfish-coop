@@ -7286,7 +7286,7 @@ class Client:
 
     def __init__(self, control: Control, transport, invite: dict, bridge: Bridge, auto_delay: float = 1, *,
                  allowed_maps: frozenset[str] = PLAYTEST_MAPS, guest_primary_input: bool = False, guest_clock: bool = False,
-                 dynamic_maps: bool = False):
+                 dynamic_maps: bool = False, host_route_closed: Callable[[], bool] | None = None):
         self.control = control
         self.transport = transport
         self.invite = invite
@@ -7297,6 +7297,7 @@ class Client:
         self.auto_delay = auto_delay
         self.next_retry = 0.0
         self.host_link_lost_at: float | None = None
+        self.host_route_closed = host_route_closed
         self.suspended = False
         self.host_session = None
         self.needs_travel = False
@@ -7827,19 +7828,26 @@ class Client:
         return False
 
     def check_host_unreachable(self) -> bool:
-        if (self.transport.connected or self.suspended or not self.host_session or self.game_visit is None
+        if (self.suspended or not self.host_session or self.game_visit is None
                 or self.bridge.resident_guest_native_status is not True):
+            self.host_link_lost_at = None
+            return False
+        route_closed = self.host_route_closed is not None and self.host_route_closed()
+        if self.transport.connected and not route_closed:
             self.host_link_lost_at = None
             return False
         now = time.monotonic()
         if self.host_link_lost_at is None:
             self.host_link_lost_at = now
-        if now - self.host_link_lost_at < DEFAULT_RECONNECT_GRACE:
+        if not route_closed and now - self.host_link_lost_at < DEFAULT_RECONNECT_GRACE:
             return False
         self.session_stop_reason = native_session_exit.HOST_UNREACHABLE
         self.stopping = True
         with contextlib.suppress(OSError):
-            self.control.event(self.session_stop_reason, disconnected_seconds=round(now - self.host_link_lost_at, 1))
+            details = {"disconnected_seconds": round(now - self.host_link_lost_at, 1)}
+            if route_closed:
+                details["host_route_closed"] = True
+            self.control.event(self.session_stop_reason, **details)
         return True
 
     def reconnect_pause_scope(self) -> tuple[str, ...] | None:
@@ -11040,7 +11048,8 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                     character_id: str | None = None, *, native_zones: bool = False,
                     native_zone_walls: bool = False, guest_reload_input: bool = False,
                     guest_inventory_view: bool = False, guest_primary_input: bool = False,
-                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None) -> str | None:
+                    embedded_engine: bool = False, resident_engine: EmbeddedEngine | None = None,
+                    host_route_closed: Callable[[], bool] | None = None) -> str | None:
     """Run the guest session and return its stop reason after cleanup."""
     if resident_engine is not None and (embedded_engine or resident_engine.internal_port is not None
                                         or resident_engine.session_directory != directory):
@@ -11093,7 +11102,7 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                 maps |= EXPANDED_MAPS
             client = Client(control, transport, invite, bridge, allowed_maps=maps,
                             guest_primary_input=game_options["guest_primary_input"], guest_clock=game_options["guest_clock"],
-                            dynamic_maps=game_options["expanded_zones"])
+                            dynamic_maps=game_options["expanded_zones"], host_route_closed=host_route_closed)
             await bridge.wait_for(lambda state: state["state"] == "ready")
             await client.connect(queue=True)
             try:

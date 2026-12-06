@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack, contextmanager, suppress
 import ctypes
 from ctypes import wintypes
 from dataclasses import asdict, dataclass
+from functools import partial
 import hashlib
 from ipaddress import ip_address
 import json
@@ -652,6 +653,7 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
             nonlocal engine
             stop_reason = None
             active_connection = connection
+            host_route_closed = None
             async with AsyncExitStack() as scope:
                 if steam is not None:
                     endpoint = connection.session()
@@ -660,11 +662,13 @@ def _resident_direct_join_plan(work, directory, mailbox, saved, headless, *, ava
                         guest_stop_reason=lambda: stop_reason))
                     if route is not None and route.port != endpoint["port"]:
                         active_connection = rebind_steam_connection(connection, route)
+                    if route is not None:
+                        host_route_closed = partial(steam.guest_relay_closed, route)
                 engine = EmbeddedEngine(os.getpid(), mailbox, saved, None, session_directory=directory,
                                         resident_role=ResidentRole.GUEST)
                 await engine.observe_title()
                 stop_reason = await service.join_game(work, directory, active_connection, headless, character,
-                                                      resident_engine=engine)
+                                                      resident_engine=engine, host_route_closed=host_route_closed)
 
         return SessionPlan(start, status, lambda frame: frame.get("character_id") == character
                            and frame.get("gameplay_fresh") is True,
