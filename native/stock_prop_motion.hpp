@@ -58,6 +58,13 @@ namespace silverfish::native_stock_prop_motion
     RC::Unreal::UObject* runtime_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     RC::Unreal::UObject* projectile_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
     RC::Unreal::UObject* authored_item_body(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, bool authority);
+    // Stock inventory bodies use their own marker range. Weapon, projectile and
+    // anomaly lookups continue to resolve regular runtime props only.
+    unsigned publish_stock_drop_body(RC::Unreal::UWorld*, RC::Unreal::AActor*, std::string_view scope);
+    RC::Unreal::UObject* carry_item_body(RC::Unreal::UWorld*, RC::Unreal::UObject*, bool authority);
+    unsigned guest_stock_drop_reference(RC::Unreal::UWorld*, RC::Unreal::UObject* connection, RC::Unreal::UObject* actor);
+    RC::Unreal::AActor* resolve_stock_drop_body(RC::Unreal::UWorld*, std::string_view scope, unsigned reference);
+    RC::Unreal::AActor* resolve_guest_stock_drop_body(RC::Unreal::UWorld*, RC::Unreal::UObject* connection, unsigned reference);
     bool ordinary_host_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* actor, RC::Unreal::UObject* save);
     RestingReplicaResult settle_placed_replica(RC::Unreal::UWorld* world, RC::Unreal::UObject* viewer,
                                                RC::Unreal::UObject* actor, bool clear_motion = false);

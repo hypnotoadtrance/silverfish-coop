@@ -76,7 +76,7 @@ namespace
         std::optional<Pose> sample;
         std::optional<ReleasePose> solved;
         Clock::time_point next_sample{};
-        bool unread{}, flare{}, authored_item{};
+        bool unread{}, flare{}, stock_item{};
     };
 
     enum class CallSite { event, internal, script };
@@ -153,8 +153,8 @@ namespace
 
     U::UObject* rigid_root(U::UObject* actor, U::UWorld* world)
     {
+        if (auto* box = corpses::carry_item_body(world, actor, false)) return box;
         if (live(actor) && !actor->HasAnyFlags(U::RF_WasLoaded)) return corpses::runtime_body(world, actor, false);
-        if (auto* box = corpses::authored_item_body(world, actor, false)) return box;
         if (!live(actor) || flag(actor, STR("bNetLoadOnClient")) != true ||
             flag(actor, STR("bActorIsBeingDestroyed")) != false) return nullptr;
         const auto current_role = role(actor);
@@ -208,7 +208,7 @@ namespace
             return object_field(actor, STR("Mesh")) == root && flag(actor, STR("Alive")) == false;
         if (current.flare)
             return silverfish::native_anomaly_fields::ordinary_flare_capsule(actor->GetWorld(), actor, false) == root;
-        if (current.authored_item) return corpses::authored_item_body(actor->GetWorld(), actor, false) == root;
+        if (current.stock_item) return corpses::carry_item_body(actor->GetWorld(), actor, false) == root;
         return object_field(actor, STR("PropMesh")) == root && object_field(actor, STR("RootComponent")) == root;
     }
 
@@ -367,8 +367,8 @@ namespace
         else
         {
             candidate.flare = silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, false) == root;
-            candidate.authored_item = corpses::authored_item_body(world, actor, false) == root;
-            if ((!candidate.flare && !candidate.authored_item && (flag(actor, STR("BeingHeld")) != true ||
+            candidate.stock_item = corpses::carry_item_body(world, actor, false) == root;
+            if ((!candidate.flare && !candidate.stock_item && (flag(actor, STR("BeingHeld")) != true ||
                 object_field(actor, STR("Holding Actor")) != pawn)) || !simulating(root)) return;
             if (actor->HasAnyFlags(U::RF_WasLoaded))
             {
@@ -378,7 +378,9 @@ namespace
             }
             else
             {
-                candidate.runtime = corpses::guest_runtime_reference(world, scope->connection.Get(), actor);
+                auto* connection = scope->connection.Get();
+                candidate.runtime = candidate.stock_item ? corpses::guest_stock_drop_reference(world, connection, actor)
+                                                         : corpses::guest_runtime_reference(world, connection, actor);
                 if (!candidate.runtime)
                 {
                     if (allow_retry)
@@ -408,7 +410,7 @@ namespace
         const auto sample = capture_target(grip->handle.Get());
         if (!sample) return;
         grip->sample = sample;
-        grip->solved = (!grip->corpse && !grip->flare && !grip->authored_item)
+        grip->solved = (!grip->corpse && !grip->flare && !grip->stock_item)
             ? capture_release(grip->root.Get()) : std::nullopt;
         grip->unread = true;
     }

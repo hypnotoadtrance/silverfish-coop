@@ -224,11 +224,30 @@ async def _inspect_typed_body(shared, identity, fixture, case):
     observation = dict(reference=reference, item_class=item_class, magazine=int(rounds),
                        physics=physics == "true", hidden=hidden == "true", collision=collision == "true")
     _write(shared, identity, case, "typed-body-readback", **observation)
-    grip = None
-    if observation["physics"] and not observation["hidden"] and observation["collision"]:
-        await _action(fixture, 118, f"approach-body|{reference}", "stock-drop-positioned")
-        grip, = await _action(fixture, 118, f"try-grab-body|{reference}", "stock-drop-replica-grip")
-    _write(shared, identity, case, "typed-body-observed", **observation, grip=grip)
+    assert observation["physics"] and not observation["hidden"] and observation["collision"], observation
+    await _action(fixture, 118, f"approach-body|{reference}", "stock-drop-positioned")
+    assert not await _action(fixture, 118, f"grab-body|{reference}", "stock-drop-grip-held")
+    try:
+        accepted = await _read(shared, identity, case, "typed-body-grip-accepted")
+        assert accepted["reference"] == reference
+    finally:
+        assert not await _action(fixture, 118, f"release-body|{reference}", "stock-drop-grip-released")
+    _write(shared, identity, case, "typed-body-observed", **observation, lease=accepted["lease"])
+
+
+async def _confirm_typed_body_carry(shared, identity, host, case, actor, pawn, reference):
+    def action(edge, lease=None):
+        return next((event for event in worker_events(host.control)
+                     if event["event"] == "native_prop_carry_action" and event["edge"] == edge
+                     and event.get("runtime") == reference and event["actor"] == actor
+                     and event["pawn"] == pawn and (lease is None or event["lease"] == lease)), None)
+
+    grabbed = await wait_for(lambda: action("grab"), "host stock grip for the same escrow body", timeout=8)
+    lease = grabbed["lease"]
+    _write(shared, identity, case, "typed-body-grip-accepted", reference=reference, lease=lease)
+    released = await wait_for(lambda: action("drop", lease), "host stock release for the same escrow body", timeout=8)
+    assert grabbed["sequence"] < released["sequence"], (grabbed, released)
+    return grabbed, released
 
 
 async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None, recovery=None):
@@ -552,14 +571,16 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
                 assert not await _action(fixture, 118, f"release-body|{actor}", "stock-drop-grip-released")
                 reference, = await _action(fixture, 118, f"share-body|{actor}", "stock-drop-reference")
                 _write(shared, identity, case, "typed-body-replica", reference=int(reference))
+                grabbed, released = await _confirm_typed_body_carry(
+                    shared, identity, host, case, actor, pawn, int(reference))
                 replica = await _read(shared, identity, case, "typed-body-observed")
-                assert replica["reference"] == int(reference)
+                assert (replica["reference"], replica["lease"]) == (int(reference), grabbed["lease"])
             finally:
                 assert not await _action(fixture, 118, f"destroy-body|{actor}", "stock-drop-body-destroyed")
             await _retired(fixture, actor)
             _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
             _write(shared, identity, case, "typed-body", actor=actor, guid=guid, item_class=item_class,
-                   magazine=int(rounds), retired=True, replica=replica)
+                   magazine=int(rounds), retired=True, replica=replica, grabbed=grabbed, released=released)
 
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
         if case.claimant == "b":

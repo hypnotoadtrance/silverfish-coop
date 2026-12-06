@@ -471,10 +471,9 @@ namespace
                 RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()),
                 ammo->GetPropertyValueInContainer(actor), bool_field(actor, STR("Physics"), true),
                 !bool_field(actor, STR("bHidden"), false), actor->GetActorEnableCollision());
-        if (action != "try-grab-body") return "stock_drop_fixture_replica_action_unqualified";
-        const auto result = stock_drop_grip(pawn, actor, false);
-        if (result != "stock-drop-grip-held") return std::format("stock-drop-replica-grip\t{}", result);
-        return std::format("stock-drop-replica-grip\t{}", stock_drop_grip(pawn, actor, true));
+        if (action == "grab-body" || action == "release-body")
+            return stock_drop_grip(pawn, actor, action == "release-body");
+        return "stock_drop_fixture_replica_action_unqualified";
     }
 
     std::string stock_drop_body_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save,
@@ -557,7 +556,8 @@ namespace
                 return stock_drop_grip(local, actor, first == "release-original");
             }
 #if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
-            if (role == Role::client && (first == "approach-body" || first == "inspect-body" || first == "try-grab-body"))
+            if (role == Role::client &&
+                (first == "approach-body" || first == "inspect-body" || first == "grab-body" || first == "release-body"))
                 return stock_drop_replica_fixture(seat, world, local, request, first, rest);
             if (role == Role::host && first.ends_with("-body"))
                 return stock_drop_body_fixture(world, local, personal, first, rest);

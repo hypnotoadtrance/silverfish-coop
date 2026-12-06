@@ -55,6 +55,7 @@ namespace
     constexpr auto marker_type = STR("/Script/Engine.TargetPoint");
     constexpr double runtime_reference_height = 393216.;
     constexpr double host_grip_reference_height = 524288.;
+    constexpr double stock_drop_reference_height = 655360.;
     constexpr unsigned reference_limit = 65535;
     constexpr std::size_t runtime_capacity = 256;
     using Clock = std::chrono::steady_clock;
@@ -160,7 +161,7 @@ namespace
 
     struct RuntimeReferences
     {
-        struct Entry { U::FWeakObjectPtr actor, marker; };
+        struct Entry { U::FWeakObjectPtr actor, marker; double height{}; };
         U::FWeakObjectPtr world, driver;
         std::string scope;
         std::unordered_map<unsigned, Entry> entries;
@@ -223,6 +224,11 @@ namespace
             : flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true;
         if (!eligible) return nullptr;
         if (auto* box = silverfish::native_stock_prop_motion::authored_item_body(world, actor, true)) return box;
+        if (references.world.Get() == world &&
+            std::ranges::any_of(references.entries, [actor](const auto& item) {
+                return item.second.height == stock_drop_reference_height && item.second.actor.Get() == actor;
+            }))
+            return silverfish::native_stock_prop_motion::carry_item_body(world, actor, true);
         return prop_root(actor, world);
     }
 
@@ -420,21 +426,21 @@ namespace
         references = {};
     }
 
-    unsigned publish_reference(U::UWorld* world, U::UObject* actor)
+    unsigned publish_reference(U::UWorld* world, U::UObject* actor, double height = runtime_reference_height)
     {
         const auto existing = std::ranges::find_if(references.entries,
             [actor](const auto& item) { return item.second.actor.Get() == actor; });
-        if (existing != references.entries.end()) return existing->first;
+        if (existing != references.entries.end()) return existing->second.height == height ? existing->first : 0;
         if (references.entries.size() >= runtime_capacity || reference_serial >= reference_limit) return 0;
         const auto reference = ++reference_serial;
         const U::FWeakObjectPtr source{actor};
         auto* marker = silverfish::native_stock_actor_reference::spawn(
-            world, static_cast<U::AActor*>(actor), runtime_reference_height + reference);
+            world, static_cast<U::AActor*>(actor), height + reference);
         if (!marker) return 0;
         if (source.Get() == actor && silverfish::native_stock_actor_reference::publish(marker) &&
-            marker_reference(marker, find<U::UClass>(marker_type), world, actor, true) == reference)
+            marker_reference(marker, find<U::UClass>(marker_type), world, actor, true, height) == reference)
         {
-            references.entries.emplace(reference, RuntimeReferences::Entry{actor, marker});
+            references.entries.emplace(reference, RuntimeReferences::Entry{actor, marker, height});
             return reference;
         }
         retire_marker(marker, world);
@@ -492,7 +498,7 @@ namespace
         if (!reference || reference < latest_guest_grip) return;
         auto* actor = object_field(candidate, STR("Owner"));
         auto* root = prop_root(actor, world, false);
-        if (!root) root = silverfish::native_stock_prop_motion::authored_item_body(world, actor, false);
+        if (!root) root = silverfish::native_stock_prop_motion::carry_item_body(world, actor, false);
         const bool local_grip = guest_holds_body(viewer, actor, root);
         if (local_grip || (active == candidate && guest_host_grip.root.Get() != root)) release_guest_host_grip();
         if (!root || local_grip || !simulating(root)) return;
@@ -581,7 +587,7 @@ namespace
         auto* handle = grip.handle.Get();
         const bool uses_only_handle = root &&
             (silverfish::native_anomaly_fields::ordinary_flare_capsule(world, actor, true) == root ||
-             silverfish::native_stock_prop_motion::authored_item_body(world, actor, true) == root);
+             silverfish::native_stock_prop_motion::carry_item_body(world, actor, true) == root);
         if (!root || rigid_root(actor, world) != root || !live(handle) || object_field(pawn, STR("PhysicsHandle")) != handle ||
             object_field(handle, STR("GrabbedComponent")) == root ||
             (!uses_only_handle && (flag(actor, STR("BeingHeld")) != false || object_field(actor, STR("Holding Actor")))) ||
@@ -1046,21 +1052,27 @@ namespace silverfish::native_stock_prop_motion
         guest_placed = {};
     }
 
-    U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)
+    U::UObject* carry_item_body(U::UWorld* world, U::UObject* actor, bool host)
     {
-        if (!U::IsInGameThreadRaw() || !live(world) || !live(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
-            flag(actor, STR("bNetLoadOnClient")) != true || flag(actor, STR("bActorIsBeingDestroyed")) != false ||
+        if (!U::IsInGameThreadRaw() || !live(world) || !live(actor) || flag(actor, STR("bActorIsBeingDestroyed")) != false ||
             flag(actor, STR("Physics")) != true) return nullptr;
         auto* role = member<U::FByteProperty>(actor, STR("Role"));
         auto* base = find<U::UClass>(item_type);
         if (!role || !base || !actor->IsA(base)) return nullptr;
         const int net_role = role->GetPropertyValueInContainer(actor);
+        const bool placed = actor->HasAnyFlags(U::RF_WasLoaded);
         // A guest's loaded level instance may be local until the host first publishes it.
-        if ((host ? net_role != 3 : net_role != 0 && net_role != 1 && net_role != 3) ||
+        if ((host ? net_role != 3 : net_role != 1 && !(placed && (net_role == 0 || net_role == 3))) ||
+            (placed && flag(actor, STR("bNetLoadOnClient")) != true) ||
             !native_zone::visible_actor_level(static_cast<U::AActor*>(actor), world)) return nullptr;
         auto* box = object_field(actor, STR("Box"));
         return exact(box, STR("/Script/Engine.BoxComponent")) && box->GetOuterPrivate() == actor &&
             object_field(actor, STR("RootComponent")) == box && engine::owner(box) == actor ? box : nullptr;
+    }
+
+    U::UObject* authored_item_body(U::UWorld* world, U::UObject* actor, bool host)
+    {
+        return live(actor) && actor->HasAnyFlags(U::RF_WasLoaded) ? carry_item_body(world, actor, host) : nullptr;
     }
 
     U::UObject* runtime_body(U::UWorld* world, U::UObject* actor, bool host)
@@ -1081,7 +1093,8 @@ namespace silverfish::native_stock_prop_motion
     }
 
     std::pair<unsigned, U::AActor*> find_guest_runtime(U::UWorld* world, U::UObject* connection,
-        U::UObject* actor, unsigned wanted, U::UObject** matched_marker = nullptr)
+        U::UObject* actor, unsigned wanted, U::UObject** matched_marker = nullptr,
+        double height = runtime_reference_height)
     {
         auto* driver = object_field(world, STR("NetDriver"));
         if (!live(connection) || !live(driver) ||
@@ -1106,7 +1119,7 @@ namespace silverfish::native_stock_prop_motion
             auto* marker = object_field(entry, STR("Actor"));
             if (!live(marker) || marker->GetClassPrivate() != type) continue;
             auto* owner = actor ? actor : object_field(marker, STR("Owner"));
-            const auto reference = marker_reference(marker, type, world, owner, false);
+            const auto reference = marker_reference(marker, type, world, owner, false, height);
             if (!reference || (wanted && wanted != reference)) continue;
             if (match.first && (match.first != reference || match.second != owner || (matched_marker && matched != marker))) return {};
             match = {reference, U::Cast<U::AActor>(owner)};
@@ -1119,6 +1132,33 @@ namespace silverfish::native_stock_prop_motion
     unsigned guest_runtime_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
     {
         return runtime_body(world, actor, false) ? find_guest_runtime(world, connection, actor, 0).first : 0;
+    }
+
+    unsigned guest_stock_drop_reference(U::UWorld* world, U::UObject* connection, U::UObject* actor)
+    {
+        if (!carry_item_body(world, actor, false) || actor->HasAnyFlags(U::RF_WasLoaded) ||
+            flag(actor, STR("bReplicateMovement")) != true) return 0;
+        return find_guest_runtime(world, connection, actor, 0, nullptr, stock_drop_reference_height).first;
+    }
+
+    U::AActor* resolve_guest_stock_drop_body(U::UWorld* world, U::UObject* connection, unsigned reference)
+    {
+        if (!U::IsInGameThreadRaw() || !reference || reference > reference_limit) return nullptr;
+        auto [id, actor] = find_guest_runtime(world, connection, nullptr, reference, nullptr, stock_drop_reference_height);
+        return id == reference && carry_item_body(world, actor, false) &&
+            !actor->HasAnyFlags(U::RF_WasLoaded) && flag(actor, STR("bReplicateMovement")) == true ? actor : nullptr;
+    }
+
+    U::AActor* resolve_stock_drop_body(U::UWorld* world, std::string_view scope, unsigned reference)
+    {
+        if (!U::IsInGameThreadRaw() || !reference || references.scope != scope || !reference_scope(world)) return nullptr;
+        const auto found = references.entries.find(reference);
+        if (found == references.entries.end() || found->second.height != stock_drop_reference_height) return nullptr;
+        auto* actor = found->second.actor.Get();
+        return carry_item_body(world, actor, true) && !actor->HasAnyFlags(U::RF_WasLoaded) &&
+            flag(actor, STR("bReplicates")) == true && flag(actor, STR("bReplicateMovement")) == true &&
+            marker_reference(found->second.marker.Get(), find<U::UClass>(marker_type), world, actor, true,
+                             stock_drop_reference_height) == reference ? static_cast<U::AActor*>(actor) : nullptr;
     }
 
     bool publish_runtime_effect_phase(U::UWorld* world, U::UObject* actor, RuntimeEffectPhase phase)
@@ -1290,6 +1330,13 @@ namespace silverfish::native_stock_prop_motion
         return 0;
     }
 
+    unsigned publish_stock_drop_body(U::UWorld* world, U::AActor* actor, std::string_view scope)
+    {
+        if (!can_publish_adopted_loot(world, scope) || !carry_item_body(world, actor, true) ||
+            actor->HasAnyFlags(U::RF_WasLoaded) || !publish_rigid_motion(actor)) return 0;
+        return publish_reference(world, actor, stock_drop_reference_height);
+    }
+
     bool publish_adopted_loot(U::UWorld* world, U::UObject* actor, std::string_view scope)
     {
         return publish_runtime_prop(world, actor, scope) != 0;
@@ -1379,7 +1426,7 @@ namespace silverfish::native_stock_prop_motion
         auto* handle = object_field(local.actor, STR("PhysicsHandle"));
         const bool uses_only_handle = root &&
             (silverfish::native_anomaly_fields::ordinary_flare_capsule(snapshot.world, actor, true) == root ||
-             authored_item_body(snapshot.world, actor, true) == root);
+             carry_item_body(snapshot.world, actor, true) == root);
         if (!root || !exact(handle, STR("/Script/Engine.PhysicsHandleComponent")) || handle->GetOuterPrivate() != local.actor ||
             object_field(handle, STR("GrabbedComponent")) != root ||
             (!uses_only_handle && (flag(actor, STR("BeingHeld")) != true || object_field(actor, STR("Holding Actor")) != local.actor)) ||
