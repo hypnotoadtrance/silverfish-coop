@@ -5,6 +5,7 @@
 #include "host_resume.hpp"
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
+#include "stock_trade_menu.hpp"
 
 #include <algorithm>
 #include <array>
@@ -112,23 +113,6 @@ namespace
         return text.size() == 32 && std::ranges::all_of(text, [](char byte) {
             return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
         });
-    }
-
-    bool stock_menu_reserved(U::UObject* controller, U::UObject* trader)
-    {
-        auto* menus = npc::property<U::FArrayProperty>(controller, STR("MenuStack"));
-        auto* entry = menus ? U::CastField<U::FObjectProperty>(menus->GetInner()) : nullptr;
-        auto* screen = npc::type(npc::screen_class);
-        if (!npc::live(controller) || !entry || !screen) return true;
-        U::FScriptArrayHelper stack(menus, menus->ContainerPtrToValuePtr<void>(controller));
-        if (stack.Num() < 0 || stack.Num() > 16) return true;
-        for (int index = 0; index < stack.Num(); ++index)
-        {
-            auto* menu = entry->GetObjectPropertyValue(stack.GetRawPtr(index));
-            if (npc::live(menu) && menu->GetClassPrivate() == screen && npc::child(menu, STR("Trader")) == trader)
-                return true;
-        }
-        return false;
     }
 
     barter::NpcBarterResult exchange(U::UObject* pawn, U::UObject* save, U::UObject* canonical, U::UObject* trader,
@@ -343,7 +327,8 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
     auto* owner = silverfish::native_guest_item::shared_npc_reference(fields[5], world);
     auto* trader = npc::child(owner, STR("BarterRef"));
     if (!owner || npc::linked_npc(trader, world) != owner) trader = nullptr;
-    const bool reserved = trader && stock_menu_reserved(host->connection->controller, trader);
+    const bool reserved = trader && silverfish::stock_trade_menu::occupied(
+        host->connection->controller, trader, npc::screen_class, STR("Trader"));
     std::optional<barter::NpcBarterGuid> transient;
     if (auto* saving = npc::property<U::FBoolProperty>(trader, STR("Save"));
         saving && !saving->GetPropertyValueInContainer(trader))

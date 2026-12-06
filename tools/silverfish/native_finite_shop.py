@@ -43,6 +43,7 @@ REMAINING_ROW = "native-finite-shop-remaining-row"
 MAX_PURCHASED_ITEM_BYTES = 8192
 MAX_PRICE = (1 << 31) - 1
 STOCK_REVISION = "native_finite_shop_stock_revision"
+HOST_TRADING = "finite_shop_refused_host_is_trading"
 STOCK_SOURCES = frozenset({"shelf", "limited", "buyback"})
 
 

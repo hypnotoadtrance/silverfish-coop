@@ -37,6 +37,31 @@ class MerchantScreenTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "could not verify the screen"):
             native_shop_view.parse_resident_reply(reply, (*fields[:3], "3", *fields[4:]))
 
+    async def test_direct_shop_uses_the_busy_alert_only_for_an_occupied_merchant(self):
+        session, epoch, save = "a" * 32, "b" * 32, "c" * 32
+        area, actor = GUNSMITH, MERCHANTS[GUNSMITH]
+        pawn = "stock guest"
+        visit = session, epoch, area, pawn
+        event = (2, 1, "open", area, pawn, actor, "-", "-")
+        game = {"map": area, "save_scope": save, "native_resident_guest_status": True,
+                "pawns": {"local": {"name": pawn}},
+                "native_shop_view": dict(stock=True, state="pending", sequence=1,
+                                         map=area, pawn=pawn, actor=actor),
+                "native_shop_view_request": dict(sequence=1, map=area, pawn=pawn, actor=actor, pending_event=2)}
+        for refusal, feedback in ((native_finite_shop.HOST_TRADING, ("busy",)),
+                                  ("finite_shop_refused_shop_exact_merchant_unavailable", ())):
+            with self.subTest(refusal=refusal):
+                command = AsyncMock()
+                client = SimpleNamespace(
+                    host_session=session, zone_epoch=epoch, last_game=game, stopping=False,
+                    bridge=SimpleNamespace(command=command, input_namespace=uuid.NAMESPACE_OID),
+                    stock_interaction_scope=Mock(return_value=visit), control=Mock(),
+                    gameplay_action=AsyncMock(side_effect=ValueError(refusal)),
+                )
+                await ShopView().sync(client, True, events=[event])
+                client.gameplay_action.assert_awaited_once()
+                command.assert_awaited_once_with(native_shop_view.UNAVAILABLE, "1", "2", area, *feedback, timeout=2)
+
     async def test_resident_sale_removes_only_the_confirmed_backpack_row(self):
         session, epoch, save = ("a" * 32, "b" * 32, "c" * 32)
         area, actor = GUNSMITH, MERCHANTS[GUNSMITH]

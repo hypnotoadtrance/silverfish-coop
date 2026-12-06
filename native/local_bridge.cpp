@@ -581,7 +581,7 @@ namespace
     {
         if (action == shop_render_action) return count == 8;
         if (action == shop_refresh_action) return count == 4;
-        if (action == shop_unavailable_action) return count == 5;
+        if (action == shop_unavailable_action) return count == 5 || count == 6;
         return action == shop_unload_finished_action && count == 6;
     }
 

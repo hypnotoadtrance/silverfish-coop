@@ -11,7 +11,7 @@ from . import native_inventory, native_menu_transaction
 from .content_paths import item_class_name
 from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
 from .native_finite_shop import (
-    CASTAWAY_ACTOR, MAX_PRICE, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
+    CASTAWAY_ACTOR, HOST_TRADING, MAX_PRICE, STOCK_REVISION, TRADE_REPORTS, merchant_in_map, parse_purchased_row,
     stock_merchant, valid_stock_revision,
 )
 from .native_gold import valid_guid
@@ -325,7 +325,8 @@ class ShopView:
             client.control.event("native_shop_view_rejected", operation_id=operation, reason=str(error))
             if not resident or self._screen_current(client, scope):
                 with contextlib.suppress(OSError, RuntimeError, ValueError):
-                    await client.bridge.command(UNAVAILABLE, str(sequence), str(event), area, timeout=2)
+                    reason = ("busy",) if resident and str(error) == HOST_TRADING else ()
+                    await client.bridge.command(UNAVAILABLE, str(sequence), str(event), area, *reason, timeout=2)
         finally:
             self.loading_screen = None
             self.settling_visit = None

@@ -9,6 +9,7 @@
 #include "npc_barter.hpp"
 #include "resident_wallet.hpp"
 #include "stock_alert.hpp"
+#include "stock_trade_menu.hpp"
 #include "weather_reflection.hpp"
 
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -1386,7 +1387,7 @@ namespace silverfish::native_npc_barter_view
         {
             const bool closed = release(false);
             if (busy && guest::ordinary_visit_matches(world, session, visit, area, scope) &&
-                !stock_alert::show(pawn.Get(), STR("This trader is busy with another player.")))
+                !stock_alert::show(pawn.Get(), silverfish::stock_trade_menu::busy_message))
                 return "barter_view_busy_alert_unavailable";
             return closed ? std::string_view{} : "barter_view_refusal_close_pending";
         }

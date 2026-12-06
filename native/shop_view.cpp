@@ -4,6 +4,8 @@
 #include "content_paths.hpp"
 #include "guest_join.hpp"
 #include "session_observation.hpp"
+#include "stock_alert.hpp"
+#include "stock_trade_menu.hpp"
 #include "transport_items.hpp"
 #include "weather_reflection.hpp"
 
@@ -1221,13 +1223,17 @@ namespace
         if (fields.size() < 5 || fields[4] != session.map) return reply(fields[0], session.map, stale, false);
         const auto event = parse_number(fields[3], std::uint64_t{1}, max_sequence);
         if (!event || *event != session.pending) return reply(fields[0], session.map, stale, false);
-        if (fields[1] == unavailable_command && fields.size() == 5 && body.empty())
+        if (fields[1] == unavailable_command && body.empty())
         {
+            const bool busy = fields.size() == 6 && fields[5] == "busy";
+            if (fields.size() != 5 && !busy) return reply(fields[0], session.map, stale, false);
+            const Unreal::FWeakObjectPtr pawn = session.pawn;
             session.state = "closed";
             session.pending = 0;
             session.selected.reset();
             auto response = reply(fields[0], session.map, "stock shop closed after rejected trade", true, status(session));
             release(true, true);
+            if (busy) silverfish::stock_alert::show(pawn.Get(), silverfish::stock_trade_menu::busy_message);
             return response;
         }
         if (fields[1] == unload_command && fields.size() == 6 && body.empty())

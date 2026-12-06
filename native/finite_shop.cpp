@@ -2,6 +2,7 @@
 #include "content_paths.hpp"
 #include "loot_escrow.hpp"
 #include "session_observation.hpp"
+#include "stock_trade_menu.hpp"
 #include "stock_wallet.hpp"
 #include "shop_view.hpp"
 #include "world_path.hpp"
@@ -1874,6 +1875,8 @@ namespace silverfish::finite_shop
         if ((!cash_counter_open(context.shop) || !qualified_reach(context)) &&
             !scripted_stock_counter(context.world, context.shop))
             return stock_refusal("shop_guest_outside_stock_reach");
+        if (stock_trade_menu::occupied(host.controller, context.shop, stock_trade_menu::shop_screen, STR("Shop")))
+            return stock_refusal("host_is_trading");
 
         Outcome result;
         try
