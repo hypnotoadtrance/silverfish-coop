@@ -620,16 +620,22 @@ namespace
         return number >= 0 ? std::optional{number} : std::nullopt;
     }
 
-    void update(Peer& entry, U::AActor* pawn, const appearance::Descriptor* target)
+    U::UObject* current_movement_mesh(U::AActor* pawn)
     {
         auto* movement = read(live.pawn_mesh, pawn);
-        if (!reflect::live(movement) || !movement->IsA(static_cast<U::UClass*>(live.mesh.Get())) ||
-            movement->GetOuterPrivate() != pawn) return;
-        if (entry.movement.Get() != movement)
+        return reflect::live(movement) && movement->IsA(static_cast<U::UClass*>(live.mesh.Get())) &&
+            movement->GetOuterPrivate() == pawn ? movement : nullptr;
+    }
+
+    void update(Peer& entry, U::AActor* pawn, const appearance::Descriptor* target)
+    {
+        auto* movement = current_movement_mesh(pawn);
+        if (entry.movement.Get() != movement || (!movement && entry.body.Get()))
         {
             retire(entry);
             entry.movement = movement;
         }
+        if (!movement) return;
         static const appearance::Appearance stock_look;
         const auto& look = target ? target->look : entry.applied ? *entry.applied : stock_look;
         const auto revision = target ? target->revision : entry.revision;
@@ -806,9 +812,13 @@ std::optional<view::Components> view::components(U::UWorld* world, std::int32_t 
     auto* pawn = U::Cast<U::AActor>(entry->pawn.Get());
     auto* body = entry->body.Get();
     auto* head = entry->head.Get();
-    return reflect::live(pawn) && pawn->GetWorld() == world && reflect::live(body) ?
-        std::optional{Components{pawn, body, head, entry->owns_body,
-            entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get(), entry->head_pivot.Get()}} : std::nullopt;
+    if (!reflect::live(pawn) || pawn->GetWorld() != world || !reflect::live(body) ||
+        !live.ready() || live.destroying->GetPropertyValueInContainer(pawn)) return {};
+    // Commands can arrive before the next avatar update has retired a replaced mesh.
+    auto* movement = entry->movement.Get();
+    if (!movement || current_movement_mesh(pawn) != movement) return {};
+    return Components{pawn, body, head, entry->owns_body,
+        entry->owns_body ? entry->eyes.current(head) : nullptr, entry->helmet.Get(), entry->head_pivot.Get()};
 }
 
 U::UObject* view::portrait_plumage(U::UWorld* world, std::int32_t player_id)
