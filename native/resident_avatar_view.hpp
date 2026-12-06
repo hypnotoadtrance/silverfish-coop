@@ -19,6 +19,7 @@ namespace silverfish::resident_avatar_view
         std::span<const resident_avatar_appearance::Descriptor> peers);
     void clear();
     void retire_component(RC::Unreal::UObject* component, RC::Unreal::AActor* pawn);
+    bool keep_animation_updates_on_game_thread(RC::Unreal::UObject* component, RC::Unreal::AActor* pawn);
 
     struct Components
     {

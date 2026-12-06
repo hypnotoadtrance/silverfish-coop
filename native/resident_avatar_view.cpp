@@ -422,7 +422,12 @@ namespace
             destroy(slot, pawn);
         existing = slot.Get();
         if (!existing) slot = existing = bind_component(pawn, parent, kind, socket);
-        if (existing && set_mesh(existing, asset, skeletal)) return true;
+        const bool skeletal_change = skeletal && reference(existing, STR("SkinnedAsset")) != asset;
+        if (existing && set_mesh(existing, asset, skeletal))
+        {
+            if (skeletal_change) view::keep_animation_updates_on_game_thread(existing, pawn);
+            return true;
+        }
         destroy(slot, pawn);
         return false;
     }
@@ -528,6 +533,7 @@ namespace
         if (body_changed && !new_body) silverfish::resident_avatar_equipment::retire_for_pawn(pawn);
         if (!set_mesh(body, selected.body, true) || (body_changed && !play_stock_idle(body, movement, selected)))
             return false;
+        if (body_changed) view::keep_animation_updates_on_game_thread(body, pawn);
         const U::FName tail_socket{selected.long_tail ? STR("Hips") : STR("TailSocket_01"), U::FNAME_Find};
         entry.eyes.restore(entry.head.Get());
         if (!apply_head(entry, pawn, body, selected.head)) return false;
@@ -777,6 +783,31 @@ void view::clear()
     if (!U::IsInGameThreadRaw()) return;
     for (auto& entry : frame.peers) retire(entry);
     frame = {};
+}
+
+bool view::keep_animation_updates_on_game_thread(U::UObject* component, U::AActor* pawn)
+{
+    if (!U::IsInGameThreadRaw() || !reflect::exact(component, skeletal_component) ||
+        !reflect::live(pawn) || reflect::flag(pawn, STR("bActorIsBeingDestroyed")) != false ||
+        component->GetOuterPrivate() != pawn || owner(component) != pawn ||
+        reflect::object_field(pawn, STR("Mesh")) == component) return false;
+    auto* type = reflect::find<U::UClass>(STR("/Script/Engine.AnimInstance"));
+    auto* threaded = reflect::field<U::FBoolProperty>(type, STR("bUseMultiThreadedAnimationUpdate"));
+    if (!threaded) return false;
+
+    // These display instances change stock assets in response to replicated gear
+    // and pose changes. Keep asset-player updates on the same thread as those
+    // changes. This leaves stock actors and parallel pose evaluation alone.
+    for (const auto* name : {STR("AnimScriptInstance"), STR("PostProcessAnimInstance")})
+    {
+        auto* instance = reflect::object_field(component, name);
+        if (!instance) continue;
+        if (!reflect::live(instance) || instance->GetOuterPrivate() != component || !instance->IsA(type))
+            return false;
+        threaded->SetPropertyValueInContainer(instance, false);
+        if (threaded->GetPropertyValueInContainer(instance)) return false;
+    }
+    return true;
 }
 
 void view::retire_component(U::UObject* component, U::AActor* pawn)

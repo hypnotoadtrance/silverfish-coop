@@ -672,6 +672,7 @@ namespace
         const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
         if (swapped_rig)
         {
+            if (!view::keep_animation_updates_on_game_thread(rig.body, rig.pawn)) return;
             pose.mesh = mesh;
             pose.instance = node;
             pose.clip.reset();
@@ -723,7 +724,7 @@ bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t p
         return false;
     auto* mesh = read(player.skin, rig->body);
     auto* node = player.single_node(rig->body);
-    if (!live(mesh) || !node) return false;
+    if (!live(mesh) || !node || !view::keep_animation_updates_on_game_thread(rig->body, rig->pawn)) return false;
     const auto now = Clock::now();
     auto* asset = animation(clip, mesh, now);
     reflect::Call length_call{asset, STR("/Script/Engine.AnimationAsset:GetPlayLength"), 1, sizeof(float)};

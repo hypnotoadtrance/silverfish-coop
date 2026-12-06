@@ -191,9 +191,16 @@
         auto sounds = reload ? reload_sounds(clip, length) : std::vector<CycleSound>{};
         auto* attenuation = sounds.empty() ? nullptr : reflect::find(cycle_attenuation_path);
         if (!sounds.empty() && !attenuation)
+        {
+            const U::FWeakObjectPtr live_rig{rig}, live_clip{clip}, live_listener{listener};
             attenuation = U::FSoftObjectPath{U::FString{cycle_attenuation_path}}.TryLoad();
+            if (live_rig.Get() != rig || live_clip.Get() != clip || live_listener.Get() != listener) return false;
+        }
         stop_weapon_cycle(rig, cycle);
-        if (!mode.run() || !set.run() || !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
+        if (!mode.run() ||
+            !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
+                rig, U::Cast<U::AActor>(reflect::owner(rig))) ||
+            !set.run() || !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
             cycle_current(rig) != clip || !cycle_seek(rig, 0.f)) return false;
         cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr, Clock::now(),
             length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig)};
