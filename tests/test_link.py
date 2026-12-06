@@ -894,6 +894,60 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.disconnected.empty())
         await self.exchange(1200)
 
+    async def test_replacing_game_relays_closes_sockets_with_pending_windows_writes(self):
+        loop = asyncio.get_running_loop()
+        proactor = getattr(loop, "_proactor", None)
+        if proactor is None:
+            self.skipTest("This regression uses the Windows Proactor datagram transport")
+        self.assertTrue((await self.connect_guest())["accepted"])
+        guest = self.request["guest_id"]
+        original_control = self.client._protocol
+        replacements = (
+            ("host", self.host._guest_routes[guest].transport, "send", None,
+             lambda: self.host.refresh_guest_game_route(guest)),
+            ("guest", self.client._transport, "sendto", self.game_client.get_extra_info("sockname"),
+             self.client.renew_game_endpoint),
+        )
+        for side, endpoint, write_method, destination, replace in replacements:
+            with self.subTest(side=side):
+                self.addCleanup(endpoint.abort)
+                sock = endpoint.get_extra_info("socket")
+                write = loop.create_future()
+                with patch.object(proactor, write_method, return_value=write):
+                    endpoint.sendto(b"old game packet", destination)
+                self.assertIs(endpoint._write_fut, write)
+                await replace()
+                self.assertTrue(write.cancelled())
+                await asyncio.sleep(0)
+                self.assertEqual(sock.fileno(), -1)
+        self.assertIs(self.client._protocol, original_control)
+        self.assertTrue(self.host.connected(guest))
+        await self.exchange(1200)
+
+    async def test_closing_the_session_cancels_pending_windows_game_writes(self):
+        loop = asyncio.get_running_loop()
+        proactor = getattr(loop, "_proactor", None)
+        if proactor is None:
+            self.skipTest("This regression uses the Windows Proactor datagram transport")
+        self.assertTrue((await self.connect_guest())["accepted"])
+        host = self.host._guest_routes[self.request["guest_id"]].transport
+        guest = self.client._transport
+        sockets = host.get_extra_info("socket"), guest.get_extra_info("socket")
+        host_write, guest_write = loop.create_future(), loop.create_future()
+        self.addCleanup(host.abort)
+        self.addCleanup(guest.abort)
+        with (patch.object(proactor, "send", return_value=host_write),
+              patch.object(proactor, "sendto", return_value=guest_write)):
+            host.sendto(b"old host packet")
+            guest.sendto(b"old guest packet", self.game_client.get_extra_info("sockname"))
+        self.assertIs(host._write_fut, host_write)
+        self.assertIs(guest._write_fut, guest_write)
+        await asyncio.gather(self.host.close(), self.client.close())
+        await asyncio.sleep(0)
+        self.assertTrue(host_write.cancelled())
+        self.assertTrue(guest_write.cancelled())
+        self.assertEqual([sock.fileno() for sock in sockets], [-1, -1])
+
     async def test_fresh_runtime_cannot_use_old_relay_and_rotates_only_on_explicit_admission(self):
         guest = self.request["guest_id"]
         original_request = dict(self.request, runtime_id=self.client.runtime_id)

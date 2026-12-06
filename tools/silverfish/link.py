@@ -1849,7 +1849,7 @@ class HostLink:
             if route is None or runtime_id is not None and route.runtime_id != runtime_id:
                 return False
             del self._guest_routes[guest_id]
-            route.transport.close()
+            route.transport.abort()
             return True
 
     async def abort_guest_route(self, guest_id: str) -> None:
@@ -1861,7 +1861,7 @@ class HostLink:
                 await self._release_locked(protocol)
             route = self._guest_routes.pop(guest_id, None)
             if route is not None:
-                route.transport.close()
+                route.transport.abort()
 
     async def _create_game_route(self, guest_id: str) -> asyncio.DatagramTransport:
         transport = None
@@ -1888,10 +1888,11 @@ class HostLink:
                 raise LinkError("the guest has no Unreal relay route")
             route = _GameRoute(await self._create_game_route(guest_id), prior.runtime_id)
             if self._closed or not self.connected(guest_id) or not self._native_route_permitted(guest_id):
-                route.transport.close()
+                route.transport.abort()
                 raise LinkError("the guest's Unreal relay route changed")
             self._guest_routes[guest_id] = route
-            prior.transport.close()
+            # Datagrams queued for the old Unreal endpoint expire with that route.
+            prior.transport.abort()
 
     async def refresh_game_routes(self) -> None:
         """Rebuild Unreal relay routes after the new listener is ready.
@@ -1918,15 +1919,15 @@ class HostLink:
                     raise LinkError("host link is closed")
                 for guest_id in tuple(refreshed):
                     if not self.connected(guest_id):
-                        refreshed.pop(guest_id).transport.close()
+                        refreshed.pop(guest_id).transport.abort()
             except BaseException:
                 for route in refreshed.values():
-                    route.transport.close()
+                    route.transport.abort()
                 raise
 
             old_routes, self._guest_routes = self._guest_routes, refreshed
             for route in old_routes.values():
-                route.transport.close()
+                route.transport.abort()
             # Close every failed peer before invoking callbacks that can await.
             for guest_id, protocol in failed:
                 _LOG.warning("Could not reopen the Unreal relay for guest %s after travel", guest_id)
@@ -2005,7 +2006,7 @@ class HostLink:
                 if route is not None:
                     self._guest_routes[guest_id] = route
                     if prior is not None:
-                        prior.transport.close()
+                        prior.transport.abort()
                 protocol.authorized = True
                 protocol._pace_game_acknowledgments()
                 return payload
@@ -2015,11 +2016,11 @@ class HostLink:
             finally:
                 if not protocol.authorized and links.get(guest_id) is protocol:
                     if route is not None:
-                        route.transport.close()
+                        route.transport.abort()
                     # The callback already verified that the old native seat can be replaced.
                     if rotate is True and prior is not None and self._guest_routes.get(guest_id) is prior:
                         del self._guest_routes[guest_id]
-                        prior.transport.close()
+                        prior.transport.abort()
                     await self._release_locked(protocol)
 
     async def _run_action(self, protocol: _HostProtocol, action: _IncomingAction, snapshot_limit: int) -> bytes | None:
@@ -2241,7 +2242,7 @@ class HostLink:
                 await self._release_locked(protocol)
             self._server.close()
             for route in self._guest_routes.values():
-                route.transport.close()
+                route.transport.abort()
             self._guest_routes.clear()
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -2784,7 +2785,7 @@ class ClientLink:
             prior = self._transport
             self._transport = await self._open_game_socket(self.address[0], 0)
             self.reset_game_endpoint()
-            prior.close()
+            prior.abort()
 
     def _to_game(self, data: bytes) -> None:
         if self._transport is not None and self._game_endpoint is not None and not self._closed:
@@ -2934,7 +2935,7 @@ class ClientLink:
                 await self._disconnect_locked()
             finally:
                 if self._transport is not None:
-                    self._transport.close()
+                    self._transport.abort()
 
 
 @contextmanager
