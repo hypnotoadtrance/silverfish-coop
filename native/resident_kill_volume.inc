@@ -224,7 +224,10 @@ namespace
     using Offset = std::array<int, 2>;
     constexpr std::array near_offsets{Offset{110, 0}, Offset{-110, 0}, Offset{0, 110}, Offset{0, -110},
         Offset{115, 115}, Offset{115, -115}, Offset{-115, 115}, Offset{-115, -115}};
-    constexpr std::array fallback_offsets{Offset{0, 0}, near_offsets[0], near_offsets[1], near_offsets[2], near_offsets[3]};
+    constexpr std::array fallback_offsets{Offset{0, 0}, near_offsets[0], near_offsets[1], near_offsets[2], near_offsets[3],
+        near_offsets[4], near_offsets[5], near_offsets[6], near_offsets[7],
+        Offset{220, 0}, Offset{-220, 0}, Offset{0, 220}, Offset{0, -220},
+        Offset{220, 220}, Offset{220, -220}, Offset{-220, 220}, Offset{-220, -220}};
 
     bool outside_volume(const Geometry& volume, const Member& victim, const Point& at)
     {
@@ -289,22 +292,25 @@ namespace
         return {};
     }
 
-    bool relocate(Unreal::UWorld* world, Member& victim, const Geometry& ground, const Placement& target)
+    const char* relocate(Unreal::UWorld* world, Member& victim, const Geometry& ground, const Placement& target)
     {
         auto* pawn = victim.pawn;
         auto* health = field<Unreal::FDoubleProperty>(victim.save, STR("PlayerHealth"));
         const auto previous = health ? health->GetPropertyValueInContainer(victim.save) : -1.;
         if (!victim.downed && (!health || !std::isfinite(previous) ||
-                !death::resident_passive_fatal(world, pawn, victim.save, false))) return false;
+                !death::resident_passive_fatal(world, pawn, victim.save, false)))
+            return "Fall recovery is waiting for the player's fatal-hit state";
         const auto facing = pawn->K2_GetActorRotation();
-        if (!finite({facing.GetPitch(), facing.GetYaw(), facing.GetRoll()})) return false;
+        if (!finite({facing.GetPitch(), facing.GetYaw(), facing.GetRoll()}))
+            return "Fall recovery is waiting for the player's rotation";
         stock::Call stop{victim.movement, STR("/Script/Engine.MovementComponent:StopMovementImmediately"), 0, 0};
         stock::Call update{pawn, STR("/Script/Engine.Actor:ForceNetUpdate"), 0, 0};
         if (!stop.target || !update.target || !pawn->K2_TeleportTo({target.at[0], target.at[1], target.at[2]}, facing))
-            return false;
+            return "Fall recovery could not move the player to the verified floor";
         const auto current = member(world, pawn, victim.save);
         if (!current || current->movement != victim.movement ||
-            distance_squared(current->at, target.at) > 100. || is_overlap(ground.box, pawn)) return false;
+            distance_squared(current->at, target.at) > 100. || is_overlap(ground.box, pawn))
+            return "Fall recovery could not verify the player's position after moving";
         stop.invoke(victim.movement);
         if (!victim.downed)
         {
@@ -313,13 +319,13 @@ namespace
                 !death::resident_passive_fatal(world, pawn, victim.save, true))
             {
                 health->SetPropertyValueInContainer(victim.save, previous);
-                return false;
+                return "Fall recovery could not record the player's downed state";
             }
         }
         update.invoke(pawn);
         victim.at = current->at;
         victim.downed = true;
-        return true;
+        return nullptr;
     }
 }
 
@@ -411,13 +417,17 @@ namespace silverfish::native_kill_volume
                     continue;
                 }
                 event.retry = now + 750ms;
+                event.recovery_wait = "Fall recovery is waiting for a verified player";
                 if (victim == members.end()) continue;
                 const auto ground = volume_geometry(world, volume);
+                event.recovery_wait = "Fall recovery is waiting for the hazard bounds";
                 if (!ground) continue;
                 const auto placement = safe_spot(world, *victim, *ground, members, now);
+                event.recovery_wait = "Fall recovery found no clear floor near a teammate, the last ground, or a player start";
                 if (!placement) continue;
                 const bool already_down = victim->downed;
-                if (!relocate(world, *victim, *ground, *placement)) continue;
+                event.recovery_wait = relocate(world, *victim, *ground, *placement);
+                if (event.recovery_wait) continue;
                 auto record = std::ranges::find_if(resident.recovered, [&](const Rescue& prior) {
                     return prior.pawn.Get() == victim->pawn;
                 });
@@ -435,7 +445,7 @@ namespace silverfish::native_kill_volume
             if (now >= event.expires && event.expires != Clock::time_point::min())
             {
                 event.expires = Clock::time_point::min();
-                resident.warning = "Fall recovery is waiting for a verified pawn and safe floor";
+                resident.warning = event.recovery_wait ? event.recovery_wait : "Fall recovery is waiting to be processed";
                 resident.warning_until = now + 4s;
             }
         }

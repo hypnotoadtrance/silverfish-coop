@@ -63,6 +63,7 @@ namespace
         Unreal::FWeakObjectPtr controller;
         Unreal::FWeakObjectPtr save;
         Unreal::FWeakObjectPtr volume;
+        const char* recovery_wait{};
     };
 
     struct Visit
@@ -226,12 +227,8 @@ namespace
         }
         if (!empty) return;
         visit.volume = volume;
-        empty->sequence = ++sequence;
-        empty->expires = Clock::now() + intent_lease;
-        empty->pawn = pawn;
-        empty->controller = controller;
-        empty->save = object(pawn, STR("Save"));
-        empty->volume = volume;
+        *empty = {++sequence, Clock::now() + intent_lease, {}, pawn, controller,
+            object(pawn, STR("Save")), volume};
     }
 
     bool intercept_ordinary_overlap(Iteration& iteration, Unreal::UObject* context,
