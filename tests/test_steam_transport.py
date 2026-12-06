@@ -410,11 +410,40 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             platform.members.add(GUEST)
             tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 1), 0)
             await asyncio.wait_for(asyncio.shield(opening.task), 1)
-        late.close.assert_called_once()
+        late.abort.assert_called_once()
         late.sendto.assert_not_called()
         self.assertNotIn((GUEST, 1), tunnel._host_flows)
         self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_messages"], 1)
         self.assertEqual(tunnel.pressure_counters()["receive_unforwarded_bytes"], len(packet))
+
+    async def test_departure_cancels_a_pending_write_on_the_retired_windows_relay(self):
+        loop = asyncio.get_running_loop()
+        proactor = getattr(loop, "_proactor", None)
+        if proactor is None:
+            self.skipTest("This regression uses the Windows Proactor datagram transport")
+        sink, _ = await loop.create_datagram_endpoint(Inbox, local_addr=("127.0.0.1", 0))
+        self.addCleanup(sink.abort)
+        platform = Platform()
+        tunnel = SteamTransport(platform.client(HOST), build=BUILD, version=VERSION)
+        self.addCleanup(tunnel.close)
+        tunnel.lobby, tunnel._host, tunnel._owner = LOBBY, sink.get_extra_info("sockname"), HOST
+        platform.members.update((HOST, GUEST))
+        tunnel._refresh_roster()
+        write = loop.create_future()
+        key = GUEST, 1
+        with patch.object(proactor, "send", return_value=write):
+            tunnel._receive(GUEST, _HEADER.pack(_MAGIC, LOBBY, 1) + b"old game packet")
+            await asyncio.wait_for(tunnel._opening_host_flows[key].task, 1)
+        endpoint = tunnel._host_flows[key].transport
+        self.addCleanup(endpoint.abort)
+        sock = endpoint.get_extra_info("socket")
+        self.assertIs(endpoint._write_fut, write)
+        platform.members.remove(GUEST)
+        tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, struct.pack("<QQQI4x", LOBBY, GUEST, GUEST, 2), 0)
+        self.assertNotIn(key, tunnel._host_flows)
+        self.assertTrue(write.cancelled())
+        await asyncio.sleep(0)
+        self.assertEqual(sock.fileno(), -1)
 
     async def test_retry_reuses_timed_out_join_and_recovers_its_missing_callback(self):
         platform = Platform()
@@ -848,12 +877,12 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     else:
                         clock.monotonic.return_value = 10.5
                         tunnel._refresh_roster()
-                        socket.close.assert_not_called()
+                        socket.abort.assert_not_called()
                         clock.monotonic.return_value = 10.75
                         tunnel._refresh_roster()
                 self.assertNotIn(key, tunnel._host_flows)
                 self.assertNotIn(GUEST, tunnel._sessions)
-                socket.close.assert_called_once()
+                socket.abort.assert_called_once()
                 self.assertEqual(api.closed_channels, [GUEST])
 
     def test_stale_local_departure_does_not_close_a_recovered_lobby(self):
@@ -900,7 +929,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     clock.monotonic.return_value = 10.0
                     tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, left, 0)
                     self.assertTrue(tunnel._allowed(HOST))
-                    endpoint.close.assert_not_called()
+                    endpoint.abort.assert_not_called()
                     if outcome == "reentered":
                         entered = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 1)
                         tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, entered, 0)
@@ -919,10 +948,10 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                         self.assertIsNone(tunnel.lobby)
                         self.assertEqual(api.left, [LOBBY])
                         self.assertFalse(tunnel.guest_can_retry(LOBBY))
-                        self.assertEqual(endpoint.close.call_count, int(outcome == "left"))
+                        self.assertEqual(endpoint.abort.call_count, int(outcome == "left"))
                     else:
                         self.assertEqual(tunnel.lobby, LOBBY)
-                        endpoint.close.assert_not_called()
+                        endpoint.abort.assert_not_called()
                         platform.members.add(HOST)
                         tunnel._refresh_roster()
                         self.assertTrue(tunnel._allowed(HOST))

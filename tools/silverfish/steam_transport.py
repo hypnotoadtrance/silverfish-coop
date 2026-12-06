@@ -453,7 +453,7 @@ class SteamTransport:
             )
             ignore_peer_resets(transport)
             if generation != self._generation:
-                transport.close()
+                transport.abort()
                 raise SteamTransportError("The Steam lobby was closed before the relay was ready.")
             self._guest = transport
             self._guest_lobby_left = None
@@ -539,14 +539,16 @@ class SteamTransport:
         for call in self._calls.values():
             if not call.result.done():
                 call.result.set_exception(SteamTransportError("The Steam lobby request was cancelled."))
+        # Queued datagrams belong to the retired route. Cancel them so a pending
+        # Windows write cannot hold the old socket open.
         if not retain_guest:
             if self._guest is not None:
-                self._guest.close()
+                self._guest.abort()
                 self._guest = None
             self._guest_flows.clear()
             self._guest_sources.clear()
         for flow in self._host_flows.values():
-            flow.transport.close()
+            flow.transport.abort()
         self._host_flows.clear()
         for key in tuple(self._opening_host_flows):
             self._cancel_opening_host_flow(key)
@@ -646,7 +648,7 @@ class SteamTransport:
             self._sessions.remove(peer)
         for key, flow in list(self._host_flows.items()):
             if key[0] in confirmed:
-                flow.transport.close()
+                flow.transport.abort()
                 del self._host_flows[key]
         for key in tuple(self._opening_host_flows):
             if key[0] not in members:
@@ -763,12 +765,12 @@ class SteamTransport:
             peer, _ = key
             if (generation != self._generation or self._opening_host_flows.get(key) is not opening
                     or not self._allowed(peer)):
-                transport.close()
+                transport.abort()
                 return
             peer_flows = [existing for existing in self._host_flows if existing[0] == peer]
             if len(peer_flows) >= _MAX_PEER_FLOWS:
                 oldest = min(peer_flows, key=lambda existing: self._host_flows[existing].seen)
-                self._host_flows.pop(oldest).transport.close()
+                self._host_flows.pop(oldest).transport.abort()
             flow = self._host_flows[key] = _HostFlow(transport, time.monotonic())
             for payload in opening.packets:
                 try:
@@ -798,7 +800,7 @@ class SteamTransport:
     def _expire_flows(self, now: float) -> None:
         for key, flow in list(self._host_flows.items()):
             if now - flow.seen > _FLOW_IDLE:
-                flow.transport.close()
+                flow.transport.abort()
                 del self._host_flows[key]
         for token, flow in list(self._guest_flows.items()):
             if now - flow.seen > _FLOW_IDLE:
