@@ -157,6 +157,97 @@ class ResidentAvatarRowsTests(unittest.TestCase):
         host.last_game["map"], host.zone_epoch = OTHER_MAP, OTHER_VISIT
         self.assertIsNone(host.avatar_looks.frame(host, None))
 
+    def test_acknowledged_appearance_recovers_after_a_partial_roster_sample(self):
+        look = look_row(23, 5)
+        all_members = {"guest": {"pawn": GUEST_PAWN, "connected": True}}
+        for missing in ("member", "playerstate", "both", "connection"):
+            with self.subTest(missing=missing):
+                host = resident_host()
+                host.zone_epoch = VISIT
+                players = {GUEST_PAWN: 23}
+                host.last_game = {"state": "hosting", "map": OBSERVATORY, native_footsteps.PLAYER_ROWS: players}
+                host.native_recipients = lambda: all_members
+                host.guest_lease_ids = lambda: {"guest": "active-lease"}
+                self.assertEqual(host.avatar_looks.receive(host, "guest", look), 5)
+
+                if missing in {"member", "both"}:
+                    host.native_recipients = dict
+                elif missing == "connection":
+                    host.native_recipients = lambda: {"guest": {"pawn": GUEST_PAWN, "connected": False}}
+                if missing in {"playerstate", "both"}:
+                    del players[GUEST_PAWN]
+                self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+
+                host.native_recipients = lambda: all_members
+                players[GUEST_PAWN] = 23
+                self.assertEqual(host.avatar_looks.rows(host, host_look=False), (look,))
+
+    def test_partial_roster_cannot_transfer_an_outfit_to_a_replacement(self):
+        original = {"pawn": GUEST_PAWN, "connected": True}
+        look = look_row(23, 5)
+        for replacement in ("lease", "pawn", "playerstate", "departure", "visit"):
+            with self.subTest(replacement=replacement):
+                host = resident_host()
+                host.zone_epoch = VISIT
+                players = {GUEST_PAWN: 23}
+                host.last_game = {"state": "hosting", "map": OBSERVATORY, native_footsteps.PLAYER_ROWS: players}
+                host.native_recipients = lambda: {"guest": original}
+                host.guest_lease_ids = lambda: {"guest": "active-lease"}
+                self.assertEqual(host.avatar_looks.receive(host, "guest", look), 5)
+
+                host.native_recipients = dict
+                self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+                host.native_recipients = lambda: {"guest": original}
+                if replacement == "lease":
+                    host.guest_lease_ids = lambda: {"guest": "new-lease"}
+                elif replacement == "pawn":
+                    host.native_recipients = lambda: {"guest": {"pawn": PAWN_PREFIX + "3", "connected": True}}
+                    players[PAWN_PREFIX + "3"] = 23
+                elif replacement == "playerstate":
+                    players[GUEST_PAWN] = 24
+                elif replacement == "departure":
+                    host.guest_lease_ids = dict
+                    host.native_recipients = dict
+                else:
+                    host.zone_epoch = OTHER_VISIT
+                self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+
+                host.zone_epoch = VISIT
+                host.guest_lease_ids = lambda: {"guest": "active-lease"}
+                host.native_recipients = lambda: {"guest": original}
+                players[GUEST_PAWN] = 23
+                self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+
+    def test_host_appearance_survives_an_omitted_look_with_the_same_live_playerstate(self):
+        look = look_row(12, 1)
+        host = resident_host()
+        host.zone_epoch = VISIT
+        game = {"state": "hosting", "map": OBSERVATORY, "save_scope": SAVE,
+                "pawns": {"local": {"name": HOST_PAWN}},
+                native_footsteps.PLAYER_ROWS: {HOST_PAWN: 12},
+                avatar.LOCAL: {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, HOST_PAWN), "row": look}}
+        host.last_game = game
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), (look,))
+        del game[avatar.LOCAL]
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), (look,))
+        self.assertEqual(host.avatar_looks.rows(host, host_look=False), ())
+
+        game[native_footsteps.PLAYER_ROWS].clear()
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), ())
+        game[native_footsteps.PLAYER_ROWS][HOST_PAWN] = 12
+        self.assertEqual(host.avatar_looks.rows(host, host_look=True), (look,))
+
+        for key, replacement in (("save_scope", OTHER_VISIT), ("pawns", {"local": {"name": PAWN_PREFIX + "3"}}),
+                                 (native_footsteps.PLAYER_ROWS, {HOST_PAWN: 24})):
+            with self.subTest(changed=key):
+                game[avatar.LOCAL] = {"scope": (SESSION, VISIT, SAVE, OBSERVATORY, HOST_PAWN), "row": look}
+                self.assertEqual(host.avatar_looks.rows(host, host_look=True), (look,))
+                del game[avatar.LOCAL]
+                original, game[key] = game[key], replacement
+                self.assertEqual(host.avatar_looks.rows(host, host_look=True), ())
+                game[key] = original
+                self.assertEqual(host.avatar_looks.rows(host, host_look=True), ())
+
     def test_appearance_changes_wake_only_guests_whose_snapshot_changes(self):
         guests = ("guest1", "guest2", "guest3")
         pawns = {character: PAWN_PREFIX + str(player) for player, character in enumerate(guests, 2)}

@@ -92,6 +92,7 @@ def local_row(game, *, guest_scope=None):
 class HostLooks:
     def __init__(self):
         self.scope = None
+        self.host_look = None
         self.guests = {}
 
     def _current(self, host, recipients=None):
@@ -99,6 +100,7 @@ class HostLooks:
         scope = game.get("map"), host.zone_epoch
         if scope != self.scope:
             self.scope = scope
+            self.host_look = None
             self.guests.clear()
         if host.transitioning or host.stopping or game.get("state") != "hosting":
             return None, {}
@@ -126,18 +128,40 @@ class HostLooks:
         if row == previous[2]:
             return identity[1]
 
+    def _host_row(self, game, players):
+        pawn = game.get("pawns", {}).get("local", {}).get("name")
+        binding = game.get("save_scope"), pawn
+        if (row := local_row(game)) is not None:
+            self.host_look = binding, decode_row(row)[0], row
+            return row
+        if self.host_look is not None:
+            previous, player, row = self.host_look
+            observed = players.get(pawn)
+            if binding != previous or (type(observed) is int and observed != player):
+                self.host_look = None
+            elif type(observed) is int:
+                return row
+        return None
+
     def source_rows(self, host, *, recipients=None):
         """Current authored looks keyed by guest character, with None for the host."""
         scope, members = self._current(host, recipients)
         if scope is None:
             return {}
         rows = {}
-        if (local := local_row(host.last_game)) is not None:
+        players = host.last_game.get(native_footsteps.PLAYER_ROWS, {})
+        if (local := self._host_row(host.last_game, players)) is not None:
             rows[None] = local
-        for character, (owner, _, row) in tuple(self.guests.items()):
-            if owner != self._owner(host, character, members.get(character)):
+        leases = host.guest_lease_ids()
+        # The sender already received an acknowledgement. Keep the look
+        # dormant while its admission exists but the pawn is unverified.
+        for character, ((lease, pawn, player), _, row) in tuple(self.guests.items()):
+            member = members.get(character)
+            observed_player = players.get(pawn)
+            if (leases.get(character) != lease or (member and member["pawn"] != pawn)
+                    or (type(observed_player) is int and observed_player != player)):
                 del self.guests[character]
-            else:
+            elif member and member["connected"] and type(observed_player) is int and observed_player == player:
                 rows[character] = row
         return rows
 

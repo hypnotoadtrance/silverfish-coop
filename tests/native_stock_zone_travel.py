@@ -2579,6 +2579,7 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
                         if detached:
                             assert previous.split("\t")[2] == pawn, latest
                             if detached == "stock-avatar-head-detached" or tail == "true":
+                                await prove_avatar_roster_sample(shared, worker, identity, side, own, target)
                                 return
                         else:
                             previous = latest
@@ -2593,6 +2594,45 @@ async def prove_remote_avatar(shared, fixture, worker, identity, side, pid):
             **identity, "owner": target, "observer_pid": pid, "native_view": latest,
             "detached": detached, "initial_view": previous,
         })
+
+
+async def prove_avatar_roster_sample(shared, worker, identity, side, own, target):
+    matches = lambda row: quick_slot_match(identity, row)
+    if side == "a":
+        partial = await message(shared / "b-avatar-partial-roster.json", matches, timeout=8)
+        sent = worker.last_avatar_sent
+        assert sent and resident_avatar.decode_row(sent[1])[0] == own, sent
+        reply = await worker.transport.request({"action": "snapshot", "zone_epoch": identity["visit"]}, timeout=4)
+        rows = resident_avatar.guest_rows(reply["gameplay"].get(resident_avatar.FRAME),
+                                          identity["map"], identity["visit"])
+        assert reply["ok"] and rows == (partial["host_look"],) and worker.last_avatar_sent == sent, reply.keys()
+        assert resident_avatar.decode_row(rows[0])[0] == target, rows
+        runtime.write_json(shared / "a-avatar-partial-roster.json", {**identity, "host_look": rows[0]})
+        return
+
+    character = identity["character"]
+    source_rows = worker.avatar_looks.source_rows
+
+    def current_looks():
+        rows = source_rows(worker)
+        return rows if None in rows and character in rows else None
+
+    baseline = await wait_for(current_looks, "both acknowledged stock appearances", timeout=5)
+
+    def partial_sample(host, *, recipients=None):
+        members = dict(host.native_recipients() if recipients is None else recipients)
+        members.pop(character, None)
+        game = {key: value for key, value in host.last_game.items() if key != resident_avatar.LOCAL}
+        with patch.object(host, "last_game", game):
+            return source_rows(host, recipients=members)
+
+    with patch.object(worker.avatar_looks, "source_rows", partial_sample):
+        runtime.write_json(shared / "b-avatar-partial-roster.json", {**identity, "host_look": baseline[None]})
+        proof = await message(shared / "a-avatar-partial-roster.json", matches, timeout=8)
+        assert proof["host_look"] == baseline[None], proof
+    restored = source_rows(worker)
+    assert restored[character] == baseline[character], restored
+    runtime.write_json(shared / "b-avatar-roster-restored.json", {**identity, "guest_look": restored[character]})
 
 
 async def prove_personal_time_shift(fixture):
