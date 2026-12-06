@@ -39,7 +39,7 @@ class VisorProjectionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_guest_sends_power_and_clear_edges_only_with_negotiated_support(self):
         request = AsyncMock(return_value={"ok": True})
-        connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None)
+        connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None, connected=True)
         client = service.Client(Mock(), connection, {"character_id": "guest"}, Mock())
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         client.zone_epoch, client.expected_zone = "a" * 32, OBSERVATORY

@@ -49,7 +49,7 @@ class LighterOutfitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lighter_edges_reuse_the_negotiated_snapshot_without_legacy_requests(self):
         request = AsyncMock(return_value={"ok": True})
-        connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None)
+        connection = SimpleNamespace(address=("127.0.0.1", 7777), request=request, session_end=None, connected=True)
         client = service.Client(Mock(), connection, {"character_id": "guest"}, Mock())
         self.addAsyncCleanup(client.cancel_gameplay_snapshot)
         client.zone_epoch, client.expected_zone = "a" * 32, OBSERVATORY
