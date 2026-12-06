@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from tools.silverfish import (
     native_guest_inventory, native_inventory_layout as layout, native_resident_combat as combat, runtime,
 )
-from tools.silverfish.local_bridge import LocalCommandDeferred
+from tools.silverfish.local_bridge import LocalCommandDeferred, LocalCommandReplyUnavailable
 
 
 AREA = "/Game/Classes/Maps/Maps_Dungeons/Tut_Dock_P"
@@ -39,6 +39,57 @@ def recovery(command):
 
 
 class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
+    async def test_guest_retries_combat_after_an_incomplete_owner_observation(self):
+        save = OWNER.replace("-", "")
+        scope = SESSION, EPOCH, save, AREA, PAWN
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        for record, refusal, effect in (
+            (combat.MeleeContactInput(scope, 1, MELEE_CONTACT), "native_melee_contact_owner_unavailable", "hit"),
+            (combat.DigInput(scope, 2, DIG_CONTACT), "stock_guest_dig_owner_unqualified", "-"),
+        ):
+            with self.subTest(action=record.action):
+                host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True,
+                                       party={"players": {OWNER: {"downed": False}}, "pending_spawns": {OWNER: {}}, "wipe": None},
+                                       guest_lease_ids=lambda: {OWNER: "peer"})
+                bridge = SimpleNamespace(local_bridge=object())
+                state = combat.HostCombat()
+
+                async def deliver(action, operation, target):
+                    return await state.apply(host, bridge, "peer", OWNER, operation, target, action)
+
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": save},
+                    stock_interaction_scope=lambda: (SESSION, EPOCH, AREA, PAWN),
+                    invite={"character_id": OWNER}, control=Mock(),
+                    bridge=SimpleNamespace(input_namespace=UUID(OWNER)),
+                    gameplay_action=AsyncMock(side_effect=deliver),
+                )
+                relay = layout.GuestPersonalActions()
+                receipt = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": effect}
+                retain = AsyncMock(side_effect=(TimeoutError(), LocalCommandDeferred(), LocalCommandReplyUnavailable(),
+                                                 True, True))
+                dispatch = AsyncMock(side_effect=({"status": refusal}, receipt))
+                with (
+                    patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+                    patch.object(combat.native_inventory, "retain_guest_save", new=retain),
+                    patch.object(combat, "command_with_receipt", new=dispatch),
+                ):
+                    self.assertTrue(await relay._send(client, record))
+                    retain.assert_not_awaited()
+                    host.party["pending_spawns"].clear()
+                    for _ in range(3):
+                        self.assertTrue(await relay._send(client, record))
+                        dispatch.assert_not_awaited()
+                    self.assertTrue(await relay._send(client, record))
+                    self.assertFalse(await relay._send(client, record))
+                    self.assertFalse(await relay._send(client, record))
+                operation = record.operation(UUID(OWNER))
+                self.assertEqual([request.args for request in client.gameplay_action.await_args_list],
+                                 [(record.action, operation, record.target)] * 7)
+                self.assertEqual(dispatch.await_args_list, [dispatch.await_args] * 2)
+                self.assertEqual(dispatch.await_args.args[1][-2:], (record.body, f"op:{operation}"))
+                self.assertEqual(retain.await_count, 5)
+
     async def test_reload_report_preserves_large_typed_stack_transfers(self):
         ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
         stacks = ";".join(f"{index:032X},2,1" for index in range(1, 65))

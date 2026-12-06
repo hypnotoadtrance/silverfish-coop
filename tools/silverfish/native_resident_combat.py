@@ -347,9 +347,10 @@ class HostCombat:
         # Authored targets can belong to a streamed sublevel. Native settlement
         # verifies the exact actor and its visible level against this visit's live world.
         player = host.party["players"].get(character)
-        if (player is None or character in host.party["pending_spawns"]
-                or action == DIG and player.get("downed") is not False):
+        if player is None or action == DIG and player.get("downed") is not False:
             raise party.RuleError("native_weapon_shot_player_unavailable")
+        if character in host.party["pending_spawns"]:
+            raise party.RuleError("native_weapon_shot_owner_unavailable")
 
         # Contacts are ordered with their shots and reloads on the guest.
         lane = action if action in (MELEE, DIG) else SHOT
@@ -371,8 +372,11 @@ class HostCombat:
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_weapon_shot_sequence_expired")
 
-        if (not await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
-                or lookup(host, guest_id, character, session, epoch) != visit):
+        try:
+            retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
+        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
+            raise party.RuleError("native_weapon_shot_owner_unavailable") from error
+        if not retained or lookup(host, guest_id, character, session, epoch) != visit:
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
         arguments = (visit.pawn, character, epoch, str(sequence), body, f"op:{operation}")
