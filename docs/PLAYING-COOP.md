@@ -168,7 +168,7 @@ Check guest status from another terminal. A ready gameplay session reports `stat
 
 If Steam closes the lobby while the host is still playing, the mod tries to publish a replacement with the same access settings. Guests can find a replacement Public lobby or accept a fresh invite and choose their existing character.
 
-If a guest unexpectedly reaches the title while the host keeps playing, the mod tries to reconnect that guest to the same character. After three distinct returns within 90 seconds in the same map visit, or about 90 seconds without recovering, the guest can rejoin from **Multiplayer**. During a first join, three accepted attempts that return to title also reopen **Multiplayer**, including when the destination never finishes loading. If the original Steam lobby is still open, a fresh invite accepted during recovery remains available at title.
+If a guest unexpectedly reaches the title while the host keeps playing, the mod tries to reconnect that guest to the same character. After three distinct returns within 90 seconds in the same map visit, or about 90 seconds without recovering, the guest can rejoin from **Multiplayer**. A confirmed closure of the Steam relay returns an active guest to **Multiplayer** as soon as the game releases the session. An eligible invite accepted during the interruption remains available at title. During a first join, three accepted attempts that return to title also reopen **Multiplayer**, including when the destination never finishes loading.
 
 If the Steam lobby confirms that the host has left, the guest releases that lobby. Accept a fresh invite or select the new Public lobby after the host reopens the campaign.
 
