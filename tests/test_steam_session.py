@@ -1567,10 +1567,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(guest.transport.lobby, LOBBY)
             host.transport.leave()
             self.assertEqual(guest_api.lobby_owner(LOBBY), HOST)
-            disconnect = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 4)
-            guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, disconnect, 0)
-            self.assertEqual(guest.transport.lobby, LOBBY)
-            guest.transport._callback(steamworks.LOBBY_CHAT_UPDATE, departure, 0)
+            # The member list catches up without a second departure callback.
+            guest.transport._refresh_roster()
             self.assertIsNone(guest.transport.lobby)
 
         closed = await finish_editor(2, "d" * 32, close_host)

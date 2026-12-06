@@ -883,6 +883,50 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                     tunnel._refresh_roster()
                     self.assertTrue(tunnel._allowed(GUEST))
 
+    def test_owner_departure_waits_for_the_roster_to_confirm_the_exit(self):
+        for outcome in ("left", "left_during_join", "reentered", "expired"):
+            with self.subTest(outcome=outcome):
+                platform = Platform()
+                api = platform.client(GUEST)
+                tunnel = SteamTransport(api, build=BUILD, version=VERSION)
+                self.addCleanup(tunnel.close)
+                endpoint = Mock()
+                tunnel.lobby, tunnel._owner = LOBBY, HOST
+                if outcome != "left_during_join":
+                    tunnel._guest = endpoint
+                platform.members.update((HOST, GUEST))
+                left = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 2)
+                with patch.object(relay, "time") as clock:
+                    clock.monotonic.return_value = 10.0
+                    tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, left, 0)
+                    self.assertTrue(tunnel._allowed(HOST))
+                    endpoint.close.assert_not_called()
+                    if outcome == "reentered":
+                        entered = struct.pack("<QQQI4x", LOBBY, HOST, HOST, 1)
+                        tunnel._callback(steamworks.LOBBY_CHAT_UPDATE, entered, 0)
+                    elif outcome == "expired":
+                        clock.monotonic.return_value += relay._RELAY_ABSENCE_GRACE
+                    else:
+                        # An empty membership read is insufficient to confirm departure.
+                        with patch.object(api, "lobby_members", return_value=()):
+                            tunnel._refresh_roster()
+                            self.assertEqual(tunnel.lobby, LOBBY)
+                    platform.members.remove(HOST)
+                    tunnel._refresh_roster()
+                    self.assertFalse(tunnel._allowed(HOST))
+                    self.assertEqual(platform.owner, HOST)
+                    if outcome in ("left", "left_during_join"):
+                        self.assertIsNone(tunnel.lobby)
+                        self.assertEqual(api.left, [LOBBY])
+                        self.assertFalse(tunnel.guest_can_retry(LOBBY))
+                        self.assertEqual(endpoint.close.call_count, int(outcome == "left"))
+                    else:
+                        self.assertEqual(tunnel.lobby, LOBBY)
+                        endpoint.close.assert_not_called()
+                        platform.members.add(HOST)
+                        tunnel._refresh_roster()
+                        self.assertTrue(tunnel._allowed(HOST))
+
     async def test_cancel_after_steam_success_releases_unclaimed_membership(self):
         platform = Platform()
         host_api = platform.client(HOST)

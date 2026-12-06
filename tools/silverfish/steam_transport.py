@@ -173,6 +173,7 @@ class SteamTransport:
         self.lobby: int | None = None
         self._guest_lobby_left: int | None = None
         self._local_lobby_exit: tuple[int, float] | None = None
+        self._owner_lobby_exit: float | None = None
         self._host: tuple[str, int] | None = None
         self._guest: asyncio.DatagramTransport | None = None
         self._owner: int | None = None
@@ -443,6 +444,7 @@ class SteamTransport:
         self._generation += 1
         self._guest_lobby_left = None
         self._local_lobby_exit = None
+        self._owner_lobby_exit = None
         lobby, self.lobby = self.lobby, None
         for call in self._calls.values():
             if not call.result.done():
@@ -515,10 +517,16 @@ class SteamTransport:
                 self.leave()
                 self._guest_lobby_left = retry
                 return
-        if explicit_exit and departed == self._owner and self.api.local_id in members and departed not in members:
-            # The chat update can confirm departure before Steam promotes another owner.
-            self.leave()
-            return
+        if explicit_exit and departed == self._owner and departed != self.api.local_id:
+            self._owner_lobby_exit = now + _RELAY_ABSENCE_GRACE
+        if self._owner_lobby_exit is not None:
+            if now >= self._owner_lobby_exit:
+                self._owner_lobby_exit = None
+            elif self.api.local_id in members and self._owner not in members:
+                # Steam can still report the old owner after the roster
+                # confirms their departure. The campaign cannot follow a new owner.
+                self.leave()
+                return
         if (owner not in members or self.api.local_id not in members
                 or len(members) > _MAX_MEMBERS or not all(map(_steam_id, members))):
             # Suspend forwarding until Steam returns a complete roster. Keep the
@@ -746,8 +754,11 @@ class SteamTransport:
         elif callback == LOBBY_CHAT_UPDATE and len(data) == _ROSTER_UPDATE.size:
             lobby, peer, _, change = _ROSTER_UPDATE.unpack(data)
             if lobby == self.lobby:
-                if peer == self.api.local_id and change & _ROSTER_ENTERED:
-                    self._local_lobby_exit = None
+                if change & _ROSTER_ENTERED:
+                    if peer == self.api.local_id:
+                        self._local_lobby_exit = None
+                    if peer == self._owner:
+                        self._owner_lobby_exit = None
                 self._refresh_roster(departed=peer if change & _ROSTER_DEPARTURE else None,
                                      change=change)
         elif callback == _CALLBACK_SESSION_REQUEST:
