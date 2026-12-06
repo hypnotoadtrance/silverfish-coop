@@ -2893,6 +2893,54 @@ namespace silverfish::native_anomaly_fields
         return true;
     }
 
+    bool begin_ordinary_throw_preview(U::UWorld* world, U::AActor* pawn, U::UClass* projectile,
+        U::UObject* model, const BoltVector& origin, const BoltVector& velocity, const BoltVector& rotation, double seconds)
+    {
+        if (!U::IsInGameThreadRaw() || throw_preview.mesh.Get() || !reflected::live_actor(pawn, world) ||
+            !reflected::live(projectile) || !reflected::exact(model, STR("/Script/Engine.StaticMesh")) ||
+            !silverfish::native_guest_join::ordinary_active() || !guest_network_world(world) ||
+            !valid_bolt_point(origin) || !valid_bolt_point(velocity) || !valid_bolt_point(rotation) ||
+            !(seconds > 0 && seconds <= .3)) return false;
+        throw_preview = {world, pawn, projectile, {}, {}, origin, velocity, rotation, seconds, Clock::now()};
+        if (attach_flight_mesh(throw_preview.mesh, pawn, model, origin, rotation)) return true;
+        clear_throw_preview();
+        return false;
+    }
+
+    bool ordinary_throw_preview_pending()
+    {
+        return U::IsInGameThreadRaw() && throw_preview.mesh.Get();
+    }
+
+    void advance_ordinary_throw_preview(U::UWorld* world)
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        auto* mesh = throw_preview.mesh.Get();
+        auto* pawn = throw_preview.pawn.Get();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - throw_preview.start).count();
+        if (!mesh || throw_preview.world.Get() != world || !reflected::live_actor(pawn, world) ||
+            elapsed >= throw_preview.seconds || !silverfish::native_guest_join::ordinary_active())
+        {
+            clear_throw_preview();
+            return;
+        }
+        for (const auto& row : throw_preview.incoming)
+        {
+            auto* actor = row.Get();
+            if (!actor) continue;
+            auto* owner = object(actor, STR("Owner"));
+            if (owner == pawn || (!owner && object(actor, STR("Instigator")) == pawn))
+            {
+                clear_throw_preview();
+                return;
+            }
+        }
+        auto point = throw_preview.origin;
+        for (std::size_t axis = 0; axis < point.size(); ++axis) point[axis] += elapsed * throw_preview.velocity[axis];
+        point[2] -= 490. * elapsed * elapsed;
+        if (!place_bolt_visual(mesh, point, throw_preview.rotation)) clear_throw_preview();
+    }
+
     bool play_ordinary_short_bolt(U::UWorld* world, U::UObject* pawn, const BoltVector& origin, const BoltVector& impact,
                                   const BoltVector& rotation)
     {
@@ -2902,6 +2950,10 @@ namespace silverfish::native_anomaly_fields
             !valid_bolt_point(origin) || !valid_bolt_point(impact) || bolt_distance(origin, impact) > 600. ||
             bolt_distance(bolt_position(viewer), origin) > 5000. ||
             !std::ranges::all_of(rotation, [](double angle) { return std::abs(angle) <= 180.; })) return false;
+        if (auto* predicted = throw_preview.projectile_class.Get();
+            throw_preview.mesh.Get() && throw_preview.world.Get() == world && throw_preview.pawn.Get() == pawn &&
+            predicted && predicted->GetPathName() == thrown_bolt_class && bolt_distance(throw_preview.origin, origin) <= 35.)
+            clear_throw_preview();
         const auto now = Clock::now();
         const auto replicated = std::ranges::find_if(bolt_births, [&](const auto& entry) {
                 return entry.replica && entry.observed && entry.world.Get() == world &&
@@ -3038,6 +3090,7 @@ namespace silverfish::native_anomaly_fields
         {
             maintain_replica_flares(nullptr);
             maintain_short_bolts(nullptr, nullptr);
+            clear_throw_preview();
             bolt_births = {};
             resident_burning_flares = {};
             host_projectile_effects = {};
@@ -3376,6 +3429,7 @@ namespace silverfish::native_anomaly_fields
         stock_actor_begin = H::RegisterBeginPlayPostCallback(
             [](Iteration& call, U::AActor* actor) {
                 finish_throwable(actor);
+                note_throw_preview_arrival(actor);
                 record_short_bolt(actor);
                 remember_resident_observer_marker(actor);
                 if (!call.OriginalFunctionCallPrevented())

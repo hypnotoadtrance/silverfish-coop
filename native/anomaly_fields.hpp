@@ -55,6 +55,11 @@ namespace silverfish::native_anomaly_fields
         std::string_view visit, std::string_view frame);
     std::string maintain_ordinary_mobile_effects(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn);
     void clear_ordinary_mobile_effects();
+    bool begin_ordinary_throw_preview(RC::Unreal::UWorld* world, RC::Unreal::AActor* pawn,
+        RC::Unreal::UClass* projectile, RC::Unreal::UObject* model, const std::array<double, 3>& origin,
+        const std::array<double, 3>& velocity, const std::array<double, 3>& rotation, double seconds);
+    bool ordinary_throw_preview_pending();
+    void advance_ordinary_throw_preview(RC::Unreal::UWorld* world);
     bool play_ordinary_short_bolt(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         const std::array<double, 3>& origin, const std::array<double, 3>& impact,
         const std::array<double, 3>& rotation);

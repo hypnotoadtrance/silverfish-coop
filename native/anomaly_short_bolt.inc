@@ -80,10 +80,8 @@
 
     constexpr auto bolt_component = STR("/Script/Engine.StaticMeshComponent");
 
-    void clear_bolt_component(BoltVisual& visual)
+    void remove_flight_mesh(U::UObject* pawn, U::UObject* component)
     {
-        auto* component = visual.component.Get();
-        auto* pawn = visual.pawn.Get();
         if (reflected::exact(component, bolt_component) && reflected::owner(component) == pawn &&
             reflected::live(pawn) && component->GetOuterPrivate() == pawn)
         {
@@ -94,6 +92,11 @@
                 destroy.invoke(component);
             }
         }
+    }
+
+    void clear_bolt_component(BoltVisual& visual)
+    {
+        remove_flight_mesh(visual.pawn.Get(), visual.component.Get());
         visual = {};
     }
 
@@ -127,18 +130,9 @@
         return true;
     }
 
-    bool attach_bolt_visual(BoltVisual& row, U::AActor* pawn, const BoltVector& point, const BoltVector& angles)
+    bool attach_flight_mesh(U::FWeakObjectPtr& part, U::AActor* pawn, U::UObject* mesh,
+                            const BoltVector& point, const BoltVector& angles)
     {
-        constexpr auto mesh_path = STR("/Game/Assets/StaticMeshes/Mesh_Misc/SM_Bolt.SM_Bolt");
-        auto* mesh = reflected::find(mesh_path);
-        if (!mesh)
-        {
-            const auto registry = U::UAssetRegistryHelpers::GetAssetRegistry();
-            auto* object = registry.ObjectPointer;
-            if (!reflected::exact(object, STR("/Script/AssetRegistry.AssetRegistryImpl"))) return false;
-            auto asset = static_cast<U::UAssetRegistry*>(object)->GetAssetByObjectPath(U::FName{mesh_path, U::FNAME_Add});
-            if (!asset.PackageName().IsNone()) mesh = U::UAssetRegistryHelpers::GetAsset(asset);
-        }
         auto* type = reflected::find<U::UClass>(bolt_component);
         constexpr auto component_class = STR("/Script/Engine.ActorComponent");
         constexpr auto transform = STR("/Script/CoreUObject.Transform");
@@ -160,7 +154,7 @@
         auto* component = add.output(0x78);
         if (!reflected::exact(component, bolt_component) || component->GetOuterPrivate() != pawn ||
             reflected::owner(component) != pawn) return false;
-        row.component = component;
+        part = component;
         reflected::Call absolute{component, STR("/Script/Engine.SceneComponent:SetAbsolute"), 3, 3};
         reflected::Call collision{component, STR("/Script/Engine.PrimitiveComponent:SetCollisionEnabled"), 1, 1};
         reflected::Call overlap{component, STR("/Script/Engine.PrimitiveComponent:SetGenerateOverlapEvents"), 1, 1};
@@ -185,6 +179,48 @@
         set_mesh.copy_at(0, mesh);
         set_mesh.invoke(component);
         return object(component, STR("StaticMesh")) == mesh && place_bolt_visual(component, point, angles);
+    }
+
+    bool attach_bolt_visual(BoltVisual& row, U::AActor* pawn, const BoltVector& point, const BoltVector& angles)
+    {
+        constexpr auto mesh_path = STR("/Game/Assets/StaticMeshes/Mesh_Misc/SM_Bolt.SM_Bolt");
+        auto* mesh = reflected::find(mesh_path);
+        if (!mesh)
+        {
+            const auto registry = U::UAssetRegistryHelpers::GetAssetRegistry();
+            auto* object = registry.ObjectPointer;
+            if (!reflected::exact(object, STR("/Script/AssetRegistry.AssetRegistryImpl"))) return false;
+            auto asset = static_cast<U::UAssetRegistry*>(object)->GetAssetByObjectPath(U::FName{mesh_path, U::FNAME_Add});
+            if (!asset.PackageName().IsNone()) mesh = U::UAssetRegistryHelpers::GetAsset(asset);
+        }
+        return attach_flight_mesh(row.component, pawn, mesh, point, angles);
+    }
+
+    struct ThrowablePreview
+    {
+        U::FWeakObjectPtr world, pawn, projectile_class, mesh;
+        std::array<U::FWeakObjectPtr, 4> incoming;
+        BoltVector origin, velocity, rotation;
+        double seconds{};
+        Clock::time_point start;
+    };
+    thread_local ThrowablePreview throw_preview;
+
+    void clear_throw_preview()
+    {
+        auto old = std::exchange(throw_preview, {});
+        remove_flight_mesh(old.pawn.Get(), old.mesh.Get());
+    }
+
+    void note_throw_preview_arrival(U::AActor* actor)
+    {
+        if (!throw_preview.mesh.Get() || !reflected::live(actor) ||
+            actor->GetClassPrivate() != throw_preview.projectile_class.Get() ||
+            actor->GetWorld() != throw_preview.world.Get() || actor->HasAnyFlags(U::RF_WasLoaded) ||
+            !replicated_guest_throwable(actor) || bolt_distance(throw_preview.origin, bolt_position(actor)) > 160.)
+            return;
+        const auto free = std::ranges::find_if(throw_preview.incoming, [](const auto& row) { return !row.Get(); });
+        if (free != throw_preview.incoming.end()) *free = actor;
     }
 
     void maintain_short_bolts(U::UWorld* world, U::UObject* pawn)

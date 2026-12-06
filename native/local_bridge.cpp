@@ -11850,6 +11850,9 @@ namespace silverfish::local_bridge
                     namespace props = silverfish::native_stock_prop_motion;
                     if (props::guest_rests_pending())
                         props::settle_guest_after_physics(silverfish::native_title_startup::command_world(engine));
+                    if (silverfish::native_anomaly_fields::ordinary_throw_preview_pending())
+                        silverfish::native_anomaly_fields::advance_ordinary_throw_preview(
+                            silverfish::native_title_startup::command_world(engine));
                     if (avatar_equipment::local_consumable_pending())
                         avatar_equipment::advance_local_consumable(native_host_resume::ordinary_active() ?
                             silverfish::native_title_startup::command_world(engine) : nullptr);

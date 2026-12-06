@@ -1,4 +1,5 @@
 #include "guest_item.hpp"
+#include "anomaly_fields.hpp"
 #include "borough_barter.hpp"
 #include "campaign_npc.hpp"
 #include "drop_item_class.hpp"
@@ -3797,6 +3798,58 @@ namespace
         if (held->GetObjectPropertyValue(value) == actor) held->SetObjectPropertyValue(value, nullptr);
     }
 
+    struct ThrowPreviewInput
+    {
+        Unreal::FWeakObjectPtr projectile, mesh;
+        AimVector velocity;
+        double seconds;
+    };
+
+    std::optional<ThrowPreviewInput> prepare_throw_preview(Unreal::UObject* pawn, Unreal::UObject* actor,
+        Unreal::UClass* type, bool toss, const std::optional<ThrowablePose>& pose)
+    {
+        if (!pose) return {};
+        auto* projectile = throwable_projectile(type, actor);
+        auto* strength = field<Unreal::FNumericProperty>(actor, toss ? STR("TossVelocity") : STR("ThrowVelocity"));
+        if (!projectile || !strength || !strength->IsFloatingPoint()) return {};
+        const double speed = strength->GetFloatingPointPropertyValue(strength->ContainerPtrToValuePtr<void>(actor));
+        if (!std::isfinite(speed) || speed <= 0 || speed > 10'000) return {};
+        auto* component = object(projectile->GetClassDefaultObject().Get(), STR("DisplayMesh"));
+        if (!live(component))
+        {
+            for (auto* family = projectile; family; family = family->GetSuperClass())
+            {
+                const auto path = family->GetPathName() + STR(":DisplayMesh_GEN_VARIABLE");
+                component = find<Unreal::UObject>(path.c_str());
+                if (live(component) && component->GetOuterPrivate() == family) break;
+                component = nullptr;
+                if (family->GetPathName() == grenade_projectile_base) break;
+            }
+        }
+        auto* mesh = object(component, STR("StaticMesh"));
+        if (!live(mesh) || mesh->GetClassPrivate() != find<Unreal::UClass>(STR("/Script/Engine.StaticMesh"))) return {};
+        constexpr auto degrees = std::numbers::pi / 180.;
+        const auto pitch = pose->rotation[0] * degrees;
+        const auto yaw = pose->rotation[1] * degrees;
+        const AimVector velocity{speed * std::cos(pitch) * std::cos(yaw),
+                                 speed * std::cos(pitch) * std::sin(yaw), speed * std::sin(pitch)};
+        double seconds = .3;
+        auto end = ahead(pose->location, velocity, seconds);
+        end[2] -= 490. * seconds * seconds;
+        auto contact = trace_shot(pawn, pose->location, end, visibility_trace, std::array{actor});
+        if (!contact) return {};
+        if (contact->hit)
+        {
+            const auto length = difference(end, pose->location);
+            const auto hit = difference(contact->point, pose->location);
+            const auto range = std::hypot(length[0], length[1], length[2]);
+            const auto usable = std::hypot(hit[0], hit[1], hit[2]) - 4.;
+            if (range <= 0 || usable <= 0) return {};
+            seconds *= std::min(usable / range, 1.);
+        }
+        return ThrowPreviewInput{projectile, mesh, velocity, seconds};
+    }
+
     bool consume_local_throwable(ResidentThrowable& record, Unreal::UObject* pawn, Unreal::UObject* save)
     {
         auto* actor = record.actor.Get();
@@ -3838,6 +3891,7 @@ namespace
         const auto origin = actor_aim_vector(actor, STR("/Script/Engine.Actor:K2_GetActorLocation"));
         const std::array<Unreal::FWeakObjectPtr, 2> cues{
             object(actor, STR("Sound_Prime")), object(actor, STR("Sound_Throw"))};
+        const auto preview = prepare_throw_preview(pawn, actor, type, record.toss, record.pose);
         // Complete the stock release on the next game tick, after SpawnNade's
         // parent graph has returned. The guest need not wait for a network reply.
         actor->ProcessEvent(method, params.data());
@@ -3858,6 +3912,10 @@ namespace
         if (origin)
             for (const auto& cue : cues)
                 silverfish::native_weapon_cues::play_throw_sound(static_cast<Unreal::AActor*>(pawn), cue.Get(), *origin);
+        if (preview && live(pawn) && object(pawn, STR("Save")) == save)
+            silverfish::native_anomaly_fields::begin_ordinary_throw_preview(context.world, static_cast<Unreal::AActor*>(pawn),
+                Unreal::Cast<Unreal::UClass>(preview->projectile.Get()), preview->mesh.Get(), record.pose->location,
+                preview->velocity, record.pose->rotation, preview->seconds);
         return true;
     }
 
