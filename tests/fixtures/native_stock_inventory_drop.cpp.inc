@@ -462,8 +462,9 @@ namespace
         {
             const auto location = actor->K2_GetActorLocation();
             ZoneFixtureRequest position{request.token, "local", request.action, request.serial};
+            std::size_t next{};
             return stock_board_approach(seat, position, actor, {location.X(), location.Y(), location.Z()},
-                "stock-drop-positioned");
+                "stock-drop-positioned", &next);
         }
         if (action == "inspect-body")
             return std::format("stock-drop-replica\t{}\t{}\t{}\t{}\t{}",

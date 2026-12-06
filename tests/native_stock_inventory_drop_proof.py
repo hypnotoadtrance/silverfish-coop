@@ -221,13 +221,14 @@ async def _inspect_typed_body(shared, identity, fixture, case):
     item_class, rounds, physics, hidden, collision = await _action(
         fixture, 118, f"inspect-body|{reference}", "stock-drop-replica")
     assert item_class == case.class_path
+    observation = dict(reference=reference, item_class=item_class, magazine=int(rounds),
+                       physics=physics == "true", hidden=hidden == "true", collision=collision == "true")
+    _write(shared, identity, case, "typed-body-readback", **observation)
     grip = None
-    if physics == "true" and hidden == "false" and collision == "true":
+    if observation["physics"] and not observation["hidden"] and observation["collision"]:
         await _action(fixture, 118, f"approach-body|{reference}", "stock-drop-positioned")
         grip, = await _action(fixture, 118, f"try-grab-body|{reference}", "stock-drop-replica-grip")
-    _write(shared, identity, case, "typed-body-observed", reference=reference, item_class=item_class,
-           magazine=int(rounds), physics=physics == "true", hidden=hidden == "true",
-           collision=collision == "true", grip=grip)
+    _write(shared, identity, case, "typed-body-observed", **observation, grip=grip)
 
 
 async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None, recovery=None):
