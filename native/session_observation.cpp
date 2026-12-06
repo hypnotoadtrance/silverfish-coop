@@ -442,30 +442,19 @@ namespace
         return true;
     }
 
-    bool append_guest_view(session::Snapshot& snapshot, U::AActor* local, bool read_health)
+    void append_guest_view(session::Snapshot& snapshot, U::AActor* local, bool read_health)
     {
-        auto* type = stock_pawn_class();
-        if (!type) return false;
         std::vector<U::AActor*> actors;
-        U::UGameplayStatics::GetAllActorsOfClass(snapshot.world, type, actors);
-        if (std::ranges::find(actors, local) == actors.end()) return false;
+        U::UGameplayStatics::GetAllActorsOfClass(snapshot.world, local->GetClassPrivate(), actors);
+        // The possessed pawn is already qualified. Replicated peers can be incomplete
+        // during arrival or replacement, so only publish the peers we can read now.
         for (auto* actor : actors)
         {
-            if (actor == local || !live(actor) || actor->GetWorld() != snapshot.world) continue;
-            auto* actual_type = actor->GetClassPrivate();
-            if (actual_type != type)
-            {
-                // A mounted class could use the same short name. Let the existing census handle it.
-                if (actual_type && actual_type->GetFName() == type->GetFName()) return false;
-                continue;
-            }
-            auto* destroying = field<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed"));
-            if (!destroying) return false;
-            if (destroying->GetPropertyValueInContainer(actor)) continue;
+            if (snapshot.pawns.size() >= max_players) break;
+            if (actor == local) continue;
             // Unreal normally replicates only the guest's own controller.
-            if (!append_pawn(snapshot, actor, nullptr, read_health)) return false;
+            (void)append_pawn(snapshot, actor, nullptr, read_health);
         }
-        return true;
     }
 
     std::optional<double> connection_timeout(U::UObject* driver)
@@ -637,9 +626,9 @@ std::optional<silverfish::session_observation::Snapshot> silverfish::session_obs
             if (!pawn || !append_pawn(snapshot, pawn, peer, read_health)) return {};
         }
     }
-    else if (!append_guest_view(snapshot, local, read_health))
+    else
     {
-        return {};
+        append_guest_view(snapshot, local, read_health);
     }
     finish_roster(snapshot.pawns);
     return snapshot;
