@@ -2441,7 +2441,8 @@ namespace
     }
 
     std::string_view copy_reported_melee_hit(U::UObject* target, const GuestMeleeContact& report,
-        U::FStructProperty* result, void* destination, bool replay_point, U::UObject* expected_component)
+        U::FStructProperty* result, void* destination, bool replay_point, U::UObject* expected_component,
+        U::UObject* player_capsule)
     {
         auto* component_type = find<U::UClass>(STR("/Script/Engine.PrimitiveComponent"));
         const auto center = enemy_origin(target);
@@ -2457,6 +2458,9 @@ namespace
             if (component) return "reported_contact_component_ambiguous";
             component = candidate;
         }
+        // A player hit can name a presentation component that only exists on
+        // the guest. Retain their contact and use the stock player capsule.
+        if (!component) component = player_capsule;
         if (!component) return "reported_contact_component_missing";
         if (expected_component && component != expected_component) return "reported_contact_prop_body_mismatch";
 
@@ -2635,7 +2639,8 @@ namespace
         auto* impact = hit->ContainerPtrToValuePtr<void>(storage);
         if (prop && !live(expected_component)) return {"reported_contact_prop_body_missing"};
         if (const auto error = copy_reported_melee_hit(target, report, hit, impact,
-                prop || player || destructible, expected_component); !error.empty())
+                prop || player || destructible, expected_component,
+                player ? melee::player_contact_capsule(target) : nullptr); !error.empty())
             return {error};
         auto* channels = damage->ContainerPtrToValuePtr<void>(storage);
         for (std::size_t i = 0; i < report.damage.size(); ++i)
@@ -2796,6 +2801,13 @@ bool silverfish::native_guest_melee::ordinary_world(RC::Unreal::UWorld* world)
 {
     const auto package = silverfish::session_observation::world_package(world);
     return !package.empty() && package != "/Game/Classes/Maps/MainMenu_P";
+}
+
+U::UObject* silverfish::native_guest_melee::player_contact_capsule(U::UObject* pawn)
+{
+    auto* capsule = object(pawn, STR("CapsuleComponent"));
+    auto* type = find<U::UClass>(STR("/Script/Engine.CapsuleComponent"));
+    return live(capsule) && type && capsule->IsA(type) && capsule->GetOuterPrivate() == pawn ? capsule : nullptr;
 }
 
 std::string silverfish::native_guest_melee::player_contact_identity(U::UObject* pawn)

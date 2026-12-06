@@ -46,6 +46,7 @@ STOCK_QUICK_SLOT_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_QUICK_SLOT_PROOF"
 STOCK_INVENTORY_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_INVENTORY_PROOF"
 STOCK_RELOAD_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_RELOAD_PROOF"
 STOCK_MELEE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_MELEE_PROOF"
+GUEST_ONLY_MELEE_COMPONENT = "GuestOnlyPresentationComponent"
 STOCK_LINGERING_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_LINGERING_PROOF"
 STOCK_ANOMALY_MAP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_ANOMALY_MAP_PROOF"
 STOCK_PERSONAL_USE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_PERSONAL_USE_PROOF"
@@ -8412,8 +8413,24 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
                           (identity["pid"], identity["character"], identity["pawn"])
                           and named_actor(OBSERVATORY, row.get("host_guest_pawn"), "Player_FP_C"), timeout=14)
             await prove_guest_melee_contact(shared, fixture, client, identity)
-            await run_optional(shared, identity, "a", prove_guest_melee_friendly_fire(shared, fixture, client, identity),
-                               name="melee-friendly-fire", area=OBSERVATORY, timeout=80)
+            collect = client.bridge.resident_personal_inputs
+
+            def report_guest_player_component(*, limit=None):
+                records = collect(limit=limit)
+                for index, record in enumerate(records):
+                    if record.action != native_resident_combat.MELEE:
+                        continue
+                    guid, payload = record.body.split("|", 1)
+                    target, _, geometry = payload.split(";", 2)
+                    if target.startswith("player:"):
+                        # Keep the actual local strike but name a component the host lacks.
+                        body = f"{guid}|{target};{GUEST_ONLY_MELEE_COMPONENT};{geometry}"
+                        records[index] = replace(record, body=body)
+                return records
+
+            with patch.object(client.bridge, "resident_personal_inputs", report_guest_player_component):
+                await run_optional(shared, identity, "a", prove_guest_melee_friendly_fire(shared, fixture, client, identity),
+                                   name="melee-friendly-fire", area=OBSERVATORY, timeout=80)
 
         await run_optional(shared, identity, "a", late_melee(), name="melee", area=identity["map"], timeout=140)
         assert_stock_melee_player_cleanup(shared, "a")
@@ -8945,7 +8962,8 @@ async def prove_host_melee_friendly_fire(shared, fixture, engine, host, identity
                 contact = None
                 if enabled:
                     contact = await wait_for(lambda: receipt(event), "the exact enrolled guest's player hit", timeout=5)
-                    assert contact["contact"].startswith(f"{guid}|{target};") and contact["effect"] == "hit", contact
+                    assert contact["contact"].startswith(f"{guid}|{target};{GUEST_ONLY_MELEE_COMPONENT};"), contact
+                    assert contact["effect"] == "hit", contact
                 after, _, damage = await vitals()
                 runtime.write_json(shared / f"b-{stem}-damage.json",
                                    {**identity, "vitals": after, "damage": damage, "contact": contact})
