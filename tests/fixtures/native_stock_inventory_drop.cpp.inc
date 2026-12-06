@@ -1,10 +1,13 @@
 // Included after the private stock placed pickup fixture.
+#include <charconv>
 #include <map>
 #if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
 namespace silverfish::stock_drop_fixture
 {
     loot_escrow::StockDropBody materialize(RC::Unreal::UWorld*, RC::Unreal::UObject*, RC::Unreal::UObject*,
         std::string_view, const std::array<double, 9>&);
+    unsigned publish(RC::Unreal::UWorld*, RC::Unreal::AActor*);
+    RC::Unreal::AActor* resolve(RC::Unreal::UWorld*, unsigned);
 }
 #endif
 namespace
@@ -442,6 +445,37 @@ namespace
 #if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
     U::FWeakObjectPtr materialized_drop;
 
+    std::string stock_drop_replica_fixture(const Seat& seat, U::UWorld* world, U::AActor* pawn,
+        const ZoneFixtureRequest& request, std::string_view action, std::string_view id)
+    {
+        unsigned reference{};
+        const auto parsed = std::from_chars(id.data(), id.data() + id.size(), reference);
+        if (parsed.ec != std::errc{} || parsed.ptr != id.data() + id.size() || !reference)
+            return "stock_drop_fixture_replica_reference_unqualified";
+        auto* actor = silverfish::stock_drop_fixture::resolve(world, reference);
+        if (!actor) return "stock_drop_waiting_body_replica";
+        auto* box = object_field(actor, STR("Box"));
+        auto* ammo = field<U::FIntProperty>(actor, STR("Ammo"));
+        if (!box || box->GetOuterPrivate() != actor || object_field(actor, STR("RootComponent")) != box || !ammo)
+            return "stock_drop_fixture_replica_shape_unqualified";
+        if (action == "approach-body")
+        {
+            const auto location = actor->K2_GetActorLocation();
+            ZoneFixtureRequest position{request.token, "local", request.action, request.serial};
+            return stock_board_approach(seat, position, actor, {location.X(), location.Y(), location.Z()},
+                "stock-drop-positioned");
+        }
+        if (action == "inspect-body")
+            return std::format("stock-drop-replica\t{}\t{}\t{}\t{}\t{}",
+                RC::to_utf8_string(actor->GetClassPrivate()->GetPathName()),
+                ammo->GetPropertyValueInContainer(actor), bool_field(actor, STR("Physics"), true),
+                !bool_field(actor, STR("bHidden"), false), actor->GetActorEnableCollision());
+        if (action != "try-grab-body") return "stock_drop_fixture_replica_action_unqualified";
+        const auto result = stock_drop_grip(pawn, actor, false);
+        if (result != "stock-drop-grip-held") return std::format("stock-drop-replica-grip\t{}", result);
+        return std::format("stock-drop-replica-grip\t{}", stock_drop_grip(pawn, actor, true));
+    }
+
     std::string stock_drop_body_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save,
         std::string_view action, std::string_view name)
     {
@@ -461,6 +495,12 @@ namespace
             RC::to_utf8_string(current->GetFullName()) != name) return "stock_drop_fixture_body_unqualified";
         if (action == "grab-body" || action == "release-body")
             return stock_drop_grip(pawn, current, action == "release-body");
+        if (action == "share-body")
+        {
+            const auto reference = silverfish::stock_drop_fixture::publish(world, current);
+            return reference ? std::format("stock-drop-reference\t{}", reference)
+                             : "stock_drop_fixture_body_publish_failed";
+        }
         if (action == "destroy-body")
         {
             if (object_field(pawn, STR("HeldObject")) == current && !stock_host_prop_grab(pawn, true))
@@ -516,6 +556,8 @@ namespace
                 return stock_drop_grip(local, actor, first == "release-original");
             }
 #if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
+            if (role == Role::client && (first == "approach-body" || first == "inspect-body" || first == "try-grab-body"))
+                return stock_drop_replica_fixture(seat, world, local, request, first, rest);
             if (role == Role::host && first.ends_with("-body"))
                 return stock_drop_body_fixture(world, local, personal, first, rest);
 #endif

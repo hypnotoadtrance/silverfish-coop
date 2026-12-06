@@ -210,6 +210,26 @@ async def _receipt(worker, event, case, owner, guid):
     return proof
 
 
+def _typed_body_probe(shared, case):
+    settings = runtime.read_json(shared / "native-selectable-role-settings.json")
+    return case.kind in ("rifle", "rifle-grip-guest") and settings.get("stock_typed_drop_body") is True
+
+
+async def _inspect_typed_body(shared, identity, fixture, case):
+    staged = await _read(shared, identity, case, "typed-body-replica")
+    reference = staged["reference"]
+    item_class, rounds, physics, hidden, collision = await _action(
+        fixture, 118, f"inspect-body|{reference}", "stock-drop-replica")
+    assert item_class == case.class_path
+    grip = None
+    if physics == "true" and hidden == "false" and collision == "true":
+        await _action(fixture, 118, f"approach-body|{reference}", "stock-drop-positioned")
+        grip, = await _action(fixture, 118, f"try-grab-body|{reference}", "stock-drop-replica-grip")
+    _write(shared, identity, case, "typed-body-observed", reference=reference, item_class=item_class,
+           magazine=int(rounds), physics=physics == "true", hidden=hidden == "true",
+           collision=collision == "true", grip=grip)
+
+
 async def _origin(shared, identity, fixture, worker, case, seed, before, *, local_settled=None, recovery=None):
     held_actor = None
     if case.drawn:
@@ -229,6 +249,8 @@ async def _origin(shared, identity, fixture, worker, case, seed, before, *, loca
     if local_settled is not None:
         local_settled.set()
     _write(shared, identity, case, "born", guid=guid, actor=actor, birth=birth, settled=settled, held_actor=held_actor)
+    if case.owner == "a" and _typed_body_probe(shared, case):
+        await _inspect_typed_body(shared, identity, fixture, case)
     published = await _read(shared, identity, case, "published")
     projection = await _projected(worker, identity, case, published["drop_id"])
     assert projection["actor"] == actor, (actor, projection)
@@ -484,6 +506,8 @@ async def _guest_case(shared, fixture, guest, identity, case):
     else:
         backpack = await _inventory(fixture, case)
         assert backpack == stage["claimant_before"], (backpack, stage)
+        if _typed_body_probe(shared, case):
+            await _inspect_typed_body(shared, identity, fixture, case)
         await _claim(shared, identity, fixture, guest, case, backpack)
     assert fingerprint(guest.bridge.process.profile) == before, "Stock inventory drop changed the guest save files"
     _write(shared, identity, case, "guest-proof", verified=True, guest_files_unchanged=True)
@@ -517,8 +541,7 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
             published, born,
         )
         _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
-        settings = runtime.read_json(shared / "native-selectable-role-settings.json")
-        if case.kind in ("rifle", "rifle-grip-guest") and settings.get("stock_typed_drop_body") is True:
+        if _typed_body_probe(shared, case):
             actor, guid, item_class, rounds = await _action(
                 fixture, 118, f"build-body|{published['drop_id']}", "stock-drop-body")
             try:
@@ -526,12 +549,16 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
                 assert actor != born["actor"] and await _world(fixture, actor) is not None
                 assert not await _action(fixture, 118, f"grab-body|{actor}", "stock-drop-grip-held")
                 assert not await _action(fixture, 118, f"release-body|{actor}", "stock-drop-grip-released")
+                reference, = await _action(fixture, 118, f"share-body|{actor}", "stock-drop-reference")
+                _write(shared, identity, case, "typed-body-replica", reference=int(reference))
+                replica = await _read(shared, identity, case, "typed-body-observed")
+                assert replica["reference"] == int(reference)
             finally:
                 assert not await _action(fixture, 118, f"destroy-body|{actor}", "stock-drop-body-destroyed")
             await _retired(fixture, actor)
             _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
             _write(shared, identity, case, "typed-body", actor=actor, guid=guid, item_class=item_class,
-                   magazine=int(rounds), retired=True)
+                   magazine=int(rounds), retired=True, replica=replica)
 
         _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
         if case.claimant == "b":
