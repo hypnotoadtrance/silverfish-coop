@@ -10439,14 +10439,26 @@ class Client:
             return result
         if outcome := native_stock_switch.local_outcome(target):
             actor, power, sequence = outcome
+            resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
+            save = self.last_game.get("save_scope")
+
+            def current_visit():
+                return self.stock_interaction_scope() == scope and self.last_game.get("save_scope") == save
+
             try:
-                result = await self.gameplay_action(native_stock_switch.REPORT, operation, f"{actor}@{power}")
-                if self.stock_interaction_scope() == scope:
+                try:
+                    result = await self.gameplay_action(native_stock_switch.REPORT, operation, f"{actor}@{power}")
+                except link.LinkError:
+                    if not resident or not current_visit():
+                        raise
+                    # The host may already have committed this absolute state. Reuse its receipt.
+                    result = await self.gameplay_action(native_stock_switch.REPORT, operation, f"{actor}@{power}")
+                if current_visit():
                     await native_stock_switch.apply_interaction(
                         self, result.get(native_stock_switch.KEY), actor, sequence=sequence)
                 return result
             except (ValueError, OSError, RuntimeError):
-                if self.stock_interaction_scope() == scope:
+                if current_visit():
                     with contextlib.suppress(OSError, RuntimeError, TimeoutError):
                         await self.bridge.command(native_stock_switch.RELEASE_LOCAL, actor, scope[2], sequence,
                                                   timeout=.8, update_status=False)

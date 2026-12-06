@@ -2,7 +2,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from tools.silverfish import gameplay_snapshot, native_stock_door as doors, native_stock_switch as switches, runtime, service
+from tools.silverfish import gameplay_snapshot, link, native_stock_door as doors, native_stock_switch as switches, runtime, service
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 from tools.silverfish.travel import OBSERVATORY
 
@@ -296,6 +296,51 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         bridge.command.assert_not_awaited()
         self.assertIs(await switches.project(bridge, connected, frame, epoch, sequence="12"), connected)
         bridge.command.assert_awaited_once_with(switches.PROJECT, actor, area, "0", "0", "0", "0", "ack=12", timeout=2)
+
+    async def test_lost_guest_switch_reply_reuses_host_receipt_without_releasing_preview(self):
+        actor = f"Prop_Radio01_C {OBSERVATORY}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
+        epoch, operation = "e" * 32, "a" * 32
+        visit = "session", epoch, OBSERVATORY, "local pawn"
+        game = {"map": OBSERVATORY, "state": "hosting"}
+        host = SimpleNamespace(zone_epoch=epoch, last_game=game, native_recipients=lambda: {"guest": {
+            "connected": True, "pawn": "qualified guest"}}, transitioning=False, stopping=False,
+            native_checkpoint_unsafe=False, resident_native_host=True,
+            party={"players": {"guest": {"downed": False}}, "wipe": None, "pending_spawns": {}, "receipts": {}})
+        row = {"powered": True, "angles": [0, 0, 0], "panel": "-", "lights": {}}
+        engine = SimpleNamespace(command=AsyncMock(return_value={
+            **game, switches.KEY: {actor: row}, "ack": {"message": "stock switch report applied"}}))
+
+        async def request(action, nonce, target):
+            result = await switches.interact(host, engine, "guest", f"{epoch}@{target}", nonce, action)
+            if client.gameplay_action.await_count == 1:
+                raise link.ActionTimeout("lost after host settlement")
+            return result
+
+        client = SimpleNamespace(last_game={service.NATIVE_RESIDENT_GUEST_STATUS: True, "save_scope": "save"},
+                                 stock_interaction_scope=lambda: visit, bridge=SimpleNamespace(command=AsyncMock()),
+                                 gameplay_action=AsyncMock(side_effect=request))
+        target = f"stock-switch-state:12:1:{actor}"
+        with patch.object(switches, "apply_interaction", new_callable=AsyncMock) as project:
+            result = await service.Client.apply_stock_interaction(client, visit, operation, target)
+            project.assert_awaited_once_with(client, result[switches.KEY], actor, sequence="12")
+        expected = (switches.REPORT, operation, f"{actor}@1")
+        self.assertEqual([call.args for call in client.gameplay_action.await_args_list], [expected, expected])
+        engine.command.assert_awaited_once_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1",
+                                                timeout=3, update_status=False)
+        client.bridge.command.assert_not_awaited()
+
+        async def leave_save(*args):
+            client.last_game["save_scope"] = "next save"
+            raise link.ActionTimeout("old visit ended")
+
+        client.gameplay_action.reset_mock(side_effect=True)
+        client.gameplay_action.side_effect = leave_save
+        with patch.object(switches, "apply_interaction", new_callable=AsyncMock) as project:
+            with self.assertRaises(link.ActionTimeout):
+                await service.Client.apply_stock_interaction(client, visit, operation, target)
+            project.assert_not_awaited()
+        client.gameplay_action.assert_awaited_once_with(*expected)
+        client.bridge.command.assert_not_awaited()
 
     async def test_resident_power_frames_confirm_the_exact_device_and_visit(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

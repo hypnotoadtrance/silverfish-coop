@@ -2197,13 +2197,34 @@ async def prove_guest_power(shared, fixture, client, identity, *, label="power")
     stock = await await_stock_power(fixture, actor, test["state"], client)
     assert stock.endswith(b"\tnone"), stock
     updated = not test["state"]
-    press = await fixture.action(27, actor)
-    assert press == b"stock_interact_pressed", press
+    request = client.transport.request
+    attempts = []
+    recovered = asyncio.Event()
+
+    async def discard_first_report(body, **options):
+        matches = (body.get("action"), body.get("target")) == (
+            native_stock_switch.REPORT, f"{identity['visit']}@{actor}@{int(updated)}")
+        if matches:
+            attempts.append(body["operation_id"])
+        result = await request(body, **options)
+        if matches and result.get("ok") is True:
+            if len(attempts) == 1:
+                raise link.ActionTimeout("Private test lost the switch reply after host settlement")
+            recovered.set()
+        return result
+
+    with patch.object(client.transport, "request", discard_first_report) if label == "power" else nullcontext():
+        press = await fixture.action(27, actor)
+        assert press == b"stock_interact_pressed", press
+        if label == "power":
+            await asyncio.wait_for(recovered.wait(), timeout=10)
+            assert len(attempts) == 2 and len(set(attempts)) == 1, attempts
     await await_stock_power(fixture, actor, updated, client)
     published = client.last_game.get(native_stock_switch.KEY, {}).get(actor)
     host_state = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(actor)
     runtime.write_json(shared / f"a-stock-{label}-pressed.json", {
         **identity, "actor": actor, "state": updated, "native_guest_state": published, "host_state": host_state,
+        "reply_recovered": recovered.is_set(), "report_attempts": attempts,
     })
     if test.get("verify_media") and updated:
         selection = await message(shared / f"b-stock-{label}-media-selected.json",
@@ -2235,6 +2256,8 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint, 
                        {**identity, "actor": actor, "state": state, "verify_media": verify_media})
     changed = await message(shared / f"a-stock-{label}-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
     assert changed["actor"] == actor and changed["state"] is not state, changed
+    if label == "power":
+        assert changed["reply_recovered"] and len(changed["report_attempts"]) == 2, changed
     await await_stock_power(fixture, actor, changed["state"])
     if verify_media and changed["state"]:
         selection = await await_stock_media(fixture, actor)
