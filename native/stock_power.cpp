@@ -1480,7 +1480,8 @@ namespace silverfish::native_stock_power
     }
 
     void observe_host(const Seat& seat,
-        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish)
+        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish,
+        const std::function<std::optional<bool>(std::string_view)>& deferred_lamp_power)
     {
         if (!U::IsInGameThreadRaw() || seat.server || !live(seat.world)) return;
         const auto now = Clock::now();
@@ -1522,6 +1523,16 @@ namespace silverfish::native_stock_power
                 if (const auto device = qualify(seat, actor, entry.profile, level))
                 {
                     auto settled = observed_state(*device);
+                    if (settled.lamp == Lamp::intact)
+                    {
+                        if (const auto power = deferred_lamp_power(entry.name))
+                        {
+                            // The guest already played the interaction while this room was unloaded.
+                            set_power(*device, *power, true, false);
+                            if (!live(actor)) continue;
+                            settled = observed_state(*device);
+                        }
+                    }
                     if (!settled.media.empty())
                     {
                         const bool same = entry.published && entry.published->media == settled.media;

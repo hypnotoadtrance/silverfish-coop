@@ -707,9 +707,10 @@ namespace silverfish::stock_power_fixture
         if (!qualified(seat, name) || !power::read(seat, name)) return "stock_power_fixture_scope_unavailable";
         auto* actor = find<U::UObject>(RC::to_wstring(name.substr(name.find(' ') + 1)).c_str());
         if (!live(actor) || RC::to_utf8_string(actor->GetFullName()) != name) return "stock_power_fixture_actor_missing";
-        auto* box = object_field(actor, name == warehouse_latch ? STR("Box_Knob") : STR("Box"));
+        const bool gas = std::ranges::find(gas_lamp_classes, actor->GetClassPrivate()->GetPathName()) != gas_lamp_classes.end();
+        auto* box = object_field(actor, gas ? STR("PropMesh") : name == warehouse_latch ? STR("Box_Knob") : STR("Box"));
         auto* working = field<U::FBoolProperty>(actor, STR("Working"));
-        auto* box_type = find<U::UClass>(STR("/Script/Engine.BoxComponent"));
+        auto* box_type = find<U::UClass>(gas ? STR("/Script/Engine.StaticMeshComponent") : STR("/Script/Engine.BoxComponent"));
         if (!live(box) || box->GetClassPrivate() != box_type || box->GetOuterPrivate() != actor ||
             (working && !working->GetPropertyValueInContainer(actor))) return "stock_power_fixture_device_unavailable";
 

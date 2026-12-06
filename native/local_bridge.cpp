@@ -2546,6 +2546,7 @@ namespace
         std::uint64_t version{}, pending{};
         BridgeClock::time_point expires;
         std::optional<RC::Unreal::FWeakObjectPtr> streamed_occurrence;
+        bool restore_on_load{};
     };
     thread_local std::vector<ResidentPower> resident_power;
     thread_local std::deque<ResidentPower> resident_retained_lamps;
@@ -2819,6 +2820,11 @@ namespace
                 }
                 resident_power.erase(row);
                 return true;
+            }, [](std::string_view actor) -> std::optional<bool> {
+                const auto row = std::ranges::find(resident_retained_lamps, actor, &ResidentPower::actor);
+                if (row != resident_retained_lamps.end() && row->restore_on_load)
+                    return row->state->powered;
+                return {};
             });
             if (resident_power_census)
                 frame.append("native-stock-switch-census\t").append(area).append("\t")
@@ -7889,14 +7895,36 @@ namespace
             if (const auto guest = resident_guest_save(world, fields[3], fields[2]))
             {
                 local = RC::to_utf8_string(guest->host.pawn->GetFullName());
-                if (resident_power.size() < resident_power_limit ||
+                const auto version = static_cast<std::uint64_t>(sequence) + 1;
+                const auto retained = std::ranges::find(resident_retained_lamps, name, &ResidentPower::actor);
+                const auto path = name.substr(name.find(' ') + 1);
+                const auto package = path.substr(0, path.find('.'));
+                if (retained != resident_retained_lamps.end() && package != area &&
+                    !silverfish::native_zone::streamed_level_loaded(world, package) &&
+                    door::qualified_guest(guest->host, guest->pawn, guest->save))
+                {
+                    // Only an exact, previously observed intact lamp enters this cache.
+                    auto row = std::move(*retained);
+                    const bool desired = fields[5] == "1";
+                    if (row.state->powered != desired)
+                    {
+                        row.state->powered = desired;
+                        row.version = std::max(version, row.version + 1);
+                    }
+                    row.restore_on_load = true;
+                    resident_retained_lamps.erase(retained);
+                    append_power_state(rows, area, name, *row.state, row.version);
+                    resident_retained_lamps.push_back(std::move(row));
+                    error = {};
+                }
+                else if (resident_power.size() < resident_power_limit ||
                     std::ranges::find(resident_power, name, &ResidentPower::actor) != resident_power.end())
                 {
                     const auto result = power::dispatch(guest->host, guest->pawn, guest->save, name, fields[5] == "1");
                     error = result.reason;
                     if (result.state)
                     {
-                        auto* cache = publish_resident_host_power(name, *result.state, static_cast<std::uint64_t>(sequence) + 1);
+                        auto* cache = publish_resident_host_power(name, *result.state, version);
                         if (cache) append_power_state(rows, area, name, *result.state, cache->version);
                     }
                 }

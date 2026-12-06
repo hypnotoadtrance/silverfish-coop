@@ -54,7 +54,8 @@ namespace silverfish::native_stock_power
     // A rejected observation stays eligible for a later scan. The last argument
     // marks an intact lamp that left view because its owning level unloaded.
     void observe_host(const Seat& seat,
-        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish);
+        const std::function<bool(std::string_view, const std::optional<State>&, bool retain_lamp)>& publish,
+        const std::function<std::optional<bool>(std::string_view)>& deferred_lamp_power);
     void record_destroyed_lamp(RC::Unreal::AActor* actor);
     std::optional<State> read(const Seat& seat, std::string_view actor, std::string_view* reason = nullptr);
     bool media_filename(std::string_view filename);

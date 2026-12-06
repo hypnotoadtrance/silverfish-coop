@@ -2386,6 +2386,106 @@ async def prove_guest_gas_lamps(shared, fixture, client, identity):
     runtime.write_json(shared / "a-gas-lamps-restored.json", {**identity, "lights": lights, "verified": True})
 
 
+async def streamed_lamp_command(fixture, action, expected):
+    async with asyncio.timeout(24):
+        while (result := await fixture.action(212, f"streamed-lamp-{action}")) == b"stock-streamed-lamp-waiting":
+            await asyncio.sleep(.1)
+    assert result.startswith(f"stock-streamed-lamp-{expected}".encode("ascii")), result
+    return result
+
+
+async def streamed_lamp_actors(fixture):
+    ready = await streamed_lamp_command(fixture, "ready", "ready\t")
+    _, level = ready.decode("ascii").split("\t")
+    return [f"Prop_GassLight_{kind}_C {level}.Prop_GassLight_{kind}_C_1" for kind in ("01", "02")]
+
+
+async def observe_streamed_lamp(fixture, actor, powered):
+    raw = await await_stock_power(fixture, actor, powered)
+    assert raw == f"power\t{int(powered)}\tintact\tlight\t{int(powered)}".encode("ascii"), raw
+
+
+async def prove_host_streamed_lamp_reports(shared, fixture, engine, host, identity, checkpoint):
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = fingerprint(engine.profile, engine.session_directory), checkpoint(engine)["revision"]
+    await streamed_lamp_command(fixture, "load", "loading")
+    try:
+        lamps = await streamed_lamp_actors(fixture)
+        initial = dict(zip(lamps, (True, False), strict=True))
+        for actor, powered in initial.items():
+            state = await fixture.action(28, actor)
+            if not state.startswith(f"power\t{int(powered)}\t".encode("ascii")):
+                assert await fixture.action(STOCK_GAS_LAMP_ACTION, actor) == b"stock_gas_lamp_interaction_invoked"
+            await observe_streamed_lamp(fixture, actor, powered)
+
+        def observed(key, expected):
+            rows = host.last_game.get(key, {})
+            if all(rows.get(actor, {}).get("powered") is power and rows[actor].get("lamp") == "intact"
+                   for actor, power in expected.items()):
+                return {actor: rows[actor] for actor in lamps}
+
+        original = await wait_for(lambda: observed(native_stock_switch.KEY, initial), "original lamps", timeout=14)
+        await streamed_lamp_command(fixture, "sleep", "sleeping")
+        await streamed_lamp_command(fixture, "asleep", "asleep")
+        saved = await wait_for(lambda: observed(native_stock_switch.RETAINED, initial), "retained lamps", timeout=14)
+        assert saved == original
+        runtime.write_json(shared / "b-lamp-reports-asleep.json", {**identity, "rows": saved})
+        desired = {actor: not powered for actor, powered in initial.items()}
+        reports = await message(shared / "a-lamp-reports-sent.json", match, timeout=55)
+        retained = await wait_for(lambda: observed(native_stock_switch.RETAINED, desired), "guest lamp reports", timeout=14)
+        assert reports["rows"] == retained and all(actor not in host.last_game.get(native_stock_switch.KEY, {}) for actor in lamps)
+        await streamed_lamp_command(fixture, "asleep", "asleep")
+        await streamed_lamp_command(fixture, "wake", "waking")
+        assert await streamed_lamp_actors(fixture) == lamps
+        for actor, powered in desired.items():
+            await observe_streamed_lamp(fixture, actor, powered)
+        restored = await wait_for(lambda: observed(native_stock_switch.KEY, desired), "stock restored lamps", timeout=14)
+        assert all(restored[actor][native_stock_switch.OBSERVED] >= retained[actor][native_stock_switch.OBSERVED]
+                   > original[actor][native_stock_switch.OBSERVED] for actor in lamps)
+        runtime.write_json(shared / "b-lamp-reports-restored.json", {**identity, "rows": restored})
+        await message(shared / "a-lamp-reports-restored.json", match, timeout=20)
+        assert baseline == (fingerprint(engine.profile, engine.session_directory), checkpoint(engine)["revision"])
+        runtime.write_json(shared / "b-lamp-reports-proof.json", {
+            **identity, "original": original, "retained_guest_outcomes": retained, "restored": restored,
+            "checkpoint_unchanged": True, "verified": True,
+        })
+    finally:
+        await streamed_lamp_command(fixture, "unload", "unloading")
+
+
+async def prove_guest_streamed_lamp_reports(shared, fixture, client, identity):
+    match = lambda row: quick_slot_match(identity, row)
+    baseline = fingerprint(client.bridge.process.profile)
+    original = (await message(shared / "b-lamp-reports-asleep.json", match, timeout=56))["rows"]
+    await streamed_lamp_command(fixture, "load", "loading")
+    try:
+        assert set(await streamed_lamp_actors(fixture)) == original.keys()
+        for actor, row in original.items():
+            await observe_streamed_lamp(fixture, actor, row["powered"])
+        desired = {actor: not row["powered"] for actor, row in original.items()}
+        for actor, powered in desired.items():
+            pressed = await fixture.action(27, actor)
+            assert pressed == b"stock_interact_pressed", (actor, pressed)
+            await observe_streamed_lamp(fixture, actor, powered)
+
+        def received():
+            rows = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {})
+            if all(rows.get(actor, {}).get("powered") is power and rows[actor][native_stock_switch.OBSERVED]
+                   > original[actor][native_stock_switch.OBSERVED] for actor, power in desired.items()):
+                return {actor: rows[actor] for actor in original}
+
+        rows = await wait_for(received, "confirmed guest lamp outcomes", timeout=14)
+        runtime.write_json(shared / "a-lamp-reports-sent.json", {**identity, "rows": rows})
+        restored = (await message(shared / "b-lamp-reports-restored.json", match, timeout=42))["rows"]
+        assert all(restored[actor]["powered"] is power for actor, power in desired.items())
+        for actor, powered in desired.items():
+            await observe_streamed_lamp(fixture, actor, powered)
+        assert baseline == fingerprint(client.bridge.process.profile)
+        runtime.write_json(shared / "a-lamp-reports-restored.json", {**identity, "rows": restored})
+    finally:
+        await streamed_lamp_command(fixture, "unload", "unloading")
+
+
 async def prove_host_lamp_retirement(shared, fixture, engine, host, identity, checkpoint):
     before = fingerprint(engine.profile, engine.session_directory)
     revision = checkpoint(engine)["revision"]
@@ -7826,6 +7926,9 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
         elif os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
             await run_optional(shared, identity, "a", prove_guest_gas_lamps(shared, fixture, client, identity),
                                name="gas-lamps", area=OBSERVATORY, timeout=48)
+            if runtime.read_json(shared / SELECTABLE_SETTINGS).get("streamed_lamp_reports") is True:
+                await run_optional(shared, identity, "a", prove_guest_streamed_lamp_reports(shared, fixture, client, identity),
+                                   name="streamed-lamp-reports", area=OBSERVATORY, timeout=145)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
@@ -8918,6 +9021,10 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
         elif os.environ.get(STOCK_GAS_LAMP_FLAG) == "1":
             await run_optional(shared, guest, "b", prove_host_gas_lamps(shared, fixture, engine, guest, checkpoint),
                                name="gas-lamps", area=OBSERVATORY, timeout=48)
+            if runtime.read_json(shared / SELECTABLE_SETTINGS).get("streamed_lamp_reports") is True:
+                await run_optional(shared, guest, "b",
+                                   prove_host_streamed_lamp_reports(shared, fixture, engine, host, guest, checkpoint),
+                                   name="streamed-lamp-reports", area=OBSERVATORY, timeout=145)
     if os.environ.get(STOCK_COOKED_MEAL_FLAG) == "1":
         from ._native_stock_door_live_fixture import run_optional
 
