@@ -115,8 +115,12 @@
         auto* observer = U::Cast<U::AActor>(anomaly_sector_actors[1].Get());
         if (!stock_actor(observer, world, host ? 3 : 1)) return "observer_fixture_body_unavailable";
         auto* offering = U::Cast<U::AActor>(observer_offering_item.Get());
+        const auto delimiter = verb.find('|');
+        const auto action = verb.substr(0, delimiter);
+        const auto argument = delimiter == verb.npos ? std::string_view{} : verb.substr(delimiter + 1);
+        const bool from_inventory = host && action == "observer-stage-inventory";
         const bool from_throw = verb == "observer-stage-throw";
-        if (host && (verb == "observer-stage" || from_throw))
+        if (host && (verb == "observer-stage" || from_throw || from_inventory))
         {
             constexpr auto path = STR("/Game/Classes/Items/Item_Jewely.Item_Jewely_C");
             auto* type = load_simmi_script_class(path);
@@ -144,6 +148,27 @@
             if (!lane || !silverfish::native_actor_pose::set_location_rotation(observer, *lane, {0., 0., 0.}))
                 return "observer_fixture_ground_unavailable";
             const auto at = observer->K2_GetActorLocation();
+            if (from_inventory)
+            {
+                auto* item = stock_drop_actor(world, argument);
+                if (!item || !silverfish::native_guest_drop_projection::owns_actor(item) ||
+                    silverfish::native_transport::find_resident_dropped_actor(world, local, argument) != item)
+                    return "observer_fixture_inventory_original_unqualified";
+                auto* value = field<U::FIntProperty>(item, STR("Value"));
+                const FixtureVector source{at.X() + 265., at.Y(), at.Z()};
+                const auto ground = floor.ground(local, local, observer, source[0] + 120., source[1],
+                                                 source[2] + 30., source[2] - 215.);
+                const auto origin = local->K2_GetActorLocation();
+                const auto facing = local->K2_GetActorRotation();
+                if (!value || !ground || !local->K2_TeleportTo(U::FVector{source[0] + 120., source[1], *ground + 94.}, facing))
+                    return "observer_fixture_inventory_lane_unavailable";
+                observer_thrower_pose = AnomalyFixturePose{local, origin, facing};
+                if (!silverfish::native_actor_pose::set_location_rotation(item, source, {0., 0., 0.}))
+                    return "observer_fixture_inventory_lane_unverified";
+                value->SetPropertyValueInContainer(item, 2500);
+                observer_offering_item = item;
+                return "observer-inventory-throw-staged";
+            }
             if (from_throw)
             {
                 namespace motion = silverfish::native_stock_prop_motion;
@@ -214,6 +239,9 @@
         if (host && verb == "observer-reset-thrower")
         {
             const auto prior = std::exchange(observer_thrower_pose, std::nullopt);
+            if (prior && prior->pawn.Get() == local)
+                return local->K2_TeleportTo(prior->origin, prior->facing)
+                    ? "observer-thrower-restored" : "observer_fixture_thrower_restore_failed";
             return !prior || stock_fixture_restore_guest_pose(seat, U::Cast<U::AActor>(prior->pawn.Get()), prior->origin, prior->facing)
                 ? "observer-thrower-restored" : "observer_fixture_thrower_restore_failed";
         }
@@ -223,19 +251,18 @@
             return std::format("{:.3f},{:.3f},{:.3f}", at.X(), at.Y(), at.Z());
         }
 
-        const auto delimiter = verb.find('|');
-        const auto action = verb.substr(0, delimiter);
-        const auto argument = delimiter == verb.npos ? std::string_view{} : verb.substr(delimiter + 1);
-        if (!host && action == "observer-throw-view-restore")
+        const bool local_offering = host && observer_thrower_pose && observer_thrower_pose->pawn.Get() == local;
+        if ((!host || local_offering) && action == "observer-throw-view-restore")
         {
             const auto prior = std::exchange(observer_throw_view, std::nullopt);
             return !prior || stock_guest_prop_restore_view(local, seat.controller.Get(), prior->camera.Get(), *prior)
                 ? "observer-throw-view-restored" : "observer_fixture_throw_view_restore_failed";
         }
-        if (!host && action == "observer-grab")
+        if ((!host || local_offering) && action == "observer-grab")
         {
             auto* item = stock_drop_actor(world, argument);
-            auto* body = silverfish::native_stock_prop_motion::authored_item_body(world, item, false);
+            auto* body = local_offering && item == offering ? object_field(item, STR("Box"))
+                : silverfish::native_stock_prop_motion::authored_item_body(world, item, false);
             if (!body) return "observer-fixture-waiting-offering";
             auto* controller = seat.controller.Get();
             auto* camera = object_field(local, STR("Camera"));
@@ -285,7 +312,7 @@
                 return "observer_fixture_grab_unverified";
             return "observer-grab-dispatched";
         }
-        if (!host && action == "observer-throw")
+        if ((!host || local_offering) && action == "observer-throw")
         {
             auto* item = stock_drop_actor(world, argument);
             if (!item || !observer_throw_view || observer_throw_view->actor.Get() != item ||
