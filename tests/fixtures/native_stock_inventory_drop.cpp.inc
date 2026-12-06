@@ -1,5 +1,12 @@
 // Included after the private stock placed pickup fixture.
 #include <map>
+#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
+namespace silverfish::stock_drop_fixture
+{
+    loot_escrow::StockDropBody materialize(RC::Unreal::UWorld*, RC::Unreal::UObject*, RC::Unreal::UObject*,
+        std::string_view, const std::array<double, 9>&);
+}
+#endif
 namespace
 {
     constexpr auto stock_drop_screen_class = STR("/Game/Classes/GUI/New/InventoryScreen.InventoryScreen_C");
@@ -392,11 +399,8 @@ namespace
     }
 #endif
 
-    std::string stock_drop_grip(U::AActor* pawn, U::UWorld* world, std::string_view name, bool release)
+    std::string stock_drop_grip(U::AActor* pawn, U::AActor* actor, bool release)
     {
-        auto* actor = stock_drop_actor(world, name);
-        if (!actor || silverfish::native_transport::find_resident_dropped_actor(world, pawn, name) != actor)
-            return "stock_drop_fixture_grip_original_unqualified";
         auto* box = object_field(actor, STR("Box"));
         auto* handle = object_field(pawn, STR("PhysicsHandle"));
         const auto held = [&] {
@@ -435,6 +439,42 @@ namespace
         return grabbed ? "stock-drop-grip-held" : "stock_drop_fixture_grip_unverified";
     }
 
+#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
+    U::FWeakObjectPtr materialized_drop;
+
+    std::string stock_drop_body_fixture(U::UWorld* world, U::AActor* pawn, U::UObject* save,
+        std::string_view action, std::string_view name)
+    {
+        auto* current = U::Cast<U::AActor>(materialized_drop.Get());
+        if (action == "build-body")
+        {
+            if (current) return "stock_drop_fixture_body_exists";
+            const auto position = pawn->K2_GetActorLocation();
+            const auto body = silverfish::stock_drop_fixture::materialize(world, pawn, save, name,
+                {position.X() + 100., position.Y(), position.Z(), 0., 0., 0., 1., 1., 1.});
+            if (!body.item) return std::string(body.error);
+            materialized_drop = body.item->actor;
+            return std::format("stock-drop-body\t{}\t{}\t{}\t{}", body.item->actor_name, body.item->row.guid,
+                body.item->row.class_path, body.item->ammo);
+        }
+        if (!current || current->GetWorld() != world || object_field(current, STR("Owner")) != pawn ||
+            RC::to_utf8_string(current->GetFullName()) != name) return "stock_drop_fixture_body_unqualified";
+        if (action == "grab-body" || action == "release-body")
+            return stock_drop_grip(pawn, current, action == "release-body");
+        if (action == "destroy-body")
+        {
+            if (object_field(pawn, STR("HeldObject")) == current && !stock_host_prop_grab(pawn, true))
+                return "stock_drop_fixture_body_release_failed";
+            current->SetActorEnableCollision(false);
+            current->SetActorHiddenInGame(true);
+            current->K2_DestroyActor();
+            materialized_drop.Reset();
+            return "stock-drop-body-destroyed";
+        }
+        return "stock_drop_fixture_body_action_unqualified";
+    }
+#endif
+
     std::string stock_inventory_drop_fixture_run(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -469,7 +509,16 @@ namespace
         if (request.action == 118)
         {
             if (first == "grab-original" || first == "release-original")
-                return stock_drop_grip(local, world, rest, first == "release-original");
+            {
+                auto* actor = stock_drop_actor(world, rest);
+                if (!actor || silverfish::native_transport::find_resident_dropped_actor(world, local, rest) != actor)
+                    return "stock_drop_fixture_grip_original_unqualified";
+                return stock_drop_grip(local, actor, first == "release-original");
+            }
+#if defined(SILVERFISH_PRIVATE_DROP_MATERIALIZE)
+            if (role == Role::host && first.ends_with("-body"))
+                return stock_drop_body_fixture(world, local, personal, first, rest);
+#endif
             if (first == "destroy-original")
             {
                 auto* actor = stock_drop_actor(world, rest);

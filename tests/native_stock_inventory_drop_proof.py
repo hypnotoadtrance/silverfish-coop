@@ -517,8 +517,23 @@ async def _host_case(shared, fixture, engine, host, identity, character, pawn, c
             published, born,
         )
         _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
-        _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
+        settings = runtime.read_json(shared / "native-selectable-role-settings.json")
+        if case.kind in ("rifle", "rifle-grip-guest") and settings.get("stock_typed_drop_body") is True:
+            actor, guid, item_class, rounds = await _action(
+                fixture, 118, f"build-body|{published['drop_id']}", "stock-drop-body")
+            try:
+                assert (guid, item_class, int(rounds)) == (dropped, case.class_path, case.rounds)
+                assert actor != born["actor"] and await _world(fixture, actor) is not None
+                assert not await _action(fixture, 118, f"grab-body|{actor}", "stock-drop-grip-held")
+                assert not await _action(fixture, 118, f"release-body|{actor}", "stock-drop-grip-released")
+            finally:
+                assert not await _action(fixture, 118, f"destroy-body|{actor}", "stock-drop-body-destroyed")
+            await _retired(fixture, actor)
+            _drop_delta(seeded, await _inventory(fixture, case, origin), seed, case)
+            _write(shared, identity, case, "typed-body", actor=actor, guid=guid, item_class=item_class,
+                   magazine=int(rounds), retired=True)
 
+        _write(shared, identity, case, "published", drop_id=published["drop_id"], settled=born["settled"])
         if case.claimant == "b":
             claim_job = tasks.create_task(_claim(shared, identity, fixture, host, case, receiver))
         if case.retire_original:

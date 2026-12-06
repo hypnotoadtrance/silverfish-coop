@@ -62,6 +62,15 @@ namespace silverfish::loot_escrow
     ClaimResult claim_dropped_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* save, RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
         std::string_view guid, std::string_view pickup_flag = {});
+    // Build a stock physics actor without taking ownership of the escrow row.
+    struct StockDropBody
+    {
+        std::optional<RollRow> item;
+        std::string_view error;
+    };
+    StockDropBody materialize_stock_drop(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
+        RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch, std::string_view guid,
+        const std::array<double, 9>& transform);
 
     struct PlacedSourceChange
     {

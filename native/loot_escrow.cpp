@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <format>
 #include <iterator>
@@ -34,6 +35,8 @@
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
 #include <Unreal/GameplayStatics.hpp>
+#include <Unreal/Property/FEnumProperty.hpp>
+#include <Unreal/Transform.hpp>
 #include <Unreal/UnrealInitializer.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 #include <Unreal/World.hpp>
@@ -1513,6 +1516,108 @@ namespace silverfish::loot_escrow
             storage->CopyCompleteValue(target, before.get());
         return qualify(owner) && storage->Identical(before.get(), target)
             ? "native_drop_debit_rolled_back" : "mutation_unverified_native_drop_debit";
+    }
+
+    StockDropBody materialize_stock_drop(Unreal::UWorld* world, Unreal::UObject* pawn,
+        Unreal::UObject* stock, Unreal::UObject* scratch, std::string_view identity,
+        const std::array<double, 9>& pose)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(stock) || !live(scratch) || scratch == stock)
+            return {{}, "stock_drop_materialization_scope"};
+        const auto scope_current = [&] {
+            Owner owner;
+            return shared_loot::qualify_escrow_owner_in_world(world, reinterpret_cast<Address>(pawn),
+                reinterpret_cast<Address>(stock), reinterpret_cast<Address>(stock), owner);
+        };
+        const auto guid = parse_guid(identity);
+        Inventory inventory;
+        if (guid == Guid{} || !scope_current() || !inventory.bind() || scratch->GetClassPrivate() != inventory.save_class ||
+            !std::ranges::all_of(std::span{pose}.first(3), [](double value) { return std::abs(value) <= 1e7; }) ||
+            !std::ranges::all_of(std::span{pose}.subspan(3, 3), [](double value) { return std::abs(value) <= 360.; }) ||
+            !std::ranges::all_of(std::span{pose}.last(3), [](double value) { return value != 0. && std::abs(value) <= 100.; }))
+            return {{}, "stock_drop_materialization_input"};
+
+        Unreal::FScriptArrayHelper rows(inventory.backpack, inventory.backpack->ContainerPtrToValuePtr<void>(scratch));
+        if (rows.Num() != 1 || !qualified_escrow(inventory, scratch, rows, 1))
+            return {{}, "stock_drop_materialization_escrow_shape"};
+        const auto* row = rows.GetRawPtr(0);
+        auto* type = Unreal::Cast<Unreal::UClass>(inventory.klass(row));
+        if (!type || inventory.identity(row) != guid || stock_cash::is_family(type) ||
+            inventory.never_drop->GetPropertyValueInContainer(row))
+            return {{}, "stock_drop_materialization_escrow_item"};
+        const auto stock_item = export_stock_inventory_row(scratch, inventory.row, row);
+        auto original = copy_value(inventory.row, row);
+        if (!stock_item || !original) return {{}, "stock_drop_materialization_escrow_snapshot"};
+
+        const auto object = [](Unreal::UObject* value, const Unreal::TCHAR* name) -> Unreal::UObject* {
+            auto* property = field<Unreal::FObjectProperty>(value, name);
+            return property ? property->GetObjectPropertyValue(property->ContainerPtrToValuePtr<void>(value)) : nullptr;
+        };
+        auto* game = object(world, STR("OwningGameInstance"));
+        auto* spawn = find<Unreal::UFunction>(STR("/Game/Classes/Global/GameInstance_FP.GameInstance_FP_C:SpawnItemActor"));
+        auto* item = parameter<Unreal::FStructProperty>(spawn, STR("Item"), 0, false);
+        auto* transform = parameter<Unreal::FStructProperty>(spawn, STR("SpawnTransform"), 0x50, false);
+        auto* collision = parameter<Unreal::FEnumProperty>(spawn, STR("CollisionHandlingOverride"), 0xB0, false);
+        auto* mode = parameter<Unreal::FByteProperty>(spawn, STR("Item_RespawnMode"), 0xB1, false);
+        auto* instigator = parameter<Unreal::FObjectProperty>(spawn, STR("Instigator"), 0xB8, false);
+        auto* owner = parameter<Unreal::FObjectProperty>(spawn, STR("Owner"), 0xC0, false);
+        auto* output = parameter<Unreal::FObjectProperty>(spawn, STR("Actor"), 0xC8, true);
+        auto* collision_byte = collision ? Unreal::CastField<Unreal::FByteProperty>(collision->GetUnderlyingProperty()) : nullptr;
+        auto* actor_class = find<Unreal::UClass>(STR("/Script/Engine.Actor"));
+        if (!live(game) || !spawn || spawn->GetOuterPrivate() != game->GetClassPrivate() ||
+            spawn->GetNumParms() != 7 || spawn->GetParmsSize() != 0xD0 || spawn->GetReturnProperty() ||
+            spawn->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net) ||
+            !inventory.same_type(item) || item->GetSize() != 0x50 || !transform || transform->GetSize() != sizeof(Unreal::FTransform) ||
+            transform->GetStruct().Get() != find<Unreal::UScriptStruct>(STR("/Script/CoreUObject.Transform")) ||
+            !collision_byte || collision_byte->GetSize() != 1 ||
+            collision->GetEnum().Get() != find<Unreal::UEnum>(STR("/Script/Engine.ESpawnActorCollisionHandlingMethod")) ||
+            !mode || !instigator || !owner || owner->GetPropertyClass().Get() != actor_class || !output ||
+            !output->GetPropertyClass().Get() || !type->IsChildOf(output->GetPropertyClass().Get()))
+            return {{}, "stock_drop_materialization_spawn_schema"};
+
+        alignas(16) std::array<std::byte, parameter_capacity> arguments{};
+        item->InitializeValue_InContainer(arguments.data());
+        const auto destroy = [item](std::byte* data) { item->DestroyValue_InContainer(data); };
+        const std::unique_ptr<std::byte, decltype(destroy)> prepared(arguments.data(), destroy);
+        item->CopyCompleteValue(item->ContainerPtrToValuePtr<void>(arguments.data()), original.get());
+        const Unreal::FTransform exact_pose{Unreal::FRotator(pose[3], pose[4], pose[5]).Quaternion(),
+            Unreal::FVector(pose[0], pose[1], pose[2]), Unreal::FVector(pose[6], pose[7], pose[8])};
+        std::memcpy(transform->ContainerPtrToValuePtr<void>(arguments.data()), &exact_pose, sizeof(exact_pose));
+        collision_byte->SetPropertyValue(collision->ContainerPtrToValuePtr<void>(arguments.data()), 1); // AlwaysSpawn.
+        mode->SetPropertyValueInContainer(arguments.data(), 0);
+        owner->SetObjectPropertyValue(owner->ContainerPtrToValuePtr<void>(arguments.data()), pawn);
+        const Unreal::FWeakObjectPtr retained{scratch};
+        game->ProcessEvent(spawn, arguments.data());
+
+        auto* actor = Unreal::Cast<Unreal::AActor>(output->GetObjectPropertyValue(
+            output->ContainerPtrToValuePtr<void>(arguments.data())));
+        if (!live(actor) || actor->GetWorld() != world || actor->GetClassPrivate() != type ||
+            actor->HasAnyFlags(Unreal::RF_WasLoaded)) return {{}, "stock_drop_materialization_spawn_unqualified"};
+        auto* physics = field<Unreal::FBoolProperty>(actor, STR("Physics"));
+        auto* replication = field<Unreal::FBoolProperty>(actor, STR("bReplicates"));
+        auto* box = object(actor, STR("Box"));
+        const auto location = actor->K2_GetActorLocation();
+        std::string_view error = "stock_drop_materialization_body_unqualified";
+        if (retained.Get() == scratch && scope_current() && live(box) && box->GetOuterPrivate() == actor &&
+            object(actor, STR("RootComponent")) == box && object(actor, STR("Owner")) == pawn && physics &&
+            physics->GetPropertyValueInContainer(actor) && replication && !replication->GetPropertyValueInContainer(actor))
+        {
+            error = "stock_drop_materialization_pose_changed";
+            if (std::hypot(location.X() - pose[0], location.Y() - pose[1], location.Z() - pose[2]) <= 5.)
+            {
+                error = "stock_drop_materialization_item_changed";
+                Unreal::FScriptArrayHelper retained_rows(inventory.backpack,
+                    inventory.backpack->ContainerPtrToValuePtr<void>(scratch));
+                auto restored = export_stock_drop(scratch, inventory.row, original.get(), actor);
+                if (restored && restored->row.guid == stock_item->guid && restored->row.text == stock_item->text &&
+                    retained_rows.Num() == 1 && inventory.identical(retained_rows.GetRawPtr(0), original.get()))
+                    return {std::move(restored), {}};
+            }
+        }
+        actor->SetActorEnableCollision(false);
+        actor->SetActorHiddenInGame(true);
+        actor->K2_DestroyActor();
+        return {{}, error};
     }
 
     ClaimResult claim_dropped_stock_row(Unreal::UWorld* world, Unreal::UObject* pawn,
