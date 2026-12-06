@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish.local_bridge import LocalCommandReplyUnavailable
 from tools.silverfish import native_resident_barter as barter
-from tools.silverfish import party, runtime
+from tools.silverfish import party, runtime, service
 from tools.silverfish.travel import OBSERVATORY
 
 
@@ -93,6 +93,15 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(barter.BarterReplyError):
             barter.parse_reply(raw.replace("\t100\t85\t", "\t100\t86\t"), fields)
 
+    def test_recovery_receipt_checks_the_current_wallet_separately(self):
+        raw, fields = exchange_reply()
+        recovery = (*fields, "recover")
+        result = barter.parse_reply(raw + "wallet\t92\n", recovery)
+        self.assertEqual((result["cash_before"], result["cash"], result["cash_current"]), (100, 85, 92))
+        for tail in ("", "wallet\t092\n", "cash\t92\n"):
+            with self.assertRaises(barter.BarterReplyError):
+                barter.parse_reply(raw + tail, recovery)
+
     def test_large_catalog_fits_regular_action_frames_and_verifies_each_chunk(self):
         rng = random.Random(27)
         proof = {"owner": OWNER, "status": "accepted", "typed": "".join(rng.choices(string.printable[:94], k=90_000))}
@@ -147,7 +156,8 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exchange_recovers_after_lost_native_reply_and_preserves_worker_receipt(self):
         report = barter.parse_reply(*exchange_reply())
-        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("lost barter reply"), report]
+        self.bridge.command.side_effect = [LocalCommandReplyUnavailable("lost barter reply"),
+                                           {**report, "cash_current": 85}]
         with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)) as retain:
             output = await self.perform()
             self.assertEqual(await self.perform(), output)
@@ -156,24 +166,51 @@ class HostBarterTests(unittest.IsolatedAsyncioTestCase):
         retain.assert_awaited_once_with(self.host, self.bridge, CHARACTER, PAWN)
         self.host.checkpoint_native.assert_not_awaited()
         self.assertEqual(self.bridge.command.await_count, 2)
-        self.assertEqual(self.bridge.command.await_args_list[0].args, self.bridge.command.await_args_list[1].args)
+        self.assertEqual(self.bridge.command.await_args_list[1].args,
+                         (*self.bridge.command.await_args_list[0].args, "recover"))
         self.assertEqual(barter.decode_response([output], OPERATION, OWNER), {**report, "session": SESSION, "visit": VISIT})
         self.assertEqual(self.host.party["economy"]["wallet"], 85)
         self.assertNotIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
         self.assertFalse(self.host.stopping)
 
-    async def test_uncertain_exchange_does_not_replay_or_stop_the_host(self):
-        self.bridge.command.side_effect = asyncio.TimeoutError()
+    async def test_uncertain_exchange_holds_saves_until_read_only_recovery_after_guest_disconnect(self):
+        report = barter.parse_reply(*exchange_reply())
+        self.bridge.command.side_effect = [asyncio.TimeoutError(), asyncio.TimeoutError(),
+                                           {**report, "cash_current": 92}]
+        self.host.resident_barter = self.adapter
         with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
-            with self.assertRaises(asyncio.TimeoutError):
-                await self.perform()
-            with self.assertRaises(party.RuleError):
-                await self.perform()
-            with self.assertRaisesRegex(party.RuleError, "verification_required"):
-                await self.perform(operation="9" * 32)
-        self.assertEqual(self.bridge.command.await_count, 2)
+            for operation in (OPERATION, OPERATION, "9" * 32):
+                with self.assertRaisesRegex(party.RuleError, barter.PENDING):
+                    await self.perform(operation=operation)
+            with self.assertRaisesRegex(party.RuleError, barter.PENDING):
+                await service.Host.checkpoint_native(self.host, self.bridge)
+            recipients = self.host.native_recipients
+            self.host.native_recipients = lambda: {}
+            self.adapter.pending.next_retry = 0.0
+            await self.adapter.reconcile(self.host, self.bridge)
+            self.assertIsNone(self.adapter.pending)
+            self.assertEqual(self.host.party["economy"]["wallet"], 92)
+            self.host.native_recipients = recipients
+            output = await self.perform()
+        self.assertEqual(self.bridge.command.await_count, 3)
+        initial, first_recovery, second_recovery = self.bridge.command.await_args_list
+        self.assertEqual(first_recovery.args, (*initial.args, "recover"))
+        self.assertEqual(second_recovery.args, first_recovery.args)
+        self.assertEqual(barter.decode_response([output], OPERATION, OWNER), {**report, "session": SESSION, "visit": VISIT})
         self.assertFalse(self.host.stopping)
         self.host.checkpoint_native.assert_not_awaited()
+
+    async def test_recovery_of_a_missing_receipt_returns_the_same_refusal_on_replay(self):
+        report = barter.parse_reply(*exchange_reply())
+        self.bridge.command.side_effect = [asyncio.TimeoutError(),
+                                           {**report, "status": "error", "reason": "barter_refused_receipt_unavailable"}]
+        with patch.object(barter.native_inventory, "retain_guest_save", AsyncMock(return_value=True)):
+            for _ in range(2):
+                with self.assertRaisesRegex(party.RuleError, "barter_refused_receipt_unavailable"):
+                    await self.perform()
+        self.assertIsNone(self.adapter.pending)
+        self.assertIn(GIVE, self.host.party["players"][CHARACTER]["native_inventory"])
+        self.assertEqual(self.bridge.command.await_count, 2)
 
     async def test_catalog_skips_an_unchanged_version_and_checks_owner_scope(self):
         self.bridge.command.return_value = barter.parse_reply(*catalog_reply())

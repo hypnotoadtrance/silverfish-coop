@@ -997,6 +997,8 @@ class Host:
         # A detached save can already contain XP while its party award is still queued.
         if (rewards := getattr(self, "resident_quest_rewards", None)) and rewards.active:
             raise party.RuleError(native_rewards.UNCONFIRMED)
+        if (barter := getattr(self, "resident_barter", None)) and barter.pending:
+            raise party.RuleError(native_resident_barter.PENDING)
         # The live claim may already have copied the items while its ledger receipt is pending.
         if self.resident_bags.pending:
             raise party.RuleError(native_resident_bags.PENDING)
@@ -6110,6 +6112,8 @@ class Host:
                 except (OSError, ValueError, RuntimeError) as error:
                     self.control.event("native_runtime_loot_retirement_deferred", reason=str(error))
             self.stock_doors.settle(self, bridge.stock_door_confirmations())
+            if self.resident_barter.pending:
+                await self.resident_barter.reconcile(self, bridge)
             if self.mindcore_carry:
                 self.mindcore_carry.maintain()
             if not self.stopping and self.native_loot_input:
@@ -6165,12 +6169,12 @@ class Host:
             if not self.stopping:
                 # Leave stock checkpoint inputs in their queues while admitted guest
                 # requests still need the current save and map.
-                xp_pending = bool(self.resident_quest_rewards.active)
-                if (not self.native_checkpoint_unsafe and not xp_pending and self.native_requests.empty()
+                settlement_pending = self.resident_quest_rewards.active or self.resident_barter.pending
+                if (not self.native_checkpoint_unsafe and not settlement_pending and self.native_requests.empty()
                         and not self.resident_placed_pickups.pending and not buried_pending
                         and not self.resident_package_handoff.pending and not self.resident_sealed_packages.pending):
                     await self.service_native_rest_requests(bridge, transport)
-                if (not self.stopping and not xp_pending
+                if (not self.stopping and not settlement_pending
                         and (self.native_requests.empty() or self.native_checkpoint_unsafe)
                         and not self.resident_placed_pickups.pending and not self.resident_drops.pending and not buried_pending
                         and not (self.resident_package_handoff.pending or self.resident_sealed_packages.pending)):
@@ -6180,7 +6184,7 @@ class Host:
                     if not self.stopping and not self.native_checkpoint_unsafe and self.native_requests.empty():
                         await self.service_authored_zone_requests(bridge, transport)
                 await self.service_requests(bridge, transport)
-                if (not self.stopping and not xp_pending and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
+                if (not self.stopping and not settlement_pending and not self.native_checkpoint_unsafe and not self.resident_placed_pickups.pending
                         and not buried_pending and not self.resident_package_handoff.pending
                         and (self.last_game.get(native_resident_wipe.CAPABILITY) or self.resident_wipe.draft)):
                     await self.resident_wipe.advance(self, bridge, transport)

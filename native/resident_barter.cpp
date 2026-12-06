@@ -5,6 +5,7 @@
 #include "host_resume.hpp"
 #include "npc_barter.hpp"
 #include "npc_barter_view.hpp"
+#include "resident_wallet.hpp"
 #include "stock_trade_menu.hpp"
 
 #include <algorithm>
@@ -115,6 +116,17 @@ namespace
         });
     }
 
+    std::optional<barter::NpcBarterResult> read_receipt(U::UObject* save, std::span<const std::string_view> fields)
+    {
+        const auto prior = std::ranges::find_if(receipts, [save, operation = fields[6]](const Receipt& receipt) {
+            return receipt.save.Get() == save && receipt.operation == operation;
+        });
+        if (prior == receipts.end()) return {};
+        const std::array proposal{fields[5], fields[7], fields[8], fields[9], fields[10]};
+        if (std::ranges::equal(prior->proposal, proposal)) return prior->result;
+        return barter::NpcBarterResult{false, "barter_refused_operation_conflict", {}, 0, 0, {}};
+    }
+
     barter::NpcBarterResult exchange(U::UObject* pawn, U::UObject* save, U::UObject* canonical, U::UObject* trader,
         bool reserved, std::span<const std::string_view> fields, std::optional<barter::NpcBarterGuid> transient)
     {
@@ -133,14 +145,7 @@ namespace
 
         std::erase_if(receipts, [](const Receipt& receipt) { return !receipt.save.Get(); });
         const std::array proposal{fields[5], stock, offered, wanted, payment};
-        const auto prior = std::ranges::find_if(receipts, [save, operation](const Receipt& receipt) {
-            return receipt.save.Get() == save && receipt.operation == operation;
-        });
-        if (prior != receipts.end())
-        {
-            if (std::ranges::equal(prior->proposal, proposal)) return prior->result;
-            return refuse("barter_refused_operation_conflict");
-        }
+        if (const auto prior = read_receipt(save, fields)) return *prior;
 
         if (!trader) return refuse("barter_refused_merchant_unavailable");
         if (reserved) return refuse("barter_refused_host_is_trading");
@@ -315,8 +320,9 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
             error.empty() ? std::string_view{"-"} : error});
         return row;
     };
+    const bool recovering = !catalog && fields.size() > required && fields.back() == "recover";
     std::uint64_t screen{};
-    if (fields.size() > required)
+    if (fields.size() > required && !recovering)
     {
         const auto input = fields.back();
         const auto [next, error] = std::from_chars(input.data(), input.data() + input.size(), screen);
@@ -329,6 +335,22 @@ std::string resident::dispatch(U::UWorld* world, bool catalog, std::span<const s
         host->connection->pawns.empty()) return reply("barter_refused_guest_scope");
 
     auto* canonical = host->connection->pawns.front().save;
+    if (recovering)
+    {
+        if (!operation_id(fields[6])) return reply("barter_refused_arguments");
+        auto* save = silverfish::native_host_guest_save::find_retained(*host->roster, canonical, host->scope, fields[4]);
+        if (!save) return reply("barter_refused_guest_scope");
+        const auto result = read_receipt(save, fields);
+        if (!result) return reply("barter_refused_receipt_unavailable");
+        if (!result->exchanged) return reply(result->message);
+        const auto wallet = silverfish::resident_wallet::Wallet::read_balances(canonical);
+        if (!wallet) return reply("mutation_unverified_npc_barter_wallet");
+        auto out = reply({});
+        exchange_body(out, fields, *result);
+        columns(out, {"wallet", std::to_string(wallet->cash)});
+        return out;
+    }
+
     const auto member = std::ranges::find(host->roster->guests, fields[3], &observation::RosterMember::pawn_name);
     auto* save = silverfish::native_host_guest_save::find_live(*host->roster, canonical, host->scope, fields[4], fields[3]);
     if (!save || member == host->roster->guests.end() || member->state != observation::RosterMemberState::ready)

@@ -12,7 +12,7 @@ import zlib
 
 from . import native_finite_shop, native_guest_inventory, native_inventory, native_npc_barter, party
 from .content_paths import actor_package, item_class_name
-from .local_bridge import LocalCommandNotSubmitted, LocalCommandReplyUnavailable
+from .local_bridge import LocalCommandNotSubmitted
 from .native_gold import valid_guid
 from .native_trade_screen import MAX_SEQUENCE, valid_sequence
 
@@ -22,6 +22,7 @@ EXCHANGE = "native-resident-barter-exchange"
 ACTIONS = (CATALOG, EXCHANGE)
 REPLY = "native-resident-barter-reply"
 RESULT = "native_resident_barter"
+PENDING = "native_resident_barter_verification_required"
 STOCK_VERSION = "native_resident_barter_stock_version"
 MAX_LOCAL_REPLY = 512 * 1024
 MAX_BODY = 512 * 1024
@@ -34,6 +35,8 @@ _REPLICATED_NPC = re.compile(r"npc:([1-9][0-9]{0,4})")
 _REFUSAL = re.compile(r"(?:barter_refused_|native_resident_barter_|mutation_unverified_)[a-z0-9_]{1,90}")
 _CHUNK = re.compile(r"chunk:([1-9][0-9]?)")
 _VERB = dict(zip(ACTIONS, ("catalog", "exchange"), strict=True))
+_RECOVER = "recover"
+_NO_RECEIPT = "barter_refused_receipt_unavailable"
 
 
 class BarterReplyError(RuntimeError):
@@ -134,11 +137,13 @@ def _exchange(rows, request):
 def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     action = fields[1] if len(fields) >= 2 else None
     required = 6 if action == CATALOG else 11
+    recovering = action == EXCHANGE and len(fields) == required + 1 and fields[-1] == _RECOVER
     if len(fields) == required + 1:
-        try:
-            native_npc_barter.integer(fields[-1], 1, MAX_SEQUENCE)
-        except (TypeError, ValueError) as error:
-            raise BarterReplyError("Invalid native NPC barter window sequence") from error
+        if not recovering:
+            try:
+                native_npc_barter.integer(fields[-1], 1, MAX_SEQUENCE)
+            except (TypeError, ValueError) as error:
+                raise BarterReplyError("Invalid native NPC barter window sequence") from error
         # The native command uses the sequence to arbitrate access. Its reply
         # uses the command ID and the original catalog or exchange fields.
         fields = fields[:-1]
@@ -159,6 +164,12 @@ def parse_reply(raw: str, fields: tuple[str, ...]) -> dict:
     if accepted != "accepted" or reason != "-":
         raise BarterReplyError("Invalid native NPC barter reply status")
     try:
+        if recovering:
+            wallet = rows.pop()
+            if len(wallet) != 2 or wallet[0] != "wallet":
+                raise ValueError("Missing current stock wallet")
+            result["cash_current"] = native_npc_barter.integer(
+                wallet[1], -native_npc_barter.MAX_CASH - 1, native_npc_barter.MAX_CASH)
         payload = _catalog(rows[1:], result) if action == CATALOG else _exchange(rows[1:], request)
     except ValueError as error:
         raise BarterReplyError("The native NPC barter reply did not verify its stock rows") from error
@@ -264,6 +275,20 @@ async def read_response(client, action, target, operation, initial):
     return {**initial, RESULT: result}
 
 
+@dataclass
+class _PendingExchange:
+    visit: native_guest_inventory.Visit
+    owner: str
+    operation: str
+    fingerprint: tuple
+    arguments: tuple[str, ...]
+    next_retry: float = 0.0
+
+    @property
+    def key(self):
+        return self.visit.character, self.operation
+
+
 class HostBarter:
     """Hold settled stock receipts in memory for the active campaign visit."""
 
@@ -273,7 +298,7 @@ class HostBarter:
         self.catalogs = OrderedDict()
         self.receipts = OrderedDict()
         self.operations = {}
-        self.unverified = set()
+        self.pending: _PendingExchange | None = None
 
     @staticmethod
     def _current(host, bridge, guest_id, character, session, epoch):
@@ -286,29 +311,14 @@ class HostBarter:
         return visit
 
     @staticmethod
-    async def _command(bridge, arguments, visit, owner, action):
-        def verified(result):
-            return (isinstance(result, dict)
-                    and (result.get("map"), result.get("pawn"), result.get("character"),
-                         result.get("owner"), result.get("verb")) ==
-                    (visit.area, visit.pawn, visit.character, owner, _VERB[action])
-                    and result.get("status") in ("accepted", "error"))
-
-        # The native exchange records its exact operation and proposal before replying.
-        # Recover that same receipt once if the first verified outcome is lost.
-        for timeout in ((1.0, 5.0) if action == EXCHANGE else (4.0,)):
-            try:
-                result = await bridge.command(action, *arguments, timeout=timeout, update_status=False)
-                if not verified(result):
-                    raise BarterReplyError("The stock NPC barter result did not match the admitted view")
-                break
-            except (TimeoutError, LocalCommandReplyUnavailable, BarterReplyError):
-                if timeout != 1.0:
-                    raise
-            except LocalCommandNotSubmitted as error:
-                if timeout != 5.0:
-                    raise
-                raise BarterReplyError("The stock NPC barter did not return its operation receipt") from error
+    async def _command(bridge, arguments, visit, owner, action, timeout):
+        result = await bridge.command(action, *arguments, timeout=timeout, update_status=False)
+        if (not isinstance(result, dict)
+                or (result.get("map"), result.get("pawn"), result.get("character"),
+                    result.get("owner"), result.get("verb")) !=
+                (visit.area, visit.pawn, visit.character, owner, _VERB[action])
+                or result.get("status") not in ("accepted", "error")):
+            raise BarterReplyError("The stock NPC barter result did not match the admitted view")
         return result
 
     def _record(self, cache, maximum, key, fingerprint, response):
@@ -333,7 +343,6 @@ class HostBarter:
                 self.catalogs.clear()
                 self.receipts.clear()
                 self.operations.clear()
-                self.unverified.clear()
             cache = self.catalogs if action == CATALOG else self.receipts
             key = character, operation
             chunk = _CHUNK.fullmatch(proposal[0]) if len(proposal) == 1 else None
@@ -366,12 +375,15 @@ class HostBarter:
                     raise party.RuleError("operation_id_conflict")
                 return found[1].frame(operation, owner)
             if action == EXCHANGE and key in self.operations:
-                if self.operations[key] != fingerprint:
+                previous, refusal = self.operations[key]
+                if previous != fingerprint:
                     raise party.RuleError("operation_id_conflict")
-                raise party.RuleError("native_resident_barter_receipt_expired")
-            if (visit, owner) in self.unverified:
-                raise party.RuleError("native_resident_barter_verification_required")
+                raise party.RuleError(refusal or "native_resident_barter_receipt_expired")
             if action == EXCHANGE:
+                if self.pending:
+                    if self.pending.key == key and self.pending.fingerprint != fingerprint:
+                        raise party.RuleError("operation_id_conflict")
+                    raise party.RuleError(PENDING)
                 if len(self.operations) >= _MAX_OPERATIONS:
                     raise party.RuleError("native_resident_barter_operation_capacity")
                 retained = await native_inventory.retain_guest_save(host, bridge, character, visit.pawn)
@@ -380,50 +392,92 @@ class HostBarter:
             arguments = visit.area, visit.pawn, character, owner, *extra
             if screen is not None:
                 arguments = (*arguments, str(screen))
+            if action == EXCHANGE:
+                pending = _PendingExchange(visit, owner, operation, fingerprint, (*arguments[:9], _RECOVER))
+                return await self._perform_exchange(host, bridge, arguments, pending)
             try:
-                report = await self._command(bridge, arguments, visit, owner, action)
+                report = await self._command(bridge, arguments, visit, owner, action, 4.0)
             except LocalCommandNotSubmitted as error:
                 raise party.RuleError("native_resident_barter_bridge_busy") from error
-            except (OSError, RuntimeError, ValueError, asyncio.CancelledError):
-                if action == EXCHANGE:
-                    self._quarantine(host, visit, owner, operation, fingerprint)
-                raise
             if report["status"] == "error":
-                reason = report.get("reason")
-                if not isinstance(reason, str) or not _REFUSAL.fullmatch(reason):
-                    reason = "mutation_unverified_npc_barter_receipt"
-                if reason.startswith("mutation_unverified_"):
-                    self._quarantine(host, visit, owner, operation, fingerprint)
-                raise party.RuleError(reason)
-
+                raise party.RuleError(report["reason"])
             report = {**report, "session": session, "visit": epoch}
-            if action == CATALOG:
-                version = native_npc_barter.stock_version(report)
-                response = _Response(version) if version == known else _Response.build(report, version)
-                self._record(cache, _MAX_CATALOGS, key, fingerprint, response)
-            else:
-                try:
-                    response = _Response.build(report)
-                    self.operations[key] = fingerprint
-                    self._record(cache, _MAX_RECEIPTS, key, fingerprint, response)
-                    self._publish_exchange(host, visit, report)
-                except (RuntimeError, ValueError, KeyError, TypeError):
-                    self._quarantine(host, visit, owner, operation, fingerprint)
-                    raise
+            version = native_npc_barter.stock_version(report)
+            response = _Response(version) if version == known else _Response.build(report, version)
+            self._record(cache, _MAX_CATALOGS, key, fingerprint, response)
             return response.frame(operation, owner)
 
-    def _quarantine(self, host, visit, owner, operation, fingerprint):
-        self.unverified.add((visit, owner))
-        self.operations[(visit.character, operation)] = fingerprint
-        host.control.event("native_resident_barter_unverified", character_id=visit.character, owner=owner, operation_id=operation)
+    async def _perform_exchange(self, host, bridge, arguments, pending):
+        self.pending = pending
+        try:
+            report = await self._command(bridge, arguments, pending.visit, pending.owner, EXCHANGE, 1.0)
+        except LocalCommandNotSubmitted as error:
+            self.pending = None
+            raise party.RuleError("native_resident_barter_bridge_busy") from error
+        except (OSError, RuntimeError, ValueError):
+            await self._recover(host, bridge, pending)
+        else:
+            if report["status"] == "accepted":
+                try:
+                    self._settle(host, pending, report)
+                except (RuntimeError, ValueError, KeyError, TypeError):
+                    pass
+            elif (reason := report.get("reason", "")).startswith("barter_refused_"):
+                self.pending = None
+                raise party.RuleError(reason)
+        if self.pending:
+            host.control.event("native_resident_barter_unverified", character_id=pending.visit.character,
+                               owner=pending.owner, operation_id=pending.operation)
+            raise party.RuleError(PENDING)
+        _, refusal = self.operations[pending.key]
+        if refusal:
+            raise party.RuleError(refusal)
+        return self.receipts[pending.key][1].frame(pending.operation, pending.owner)
+
+    async def reconcile(self, host, bridge):
+        pending = self.pending
+        if pending is None or pending.next_retry > time.monotonic():
+            return
+        visit = pending.visit
+        if (host.control.generation, host.zone_epoch, host.last_game.get("map"), host.last_game.get("state")) != (
+                visit.session, visit.epoch, visit.area, "hosting"):
+            return
+        async with self.lock:
+            if self.pending is pending:
+                await self._recover(host, bridge, pending)
+
+    async def _recover(self, host, bridge, pending):
+        pending.next_retry = time.monotonic() + 1.0
+        try:
+            report = await self._command(bridge, pending.arguments, pending.visit, pending.owner, EXCHANGE, 0.75)
+            if report["status"] == "accepted":
+                self._settle(host, pending, report, recovered=True)
+            elif report.get("reason") == _NO_RECEIPT:
+                self.operations[pending.key] = pending.fingerprint, _NO_RECEIPT
+                self.pending = None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return
+        if self.pending is None:
+            host.control.event("native_resident_barter_receipt_recovered", character_id=pending.visit.character,
+                               owner=pending.owner, operation_id=pending.operation, status=report["status"])
+
+    def _settle(self, host, pending, report, *, recovered=False):
+        visit = pending.visit
+        proof = {**report, "session": visit.session, "visit": visit.epoch}
+        wallet = proof.pop("cash_current") if recovered else proof["cash"]
+        response = _Response.build(proof)
+        self._publish_exchange(host, visit, proof, wallet)
+        self.operations[pending.key] = pending.fingerprint, None
+        self._record(self.receipts, _MAX_RECEIPTS, pending.key, pending.fingerprint, response)
+        self.pending = None
 
     @staticmethod
-    def _publish_exchange(host, visit, report):
+    def _publish_exchange(host, visit, report, wallet):
         inventory = host.party["players"][visit.character].get("native_inventory", {})
         for transfer in report["transfers"]:
             guid = transfer["source_guid"] if transfer["direction"] == "give" else transfer["guid"]
             inventory.pop(guid, None)
             host.native_pickup.forget_committed_row(visit.character, guid)
-        host.party["economy"].update(wallet=report["cash"], native_wallet_active=True)
+        host.party["economy"].update(wallet=wallet, native_wallet_active=True)
         if host.last_game.get("map") == visit.area and host.zone_epoch == visit.epoch:
-            host.last_game = {**host.last_game, "native_wallet": report["cash"]}
+            host.last_game = {**host.last_game, "native_wallet": wallet}
