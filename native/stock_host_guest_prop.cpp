@@ -536,9 +536,14 @@ namespace
     bool finish_grip(Grip& grip, U::UWorld* world, Edge edge, double pitch = 0., double yaw = 0.)
     {
         const bool released = held(grip, world);
-        if (released && !stock_input(grip, edge, pitch, yaw)) return false;
+        const bool offering = released && edge == Edge::throwing && grip.stock_item;
+        if (offering) silverfish::native_anomaly_fields::watch_ordinary_observer_throw(grip.actor.Get());
+        const bool played = !released || stock_input(grip, edge, pitch, yaw);
+        const bool attempted = offering && silverfish::native_anomaly_fields::take_ordinary_observer_throw();
+        if (!played) return false;
         if (!free_grip(grip)) return false;
-        if (released && edge == Edge::throwing && grip.stock_item)
+        // Preserve the stock Observer's decision when the proxy throw already reached it.
+        if (offering && !attempted)
             silverfish::native_anomaly_fields::offer_ordinary_observer(world, grip.pawn.Get(), grip.actor.Get(), pitch, yaw);
         else if (edge == Edge::throwing && !grip.corpse && !grip.stock_item) attribute_throw(grip, world);
         if (auto* actor = grip.actor.Get(); !grip.corpse && same_body(grip, world))

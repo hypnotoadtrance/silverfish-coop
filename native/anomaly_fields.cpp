@@ -29,10 +29,12 @@
 #include <deque>
 #include <cstdlib>
 #include <numbers>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
 #include <unordered_map>
+#include <utility>
 
 #include <Helpers/String.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -127,7 +129,7 @@ namespace
     U::FName shadow, shadow_graph;
     U::FName angler;
     std::array<U::FName, 4> angler_events;
-    U::FName observer, observer_check, observer_absorb;
+    U::FName observer, observer_check, observer_absorb, observer_catch;
     std::array<U::FName, 3> observer_events;
     bool shadow_replication{};
     bool angler_replication{};
@@ -308,6 +310,23 @@ namespace
                 member->SetObjectPropertyValue(address, checking_observer.prior.Get());
         }
         checking_observer = {};
+    }
+
+    thread_local std::optional<U::FWeakObjectPtr> watched_observer_throw;
+    thread_local bool stock_observer_attempted{};
+
+    void observe_stock_observer_attempt(Iteration& call, U::UObject* actor, U::UFunction* method, const void* args)
+    {
+        if (!watched_observer_throw || stock_observer_attempted || !method || !args || call.OriginalFunctionCallPrevented() ||
+            method->GetFName() != observer_catch || !actual_observer(actor) ||
+            method->GetOuterPrivate() != actor->GetClassPrivate() || method->GetNumParms() != 2 ||
+            method->GetReturnProperty() || method->GetParmsSize() < sizeof(void*)) return;
+        auto* item = watched_observer_throw->Get();
+        if (!item) return;
+        auto* input = property<U::FObjectProperty>(method, STR("InputPin"));
+        if (input && input->HasAnyPropertyFlags(U::CPF_Parm) && input->GetOffset_Internal() == 0 &&
+            input->GetObjectPropertyValue(input->ContainerPtrToValuePtr<void>(args)) == item)
+            stock_observer_attempted = true;
     }
 
     void begin_observer_offering(Iteration& call, U::UObject* actor, U::FFrame& frame)
@@ -2970,6 +2989,20 @@ namespace silverfish::native_anomaly_fields
         }
     }
 
+    void watch_ordinary_observer_throw(U::UObject* item)
+    {
+        if (!U::IsInGameThreadRaw()) return;
+        watched_observer_throw.emplace(item);
+        stock_observer_attempted = false;
+    }
+
+    bool take_ordinary_observer_throw()
+    {
+        if (!U::IsInGameThreadRaw()) return false;
+        watched_observer_throw.reset();
+        return std::exchange(stock_observer_attempted, false);
+    }
+
     void offer_ordinary_observer(U::UWorld* world, U::UObject* pawn, U::UObject* item, double pitch, double yaw)
     {
         if (!U::IsInGameThreadRaw() || resident_observers.world.Get() != world || !resident_observers.host ||
@@ -2978,6 +3011,8 @@ namespace silverfish::native_anomaly_fields
         if (!native_guest_regen::qualifies_detached_guest(pawn, object(pawn, STR("Save")), canonical) ||
             pawn->GetWorld() != world || object(pawn, STR("HeldObject")) == item) return;
         auto* box = native_stock_prop_motion::authored_item_body(world, item, true);
+        if (!box && native_stock_prop_motion::registered_stock_drop_body(world, item))
+            box = native_stock_prop_motion::carry_item_body(world, item, true);
         if (!box || object(object(pawn, STR("PhysicsHandle")), STR("GrabbedComponent")) == box) return;
 
         constexpr auto radians = std::numbers::pi / 180.;
@@ -3073,10 +3108,11 @@ namespace silverfish::native_anomaly_fields
         observer = U::FName{STR("Observers_BP_C"), U::FNAME_Add};
         observer_check = U::FName{STR("CheckPlayerLooking"), U::FNAME_Add};
         observer_absorb = U::FName{STR("AbsorbItem"), U::FNAME_Add};
+        observer_catch = U::FName{STR("TryCatchItem"), U::FNAME_Add};
         observer_events = {
             U::FName{STR("ExecuteUbergraph_Observers_BP"), U::FNAME_Add},
-            U::FName{STR("TryCatchItem"), U::FNAME_Add},
-            U::FName{STR("AbsorbItem"), U::FNAME_Add},
+            observer_catch,
+            observer_absorb,
         };
         patch_name = U::FName{STR("MushroomPatch_BP_C"), U::FNAME_Add};
         patch_events = {
@@ -3193,6 +3229,7 @@ namespace silverfish::native_anomaly_fields
         };
         const auto script = [](Iteration& call, U::UObject* actor, U::FFrame& frame, void*) {
             intercept(call, actor, frame.Node());
+            observe_stock_observer_attempt(call, actor, frame.Node(), frame.Locals());
             begin_observer_check(call, actor, frame);
             begin_observer_offering(call, actor, frame);
             begin_projectile_payload(call, actor, frame);
@@ -3205,6 +3242,7 @@ namespace silverfish::native_anomaly_fields
                     begin_resident_field(call, actor, function);
                 }
                 intercept(call, actor, function);
+                observe_stock_observer_attempt(call, actor, function, locals);
                 if (stock_actor_begin != H::ERROR_ID && stock_event_post != H::ERROR_ID)
                 {
                     begin_resident_trap_contact(call, actor, function);

@@ -13,6 +13,8 @@ namespace silverfish::native_anomaly_fields
 {
     void maintain_ordinary_traps(RC::Unreal::UWorld* world, bool host);
     void observe_ordinary_observer_host(const session_observation::Snapshot& snapshot);
+    void watch_ordinary_observer_throw(RC::Unreal::UObject* item);
+    bool take_ordinary_observer_throw();
     void offer_ordinary_observer(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         RC::Unreal::UObject* item, double pitch, double yaw);
     bool ordinary_observer_holds_item(RC::Unreal::UWorld* world, RC::Unreal::UObject* box);

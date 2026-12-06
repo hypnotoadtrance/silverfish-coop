@@ -241,7 +241,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         cues = [[1, "wandering", [0, 0, 0], 1, .6], [2, "wandering", [200, 0, 0], 1, .6]]
         host = Mock(public_gameplay=dict, native_guest=True, prop_carry_bridge=None, relay=None,
                     crate_publication=RollPublication(),
-                    roles=lambda: {"guest": "surveyor"}, party={}, native_recipients=dict,
+                    roles=lambda: {"guest": "surveyor"}, party={}, _public_roster=lambda: (None, {}),
                     transitioning=False, last_seen=49, zone_epoch=epoch,
                     last_game={"map": area, "state": "hosting", KEY: cues},
                     loading_zone=None, zone_fade_from=None, _resident_travel_source=None,
