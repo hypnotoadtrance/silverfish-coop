@@ -8130,7 +8130,9 @@ class Client:
                         self.control.event("native_stock_door_projection_deferred", reason=str(error))
             if target and action in native_stock_switch.ACTIONS and action != native_stock_switch.REPORT:
                 try:
-                    await native_stock_switch.apply_interaction(self, reply.get(native_stock_switch.KEY), target.split("@", 1)[1])
+                    await native_stock_switch.apply_interaction(
+                        self, reply.get(native_stock_switch.KEY), target.split("@", 1)[1],
+                        media_clock=reply.get(native_stock_switch.MEDIA_CLOCK))
                 except (OSError, RuntimeError, TimeoutError) as error:
                     self.control.event("native_stock_switch_projection_deferred", reason=str(error))
         cue = reply.pop(native_pickup_audio.KEY, None)
@@ -10506,7 +10508,8 @@ class Client:
                 result = await self.gameplay_action(native_stock_switch.REPORT, operation, target)
             if current_visit():
                 await native_stock_switch.apply_interaction(
-                    self, result.get(native_stock_switch.KEY), actor, sequence=sequence)
+                    self, result.get(native_stock_switch.KEY), actor, sequence=sequence,
+                    media_clock=result.get(native_stock_switch.MEDIA_CLOCK))
             return result
         except (ValueError, OSError, RuntimeError):
             if current_visit():

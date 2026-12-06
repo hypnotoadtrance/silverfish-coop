@@ -139,6 +139,50 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
                     ("-", f"{actor}|1|media={filename}|5|{origin}:4600"),
                 ])
 
+    async def test_media_report_retry_projects_current_playhead_before_snapshot(self):
+        area = OBSERVATORY
+        actor = f"Prop_Radio01_C {area}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
+        pawn = f"Player_FP_C {area}.Observitory_P:PersistentLevel.Player_FP_C_1"
+        session, epoch, save, operation = ("1" * 32, "2" * 32, "3" * 32, "4" * 32)
+        origin = 1_795_000_000_000
+        row = switches.parse([switches.TAG, area, actor, "1", "0", "0", "0", "-", "-",
+                              "media=Song.wav", f"t={origin}", "v=5"], "hosting", area)
+        game = {"map": area, "state": "hosting"}
+        host = SimpleNamespace(zone_epoch=epoch, last_game=game, native_recipients=lambda: {
+            "guest": {"connected": True, "pawn": pawn}}, transitioning=False, stopping=False,
+            native_checkpoint_unsafe=False, resident_native_host=True,
+            party={"players": {"guest": {"downed": False}}, "wipe": None, "pending_spawns": {}, "receipts": {}})
+        stock = SimpleNamespace(command=AsyncMock(return_value={
+            **game, switches.KEY: {actor: row}, "ack": {"message": "stock switch report applied"},
+        }))
+        target = f"{epoch}@{actor}@1"
+        with patch.object(switches.time, "time_ns", side_effect=((origin + 100) * 1_000_000, (origin + 4200) * 1_000_000)):
+            lost = await switches.interact(host, stock, "guest", target, operation, switches.REPORT)
+            result = await switches.interact(host, stock, "guest", target, operation, switches.REPORT)
+        self.assertEqual(lost[switches.MEDIA_CLOCK], origin + 100)
+        self.assertEqual(result, {**lost, switches.MEDIA_CLOCK: origin + 4200})
+        self.assertNotIn(switches.MEDIA_CLOCK, host.party["receipts"]["guest"][0]["result"])
+        stock.command.assert_awaited_once()
+
+        client = service.Client.__new__(service.Client)
+        client.zone_epoch = epoch
+        client.needs_travel = client.server_transitioning = False
+        client.gameplay = {}
+        client.stock_switch_view = switches.GuestView()
+        client.stock_interaction_scope = lambda: (session, epoch, area, pawn)
+        client.last_game = {"state": "connected", "map": area, "save_scope": save,
+                            runtime.NATIVE_RESIDENT_GUEST_STATUS: True, "pawns": {"local": {"name": pawn}}}
+        client.bridge = SimpleNamespace(command=AsyncMock(return_value={
+            **client.last_game, doors.LOCAL_SCOPE: pawn, "sequence": 8, switches.KEY: {actor: row},
+        }))
+        client.request_resident_stock_outcome = AsyncMock(return_value=result)
+        with patch.object(switches.time, "monotonic", return_value=10.):
+            await client.apply_stock_power_report(client.stock_interaction_scope(), operation, save,
+                                                  (actor, "1", "14"), (), resident=True)
+        client.bridge.command.assert_awaited_once_with(
+            switches.RESIDENT_PROJECT, area, f"{session}@{epoch}@{save}@{pawn}",
+            "14", f"{actor}|1|media=Song.wav|5|{origin}:4200", timeout=2, update_status=False)
+
     async def test_late_guest_gets_broken_streamed_light_after_host_leaves_the_room(self):
         host = service.Host(Mock(status=Mock(return_value={"world": {}})), Mock(generation="a" * 32),
                             "build", None, "127.0.0.1", 0, False, None,
@@ -453,7 +497,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            project.assert_awaited_once_with(client, result[switches.KEY], actor, sequence="12")
+            project.assert_awaited_once_with(client, result[switches.KEY], actor, sequence="12", media_clock=None)
         expected = (switches.REPORT, operation, f"{actor}@1")
         self.assertEqual([call.args for call in client.gameplay_action.await_args_list], [expected] * 3)
         engine.command.assert_awaited_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1",

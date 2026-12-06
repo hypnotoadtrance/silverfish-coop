@@ -225,9 +225,11 @@ class GuestView:
         stamp = reply.get(MEDIA_CLOCK)
         self.media_clock = ((reply["zone"], reply["zone_epoch"]), stamp, received_at) if _version(stamp) and stamp else None
 
-    def media_position(self, origin, now):
-        if self.media_clock is not None:
-            scope, published, received = self.media_clock
+    def media_position(self, origin, now, *, receipt_clock=None):
+        for clock in (receipt_clock, self.media_clock):
+            if clock is None:
+                continue
+            scope, published, received = clock
             # Host origin and publication use the same clock. Only local time
             # elapsed after receipt is measured on the guest.
             if scope == self.scope and 0 <= now - received < 3 and origin <= published:
@@ -279,7 +281,7 @@ class GuestView:
             # The wire decoder still needs the snapshot as sent for its next delta.
             gameplay[KEY] = {**frame, "switches": rows | self.receipts}
 
-    async def project_resident(self, client, frame, *, sequence=None, exact_actor=None):
+    async def project_resident(self, client, frame, *, sequence=None, exact_actor=None, receipt_clock=None):
         game = client.last_game
         visit = client.stock_interaction_scope()
         if visit is None or not isinstance(frame, dict) or game.get("native_resident_guest_status") is not True:
@@ -338,7 +340,7 @@ class GuestView:
                         continue
                     playback = state["media"], origin
                     if not unchanged or self.media_with_playhead.get(actor) != playback:
-                        position = self.media_position(origin, now)
+                        position = self.media_position(origin, now, receipt_clock=receipt_clock)
                 # A power receipt can precede a qualified host clock. Give native
                 # the playhead once even if the power and media still match.
                 if unchanged and position == "-":
@@ -482,7 +484,7 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
         if receipt["id"] == operation:
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
-            return receipt["result"]
+            return _timed_interaction(receipt["result"], actor)
     resident_report = action == REPORT and getattr(host, "resident_native_host", False)
     try:
         if resident_report:
@@ -524,10 +526,19 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
         interaction["origin"] = "player"
     receipts.append({"id": operation, "request": fingerprint, "result": result})
     del receipts[:-party.RECENT_ACTIONS]
+    return _timed_interaction(result, actor)
+
+
+def _timed_interaction(result, actor):
+    row = result.get(KEY, {}).get("switches", {}).get(actor, {})
+    if row.get(MEDIA_ORIGIN):
+        # The stored receipt proves the action. Sample the current host clock
+        # for each delivery so retrying a lost reply still gives a live playhead.
+        return {**result, MEDIA_CLOCK: time.time_ns() // 1_000_000}
     return result
 
 
-async def apply_interaction(client, frame, actor, *, sequence=None):
+async def apply_interaction(client, frame, actor, *, sequence=None, media_clock=None):
     area, epoch = client.last_game.get("map"), client.zone_epoch
     if (not isinstance(frame, dict) or (frame.get("map"), frame.get("epoch")) != (area, epoch)
             or not actor_package(actor) or not epoch or client.needs_travel or client.server_transitioning
@@ -538,7 +549,9 @@ async def apply_interaction(client, frame, actor, *, sequence=None):
         return
     game = client.last_game
     if game.get("native_resident_guest_status") is True:
-        projected = await client.stock_switch_view.project_resident(client, frame, sequence=sequence, exact_actor=actor)
+        clock = ((area, epoch), media_clock, time.monotonic()) if _version(media_clock) and media_clock else None
+        projected = await client.stock_switch_view.project_resident(
+            client, frame, sequence=sequence, exact_actor=actor, receipt_clock=clock)
     else:
         projected = await project(client.bridge, game, frame, epoch, sequence=sequence, exact_actor=actor)
     if client.last_game is game and client.zone_epoch == epoch and not client.needs_travel and not client.server_transitioning:
