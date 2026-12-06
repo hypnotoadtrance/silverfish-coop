@@ -1,8 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from tools.silverfish import gameplay_snapshot, link, native_stock_door as doors, native_stock_switch as switches, runtime, service
+from tools.silverfish.local_bridge import LocalCommandNotSubmitted
 from tools.silverfish.native_subway_valve import SUBWAY, VALVE
 from tools.silverfish.travel import OBSERVATORY
 
@@ -307,26 +309,52 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             native_checkpoint_unsafe=False, resident_native_host=True,
             party={"players": {"guest": {"downed": False}}, "wipe": None, "pending_spawns": {}, "receipts": {}})
         row = {"powered": True, "angles": [0, 0, 0], "panel": "-", "lights": {}}
-        engine = SimpleNamespace(command=AsyncMock(return_value={
-            **game, switches.KEY: {actor: row}, "ack": {"message": "stock switch report applied"}}))
+        engine = SimpleNamespace(command=AsyncMock(side_effect=[
+            LocalCommandNotSubmitted("the game did not claim the report"),
+            {**game, switches.KEY: {actor: row}, "ack": {"message": "stock switch report applied"}},
+        ]))
+
+        disconnected = asyncio.Event()
+        recovered = False
 
         async def request(action, nonce, target):
             result = await switches.interact(host, engine, "guest", f"{epoch}@{target}", nonce, action)
-            if client.gameplay_action.await_count == 1:
+            if client.gameplay_action.await_count == 2:
+                client.last_game["state"] = "disconnected"
+                disconnected.set()
                 raise link.ActionTimeout("lost after host settlement")
+            self.assertTrue(recovered)
             return result
 
-        client = SimpleNamespace(last_game={service.NATIVE_RESIDENT_GUEST_STATUS: True, "save_scope": "save"},
-                                 stock_interaction_scope=lambda: visit, bridge=SimpleNamespace(command=AsyncMock()),
-                                 gameplay_action=AsyncMock(side_effect=request))
+        client = service.Client.__new__(service.Client)
+        client.host_session, client.zone_epoch, client.expected_zone = visit[:3]
+        client.stopping = client.needs_travel = client.suspended = False
+        client.last_game = {service.NATIVE_RESIDENT_GUEST_STATUS: True, "save_scope": "save", "map": OBSERVATORY,
+                            "state": "connected", "pawns": {"local": {"name": visit[3]}}}
+        client.stock_interaction_scope = lambda: visit if client.last_game["state"] == "connected" else None
+        client.bridge = SimpleNamespace(command=AsyncMock())
+        client.gameplay_action = AsyncMock(side_effect=request)
         target = f"stock-switch-state:12:1:{actor}"
         with patch.object(switches, "apply_interaction", new_callable=AsyncMock) as project:
-            result = await service.Client.apply_stock_interaction(client, visit, operation, target)
+            task = asyncio.create_task(client.apply_stock_interaction(visit, operation, target))
+            try:
+                await asyncio.wait_for(disconnected.wait(), 1)
+                await asyncio.sleep(.18)
+                self.assertFalse(task.done())
+                self.assertEqual(client.gameplay_action.await_count, 2)
+                project.assert_not_awaited()
+                recovered = True
+                client.last_game["state"] = "connected"
+                result = await asyncio.wait_for(task, 1.)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
             project.assert_awaited_once_with(client, result[switches.KEY], actor, sequence="12")
         expected = (switches.REPORT, operation, f"{actor}@1")
-        self.assertEqual([call.args for call in client.gameplay_action.await_args_list], [expected, expected])
-        engine.command.assert_awaited_once_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1",
-                                                timeout=3, update_status=False)
+        self.assertEqual([call.args for call in client.gameplay_action.await_args_list], [expected] * 3)
+        engine.command.assert_awaited_with(switches.RESIDENT_REPORT, "qualified guest", "guest", actor, "1",
+                                           timeout=3, update_status=False)
+        self.assertEqual(engine.command.await_args_list, [engine.command.await_args] * 2)
         client.bridge.command.assert_not_awaited()
 
         async def leave_save(*args):
@@ -336,11 +364,29 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
         client.gameplay_action.reset_mock(side_effect=True)
         client.gameplay_action.side_effect = leave_save
         with patch.object(switches, "apply_interaction", new_callable=AsyncMock) as project:
-            with self.assertRaises(link.ActionTimeout):
+            with self.assertRaisesRegex(ValueError, "stock interaction visit changed"):
                 await service.Client.apply_stock_interaction(client, visit, operation, target)
             project.assert_not_awaited()
         client.gameplay_action.assert_awaited_once_with(*expected)
         client.bridge.command.assert_not_awaited()
+
+    def test_native_power_press_waits_for_a_playable_scope_and_discards_an_earlier_save(self):
+        session, visit, save, old_save = (key * 32 for key in "1234")
+        scope = session, visit, OBSERVATORY, "pawn"
+        actor = f"Prop_Radio01_C {OBSERVATORY}.Observitory_P:PersistentLevel.Prop_Radio01_C_1"
+        target = f"stock-switch-state:2:1:{actor}"
+        memory = Mock(return_value=[
+            ((session, visit, old_save, *scope[2:]), 1, f"stock-switch-state:1:0:{actor}"),
+            ((session, visit, save, *scope[2:]), 2, target),
+        ])
+        client = service.Client.__new__(service.Client)
+        client.last_game = {"save_scope": save}
+        client.bridge = SimpleNamespace(resident_power_presses=memory, input_namespace=service.uuid.UUID(int=1))
+
+        self.assertEqual(list(client.resident_power_inputs(None)), [])
+        memory.assert_not_called()
+        self.assertEqual([value for _, value in client.resident_power_inputs(scope)], [target])
+        memory.assert_called_once_with()
 
     async def test_resident_power_frames_confirm_the_exact_device_and_visit(self):
         area = "/Game/Classes/Maps/Maps_OverWorld/Observitory_P"

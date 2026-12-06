@@ -751,7 +751,7 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
             gameplay_action=AsyncMock(side_effect=[party.RuleError(pickup.BRIDGE_BUSY),
                                                   {native_loose_pickup.PROOF: claim}]),
         )
-        client.request_resident_pickup = service.Client.request_resident_pickup.__get__(client)
+        client.request_resident_stock_outcome = service.Client.request_resident_stock_outcome.__get__(client)
         value = pickup.target(EPOCH, CASH_SOURCE, SMALL_STACK.class_path)
         await service.Client.finish_resident_placed_pickup(client, scope, SAVE, OPERATION, value)
         self.assertEqual(client.gameplay_action.await_args_list[0], client.gameplay_action.await_args_list[1])

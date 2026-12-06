@@ -2202,24 +2202,24 @@ async def prove_guest_power(shared, fixture, client, identity, *, label="power")
     attempts = []
     recovered = asyncio.Event()
 
-    async def discard_first_report(body, **options):
+    async def discard_two_report_replies(body, **options):
         matches = (body.get("action"), body.get("target")) == (
             native_stock_switch.REPORT, f"{identity['visit']}@{actor}@{int(updated)}")
         if matches:
             attempts.append(body["operation_id"])
         result = await request(body, **options)
         if matches and result.get("ok") is True:
-            if len(attempts) == 1:
+            if len(attempts) <= 2:
                 raise link.ActionTimeout("Private test lost the switch reply after host settlement")
             recovered.set()
         return result
 
-    with patch.object(client.transport, "request", discard_first_report) if label == "power" else nullcontext():
+    with patch.object(client.transport, "request", discard_two_report_replies) if label == "power" else nullcontext():
         press = await fixture.action(27, actor)
         assert press == b"stock_interact_pressed", press
         if label == "power":
             await asyncio.wait_for(recovered.wait(), timeout=10)
-            assert len(attempts) == 2 and len(set(attempts)) == 1, attempts
+            assert len(attempts) == 3 and len(set(attempts)) == 1, attempts
     await await_stock_power(fixture, actor, updated, client)
     published = client.last_game.get(native_stock_switch.KEY, {}).get(actor)
     host_state = client.gameplay.get(native_stock_switch.KEY, {}).get("switches", {}).get(actor)
@@ -2258,7 +2258,7 @@ async def prove_host_power(shared, fixture, engine, host, identity, checkpoint, 
     changed = await message(shared / f"a-stock-{label}-pressed.json", lambda row: quick_slot_match(identity, row), timeout=20)
     assert changed["actor"] == actor and changed["state"] is not state, changed
     if label == "power":
-        assert changed["reply_recovered"] and len(changed["report_attempts"]) == 2, changed
+        assert changed["reply_recovered"] and len(changed["report_attempts"]) == 3, changed
     await await_stock_power(fixture, actor, changed["state"])
     if verify_media and changed["state"]:
         selection = await await_stock_media(fixture, actor)

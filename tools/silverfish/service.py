@@ -136,11 +136,14 @@ _GUEST_SPRINT_REPORT_AGE = 1.5
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_PICKUP_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
-_STOCK_PICKUP_RETRY_REASONS = frozenset((
-    native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY, resident_drops.PENDING,
-    "guest_not_active", "native_actions_busy", "game_snapshot_unavailable", "native_loot_bridge_busy",
-    "native_placed_pickup_owner_unavailable",
+_STOCK_OUTCOME_RETRY_REASONS = frozenset((
+    "guest_not_active", "native_actions_busy", "game_snapshot_unavailable",
 ))
+_STOCK_PICKUP_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {
+    native_resident_placed_pickup.PENDING, native_resident_placed_pickup.BRIDGE_BUSY, resident_drops.PENDING,
+    "native_loot_bridge_busy", "native_placed_pickup_owner_unavailable",
+}
+_STOCK_POWER_RETRY_REASONS = _STOCK_OUTCOME_RETRY_REASONS | {native_stock_switch.REPORT_BUSY}
 # Cap early refreshes during bursts without changing the ordinary snapshot fallback.
 _GAMEPLAY_CHANGE_INTERVAL = link.STATE_INTERVAL
 GUEST_NATIVE_ACTIONS = ("native-pickup", "native-shop-buy", "native-quest-start", "native-quest-turnin", "native-quest-list",
@@ -9676,6 +9679,8 @@ class Client:
                 yield operation, target, sequence
 
     def resident_power_inputs(self, visit):
+        if visit is None:
+            return
         save_scope = self.last_game.get("save_scope")
         for scoped, sequence, target in self.bridge.resident_power_presses():
             session, epoch, save, area, pawn = scoped
@@ -9733,13 +9738,14 @@ class Client:
                 and (self.host_session, self.zone_epoch, game.get("map"), pawn, game.get("save_scope"))
                 == (*scope, save_scope) and game.get("state") in ("connected", "disconnected"))
 
-    async def request_resident_pickup(self, scope, save_scope, action, operation, target, **options):
+    async def request_resident_stock_outcome(self, scope, save_scope, action, operation, target, *,
+                                             slots, retryable, **options):
         delay = .12
         while self._same_stock_input_visit(scope, save_scope):
             # Keep the consumed stock press and its operation ID through link
             # loss so the host can return the original result on reattach.
             if not self.suspended and self.stock_interaction_scope() == scope:
-                async with self.stock_pickup_slots:
+                async with slots:
                     if (self._same_stock_input_visit(scope, save_scope) and not self.suspended
                             and self.stock_interaction_scope() == scope):
                         try:
@@ -9750,18 +9756,19 @@ class Client:
                             if str(error) != "game_connection_unavailable":
                                 raise
                         except ValueError as error:
-                            if str(error) not in _STOCK_PICKUP_RETRY_REASONS:
+                            if str(error) not in retryable:
                                 raise
             await asyncio.sleep(delay)
             delay = min(.65, delay * 2)
-        raise ValueError("The stock pickup visit changed")
+        raise ValueError("The stock interaction visit changed")
 
     async def finish_resident_placed_pickup(self, scope, save_scope, operation, target):
         _, source, class_path = native_resident_placed_pickup.parse_target(target)
         view = self.resident_placed_pickup_view
         try:
-            reply = await self.request_resident_pickup(
-                scope, save_scope, native_resident_placed_pickup.ACTION, operation, target)
+            reply = await self.request_resident_stock_outcome(
+                scope, save_scope, native_resident_placed_pickup.ACTION, operation, target,
+                slots=self.stock_pickup_slots, retryable=_STOCK_PICKUP_RETRY_REASONS)
         except (OSError, RuntimeError, ValueError) as error:
             if not self._same_stock_input_visit(scope, save_scope) or self.stock_interaction_scope() != scope:
                 return
@@ -9886,11 +9893,14 @@ class Client:
         latest_drop_source = {}
         latest_power_request = {}
 
-        async def report_power(scope, operation, target, previous):
+        async def report_power(scope, operation, target, previous, binding):
             if previous is not None:
                 await asyncio.shield(previous)
-            async with power_slots:
-                await self.finish_stock_interaction(scope, operation, target)
+            if binding is not None:
+                await self.finish_stock_interaction(scope, operation, target, power_report=binding)
+            else:
+                async with power_slots:
+                    await self.finish_stock_interaction(scope, operation, target)
 
         async def report_drop(scope, save_scope, operation, target, source, previous):
             try:
@@ -9991,7 +10001,10 @@ class Client:
                                 self.control.event("interaction_rejected", operation_id=operation, reason="stock_input_queue_full")
                             else:
                                 key = scope, actor
-                                request = asyncio.create_task(report_power(scope, operation, target, latest_power_request.get(key)))
+                                outcome = native_stock_switch.local_outcome(target) if resident else None
+                                binding = (self.last_game.get("save_scope"), outcome, power_slots) if outcome else None
+                                request = asyncio.create_task(report_power(scope, operation, target,
+                                                                           latest_power_request.get(key), binding))
                                 latest_power_request[key] = request
                                 power_requests[request] = key
                             continue
@@ -10236,15 +10249,18 @@ class Client:
             return
         await self.finish_stock_interaction(scope, operation, target)
 
-    async def finish_stock_interaction(self, scope, operation, target, door_sequence=None) -> None:
-        if self.stock_interaction_scope() != scope:
+    async def finish_stock_interaction(self, scope, operation, target, door_sequence=None, *, power_report=None) -> None:
+        if power_report is None and self.stock_interaction_scope() != scope:
             return
         started = time.monotonic()
         loot = native_world_loot.target_parts(target)
         resident_loot = loot and self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
         pickup_metadata = self.resident_world_loot_metadata(scope) if resident_loot else None
         try:
-            result = await self.apply_stock_interaction(scope, operation, target)
+            if power_report is not None:
+                result = await self.apply_stock_power_report(scope, operation, *power_report, resident=True)
+            else:
+                result = await self.apply_stock_interaction(scope, operation, target)
         except (ValueError, OSError, RuntimeError) as error:
             self.control.event("interaction_rejected", operation_id=operation, reason=str(error))
             if (door_sequence and (actor := native_stock_door.target_actor(target))
@@ -10308,8 +10324,9 @@ class Client:
         while True:
             try:
                 if recoverable:
-                    return await self.request_resident_pickup(
-                        scope, save_scope, action, operation, target, defer_pickup_cue=True)
+                    return await self.request_resident_stock_outcome(
+                        scope, save_scope, action, operation, target, slots=self.stock_pickup_slots,
+                        retryable=_STOCK_PICKUP_RETRY_REASONS, defer_pickup_cue=True)
                 async with self.stock_pickup_slots:
                     if self.stock_interaction_scope() != scope:
                         raise ValueError("The stock pickup visit changed")
@@ -10385,6 +10402,31 @@ class Client:
             raise RuntimeError("The confirmed pickup did not match the requested stock crate item")
         await self.present_confirmed_resident_pickup(scope, operation, loot, source, metadata, claimed, inventory)
         return result
+
+    async def apply_stock_power_report(self, scope, operation, save, outcome, slots, *, resident):
+        actor, power, sequence = outcome
+        target = f"{actor}@{power}"
+
+        def current_visit():
+            return self.stock_interaction_scope() == scope and self.last_game.get("save_scope") == save
+
+        try:
+            if resident:
+                result = await self.request_resident_stock_outcome(
+                    scope, save, native_stock_switch.REPORT, operation, target, slots=slots,
+                    retryable=_STOCK_POWER_RETRY_REASONS)
+            else:
+                result = await self.gameplay_action(native_stock_switch.REPORT, operation, target)
+            if current_visit():
+                await native_stock_switch.apply_interaction(
+                    self, result.get(native_stock_switch.KEY), actor, sequence=sequence)
+            return result
+        except (ValueError, OSError, RuntimeError):
+            if current_visit():
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    await self.bridge.command(native_stock_switch.RELEASE_LOCAL, actor, scope[2], sequence,
+                                              timeout=.8, update_status=False)
+            raise
 
     async def apply_stock_interaction(self, scope, operation, target):
         if isinstance(target, str) and any(target.startswith(f"{scope[1]}|{speaker}|")
@@ -10479,31 +10521,9 @@ class Client:
                 self.guest_ui.queue_stock_inventory(self)
             return result
         if outcome := native_stock_switch.local_outcome(target):
-            actor, power, sequence = outcome
-            resident = self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
-            save = self.last_game.get("save_scope")
-
-            def current_visit():
-                return self.stock_interaction_scope() == scope and self.last_game.get("save_scope") == save
-
-            try:
-                try:
-                    result = await self.gameplay_action(native_stock_switch.REPORT, operation, f"{actor}@{power}")
-                except link.LinkError:
-                    if not resident or not current_visit():
-                        raise
-                    # The host may already have committed this absolute state. Reuse its receipt.
-                    result = await self.gameplay_action(native_stock_switch.REPORT, operation, f"{actor}@{power}")
-                if current_visit():
-                    await native_stock_switch.apply_interaction(
-                        self, result.get(native_stock_switch.KEY), actor, sequence=sequence)
-                return result
-            except (ValueError, OSError, RuntimeError):
-                if current_visit():
-                    with contextlib.suppress(OSError, RuntimeError, TimeoutError):
-                        await self.bridge.command(native_stock_switch.RELEASE_LOCAL, actor, scope[2], sequence,
-                                                  timeout=.8, update_status=False)
-                raise
+            return await self.apply_stock_power_report(
+                scope, operation, self.last_game.get("save_scope"), outcome, contextlib.nullcontext(),
+                resident=self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True)
         if switch := native_stock_switch.input_target(target):
             action, actor = switch
             return await self.gameplay_action(action, operation, actor)

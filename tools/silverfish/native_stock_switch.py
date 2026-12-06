@@ -5,6 +5,7 @@ import time
 
 from . import native_inventory_layout, native_stock_door, party
 from .content_paths import named_actor
+from .local_bridge import LocalCommandNotSubmitted
 from .native_map_preflight import valid_campaign_package
 from .resident_projection_retry import ProjectionRetry
 
@@ -24,6 +25,7 @@ UNAVAILABLE_TAG = "native-stock-switch-unavailable"
 ACTION = TAG + "-interact"
 IGNITE = TAG + "-ignite"
 REPORT = TAG + "-report"
+REPORT_BUSY = "stock_switch_report_bridge_busy"
 PROJECT = TAG + "-project"
 RELEASE_LOCAL = TAG + "-release-local"
 RESIDENT_REPORT = "native-resident-stock-switch-report"
@@ -460,13 +462,18 @@ async def interact(host, bridge, character, requested, operation, action=ACTION)
             if receipt["request"] != fingerprint:
                 raise party.RuleError("operation_id_conflict")
             return receipt["result"]
+    resident_report = action == REPORT and getattr(host, "resident_native_host", False)
     try:
-        if action == REPORT and getattr(host, "resident_native_host", False):
+        if resident_report:
             snapshot = await bridge.command(RESIDENT_REPORT, member["pawn"], character, actor, power,
                                             timeout=3, update_status=False)
         else:
             arguments = (actor, member["pawn"]) if power is None else (actor, member["pawn"], power)
             snapshot = await bridge.command(action, *arguments, timeout=3)
+    except LocalCommandNotSubmitted as error:
+        if resident_report:
+            raise party.RuleError(REPORT_BUSY) from error
+        raise
     except RuntimeError as error:
         if str(error).startswith("stock_switch_"):
             raise party.RuleError(str(error)) from error
