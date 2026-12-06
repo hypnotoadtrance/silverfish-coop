@@ -99,7 +99,7 @@ namespace
     bool stock_drop_seed(U::UObject* save, U::AActor* pawn, const MerchantItems& items,
         const StockDropKind& kind, const MerchantGuid& guid)
     {
-        if (!kind.stack && kind.slot < 0)
+        if (std::wstring_view{kind.klass} == stock_merchant_obrez && kind.slot < 0)
             return stock_merchant_seed_rifle(save, pawn, items, guid) == guid;
         auto* backpack = items.array(save, STR("PlayerBackpack"));
         auto* row = backpack ? U::CastField<U::FStructProperty>(backpack->GetInner()) : nullptr;

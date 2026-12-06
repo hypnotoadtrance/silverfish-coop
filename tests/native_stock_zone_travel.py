@@ -7747,6 +7747,7 @@ async def prove_stock_observer_offering(fixture, identity, *, engine, wait_phase
             case = DropCase("observer-bolt", "b", "/Game/Classes/Equipment/Eqp_Bolt.Eqp_Bolt_C", 1, 0)
             seed = uuid.uuid4().hex.upper()
             backpack = await _inventory(fixture, case, seed=seed)
+            assert backpack.get(seed) == case.seed_quantity, backpack
             await _menu(fixture, "open")
             try:
                 guid, actor, *pose = await _action(fixture, 117, f"{case.kind}|{seed}", "stock-drop-pressed")
