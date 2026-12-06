@@ -18,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1070,12 +1071,23 @@ namespace
             classes.push_back(item.type);
         }
         std::vector<U::UClass*> inventory_rewards;
-        for (std::size_t index = 0; index < item_rewards.size(); ++index)
+        for (auto* item : item_rewards)
         {
-            const auto prior = item_rewards.first(index);
-            if (!board_item(item_rewards[index], inventory) || std::ranges::find(prior, item_rewards[index]) != prior.end())
-                return fail("board_objective_arguments_unqualified");
-            if (!rewards::stock_debt_voucher_value(item_rewards[index])) inventory_rewards.push_back(item_rewards[index]);
+            if (!board_item(item, inventory)) return fail("board_objective_arguments_unqualified");
+            if (!rewards::stock_debt_voucher_value(item)) inventory_rewards.push_back(item);
+        }
+        std::unordered_map<U::UObject*, int> repeated_stack_units;
+        for (auto* item : inventory_rewards)
+        {
+            if (repeated_stack_units.contains(item) || std::ranges::count(inventory_rewards, item) < 2) continue;
+            auto* defaults = item->GetClassDefaultObject().Get();
+            auto* stacks = field<U::FBoolProperty>(defaults, STR("Stacks"));
+            if (!stacks) return fail("board_reward_stack_layout_unqualified");
+            if (!stacks->GetPropertyValueInContainer(defaults)) continue;
+            auto* units = field<U::FIntProperty>(defaults, STR("Ammo"));
+            const auto amount = units ? units->GetPropertyValueInContainer(defaults) : 0;
+            if (amount <= 0) return fail("board_reward_stack_quantity_unqualified");
+            repeated_stack_units.emplace(item, amount);
         }
         const std::wstring quest_name(request.quest);
         const auto matches_recipe = [&] {
@@ -1228,7 +1240,7 @@ namespace
             inventory.backpack->CopyCompleteValue(data, inventories[index].before[0].get());
         };
         bool redeemed = false;
-        std::vector<silverfish::loot_escrow::StockRow> exported_awards;
+        std::vector<rewards::BoardAward> exported_awards;
         {
             // Only the staged guest items are visible to the synchronous stock callback.
             const auto restore_host = [&](void* data) { restore(1, data); };
@@ -1251,7 +1263,8 @@ namespace
                         original_ids.push_back(inventory.identity(prior_host.GetRawPtr(index)));
                     std::ranges::sort(original_ids);
                     const int preserved_rows = host_rows + static_cast<int>(retained_objectives);
-                    const bool expected_size = awarded.Num() == preserved_rows + static_cast<int>(inventory_rewards.size());
+                    const bool expected_size = awarded.Num() >= preserved_rows &&
+                        awarded.Num() <= preserved_rows + static_cast<int>(inventory_rewards.size());
                     auto outstanding = inventory_rewards;
                     std::vector<Guid> granted;
                     redeemed = expected_size && inventories[1].unchanged(1);
@@ -1263,7 +1276,8 @@ namespace
                             redeemed = inventory.identical(planned_to.GetRawPtr(index), row);
                             continue;
                         }
-                        const auto found = std::ranges::find(outstanding, inventory.klass(row));
+                        auto* type = inventory.klass(row);
+                        const auto found = std::ranges::find(outstanding, type);
                         const auto id = inventory.identity(row);
                         if (found == outstanding.end() || id == Guid{} || guid_count(id, 0) != 1 ||
                             std::ranges::binary_search(original_ids, id) ||
@@ -1273,7 +1287,21 @@ namespace
                             redeemed = false;
                             break;
                         }
+                        int copies = 1;
+                        if (const auto stack = repeated_stack_units.find(type); stack != repeated_stack_units.end())
+                        {
+                            // The stock payout can combine repeated rewards into one item stack.
+                            const int units = inventory.ammo->GetPropertyValueInContainer(row);
+                            copies = units / stack->second;
+                            if (copies < 1 || units % stack->second || copies > std::ranges::count(outstanding, type))
+                            {
+                                redeemed = false;
+                                break;
+                            }
+                        }
                         outstanding.erase(found);
+                        for (int copy = 1; copy < copies; ++copy)
+                            outstanding.erase(std::ranges::find(outstanding, type));
                         granted.push_back(id);
                         if (request.report_inventory)
                         {
@@ -1283,7 +1311,7 @@ namespace
                                 redeemed = false;
                                 break;
                             }
-                            exported_awards.push_back(std::move(*exported));
+                            exported_awards.push_back({std::move(*exported), copies});
                         }
                         auto* target = planned_from.GetRawPtr(planned_from.AddValue());
                         inventory.row->CopyCompleteValue(target, row);

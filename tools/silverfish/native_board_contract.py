@@ -1,5 +1,6 @@
 """Apply ordinary contract actions on the host board identified by the player."""
 
+from collections import Counter
 import re
 import time
 import uuid
@@ -130,7 +131,7 @@ def parse(fields):
             proof["additional_deposits"].append(part)
     raw_rewards = fields[22] if len(fields) >= 23 else "-"
     rewards = [] if raw_rewards == "-" else raw_rewards.split(",")
-    if (len(rewards) > 8 or len(set(rewards)) != len(rewards) or not all(map(item_class_name, rewards))
+    if (len(rewards) > 8 or not all(map(item_class_name, rewards))
             or rewards and (proof["verb"] != "turnin" or proof["state"] == "already")):
         raise ValueError("Invalid stock board reward classes")
     proof["item_rewards"] = rewards
@@ -165,15 +166,19 @@ def parse_inventory(rows, proof):
         raise ValueError("Unexpected stock board inventory operations")
     deposits = {part["guid"]: part for part in (proof, *proof["additional_deposits"]) if part["guid"] != "-"}
     spent = {part["consumed"] for part in deposits.values()}
-    rewarded, seen, operations = set(), set(), []
+    remaining_rewards = Counter(proof["item_rewards"])
+    seen, operations = set(), []
     for tag, kind, guid, class_path, ammo, text in rows:
         if tag != INVENTORY_TAG or not re.fullmatch(r"-1|0|[1-9][0-9]{0,9}", ammo) or guid in seen:
             raise ValueError("Invalid stock board inventory receipt")
-        operation = _inventory_row(kind, guid, class_path, int(ammo), text)
+        amount = int(ammo)
+        operation = _inventory_row(kind, guid, class_path, 0 if kind == "receive" else amount, text)
         if kind == "receive":
-            if guid in deposits or guid in spent or class_path not in proof["item_rewards"] or class_path in rewarded:
+            # Stock can combine multiple authored rewards into one serialized stack.
+            copies = 1 if amount == 0 else amount
+            if guid in deposits or guid in spent or not 1 <= copies <= remaining_rewards[class_path]:
                 raise ValueError("Unexpected stock board item reward")
-            rewarded.add(class_path)
+            remaining_rewards[class_path] -= copies
         else:
             part = deposits.get(guid)
             if not part or operation[3] != part["units"] or (kind == "remove") != (part["remaining"] == 0):
@@ -182,6 +187,8 @@ def parse_inventory(rows, proof):
         operations.append(operation)
     if not deposits.keys() <= seen:
         raise ValueError("Missing stock board objective inventory receipt")
+    if any(remaining_rewards.values()):
+        raise ValueError("Missing stock board item rewards")
     return operations
 
 

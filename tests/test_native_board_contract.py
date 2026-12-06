@@ -434,6 +434,19 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["players"]["host"]["quest_xp"], 1)
         host.checkpoint_native.assert_not_awaited()
 
+    def test_board_receipt_counts_repeated_reward_classes_by_distinct_item(self):
+        reward = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
+        proof = result("RepeatedReward", "turnin", "apply", 2, board.COMPLETE,
+                       rewards=f"{reward},{reward}")[board.KEY]
+        self.assertEqual(proof["item_rewards"], [reward, reward])
+        rows = [(board.INVENTORY_TAG, "receive", guid * 32, reward, "0", "(Reward=1)") for guid in ("A", "B", "C")]
+        self.assertEqual([item[1] for item in board.parse_inventory(rows[:2], proof)], ["A" * 32, "B" * 32])
+        merged = (board.INVENTORY_TAG, "receive", "D" * 32, reward, "2", "(Reward=2)")
+        self.assertEqual(board.parse_inventory([merged], proof), [("receive", "D" * 32, reward, 0, "(Reward=2)")])
+        for wrong in (rows[:1], rows, [rows[0], rows[0]], [*rows[:1], merged]):
+            with self.assertRaises(ValueError):
+                board.parse_inventory(wrong, proof)
+
     async def test_reward_only_contract_retains_the_guest_and_checks_live_receipt(self):
         quest = "WorkshopReward"
         reward = "/FrontierPack/Items/Waterskin.Waterskin_C"

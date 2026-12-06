@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -507,7 +508,7 @@ namespace
         bool stacks{};
     };
 
-    std::optional<std::vector<Item>> item_classes(U::FArrayProperty* items, const void* row, int limit, bool distinct)
+    std::optional<std::vector<Item>> item_classes(U::FArrayProperty* items, const void* row, int limit, bool keep_repeats)
     {
         auto* inner = U::CastField<U::FClassProperty>(items->GetInner());
         auto* base = find<U::UClass>(base_item_path);
@@ -520,11 +521,7 @@ namespace
         {
             auto* type = static_cast<U::UClass*>(object_value(inner, array.GetRawPtr(index)));
             if (!live(type) || !type->IsChildOf(base)) return {};
-            if (std::ranges::find(result, type, &Item::type) != result.end())
-            {
-                if (distinct) return {};
-                continue;
-            }
+            if (!keep_repeats && std::ranges::find(result, type, &Item::type) != result.end()) continue;
             const auto path = type->GetPathName();
             auto* defaults = type->GetClassDefaultObject().Get();
             if (!silverfish::content_paths::item_class(std::wstring_view{path}) || find<U::UClass>(path.c_str()) != type ||
@@ -728,9 +725,12 @@ namespace
             return result;
         }
 
-        std::optional<std::vector<int>> totals(U::UObject* save, const std::vector<Item>& awarded) const
+        using Totals = std::unordered_map<U::UClass*, int>;
+
+        std::optional<Totals> totals(U::UObject* save, const std::vector<Item>& awarded) const
         {
-            std::vector<int> result(awarded.size());
+            Totals result;
+            for (const auto& item : awarded) result.try_emplace(item.type, 0);
             U::FScriptArrayHelper rows(backpack, backpack->ContainerPtrToValuePtr<void>(save));
             if (rows.Num() < 0 || rows.Num() > max_inventory) return {};
             for (int index = 0; index < rows.Num(); ++index)
@@ -739,7 +739,7 @@ namespace
                 const auto item = std::ranges::find(awarded, object_value(type, row), &Item::type);
                 if (item == awarded.end()) continue;
                 const int count = item->stacks ? units->GetPropertyValueInContainer(row) : 1;
-                auto& total = result[static_cast<std::size_t>(item - awarded.begin())];
+                auto& total = result.at(item->type);
                 if (count < 1 || count > std::numeric_limits<int>::max() - total) return {};
                 total += count;
             }
@@ -1086,7 +1086,8 @@ namespace
         int callback_cash{}, callback_xp{};
         std::vector<Deposit> deposits;
         std::string rewards = "-", followups = "-";
-        std::vector<silverfish::loot_escrow::StockRow> guest_awards, guest_remainders;
+        std::vector<rewards::BoardAward> guest_awards;
+        std::vector<silverfish::loot_escrow::StockRow> guest_remainders;
         bool guest_inventory{};
 
         std::string additional(bool include_consumed) const
@@ -1518,8 +1519,8 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
                 }
             }
             for (const auto& award : proof.guest_awards)
-                rows.append(std::format("native-board-inventory\treceive\t{}\t{}\t0\t{}\n",
-                    award.guid, award.class_path, award.text));
+                rows.append(std::format("native-board-inventory\treceive\t{}\t{}\t{}\t{}\n",
+                    award.row.guid, award.row.class_path, award.copies == 1 ? 0 : award.copies, award.row.text));
         }
         return Result{true, std::move(message), std::move(rows)};
     };
@@ -1536,7 +1537,7 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
     std::optional<Recipe> qualifying;
     std::vector<Owned> owned;
     std::vector<Deposit> presence;
-    std::vector<int> previous_rewards;
+    Inventory::Totals previous_rewards;
     std::vector<Effect> expected_effects;
     Inventory inventory;
     if (start)
@@ -1687,11 +1688,12 @@ board_contract::Result board_contract::action(const Snapshot& host, std::string_
             {
                 const auto after = inventory.totals(room->receiving, qualifying->rewards);
                 if (!after || after->size() != previous_rewards.size()) return unverified();
-                for (std::size_t index = 0; index < after->size(); ++index)
+                for (const auto& [type, prior] : previous_rewards)
                 {
-                    const bool voucher = rewards::stock_debt_voucher_value(qualifying->rewards[index].type).has_value();
-                    if (voucher ? (*after)[index] != previous_rewards[index] : (*after)[index] <= previous_rewards[index])
-                        return unverified();
+                    const bool voucher = rewards::stock_debt_voucher_value(type).has_value();
+                    const auto copies = std::ranges::count(qualifying->rewards, type, &Item::type);
+                    const auto added = after->at(type) - prior;
+                    if (voucher ? added != 0 : added < copies) return unverified();
                 }
             }
             if (!owned.empty())

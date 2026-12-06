@@ -43,12 +43,18 @@ namespace silverfish::native_quest_rewards
         bool consume_objectives{true};
     };
 
+    struct BoardAward
+    {
+        loot_escrow::StockRow row;
+        int copies{};
+    };
+
     struct BoardRedemptionResult
     {
         bool redeemed{};
         std::string_view message;
         std::vector<BoardObjectiveGuid> consumed;
-        std::vector<loot_escrow::StockRow> awards;
+        std::vector<BoardAward> awards;
         std::vector<loot_escrow::StockRow> remainders;
     };
 
