@@ -14,6 +14,12 @@ from .gameplay_snapshot import _copy_frame, _same_value
 from .native_roster import Assignment, EnrollmentResult, RosterEnrollment, _census
 
 
+try:
+    from _silverfish_snapshot_compare_v1 import valid_pawn_telemetry as _native_valid_pawn_telemetry
+except ImportError:
+    _native_valid_pawn_telemetry = None
+
+
 _GUEST_ALIAS = re.compile(r"guest(?:[2-9]|[1-9][0-9]+)?\Z")
 
 
@@ -74,6 +80,17 @@ def _finite(value: object) -> bool:
         return math.isfinite(value)
     except OverflowError:
         return False
+
+
+def _valid_pawn_telemetry(location, health, max_health) -> bool:
+    if _native_valid_pawn_telemetry is not None:
+        result = _native_valid_pawn_telemetry(location, health, max_health)
+        if result is not None:
+            return result
+    return (isinstance(location, (list, tuple)) and len(location) == 3
+            and all(_finite(axis) for axis in location)
+            and (health is None or _finite(health))
+            and (max_health is None or _finite(max_health)))
 
 
 class PartyMembers:
@@ -305,10 +322,7 @@ class PartyMembers:
             alias, raw = match
             location = raw.get("location")
             health, max_health = raw.get("health"), raw.get("max_health")
-            if (not isinstance(location, (list, tuple)) or len(location) != 3
-                    or not all(_finite(axis) for axis in location)
-                    or (health is not None and not _finite(health))
-                    or (max_health is not None and not _finite(max_health))):
+            if not _valid_pawn_telemetry(location, health, max_health):
                 continue
             pawn = PawnTelemetry(name=binding.pawn, controller=binding.controller, location=list(location),
                                  health=health, max_health=max_health)

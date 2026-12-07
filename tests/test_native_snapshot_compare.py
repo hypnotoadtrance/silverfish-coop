@@ -3,10 +3,36 @@ import unittest
 from unittest.mock import patch
 
 from tools.silverfish import gameplay_snapshot as snapshot
+from tools.silverfish import party_members
 
 
 @unittest.skipIf(snapshot._native_same_value is None, "requires the native snapshot comparison shim")
 class NativeSnapshotComparisonTests(unittest.TestCase):
+    @unittest.skipIf(party_members._native_valid_pawn_telemetry is None, "requires native pawn telemetry validation")
+    def test_pawn_telemetry_matches_python_for_finite_and_malformed_values(self):
+        class Coordinates(list):
+            pass
+
+        for row, expected in (
+            (([1., -0.0, 3], 0, None), True),
+            (((1, -1, 3), None, 100.), True),
+            ((Coordinates([1., 2., 3.]), None, None), True),
+            (([1, 2, -1], -(2**1024), None), False),
+            (([1, 2, float("inf")], None, None), False),
+            (([1, 2, float("nan")], None, None), False),
+            (([1, 2, True], None, None), False),
+            (([1, 2, 3], True, None), False),
+            (([1, 2, 3], None, float("inf")), False),
+            (([1, 2], None, None), False),
+            ((None, None, None), False),
+        ):
+            with self.subTest(row=row):
+                actual = party_members._valid_pawn_telemetry(*row)
+                with patch.object(party_members, "_native_valid_pawn_telemetry", None):
+                    fallback = party_members._valid_pawn_telemetry(*row)
+                self.assertIs(actual, expected)
+                self.assertIs(actual, fallback)
+
     @unittest.skipIf(snapshot._native_roster_delta is None, "requires the native roster delta")
     def test_native_roster_delta_preserves_wire_order(self):
         for section, previous, current, expected in (

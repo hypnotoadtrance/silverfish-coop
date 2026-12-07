@@ -143,10 +143,17 @@ class PartyMembersTests(unittest.TestCase):
         self.enroll_first()
         row = connection(1)
         game = snapshot(2, row)
-        self.assertEqual(self.party.match_pawns(game)["guest"].pawn["health"], 99.)
-        game["sequence"] = 3
+        first = self.party.match_pawns(game)["guest"].pawn
+        self.assertEqual(first["health"], 99.)
+        location = game["pawns"]["guest"]["location"]
+        first["location"][0] = 10_000.
+        self.assertEqual(self.party.match_pawns(game)["guest"].pawn["location"], location)
+        location[0] = float("nan")
+        self.assertEqual(self.party.match_pawns(game), {})
+        location[0] = 12.
         game["pawns"]["guest"]["health"] = 56.
-        self.assertEqual(self.party.match_pawns(game)["guest"].pawn["health"], 56.)
+        refreshed = self.party.match_pawns(game)["guest"].pawn
+        self.assertEqual((refreshed["location"], refreshed["health"]), (location, 56.))
 
         game["remote_clients"] = True
         self.assertEqual(self.party.match_pawns(game), {})

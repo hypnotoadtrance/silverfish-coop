@@ -133,8 +133,8 @@ class HostLooks:
         pawn = game.get("pawns", {}).get("local", {}).get("name")
         binding = game.get("save_scope"), pawn
         observed = players.get(pawn)
-        if (row := local_row(game)) is not None:
-            player, _ = decode_row(row)
+        if (row := local_row(game)) is not None and (identity := decode_row(row)) is not None:
+            player, _ = identity
             if type(observed) is not int or observed == player:
                 self.host_look = binding, player, row
                 return row
@@ -173,9 +173,10 @@ class HostLooks:
 
     def rows(self, host, *, host_look, exclude=None, recipients=None):
         sources = self.source_rows(host, recipients=recipients)
-        rows = [row for seat, row in sources.items() if (host_look if seat is None else seat != exclude)]
-        ids = Counter(decode_row(row)[0] for row in rows)
-        return tuple(sorted(row for row in rows if ids[decode_row(row)[0]] == 1))[:LIMIT]
+        rows = [(decode_row(row)[0], row) for seat, row in sources.items()
+                if (host_look if seat is None else seat != exclude)]
+        ids = Counter(player for player, _ in rows)
+        return tuple(sorted(row for player, row in rows if ids[player] == 1))[:LIMIT]
 
     def frame(self, host, exclude, *, recipients=None):
         rows = self.rows(host, host_look=True, exclude=exclude, recipients=recipients)

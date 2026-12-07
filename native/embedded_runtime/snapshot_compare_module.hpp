@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <memory>
 #include <string_view>
 #include <type_traits>
@@ -36,7 +37,9 @@ namespace silverfish::snapshot_compare
         decltype(&Py_GetConstant) constant{};
         decltype(&Py_GetConstantBorrowed) borrowed_constant{};
         decltype(&PyErr_Occurred) error{};
+        decltype(&PyErr_Clear) clear_error{};
         decltype(&PyErr_BadArgument) bad_argument{};
+        decltype(&PyLong_AsDouble) integer_as_double{};
         decltype(&PyModule_Create2) module_create{};
         decltype(&Py_IncRef) retain{};
         decltype(&Py_DecRef) release{};
@@ -65,6 +68,7 @@ namespace silverfish::snapshot_compare
             load(api.list_sort, "PyList_Sort") &&
             load(api.set_new, "PySet_New") && load(api.set_size, "PySet_Size") &&
             load(api.tuple_new, "PyTuple_New") && load(api.error, "PyErr_Occurred") &&
+            load(api.clear_error, "PyErr_Clear") && load(api.integer_as_double, "PyLong_AsDouble") &&
             load(api.text_length, "PyUnicode_GetLength") &&
             load(api.text_find, "PyUnicode_FindChar") &&
             load(api.text_substring, "PyUnicode_Substring") &&
@@ -541,6 +545,40 @@ namespace silverfish::snapshot_compare
         return result;
     }
 
+    inline bool finite_pawn_value(PyObject* value) noexcept
+    {
+        if (Py_TYPE(value) == api.floating) return std::isfinite(PyFloat_AS_DOUBLE(value));
+        if (Py_TYPE(value) != api.integer) return false;
+        const auto number = api.integer_as_double(value);
+        if (number == -1. && api.error())
+        {
+            api.clear_error();
+            return false;
+        }
+        return std::isfinite(number);
+    }
+
+    inline PyObject* valid_pawn_telemetry(PyObject*, PyObject* const* args, Py_ssize_t count) noexcept
+    {
+        if (count != 3)
+        {
+            api.bad_argument();
+            return nullptr;
+        }
+        const bool list = Py_TYPE(args[0]) == api.list;
+        if (!list && Py_TYPE(args[0]) != api.tuple) return api.constant(Py_CONSTANT_NONE);
+        const auto size = list ? PyList_GET_SIZE(args[0]) : PyTuple_GET_SIZE(args[0]);
+        if (size != 3) return api.constant(Py_CONSTANT_FALSE);
+        for (Py_ssize_t axis = 0; axis < 3; ++axis)
+            if (!finite_pawn_value(list ? PyList_GET_ITEM(args[0], axis) : PyTuple_GET_ITEM(args[0], axis)))
+                return api.constant(Py_CONSTANT_FALSE);
+        const auto* none = api.borrowed_constant(Py_CONSTANT_NONE);
+        for (Py_ssize_t index = 1; index < 3; ++index)
+            if (args[index] != none && !finite_pawn_value(args[index]))
+                return api.constant(Py_CONSTANT_FALSE);
+        return api.constant(Py_CONSTANT_TRUE);
+    }
+
     inline PyObject* initialize() noexcept
     {
         static PyMethodDef methods[] = {
@@ -551,6 +589,7 @@ namespace silverfish::snapshot_compare
             {"roster_members", std::bit_cast<PyCFunction>(&roster_members), METH_FASTCALL, nullptr},
             {"restore_roster", std::bit_cast<PyCFunction>(&restore_roster), METH_FASTCALL, nullptr},
             {"roster_delta", std::bit_cast<PyCFunction>(&roster_delta), METH_FASTCALL, nullptr},
+            {"valid_pawn_telemetry", std::bit_cast<PyCFunction>(&valid_pawn_telemetry), METH_FASTCALL, nullptr},
             {nullptr, nullptr, 0, nullptr},
         };
         static PyModuleDef module = {
