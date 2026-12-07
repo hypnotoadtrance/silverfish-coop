@@ -100,16 +100,19 @@ class InitialEntryRetry:
                 and snapshot.get("state") in {"joining", "connected"} and self._matches(client, visit, snapshot)):
             self._arrival_sequence = max(self._arrival_sequence or 0, snapshot["sequence"])
 
+    def _attempt_sequence(self, visit, pending_join) -> int:
+        attempt = self._arrival_sequence if self._arrival_sequence is not None else -1
+        # An accepted join command can precede a return without a destination frame.
+        if pending_join is not None and pending_join[0] == visit:
+            attempt = max(attempt, pending_join[1])
+        return attempt
+
     def observe_return(self, client: "Client", visit, snapshot: dict, *, pending_join=None) -> bool:
         if ((snapshot.get("mode"), snapshot.get("state"), snapshot.get("map")) != ("idle", "ready", MENU)
                 or snapshot.get("server_connection") is not False or snapshot.get("remote_clients") != 0
                 or not self._matches(client, visit, snapshot)):
             return False
-        attempt = self._arrival_sequence if self._arrival_sequence is not None else -1
-        # The role loop reaches recovery after the join wait ends. Its exact
-        # accepted command can precede a return without a destination frame.
-        if pending_join is not None and pending_join[0] == visit:
-            attempt = max(attempt, pending_join[1])
+        attempt = self._attempt_sequence(visit, pending_join)
         if not self._failed_attempt_sequence < attempt < snapshot["sequence"]:
             return False
         self._arrival_sequence = None
@@ -118,9 +121,11 @@ class InitialEntryRetry:
         self.failures += 1
         return self.failures >= self.limit
 
-    def observe_return_error(self, client: "Client", visit, snapshot: dict) -> bool:
-        if (not self._matches(client, visit, snapshot) or self._arrival_sequence is None
-                or snapshot["sequence"] < self._arrival_sequence):
+    def observe_return_error(self, client: "Client", visit, snapshot: dict, *, pending_join=None) -> bool:
+        if not self._matches(client, visit, snapshot):
+            return False
+        attempt = self._attempt_sequence(visit, pending_join)
+        if not self._failed_attempt_sequence < attempt <= snapshot["sequence"]:
             return False
         self.return_errors += 1
         return self.return_errors >= self.limit

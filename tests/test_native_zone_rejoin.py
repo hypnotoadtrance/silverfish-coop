@@ -110,6 +110,52 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
             reason="The native guest return was refused", attempts=3,
         )
 
+    def timed_out_before_destination(self):
+        client = self.client
+        client.pending_game_join = self.visit, 10
+        client.bridge.snapshot.return_value = dict(self.frame(11), map=MENU)
+        client.bridge.resident_guest_lifecycle = client.bridge.resident_guest_native_status = True
+        client.bridge.process = SimpleNamespace(poll=Mock(return_value=None))
+        client.bridge.command = AsyncMock(side_effect=RuntimeError("The native guest return was refused"))
+        client.leave_for_rejoin = Client.leave_for_rejoin.__get__(client)
+        client._matches_pending_game_join = Client._matches_pending_game_join.__get__(client)
+        client._pending_game_connection = Client._pending_game_connection.__get__(client)
+        client._finish_pending_game_join = Client._finish_pending_game_join.__get__(client)
+        return client
+
+    async def test_refused_return_keeps_the_accepted_join_for_a_late_arrival(self):
+        client = self.timed_out_before_destination()
+        with self.assertRaisesRegex(RuntimeError, "return was refused"):
+            await Client.reconcile_game(client)
+        self.assertEqual(client.pending_game_join, (self.visit, 10))
+        client.bridge.command.assert_awaited_once()
+
+        arrived = dict(self.frame(12), state="connected", server_connection=True)
+        client.bridge.snapshot.return_value = arrived
+        await Client.reconcile_game(client)
+        client._complete_game_link.assert_called_once_with(arrived)
+        client.bridge.command.assert_awaited_once()
+        client.open_game_link.assert_not_awaited()
+        self.assertFalse(client.stopping)
+
+    async def test_repeated_refused_returns_stop_a_proven_pre_destination_join(self):
+        client = self.timed_out_before_destination()
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "return was refused"):
+                await Client.reconcile_game(client)
+            self.assertFalse(client.stopping)
+        with self.assertRaises(InitialEntryFailed):
+            await Client.reconcile_game(client)
+
+        self.assertTrue(client.stopping)
+        self.assertEqual(client.session_stop_reason, native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED)
+        self.assertEqual(client.bridge.command.await_count, 3)
+        client.open_game_link.assert_not_awaited()
+        client.control.event.assert_called_once_with(
+            "native_guest_initial_return_failed", zone_epoch=self.visit[1], map=CITY,
+            reason="The native guest return was refused", attempts=3,
+        )
+
     def test_unscoped_return_errors_do_not_consume_initial_recovery(self):
         entry = self.frame(10)
         self.retry.observe_entry(self.client, self.visit, entry)

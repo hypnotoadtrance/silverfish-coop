@@ -7762,7 +7762,6 @@ class Client:
         self.empty_zone_retry.clear()
 
     async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> None:
-        self.pending_game_join = None
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
@@ -7786,10 +7785,11 @@ class Client:
             else:
                 self.last_game = await self.bridge.wait_for(lambda snapshot: snapshot["state"] == "ready"
                                                             and snapshot["sequence"] > left["sequence"], timeout=15)
-            if cover is not None:
-                self.control.event("native_zone_loading_transition", destination=cover,
-                                   cue=_zone_loading_cue(self.last_game, cover, "guest"),
-                                   covered=self.last_game.get("native_zone_loading_cover") == cover)
+        self.pending_game_join = None
+        if cover is not None:
+            self.control.event("native_zone_loading_transition", destination=cover,
+                               cue=_zone_loading_cue(self.last_game, cover, "guest"),
+                               covered=self.last_game.get("native_zone_loading_cover") == cover)
 
     async def reconcile_game(self) -> None:
         if self.stopping or self.check_host_end():
@@ -7836,11 +7836,12 @@ class Client:
                 await self.leave_for_rejoin(state)
             except (OSError, RuntimeError) as error:
                 if (previous is not None or not native_zone_rejoin.may_join(self, return_visit)
-                        or not self.initial_entry_retry.observe_return_error(self, return_visit, state)):
+                        or not self.initial_entry_retry.observe_return_error(self, return_visit, state,
+                                                                            pending_join=pending_join)):
                     raise
-                self.session_stop_reason = "native_guest_initial_return_failed"
+                self.session_stop_reason = native_session_exit.GUEST_INITIAL_ATTACHMENT_FAILED
                 self.stopping = True
-                self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2],
+                self.control.event("native_guest_initial_return_failed", zone_epoch=return_visit[1], map=return_visit[2],
                                    reason=str(error)[:200], attempts=self.initial_entry_retry.return_errors)
                 raise native_zone_rejoin.InitialEntryFailed("The game could not recover the initial multiplayer connection") from error
         if not native_zone_rejoin.may_join(self, return_visit):
