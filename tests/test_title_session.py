@@ -930,6 +930,54 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         await self._verify_guest_join_recovery("native_guest_initial_attachment_failed", "retry-initial-join",
                                                "Your game returned to the main menu before joining", before_ready=True)
 
+    async def test_late_stock_title_reopens_join_after_the_guest_worker_has_cleaned_up(self):
+        saved = self.directory.resolve() / "Saved"
+        saved.mkdir()
+        child = Child("join")
+        release_title = asyncio.Event()
+        title_snapshot = self.bridge.snapshot
+
+        def snapshot():
+            frame = title_snapshot()
+            frame["save_scope"] = None
+            frame[native_title_entry.STARTUP_KEY] = dict(
+                map=frame["map"], sequence=frame["sequence"], saved_directory=str(saved))
+            marker = (runtime.NATIVE_RESIDENT_TITLE_STATUS if release_title.is_set()
+                      else runtime.NATIVE_RESIDENT_GUEST_STATUS)
+            frame[marker] = True
+            return frame
+
+        async def start():
+            child.publish("starting")
+            child.started.set()
+            await child.finish.wait()
+            child.publish("failed", stop_reason="native_guest_initial_attachment_failed", cleanup_failed=False)
+            raise RuntimeError("The game could not recover the initial multiplayer connection")
+
+        self.bridge.status_source = "memory"
+        self.bridge.snapshot = snapshot
+        plan = SessionPlan(start, lambda: child.state, lambda _: True)
+        forms = NativeTitleForms(Mock(lease=4), Mock(), saved)
+        forms.snapshot = snapshot
+        session = TitleSession(self.bridge, {"join": plan}, resident=True, native_forms=forms,
+                               selectable_roles=True, title_saved_directory=saved, on_title_ready=Mock(),
+                               poll_interval=.005)
+        claim = Claim("join", "a" * 32, "b" * 32, plan)
+        with patch.object(title_session, "_TITLE_RETURN_WAIT", .03):
+            task = asyncio.create_task(session._launch(claim, (1, "title")))
+            self.addAsyncCleanup(self.stop, task)
+            await asyncio.wait_for(child.started.wait(), 1)
+            child.finish.set()
+            await self.wait(lambda: self.status().get("state") in {"waiting_title", "cleanup_unverified"})
+            self.assertFalse(task.done())
+            self.assertIsNone(session._notice)
+
+            # A visible stock menu with the previous role still attached cannot accept a new join.
+            release_title.set()
+            self.assertFalse(await asyncio.wait_for(task, 1))
+        self.assertEqual(session._notice, "retry-initial-join")
+        self.assertEqual(self.status()["state"], "failed")
+
     async def _verify_guest_join_recovery(self, reason, notice, message, *, before_ready=False):
         saved = self.directory / "Saved"
         saved.mkdir()

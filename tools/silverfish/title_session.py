@@ -293,7 +293,7 @@ class TitleSession:
                    if self._bridge.status_source == "memory" else None)
         return bool(neutral and neutral[1] == stock[1])
 
-    async def _wait_for_solo_return(self, previous_sequence: int) -> None:
+    async def _wait_for_solo_return(self, previous_sequence: int, *, wait_until_exit: bool = False) -> None:
         if self._native_forms is None:
             await self._bridge.wait_for(
                 lambda snapshot: self._solo_title(snapshot) and snapshot["sequence"] > previous_sequence,
@@ -302,7 +302,7 @@ class TitleSession:
             return
 
         first = None
-        async with asyncio.timeout(_TITLE_RETURN_WAIT):
+        async with asyncio.timeout(None if wait_until_exit else _TITLE_RETURN_WAIT):
             while self._bridge.process.poll() is None:
                 snapshot = self._native_forms.snapshot()
                 current = _stock_title(snapshot) if self._solo_title(snapshot) else None
@@ -608,12 +608,20 @@ class TitleSession:
         recovery_before_status = (claim.recover_host and not current and child_generation is None
                                   and error in {"launch_failed", "startup_stalled", "startup_timeout", "start_cancelled"})
         if self._resident and (cleanup_proven or recovery_before_status):
+            reason = status.get("stop_reason")
             try:
-                await self._wait_for_solo_return(original_title[0])
+                try:
+                    await self._wait_for_solo_return(original_title[0])
+                except TimeoutError:
+                    if not (cleanup_proven and self._native_forms is not None
+                            and reason in native_session_exit.RECOVERY_REASONS):
+                        raise
+                    # Cleanup has finished. Keep the offer closed while the stock title catches up.
+                    self._publish("waiting_title", attempt=attempt, progress="returning")
+                    await self._wait_for_solo_return(original_title[0], wait_until_exit=True)
             except (OSError, RuntimeError, ValueError):
                 unsafe = True
             if not unsafe:
-                reason = status.get("stop_reason")
                 if reason == "creator_cancelled" or (
                         retired and error is None and status["state"] == "stopped"
                         and reason not in native_session_exit.RECOVERY_REASONS):
