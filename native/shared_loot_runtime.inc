@@ -26,6 +26,7 @@
             Unreal::FWeakObjectPtr actor, level;
             bool streamed{};
             const authored_loot::Profile* vehicle{};
+            RuntimeClock::time_point retry_at{};
         };
 
         struct RuntimeCrates
@@ -430,14 +431,27 @@
             frame.append("native-loot-crate-state\t").append(entry.name)
                 .append(read_bool(crate, STR("Looted"), true) ? "\texhausted" : "\tready").append("\t0\t-\t-\n");
         }
-        for (const auto& [name, entry] : registry.placements)
+        std::size_t rebound{};
+        for (auto& [name, entry] : registry.placements)
         {
+            const auto visible = [&] {
+                auto* crate = Unreal::Cast<Unreal::AActor>(entry.actor.Get());
+                auto* level = entry.level.Get();
+                return live(crate) && live(level) && crate->GetLevel() == level &&
+                    read_bool(crate, STR("bActorIsBeingDestroyed"), false) &&
+                    (!entry.streamed || (object_field(level, STR("OwningWorld")) == world &&
+                        read_bool(level, STR("bIsVisible"), true)));
+            };
+            if (!visible())
+            {
+                // BeginPlay may run before the streamed level is visible. Retry only
+                // identities that this seat already observed in the current visit.
+                if (!entry.streamed || !sampling || rebound == 2 || now < entry.retry_at) continue;
+                ++rebound;
+                entry.retry_at = now + std::chrono::seconds(1);
+                if (!find_resident_crate(world, name, true) || !visible()) continue;
+            }
             auto* crate = Unreal::Cast<Unreal::AActor>(entry.actor.Get());
-            auto* level = entry.level.Get();
-            if (!live(crate) || !live(level) || crate->GetLevel() != level ||
-                !read_bool(crate, STR("bActorIsBeingDestroyed"), false) ||
-                (entry.streamed && (object_field(level, STR("OwningWorld")) != world ||
-                    !read_bool(level, STR("bIsVisible"), true)))) continue;
             const bool exhausted = read_bool(crate, STR("Looted"), true);
             frame.append("native-loot-crate-state\t").append(name)
                 .append(exhausted ? "\texhausted\t0\t" : "\tready\t0\t");

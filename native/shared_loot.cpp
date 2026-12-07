@@ -2243,7 +2243,7 @@ namespace silverfish::shared_loot
         auto* instance = object_field(world, STR("OwningGameInstance"));
         auto* crate = Unreal::Cast<Unreal::AActor>(find_resident_crate(world, name, true));
         if (!live(instance) || object_field(instance, STR("SaveSlot_Ref")) != save ||
-            !authority(crate, world) || !crate->HasAnyFlags(Unreal::RF_WasLoaded) ||
+            !crate_on_seat(crate, world, false, nullptr) || !crate->HasAnyFlags(Unreal::RF_WasLoaded) ||
             crate_level_world(crate) != world || object_field(crate, STR("As Game Instance FP")) != instance)
             return Result::unavailable;
         const auto mode = crate_replenish_mode(crate);

@@ -135,8 +135,19 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
             stock = await observe_timed_crate(fixture)
             assert stock["crate"] == crate and stock["recreated"] and not stock["exhausted"] and not stock["active"], stock
-            await wait_for(lambda: worker.party.get(native_loot.RETIRED, {}).get(original["id"]) == crate,
-                           "the old roll to retire in the same visit")
+            try:
+                await wait_for(lambda: worker.party.get(native_loot.RETIRED, {}).get(original["id"]) == crate,
+                               "the old roll to retire in the same visit")
+            except AssertionError:
+                scope = native_loot._replenishment_scope(worker)
+                before_probe = worker.last_game.get("native_loot_crates", {}).get(crate)
+                proof = await engine.bridge.command(native_loot.REPLENISHMENT_CHECK, *scope, crate, timeout=1,
+                                                    update_status=False)
+                runtime.write_json(shared / "b-timed-crate-replenished-diagnostic.json", {
+                    **identity, "days": days, "stock": stock, "worker_crate": before_probe,
+                    "native_probe": proof.get(native_loot.REPLENISHMENT_RESULTS),
+                })
+                raise
             runtime.write_json(shared / "b-timed-crate-replenished-ready.json", {**identity, "days": days, "stock": stock})
         await wait_message(shared, "a-timed-crate-finished.json", identity)
         assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
