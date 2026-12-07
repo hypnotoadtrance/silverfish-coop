@@ -6,6 +6,13 @@
     constexpr auto fixed_fire_type = STR("/Script/Niagara.NiagaraComponent");
     constexpr std::size_t fixed_roster_limit = 256, fixed_roster_bytes = 28 * 1024;
 
+    struct FixedState
+    {
+        bool destroyed{};
+        char fire{'-'};
+        bool operator==(const FixedState&) const = default;
+    };
+
     struct FixedEntry
     {
         U::FWeakObjectPtr actor, mesh, intact, wreck, hum, fire, fire_audio;
@@ -13,18 +20,29 @@
         U::FBoolProperty *destroyed{}, *burning{}, *destroying{};
         U::FNumericProperty* health{};
         bool standing{}, resume_hum{};
+        std::optional<FixedState> applied;
     };
 
     struct FixedView
     {
         U::FWeakObjectPtr world;
         std::vector<FixedEntry> actors;
+        std::vector<U::FWeakObjectPtr> levels;
+        std::unordered_map<std::string, FixedState> desired;
         std::string rows;
-        Clock::time_point next_sample{};
+        Clock::time_point next_sample{}, next_levels{};
         bool initialized{}, overflow{};
     };
 
     thread_local FixedView host_fixed, guest_fixed;
+
+    bool fixed_identity(std::string_view id)
+    {
+        if (id.size() <= 96 && breakable_token(id)) return true;
+        const auto dot = id.rfind('.');
+        return id.size() <= 384 && dot != id.npos && breakable_level_id(id.substr(0, dot)) &&
+            id.size() - dot - 1 <= 96 && breakable_token(id.substr(dot + 1), true);
+    }
 
     bool qualifying_fixed(U::UObject* object_actor, U::UWorld* world)
     {
@@ -33,7 +51,8 @@
         auto* type = object_actor->GetClassPrivate();
         if (!type || !fixed_prop_class(type)) return false;
         auto* actor = static_cast<U::AActor*>(object_actor);
-        return actor->GetWorld() == world && actor->GetOuterPrivate() == object(world, STR("PersistentLevel")) &&
+        auto* level = actor->GetLevel();
+        return actor->GetOuterPrivate() == level && breakable_level_visible(level, world) &&
             breakable_alive(actor, property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed")));
     }
 
@@ -56,7 +75,7 @@
             type->GetPathName() == standing_tank_class &&
             (binding == type || (name != receive_tick && binding->GetPathName() == physics_prop));
         if (!fixed_graph && !tank_graph) return false;
-        auto* world = static_cast<U::AActor*>(actor)->GetWorld();
+        auto* world = destructible_world(static_cast<U::AActor*>(actor));
         if (!guest_network_world(world) || !qualifying_fixed(actor, world)) return false;
         call.PreventOriginalFunctionCall();
         return true;
@@ -95,8 +114,9 @@
         if (view.overflow || std::ranges::any_of(view.actors, [actor](const auto& entry) {
             return entry.actor.Get() == actor;
         })) return;
-        auto id = RC::to_utf8_string(actor->GetName());
-        if (id.size() > 96 || !breakable_token(id)) return;
+        const bool streamed = actor->GetLevel() != object(world, STR("PersistentLevel"));
+        auto id = RC::to_utf8_string(streamed ? actor->GetPathName() : actor->GetName());
+        if (!fixed_identity(id) || streamed != id.starts_with('/')) return;
         const bool standing = actor->GetClassPrivate()->GetFName() == standing_tank_name;
         auto* mesh = owned_fixed_component(actor, standing ? STR("PropMesh") : STR("StaticMesh"), fixed_mesh_component);
         auto* destroyed = property<U::FBoolProperty>(actor, STR("Destroyed"));
@@ -112,6 +132,7 @@
         auto* fire = burning ? owned_fixed_component(actor, STR("NI_FireSmall"), fixed_fire_type) : nullptr;
         auto* fire_audio = burning ? owned_fixed_component(actor, STR("Fire01_Cue"), fixed_audio_type) : nullptr;
         auto* hum = guest && !standing ? owned_fixed_component(actor, STR("Audio"), fixed_audio_type) : nullptr;
+        std::erase_if(view.actors, [&](const auto& entry) { return entry.id == id; });
         if (view.actors.size() == fixed_roster_limit)
         {
             view.overflow = true;
@@ -119,14 +140,15 @@
         }
         view.actors.push_back({actor, mesh, intact, wreck, hum, fire, fire_audio, std::move(id), destroyed, burning,
             property<U::FBoolProperty>(actor, STR("bActorIsBeingDestroyed")), health, standing,
-            reflected::read_bool(hum, STR("/Script/Engine.AudioComponent:IsPlaying")) == true});
+            reflected::read_bool(hum, STR("/Script/Engine.AudioComponent:IsPlaying")) == true, {}});
     }
 
     void capture_resident_fixed(U::AActor* actor)
     {
         if (!U::IsInGameThreadRaw() || !breakable_object(actor) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
             (!host_fixed.initialized && !guest_fixed.initialized)) return;
-        auto* world = actor->GetWorld();
+        auto* world = destructible_world(actor);
+        if (!world) return;
         if (guest_fixed.world.Get() == world && silverfish::native_guest_join::ordinary_active() && guest_network_world(world) &&
             qualifying_fixed(actor, world))
             track_fixed(guest_fixed, actor, world, true);
@@ -141,8 +163,20 @@
             view = {};
             view.world = world;
         }
-        if (view.initialized) return;
+        const auto now = Clock::now();
+        if (now < view.next_levels) return;
+        view.next_levels = now + std::chrono::milliseconds(250);
+        auto levels = breakable_levels(world);
+        if (!levels) return;
+        if (view.initialized && std::ranges::equal(view.levels, *levels, [](const auto& before, const auto& after) {
+            return before.Get() == after.Get();
+        })) return;
+        view.levels = std::move(*levels);
         view.initialized = true;
+        view.overflow = false;
+        std::erase_if(view.actors, [&](const auto& entry) {
+            return !qualifying_fixed(entry.actor.Get(), world);
+        });
         for (const auto* path : {fixed_prop, standing_tank_class})
         {
             auto* type = reflected::find<U::UClass>(path);
@@ -217,4 +251,20 @@
             return fixed_active(entry.fire.Get(), lit, false) && fixed_active(entry.fire_audio.Get(), lit, true);
         }
         return true;
+    }
+
+    bool refresh_fixed_guest(FixedView& view, U::UWorld* world)
+    {
+        initialize_fixed(view, world, true);
+        if (view.overflow) return false;
+        bool accepted = true;
+        for (auto& entry : view.actors)
+        {
+            if (!qualifying_fixed(entry.actor.Get(), world)) continue;
+            const auto state = view.desired.find(entry.id);
+            if (state == view.desired.end() || entry.applied == state->second) continue;
+            if (update_fixed(entry, world, state->second.destroyed, state->second.fire)) entry.applied = state->second;
+            else accepted = false;
+        }
+        return accepted;
     }

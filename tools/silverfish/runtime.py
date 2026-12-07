@@ -4065,13 +4065,14 @@ class Bridge:
                     valid_map = valid_campaign_package(area) if resident_fixed else area.startswith("/Game/Classes/Maps/")
                     valid_mesh = (mesh == "-" or mesh.startswith("/Game/")
                                   or (resident_fixed and asset_name(mesh) is not None))
-                    if (valid_map and path.startswith(prefix) and len(path) <= 512
+                    valid_actor = (native_anomaly_effects.fixed_explosive_identity(area, path) if resident_fixed else
+                                   path.startswith(prefix) and re.fullmatch(
+                                       r"(Prop_Explosive_PowerBox|Explosive_Prop_Master_BP|Z_TestExplosiveObject|Prop_FuelTank|Prop_Standing_FuelTank)_C(?:_[0-9]+)?",
+                                       path[len(prefix):]))
+                    if (valid_map and valid_actor and len(path) <= 512
                             and len(props) < native_anomaly_effects.MAX_SENSORS
                             and all(bit in {"0", "1"} for bit in (destroyed, damaged))
                             and burning in {"-", "0", "1"} and (destroyed != "1" or burning != "1")
-                            and re.fullmatch(r"[A-Za-z0-9_]{1,96}" if resident_fixed else
-                                r"(Prop_Explosive_PowerBox|Explosive_Prop_Master_BP|Z_TestExplosiveObject|Prop_FuelTank|Prop_Standing_FuelTank)_C(?:_[0-9]+)?",
-                                path[len(prefix):])
                             and len(mesh) <= 512 and valid_mesh):
                         props[path] = {"destroyed": destroyed == "1", "damaged_mesh": damaged == "1",
                                        "mesh": mesh, "health": _finite(health)}

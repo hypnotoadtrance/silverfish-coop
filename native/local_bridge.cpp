@@ -3775,6 +3775,7 @@ namespace
                 {
                     silverfish::native_anomaly_fields::maintain_ordinary_breakables(connection.world);
                     silverfish::native_anomaly_fields::maintain_ordinary_acid(connection.world);
+                    silverfish::native_anomaly_fields::maintain_ordinary_fixed(connection.world);
                     silverfish::native_anomaly_fields::maintain_ordinary_traps(connection.world, false);
                     frame.append(silverfish::native_anomaly_fields::maintain_ordinary_mobile_effects(connection.world, pawn.actor));
                     append_resident_guest_prop(frame, connection);

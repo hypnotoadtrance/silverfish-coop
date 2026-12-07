@@ -524,6 +524,7 @@ class Host:
         self.stock_doors = native_stock_door.Interactions()
         self.stock_power = native_stock_switch.HostView()
         self.destructible_roster = native_destructibles.HostRoster()
+        self.fixed_explosive_roster = native_anomaly_effects.FixedExplosiveHostView()
         self.gameplay_change_scope = None
         self.gameplay_change_state = None
         self.gameplay_change_avatar_rows = {}
@@ -3071,7 +3072,8 @@ class Host:
                 gameplay[native_anomaly_effects.CANISTERS] = {
                     "map": self.last_game["map"], "epoch": self.zone_epoch, "props": props,
                 }
-            fixed_rows = self.last_game.get(native_anomaly_effects.FIXED_EXPLOSIVES, {})
+            fixed_rows = (self.fixed_explosive_roster.observe(self.last_game, self.zone_epoch) if self.resident_native_host
+                          else self.last_game.get(native_anomaly_effects.FIXED_EXPLOSIVES, {}))
             fixed = {path: row["destroyed"] for path, row in fixed_rows.items() if row["destroyed"] == row["damaged_mesh"]}
             if fixed:
                 frame = gameplay[native_anomaly_effects.FIXED_EXPLOSIVES] = {
@@ -6604,6 +6606,8 @@ class Host:
             self.gameplay_change_quest_sources = placements.keys()
         breakables = (self.destructible_roster.observe(game, epoch) if self.resident_native_host
                       else game.get(native_destructibles.KEY))
+        if self.resident_native_host:
+            self.fixed_explosive_roster.observe(game, epoch)
         for key, rows in ((native_destructibles.KEY, breakables),
                           (native_anomaly_effects.ACID_POOLS, game.get(native_anomaly_effects.ACID_POOLS))):
             # A missing observation leaves the last roster in place.

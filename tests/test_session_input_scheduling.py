@@ -3720,6 +3720,7 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.last_seen = 0
         host.destructible_roster = Mock()
         host.destructible_roster.observe.return_value = None
+        host.fixed_explosive_roster = service.native_anomaly_effects.FixedExplosiveHostView()
         host.stock_quest_journal = Mock()
         host.stock_quest_journal.frame.return_value = None
         host.voice_audio = Mock(revision=0)

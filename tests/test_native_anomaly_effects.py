@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 
 from tools.silverfish.native_anomaly_effects import (
     ACID_POOL_VIEW, RESIDENT_ACID, AcidPoolPlayback, acid_resident_reply,
-    FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosivePlayback, fixed_resident_reply,
+    FIXED_EXPLOSIVE_VIEW, RESIDENT_FIXED, FixedExplosiveHostView, FixedExplosivePlayback, fixed_resident_reply,
     MOBILE_CANISTERS, MOBILE_CANISTER_VIEW, RESIDENT_MOBILE_CANISTERS, MobileCanisterPlayback, valid_mobile_canisters,
     STOCK_EXPLOSION_VIEW, RESIDENT_STOCK_EXPLOSION, ResidentStockExplosionPlayback,
     ELECTRODE_VIEW, RESIDENT_ELECTRODES, ElectrodePlayback, electrode_resident_reply, valid_electrode_roster,
@@ -437,6 +437,7 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         area = "/CommunityMaps/Shelter"
         visit = session, epoch, area, "Guest"
         path = area + ".Shelter:PersistentLevel.Prop_Standing_FuelTank_C_3"
+        streamed = "/CommunityMaps/Pump-Room_Instance17.Pump-Room:PersistentLevel.Prop_Standing_FuelTank_C_3"
         view = {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}}
         client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
                       stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock(return_value=view)))
@@ -453,12 +454,33 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             await playback.project_resident(client, {**frame, "props": {path: True}, "burning": {path: False}}, visit)
             self.assertEqual(client.bridge.command.await_count, 2)
             self.assertEqual(client.bridge.command.await_args.args[-1], "Prop_Standing_FuelTank_C_3:1:0")
+            await playback.project_resident(client, {**frame, "props": {path: False, streamed: True}}, visit)
+            self.assertEqual(client.bridge.command.await_args.args[-1],
+                             streamed + ":1:-|Prop_Standing_FuelTank_C_3:0:1")
 
         fields = ["ticket", RESIDENT_FIXED, area, session, epoch, save]
         raw = f"native-resident-fixed-explosives-reply\t1\tticket\t{area}\t{epoch}\taccepted\n"
         self.assertEqual(fixed_resident_reply(raw, fields), view)
         with self.assertRaises(RuntimeError):
             fixed_resident_reply(raw.replace(epoch, "expired"), fields)
+
+    def test_fixed_prop_host_retains_streamed_state_until_exact_room_is_observed_again(self):
+        area, epoch = "/CommunityMaps/Shelter", "b" * 32
+        persistent = area + ".Shelter:PersistentLevel.Prop_Explosive_PowerBox_C_2"
+        streamed = "/CommunityMaps/Pump-Room_Instance17.Pump-Room:PersistentLevel.Prop_Explosive_PowerBox_C_2"
+        twin = streamed.replace("Instance17", "Instance18")
+        intact = {"destroyed": False, "damaged_mesh": False}
+        wreck = {"destroyed": True, "damaged_mesh": True}
+        game = {"map": area, "state": "hosting", FIXED_EXPLOSIVES: {persistent: intact, streamed: wreck}}
+        roster = FixedExplosiveHostView()
+        self.assertEqual(roster.observe(game, epoch), game[FIXED_EXPLOSIVES])
+        game[FIXED_EXPLOSIVES] = {persistent: intact, twin: intact}
+        self.assertEqual(roster.observe(game, epoch), {persistent: intact, twin: intact, streamed: wreck})
+        game[FIXED_EXPLOSIVES] = {streamed: {"destroyed": False, "damaged_mesh": True}, twin: intact}
+        self.assertEqual(roster.observe(game, epoch), {twin: intact, streamed: wreck})
+        game[FIXED_EXPLOSIVES] = {streamed: intact}
+        self.assertEqual(roster.observe(game, epoch), {streamed: intact, twin: intact})
+        self.assertEqual(roster.observe(game, "c" * 32), {streamed: intact})
 
     async def test_observer_opacity_waits_for_a_unique_replica_and_updates_its_fade(self):
         epoch = "d" * 32
@@ -859,6 +881,9 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(FIXED_EXPLOSIVES, bridge._parse_status(header + row))
         observed = bridge._parse_status(header + "native-resident-host-status\t1\n" + row)
         self.assertEqual(observed[FIXED_EXPLOSIVES][f"{area}.Shelter:PersistentLevel.{actor}"]["destroyed"], True)
+        streamed = f"/CommunityMaps/Pump-Room_Instance17.Pump-Room:PersistentLevel.{actor}"
+        observed = bridge._parse_status(header + "native-resident-host-status\t1\n" + row + row.replace("@" + actor, streamed))
+        self.assertTrue(observed[FIXED_EXPLOSIVES][streamed]["destroyed"])
 
     async def test_fixed_tank_projects_flames_and_wreck_without_changing_other_props(self):
         epoch = "a" * 32

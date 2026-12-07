@@ -1,11 +1,12 @@
 """Project stock anomaly cues and passive sensor state to guests."""
 
 from collections import deque
+from itertools import chain
 import math
 import re
 import time
 
-from .content_paths import asset_name
+from .content_paths import actor_package, asset_name
 from .local_bridge import SPATIAL_CUE_RECEIPT_BYTES, spatial_cue_matches
 from .native_guest_drop_record import valid_id, valid_position
 from .native_map_preflight import valid_campaign_package
@@ -562,6 +563,59 @@ async def project_canisters(bridge, game, frame, epoch):
     return await bridge.command("native-canister-apply", area, epoch, *arguments, timeout=1.5)
 
 
+def fixed_explosive_identity(area, path):
+    if not isinstance(area, str) or not isinstance(path, str):
+        return None
+    level, _, leaf = path.rpartition(".")
+    prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
+    if level == prefix and re.fullmatch(r"[A-Za-z0-9_]{1,96}", leaf):
+        return leaf
+    if actor_package(path) not in (None, area) and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", leaf):
+        return path
+    return None
+
+
+class FixedExplosiveHostView:
+    def __init__(self):
+        self.scope = None
+        self.streamed = {}
+        self.observed = None
+        self.rows = {}
+
+    def observe(self, game, epoch):
+        area = game["map"]
+        scope = area, epoch, game.get("save_scope")
+        if self.scope != scope:
+            self.scope = scope
+            self.streamed.clear()
+            self.observed, self.rows = None, {}
+        incoming = game.get(FIXED_EXPLOSIVES)
+        if game.get("state") != "hosting" or incoming == self.observed:
+            return self.rows
+        self.observed = incoming
+        live = {}
+        for path, row in (incoming or {}).items():
+            if row["destroyed"] != row["damaged_mesh"] or not (identity := fixed_explosive_identity(area, path)):
+                continue
+            live[path] = identity, row
+            if identity == path:
+                self.streamed.pop(path, None)
+                self.streamed[path] = identity, row
+                if len(self.streamed) > MAX_SENSORS:
+                    del self.streamed[next(iter(self.streamed))]
+        # An unloaded room has no new native observation. Prefer live rows
+        # and keep the newest known state of each exact absent occurrence.
+        rows, size = {}, 0
+        absent = ((path, self.streamed[path]) for path in reversed(self.streamed) if path not in live)
+        for path, (identity, row) in chain(live.items(), absent):
+            width = len(identity) + 5  # two state fields and the row separator
+            if len(rows) < MAX_SENSORS and size + width <= MAX_FIXED_ROSTER_BYTES + 1:
+                rows[path] = row
+                size += width
+        self.rows = rows
+        return rows
+
+
 class FixedExplosivePlayback:
     def __init__(self):
         self.applied = None
@@ -576,19 +630,17 @@ class FixedExplosivePlayback:
                 or len(burning) > len(props)):
             return
         area = visit[2]
-        prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel."
         states = []
         for path, destroyed in props.items():
-            if type(path) is not str or not path.startswith(prefix) or type(destroyed) is not bool:
-                return
-            identity = path[len(prefix):]
-            if not re.fullmatch(r"[A-Za-z0-9_]{1,96}", identity):
+            if not (identity := fixed_explosive_identity(area, path)) or type(destroyed) is not bool:
                 return
             fire = burning.get(path)
             if path in burning and (type(fire) is not bool or (destroyed and fire)):
                 return
             state = "-" if fire is None else str(int(fire))
             states.append(f"{identity}:{int(destroyed)}:{state}")
+        if sum(map(len, states)) + len(states) - 1 > MAX_FIXED_ROSTER_BYTES:
+            return
         await _project_resident_roster(self, client, visit, RESIDENT_FIXED, FIXED_EXPLOSIVE_VIEW, sorted(states))
 
 
