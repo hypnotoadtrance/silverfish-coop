@@ -260,6 +260,7 @@ namespace
         int step{}, final{};
         std::string source;
         std::string tracker;
+        bool verified_template{};
         bool operator==(const Row&) const = default;
     };
 
@@ -640,6 +641,9 @@ namespace
             }
         }
 
+        auto* current = quests.entries.data(save);
+        const bool same_projection = last.world.Get() == world && last.save.Get() == save &&
+            last.visit == visit && last.map == map;
         std::vector<RequestRow> requested;
         std::vector<std::string> received;
         requested.reserve(rows.size());
@@ -684,10 +688,27 @@ namespace
                 const auto* definition = source && key ? source->FindRowUnchecked(*key) : nullptr;
                 if (definition && quests.valid_details(definition))
                 {
+                    value->verified_template = !path.empty();
                     requested.push_back({std::move(*value), *key, definition, {}});
                     continue;
                 }
                 if (path.empty()) return {"native_quest_journal_invalid_payload"};
+                if (!source && same_projection && key)
+                {
+                    const auto prior = std::ranges::find(last.rows, value->id, &Row::id);
+                    const auto* existing = quests.entries.find_value(current, *key);
+                    // The live journal already owns the verified definition and
+                    // its asset references. Reuse it for this exact host source.
+                    if (prior != last.rows.end() && prior->verified_template && prior->source == value->source &&
+                        existing && quests.final->GetPropertyValueInContainer(existing) == prior->final &&
+                        quests.valid_details(existing))
+                    {
+                        value->verified_template = true;
+                        deferred_definition = true;
+                        requested.push_back({std::move(*value), *key, existing, {}});
+                        continue;
+                    }
+                }
             }
             if (!display_source.empty())
             {
@@ -716,9 +737,8 @@ namespace
         PropertyValue prepared{quests.entries.map->AllocateAndInitializeValue(), {quests.entries.map}};
         if (!prepared) return {"native_quest_journal_staging_unavailable"};
         auto* replacement = static_cast<U::FScriptMap*>(prepared.get());
-        auto* current = quests.entries.data(save);
-        // Preserve unrelated local rows. Retire mirrored rows for this save
-        // even if a table temporarily unloads or the host removes the quest.
+        // Preserve unrelated local rows. The incoming host rows decide which
+        // verified definitions are retained and which mirrored rows are retired.
         for (int index = 0; index < current->GetMaxIndex(); ++index)
         {
             if (!current->IsValidIndex(index)) continue;
