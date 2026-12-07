@@ -196,6 +196,10 @@ class _TitleSteamJoin:
         session = self._session
         return not session.pump.done() and session._route_for(route.host, route.port) is route
 
+    def route_recoverable(self, route: SteamRoute) -> bool:
+        session = self._session
+        return session._route is route and not session.pump.done() and session.transport.guest_can_retry(route.lobby)
+
     async def recover_title_route(self, route: SteamRoute) -> SteamRoute | None:
         session = self._session
         async with session._lock:

@@ -1,15 +1,15 @@
 """Exercise two stock guest Creator trips in one isolated native title."""
 
 import asyncio
+import ctypes
 import os
 import re
 import traceback
-import uuid
 from unittest.mock import patch
 
 from tools.silverfish import direct_ip, native_title_entry, runtime, service
 from tools.silverfish.embedded_engine import _current_startup, assert_private_saved_tree
-from tools.silverfish.local_bridge import LocalBridge, LocalCommandNotSubmitted
+from tools.silverfish.local_bridge import _loaded_bridge_library
 from tools.silverfish.native_guest_creator import valid_profile
 from tools.silverfish.native_player_avatar import character_appearance
 from tools.silverfish.native_title_forms import NativeTitleForms, NativeTitleFormWire
@@ -160,6 +160,14 @@ async def verify(engine, progress):
     plan = SessionPlan(never_start, lambda: {}, lambda _: False, resolve_claim=resolve)
     owner = TitleSession(bridge, {"join": plan}, on_title_ready=ready.set,
                          title_saved_directory=saved, resident=True, native_forms=forms)
+    library = _loaded_bridge_library(boot.image)
+    assert library is not None
+    submit = library.SilverfishTitleFormFixtureSubmitV1
+    submit.argtypes = [ctypes.c_uint64, ctypes.c_char_p, ctypes.c_uint32]
+    submit.restype = ctypes.c_uint64
+    read_result = library.SilverfishTitleFormFixtureResultV1
+    read_result.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    read_result.restype = ctypes.c_int
     return_generations = []
 
     async def renew_title_while_waiting():
@@ -175,7 +183,6 @@ async def verify(engine, progress):
                 await asyncio.sleep(.04)
 
     remote.before_create = renew_title_while_waiting
-    lane = None
     task = None
     actions = []
 
@@ -200,24 +207,14 @@ async def verify(engine, progress):
             raise AssertionError(f"Expected native title page {page}, observed {current}") from error
 
     async def command(key):
-        nonlocal lane
-        token = uuid.uuid4().hex
-        body = f"{token}\tnative-title-menu-fixture\tclick\t{key}\n".encode()
-        if lane is None:
-            lane = LocalBridge.connect_native_title(boot.image)
-        assert lane is not None
-        try:
-            raw = await lane.command(body, 8)
-        except LocalCommandNotSubmitted:
-            # Stock map travel can retire the title command attachment. A
-            # command that was never submitted is safe on the new title lease.
-            lane.close()
-            lane = LocalBridge.connect_native_title(boot.image)
-            assert lane is not None, "Could not reattach the returned title"
-            raw = await lane.command(body, 8)
-        frame = bridge._parse_status(raw, cache=False)
-        assert frame is not None, raw
-        assert frame["ack"]["id"] == token and frame["ack"]["result"] == "accepted", (key, frame["ack"])
+        lease = wire.lease
+        body = f"click\t{key}\n".encode()
+        serial = submit(lease, body, len(body))
+        assert lease and serial, f"Could not queue native title action {key}"
+        async with asyncio.timeout(10):
+            while (result := read_result(lease, serial)) == 0:
+                await asyncio.sleep(.02)
+        assert result == 1, (key, result)
 
     async def click(key, page, *, keys=()):
         raw = engine.read_native_title()
@@ -317,8 +314,6 @@ async def verify(engine, progress):
                          "title-join-creator-scope.txt", REQUEST_FILE, RESPONSE_FILE)
             assert not any((bridge.directory / name).exists() for name in forbidden)
     finally:
-        if lane is not None:
-            lane.close()
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
