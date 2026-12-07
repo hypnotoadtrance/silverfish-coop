@@ -1160,7 +1160,7 @@ namespace
         constexpr auto crate_class = STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C");
         static U::FWeakObjectPtr owning_world, stream_ref;
         static U::FWeakObjectPtr last_crate;
-        static std::string activation;
+        static std::wstring activation;
         static bool unloading{};
         if (owning_world.Get() != world)
         {
@@ -1220,20 +1220,36 @@ namespace
         auto rows = active.rows(save);
         if (rows.Num() < 0 || rows.Num() > active.max_count) return "timed-crate-activation-bound";
         const U::FWeakObjectPtr checked_crate{crate}, checked_save{save};
-        const auto key = silverfish::native_authored_pickup::pickup_flag(crate, world);
+        const auto key = silverfish::shared_loot::timed_crate_activation_key(world, crate);
         if (key.empty() || checked_crate.Get() != crate || checked_save.Get() != save ||
             object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save || (!activation.empty() && key != activation))
             return "timed-crate-activation-scope-changed";
+        const auto raw_key = silverfish::native_authored_pickup::pickup_flag(crate, world);
+        if (raw_key.empty() || checked_crate.Get() != crate || checked_save.Get() != save)
+            return "timed-crate-legacy-key-unavailable";
+        const auto persistent_key = RC::to_wstring(raw_key);
         activation = key;
         rows = active.rows(save);
         if (rows.Num() < 0 || rows.Num() > active.max_count) return "timed-crate-activation-bound";
-        const auto marked = [&] { return active.find(rows, RC::to_wstring(key)) >= 0; };
+        const auto marked = [&] { return active.find(rows, key) >= 0; };
+        if (verb == "timed-control" && host && !exhausted && !marked() && rows.Num() < active.max_count)
+        {
+            const auto control_path = world->GetPathName() + STR(":PersistentLevel.LootCrate_Small_BP_C_1");
+            auto* control = silverfish::native_zone::find_level_actor(world, RC::to_utf8_string(control_path));
+            if (!exact(control, crate_class) || !stock_actor(control, world, 3) ||
+                silverfish::shared_loot::timed_crate_activation_key(world, control) != persistent_key ||
+                key == persistent_key || active.find(rows, persistent_key) >= 0) return "timed-crate-control-unavailable";
+            const auto control_row = rows.AddValue();
+            active.item->SetPropertyValue(rows.GetRawPtr(control_row), U::FString{persistent_key});
+            return !marked() && active.find(rows, persistent_key) == control_row
+                ? "timed-crate-control-registered" : "timed-crate-control-unverified";
+        }
         if (verb == "timed-observe")
         {
             const auto replaced = last_crate.Get() != crate;
             last_crate = checked_crate;
-            return std::format("timed-crate-observed\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(path),
-                exhausted, marked(), replaced, rows.Num());
+            return std::format("timed-crate-observed\t{}\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(path),
+                exhausted, marked(), replaced, rows.Num(), active.find(rows, persistent_key) >= 0);
         }
         if (!exhausted && (verb == "timed-stage" || verb == "timed-press"))
         {

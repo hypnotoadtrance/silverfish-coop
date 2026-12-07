@@ -70,13 +70,13 @@ async def observe_timed_crate(fixture):
         while (raw := await fixture.action(197, "timed-observe")) in {b"timed-crate-waiting", b"timed-crate-not-ready"}:
             await asyncio.sleep(.08)
         fields = raw.decode("ascii").split("\t")
-        assert len(fields) == 6 and fields[0] == "timed-crate-observed", raw
-        _, path, exhausted, active, recreated, count = fields
-        assert all(value in {"true", "false"} for value in (exhausted, active, recreated)), raw
+        assert len(fields) == 7 and fields[0] == "timed-crate-observed", raw
+        _, path, exhausted, active, recreated, count, persistent = fields
+        assert all(value in {"true", "false"} for value in (exhausted, active, recreated, persistent)), raw
         crate = f"LootCrate_Small_BP_C {DISCOVERED_CRATE_CLASS} {CROSSROADS}|{path}"
         assert native_loot.resident_placed_crate(crate), crate
         return {"crate": crate, "exhausted": exhausted == "true", "active": active == "true",
-                "recreated": recreated == "true", "activations": int(count)}
+                "recreated": recreated == "true", "activations": int(count), "persistent": persistent == "true"}
 
 
 async def unload_timed_room(fixture):
@@ -96,6 +96,7 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
     crate = stock["crate"]
     assert crate not in worker.party.get(native_loot.STATE_KEY, {})
     try:
+        assert await fixture.action(197, "timed-control") == b"timed-crate-control-registered"
         for phase in ("original", "replenished"):
             stem = f"timed-crate-{phase}"
             guest = await wait_message(shared, f"a-{stem}-ready.json", identity, timeout=30)
@@ -111,6 +112,8 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             check_roll(roll, character, CROSSROADS, crate)
             stock = await observe_timed_crate(fixture)
             assert stock["exhausted"] and stock["active"], stock
+            if phase == "original":
+                assert stock["persistent"], stock
             restored = await fixture.action(187, pawn)
             assert restored.startswith(b"stock-crate-stage-restored\t") and not restored.endswith(b"no-stage"), restored
             runtime.write_json(shared / f"b-{stem}-roll.json", {**identity, "roll": roll, "stock": stock})

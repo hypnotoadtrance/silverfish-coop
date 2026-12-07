@@ -79,6 +79,7 @@ namespace silverfish::shared_loot
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name,
         bool include_vehicle = false);
     enum class CrateReplenishment { unavailable, retained, replenished };
+    std::wstring timed_crate_activation_key(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     CrateReplenishment resident_crate_replenishment(
         RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical, std::string_view exact_name);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,

@@ -6,6 +6,7 @@
 #include "loot_crate_input.hpp"
 #include "electronic_locker.hpp"
 #include "enemy_loot.hpp"
+#include "guest_join.hpp"
 #include "host_resume.hpp"
 #include "loot_escrow.hpp"
 #include "loaded_object.hpp"
@@ -242,6 +243,19 @@ namespace
 
     using silverfish::stock_activations::TemporaryActivations;
 
+    std::wstring streamed_crate_activation_key(Unreal::UWorld* world, Unreal::AActor* crate)
+    {
+        if (!live(world) || !live(crate) || !crate->HasAnyFlags(Unreal::RF_WasLoaded)) return {};
+        auto* level = crate->GetLevel();
+        if (!live(level) || level == object_field(world, STR("PersistentLevel")) || crate->GetOuterPrivate() != level ||
+            object_field(level, STR("OwningWorld")) != world) return {};
+        const auto map = silverfish::session_observation::world_package(world);
+        const auto path = crate->GetPathName();
+        if (!silverfish::world_path::package(std::string_view{map}) || path.size() > 512 ||
+            path.find_first_of(STR("|\t\r\n")) != path.npos) return {};
+        return STR("SFCoopCrate|") + RC::to_wstring(map) + STR("|") + path;
+    }
+
     struct GuestCrateActivation
     {
         const Context& context;
@@ -271,9 +285,8 @@ namespace
         {
             if (!activations || !current())
                 return "stock_guest_crate_activation_scope_unavailable";
-            const auto id = silverfish::native_authored_pickup::pickup_flag(context.crate, context.world);
-            if (id.empty() || !current()) return "stock_guest_crate_activation_scope_unavailable";
-            key = RC::to_wstring(id);
+            key = silverfish::shared_loot::timed_crate_activation_key(context.world, context.crate);
+            if (key.empty() || !current()) return "stock_guest_crate_activation_scope_unavailable";
             auto rows = activations.rows(context.stock);
             if (rows.Num() < 0 || rows.Num() >= TemporaryActivations::max_count)
                 return "stock_guest_crate_activation_scope_unavailable";
@@ -1346,10 +1359,55 @@ namespace
         return setting->GetPropertyValueInContainer(slot->ContainerPtrToValuePtr<void>(save));
     }
 
+    void scope_stock_crate_activation(Iteration& iteration, Unreal::UObject* library, Unreal::FFrame& frame)
+    {
+        if (!Unreal::IsInGameThreadRaw() || iteration.OriginalFunctionCallPrevented() ||
+            (!silverfish::native_host_resume::ordinary_active() && !silverfish::native_guest_join::ordinary_active())) return;
+        auto* previous = frame.PreviousFrame();
+        auto* caller = previous ? previous->Node() : nullptr;
+        auto* function = frame.Node();
+        const auto* lookup = find<Unreal::UFunction>(
+            STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:Find_ActorOnTempActivations"));
+        const auto* mark = find<Unreal::UFunction>(
+            STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:AddActor_ToTempActivations"));
+        if (!caller || (caller != lookup && caller != mark) || !library->HasAnyFlags(Unreal::RF_ClassDefaultObject) ||
+            function != find<Unreal::UFunction>(
+                STR("/Game/Classes/Libraries/Fuctions_Lib/FL_CodeLib01.FL_CodeLib01_C:Calc_UniqueID")) ||
+            function->GetOuterPrivate() != library->GetClassPrivate() || function->GetNumParms() != 3 ||
+            function->GetReturnProperty() || function->HasAnyFunctionFlags(Unreal::FUNC_Native | Unreal::FUNC_Net)) return;
+        auto* actor = argument<Unreal::FObjectProperty>(function, STR("Actor"), false, 0);
+        auto* output = argument<Unreal::FStrProperty>(function, STR("ID"), true, 2 * sizeof(void*));
+        if (!actor || !output || !frame.Locals() || output->GetSize() != sizeof(Unreal::FString)) return;
+        auto* crate = Unreal::Cast<Unreal::AActor>(actor->GetObjectPropertyValue(
+            actor->ContainerPtrToValuePtr<void>(frame.Locals())));
+        auto* base = find<Unreal::UClass>(parent_class);
+        if (!live(crate) || !base || !crate->IsA(base) || crate_replenish_mode(crate) != 1) return;
+        auto* world = Unreal::Cast<Unreal::UWorld>(object_field(crate->GetLevel(), STR("OwningWorld")));
+        auto* driver = object_field(world, STR("NetDriver"));
+        if (!live(driver) || object_field(driver, STR("World")) != world) return;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        auto* save = object_field(instance, STR("SaveSlot_Ref"));
+        if (!live(save) || save->GetClassPrivate() != find<Unreal::UClass>(save_class)) return;
+        const auto key = streamed_crate_activation_key(world, crate);
+        if (key.empty()) return;
+        auto* destination = find_output(frame, output);
+        if (!destination) return;
+        const auto expected = crate->GetName() + STR("-") + world->GetName() + STR("-");
+        const auto& value = output->GetPropertyValue(destination);
+        if (value.Len() == static_cast<int>(expected.size()) && expected == *value)
+            output->SetPropertyValue(destination, Unreal::FString{key});
+    }
+
     void capture(Iteration& iteration, Unreal::UObject* object, Unreal::FFrame& frame, void*)
     {
         auto* function = frame.Node();
         if (!object || !function || !installed.load(std::memory_order_acquire)) return;
+        static const Unreal::FName calculate_identity{STR("Calc_UniqueID"), Unreal::FNAME_Add};
+        if (function->GetFName() == calculate_identity)
+        {
+            scope_stock_crate_activation(iteration, object, frame);
+            return;
+        }
         static const Unreal::FName spawn_object{STR("SpawnObject"), Unreal::FNAME_Add};
         if (function->GetFName() == spawn_object && Unreal::IsInGameThreadRaw())
         {
@@ -2235,6 +2293,15 @@ namespace silverfish::shared_loot
         return actor;
     }
 
+    std::wstring timed_crate_activation_key(Unreal::UWorld* world, Unreal::UObject* crate)
+    {
+        auto* actor = Unreal::Cast<Unreal::AActor>(crate);
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(actor)) return {};
+        if (actor->GetLevel() != object_field(world, STR("PersistentLevel")))
+            return streamed_crate_activation_key(world, actor);
+        return RC::to_wstring(native_authored_pickup::pickup_flag(actor, world));
+    }
+
     CrateReplenishment resident_crate_replenishment(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
     {
         using Result = CrateReplenishment;
@@ -2259,13 +2326,13 @@ namespace silverfish::shared_loot
         const TemporaryActivations activations{field<Unreal::FArrayProperty>(save, STR("TempActivations"))};
         if (!activations) return Result::unavailable;
         const Unreal::FWeakObjectPtr crate_ref{crate}, world_ref{world}, instance_ref{instance}, save_ref{save};
-        const auto id = native_authored_pickup::pickup_flag(crate, world);
+        const auto id = timed_crate_activation_key(world, crate);
         if (id.empty() || crate_ref.Get() != crate || world_ref.Get() != world || instance_ref.Get() != instance ||
             save_ref.Get() != save || crate_level_world(crate) != world || object_field(instance, STR("SaveSlot_Ref")) != save)
             return Result::unavailable;
         auto rows = activations.rows(save);
         if (rows.Num() < 0 || rows.Num() > TemporaryActivations::max_count) return Result::unavailable;
-        return activations.find(rows, RC::to_wstring(id)) < 0 ? Result::replenished : Result::retained;
+        return activations.find(rows, id) < 0 ? Result::replenished : Result::retained;
     }
 
     bool capturing_resident_vehicle_lid()
