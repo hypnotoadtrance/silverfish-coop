@@ -35,6 +35,7 @@
 #include <string_view>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include <Helpers/String.hpp>
@@ -1044,7 +1045,7 @@ namespace
 
     struct Breakable
     {
-        U::FWeakObjectPtr actor;
+        U::FWeakObjectPtr actor, owning_level;
         std::string id, level;
         U::FBoolProperty* destroying{};
         bool present{true};
@@ -1057,6 +1058,7 @@ namespace
         std::vector<U::FWeakObjectPtr> levels;
         std::vector<Breakable> actors;
         std::vector<std::string> intact;
+        std::unordered_set<std::string> destroyed_streamed;
         std::string roster;
         Clock::time_point next_levels{}, next_pulse{};
         bool complete{}, dirty{true}, applied{};
@@ -1232,6 +1234,21 @@ namespace
         view = {};
     }
 
+    void sample_breakable_removals(BreakableView& view, U::UWorld* world)
+    {
+        for (auto& entry : view.actors)
+        {
+            if (!entry.present || breakable_alive(entry.actor.Get(), entry.destroying)) continue;
+            // Only remember destruction in the same visible level occurrence.
+            // Actor removal during stream-out does not count as destruction.
+            if (!entry.level.empty() && breakable_level_visible(entry.owning_level.Get(), world) &&
+                view.destroyed_streamed.size() < breakable_roster_count)
+                view.destroyed_streamed.insert(entry.id);
+            entry.present = false;
+            view.dirty = true;
+        }
+    }
+
     void refresh_breakables(BreakableView& view, U::UWorld* world, bool guest)
     {
         if (view.world.Get() != world)
@@ -1251,6 +1268,7 @@ namespace
         if (view.complete && std::ranges::equal(view.levels, *levels, [](const auto& before, const auto& after) {
             return before.Get() == after.Get();
         })) return;
+        if (!guest) sample_breakable_removals(view, world);
 
         std::vector<Breakable> actors;
         const auto collect = [&](const U::TCHAR* path, bool exact) {
@@ -1285,7 +1303,7 @@ namespace
                 const auto old = std::ranges::find_if(view.actors,
                     [&](const auto& candidate) { return candidate.id == id && candidate.actor.Get() == actor; });
                 if (old != view.actors.end()) actors.push_back(*old);
-                else actors.push_back({actor, std::move(id), std::move(scope), destroying, true,
+                else actors.push_back({actor, level, std::move(id), std::move(scope), destroying, true,
                     hidden->GetPropertyValueInContainer(actor), actor->GetActorEnableCollision(), actor->IsActorTickEnabled()});
             }
             return true;
@@ -1302,6 +1320,13 @@ namespace
                 if (auto* actor = static_cast<U::AActor*>(entry.actor.Get()); entry.retired && breakable_alive(actor, entry.destroying) &&
                     breakable_level_visible(actor->GetLevel(), world) && std::ranges::none_of(actors,
                         [&](const auto& current) { return current.actor.Get() == actor; })) show_breakable(entry, true);
+        if (!guest && !view.destroyed_streamed.empty())
+            for (auto& entry : actors)
+                if (entry.present && view.destroyed_streamed.contains(entry.id))
+                {
+                    show_breakable(entry, false);
+                    entry.present = false;
+                }
 
         view.levels = std::move(*levels);
         view.actors = std::move(actors);
@@ -2446,12 +2471,7 @@ namespace silverfish::native_anomaly_fields
         if (now >= view.next_pulse)
         {
             view.next_pulse = now + std::chrono::milliseconds(50);
-            for (auto& entry : view.actors)
-                if (entry.present && !breakable_alive(entry.actor.Get(), entry.destroying))
-                {
-                    entry.present = false;
-                    view.dirty = true;
-                }
+            sample_breakable_removals(view, world);
         }
         if (!view.dirty) return view.roster.empty() ? std::nullopt : std::optional<std::string_view>{view.roster};
         view.dirty = false;
@@ -2512,7 +2532,7 @@ namespace silverfish::native_anomaly_fields
     {
         ordinary_breakable_guest_world.Reset();
         clear_breakables(guest_breakables);
-        host_breakables = {};
+        clear_breakables(host_breakables);
     }
 
     std::optional<std::string_view> ordinary_acid_roster(U::UWorld* world)
