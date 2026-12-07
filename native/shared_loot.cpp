@@ -54,6 +54,10 @@
 
 namespace silverfish::shared_loot
 {
+    // A discovered identity includes the stock family, exact Blueprint class,
+    // and the parent map plus streamed level or authored actor path.
+    static constexpr std::size_t max_container_identity = 896;
+
     static const authored_loot::Profile* known_authored_profile(RC::Unreal::UObject* crate,
         std::basic_string_view<RC::Unreal::TCHAR> path);
     static RC::Unreal::UWorld* checked_crate_world(RC::Unreal::UObject* crate, const authored_loot::Profile* profile,
@@ -2285,7 +2289,7 @@ namespace silverfish::shared_loot
     Unreal::UObject* find_resident_crate(Unreal::UWorld* world, std::string_view name, bool include_vehicle)
     {
         const auto space = name.find(' ');
-        if (!Unreal::IsInGameThreadRaw() || !world || space == name.npos || name.size() > 896 ||
+        if (!Unreal::IsInGameThreadRaw() || !world || space == name.npos || name.size() > max_container_identity ||
             name.find_first_of("\t\r\n") != name.npos) return nullptr;
         auto source = name.substr(name.rfind(' ') + 1);
         if (source.starts_with("runtime:")) return find_runtime_container(world, name);
@@ -2346,7 +2350,7 @@ namespace silverfish::shared_loot
     static std::wstring named_crate_activation(std::string_view area, std::string_view name)
     {
         const auto space = name.rfind(' ');
-        if (space == name.npos || name.size() > 896) return {};
+        if (space == name.npos || name.size() > max_container_identity) return {};
         const auto source = name.substr(space + 1);
         const auto separator = source.find('|');
         if (separator == source.npos || source.substr(0, separator) != area) return {};
@@ -2415,7 +2419,7 @@ namespace silverfish::shared_loot
         if constexpr (!guest)
             if (!current->host_crate || !current->host_crate_published) return {};
         ResidentRoll report{actor, resident_container_name(actor, *profile)};
-        if (report.name.empty() || report.name.size() > 896) return {};
+        if (report.name.empty() || report.name.size() > max_container_identity) return {};
         remember_resident_placement(world, static_cast<Unreal::AActor*>(actor), *profile, report.name);
         report.vehicle = is_resident_vehicle(*profile);
         const auto trait_started = phases ? timing_us() : 0;

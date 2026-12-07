@@ -78,6 +78,23 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         f"{runtime_crate(3)}|{OBSERVATORY}.Observitory_P:PersistentLevel"):
             self.assertFalse(transfer.supported(invalid, OBSERVATORY, resident=True), invalid)
 
+    def test_long_streamed_runtime_identity_survives_status_and_roll_decoding(self):
+        parent = "/Mod/Campaign/" + "WorldAssets" * 10 + "/Town"
+        sublevel = "/Mod/Campaign/" + "StreamAssets" * 10 + "/Workshop-A"
+        stock_family = "LootCrate_Small_BP_C"
+        actor_class = "/Mod/Containers/" + "ContainerCatalog" * 12 + "/SpecialSupply.SpecialSupply_C"
+        source = f"runtime:{parent}:69|{sublevel}.Workshop-A:PersistentLevel"
+        crate = f"{stock_family} {actor_class} {source}"
+        self.assertGreater(len(crate), 512)
+        self.assertEqual(native_loot.crate_area(crate), parent)
+        item = {**self.item, "actor": f"Item_Bandage_C {sublevel}.Workshop-A:PersistentLevel.Item_Bandage_C_11"}
+        outcome = {**self.outcome, "items": [item]}
+        body = transfer.report_body(self.epoch, crate, outcome)
+        self.assertEqual(transfer.decode_report(body, parent, resident=True)["items"], [item])
+        ready = {"map": parent, "state": "connected"}
+        _read_crate_state(ready, ["native-loot-crate-state", crate, "ready", "0", "-", "-"])
+        self.assertEqual(ready["native_loot_crates"][crate]["state"], "ready")
+
     def test_resident_dumpster_accepts_a_shared_roll_without_a_lid_angle(self):
         crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
                   and name.startswith("Loot_Dumpster_BP_C ") and name.endswith(".Loot_Dumpster_BP_C_1"))

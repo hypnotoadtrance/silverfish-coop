@@ -183,7 +183,7 @@
             }
             const auto* profile = bind_runtime_crate(actor, world, static_cast<std::uint16_t>(number));
             auto name = profile ? resident_container_name(actor, *profile) : std::string{};
-            if (name.empty() || name.size() > 512)
+            if (name.empty() || name.size() > max_container_identity)
             {
                 if (host) destroy_runtime_marker(marker, world);
                 if (profile) runtime_index.erase(actor);
