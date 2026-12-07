@@ -38,6 +38,7 @@ namespace silverfish::resident_avatar_motion
         std::int32_t player_id{};
         resident_avatar_appearance::Held held{};
         std::optional<Sample> sample;
+        bool offhand_light{};
     };
 
     // The current qualified ordinary host or guest census supplies the local

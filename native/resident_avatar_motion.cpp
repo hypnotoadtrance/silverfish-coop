@@ -184,18 +184,19 @@ namespace
 
     enum class Clip : std::size_t
     {
-        unarmed, handgun, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk,
+        unarmed, handgun, handgun_one_hand, rifle, aimed, jump, crouch_idle, crouch_walk, crouch_aim_idle, crouch_aim_walk,
         slash, backhand, overhead, count,
     };
     constexpr std::array clip_names{
-        STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"), STR("Rifle_Lowered_BlendSpace"),
+        STR("Unarmed_Walk_Blendspace"), STR("HandGun_Lowered_BlendSpace"),
+        STR("HandGun_Lowered_OneHand_BlendSpace"), STR("Rifle_Lowered_BlendSpace"),
         STR("RifleWalk_BlendSpace"), STR("Rifle_Falling"), STR("Crouching_Idle"), STR("Crouched_Walking"),
         STR("Idle_Crouching_Aiming"), STR("Walk_Crouching_Forward"),
         STR("Standing_Melee_Attack_Horizontal"), STR("Standing_Melee_Attack_Backhand"),
         STR("Standing_Melee_Attack_Downward"),
     };
 
-    std::optional<Clip> desired(const motion::Sample& state, avatar::Held held)
+    std::optional<Clip> desired(const motion::Sample& state, avatar::Held held, bool offhand_light)
     {
         const bool armed = held == avatar::Held::handgun || held == avatar::Held::long_gun || held == avatar::Held::optic;
         const bool ready = armed && (state.flags & motion::aiming) && !(state.flags & motion::sprinting);
@@ -208,7 +209,7 @@ namespace
             return walk ? Clip::crouch_walk : Clip::crouch_idle;
         }
         if (ready) return Clip::aimed;
-        if (held == avatar::Held::handgun) return Clip::handgun;
+        if (held == avatar::Held::handgun) return offhand_light ? Clip::handgun_one_hand : Clip::handgun;
         if (held == avatar::Held::long_gun) return Clip::rifle;
         return Clip::unarmed;
     }
@@ -687,7 +688,8 @@ namespace
         pose.last = now;
         lean_body(pose, rig, *state, elapsed);
         aim_head(pose, rig, state->aim, elapsed);
-        const auto requested = desired(*state, peer.held);
+        const auto requested = desired(*state, peer.held, peer.offhand_light &&
+            !playing.missing[static_cast<std::size_t>(Clip::handgun_one_hand)]);
         if (!requested) return;
         auto* mesh = read(player.skin, rig.body);
         auto* node = player.single_node(rig.body);

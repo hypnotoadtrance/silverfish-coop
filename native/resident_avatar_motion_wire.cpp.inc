@@ -95,7 +95,8 @@
             if (size == records.size()) break;
             const auto sample = std::ranges::find(samples, peer.player_id, &ResidentMotionRow::player);
             records[size++] = {peer.player_id, peer.look.held_kind,
-                sample == samples.end() ? std::nullopt : std::optional{sample->value}};
+                sample == samples.end() ? std::nullopt : std::optional{sample->value},
+                peer.look.flashlight.offhand != 0};
         }
         avatar_motion::sync(world, session, visit, std::span{records}.first(size));
     }
