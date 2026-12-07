@@ -63,6 +63,7 @@ OBSERVATORY_GAS_LAMPS = tuple(
 STOCK_FIRE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_FIRE_PROOF"
 STOCK_DIG_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_DIG_PROOF"
 STOCK_HOST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_HOST_PROP_PROOF"
+STOCK_TIMED_CRATE_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_TIMED_CRATE_PROOF"
 STOCK_GUEST_PROP_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_GUEST_PROP_PROOF"
 STOCK_HOST_PROP_ACTOR = f"{CROSSROADS}.CrossRoads_P:PersistentLevel.Prop_TypeWriter_C_3"
 STOCK_WEATHER_FLAG = "SILVERFISH_COOP_NATIVE_STOCK_WEATHER_PROOF"
@@ -8383,6 +8384,12 @@ async def travel_guest(shared, client, pause_exit, identity, name, role_frame):
 
             await run_optional(shared, identity, "a", prove_guest_host_prop(shared, fixture, client, identity),
                                name="host-prop", timeout=75)
+        if index == 1 and os.environ.get(STOCK_TIMED_CRATE_FLAG) == "1":
+            from ._native_stock_crate_live_fixture import guest_timed_streamed_crate
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, identity, "a", guest_timed_streamed_crate(shared, fixture, client, identity),
+                               name="timed-crate", timeout=150)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_guest_prop_proof_fixture import prove_guest_stock_prop, prove_guest_stock_prop_impact
@@ -9646,6 +9653,13 @@ async def travel_host(shared, engine, host, pause_exit, identity, character, paw
 
             await run_optional(shared, guest, "b", prove_host_local_prop(shared, fixture, engine, guest, pawn, checkpoint),
                                name="host-prop", timeout=75)
+        if index == 1 and os.environ.get(STOCK_TIMED_CRATE_FLAG) == "1":
+            from ._native_stock_crate_live_fixture import host_timed_streamed_crate
+            from ._native_stock_door_live_fixture import run_optional
+
+            await run_optional(shared, guest, "b",
+                               host_timed_streamed_crate(shared, fixture, engine, host, guest, character, pawn, checkpoint),
+                               name="timed-crate", timeout=150)
         if index == 1 and os.environ.get(STOCK_GUEST_PROP_FLAG) == "1":
             from ._native_stock_door_live_fixture import run_optional
             from ._native_stock_guest_prop_proof_fixture import prove_host_stock_guest_prop, prove_host_stock_guest_prop_impact

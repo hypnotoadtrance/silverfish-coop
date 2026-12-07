@@ -1,7 +1,9 @@
 // Included only by the private two-seat verification package.
 #include "authored_loot_registry.hpp"
+#include "authored_pickup.hpp"
 #include "shared_loot.hpp"
 #include "guest_drop_projection.hpp"
+#include "stock_temporary_activations.hpp"
 #include "weather_reflection.hpp"
 #include "zone_exit.hpp"
 #include "../tests/fixtures/native_stock_crate_dispatch_timing.hpp"
@@ -1148,6 +1150,143 @@ namespace
     }
 #endif
 
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    std::string timed_stream_crate(const Seat& seat, U::UWorld* world, U::AActor* pawn, bool host,
+        std::string_view verb, std::string_view argument)
+    {
+        // This Cistern placement inherits the stock timed mode. The Dock proof crate is permanent.
+        constexpr auto package = STR("/Game/Classes/Maps/Maps_Dungeons/Cistern_P");
+        constexpr auto alias = STR("Coop-Timed-Crate-Room");
+        constexpr auto crate_class = STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C");
+        static U::FWeakObjectPtr owning_world, stream_ref;
+        static U::FWeakObjectPtr last_crate;
+        static std::string activation;
+        static bool unloading{};
+        if (owning_world.Get() != world)
+        {
+            owning_world = world;
+            stream_ref.Reset();
+            last_crate.Reset();
+            activation.clear();
+            unloading = false;
+        }
+        auto* save = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
+        if (!exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
+            object_field(pawn, STR("Save")) != save) return "timed-crate-save-unavailable";
+        auto* stream = stream_ref.Get();
+        if (verb == "timed-load" && !stream)
+        {
+            stream = load_proof_level(world, package, alias);
+            if (!stream) return "timed-crate-load-unavailable";
+            stream_ref = stream;
+            unloading = false;
+            return "timed-crate-loading";
+        }
+        if (verb == "timed-observe" && !stream && unloading) return "timed-crate-unloaded";
+        if (!exact(stream, dock_stream_class) || stream->GetOuterPrivate() != world)
+            return "timed-crate-stream-scope-unavailable";
+        const auto current = read_dock_door_stream(stream);
+        if (!current) return "timed-crate-stream-read-unavailable";
+        if (verb == "timed-unload" || (verb == "timed-load" && unloading))
+        {
+            const bool load = verb == "timed-load";
+            if (load && (current->loaded || current->visible || current->level)) return "timed-crate-waiting";
+            stream_fields::Call loading{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeLoaded"), 1, 1};
+            stream_fields::Call visibility{stream, STR("/Script/Engine.LevelStreaming:SetShouldBeVisible"), 1, 1};
+            if (!loading.set_bool(STR("bInShouldBeLoaded"), 0, load) ||
+                !visibility.set_bool(STR("bInShouldBeVisible"), 0, load)) return "timed-crate-stream-setter-unavailable";
+            if (load) loading.invoke(stream);
+            visibility.invoke(stream);
+            if (!load) loading.invoke(stream);
+            unloading = !load;
+            return load ? "timed-crate-loading" : "timed-crate-unloading";
+        }
+        if (unloading || !current->loaded || !current->visible || !current->level)
+            return unloading && !current->loaded && !current->visible && !current->level
+                ? "timed-crate-unloaded" : "timed-crate-waiting";
+        const auto path = current->level->GetPathName() + STR(".LootCrate_Small_BP_C_1");
+        auto* crate = silverfish::native_zone::find_streamed_level_actor(world, RC::to_utf8_string(path));
+        const bool current_crate = host ? stock_fixture_stream_actor(crate, world, 3) : stock_fixture_stream_level(crate, world);
+        if (!exact(crate, crate_class) || !current_crate ||
+            crate->GetLevel() != current->level || !crate->HasAnyFlags(U::RF_WasLoaded) ||
+            object_field(crate, STR("As Game Instance FP")) != seat.instance.Get()) return "timed-crate-not-ready";
+        auto* mode = field<U::FByteProperty>(crate, STR("Replenish_Mode"));
+        auto* looted = field<U::FBoolProperty>(crate, STR("Looted"));
+        if (!mode || mode->GetSize() != 1 || mode->GetPropertyValueInContainer(crate) != 1 || !looted)
+            return "timed-crate-mode-unavailable";
+        const bool exhausted = looted->GetPropertyValueInContainer(crate);
+        const silverfish::stock_activations::TemporaryActivations active{field<U::FArrayProperty>(save, STR("TempActivations"))};
+        if (!active) return "timed-crate-activations-unavailable";
+        auto rows = active.rows(save);
+        if (rows.Num() < 0 || rows.Num() > active.max_count) return "timed-crate-activation-bound";
+        const U::FWeakObjectPtr checked_crate{crate}, checked_save{save};
+        const auto key = silverfish::native_authored_pickup::pickup_flag(crate, world);
+        if (key.empty() || checked_crate.Get() != crate || checked_save.Get() != save ||
+            object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save || (!activation.empty() && key != activation))
+            return "timed-crate-activation-scope-changed";
+        activation = key;
+        rows = active.rows(save);
+        if (rows.Num() < 0 || rows.Num() > active.max_count) return "timed-crate-activation-bound";
+        const auto marked = [&] { return active.find(rows, RC::to_wstring(key)) >= 0; };
+        if (verb == "timed-observe")
+        {
+            const auto replaced = last_crate.Get() != crate;
+            last_crate = checked_crate;
+            return std::format("timed-crate-observed\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(path),
+                exhausted, marked(), replaced, rows.Num());
+        }
+        if (!exhausted && (verb == "timed-stage" || verb == "timed-press"))
+        {
+            auto* box = object_field(crate, STR("Box"));
+            if (!exact(box, stock_box_type) || box->GetOuterPrivate() != crate) return "timed-crate-box-unavailable";
+            const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
+            if (!point) return "timed-crate-box-center-unavailable";
+            if (!host && verb == "timed-press" && argument.empty())
+                return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
+            if (host && verb == "timed-stage" && !argument.empty())
+            {
+                const auto roster = session::observe_host_roster(world, stock_crossroads_crate_map, seat.controller.Get(), pawn, 1);
+                if (!roster.roster || roster.roster->guests.size() != 1) return "timed-crate-roster-unavailable";
+                const auto& peer = roster.roster->guests.front();
+                auto* guest = peer.pawn;
+                if (!stock_actor(guest, world, 3) || peer.pawn_name != argument ||
+                    peer.state != session::RosterMemberState::ready) return "timed-crate-guest-scope-unavailable";
+                auto& staged = crossroads_crate_stage;
+                if (staged.world.Get() != world) staged = {};
+                const bool restage = staged.world.Get() == world;
+                if (restage && (staged.guest.Get() != guest || staged.driver.Get() != roster.roster->driver ||
+                    staged.connection.Get() != peer.connection)) return "timed-crate-stage-owner-changed";
+                if (!restage)
+                    staged = {world, roster.roster->driver, guest, peer.connection, guest->K2_GetActorLocation(), guest->K2_GetActorRotation()};
+                const auto status = stock_crate_approach(guest, pawn, crate, box, *point, restage);
+                if (status != "stock_crate_approach_positioned") return status;
+                const auto actual = guest->K2_GetActorLocation();
+                return std::format("timed-crate-stage\t{:.4f}\t{:.4f}\t{:.4f}", actual.X(), actual.Y(), actual.Z());
+            }
+        }
+        if (verb == "timed-day" && host && exhausted && marked() && rows.Num() >= 3 && rows.Num() <= 32)
+        {
+            constexpr auto day_type = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
+            auto* day = find<U::AActor>((world->GetPathName() + STR(":PersistentLevel.DayCycle_SunControler_BP_C_1")).c_str());
+            auto* update = find<U::UFunction>(STR("/Game/Classes/Actors/DayCycle_SunControler_BP."
+                "DayCycle_SunControler_BP_C:Daily_Update"));
+            if (!stock_actor(day, world, 3) || !exact(day, day_type) || !day->HasAnyFlags(U::RF_WasLoaded) ||
+                object_field(day, STR("Game Instance")) != seat.instance.Get() || !update ||
+                update->GetOuterPrivate() != day->GetClassPrivate() || update->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
+                update->GetNumParms() || update->GetParmsSize() || update->GetReturnProperty())
+                return "timed-crate-stock-day-unavailable";
+            const auto before = rows.Num();
+            day->ProcessEvent(update, nullptr);
+            if (checked_save.Get() != save || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
+                checked_crate.Get() != crate || !looted->GetPropertyValueInContainer(crate)) return "timed-crate-stock-day-scope-changed";
+            rows = active.rows(save);
+            if (rows.Num() != before - (before + 1) / 4) return "timed-crate-stock-day-unverified";
+            return std::format("timed-crate-day\t{}\t{}", marked(), rows.Num());
+        }
+        return "timed-crate-action-unavailable";
+    }
+#endif
+
     std::string stock_runtime_crate_probe(const Seat& seat, const ZoneFixtureRequest& request, Role role)
     {
         auto* world = U::Cast<U::UWorld>(seat.world.Get());
@@ -1162,6 +1301,10 @@ namespace
         const auto divider = input.find('|');
         const auto verb = input.substr(0, divider);
         auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
+#ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+        if (map == stock_crossroads_crate_map && verb.starts_with("timed-") && (argument.empty() || verb == "timed-stage"))
+            return timed_stream_crate(seat, world, pawn, host, verb, argument);
+#endif
 #if defined(SILVERFISH_PRIVATE_STREAMED_DROP_PROOF) && defined(SILVERFISH_PRIVATE_STOCK_DOOR)
         if (host && map == stock_crossroads_crate_map && (verb == "stream-drop-seed" || verb == "stream-drop-collect"))
             return stock_streamed_drop_proof(seat, world, pawn, verb);
