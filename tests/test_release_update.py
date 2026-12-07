@@ -52,6 +52,25 @@ class ReleaseCheckTests(unittest.TestCase):
 
 
 class ReleaseNoticeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_failed_update_lookup_leaves_multiplayer_controls_available(self):
+        wire = Mock(lease=7)
+        host = Mock(open=AsyncMock(return_value=Page("host-menu", "Host", (Choice("back", "Back"),))),
+                    close=AsyncMock())
+        lookup = Mock(side_effect=RecursionError("invalid release reply"))
+        forms = NativeTitleForms(wire, Mock(), None, host=host, release_check=lookup)
+        frame = {native_title_entry.MENU_KEY: {"page": "multiplayer"}}
+        with self.assertLogs("tools.silverfish.native_title_forms", level="WARNING") as logs:
+            await forms.offer("title-1", ("host", "join"), frame)
+            await asyncio.wait((forms._release_task,))
+            await forms.offer("title-1", ("host", "join"), frame)
+            await forms._handle(Action(1, "multiplayer", "host", {}), Mock())
+            await forms.close()
+        self.assertEqual(len(logs.output), 1)
+        await forms.offer("title-2", ("host", "join"), frame)
+        wire.offer.assert_called_with(7, 3)
+        host.open.assert_awaited_once()
+        lookup.assert_called_once_with()
+
     async def test_check_starts_in_multiplayer_and_does_not_delay_hosting(self):
         done = threading.Event()
         result = Mock(version="rc-bbbbbbb")

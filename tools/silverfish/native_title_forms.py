@@ -314,7 +314,7 @@ class NativeTitleForms:
             bits |= 4
         if self._release_check is not None and self._release_task is None:
             if snapshot.get(native_title_entry.MENU_KEY, {}).get("page") == "multiplayer":
-                self._release_task = asyncio.create_task(asyncio.to_thread(self._release_check))
+                self._release_task = asyncio.create_task(self._check_for_release())
         if self._available_release() is not None:
             bits |= 8
         return self._wire.offer(lease, bits)
@@ -362,6 +362,13 @@ class NativeTitleForms:
     def _multiplayer_choices(self):
         routes = self._multiplayer_routes()
         return tuple(choice for choice in _MULTIPLAYER if choice.key in routes)
+
+    async def _check_for_release(self):
+        try:
+            return await asyncio.to_thread(self._release_check)
+        except Exception:
+            _LOG.warning("The optional co-op release check failed", exc_info=True)
+            return None
 
     def _available_release(self):
         task = self._release_task
