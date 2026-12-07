@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <format>
 #include <iterator>
@@ -520,9 +521,10 @@ namespace
         U::FWeakObjectPtr save;
         std::string visit, rows, maintenance_after;
         std::vector<U::FWeakObjectPtr> candidates;
+        std::deque<U::FWeakObjectPtr> awaiting_level;
         std::map<std::string, ResidentAuthoredQuestActor, std::less<>> sources;
         std::size_t next_candidate{};
-        Clock::time_point next_sample{}, next_maintenance{};
+        Clock::time_point next_sample{}, next_maintenance{}, next_level_retry{};
         bool indexed{}, overflow{};
     } resident_authored_quests;
     std::uint32_t resident_quest_lease_serial{};
@@ -1614,6 +1616,35 @@ namespace
             found->second.box.Get() == binding.box && found->second.class_path == binding.class_path ? &found->second : nullptr;
     }
 
+    bool authored_quest_level_pending(U::UWorld* world, U::UObject* item)
+    {
+        auto* actor = live(item) ? U::Cast<U::AActor>(item) : nullptr;
+        auto* level = actor ? actor->GetLevel() : nullptr;
+        return live(level) && actor->GetOuterPrivate() == level &&
+            level != object(world, STR("PersistentLevel")) && object(level, STR("OwningWorld")) == world &&
+            !silverfish::native_zone::loaded_actor_level(actor, world);
+    }
+
+    void defer_resident_quest_actor(U::UWorld* world, U::UObject* item)
+    {
+        auto& pending = resident_authored_quests.awaiting_level;
+        if (pending.size() >= resident_authored_quest_candidates || !authored_quest_level_pending(world, item) ||
+            std::ranges::any_of(pending, [item](const U::FWeakObjectPtr& actor) { return actor.Get() == item; })) return;
+        // BeginPlay can precede the parent's streaming-level registration.
+        pending.emplace_back(item);
+    }
+
+    void discover_resident_quest_actor(U::UWorld* world, U::UObject* item)
+    {
+        const auto& state = resident_authored_quests;
+        if (auto* entry = bind_resident_authored_quest(world, item))
+        {
+            if ((entry->retired || (!state.seat.host && !entry->projected)) && !resident_retired(item))
+                (void)hide_resident_authored_quest(world, *entry);
+        }
+        else defer_resident_quest_actor(world, item);
+    }
+
     void discover_resident_authored_quests(U::UWorld* world)
     {
         auto& state = resident_authored_quests;
@@ -1640,11 +1671,18 @@ namespace
         const auto cutoff = Clock::now() + loose_scan_budget;
         while (state.next_candidate < limit)
         {
-            auto* item = state.candidates[state.next_candidate++].Get();
-            if (auto* entry = bind_resident_authored_quest(world, item); entry &&
-                (entry->retired || (!state.seat.host && !entry->projected)) && !resident_retired(item))
-                (void)hide_resident_authored_quest(world, *entry);
+            discover_resident_quest_actor(world, state.candidates[state.next_candidate++].Get());
             if (Clock::now() >= cutoff) break;
+        }
+
+        if (state.awaiting_level.empty() || Clock::now() < state.next_level_retry) return;
+        state.next_level_retry = Clock::now() + std::chrono::milliseconds{250};
+        const auto attempts = std::min(state.awaiting_level.size(), loose_scan_limit);
+        for (std::size_t index = 0; index < attempts && Clock::now() < cutoff; ++index)
+        {
+            auto* item = state.awaiting_level.front().Get();
+            state.awaiting_level.pop_front();
+            discover_resident_quest_actor(world, item);
         }
     }
 
@@ -1677,7 +1715,12 @@ namespace
             !resident_authored_quest_scope(world, state.seat.pawn.Get(), state.seat.host) ||
             item->GetClassPrivate()->GetFunctionByNameInChain(function->GetFName()) != function) return;
         auto* entry = bind_resident_authored_quest(world, item);
-        if (!entry || (state.seat.host && !entry->retired)) return;
+        if (!entry)
+        {
+            defer_resident_quest_actor(world, item);
+            return;
+        }
+        if (state.seat.host && !entry->retired) return;
         if (!entry->retired && entry->projected && Clock::now() < entry->expires &&
             preview_for(world, item) == resident_previews.end() &&
             show_resident_authored_quest(world, *entry, entry->applied)) return;
@@ -5345,9 +5388,7 @@ namespace silverfish::native_authored_pickup
                 if (quests.seat.world.Get() == world && quest_placement_id(actor) &&
                     resident_authored_quest_scope(world, quests.seat.pawn.Get(), quests.seat.host))
                 {
-                    if (auto* entry = bind_resident_authored_quest(world, actor); entry &&
-                        (entry->retired || (!quests.seat.host && !entry->projected)) && !resident_retired(actor))
-                        (void)hide_resident_authored_quest(world, *entry);
+                    discover_resident_quest_actor(world, actor);
                 }
                 if (pending_streamed_respawns.empty() && resident_streamed_claims.retired.empty()) return;
                 bool timed = false;
