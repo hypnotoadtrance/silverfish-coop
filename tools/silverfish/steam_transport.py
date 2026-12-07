@@ -47,6 +47,8 @@ _MAX_MEASURED_PEERS = 16
 _RECEIVE_FILTER_REASONS = ("size", "peer", "header", "lobby")
 _FLOW_IDLE = 45.0
 _LOBBY_TIMEOUT = 12.0
+_LOBBY_CALL_REUSE_GRACE = 12.0
+_MAX_TRACKED_LOBBY_CALLS = 16
 _LOBBY_RETRY_INTERVAL = 1.0
 _LOBBY_RETRY_MAX_INTERVAL = 5.0
 _LOBBY_ENTER_RETRYABLE = {5, 15}  # Unexpected error, rate limited.
@@ -129,6 +131,7 @@ class _LobbyCall:
     callback: int
     lobby: int | None
     result: asyncio.Future[int]
+    reuse_until: float
 
 
 @dataclass(slots=True)
@@ -196,7 +199,7 @@ class SteamTransport:
         self._guest_sources: dict[tuple[str, int], int] = {}
         self._calls: dict[int, _LobbyCall] = {}
         self._search: tuple[int, asyncio.Future] | None = None
-        self._opening = False
+        self._opening: _LobbyCall | None = None
         self._join_presence = False
         self._closed = False
         self._running = False
@@ -257,8 +260,12 @@ class SteamTransport:
             for index, (peer, totals) in enumerate((self._peer_traffic or {}).items(), 1)
         }
 
+    def _reusable_lobby_call(self) -> _LobbyCall | None:
+        pending = next(reversed(self._calls.values()), None)
+        return pending if pending is not None and time.monotonic() < pending.reuse_until else None
+
     def waiting_for_lobby_callback(self, requested: int | None) -> bool:
-        pending = next(iter(self._calls.values()), None)
+        pending = self._opening or self._reusable_lobby_call()
         return pending is not None and (requested is None or pending.lobby != requested or not pending.result.done())
 
     @property
@@ -268,9 +275,9 @@ class SteamTransport:
     async def _lobby_call(self, requested: int | None, *, access: str = "friends") -> int:
         if self._closed or self._opening or self.lobby is not None:
             raise SteamTransportError("A Steam lobby is already active or opening.")
-        if self.waiting_for_lobby_callback(requested):
+        pending = self._reusable_lobby_call()
+        if pending is not None and (requested is None or pending.lobby != requested or not pending.result.done()):
             raise SteamLobbyUnavailable("Steam is still finishing a previous lobby request.")
-        pending = next(iter(self._calls.values()), None)
         future = asyncio.get_running_loop().create_future()
         if pending is not None:
             # Steam gives the user one regular lobby membership. A retry for
@@ -280,8 +287,15 @@ class SteamTransport:
             handle = self.api.create_lobby(access=access) if requested is None else self.api.join_lobby(requested)
             if not handle:
                 raise SteamLobbyUnavailable("Steam could not start the lobby request.")
-            self._calls[handle] = _LobbyCall(_CALLBACK_CREATED if requested is None else _CALLBACK_ENTER, requested, future)
-        self._opening = True
+            # An SDK call with no result eventually stops blocking new offers.
+            # Retain old handles so a late success can settle or leave its lobby.
+            if len(self._calls) >= _MAX_TRACKED_LOBBY_CALLS:
+                del self._calls[next(iter(self._calls))]
+            pending = self._calls[handle] = _LobbyCall(
+                _CALLBACK_CREATED if requested is None else _CALLBACK_ENTER, requested, future,
+                time.monotonic() + _LOBBY_TIMEOUT + _LOBBY_CALL_REUSE_GRACE,
+            )
+        self._opening = pending
         generation = self._generation
         adopted = False
         try:
@@ -294,7 +308,7 @@ class SteamTransport:
             # Keep its handle until dispatch so a late success can leave its lobby.
             raise SteamLobbyUnavailable("Steam did not answer the lobby request.") from error
         finally:
-            self._opening = False
+            self._opening = None
             # Cancellation can land after Steam grants membership and before
             # host() or join() stores the lobby. The completed future owns it until then.
             if (not adopted and not self._closed and future.done() and not future.cancelled()
@@ -839,7 +853,21 @@ class SteamTransport:
             accepted = status == 1 and _steam_id(lobby) and (call.lobby is None or call.lobby == lobby)
             if call.result.done():
                 if accepted and lobby != self.lobby:
+                    opening = self._opening
+                    if opening is not None and opening.lobby == lobby:
+                        # A replacement still targeting this lobby can use the
+                        # entry. Its owner, build and fingerprint checks still run.
+                        if not opening.result.done():
+                            opening.result.set_result(lobby)
+                            return
+                        if (not opening.result.cancelled() and opening.result.exception() is None
+                                and opening.result.result() == lobby):
+                            return
                     self.api.leave_lobby(lobby)
+                    if self.lobby is not None:
+                        # Steam allows one regular membership. A late success
+                        # for another lobby can displace the current route.
+                        self._refresh_roster(departed=self.api.local_id, change=_ROSTER_DISCONNECTED)
             elif accepted:
                 call.result.set_result(lobby)
             elif callback == _CALLBACK_ENTER and not data:

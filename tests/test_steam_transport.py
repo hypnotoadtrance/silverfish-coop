@@ -484,6 +484,67 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(GUEST, platform.members)
             self.assertEqual(api.left, [])
 
+    async def test_expired_join_allows_a_new_lobby_and_recovers_if_a_late_entry_displaces_it(self):
+        platform = Platform()
+        host = await self.start(platform.client(HOST))
+        api = platform.client(GUEST)
+        guest = await self.start(api)
+        await host.host(9123, fingerprint=FINGERPRINT, access="public")
+        listing, = await guest.public_lobbies()
+        older_lobby = LOBBY + 1
+        with (patch.object(api, "join_lobby", return_value=81), patch.object(relay, "_LOBBY_TIMEOUT", 0)):
+            with self.assertRaisesRegex(SteamLobbyUnavailable, "did not answer the lobby request"):
+                await guest.join(older_lobby)
+        self.assertTrue(guest.waiting_for_lobby_callback(LOBBY))
+        guest._calls[81].reuse_until = 0
+        self.assertFalse(guest.waiting_for_lobby_callback(LOBBY))
+        route = await guest.join(LOBBY, public_listing=listing)
+        endpoint = guest._guest
+
+        async with guest.maintain_guest_relay(route):
+            # A late entry for another regular Steam lobby can take the guest
+            # out of the newer lobby. The SDK need not send a separate chat event.
+            platform.members.remove(GUEST)
+            result = struct.pack("<QIB3xI4x", older_lobby, 0, 0, 1)
+            guest._callback(_CALLBACK_ENTER, result, 81)
+            self.assertEqual(api.left[0], older_lobby)
+            self.assertIsNone(guest.lobby)
+            self.assertIs(guest._guest, endpoint)
+            async with asyncio.timeout(2):
+                while not guest._allowed(HOST):
+                    await asyncio.sleep(.01)
+            self.assertEqual(guest.lobby, LOBBY)
+            self.assertIs(guest._guest, endpoint)
+            self.assertEqual(guest._guest.get_extra_info("sockname"), (route.host, route.port))
+            self.assertEqual(platform.members, {HOST, GUEST})
+
+    async def test_late_entry_to_the_retry_lobby_survives_both_callback_orders(self):
+        platform = Platform()
+        host = await self.start(platform.client(HOST))
+        api = platform.client(GUEST)
+        guest = await self.start(api)
+        await host.host(9123, fingerprint=FINGERPRINT)
+        entered = struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1)
+        for first in ("original", "retry"):
+            with self.subTest(first=first), patch.object(api, "join_lobby", side_effect=(81, 82)) as join:
+                with patch.object(relay, "_LOBBY_TIMEOUT", 0):
+                    with self.assertRaisesRegex(SteamLobbyUnavailable, "did not answer the lobby request"):
+                        await guest.join(LOBBY)
+                guest._calls[81].reuse_until = 0
+                joining = asyncio.create_task(guest.join(LOBBY))
+                await asyncio.sleep(0)
+                self.assertEqual(join.call_count, 2)
+                platform.members.add(GUEST)
+                order = (81, 82) if first == "original" else (82, 81)
+                left_before = list(api.left)
+                for handle in order:
+                    guest._callback(_CALLBACK_ENTER, entered, handle)
+                route = await joining
+                self.assertEqual((route.lobby, route.fingerprint), (LOBBY, FINGERPRINT))
+                self.assertEqual(api.left, left_before)
+                self.assertEqual(platform.members, {HOST, GUEST})
+                guest.leave()
+
     async def test_retired_steam_join_allows_a_fresh_public_join(self):
         platform = Platform()
         host = await self.start(platform.client(HOST))
