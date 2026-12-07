@@ -199,7 +199,7 @@ namespace
             a.armor == b.armor && a.helmet == b.helmet;
     }
 
-    std::optional<Assets> select_assets(const appearance::Appearance& profile, U::UObject* current_body)
+    std::optional<Assets> select_assets(const appearance::Appearance& profile, U::FWeakObjectPtr current_body)
     {
         frame.pending_load = false;
         auto* stock_body = load(body_path, skeletal_mesh);
@@ -236,7 +236,7 @@ namespace
             auto* field = reflect::field<U::FBoolProperty>(helm->GetClassPrivate(), STR("HideHair"));
             assets.hide_plumage = field && field->GetPropertyValueInContainer(helm);
         }
-        if (reference(current_body, STR("SkinnedAsset")) != assets.body)
+        if (reference(current_body.Get(), STR("SkinnedAsset")) != assets.body)
             assets.idle = load(idle_path, STR("/Script/Engine.AnimationAsset"));
         return assets.head && !frame.pending_load ? std::optional{assets} : std::nullopt;
     }
@@ -687,7 +687,18 @@ namespace
             }
         }
         if (frame.now < entry.next_attempt) return;
-        const auto selected = select_assets(look, entry.body.Get());
+        auto* body = entry.body.Get();
+        const U::FWeakObjectPtr bound_movement{movement}, bound_body{body};
+        auto* body_parent = reflect::object_field(body, STR("AttachParent"));
+        const U::FWeakObjectPtr bound_parent{body_parent};
+        const auto selected = select_assets(look, bound_body);
+        // Resolving a cold asset can run engine loading callbacks. Retry on the
+        // next view update if that changed the pawn or its presentation rig.
+        auto* world = frame.world.Get();
+        if (entry.pawn.Get() != pawn || !world || pawn->GetWorld() != world ||
+            live.destroying->GetPropertyValueInContainer(pawn) || bound_movement.Get() != movement ||
+            current_movement_mesh(pawn) != movement || bound_body.Get() != body || entry.body.Get() != body ||
+            bound_parent.Get() != body_parent || reflect::object_field(body, STR("AttachParent")) != body_parent) return;
         if (!selected)
         {
             entry.next_attempt = frame.now + std::chrono::milliseconds{125};
