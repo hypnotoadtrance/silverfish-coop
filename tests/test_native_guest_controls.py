@@ -151,14 +151,14 @@ class ResidentGuestSprintTests(unittest.IsolatedAsyncioTestCase):
             call((scope, area, local_pawn, character, guest_pawn, "0")),
         ])
 
-        host.project_resident_guest_sprints(mailbox, 21.85)
+        host.project_resident_guest_sprints(mailbox, 20.71)
         mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn))
-        host.guest_sprints[character] = (epoch, lease, guest_pawn, True, 23.5)
-        host.project_resident_guest_sprints(mailbox, 22.0)
+        host.guest_sprints[character] = (epoch, lease, guest_pawn, True, 22.3)
+        host.project_resident_guest_sprints(mailbox, 20.8)
         mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn, character, guest_pawn, "1"))
-        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, True, 22.1)
+        host.report_guest_motion_sprint(mailbox, character, lease, guest_pawn, True, 20.9)
         host.guest_lease_ids.return_value = {character: "new"}
-        host.project_resident_guest_sprints(mailbox, 22.2)
+        host.project_resident_guest_sprints(mailbox, 21.0)
         mailbox.publish_guest_sprints.assert_called_with((scope, area, local_pawn))
         self.assertFalse(host.guest_motion_sprints)
         self.assertFalse(host.guest_sprints)

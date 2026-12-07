@@ -14,7 +14,7 @@ _SAMPLE = struct.Struct("!Bhhh")
 _ROW = struct.Struct("!IBhhh")
 _NO_AIM = -32768
 _MAX_ROWS = 16
-_MAX_AGE = .40
+SAMPLE_MAX_AGE = .40
 _REFRESH = .20
 _ANGLE_STEP = 25
 _MOVEMENT_MASK = 127
@@ -36,7 +36,7 @@ class SnapshotCoverage:
         self.sent_at = self.received_at = float("-inf")
 
     def active(self, client, now):
-        return (self.binding is not None and now - min(self.sent_at, self.received_at) <= _MAX_AGE
+        return (self.binding is not None and now - min(self.sent_at, self.received_at) <= SAMPLE_MAX_AGE
                 and self.binding == (client.stock_interaction_scope(), client.last_game.get("save_scope")))
 
 
@@ -184,10 +184,10 @@ async def relay(host, bridge, transport):
             for character, (owner, _, motion, seen) in tuple(samples.items()):
                 if owner != owners.get(character):
                     del samples[character]
-                elif now - seen <= _MAX_AGE and owner[2] != lead:
+                elif now - seen <= SAMPLE_MAX_AGE and owner[2] != lead:
                     remote[owner[2]] = motion
             frame = dict(remote)
-            if lead is not None and local is not None and now - local_seen <= _MAX_AGE:
+            if lead is not None and local is not None and now - local_seen <= SAMPLE_MAX_AGE:
                 frame[lead] = local
             if len(frame) > _MAX_ROWS:
                 continue

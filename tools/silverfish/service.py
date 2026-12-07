@@ -133,6 +133,7 @@ _NATIVE_REQUEST_PASS_SECONDS = .025
 _WIPE_TRAVEL_ACTIONS = (native_resident_wipe.CHOOSE, native_resident_wipe.PREPARED,
                         native_resident_wipe.DEPARTED, native_resident_wipe.ARRIVED, native_resident_wipe.RESUMED)
 _GUEST_SPRINT_REPORT_AGE = 1.5
+_GUEST_MOTION_SPRINT_AGE = resident_avatar_motion.SAMPLE_MAX_AGE
 _LOCAL_STOCK_INPUT_BACKLOG = 64
 _LOCAL_STOCK_SCOPE_GRACE = 1.5
 _LOCAL_STOCK_PICKUP_REQUESTS = 2
@@ -3126,7 +3127,7 @@ class Host:
         # The pose receiver has checked this packet's admitted owner, visit, and sequence.
         state = (self.zone_epoch, lease, pawn, sprinting)
         previous = self.guest_motion_sprints.get(character)
-        self.guest_motion_sprints[character] = (*state, now + _GUEST_SPRINT_REPORT_AGE)
+        self.guest_motion_sprints[character] = (*state, now + _GUEST_MOTION_SPRINT_AGE)
         if previous is None or previous[:4] != state or previous[4] <= now:
             self.project_resident_guest_sprints(mailbox, now)
 
