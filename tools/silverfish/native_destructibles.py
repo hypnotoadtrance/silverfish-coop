@@ -41,32 +41,44 @@ class HostRoster:
         self.scope = None
         self.observed = None
         self.rows = None
+        self.streamed = {}
 
     def observe(self, game, epoch):
         scope = game["map"], epoch
         if self.scope != scope:
             self.scope = scope
             self.observed = self.rows = None
+            self.streamed.clear()
         incoming = game.get(KEY)
         if incoming == self.observed or not valid_roster(incoming):
             return self.rows
         self.observed = list(incoming)
+
+        # Keep complete level observations in a separate bounded history so a
+        # crowded live snapshot cannot erase rooms that the host unloaded.
+        live = {}
+        for actor in incoming:
+            if actor.startswith("/"):
+                level = actor.partition(":PersistentLevel")[0] + ":PersistentLevel"
+                live.setdefault(level, []).append(actor)
+        limit = MAX_ROSTER_BYTES + 1
+        for level, group in live.items():
+            self.streamed.pop(level, None)
+            self.streamed[level] = group, sum(len(actor) + 1 for actor in group)
+        count = sum(len(group) for group, _ in self.streamed.values())
+        size = sum(group_size for _, group_size in self.streamed.values())
+        while count > _MAX_ACTORS or size > limit:
+            group, group_size = self.streamed.pop(next(iter(self.streamed)))
+            count -= len(group)
+            size -= group_size
+
         rows = list(incoming)
-        if self.rows is not None:
-            # A level marker is an observation even when no intact actors remain.
-            scopes = {actor for actor in incoming if actor.endswith(":PersistentLevel")}
-            unsampled = {}
-            for actor in self.rows:
-                if actor.startswith("/"):
-                    level = actor.partition(":PersistentLevel")[0] + ":PersistentLevel"
-                    if level not in scopes:
-                        unsampled.setdefault(level, []).append(actor)
-            size = sum(len(actor) + 1 for actor in rows)
-            for group in unsampled.values():
-                group_size = sum(len(actor) + 1 for actor in group)
-                if len(rows) + len(group) <= _MAX_ACTORS and size + group_size <= MAX_ROSTER_BYTES + 1:
-                    rows.extend(group)
-                    size += group_size
+        size = sum(len(actor) + 1 for actor in rows)
+        for level, (group, group_size) in reversed(self.streamed.items()):
+            if level not in live and len(rows) + len(group) <= _MAX_ACTORS and size + group_size <= limit:
+                rows.extend(group)
+                size += group_size
+        if len(rows) != len(incoming):
             rows.sort()
         self.rows = rows
         return rows

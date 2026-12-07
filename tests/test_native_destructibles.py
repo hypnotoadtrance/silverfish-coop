@@ -73,6 +73,9 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
 
         observe([room, plank, persistent])
         observe([room, persistent])
+        crowded = [f"Plank_C_{i:03}" for i in range(512)]
+        observe(crowded)
+        self.assertEqual(host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]["actors"], crowded)
         observe([persistent])
         after_unload = host.snapshot_for_guest("late-guest-id", "guest")["gameplay"][key]
         self.assertEqual(after_unload["actors"], [room, persistent])
@@ -112,6 +115,26 @@ class DestructiblesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(census.observe({**game, key: initial}, epoch), initial)
         self.assertEqual(census.observe({**game, key: stock}, epoch), stock)
         self.assertTrue(valid_roster(stock))
+
+        sparse = ["OtherPlacedPlank_C_1"]
+        self.assertEqual(census.observe({**game, key: sparse}, epoch), [*initial, *sparse])
+        self.assertEqual(census.observe({**game, key: [room, *sparse]}, epoch), [room, *sparse])
+        full = [f"Plank_C_{i:03}" for i in range(512)]
+        self.assertEqual(census.observe({**game, key: full}, epoch), full)
+        self.assertEqual(census.observe({**game, key: sparse}, epoch), [room, *sparse])
+        self.assertEqual(census.observe({**game, key: sparse}, "b" * 32), sparse)
+
+    def test_streamed_history_evicts_whole_oldest_rooms_when_history_is_full(self):
+        census = native_destructibles.HostRoster()
+        epoch = "a" * 32
+        first, second = (f"/CoopPack/Room{i}.Room{i}:PersistentLevel" for i in (1, 2))
+        rooms = ([first, first + ".Plank_C_1"], [second, second + ".Plank_C_2"])
+        key = native_destructibles.KEY
+        with patch.object(native_destructibles, "_MAX_ACTORS", 3):
+            for rows in rooms:
+                self.assertEqual(census.observe({"map": OBSERVATORY, key: rows}, epoch), rows)
+            self.assertEqual(census.observe({"map": OBSERVATORY, key: []}, epoch), rooms[-1])
+            self.assertEqual(tuple(census.streamed), (second,))
 
     def test_bound_resident_receipt_rejects_stale_epoch_and_error(self):
         nonce, session, epoch, save = ("a" * 32, "b" * 32, "c" * 32, "d" * 32)
