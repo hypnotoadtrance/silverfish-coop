@@ -17,6 +17,7 @@
 #include "stock_board_contract.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -414,19 +415,7 @@ namespace
 
     bool valid_contact_path(std::string_view path)
     {
-        if (contact_number(path)) return true;
-        constexpr std::string_view level = ":PersistentLevel.";
-        if (!path.starts_with('/') || path.size() > 256) return false;
-        const auto root = path.find('/', 1);
-        const auto separator = path.find(level);
-        if (root == std::string_view::npos || root == 1 || separator == std::string_view::npos ||
-            separator <= root + 1 || separator + level.size() == path.size()) return false;
-        constexpr auto name_characters = "_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        constexpr auto path_characters = "._ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        return path.substr(1, root - 1).find_first_not_of(name_characters) == std::string_view::npos &&
-            path.substr(root + 1, separator - root - 1).find_first_not_of(
-                "/._ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") == std::string_view::npos &&
-            path.substr(separator + level.size()).find_first_not_of(path_characters) == std::string_view::npos;
+        return contact_number(path) || silverfish::world_path::level_actor(path).has_value();
     }
 
     bool shot_view_fields(const Lua& lua, int first, int count)
@@ -1982,8 +1971,7 @@ namespace
     }
 
     bool resident_contact_component(const Context& context, Unreal::UObject* target, const AimVector& impact,
-        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player, bool stock_npc,
-        bool shared_npc)
+        const AimVector& direction, Unreal::FStructProperty* hit, void* arguments, bool player, bool stock_npc)
     {
         ContactHitResult copy{target, hit, arguments};
         const std::array ignored{context.pawn, object(context.pawn, STR("EquipedItem"))};
@@ -1998,8 +1986,8 @@ namespace
         const auto center = actor_aim_vector(target, STR("/Script/Engine.Actor:K2_GetActorLocation"));
         if (!center) return false;
         const bool nearby = squared_length(difference(*center, impact)) <= 350.0 * 350.0;
-        if (!nearby && !shared_npc) return false;
-        // A shared NPC reference identifies the same live actor after it moves.
+        if (!nearby && !stock_npc) return false;
+        // A scoped actor path or spawn marker identifies the same live NPC after it moves.
         // Use the host's present pose if the guest impact is already far away.
         const auto shifted = nearby
             ? ahead(*center, {0, 0, 1}, std::clamp(impact[2] - (*center)[2], -70.0, 70.0))
@@ -2189,7 +2177,7 @@ namespace
                     call.hit, call.hit->ContainerPtrToValuePtr<void>(data))) return "native_weapon_contact_component";
         }
         else if (!resident_contact_component(context, target, impact, direction, call.hit, data,
-            player, !player && !environment_damage, identity.starts_with("npc:")))
+            player, !player && !environment_damage))
         {
             if (guest_defeat && settle_reported_npc_defeat(target, context.pawn, health, before)) return "defeated";
             return "native_weapon_contact_component";

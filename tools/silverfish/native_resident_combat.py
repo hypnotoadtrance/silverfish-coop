@@ -301,8 +301,7 @@ def _parse_contact_geometry(body: str) -> tuple:
                 or not (0 < float(health[0]) <= 1e7 and -1e7 <= float(health[1]) <= 0)):
             raise ValueError("Invalid native projectile defeat")
     point, motion = location.split(","), velocity.split(",")
-    if (len(actor) > 256
-            or (actor_package(actor) is None and not (player or dynamic)) or len(point) != 3
+    if ((actor_package(actor) is None and not (player or dynamic)) or len(point) != 3
             or len(motion) != 3 or not all(_POINT.fullmatch(value) and -1e7 <= float(value) <= 1e7
                                             for value in (*point, *motion))):
         raise ValueError("Invalid native projectile contact")

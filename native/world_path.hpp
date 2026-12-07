@@ -2,6 +2,7 @@
 
 #include "content_paths.hpp"
 
+#include <optional>
 #include <string_view>
 
 namespace silverfish::world_path
@@ -37,6 +38,29 @@ namespace silverfish::world_path
         if (dot == path.npos) return false;
         const auto name = path.substr(0, dot);
         return package(name) && name.substr(name.rfind('/') + 1) == path.substr(dot + 1);
+    }
+
+    struct LevelActorPath
+    {
+        std::string_view owner, package, leaf;
+    };
+
+    constexpr std::optional<LevelActorPath> level_actor(std::string_view path)
+    {
+        constexpr std::string_view separator{":PersistentLevel."};
+        if (path.size() > 384) return {};
+        const auto level = path.find(separator);
+        if (level == path.npos) return {};
+        const auto owner = path.substr(0, level);
+        const auto dot = owner.find('.');
+        if (dot == owner.npos) return {};
+        const auto map = owner.substr(0, dot);
+        const auto exported = owner.substr(dot + 1);
+        const auto leaf = path.substr(level + separator.size());
+        if (!package(map) || exported.empty() || leaf.empty() ||
+            !std::ranges::all_of(exported, content_paths::asset_token<char>) ||
+            !std::ranges::all_of(leaf, content_paths::asset_token<char>)) return {};
+        return LevelActorPath{owner, map, leaf};
     }
 
     constexpr bool named_level_actor(std::string_view source, std::string_view map, std::string_view type)

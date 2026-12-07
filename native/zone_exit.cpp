@@ -2802,29 +2802,10 @@ namespace silverfish::native_zone
         return level && level_visible(level);
     }
 
-    struct LevelActorPath
-    {
-        std::string_view owner, package, leaf;
-    };
-
-    static std::optional<LevelActorPath> level_actor_path(std::string_view path)
-    {
-        constexpr std::string_view separator{":PersistentLevel."};
-        const auto level = path.find(separator);
-        const auto owner = path.substr(0, level);
-        const auto dot = owner.find('.');
-        if (path.size() > 384 || level == path.npos || dot == owner.npos) return {};
-        const auto package = owner.substr(0, dot);
-        const auto leaf = path.substr(level + separator.size());
-        if (!world_path::package(package) || !exit_token(RC::to_wstring(owner.substr(dot + 1))) ||
-            !exit_token(RC::to_wstring(leaf))) return {};
-        return LevelActorPath{owner, package, leaf};
-    }
-
     bool registered_streamed_actor_unavailable(Unreal::UWorld* world, std::string_view path)
     {
         if (!Unreal::IsInGameThreadRaw() || !live_object(world)) return false;
-        const auto parsed = level_actor_path(path);
+        const auto parsed = world_path::level_actor(path);
         if (!parsed) return false;
         const auto current = RC::to_utf8_string(world->GetPathName());
         if (parsed->package == std::string_view{current}.substr(0, current.find('.'))) return false;
@@ -2842,7 +2823,7 @@ namespace silverfish::native_zone
         if (!Unreal::IsInGameThreadRaw() || !live_object(world) ||
             !Unreal::UnrealInitializer::ShouldUseHashTables() || !Unreal::FUObjectHashTables::IsAvailable())
             return nullptr;
-        const auto parsed = level_actor_path(path);
+        const auto parsed = world_path::level_actor(path);
         if (!parsed) return nullptr;
         const auto [owner, package, leaf] = *parsed;
         const auto world_path = RC::to_utf8_string(world->GetPathName());

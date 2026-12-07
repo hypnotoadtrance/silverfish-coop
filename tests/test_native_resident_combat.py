@@ -520,7 +520,10 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied", "effect": "pellets:dx"},
             )) as dispatch,
         ):
-            streamed = PELLETS.replace("/Tut_Dock_P.", "/CoopDockWing.")
+            streamed_actor = ("/Game/Classes/Maps/Maps_Dungeons/Coop-Dock-Wing_Instance3.Dock-Wing:PersistentLevel."
+                              + "MountedNPC_" + "A" * 180)
+            self.assertGreater(len(streamed_actor), 256)
+            streamed = PELLETS.replace(TARGET, streamed_actor)
             target = f"{SESSION}@{EPOCH}@2@{streamed}"
             result = await state.apply(host, bridge, "peer", OWNER, OP, target, combat.CONTACT)
             self.assertEqual(result[combat.ContactInput.result_key]["effect"], "pellets:dk")
