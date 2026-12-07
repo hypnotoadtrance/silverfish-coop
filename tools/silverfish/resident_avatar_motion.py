@@ -25,6 +25,21 @@ def enabled(bridge):
     return getattr(getattr(bridge, "local_bridge", None), "avatar_pose_available", False)
 
 
+class SnapshotCoverage:
+    """Check whether the current guest has working motion in both directions."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.binding = None
+        self.sent_at = self.received_at = float("-inf")
+
+    def active(self, client, now):
+        return (self.binding is not None and now - min(self.sent_at, self.received_at) <= _MAX_AGE
+                and self.binding == (client.stock_interaction_scope(), client.last_game.get("save_scope")))
+
+
 def _valid(sample):
     flags, pitch, yaw, lean = sample
     return (0 <= flags <= _MOVEMENT_MASK and not (flags & _AIRBORNE and flags & _GROUNDED)
@@ -212,26 +227,31 @@ async def relay(host, bridge, transport):
 
 async def follow(client):
     mailbox, transport = client.bridge.local_bridge, client.transport
-    scope, previous, sent, received, sequence = None, None, 0., 0, 0
+    coverage = client.avatar_motion_coverage
+    scope, previous, received, sequence = None, None, 0, 0
     async for _ in network_ticks():
         if client.stopping:
             return
         game, now = client.last_game, time.monotonic()
         visit = client.stock_interaction_scope()
         current = _scope(game, visit[1]) if visit else None
-        if current != scope:
-            scope, previous, sent, received = current, None, 0., 0
+        binding = (visit, current[2]) if current else None
+        if current != scope or binding != coverage.binding:
+            scope, previous, received = current, None, 0
+            coverage.clear()
+            coverage.binding = binding
         sample = _local(mailbox.take_avatar_pose(), scope)
         packet = transport.take_avatar_pose()
         if scope is None:
             continue
-        if sample is not None and (sample != previous or now - sent >= _REFRESH):
+        if sample is not None and (sample != previous or now - coverage.sent_at >= _REFRESH):
             sequence = sequence % 4294967295 + 1
             if transport.send_avatar_pose(_HEADER.pack(_VERSION, scope[0], sequence) + _SAMPLE.pack(*sample)):
-                previous, sent = sample, now
+                previous, coverage.sent_at = sample, now
         decoded = _download(packet) if packet is not None else None
         if decoded and decoded[0][0] == scope[0] and decoded[0][1] > received:
             received = decoded[0][1]
+            coverage.received_at = now
             rows = decoded[1]
             rows.pop(_player(game, scope[3]), None)
             _project(mailbox, scope, received, rows)

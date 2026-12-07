@@ -3205,6 +3205,50 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             for held in (False, True, False, False)
         ])
 
+    async def test_live_motion_handles_sprint_edges_between_reliable_snapshots(self):
+        aim = native_player_avatar.LOCAL_AIM
+        request = AsyncMock(return_value={"ok": True, "gameplay": {}, "zone_epoch": "epoch", "zone": CROSSROADS})
+        client = self.guest(request)
+        client.zone_epoch, client.expected_zone = "epoch", CROSSROADS
+        client.last_game = {"state": "connected", "map": CROSSROADS, "save_scope": "save",
+                            aim: False, "player_local_sprint": False}
+        visit = ("session", "epoch", CROSSROADS, "pawn")
+        client.stock_interaction_scope = Mock(return_value=visit)
+        motion = client.avatar_motion_coverage
+        motion.binding = (visit, "save")
+        motion.sent_at = motion.received_at = 100.0
+        clock = Mock(return_value=100.0)
+
+        with patch.object(service, "time", SimpleNamespace(monotonic=clock)):
+            await client.refresh_gameplay(project=False)
+            for now, sprinting in ((100.1, True), (100.2, False), (100.3, True)):
+                clock.return_value = now
+                client.last_game["player_local_sprint"] = sprinting
+                await client.refresh_gameplay(project=False)
+            self.assertEqual(request.await_count, 1)
+
+            # An expired or partial feed releases a pending edge before the next poll.
+            clock.return_value = 100.41
+            motion.sent_at = 100.4
+            await client.refresh_gameplay(project=False)
+            self.assertEqual(request.await_count, 2)
+
+            # Polling still supplies the reliable fallback while the pose feed works.
+            clock.return_value = 100.92
+            motion.sent_at = motion.received_at = 100.9
+            await client.refresh_gameplay(project=False)
+
+            # Motion from a previous pawn cannot suppress updates from the current seat.
+            clock.return_value = 101.0
+            client.stock_interaction_scope.return_value = (*visit[:3], "replacement")
+            client.last_game["player_local_sprint"] = False
+            await client.refresh_gameplay(project=False)
+
+        self.assertEqual(request.await_args_list, [
+            call({"action": "snapshot", "avatar_aim": aimed, "sprinting": sprinting, "zone_epoch": "epoch"}, timeout=2)
+            for aimed, sprinting in ((False, False), (False, True), (False, True), (False, False))
+        ])
+
     async def test_snapshot_handoff_coalesces_aim_and_sprint_edges_while_waiting(self):
         zone = "CrossRoads"
         aim = native_player_avatar.LOCAL_AIM

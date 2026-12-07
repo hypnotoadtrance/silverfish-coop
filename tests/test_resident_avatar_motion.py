@@ -157,7 +157,8 @@ class ResidentAvatarMotionTests(unittest.IsolatedAsyncioTestCase):
         packet = struct.pack("!B16sI", 1, bytes.fromhex(EPOCH), 1) + own_row + host_row
         transport.take_avatar_pose.side_effect = [packet, packet, None]
         client = SimpleNamespace(last_game=game, bridge=SimpleNamespace(local_bridge=mailbox), transport=transport,
-                                 stopping=False, stock_interaction_scope=lambda: scope[0])
+                                 stopping=False, stock_interaction_scope=lambda: scope[0],
+                                 avatar_motion_coverage=motion.SnapshotCoverage())
 
         async def ticks():
             yield None

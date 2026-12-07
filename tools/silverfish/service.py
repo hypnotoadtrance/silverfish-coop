@@ -7394,6 +7394,7 @@ class Client:
         self.gameplay_change_wakeup: asyncio.TimerHandle | None = None
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
+        self.avatar_motion_coverage = resident_avatar_motion.SnapshotCoverage()
         self.last_sprint_sent = None
         self.last_aim_sent = None
         self.last_voice_sent = None
@@ -7556,6 +7557,7 @@ class Client:
         self.native_return_retry_allowed = False
         self.next_snapshot = 0.0
         self.last_snapshot_started = float("-inf")
+        self.avatar_motion_coverage.clear()
         self.last_sprint_sent = self.last_aim_sent = self.last_lighter_sent = self.last_visor_sent = None
         self.last_voice_sent = None
         self.last_avatar_sent = None
@@ -9001,7 +9003,8 @@ class Client:
                 avatar = None
         trigger = "periodic"
         if edges_only or now < self.next_snapshot:
-            if (sprint_changed or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
+            early_sprint = sprint_changed and not self.avatar_motion_coverage.active(self, now)
+            if (early_sprint or aim_changed or flashlight_changed or lighter_changed or visor_changed or voting
                     or voice_changed or avatar or departure):
                 trigger = "local_update"
             elif self.gameplay_change_ready():
