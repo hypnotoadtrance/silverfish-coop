@@ -330,7 +330,7 @@ class HostLayouts:
 
 
 class GuestPersonalActions:
-    """Send local inventory changes in stock order without delaying inventory input."""
+    """Relay stock results in order and let inventory proceed during a known quest table wait."""
 
     def __init__(self):
         self.scope = None
@@ -340,6 +340,9 @@ class GuestPersonalActions:
         self.last_sequences = {}
         self.next_retry = 0.0
         self.dialogue_template_attempts = 0
+        self._waiting_for_template = False
+        self._bypass = None
+        self._bypass_retry_at = 0.0
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -363,8 +366,29 @@ class GuestPersonalActions:
         self.last_sequences.clear()
         self.next_retry = 0.0
         self.dialogue_template_attempts = 0
+        self._waiting_for_template = False
+        self._bypass = None
+        self._bypass_retry_at = 0.0
         self.health_after = 0
         self.last_vitals_use = 0
+
+    @property
+    def inventory_pending(self) -> bool:
+        if self._waiting_for_template:
+            return any(not record.affects_quest_journal for record in self.pending)
+        return bool(self.pending)
+
+    def _next_report(self, now):
+        # Finish an independent report before resuming the original queue.
+        # In particular, a later turn-in may depend on this inventory change.
+        if self._bypass is not None:
+            return self._bypass if now >= self._bypass_retry_at else None
+        if now >= self.next_retry:
+            return self.pending[0]
+        if self._waiting_for_template:
+            self._bypass = next((record for record in self.pending if not record.affects_quest_journal), None)
+            return self._bypass
+        return None
 
     async def poll(self, client, active: bool) -> bool:
         scope = self.current_scope(client) if active else None
@@ -376,7 +400,14 @@ class GuestPersonalActions:
         if self.task is not None and self.task.done():
             retry = self.task.result()
             self.task = None
-            if retry:
+            if self._bypass is not None:
+                if retry:
+                    self._bypass_retry_at = time.monotonic() + .75
+                else:
+                    self.pending.remove(self._bypass)
+                    self._bypass = None
+                    self._bypass_retry_at = 0.0
+            elif retry:
                 self.next_retry = time.monotonic() + .75
             else:
                 self.pending.popleft()
@@ -391,8 +422,8 @@ class GuestPersonalActions:
                     self.last_sequences[record.action] = record.sequence
                     if record.affects_health and record.action == "native-resident-personal-consumable":
                         self.last_vitals_use = record.sequence
-        if self.task is None and self.pending and time.monotonic() >= self.next_retry:
-            self.task = asyncio.create_task(self._send(client, self.pending[0]))
+        if self.task is None and self.pending and (record := self._next_report(time.monotonic())) is not None:
+            self.task = asyncio.create_task(self._send(client, record))
             self.task.add_done_callback(lambda _: client.bridge.wake_guest_update())
         return bool(self.pending)
 
@@ -408,7 +439,8 @@ class GuestPersonalActions:
                     if not pending and native.get("native_resident_consumable_waiting") is not True:
                         break
                     if self.task is None:
-                        await asyncio.sleep(max(.02, self.next_retry - time.monotonic()))
+                        deadline = self._bypass_retry_at if self._bypass is not None else self.next_retry
+                        await asyncio.sleep(max(.02, deadline - time.monotonic()))
                     else:
                         await asyncio.shield(self.task)
         except TimeoutError as error:
@@ -423,6 +455,8 @@ class GuestPersonalActions:
     async def _send(self, client, record: PersonalInput) -> bool:
         if self.current_scope(client) != record.scope:
             return True
+        if record is not self._bypass:
+            self._waiting_for_template = False
         operation = record.operation(client.bridge.input_namespace)
         if self.pending_projection is not None and self.pending_projection[0] is record:
             return await self._finish(client, record, operation, self.pending_projection[1])
@@ -437,6 +471,8 @@ class GuestPersonalActions:
             if record.quest_activation and reason == "stock_dialogue_template_pending":
                 self.dialogue_template_attempts += 1
                 if self.dialogue_template_attempts < _DIALOGUE_TEMPLATE_ATTEMPTS:
+                    # The host definitively declined before changing the journal.
+                    self._waiting_for_template = True
                     return True
             if record.affects_quest_journal:
                 client.stock_quest_journal.applied = None

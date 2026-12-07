@@ -10822,7 +10822,8 @@ class Client:
                         if intent["sequence"] >= latest.get("native_guest_reload_intent", {}).get("sequence", 0):
                             latest = {**latest, "native_guest_reload_intent": intent}
                     if (game.get(NATIVE_RESIDENT_GUEST_STATUS) is not True
-                            or not (self.guest_personal_actions.pending or self.bridge.resident_personal_input_pending())):
+                            or not (self.guest_personal_actions.inventory_pending
+                                    or self.bridge.resident_personal_input_pending())):
                         await self.service_reload_input(True, latest)
                     if pending_reload and pending_reload[1]["sequence"] <= self.last_reload_intent:
                         pending_reload = None
@@ -10973,6 +10974,7 @@ class Client:
             else:
                 await self.project_world_loot()
             personal_pending = await self.guest_personal_actions.poll(self, active and inventory_ready)
+            personal_inventory_pending = personal_pending and self.guest_personal_actions.inventory_pending
             await self.projectile_prop_acks.sync(self, active and inventory_ready)
             if (not await self.cooked_meals.sync(self, active)
                     and not self.bridge.resident_personal_input_pending()
@@ -11002,7 +11004,7 @@ class Client:
                 if self.stopping:
                     break
             # The held-item report or shot can already refer to a newly moved slot.
-            if not await self.poll_stock_inventory(active, previews_only=True) and not personal_pending:
+            if not await self.poll_stock_inventory(active, previews_only=True) and not personal_inventory_pending:
                 await native_guest_weapon.service_equipment_selection(self, active and inventory_ready)
             if self.mindcore_carry:
                 await self.mindcore_carry.poll(active)

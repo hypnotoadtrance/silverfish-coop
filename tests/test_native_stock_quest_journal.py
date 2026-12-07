@@ -886,6 +886,65 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 client.stock_quest_journal.settle_activation.assert_called_once_with(
                     client, record.sequence, revision)
 
+    async def test_waiting_for_a_quest_table_releases_inventory_but_keeps_quest_order(self):
+        relay = layout.GuestPersonalActions()
+        self.addAsyncCleanup(relay.close)
+        activation = journal.DialogueInput(PHOTO_SCOPE, 7, "CustomContact|/CustomCampaign/Quests/Shared.Shared|1")
+        photo = journal.PhotoInput(PHOTO_SCOPE, 8, PHOTO_BODY)
+        edit = layout.LayoutInput(PHOTO_SCOPE, 1, "0:-:0123456789ABCDEF0123456789ABCDEF")
+        records = iter(([activation, photo], [edit]))
+        namespace = UUID(CHARACTER)
+        requests = []
+        template_available = False
+        inventory_available = False
+
+        async def deliver(action, operation, target):
+            record = next(record for record in (activation, photo, edit) if record.operation(namespace) == operation)
+            self.assertEqual((action, target), (record.action, record.target))
+            requests.append(record)
+            if record is activation and not template_available:
+                raise party.RuleError("stock_dialogue_template_pending")
+            if record is edit and not inventory_available:
+                raise party.RuleError("game_snapshot_unavailable")
+            return {record.result_key: {
+                "session": SESSION, "visit": VISIT, "map": PHOTO_MAP, "character": CHARACTER, "sequence": record.sequence,
+                record.body_key: record.body, "operation_id": operation, "status": "applied", "activation_revision": 1,
+            }}
+
+        client = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": PHOTO_SCOPE[2]},
+            stock_interaction_scope=lambda: (SESSION, VISIT, PHOTO_MAP, PHOTO_PAWN),
+            invite={"character_id": CHARACTER}, control=Mock(),
+            stock_quest_journal=SimpleNamespace(applied=True, settle_activation=Mock()),
+            bridge=SimpleNamespace(local_bridge=object(), input_namespace=namespace,
+                                   resident_personal_inputs=lambda **_: next(records, []), wake_guest_update=Mock()),
+            gameplay_action=AsyncMock(side_effect=deliver),
+        )
+        clock = Mock(return_value=50.)
+        with patch.object(layout, "time", SimpleNamespace(monotonic=clock)):
+            self.assertTrue(await relay.poll(client, True))
+            self.assertTrue(await relay.task)
+            self.assertFalse(relay.inventory_pending)
+            self.assertTrue(await relay.poll(client, True))
+            self.assertIsNotNone(relay.task, "The inventory edit should run while the quest waits for its table")
+            self.assertTrue(await relay.task)
+            await relay.poll(client, True)
+            self.assertEqual(requests, [activation, edit])
+            self.assertTrue(relay.inventory_pending)
+
+            template_available = inventory_available = True
+            clock.return_value = 51.
+            await relay.poll(client, True)
+            self.assertFalse(await relay.task)
+            await relay.poll(client, True)
+            self.assertFalse(await relay.task)
+            await relay.poll(client, True)
+            self.assertFalse(await relay.task)
+            self.assertFalse(await relay.poll(client, True))
+            self.assertEqual(requests, [activation, edit, edit, activation, photo])
+            self.assertFalse(relay.inventory_pending)
+            client.stock_quest_journal.settle_activation.assert_called_once_with(client, activation.sequence, 1)
+
     async def test_dialogue_turnin_keeps_the_selection_and_visit_through_stock_settlement(self):
         speaker = f"NPC_Guide_C {PHOTO_LEVEL}.NPC_Guide_C_1"
         selection = f"{speaker}|ModQuest"
