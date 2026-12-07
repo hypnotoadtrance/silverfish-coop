@@ -5693,6 +5693,7 @@ namespace
         loot::JunkSlots junk;
         std::string split_source;
         int split_remaining{};
+        std::size_t detached_rollover_capacity{};
     };
     thread_local std::vector<ResidentEscrow> resident_escrows;
     struct ResidentDropBodyBinding
@@ -5861,6 +5862,7 @@ namespace
         if (error.empty())
         {
             resident_escrows.back().adopted = true;
+            if (detached_rollover) resident_escrows.back().detached_rollover_capacity = capacity;
             if (!detached_rollover && rows_offset > junk_offset && crate && source.Get() == crate)
                 loot::queue_resident_junk(roster.world, roster.driver, stock, crate, scope, resident_escrows.back().junk);
         }
@@ -6031,19 +6033,29 @@ namespace
             claimant = member->pawn;
         }
         auto* crate = loot::find_resident_crate(roster.world, crate_name, true);
-        if (!owner || !claimant || !crate) return {false, "native_loot_claim_visit_unavailable"};
+        if (!owner || !claimant) return {false, "native_loot_claim_visit_unavailable"};
 
         const auto entry = find_resident_escrow(slot);
         RC::Unreal::UObject* scratch{};
+        std::size_t detached_capacity{};
         if (entry != resident_escrows.end())
         {
-            if (!entry->adopted || !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != crate_name ||
+            if (!entry->adopted || entry->drop || entry->bag ||
+                !escrow_belongs_to(*entry, roster, stock, scope) || entry->crate != crate_name ||
                 std::ranges::find(entry->rows, guid, &escrow::StockRow::guid) == entry->rows.end())
                 return {false, "native_loot_claim_escrow_scope"};
+            if (!crate)
+            {
+                detached_capacity = entry->detached_rollover_capacity;
+                if (!detached_capacity || loot::streamed_crate_roll_status(roster.world, stock, crate_name) !=
+                    loot::CrateReplenishment::retained)
+                    return {false, "native_loot_claim_visit_unavailable"};
+            }
             scratch = entry->save.Get();
         }
         else
         {
+            if (!crate) return {false, "native_loot_claim_visit_unavailable"};
             const auto loaded = save::prepare_detached_guest_generation(roster.world, roster.controller, roster.pawn,
                 stock, scope, slot);
             if (!loaded.save) return {false, loaded.reason};
@@ -6055,7 +6067,7 @@ namespace
             if (!kept.accepted) return {false, kept.message};
         }
         retained = true;
-        return escrow::claim_stock_row(roster.world, claimant, owner, stock, scratch, crate, guid);
+        return escrow::claim_stock_row(roster.world, claimant, owner, stock, scratch, crate, guid, detached_capacity);
     }
 
     void append_loot_columns(std::string& output, std::initializer_list<std::string_view> columns)

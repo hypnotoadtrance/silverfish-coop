@@ -160,20 +160,29 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
 
         roll = native_loot.public_roll(await wait_for(replacement, "the guest's roll while the host room is absent"))
         check_roll(roll, character, CROSSROADS, crate)
+        item, _ = select_claim(roll)
+        assert item["class_path"] == "/Game/Classes/Items/Item_Bandage.Item_Bandage_C", roll
         assert worker.party[native_loot.RETIRED][original["id"]] == crate
         assert await fixture.action(197, "timed-observe") == b"timed-crate-unloaded"
         runtime.write_json(shared / "b-timed-crate-replenished-roll.json", {**identity, "roll": roll, "host_unloaded": True})
+        pickup = await host_claim(shared, fixture, engine, worker, identity, character, pawn, checkpoint,
+                                  stem="timed-crate-replenished", roll=roll)
+        assert await fixture.action(197, "timed-observe") == b"timed-crate-unloaded"
+        claimed = native_loot.published_for_host(worker, CROSSROADS)[crate]
+        assert claimed["id"] == roll["id"] and any(row["guid"] == item["guid"] and row["claimed_by"] == character
+                                                    for row in claimed["items"])
         assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
         stock = await observe_timed_crate(fixture)
         assert stock["crate"] == crate and stock["recreated"] and stock["exhausted"] and stock["active"], stock
-        assert native_loot.published_for_host(worker, CROSSROADS).get(crate) == roll
+        assert native_loot.published_for_host(worker, CROSSROADS).get(crate) == claimed
         await restore_timed_stage(fixture, pawn)
         runtime.write_json(shared / "b-timed-crate-replenished-ready.json", {**identity, "days": days, "stock": stock})
         await wait_message(shared, "a-timed-crate-finished.json", identity)
         assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
         runtime.write_json(shared / "b-stock-timed-crate-proof.json",
                            {**identity, "old_roll": original, "new_roll": roll, "days": days,
-                            "before_expiry": prior, "after_expiry": early, "verified": True})
+                            "before_expiry": prior, "after_expiry": early, "pickup": pickup,
+                            "host_unloaded_at_pickup": True, "verified": True})
     finally:
         await fixture.action(187, pawn)
         await unload_timed_room(fixture)
@@ -239,6 +248,8 @@ async def guest_timed_streamed_crate(shared, fixture, client, identity):
         stage = await wait_message(shared, "b-timed-crate-replenished-stage.json", identity)
         await await_stock_guest_prop_approach(client, stage["position"], identity=identity, tolerance=35,
                                               label="the guest near the replenished timed crate")
+        setup = await fixture.action(197, "timed-prepare-item")
+        assert setup == b"timed-crate-pickup-loot-prepared", setup
         pressed = await fixture.action(197, "timed-press")
         assert pressed == PRESSED, pressed
         host = await wait_message(shared, "b-timed-crate-replenished-roll.json", identity, timeout=16)
@@ -248,6 +259,7 @@ async def guest_timed_streamed_crate(shared, fixture, client, identity):
                        "the guest receiving the replenished roll while the host room is absent")
         stock = await observe_timed_crate(fixture)
         assert stock["exhausted"] and not stock["active"], stock
+        await guest_claim(shared, fixture, client, identity, stem="timed-crate-replenished", roll=roll)
         await wait_message(shared, "b-timed-crate-replenished-ready.json", identity)
         runtime.write_json(shared / "a-timed-crate-finished.json", {**identity, "roll": roll})
     finally:
@@ -908,7 +920,7 @@ async def guest_claim(shared, fixture, client, identity, *, stem="stock-crate", 
                 shared, fixture, client, identity, roll, "after-show", before=pre_hide_focus, stem=stem)
             assert pressed, f"The restored container item did not receive stock Interact from {pre_hide_focus!r}"
             requested, input_source = pressed["requested_unix"], "interact"
-        elif native_loot.runtime_crate(crate):
+        elif native_loot.runtime_crate(crate) or stem == "timed-crate-replenished":
             requested, input_source = await press_projected_crate_pickup(
                 shared, fixture, identity, replica["actor"], stem, allow_nearby=True)
         else:
@@ -962,7 +974,7 @@ async def host_claim(shared, fixture, engine, host, identity, character, pawn, c
         return rows[0] if rows else None
 
     recovered = False
-    if stem == "stock-crate":
+    if stem in {"stock-crate", "timed-crate-replenished"}:
         command = engine.bridge.local_bridge.command
         applied, reads = [], []
         apply_action, read_action = (action.encode("ascii") for action in (native_loot.CLAIM, native_loot.CLAIM_RECOVER))

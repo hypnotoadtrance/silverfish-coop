@@ -1027,7 +1027,8 @@ namespace
 
     template <bool enemy, bool merge_only, typename Qualify>
     silverfish::loot_escrow::ClaimResult claim_row(const Qualify& qualify, Address scratch, Address container,
-                                                 const Guid& guid, bool include_row, std::string_view pickup_flag = {})
+                                                 const Guid& guid, bool include_row, std::string_view pickup_flag = {},
+                                                 int detached_capacity = max_escrow)
     {
         using silverfish::loot_escrow::ClaimResult;
         const auto refuse = [](std::string_view status) -> ClaimResult {
@@ -1036,7 +1037,7 @@ namespace
         Owner owner;
         if (!qualify(owner)) return refuse("native_loot_exact_claimant_unavailable");
         const int capacity = container
-            ? silverfish::shared_loot::qualified_container_capacity(container, owner.world) : max_escrow;
+            ? silverfish::shared_loot::qualified_container_capacity(container, owner.world) : detached_capacity;
         if (!capacity) return refuse("native_loot_escrow_container_source_unqualified");
         Inventory inventory;
         if (!inventory.bind()) return refuse("native_loot_inventory_schema_unavailable");
@@ -1340,9 +1341,10 @@ namespace silverfish::loot_escrow
 
     ClaimResult claim_stock_row(Unreal::UWorld* world, Unreal::UObject* pawn, Unreal::UObject* save,
                                 Unreal::UObject* stock, Unreal::UObject* scratch, Unreal::UObject* crate,
-                                std::string_view identity)
+                                std::string_view identity, std::size_t detached_capacity)
     {
-        if (!Unreal::IsInGameThreadRaw() || !world || !pawn || !save || !stock || !scratch || !crate)
+        if (!Unreal::IsInGameThreadRaw() || !world || !pawn || !save || !stock || !scratch ||
+            (crate ? detached_capacity != 0 : !detached_capacity || detached_capacity > max_container_slots))
             return {false, "native_loot_escrow_claim_unavailable"};
         const auto guid = parse_guid(identity);
         if (guid == Guid{}) return {false, "native_loot_exact_escrow_guid_required"};
@@ -1365,7 +1367,7 @@ namespace silverfish::loot_escrow
             }
 
             auto result = claim_row<false, false>(qualify, reinterpret_cast<Address>(scratch),
-                                                  reinterpret_cast<Address>(crate), guid, true);
+                reinterpret_cast<Address>(crate), guid, true, {}, static_cast<int>(detached_capacity));
             refresh_required = refresh && result.accepted && result.status != "already_claimed" &&
                 result.status != "cash_credited";
             if (!refresh_required) return result;

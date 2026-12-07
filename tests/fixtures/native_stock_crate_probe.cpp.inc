@@ -1151,6 +1151,51 @@ namespace
 #endif
 
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
+    std::string timed_crate_prepare_pickup(U::UObject* crate)
+    {
+        auto* base = find<U::UClass>(STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C"));
+        auto* bandage = find<U::UClass>(STR("/Game/Classes/Items/Item_Bandage.Item_Bandage_C"));
+        auto* rate = field<U::FDoubleProperty>(crate, STR("SpawnChance_Item"));
+        auto* table = field<U::FMapProperty>(crate, STR("Loot Table_Items"));
+        auto* key = table ? U::CastField<U::FClassProperty>(table->GetKeyProp()) : nullptr;
+        auto* weight = table ? U::CastField<U::FDoubleProperty>(table->GetValueProp()) : nullptr;
+        auto* defaults = crate->GetClassPrivate()->GetClassDefaultObject().Get();
+        if (!live(base) || !live(bandage) || !bandage->IsChildOf(base) || !rate ||
+            !table || table->GetSize() != sizeof(U::FScriptMap) ||
+            !key || key->GetMetaClass().Get() != base || key->GetSize() != sizeof(void*) ||
+            key->GetArrayDim() != 1 || key->GetOffset_Internal() != 0 ||
+            !weight || weight->GetSize() != sizeof(double) || weight->GetArrayDim() != 1 ||
+            !defaults || defaults == crate || !defaults->HasAnyFlags(U::RF_ClassDefaultObject))
+            return "timed-crate-pickup-loot-schema-unavailable";
+        const auto previous = rate->GetPropertyValueInContainer(crate);
+        auto* rows = table->ContainerPtrToValuePtr<U::FScriptMap>(crate);
+        const auto maximum = rows->GetMaxIndex();
+        if (rows == table->ContainerPtrToValuePtr<U::FScriptMap>(defaults) ||
+            rows->Num() < 1 || maximum > 128 || !std::isfinite(previous) || previous < 0. || previous > 1.)
+            return "timed-crate-pickup-loot-preimage-unavailable";
+        const auto layout = U::FScriptMap::GetScriptLayout(key->GetSize(), key->GetMinAlignment(),
+            weight->GetSize(), weight->GetMinAlignment());
+        if (weight->GetOffset_Internal() != 0 && weight->GetOffset_Internal() != layout.ValueOffset)
+            return "timed-crate-pickup-loot-layout-unavailable";
+
+        // Change only this disposable instance's draw inputs. The game still
+        // selects, spawns and positions the bandage on normal Interact.
+        for (int index = 0; index < maximum; ++index)
+            if (rows->IsValidIndex(index)) rows->RemoveAt(index, layout);
+        const auto selected = rows->AddUninitialized(layout);
+        auto* pair = static_cast<std::byte*>(rows->GetData(selected, layout));
+        key->InitializeValue(pair);
+        key->SetObjectPropertyValue(pair, bandage);
+        weight->SetPropertyValue(pair + layout.ValueOffset, 1.);
+        rows->Rehash(layout, [&](const void* value) { return key->GetValueTypeHash(value); });
+        rate->SetPropertyValueInContainer(crate, 1.);
+        if (rows->Num() != 1 || key->GetObjectPropertyValue(pair) != bandage ||
+            weight->GetPropertyValue(pair + layout.ValueOffset) != 1. ||
+            rate->GetPropertyValueInContainer(crate) != 1.)
+            return "timed-crate-pickup-loot-readback-unverified";
+        return "timed-crate-pickup-loot-prepared";
+    }
+
     std::string timed_stream_crate(const Seat& seat, U::UWorld* world, U::AActor* pawn, bool host,
         std::string_view verb, std::string_view argument)
     {
@@ -1271,6 +1316,8 @@ namespace
             return std::format("timed-crate-observed\t{}\t{}\t{}\t{}\t{}\t{}", RC::to_utf8_string(path),
                 exhausted, marked(), replaced, rows.Num(), active.find(rows, persistent_key) >= 0);
         }
+        if (!host && !exhausted && !marked() && verb == "timed-prepare-item")
+            return timed_crate_prepare_pickup(crate);
         if (!exhausted && (verb == "timed-stage" || verb == "timed-press"))
         {
             auto* box = object_field(crate, STR("Box"));

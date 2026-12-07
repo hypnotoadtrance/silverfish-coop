@@ -52,7 +52,7 @@ namespace silverfish::loot_escrow
                                        std::span<const StockRow> rows);
     ClaimResult claim_stock_row(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn, RC::Unreal::UObject* save,
                                 RC::Unreal::UObject* stock, RC::Unreal::UObject* scratch,
-                                RC::Unreal::UObject* crate, std::string_view guid);
+                                RC::Unreal::UObject* crate, std::string_view guid, std::size_t detached_capacity);
 
     // A local stock drop already debited the source. Only update the host's
     // detached copy of a guest backpack and verify the typed escrow row.
