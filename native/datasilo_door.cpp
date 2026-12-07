@@ -134,8 +134,10 @@ namespace
         if (live(driver) && object(driver, STR("World")) == world &&
             (actor->GetLevel() == object(world, STR("PersistentLevel")) ||
                 silverfish::native_zone::visible_actor_level(actor, world))) return world;
-        // A streamed actor can report its asset world. The armed input lease
-        // supplies the actual listen world even for an independently loaded level.
+        // Instance actors can return the template world. The visible level
+        // identifies the resident world even after the original input lease ends.
+        auto* level_world = U::Cast<U::UWorld>(object(actor->GetLevel(), STR("OwningWorld")));
+        if (silverfish::native_zone::visible_actor_level(actor, level_world)) return level_world;
         auto* listen_world = silverfish::native_interaction_input::current_listen_world();
         return silverfish::native_zone::visible_actor_level(actor, listen_world) ? listen_world : nullptr;
     }

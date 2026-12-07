@@ -4,6 +4,7 @@
 #include "electronic_locker.hpp"
 #include "guest_item.hpp"
 #include "interaction_input.hpp"
+#include "session_observation.hpp"
 #include "shared_loot.hpp"
 #include "stock_alert.hpp"
 #include "stock_power.hpp"
@@ -277,6 +278,7 @@ namespace
         std::string identity;
         bool hinged{}, restore_on_load{};
         Clock::time_point retry;
+        bool pending_stock_pick{};
     };
     U::FWeakObjectPtr unlock_world, guest_unlock_world;
     std::deque<CrateUnlock> crate_unlocks;
@@ -366,7 +368,7 @@ namespace
         return identity.starts_with("stream:") || identity.find('|') != identity.npos;
     }
 
-    void remember_lockpick_unlock(U::UObject* actor, U::UWorld* world, bool hinged)
+    void store_lockpick_unlock(U::UWorld* world, CrateUnlock row)
     {
         if (unlock_world.Get() != world)
         {
@@ -374,10 +376,6 @@ namespace
             crate_unlocks.clear();
             unlock_cursor = 0;
         }
-        if (std::ranges::any_of(crate_unlocks, [actor](const auto& row) { return row.crate.Get() == actor; })) return;
-        auto identity = lockpick_actor(actor, world, hinged);
-        if (identity.empty()) return;
-        CrateUnlock row{actor, static_cast<U::AActor*>(actor)->GetLevel(), std::move(identity), hinged};
         const auto previous = std::ranges::find(crate_unlocks, row.identity, &CrateUnlock::identity);
         if (previous != crate_unlocks.end()) *previous = std::move(row);
         else
@@ -385,6 +383,31 @@ namespace
             if (crate_unlocks.size() == 128) crate_unlocks.pop_front();
             crate_unlocks.push_back(std::move(row));
         }
+    }
+
+    void remember_lockpick_unlock(U::UObject* actor, U::UWorld* world, bool hinged)
+    {
+        if (unlock_world.Get() == world &&
+            std::ranges::any_of(crate_unlocks, [actor](const auto& row) { return row.crate.Get() == actor; })) return;
+        auto identity = lockpick_actor(actor, world, hinged);
+        if (!identity.empty())
+            store_lockpick_unlock(world, {actor, static_cast<U::AActor*>(actor)->GetLevel(), std::move(identity), hinged});
+    }
+
+    bool lockpick_room_unavailable(U::UWorld* world, std::string_view identity, bool hinged)
+    {
+        if (hinged && !identity.starts_with("stream:")) return false;
+        const auto part = identity.rfind(' ');
+        if (part == identity.npos) return false;
+        auto path = identity.substr(part + 1);
+        if (!hinged)
+        {
+            const auto split = path.find('|');
+            if (split == path.npos || path.substr(0, split) != silverfish::session_observation::world_package(world))
+                return false;
+            path.remove_prefix(split + 1);
+        }
+        return silverfish::native_zone::registered_streamed_actor_unavailable(world, path);
     }
 
     void observe_latch_press(Iteration& call, U::UObject* latch, U::UFunction* method, const void* args)
@@ -444,6 +467,15 @@ namespace
         }
         return stock_function(owner, call, 1, 1) && parameter<U::FBoolProperty>(call, STR("ShowMessage"), 0)
             ? call : nullptr;
+    }
+
+    bool apply_stock_pick(U::UObject* actor, U::UFunction* action)
+    {
+        const U::FWeakObjectPtr target{actor};
+        std::byte argument{};
+        parameter<U::FBoolProperty>(action, STR("ShowMessage"), 0)->SetPropertyValueInContainer(&argument, false);
+        actor->ProcessEvent(action, &argument);
+        return target.Get() == actor && boolean(actor, STR("Locked"), false);
     }
 
     bool restore_observed_unlock(U::UObject* actor, bool hinged)
@@ -1186,8 +1218,10 @@ namespace silverfish::native_loot_crate_input
                 return row.identity == request ? row.result : "stock_lockpick_refused_operation";
 
         auto* actor = find_lockpick_actor(world, identity, hinged);
-        if (!actor || !field<U::FBoolProperty>(actor, STR("Locked"))) return "stock_lockpick_refused_container";
-        const bool needs_unlock = unlocked && boolean(actor, STR("Locked"), true);
+        const bool parked = !actor && lockpick_room_unavailable(world, identity, hinged);
+        if (!parked && (!actor || !field<U::FBoolProperty>(actor, STR("Locked"))))
+            return "stock_lockpick_refused_container";
+        const bool needs_unlock = actor && unlocked && boolean(actor, STR("Locked"), true);
         auto* action = needs_unlock ? stock_pick_lock(actor, hinged) : nullptr;
         if (needs_unlock && !action) return "stock_lockpick_refused_lock";
 
@@ -1203,15 +1237,21 @@ namespace silverfish::native_loot_crate_input
             saved.result = accounting.status;
             return saved.result;
         }
-        if (action && target.Get() == actor)
+        if (parked)
         {
-            std::byte argument{};
-            parameter<U::FBoolProperty>(action, STR("ShowMessage"), 0)->SetPropertyValueInContainer(&argument, false);
-            actor->ProcessEvent(action, &argument);
+            const bool already_unlocked = unlock_world.Get() == world && std::ranges::any_of(crate_unlocks,
+                [identity, hinged](const auto& row) { return row.hinged == hinged && row.identity == identity; });
+            if (unlocked && !already_unlocked)
+                store_lockpick_unlock(world, {{}, {}, std::string{identity}, hinged, true, {}, true});
+            saved.result = unlocked || already_unlocked ? "unlocked:" : "locked:";
         }
-        if (target.Get() != actor || (unlocked && !boolean(actor, STR("Locked"), false))) return saved.result;
-        if (unlocked) remember_lockpick_unlock(actor, world, hinged);
-        saved.result = boolean(actor, STR("Locked"), true) ? "locked:" : "unlocked:";
+        else
+        {
+            if (target.Get() != actor || (action && !apply_stock_pick(actor, action))) return saved.result;
+            if (unlocked && !boolean(actor, STR("Locked"), false)) return saved.result;
+            if (unlocked) remember_lockpick_unlock(actor, world, hinged);
+            saved.result = boolean(actor, STR("Locked"), true) ? "locked:" : "unlocked:";
+        }
         saved.result.append(stale ? "pick-stack-stale" : std::to_string(accounting.remaining));
         return saved.result;
     }
@@ -1243,11 +1283,32 @@ namespace silverfish::native_loot_crate_input
             ++attempts;
             row.retry = now + std::chrono::milliseconds{500};
             auto* actor = find_lockpick_actor(world, row.identity, row.hinged);
-            if (!actor || !restore_observed_unlock(actor, row.hinged)) continue;
+            if (!actor)
+            {
+                // A reported actor must resolve in its exact room once that room is visible.
+                if (row.pending_stock_pick && !lockpick_room_unavailable(world, row.identity, row.hinged))
+                    row.identity.clear();
+                continue;
+            }
+            if (row.pending_stock_pick)
+            {
+                row.pending_stock_pick = false;
+                if (!boolean(actor, STR("Locked"), false))
+                {
+                    auto* action = stock_pick_lock(actor, row.hinged);
+                    if (!action || !apply_stock_pick(actor, action))
+                    {
+                        row.identity.clear();
+                        continue;
+                    }
+                }
+            }
+            else if (!restore_observed_unlock(actor, row.hinged)) continue;
             row.crate = actor;
             row.level = static_cast<U::AActor*>(actor)->GetLevel();
             row.restore_on_load = false;
         }
+        std::erase_if(crate_unlocks, [](const auto& row) { return row.identity.empty(); });
         for (const auto& row : crate_unlocks)
         {
             frame.append("native-resident-crate-unlocked\t").append(area).push_back('\t');

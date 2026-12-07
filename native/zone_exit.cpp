@@ -592,29 +592,38 @@ namespace
         return level && static_cast<Unreal::AActor*>(actor)->GetLevel() == level;
     }
 
-    Unreal::UObject* loaded_streaming_level(Unreal::UWorld* world, const Unreal::FName& package)
+    Unreal::UObject* streaming_level_descriptor(Unreal::UWorld* world, const Unreal::FName& package)
     {
         auto* statics = find<Unreal::UObject>(STR("/Script/Engine.Default__GameplayStatics"));
         auto* lookup = find<Unreal::UFunction>(STR("/Script/Engine.GameplayStatics:GetStreamingLevel"));
-        auto* loaded = find<Unreal::UFunction>(STR("/Script/Engine.LevelStreaming:GetLoadedLevel"));
-        if (!statics || !lookup || !loaded) return nullptr;
+        if (!statics || !lookup) return nullptr;
         struct
         {
             Unreal::UObject* context;
             Unreal::FName package;
             Unreal::UObject* result{};
         } args{world, package};
-        Unreal::UObject* result{};
         if (lookup->GetNumParms() != 3 || lookup->GetParmsSize() != sizeof(args) ||
             !lookup->GetReturnProperty() || lookup->GetReturnProperty()->GetOffset_Internal() != offsetof(decltype(args), result) ||
             !field<Unreal::FObjectProperty>(lookup, STR("WorldContextObject")) ||
-            !field<Unreal::FNameProperty>(lookup, STR("PackageName")) ||
-            loaded->GetNumParms() != 1 || loaded->GetParmsSize() != sizeof(result) ||
-            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return nullptr;
+            !field<Unreal::FNameProperty>(lookup, STR("PackageName"))) return nullptr;
         statics->ProcessEvent(lookup, &args);
-        if (!live_object(args.result)) return nullptr;
-        args.result->ProcessEvent(loaded, &result);
+        return live_object(args.result) ? args.result : nullptr;
+    }
+
+    Unreal::UObject* level_from_streaming_descriptor(Unreal::UObject* descriptor)
+    {
+        auto* loaded = find<Unreal::UFunction>(STR("/Script/Engine.LevelStreaming:GetLoadedLevel"));
+        Unreal::UObject* result{};
+        if (!descriptor || !loaded || loaded->GetNumParms() != 1 || loaded->GetParmsSize() != sizeof(result) ||
+            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return nullptr;
+        descriptor->ProcessEvent(loaded, &result);
         return live_object(result) ? result : nullptr;
+    }
+
+    Unreal::UObject* loaded_streaming_level(Unreal::UWorld* world, const Unreal::FName& package)
+    {
+        return level_from_streaming_descriptor(streaming_level_descriptor(world, package));
     }
 
     bool level_visible(Unreal::UObject* level)
@@ -2786,22 +2795,50 @@ namespace silverfish::native_zone
         return level && level_visible(level);
     }
 
-    static Unreal::AActor* lookup_level_actor(Unreal::UWorld* world, std::string_view path, bool visible, bool streamed_only)
+    struct LevelActorPath
     {
-        constexpr std::string_view level_separator{":PersistentLevel."};
-        if (!Unreal::IsInGameThreadRaw() || !live_object(world) || path.size() > 384 ||
-            !Unreal::UnrealInitializer::ShouldUseHashTables() || !Unreal::FUObjectHashTables::IsAvailable())
-            return nullptr;
-        const auto level = path.find(level_separator);
+        std::string_view owner, package, leaf;
+    };
+
+    static std::optional<LevelActorPath> level_actor_path(std::string_view path)
+    {
+        constexpr std::string_view separator{":PersistentLevel."};
+        const auto level = path.find(separator);
         const auto owner = path.substr(0, level);
         const auto dot = owner.find('.');
-        if (level == path.npos || dot == owner.npos) return nullptr;
+        if (path.size() > 384 || level == path.npos || dot == owner.npos) return {};
         const auto package = owner.substr(0, dot);
-        const auto world_export = owner.substr(dot + 1);
-        const auto leaf = path.substr(level + level_separator.size());
+        const auto leaf = path.substr(level + separator.size());
+        if (!world_path::package(package) || !exit_token(RC::to_wstring(owner.substr(dot + 1))) ||
+            !exit_token(RC::to_wstring(leaf))) return {};
+        return LevelActorPath{owner, package, leaf};
+    }
+
+    bool registered_streamed_actor_unavailable(Unreal::UWorld* world, std::string_view path)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live_object(world)) return false;
+        const auto parsed = level_actor_path(path);
+        if (!parsed) return false;
+        const auto current = RC::to_utf8_string(world->GetPathName());
+        if (parsed->package == std::string_view{current}.substr(0, current.find('.'))) return false;
+        const auto package_text = RC::to_wstring(parsed->package);
+        const Unreal::FName name{package_text.c_str(), Unreal::FNAME_Find};
+        if (name.IsNone()) return false;
+        auto* descriptor = streaming_level_descriptor(world, name);
+        if (!descriptor) return false;
+        auto* loaded = level_from_streaming_descriptor(descriptor);
+        return !loaded || !level_visible(loaded);
+    }
+
+    static Unreal::AActor* lookup_level_actor(Unreal::UWorld* world, std::string_view path, bool visible, bool streamed_only)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live_object(world) ||
+            !Unreal::UnrealInitializer::ShouldUseHashTables() || !Unreal::FUObjectHashTables::IsAvailable())
+            return nullptr;
+        const auto parsed = level_actor_path(path);
+        if (!parsed) return nullptr;
+        const auto [owner, package, leaf] = *parsed;
         const auto world_path = RC::to_utf8_string(world->GetPathName());
-        if (!silverfish::world_path::package(package) || !exit_token(RC::to_wstring(world_export)) ||
-            !exit_token(RC::to_wstring(leaf))) return nullptr;
         auto* persistent = read_object(field<Unreal::FObjectProperty>(world, STR("PersistentLevel")), world);
         auto* owned_level = persistent;
         if (owner == world_path)
