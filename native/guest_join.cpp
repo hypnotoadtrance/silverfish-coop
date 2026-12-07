@@ -105,6 +105,7 @@ namespace
         bool ordinary{}, ordinary_return_requested{};
         U::FWeakObjectPtr ordinary_instance;
         std::optional<RecoveryArrival> recovery;
+        std::string ordinary_request;
 
         save::GuestStart start() const
         {
@@ -687,7 +688,7 @@ save::TitleResult join::begin(const title::Input& current, std::string_view id, 
 
 static save::TitleResult begin_ordinary_guest(const title::Input& current, std::string_view id,
     std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
-    U::UObject* prepared_save, const std::optional<save::GuestStart>& start)
+    U::UObject* prepared_save, const std::optional<save::GuestStart>& start, std::string_view request = {})
 {
     if (!U::IsInGameThreadRaw() || !visit_id(id) || !visit_id(session) || !visit_id(visit) ||
         !silverfish::world_path::package(map) || map == title_map || !port ||
@@ -739,6 +740,7 @@ static save::TitleResult begin_ordinary_guest(const title::Input& current, std::
     guest->held_visit = std::move(previous);
     guest->ordinary = true;
     guest->ordinary_instance = ownership->instance;
+    guest->ordinary_request = request;
     guest->deadline = Clock::now() + ordinary_join_timeout;
     if (travel::request(*departure)) return {true, true, "client travel requested"};
     if (auto held = std::move(guest->held_visit)) guest.emplace(std::move(*held));
@@ -757,17 +759,34 @@ save::TitleResult join::begin_ordinary(const title::Input& current, std::string_
 
 save::TitleResult join::begin_ordinary(const title::Input& current, std::string_view id,
     std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
-    const std::optional<save::GuestStart>& start)
+    const std::optional<save::GuestStart>& start, std::string_view request)
 {
-    return begin_ordinary_guest(current, id, session, visit, map, port, nullptr, start);
+    return begin_ordinary_guest(current, id, session, visit, map, port, nullptr, start, request);
 }
 
-save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<title::Input>& current, std::string_view id)
+save::TitleResult join::return_ordinary(U::UWorld* world, const std::optional<title::Input>& current,
+    std::string_view id, std::string_view pending_request)
 {
     if (!U::IsInGameThreadRaw() || !ordinary_active() || guest->closing || guest->id != id || save::selected_id() != id)
         return refused("The co-op save scope did not match");
     if (!world || (current && current->world != world) || !guest->save.Get())
         return refused("The current native guest view is unavailable");
+    if (!pending_request.empty())
+    {
+        if (guest->ordinary_request != pending_request)
+            return refused("The stock guest join attempt changed before recovery");
+        if (guest->stage == Stage::joining)
+        {
+            // The pawn can bind between publishing joining status and receiving the retry.
+            guest->next_poll = {};
+            const bool changed = poll(world, current);
+            if (guest->stage == Stage::connected) return {true, changed, joined_before_return};
+        }
+        else if (guest->stage == Stage::connected)
+        {
+            return {true, false, joined_before_return};
+        }
+    }
     const bool exact_arrival = owns_unbound_arrival(world);
     if (!current && !exact_arrival && guest->stage != Stage::disconnected && !returning_to_title())
         return refused("The current native guest view is unavailable");

@@ -98,9 +98,11 @@ namespace silverfish::native_guest_join
     // Prepare or retain the private save before accepting a scoped native guest visit.
     native_save_scope::TitleResult begin_ordinary(const native_title_entry::Input& title, std::string_view id,
         std::string_view session, std::string_view visit, std::string_view map, std::uint16_t port,
-        const std::optional<native_save_scope::GuestStart>& start);
+        const std::optional<native_save_scope::GuestStart>& start, std::string_view request = {});
+    inline constexpr std::string_view joined_before_return = "stock native guest joined before recovery";
     native_save_scope::TitleResult return_ordinary(RC::Unreal::UWorld* world,
-        const std::optional<native_title_entry::Input>& current, std::string_view id);
+        const std::optional<native_title_entry::Input>& current, std::string_view id,
+        std::string_view pending_request = {});
     // Retire the held ordinary owner before the worker releases the save route.
     native_save_scope::TitleResult finish_ordinary(const native_title_entry::Input& title, std::string_view id);
     // Leave the connected world via stock travel and retain the guest save at

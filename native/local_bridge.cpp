@@ -5283,7 +5283,7 @@ namespace
                     !silverfish::world_path::package(value[5]) || save::selected_id() != scope)
                     return reject("The authenticated guest visit is invalid");
                 const auto start = plan ? std::optional{plan->start} : std::nullopt;
-                const auto outcome = guest::begin_ordinary(*input, scope, value[3], value[4], value[5], *port, start);
+                const auto outcome = guest::begin_ordinary(*input, scope, value[3], value[4], value[5], *port, start, value[0]);
                 if (!outcome.accepted) return outcome;
                 phase::update_phase(phase::PhaseAction::join);
                 event.kind = "joined";
@@ -5307,23 +5307,26 @@ namespace
 
             case NativeCommand::resident_guest_return:
             {
-                if ((fields.count != 3 && (native_status || fields.count != 4 || value[3] != "covered")) ||
+                const bool pending = native_status && fields.count == 4 && native_scope_id(value[3]);
+                const bool covered = !native_status && fields.count == 4 && value[3] == "covered";
+                if ((fields.count != 3 && !pending && !covered) || (pending && !guest::ordinary_active()) ||
                     (save::active() && save::selected_id() != scope))
                     return reject("The co-op guest return did not match its save scope");
                 save::TitleResult result;
                 if (guest::ordinary_active())
-                    result = guest::return_ordinary(input ? input->world : startup::command_world(engine), input, scope);
+                    result = guest::return_ordinary(input ? input->world : startup::command_world(engine), input, scope,
+                        pending ? value[3] : std::string_view{});
                 else
                 {
                     const auto stock = title::observe(*input);
                     if (guest::active() || !stock || !stock->ready()) return reject("The stock guest return is unavailable");
                     result = {true, false, "leaving session"};
                 }
-                if (!result.accepted) return result;
+                if (!result.accepted || result.message == guest::joined_before_return) return result;
                 if (native_status) silverfish::native_session_exit_input::clear_guest();
                 phase::update_phase(phase::PhaseAction::leave);
                 event.kind = "returning";
-                event.covered = fields.count == 4;
+                event.covered = covered;
                 return {true, result.mutated, "leaving session"};
             }
 

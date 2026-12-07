@@ -112,7 +112,7 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
 
     def timed_out_before_destination(self):
         client = self.client
-        client.pending_game_join = self.visit, 10
+        client.pending_game_join = self.visit, 10, "a" * 32
         client.bridge.snapshot.return_value = dict(self.frame(11), map=MENU)
         client.bridge.resident_guest_lifecycle = client.bridge.resident_guest_native_status = True
         client.bridge.process = SimpleNamespace(poll=Mock(return_value=None))
@@ -127,7 +127,7 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         client = self.timed_out_before_destination()
         with self.assertRaisesRegex(RuntimeError, "return was refused"):
             await Client.reconcile_game(client)
-        self.assertEqual(client.pending_game_join, (self.visit, 10))
+        self.assertEqual(client.pending_game_join, (self.visit, 10, "a" * 32))
         client.bridge.command.assert_awaited_once()
 
         arrived = dict(self.frame(12), state="connected", server_connection=True)
@@ -135,6 +135,33 @@ class InitialEntryRetryTests(IsolatedAsyncioTestCase):
         await Client.reconcile_game(client)
         client._complete_game_link.assert_called_once_with(arrived)
         client.bridge.command.assert_awaited_once()
+        client.open_game_link.assert_not_awaited()
+        self.assertFalse(client.stopping)
+
+    async def test_return_queued_during_late_binding_keeps_the_exact_guest_join(self):
+        client = self.timed_out_before_destination()
+        arrived = dict(self.frame(12), state="connected", server_connection=True)
+
+        async def return_after_pawn_bound(action, scope, *guard, **options):
+            # The last worker frame is still joining when the native command runs.
+            self.assertEqual((action, scope, *guard), ("native-resident-guest-return", self.scope, "a" * 32))
+            client.bridge.snapshot.return_value = arrived
+            return {"sequence": 11, "ack": {"id": options["command_id"], "result": "accepted",
+                                            "message": native_zone_rejoin.JOINED_BEFORE_RETURN}}
+
+        async def wait_for(condition, timeout):
+            self.assertFalse(condition(dict(arrived, save_scope="d" * 32)))
+            self.assertFalse(condition(dict(arrived, sequence=10)))
+            self.assertTrue(condition(arrived))
+            return arrived
+
+        client.bridge.command.side_effect = return_after_pawn_bound
+        client.bridge.wait_for.side_effect = wait_for
+        client.wait_game_link = Client.wait_game_link.__get__(client)
+
+        await Client.reconcile_game(client)
+
+        client._complete_game_link.assert_called_once_with(arrived)
         client.open_game_link.assert_not_awaited()
         self.assertFalse(client.stopping)
 
@@ -559,7 +586,7 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
                 self.client, dict(self.title, sequence=sequence + 1)))
 
         async def accept_and_return(**_):
-            self.client.pending_game_join = self.visit, 11
+            self.client.pending_game_join = self.visit, 11, None
             self.client.empty_zone_retry.note_stock_join(self.visit, 11)
             self.frame = dict(self.title, sequence=12)
             raise TimeoutError
@@ -867,7 +894,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 client.host_session, client.zone_epoch, client.expected_zone = client.game_visit = visit
                 client.last_game, client.needs_travel = dict(game), not resumed
                 if not resumed:
-                    client.pending_game_join = visit, game["sequence"] - 1
+                    client.pending_game_join = visit, game["sequence"] - 1, None
 
                 self.assertEqual(await client.recover(), response)
 
@@ -984,7 +1011,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                     with self.assertRaises(TimeoutError):
                         await client.open_game_link()
                 self.assertEqual(waits, expected_waits)
-                self.assertEqual(client.pending_game_join, None if complete else (visit, 41))
+                self.assertEqual(client.pending_game_join, None if complete else (visit, 41, None))
                 bridge.command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000",
                                                         command_id=ANY, timeout=8)
                 transport.reset_game_endpoint.assert_called_once()
@@ -1008,7 +1035,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 client = Client(control, transport, {"character_id": scope, "native_zones": True},
                                 bridge, allowed_maps=frozenset({CITY}))
                 client.host_session, client.zone_epoch, client.expected_zone = visit
-                client.pending_game_join = visit, joining["sequence"]
+                client.pending_game_join = visit, joining["sequence"], None
                 client.last_game, client.needs_travel = joining, True
 
                 async def wait_for(predicate, *, timeout):
@@ -1030,7 +1057,7 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
 
                 self.assertEqual(client.last_game, title)
                 self.assertTrue(client.needs_travel)
-                self.assertEqual(client.pending_game_join, (visit, joining["sequence"]))
+                self.assertEqual(client.pending_game_join, (visit, joining["sequence"], None))
                 self.assertIsNone(client.game_visit)
                 control.event.assert_called_once_with("native_guest_join_returned_to_title",
                                                       zone_epoch=epoch, map=CITY)
@@ -1103,7 +1130,8 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 expected = [("native-resident-guest-join", scope, *visit, "31000")]
                 if result in ("success", "second_timeout"):
                     transport.renew_game_endpoint.assert_awaited_once_with()
-                    expected += [("native-resident-guest-return", scope),
+                    join_request = bridge.command.await_args_list[0].kwargs["command_id"]
+                    expected += [("native-resident-guest-return", scope, join_request),
                                  ("native-resident-guest-join", scope, *visit, "31001")]
                 else:
                     transport.renew_game_endpoint.assert_not_awaited()

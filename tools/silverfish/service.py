@@ -7455,7 +7455,7 @@ class Client:
         self.empty_zone_retry = native_zone_rejoin.EmptyZoneRetry()
         self.initial_entry_retry = native_zone_rejoin.InitialEntryRetry()
         self.game_visit: tuple[str, str, str] | None = None
-        self.pending_game_join: tuple[tuple[str, str, str], int] | None = None
+        self.pending_game_join: tuple[tuple[str, str, str], int, str | None] | None = None
         self.last_reload_intent = 0
         self.tube_reload = None
         self.native_reload_projection_sequence = 0
@@ -7680,7 +7680,7 @@ class Client:
             return
         sequence = started.get("sequence")
         if resident_join and type(sequence) is int:
-            self.pending_game_join = visit, sequence
+            self.pending_game_join = visit, sequence, started.get("ack", {}).get("id")
             self.empty_zone_retry.note_stock_join(visit, sequence)
         self.last_game = started
         try:
@@ -7800,15 +7800,22 @@ class Client:
             self.empty_zone_retry.note_stock_join(self.game_visit, connected.get("sequence"), connected=True)
         self.empty_zone_retry.clear()
 
-    async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> None:
+    async def leave_for_rejoin(self, state: dict, cover: str | None = None) -> bool:
+        """Return true when a timed-out join completed before recovery could leave it."""
         if state.get("state") != "ready" or cover is not None:
             if getattr(self.bridge, "resident_guest_lifecycle", False):
                 scope = self.invite["character_id"].replace("-", "")
                 if getattr(self.bridge, "resident_guest_native_status", False) is True:
                     if cover is not None and self.game_visit and not self.source_fade:
                         await self.start_guest_zone_loading(self.game_visit, cover)
+                    visit = self.host_session, self.zone_epoch, self.expected_zone
+                    pending = self.pending_game_join
+                    guard = (pending[2],) if pending and pending[0] == visit and pending[2] else ()
                     left = await native_zone_rejoin.command_with_ack(
-                        self.bridge, "native-resident-guest-return", scope, control=self.control)
+                        self.bridge, "native-resident-guest-return", scope, *guard, control=self.control)
+                    if guard and left.get("ack", {}).get("message") == native_zone_rejoin.JOINED_BEFORE_RETURN:
+                        await self.wait_game_link(2, visit=visit)
+                        return True
                 else:
                     presentation = (cover,) if cover is not None else ()
                     await self.bridge.command("native-guest-return-presentation", scope, *presentation)
@@ -7829,6 +7836,7 @@ class Client:
             self.control.event("native_zone_loading_transition", destination=cover,
                                cue=_zone_loading_cue(self.last_game, cover, "guest"),
                                covered=self.last_game.get("native_zone_loading_cover") == cover)
+        return False
 
     async def reconcile_game(self) -> None:
         if self.stopping or self.check_host_end():
@@ -7871,10 +7879,12 @@ class Client:
                 if not native_zone_rejoin.preserves_private_scope(self, current):
                     return
                 state = current or state
-            await self.leave_for_rejoin(state, destination)
+            if await self.leave_for_rejoin(state, destination) is True:
+                return
         else:
             try:
-                await self.leave_for_rejoin(state)
+                if await self.leave_for_rejoin(state) is True:
+                    return
             except (OSError, RuntimeError) as error:
                 if (previous is not None or not native_zone_rejoin.may_join(self, return_visit)
                         or not self.initial_entry_retry.observe_return_error(self, return_visit, state,
@@ -7922,7 +7932,8 @@ class Client:
                 return
             if native_zone_rejoin.stop_after_title_returns(self, return_visit, current):
                 return
-            await self.leave_for_rejoin(current)
+            if await self.leave_for_rejoin(current) is True:
+                return
             if (self.native_return_reservation != reservation or not self.native_return_retry_allowed
                     or native_zone_rejoin.reserved_return_frame(self, return_visit) is None):
                 return

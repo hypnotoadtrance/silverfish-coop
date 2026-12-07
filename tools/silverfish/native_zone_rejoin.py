@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 # The native ordinary visit stays eligible through both waits.
 JOIN_WAIT = 18
 ACTIVE_JOIN_GRACE = 15
+JOINED_BEFORE_RETURN = "stock native guest joined before recovery"
 
 
 def preserves_private_scope(client: "Client", snapshot: dict | None) -> bool:
@@ -257,7 +258,8 @@ class EmptyZoneRetry:
         if (client.gameplay_seen <= seen or not self._current(client, target)
                 or not self._empty_title(client, snapshot, "joining", "client")):
             return False
-        await client.leave_for_rejoin(snapshot)
+        if await client.leave_for_rejoin(snapshot) is True:
+            return True
         if not self._current(client, target) or not self._empty_title(client, client.last_game, "ready", "idle"):
             return False
 
