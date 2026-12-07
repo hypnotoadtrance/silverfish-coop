@@ -4271,6 +4271,7 @@ class Host:
                               health: str, *, binding=None, role: str | None = None, near_host: bool = False) -> bool:
         area = self.last_game.get("map")
         frame = saved.get("native_guest_save")
+        recovered_bind = None
         arguments = ()
         if frame:
             if not self.persist_native_guest or self.native_profile is None:
@@ -4293,13 +4294,33 @@ class Host:
                     arguments += (profile, self.store.character_names({character})[character])
             if self.resident_native_host and near_host:
                 arguments += ("near-host",)
+            scope = self.last_game.get("save_scope") if self.resident_native_host else None
+            options = {"command_id": uuid.uuid4().hex} if scope else {}
+            sequence = self.last_game.get("sequence", 0)
             try:
                 snapshot = await bridge.command("native-guest-bind-exact", pawn, binding.controller,
-                                                binding.connection, character, health, *arguments, timeout=7)
+                                                binding.connection, character, health, *arguments, timeout=7, **options)
             except LocalCommandNotSubmitted:
                 # The game never started binding. Keep the connection so the next
                 # observation can attempt the current pawn through the normal path.
                 return False
+            except (TimeoutError, LocalCommandReplyUnavailable):
+                if not scope:
+                    raise
+
+                def settled(state):
+                    return (state.get(NATIVE_RESIDENT_HOST_STATUS) is True
+                            and (state.get("state"), state.get("map"), state.get("save_scope")) == ("hosting", area, scope)
+                            and state.get("sequence", 0) > sequence
+                            and state.get("ack", {}).get("id") == options["command_id"])
+
+                # Binding may already have assigned the save and placed the pawn.
+                # Read the acknowledgement by command ID without executing it again.
+                snapshot = await bridge.wait_for(settled, timeout=2, interval=.025)
+                ack = snapshot["ack"]
+                if ack["result"] != "accepted":
+                    raise RuntimeError(ack["message"] or "The game declined the guest save binding")
+                recovered_bind = ack["id"]
         elif self.resident_native_host:
             raise RuntimeError("The native Host requires an authenticated Unreal guest assignment")
         else:
@@ -4321,6 +4342,9 @@ class Host:
             details = {"role": role} if role else {}
             self.control.event("native_guest_save_restored", character_id=character, **details, **proof)
         self.last_game, self.last_seen = snapshot, time.monotonic()
+        if recovered_bind:
+            self.control.event("native_guest_bind_receipt_recovered", character_id=character, pawn=pawn,
+                               command_id=recovered_bind)
         arrival = snapshot.get("ack", {}).get("message")
         if self.resident_native_host and arrival and arrival != "native guest save bound":
             self.control.event("native_guest_travel_arrival", character_id=character, pawn=pawn, map=area,

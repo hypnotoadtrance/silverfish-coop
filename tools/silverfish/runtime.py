@@ -5081,11 +5081,14 @@ class Bridge:
         line = raw[:-1] if len(raw) <= 2048 and raw.endswith("\n") else ""
         row = line.split("\t")
         receipt_error = (LocalCommandReplyUnavailable
-                         if action in ("native-resident-guest-join", "native-resident-guest-return") else RuntimeError)
+                         if action in ("native-resident-guest-join", "native-resident-guest-return",
+                                       "native-guest-bind-exact") else RuntimeError)
         if (len(row) != 8 or row[:4] != [f"{base}-reply", "1", *fields[:2]]
                 or "\n" in line or "\r" in line or row[5] not in {"accepted", "error"}):
             raise receipt_error(f"The resident {owner} receipt did not match the request")
         if row[5] == "error":
+            if action == "native-guest-bind-exact" and row[7] == "The native host save receipt was unavailable":
+                raise receipt_error(row[7])
             raise RuntimeError(row[7] or f"The game declined the resident {owner} command")
         scope = None if row[6] == "-" else row[6]
         expected_scope = None if action == f"{base}-release" else fields[2]

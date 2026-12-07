@@ -199,6 +199,65 @@ class GuestExpiryTests(unittest.IsolatedAsyncioTestCase):
                        member.character_id, "-", "near-host", timeout=7)
         self.assertEqual(bridge.command.await_args_list, [command, command])
 
+    async def test_lost_native_guest_bind_reply_preserves_the_admitted_connection(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        store = self.enterContext(CampaignStore(directory))
+        invites = [dict(store.issue_invitation(name, name), protocol_version=PROTOCOL, game_build="build")
+                   for name in ("Scout", "Cook")]
+        host = MultiHost(store, Mock(), "build", None, "127.0.0.1", 0, False, None,
+                         native_backend="cpp", native_events=True, native_guest=True, authored_zones=True,
+                         verify_native_roster=True, persist_native_guest=True, native_profile=directory, max_guests=2)
+        first, second = map(connection, (1, 2))
+        scope = "7" * 32
+
+        def frame(sequence, *rows):
+            result = snapshot(sequence, *rows, map_name=OBSERVATORY)
+            result[runtime.NATIVE_RESIDENT_HOST_STATUS] = True
+            result["save_scope"] = scope
+            result["native_guest_save_members"] = {
+                row["pawn"]: {"state": "bound", "pawn": row["pawn"]} for row in rows[:1]}
+            return result
+
+        host.observe_host_frame(frame(1))
+        self.assertTrue(host.admit(invites[0])["accepted"])
+        host.observe_host_frame(frame(2, first))
+        original = host.members.get(invites[0]["guest_id"])
+        host.members.mark_ready(original.guest_id, host.members.observe(host.last_game).assignment)
+        self.assertTrue(host.admit(invites[1])["accepted"])
+        member = host.members.get(invites[1]["guest_id"])
+        lease = member.lease_id
+        checkpoint = store.status()["revision"]
+        confirmed = frame(4, first, second)
+        confirmed["native_guest_save_members"][second["pawn"]] = {"state": "bound", "pawn": second["pawn"]}
+        bridge = Mock(snapshot=Mock(return_value=frame(3, first, second)),
+                      command=AsyncMock(side_effect=LocalCommandReplyUnavailable("lost after bind")))
+
+        async def wait_for(qualifies, *, timeout, interval):
+            request = bridge.command.await_args.kwargs["command_id"]
+            acknowledged = dict(confirmed, ack={"id": request, "result": "accepted", "message": "guest_join_near_host"})
+            self.assertFalse(qualifies(dict(acknowledged, sequence=3)))
+            self.assertFalse(qualifies(dict(acknowledged, save_scope="8" * 32)))
+            self.assertFalse(qualifies(dict(acknowledged, map=CROSSROADS)))
+            self.assertFalse(qualifies(dict(acknowledged, ack={"id": "9" * 32})))
+            self.assertTrue(qualifies(acknowledged))
+            return acknowledged
+
+        bridge.wait_for = AsyncMock(side_effect=wait_for)
+        transport = Mock(abort_guest_route=AsyncMock(side_effect=host.disconnected))
+        await host.observe(bridge, transport)
+
+        self.assertTrue(member.ready)
+        self.assertTrue(original.ready)
+        self.assertIsNone(member.disconnected_at)
+        self.assertEqual(member.lease_id, lease)
+        self.assertEqual(member.binding.pawn, second["pawn"])
+        self.assertEqual(store.status()["revision"], checkpoint)
+        self.assertFalse(host.stopping)
+        bridge.command.assert_awaited_once()
+        transport.abort_guest_route.assert_not_awaited()
+        host.control.event.assert_any_call("native_guest_bind_receipt_recovered", character_id=member.character_id,
+                                           pawn=second["pawn"], command_id=bridge.command.await_args.kwargs["command_id"])
+
     async def test_attachment_failure_aborts_only_the_joining_guest(self):
         failed = SimpleNamespace(guest_id="peer1", character_id="scout", role="guest", ready=False, disconnected_at=None)
         ready = SimpleNamespace(guest_id="peer2", role="guest2", ready=True, disconnected_at=None)
@@ -289,6 +348,18 @@ class ResidentHostGuestSaveTests(unittest.IsolatedAsyncioTestCase):
         }, "-", binding=binding, near_host=True)
         bridge.command.assert_awaited_once_with("native-guest-bind-exact", pawn, controller, connection, character,
                                               "-", "creator", "Custom guest", appearance, profile, "near-host", timeout=7)
+
+    def test_compact_native_guest_bind_distinguishes_an_unavailable_receipt_from_a_refusal(self):
+        nonce, scope = "a" * 32, "b" * 32
+        action = "native-guest-bind-exact"
+        prefix = f"native-resident-host-reply\t1\t{nonce}\t{action}\t7\terror\t{scope}\t"
+        with self.assertRaises(LocalCommandReplyUnavailable):
+            runtime.Bridge._local_resident_lifecycle_reply(
+                prefix + "The native host save receipt was unavailable\n", (nonce, action, "pawn"))
+        with self.assertRaises(RuntimeError) as error:
+            runtime.Bridge._local_resident_lifecycle_reply(
+                prefix + "The native guest save generation did not match\n", (nonce, action, "pawn"))
+        self.assertNotIsInstance(error.exception, LocalCommandReplyUnavailable)
 
     def test_stock_pawn_departure_queues_only_the_last_exact_private_save(self):
         host = object.__new__(Host)
