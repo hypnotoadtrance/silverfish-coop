@@ -14,6 +14,8 @@ On `rc-271eefe`, moving stock drops send fewer pose packets when guests are spre
 
 Through `rc-327a6b5`, the native drop view preserves the newest queued motion per item during a burst. A rendered Direct IP pair verified three stock drop cases in one Observatory session, including a backpack rifle, a drawn guest pistol, and a split ammo stack. The guest also acknowledged 140 heartbeats in about seven seconds of active play. Host drop processing also took less CPU in a dense worker replay. On Steam, have players drop or move several items in the same area. Watch for freezing or a snap back to the spawn position, then check that each item can be collected once. [Projection and timing checks](NATIVE-INTEGRATION.md)
 
+In a rendered Direct IP room-reload trial using the `rc-2511cc1` timing collector, the stock respawn probe took under 0.38 ms and did not run on the slowest frame. Capture a larger room and compare actual Steam traffic before changing the probe budget. [Isolated timings](NATIVE-INTEGRATION.md#private-package-without-lua)
+
 Earlier Steam tests reported input delay, micro-stutters, and traffic spikes. Later two-player tests reported smooth play. Use matched routes and player counts to compare the next build, and record the map, action, and timing report when symptoms occur. For a door or container, report when the animation, sound, or loot first appeared and when the new state became usable. In the 92 ms Direct IP delay test, the local previews arrived within 100 ms and confirmed state could take longer. [Steam timing capture](PLAYING-COOP.md#network-timing)
 
 ## Open defects and targeted follow-ups
