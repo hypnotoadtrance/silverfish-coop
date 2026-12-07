@@ -10181,13 +10181,17 @@ class Client:
 
     async def check_resident_crate_projection(self, scope, crate, roll):
         if self.stock_interaction_scope() != scope or not isinstance(roll, str) or not party.REQUEST_ID.fullmatch(roll):
-            return False
+            return None
         try:
             reply = await self.gameplay_action(native_loot.PROJECTION_PERMISSION, uuid.uuid4().hex,
                                                f"{scope[1]}@{roll}@{crate}")
-            return self.stock_interaction_scope() == scope and reply.get("native_loot_projection_allowed") is True
+            if self.stock_interaction_scope() == scope:
+                if reply.get("native_loot_projection_allowed") is True:
+                    return "retained"
+                if reply.get("native_loot_projection_expired") is True:
+                    return "expired"
         except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS):
-            return False
+            return None
         finally:
             self.world_loot_wake.set()
 
@@ -10217,9 +10221,10 @@ class Client:
         if self.provisional_crate_rolls:
             scope = self.stock_interaction_scope()
             local_rolls = {crate: roll for crate, (visit, roll, _) in self.provisional_crate_rolls.items()
-                           if visit == scope and crate not in rolls}
+                           if visit == scope and (crate not in rolls or self.world_loot.crate_roll_expired(
+                               metadata, crate, rolls[crate].get("id")))}
             local_crates = local_rolls.keys()
-            rolls = {**local_rolls, **rolls}
+            rolls = {**rolls, **local_rolls}
         motion = self.loot_motion_playback.frame(
             motion_packets, area, zone, active=active and version >= 1, now=time.monotonic(),
         )

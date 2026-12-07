@@ -118,6 +118,60 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), result)
         self.bridge.command.assert_awaited_once()
 
+    async def test_expired_streamed_crate_replaces_its_roll_before_the_host_room_returns(self):
+        crate = ("LootCrate_Small_BP_C /Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C "
+                 f"{OBSERVATORY}|{STREAM_LEVEL}.LootCrate_Small_BP_C_1")
+        item = {**self.item, "actor": f"Item_Bandage_C {STREAM_LEVEL}.Item_Bandage_C_11"}
+        body = transfer.report_body(self.epoch, crate, {**self.outcome, "items": [item]})
+        old_id, operation, save_scope = "a" * 32, "b" * 32, "c" * 32
+        old_slot = "SFCoop_" + "d" * 32
+        old_roll = {"id": old_id, "map": OBSERVATORY, "crate": crate, "opener": "friend", "items": [],
+                    "escrow": {"slot": old_slot, "map": OBSERVATORY, "pending": True}}
+        self.host.last_game.update(save_scope=save_scope, pawns={"local": {"name": "host pawn"}})
+        self.host.party[native_loot.STATE_KEY] = {crate: old_roll}
+        previous = self.host.party
+        ticket = None
+        status = "unavailable"
+
+        async def command(action, *args, command_id=None, **options):
+            nonlocal ticket, status
+            if action == native_loot.REPLENISHMENT_CHECK:
+                self.assertEqual(args, (OBSERVATORY, save_scope, self.epoch, "host pawn", "project:" + crate))
+                return {native_loot.REPLENISHMENT_RESULTS: {args[-1]: status}}
+            if action == "native-loot-release-escrows":
+                self.assertEqual(args, (old_slot,))
+                self.assertEqual(self.host.party[native_loot.STATE_KEY][crate]["id"], operation)
+                self.assertEqual(self.host.party[native_loot.RETIRED], {old_id: crate})
+                return {"ack": {"message": "stock loot escrows released"}}
+            pawn, label, slot, character, *rows = args
+            self.assertEqual((pawn, label, character), ("guest pawn", crate, "guest"))
+            self.assertIs(self.host.party, previous)
+            identity = command_id, pawn, label, slot, character
+            if action == transfer.ADOPT:
+                self.assertIsNone(ticket)
+                ticket = identity
+                self.assertEqual(rows, ["rollover", item["guid"], item["class_path"], "(Ammo=1)"])
+                raise LocalCommandReplyUnavailable("The stock rollover settled before the reply was lost")
+            self.assertEqual(action, transfer.RECOVER)
+            self.assertEqual(identity, ticket)
+            status = "retained"
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = command
+        with self.assertRaisesRegex(party.RuleError, native_loot.REPLENISHMENT_PENDING):
+            await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(self.host.party[native_loot.STATE_KEY], {crate: old_roll})
+        status = "expired"
+        result = await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True)
+        self.assertEqual(result["native_loot_roll"]["items"], [item])
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "guest", body, operation, resident=True), result)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", body, "9" * 32, resident=True), result)
+        self.assertEqual([call.args[0] for call in self.bridge.command.await_args_list], [
+            native_loot.REPLENISHMENT_CHECK, native_loot.REPLENISHMENT_CHECK, transfer.ADOPT, transfer.RECOVER,
+            "native-loot-release-escrows", native_loot.REPLENISHMENT_CHECK,
+        ])
+        self.assertFalse(self.host.native_checkpoint_unsafe)
+
     async def test_resident_trunk_reports_preserve_the_first_exact_lid_and_escrow(self):
         crate, = (name for name, area in native_loot.CRATES.items() if area == CROSSROADS
                   and name.endswith(":PersistentLevel.StaticMeshActor_1937"))

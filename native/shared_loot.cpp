@@ -2343,26 +2343,31 @@ namespace silverfish::shared_loot
         return activations.find(rows, id) < 0 ? Result::replenished : Result::retained;
     }
 
-    bool retained_streamed_crate_roll(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    static std::wstring named_crate_activation(std::string_view area, std::string_view name)
     {
-        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(save) || name.size() > 896 ||
-            save->GetClassPrivate() != find<Unreal::UClass>(save_class)) return false;
-        auto* instance = object_field(world, STR("OwningGameInstance"));
-        if (!live(instance) || object_field(instance, STR("SaveSlot_Ref")) != save) return false;
-        const auto area = session_observation::world_package(world);
         const auto space = name.rfind(' ');
-        if (space == name.npos) return false;
+        if (space == name.npos || name.size() > 896) return {};
         const auto source = name.substr(space + 1);
         const auto separator = source.find('|');
-        if (separator == source.npos || source.substr(0, separator) != area) return false;
-        const auto key = streamed_crate_activation_key(area, RC::to_wstring(source.substr(separator + 1)));
+        if (separator == source.npos || source.substr(0, separator) != area) return {};
+        return streamed_crate_activation_key(area, RC::to_wstring(source.substr(separator + 1)));
+    }
+
+    static CrateReplenishment read_streamed_crate_roll(Unreal::UWorld* world, Unreal::UObject* save, std::wstring_view key)
+    {
+        using Result = CrateReplenishment;
+        if (!Unreal::IsInGameThreadRaw() || !live(world) || !live(save) || key.empty() ||
+            save->GetClassPrivate() != find<Unreal::UClass>(save_class)) return Result::unavailable;
+        auto* instance = object_field(world, STR("OwningGameInstance"));
+        if (!live(instance) || object_field(instance, STR("SaveSlot_Ref")) != save) return Result::unavailable;
         const auto enabled = replenish_enabled(save);
-        if (!enabled || key.empty()) return false;
-        if (!*enabled) return true;
+        if (!enabled) return Result::unavailable;
+        if (!*enabled) return Result::retained;
         const TemporaryActivations activations{field<Unreal::FArrayProperty>(save, STR("TempActivations"))};
-        if (!activations) return false;
+        if (!activations) return Result::unavailable;
         auto rows = activations.rows(save);
-        return rows.Num() >= 0 && rows.Num() <= TemporaryActivations::max_count && activations.find(rows, key) >= 0;
+        if (rows.Num() < 0 || rows.Num() > TemporaryActivations::max_count) return Result::unavailable;
+        return activations.find(rows, key) >= 0 ? Result::retained : Result::expired;
     }
 
     bool capturing_resident_vehicle_lid()

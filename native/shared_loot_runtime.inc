@@ -23,10 +23,18 @@
 
         struct ObservedPlacement
         {
+            struct Presentation
+            {
+                Unreal::FWeakObjectPtr save, previous;
+                std::optional<double> lid;
+                JunkSlots junk;
+            };
             Unreal::FWeakObjectPtr actor, level;
             bool streamed{}, timed{};
             const authored_loot::Profile* vehicle{};
+            std::size_t slots{};
             RuntimeClock::time_point retry_at{};
+            std::optional<Presentation> pending;
         };
 
         struct RuntimeCrates
@@ -284,8 +292,60 @@
         }
         auto* level = actor->GetLevel();
         const bool streamed = level != object_field(world, STR("PersistentLevel"));
-        observed.insert_or_assign(std::move(key), ObservedPlacement{actor, level,
-            streamed, streamed && crate_replenish_mode(actor) == 1, is_resident_vehicle(profile) ? &profile : nullptr});
+        auto& entry = observed[std::move(key)];
+        entry.actor = actor;
+        entry.level = level;
+        entry.streamed = streamed;
+        entry.timed = streamed && crate_replenish_mode(actor) == 1;
+        entry.vehicle = is_resident_vehicle(profile) ? &profile : nullptr;
+        entry.slots = profile.stock_class->slots;
+        entry.retry_at = {};
+        if (!entry.timed) entry.pending.reset();
+    }
+
+    CrateReplenishment streamed_crate_roll_status(Unreal::UWorld* world, Unreal::UObject* save, std::string_view name)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live(world)) return CrateReplenishment::unavailable;
+        const auto key = named_crate_activation(session_observation::world_package(world), name);
+        const auto status = read_streamed_crate_roll(world, save, key);
+        if (status != CrateReplenishment::expired) return status;
+        const auto known = runtime_crates.placements.find(std::string{name});
+        if (!runtime_scope(world) || runtime_crates.seat != RuntimeSeat::host ||
+            known == runtime_crates.placements.end()) return CrateReplenishment::unavailable;
+        return known->second.timed ? status : CrateReplenishment::retained;
+    }
+
+    std::size_t timed_crate_rollover_capacity(Unreal::UWorld* world, Unreal::UObject* save,
+        std::string_view name, std::optional<double> angle)
+    {
+        if (streamed_crate_roll_status(world, save, name) != CrateReplenishment::expired) return 0;
+        const auto& placement = runtime_crates.placements.at(std::string{name});
+        if ((placement.vehicle != nullptr) != angle.has_value() ||
+            (angle && !vehicle_roll_valid(*placement.vehicle, *angle))) return 0;
+        return placement.slots;
+    }
+
+    std::string_view activate_timed_crate_rollover(Unreal::UWorld* world, Unreal::UObject* save,
+        std::string_view name, std::optional<double> angle, const JunkSlots& junk)
+    {
+        if (!timed_crate_rollover_capacity(world, save, name, angle)) return "native_loot_replenishment_pending";
+        const auto key = named_crate_activation(session_observation::world_package(world), name);
+        const TemporaryActivations activations{field<Unreal::FArrayProperty>(save, STR("TempActivations"))};
+        if (!activations || key.empty()) return "native_loot_replenishment_pending";
+        auto rows = activations.rows(save);
+        const auto count = rows.Num();
+        if (count < 0 || count >= TemporaryActivations::max_count || activations.find(rows, key) >= 0)
+            return "native_loot_replenishment_pending";
+        // Resolve_Respawn will read this exact stock key when the host loads the room.
+        const auto added = rows.AddValue();
+        activations.item->SetPropertyValue(rows.GetRawPtr(added), Unreal::FString{key});
+        if (rows.Num() != count + 1 || activations.find(rows, key) != added)
+            return "mutation_unverified_native_loot_rollover_activation";
+        auto& placement = runtime_crates.placements.at(std::string{name});
+        if (angle || std::ranges::any_of(junk, [](const auto& item) { return !item.empty(); }))
+            placement.pending.emplace(ObservedPlacement::Presentation{save, placement.actor, angle, junk});
+        else placement.pending.reset();
+        return {};
     }
 
     static const authored_loot::Profile* resident_runtime_profile(Unreal::UObject* actor)
@@ -454,6 +514,19 @@
             }
             auto* crate = Unreal::Cast<Unreal::AActor>(entry.actor.Get());
             const bool exhausted = read_bool(crate, STR("Looted"), true);
+            if (host && sampling && exhausted && entry.pending && entry.pending->previous.Get() != crate)
+            {
+                auto* save = entry.pending->save.Get();
+                if (save != connection.pawns.front().save ||
+                    streamed_crate_roll_status(world, save, name) != CrateReplenishment::retained)
+                    entry.pending.reset();
+                else if (!entry.pending->lid || project_vehicle_lid(world, crate, connection.pawns.front().actor,
+                    *entry.pending->lid, false) == VehicleProjection::applied)
+                {
+                    queue_resident_junk(world, connection.driver, save, crate, visit, entry.pending->junk);
+                    entry.pending.reset();
+                }
+            }
             frame.append("native-loot-crate-state\t").append(name)
                 .append(exhausted ? "\texhausted\t0\t" : "\tready\t0\t");
             if (entry.vehicle)

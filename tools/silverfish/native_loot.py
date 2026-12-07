@@ -394,12 +394,23 @@ def parse_replenishment_reply(raw, request):
     for row in rows[1:]:
         if (rows[0][7] != "accepted" or len(row) != 3 or row[0] != "stock-crate"
                 or row[1] not in request[6:] or row[1] in results
-                or row[2] not in ("retained", "replenished", "unavailable")):
+                or row[2] not in ("retained", "replenished", "unavailable", "expired")
+                or row[2] == "expired" and not row[1].startswith("project:")):
             raise RuntimeError("The stock crate replenishment reply did not match the requested crates")
         results[row[1]] = row[2]
     if rows[0][7] == "accepted" and results.keys() != set(request[6:]):
         raise RuntimeError("The stock crate replenishment reply omitted a requested crate")
     return {REPLENISHMENT_RESULTS: results if rows[0][7] == "accepted" else None}
+
+
+async def read_streamed_roll_status(bridge, scope, crate):
+    source = "project:" + crate
+    try:
+        reply = await bridge.command(REPLENISHMENT_CHECK, *scope, source, timeout=.75,
+                                     update_status=False, skip_if_busy=True)
+    except (LocalCommandNotSubmitted, TimeoutError):
+        return "unavailable"
+    return (reply.get(REPLENISHMENT_RESULTS) or {}).get(source, "unavailable")
 
 
 async def permit_streamed_projection(host, bridge, character, target):
@@ -419,14 +430,13 @@ async def permit_streamed_projection(host, bridge, character, target):
     if (not pawn or scope[2] != epoch or not party.REQUEST_ID.fullmatch(roll_id) or "|" not in crate
             or not resident_placed_crate(crate) or crate_area(crate) != scope[0] or not matches()):
         raise party.RuleError("native_loot_projection_scope_unavailable")
-    source = "project:" + crate
-    try:
-        reply = await bridge.command(REPLENISHMENT_CHECK, *scope, source, timeout=.75,
-                                     update_status=False, skip_if_busy=True)
-    except (LocalCommandNotSubmitted, TimeoutError):
-        return {"native_loot_projection_allowed": False}
-    results = reply.get(REPLENISHMENT_RESULTS) or {}
-    return {"native_loot_projection_allowed": results.get(source) == "retained" and matches()}
+    status = await read_streamed_roll_status(bridge, scope, crate)
+    if not matches():
+        status = "unavailable"
+    reply = {"native_loot_projection_allowed": status == "retained"}
+    if status == "expired":
+        reply["native_loot_projection_expired"] = True
+    return reply
 
 
 class ResidentCrateReplenishment:
@@ -552,10 +562,7 @@ class ResidentCrateReplenishment:
             self.retry_at = 0.
 
 
-async def _retire_replenished(host, bridge, expired, *, scope, resident=False):
-    if not expired or scope != _replenishment_scope(host):
-        return
-    candidate = copy_pending_loot(host.party, STATE_KEY, RETIRED)
+def remove_replenished_rolls(candidate, expired):
     retired = candidate.setdefault(RETIRED, {})
     removed, slots = {}, []
     for crate, roll in expired.items():
@@ -574,15 +581,29 @@ async def _retire_replenished(host, bridge, expired, *, scope, resident=False):
         del candidate[STATE_KEY][crate]
         removed[crate] = roll_id
     if not removed:
-        return
+        return removed, slots
     candidate["receipts"] = {character: [
         receipt for receipt in entries
         if receipt["result"].get("native_loot_crate") not in removed
         and receipt["result"].get("native_loot_roll", {}).get("crate") not in removed
     ] for character, entries in candidate["receipts"].items()}
+    return removed, slots
+
+
+async def _retire_replenished(host, bridge, expired, *, scope, resident=False):
+    if not expired or scope != _replenishment_scope(host):
+        return
+    candidate = copy_pending_loot(host.party, STATE_KEY, RETIRED)
+    removed, slots = remove_replenished_rolls(candidate, expired)
+    if not removed:
+        return
     # Claims and checkpoint captures must lose the reference before the game can
     # release it. A lost reply, cancellation, or travel cannot revive that roll.
     host.party = candidate
+    await release_replenished_rolls(host, bridge, removed, slots, scope=scope, resident=resident)
+
+
+async def release_replenished_rolls(host, bridge, removed, slots, *, scope, resident):
     for crate, roll_id in removed.items():
         host.control.event("native_loot_roll_replenished", crate=crate, roll_id=roll_id)
     for start in range(0, len(slots), 16):

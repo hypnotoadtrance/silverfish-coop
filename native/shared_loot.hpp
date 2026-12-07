@@ -78,12 +78,16 @@ namespace silverfish::shared_loot
     std::optional<double> settled_resident_guest_vehicle_lid(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     RC::Unreal::UObject* find_resident_crate(RC::Unreal::UWorld* world, std::string_view exact_name,
         bool include_vehicle = false);
-    enum class CrateReplenishment { unavailable, retained, replenished };
+    enum class CrateReplenishment { unavailable, retained, replenished, expired };
     std::wstring timed_crate_activation_key(RC::Unreal::UWorld* world, RC::Unreal::UObject* crate);
     CrateReplenishment resident_crate_replenishment(
         RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical, std::string_view exact_name);
-    bool retained_streamed_crate_roll(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+    CrateReplenishment streamed_crate_roll_status(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
         std::string_view exact_name);
+    std::size_t timed_crate_rollover_capacity(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+        std::string_view exact_name, std::optional<double> lid_roll);
+    std::string_view activate_timed_crate_rollover(RC::Unreal::UWorld* world, RC::Unreal::UObject* canonical,
+        std::string_view exact_name, std::optional<double> lid_roll, const JunkSlots& junk);
     std::optional<ResidentRoll> open_resident_crate(RC::Unreal::UWorld* world,
         const native_interaction_input::ResidentPress& press, RC::Unreal::UObject* save,
         ResidentOpenPhases* phases = nullptr);

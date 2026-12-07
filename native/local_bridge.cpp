@@ -5785,6 +5785,7 @@ namespace
     std::size_t resident_adopt_rows(std::span<const std::string_view> fields)
     {
         auto offset = 6u;
+        if (fields.size() > offset && fields[offset] == "rollover") ++offset;
         if (fields.size() > offset && fields[offset].starts_with("lid=")) ++offset;
         if (fields.size() > offset && fields[offset].starts_with("junk=")) ++offset;
         return offset;
@@ -5798,13 +5799,19 @@ namespace
         const auto pawn = fields[2], crate_name = fields[3], slot = fields[4], character = fields[5];
         if (!stock_generation(slot) || !guests::find_live(roster, stock, scope, character, pawn))
             return "native_loot_outcome_guest_scope_unavailable";
-        const bool vehicle = fields.size() > 6 && fields[6].starts_with("lid=");
-        const auto angle = vehicle ? title_number<double>(fields[6].substr(4)) : std::nullopt;
+        const bool rollover = fields.size() > 6 && fields[6] == "rollover";
+        const auto lid_offset = rollover ? 7u : 6u;
+        const bool vehicle = fields.size() > lid_offset && fields[lid_offset].starts_with("lid=");
+        const auto angle = vehicle ? title_number<double>(fields[lid_offset].substr(4)) : std::nullopt;
         if (vehicle && !angle) return "native_loot_outcome_vehicle_lid_unavailable";
-        const auto junk_offset = vehicle ? 7u : 6u;
+        const auto junk_offset = lid_offset + static_cast<unsigned>(vehicle);
         const auto rows_offset = resident_adopt_rows(fields);
         auto* crate = loot::find_resident_crate(roster.world, crate_name, vehicle);
-        const auto capacity = loot::resident_crate_capacity(roster.world, crate, angle);
+        const bool detached_rollover = rollover &&
+            (!crate || silverfish::weather_reflection::flag(crate, STR("Looted")) == true);
+        const auto rollover_capacity = rollover ? loot::timed_crate_rollover_capacity(roster.world, stock, crate_name, angle) : 0;
+        if (rollover && !rollover_capacity) return "native_loot_replenishment_pending";
+        const auto capacity = detached_rollover ? rollover_capacity : loot::resident_crate_capacity(roster.world, crate, angle);
         const auto typed_count = (fields.size() - rows_offset) / 3;
         if (!capacity || typed_count > capacity)
             return "native_loot_outcome_crate_unavailable";
@@ -5847,15 +5854,18 @@ namespace
             return "native_loot_outcome_escrow_reference";
         }
         auto error = escrow::import_stock_rows(prepared.save, capacity, resident_escrows.back().rows);
-        if (error.empty()) error = loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
+        if (error.empty())
+            error = detached_rollover ? loot::activate_timed_crate_rollover(roster.world, stock, crate_name, angle,
+                                                                           resident_escrows.back().junk)
+                                      : loot::adopt_resident_crate(roster.world, crate, roster.pawn, angle);
         if (error.empty())
         {
             resident_escrows.back().adopted = true;
-            if (rows_offset > junk_offset && source.Get() == crate)
+            if (!detached_rollover && rows_offset > junk_offset && crate && source.Get() == crate)
                 loot::queue_resident_junk(roster.world, roster.driver, stock, crate, scope, resident_escrows.back().junk);
         }
         else if (save::reference_detached_guest_save(instance, prepared.save, false)) resident_escrows.pop_back();
-        else if (vehicle) return "mutation_unverified_native_loot_outcome_escrow_release";
+        else if (vehicle || rollover) return "mutation_unverified_native_loot_outcome_escrow_release";
         return error;
     }
 
@@ -6343,11 +6353,10 @@ namespace
                     {
                         using State = loot::CrateReplenishment;
                         const auto state = crate.starts_with("project:")
-                            ? (loot::retained_streamed_crate_roll(world, stock, crate.substr(8))
-                                ? State::retained : State::unavailable)
+                            ? loot::streamed_crate_roll_status(world, stock, crate.substr(8))
                             : loot::resident_crate_replenishment(world, stock, crate);
                         const auto status = state == State::replenished ? "replenished" :
-                            state == State::retained ? "retained" : "unavailable";
+                            state == State::retained ? "retained" : state == State::expired ? "expired" : "unavailable";
                         append_loot_columns(output, {"stock-crate", crate, status});
                     }
             }

@@ -1551,7 +1551,7 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
             "map": CROSSROADS, "crate": crate, "state": "exhausted",
         }}}))
         view = native_world_loot.ResidentCrateProjection()
-        check = AsyncMock(side_effect=[False, True, True])
+        check = AsyncMock(side_effect=[None, "retained", "retained"])
         clock = Mock(return_value=100.)
         with patch.object(native_world_loot, "time", SimpleNamespace(monotonic=clock)):
             await view.sync(bridge, ready("14.123"), rolls, "visit", check_permission=check)

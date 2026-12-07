@@ -1160,6 +1160,9 @@ namespace
         constexpr auto crate_class = STR("/Game/Classes/Actors/Lootables/LootCrate_Small_BP.LootCrate_Small_BP_C");
         static U::FWeakObjectPtr owning_world, stream_ref;
         static U::FWeakObjectPtr last_crate;
+        static U::FWeakObjectPtr local_approach;
+        static U::FVector local_position;
+        static U::FRotator local_facing;
         static std::wstring activation;
         static bool unloading{};
         if (owning_world.Get() != world)
@@ -1167,12 +1170,19 @@ namespace
             owning_world = world;
             stream_ref.Reset();
             last_crate.Reset();
+            local_approach.Reset();
             activation.clear();
             unloading = false;
         }
         auto* save = object_field(seat.instance.Get(), STR("SaveSlot_Ref"));
         if (!exact(save, STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C")) ||
             object_field(pawn, STR("Save")) != save) return "timed-crate-save-unavailable";
+        if (!host && verb == "timed-return" && local_approach.Get() == pawn)
+        {
+            if (!pawn->K2_TeleportTo(local_position, local_facing)) return "timed-crate-local-return-unavailable";
+            local_approach.Reset();
+            return "timed-crate-local-returned";
+        }
         auto* stream = stream_ref.Get();
         if (verb == "timed-load" && !stream)
         {
@@ -1257,6 +1267,15 @@ namespace
             if (!exact(box, stock_box_type) || box->GetOuterPrivate() != crate) return "timed-crate-box-unavailable";
             const auto point = zone_fixture_vector(box, STR("/Script/Engine.SceneComponent:K2_GetComponentLocation"));
             if (!point) return "timed-crate-box-center-unavailable";
+            if (!host && verb == "timed-press" && argument == "approach" && !local_approach.Get())
+            {
+                local_position = pawn->K2_GetActorLocation();
+                local_facing = pawn->K2_GetActorRotation();
+                const auto positioned = stock_crate_approach(pawn, pawn, crate, box, *point, false);
+                if (positioned != "stock_crate_approach_positioned") return positioned;
+                local_approach = pawn;
+                return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
+            }
             if (!host && verb == "timed-press" && argument.empty())
                 return std::string(silverfish::stock_door_fixture::press(pawn, box, *point, stock_crate_flag));
             if (host && verb == "timed-stage" && !argument.empty())

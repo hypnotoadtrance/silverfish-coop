@@ -200,6 +200,7 @@ class ResidentCrateProjection:
         self.projected = {}
         self.retry = {}
         self.permission = None
+        self.expired = {}
 
     async def sync(self, bridge, game, rolls, scope, *, local_crates=(), check_permission=None):
         if scope != self.scope:
@@ -211,8 +212,13 @@ class ResidentCrateProjection:
         if self.permission_request is not None and self.permission_request[1].done():
             (crate, roll_id, occurrence), request = self.permission_request
             self.permission_request = None
-            if not request.cancelled() and request.result():
+            verdict = None if request.cancelled() else request.result()
+            if verdict == "retained":
                 self.permission = crate, roll_id, occurrence
+            elif verdict == "expired" and rolls.get(crate, {}).get("id") == roll_id:
+                if crate not in self.expired and len(self.expired) >= 256:
+                    del self.expired[next(iter(self.expired))]
+                self.expired[crate] = roll_id
             else:
                 angle = rolls.get(crate, {}).get("lid_roll") if native_loot.resident_vehicle(crate, area) else None
                 generation = roll_id, angle, occurrence
@@ -227,6 +233,8 @@ class ResidentCrateProjection:
             vehicle = not runtime and native_loot.resident_vehicle(crate, area)
             roll = rolls[crate]
             generation = roll.get("id"), roll.get("lid_roll") if vehicle else None, occurrence
+            if occurrence and self.expired.get(crate) == generation[0]:
+                return False
             if runtime and state != "ready":
                 self.retry.pop(crate, None)
                 return False
@@ -495,6 +503,9 @@ class Projection:
         self._local_crate_scope = None
         self._local_crate_opens = {}
         self._resident_readbacks = None
+
+    def crate_roll_expired(self, resident, crate, roll_id):
+        return self._resident_crates.scope == resident and self._resident_crates.expired.get(crate) == roll_id
 
     def with_resident_readbacks(self, game, generation, visit):
         frame = self._resident_readbacks
