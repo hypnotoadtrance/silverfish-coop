@@ -809,6 +809,63 @@ class ZoneRejoinIntegrationTests(IsolatedAsyncioTestCase):
                 self.assertEqual(client.last_game, connected)
                 self.assertFalse(client.needs_travel)
 
+    async def test_join_with_stock_traffic_waits_once_for_the_original_arrival(self):
+        session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
+        visit = session, epoch, CITY
+        joining = dict(state="joining", mode="client", map=MENU, save_scope=scope,
+                       server_connection=False, sequence=41, **{NATIVE_RESIDENT_GUEST_STATUS: True})
+        arrived = dict(joining, state="connected", map=CITY, sequence=43, server_connection=True)
+
+        for delayed_frame, received, complete, expected_waits in (
+            (dict(joining, sequence=42), 1, True, [18, 15]),
+            (dict(joining, sequence=42), 1, False, [18, 15]),
+            (dict(joining, sequence=42), 0, False, [18]),
+            (dict(joining, sequence=42, save_scope="d" * 32), 1, False, [18]),
+            (joining, 1, False, [18]),
+        ):
+            with self.subTest(delayed_frame=delayed_frame, received=received, complete=complete):
+                frame = joining
+                waits = []
+
+                async def wait_for(predicate, *, timeout):
+                    nonlocal frame
+                    waits.append(timeout)
+                    if len(waits) == 1:
+                        frame = delayed_frame
+                        self.assertFalse(predicate(frame))
+                        raise TimeoutError
+                    if complete:
+                        frame = arrived
+                        self.assertTrue(predicate(frame))
+                        return frame
+                    raise TimeoutError
+
+                bridge = SimpleNamespace(
+                    local_bridge=object(), resident_guest_lifecycle=True, resident_guest_native_status=True,
+                    process=SimpleNamespace(poll=lambda: None), snapshot=lambda: frame,
+                    command=AsyncMock(return_value=joining), wait_for=AsyncMock(side_effect=wait_for),
+                )
+                transport = SimpleNamespace(
+                    address=("127.0.0.1", 31000), game_access=True, connected=False, session_end=None,
+                    reset_game_endpoint=Mock(), game_packets_sent=2, game_packets_received=received,
+                    game_local_datagrams=2,
+                )
+                client = Client(SimpleNamespace(event=Mock()), transport,
+                                {"character_id": scope, "native_zones": True}, bridge, allowed_maps=frozenset({CITY}))
+                client.host_session, client.zone_epoch, client.expected_zone = visit
+                if complete:
+                    await client.open_game_link()
+                    self.assertEqual(client.game_visit, visit)
+                    self.assertFalse(client.needs_travel)
+                else:
+                    with self.assertRaises(TimeoutError):
+                        await client.open_game_link()
+                self.assertEqual(waits, expected_waits)
+                self.assertEqual(client.pending_game_join, None if complete else (visit, 41))
+                bridge.command.assert_awaited_once_with("native-resident-guest-join", scope, *visit, "31000",
+                                                        command_id=ANY, timeout=8)
+                transport.reset_game_endpoint.assert_called_once()
+
     async def test_confirmed_stock_title_return_finishes_the_wait_for_the_exact_attempt(self):
         session, epoch, scope = "a" * 32, "b" * 32, "c" * 32
         visit = session, epoch, CITY

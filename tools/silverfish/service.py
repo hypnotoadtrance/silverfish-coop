@@ -7619,7 +7619,7 @@ class Client:
             return (*values, "-" if static is None else str(static))
         return values
 
-    async def open_game_link(self, *, timeout: float = 18, renew_endpoint: bool = False) -> None:
+    async def open_game_link(self, *, timeout: float = native_zone_rejoin.JOIN_WAIT, renew_endpoint: bool = False) -> None:
         visit = self.host_session, self.zone_epoch, self.expected_zone
         if not native_zone_rejoin.may_join(self, visit):
             return
@@ -7659,7 +7659,16 @@ class Client:
         try:
             await self.wait_game_link(timeout, visit=visit, after_sequence=sequence)
         except TimeoutError:
-            if not await self.empty_zone_retry.after_timeout(self, visit[1]):
+            state = self.last_game
+            if (resident_join and timeout == native_zone_rejoin.JOIN_WAIT and self.native_return_reservation is None
+                    and native_zone_rejoin.may_join(self, visit) and self._matches_pending_game_join(visit, state)
+                    and (state.get("mode"), state.get("state")) == ("client", "joining")
+                    and state.get("map") in (MENU, visit[2])
+                    and self.transport.game_packets_sent > 0 and self.transport.game_packets_received > 0):
+                # Keep the accepted stock attempt while its game connection is exchanging packets.
+                self.control.event("native_guest_join_waiting_for_arrival", map=visit[2], zone_epoch=visit[1])
+                await self.wait_game_link(native_zone_rejoin.ACTIVE_JOIN_GRACE, visit=visit, after_sequence=sequence)
+            elif not await self.empty_zone_retry.after_timeout(self, visit[1]):
                 raise
 
     async def wait_game_link(self, timeout: float, *, visit=None, after_sequence=None) -> None:
@@ -7866,7 +7875,8 @@ class Client:
         reservation, epoch = self.native_return_reservation, self.zone_epoch
         early_retry = reservation is not None and self.native_return_retry_allowed
         try:
-            await self.open_game_link(timeout=10 if early_retry else 18, renew_endpoint=reservation is not None)
+            await self.open_game_link(timeout=10 if early_retry else native_zone_rejoin.JOIN_WAIT,
+                                      renew_endpoint=reservation is not None)
         except TimeoutError:
             if not early_retry:
                 raise
@@ -11250,6 +11260,8 @@ async def join_game(work: Path, directory: Path, invitation: Path | direct_ip.Co
                             dynamic_maps=game_options["expanded_zones"], host_route_closed=host_route_closed)
             await bridge.wait_for(lambda state: state["state"] == "ready")
             await client.connect(queue=True)
+            # Admission is complete. Give stock loading its own startup progress boundary.
+            control.status(active=True, role="client", state="starting", character_id=invite["character_id"])
             try:
                 await client.open_game_link()
             except TimeoutError:

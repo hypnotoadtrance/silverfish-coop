@@ -38,7 +38,8 @@ namespace
     constexpr std::string_view title_map = "/Game/Classes/Maps/MainMenu_P";
     constexpr std::wstring_view title_package = L"/Game/Classes/Maps/MainMenu_P";
     constexpr auto timeout = std::chrono::seconds{15};
-    constexpr auto ordinary_join_timeout = std::chrono::seconds{18};
+    // Covers the worker's initial wait and the one grace period for an active join.
+    constexpr auto ordinary_join_timeout = std::chrono::seconds{33};
     constexpr auto transition_poll = std::chrono::milliseconds{50};
     constexpr auto connection_poll = std::chrono::milliseconds{250};
 

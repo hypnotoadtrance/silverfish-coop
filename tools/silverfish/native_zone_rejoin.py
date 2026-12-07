@@ -12,6 +12,11 @@ if TYPE_CHECKING:
     from .service import Client
 
 
+# The native ordinary visit stays eligible through both waits.
+JOIN_WAIT = 18
+ACTIVE_JOIN_GRACE = 15
+
+
 def preserves_private_scope(client: "Client", snapshot: dict | None) -> bool:
     """An existing resident visit may only recover the guest who owns the current save scope."""
     if (getattr(client.bridge, "local_bridge", None) is None or not client.invite.get("native_zones")
