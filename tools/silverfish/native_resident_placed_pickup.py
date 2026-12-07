@@ -25,6 +25,7 @@ FRAME = "native_resident_placed_pickups"
 HOST_INPUT = b"native-resident-placed-pickup-host\t"
 GUEST_INPUT = b"native-resident-placed-pickup-guest\t"
 PENDING = "native_placed_pickup_reply_pending"
+_QUEST_ROOM_HIDDEN = "native_placed_pickup_quest_room_hidden"
 BRIDGE_BUSY = "native_placed_pickup_bridge_busy"
 REPLY = ACTION + "-reply"
 RESPAWN_REPLY = RESPAWNS + "-reply"
@@ -539,7 +540,8 @@ class HostClaims:
             if observed and (quest, claim.class_path) != (observed["quest"], observed["class_path"]):
                 raise PickupReplyError("Native authored quest placement changed identity")
         except PickupRefused as error:
-            if not str(error).startswith("mutation_unverified_"):
+            reason = str(error)
+            if reason != _QUEST_ROOM_HIDDEN and not reason.startswith("mutation_unverified_"):
                 del self.pending[claim.owner]
                 raise
             self._deferred(host, entry, error)

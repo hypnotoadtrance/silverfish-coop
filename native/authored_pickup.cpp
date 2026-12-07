@@ -4524,9 +4524,10 @@ namespace silverfish::native_authored_pickup
         if (now < state.next_sample) return state.rows;
         state.next_sample = now + resident_authored_quest_sampling;
         state.rows = "native-authored-quest-sources\t1\n";
-        std::size_t published = 0;
+        std::array<ResidentAuthoredQuestActor*, resident_authored_quest_rows> published{};
+        std::size_t count = 0;
         const auto world_utf8 = RC::to_utf8_string(state.world_path);
-        for (const auto& [source, entry] : state.sources)
+        for (auto& [source, entry] : state.sources)
         {
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
             if (!actor || !resident_visible(actor) || !active_resident_authored_quest(world, entry)) continue;
@@ -4536,12 +4537,14 @@ namespace silverfish::native_authored_pickup
                 world_utf8, source, entry.quest, entry.class_path);
             for (const double axis : pose) std::format_to(std::back_inserter(state.rows), "\t{:.6f}", axis);
             state.rows.push_back('\n');
-            if (++published > resident_authored_quest_rows || state.rows.size() > resident_authored_quest_bytes)
+            if (count == published.size() || state.rows.size() > resident_authored_quest_bytes)
             {
                 state.rows.clear();
-                break;
+                return state.rows;
             }
+            published[count++] = &entry;
         }
+        for (std::size_t i = 0; i < count; ++i) published[i]->expires = now + resident_authored_quest_lease;
         return state.rows;
     }
 
@@ -4786,6 +4789,27 @@ namespace silverfish::native_authored_pickup
         if (!exact(pawn, pawn_path) || static_cast<U::AActor*>(pawn)->GetWorld() != world)
             return {false, "native_placed_pickup_source_unavailable"};
         const auto binding = lookup_resident(world, source, class_path);
+        if (!binding && save != canonical && source.contains('|'))
+        {
+            // A guest press can cross a room-visibility change. Keep the original
+            // claim in flight within the publication lease while the room is hidden.
+            auto& state = resident_authored_quests;
+            const auto found = state.sources.find(source);
+            if (found != state.sources.end() && !found->second.retired && state.save.Get() == canonical &&
+                resident_authored_quest_scope(world, state.seat.pawn.Get(), true) &&
+                found->second.class_path == class_path && Clock::now() < found->second.expires)
+            {
+                const auto& entry = found->second;
+                auto* actor = U::Cast<U::AActor>(entry.actor.Get());
+                if (actor && !silverfish::native_zone::visible_actor_level(actor, world))
+                {
+                    const auto objective = resident_quest_identity(world, entry);
+                    if (objective && role(actor) == 3 && silverfish::native_stock_quest_journal::active_item_objective(
+                        canonical, *objective, actor->GetClassPrivate()))
+                        return {false, "native_placed_pickup_quest_room_hidden"};
+                }
+            }
+        }
         if (!binding) return claim_unloaded_timed_pickup(world, pawn, save, canonical, source, class_path,
                                                         respawn_mode, auto_equip);
         if (role(binding->actor) != 3) return {false, "native_placed_pickup_source_unavailable"};

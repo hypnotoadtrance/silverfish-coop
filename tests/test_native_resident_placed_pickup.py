@@ -628,6 +628,30 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.last_seen -= 2
         self.assertIsNone(self.worker.quest_frame(self.host))
 
+    async def test_streamed_quest_pickup_retries_the_same_press_after_host_visibility_returns(self):
+        guest = f"Player_FP_C {HANDOFF_LEVEL}.Player_FP_C_1"
+        self.host.last_game.update(map=SMUGGLER, pawns={"local": {"name": HANDOFF_PAWN},
+                                                       "guest": {"name": guest}})
+        self.host.native_recipients = lambda: {OWNER: {"pawn": guest, "connected": True}}
+        self.host.last_game[native_loose_pickup.QUEST_SOURCES] = {HANDOFF_STREAM: HANDOFF}
+        request = pickup.target(EPOCH, HANDOFF_STREAM, HANDOFF_CLASS)
+        self.bridge.command.side_effect = [
+            pickup.PickupRefused(pickup._QUEST_ROOM_HIDDEN),
+            {**ITEM, "mode": 2, "quest": HANDOFF_QUEST},
+        ]
+        with self.assertRaisesRegex(party.RuleError, pickup.PENDING):
+            await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertTrue(self.worker.blocked(FRIEND, HANDOFF_STREAM))
+        self.assertFalse(self.host.party.get(native_loose_pickup.STATE))
+        self.host.queue_guest_save.assert_not_called()
+        self.worker.pending[OWNER].retry_at = 0
+        await self.worker.reconcile(self.host, self.bridge)
+        first = await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION)
+        self.assertEqual(first[native_loose_pickup.PROOF]["quest"], HANDOFF_QUEST)
+        self.assertEqual(self.bridge.command.await_count, 2)
+        self.assertEqual(*self.bridge.command.await_args_list)
+        self.assertFalse(self.worker.pending)
+
     async def test_lost_native_reply_blocks_only_conflicting_claims_and_replays_exact_operation(self):
         other = pickup.target(EPOCH, OTHER, CLASS)
         self.bridge.command.side_effect = [LocalCommandReplyUnavailable(), dict(ITEM, guid="B" * 32), ITEM]
