@@ -1,4 +1,6 @@
 #include "stock_power.hpp"
+
+#include "loot_crate_input.hpp"
 #include "datasilo_lift.hpp"
 #include "interaction_input.hpp"
 #include "subway_valve.hpp"
@@ -1660,6 +1662,8 @@ namespace silverfish::native_stock_power
             : (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied || occurrence.Get() != device->actor) return {{}, "stock_switch_toggle_unverified"};
+        if (kind == Kind::door_latch && desired)
+            silverfish::native_loot_crate_input::observe_latch_relock(seat.world, device->latch_door);
         auto current = observed_state(*device);
         if (matches(seat, host))
         {

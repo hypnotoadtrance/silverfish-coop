@@ -9221,7 +9221,7 @@ class Client:
                             self.control.event("native_destructible_projection_deferred", reason=str(error))
             if now >= self.next_resident_door_projection:
                 await self.project_resident_stock_doors(self.gameplay.get(native_stock_door.KEY), visit)
-            if unlocked := self.gameplay.get(native_loot.CRATE_UNLOCKS):
+            if (unlocked := self.gameplay.get(native_loot.CRATE_UNLOCKS)) or self.crate_unlock_view.applied:
                 await self.crate_unlock_view.project(self, unlocked, visit)
             switches = self.gameplay.get(native_stock_switch.KEY)
             if (switches and visit is not None and self.stock_interaction_scope() == visit

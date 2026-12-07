@@ -922,11 +922,15 @@ class CrateUnlockView:
         self.stream_generation = 0
 
     async def project(self, client, frame, visit):
-        if visit is None or client.stock_interaction_scope() != visit or not isinstance(frame, dict):
+        if visit is None or client.stock_interaction_scope() != visit or (frame is None and not self.applied):
             return
         session, epoch, area, pawn = visit
         save = client.last_game.get("save_scope")
-        if (frame.get("visit") != epoch or not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save)
+        if not isinstance(save, str) or not party.REQUEST_ID.fullmatch(save):
+            return
+        if frame is None:
+            actors = []
+        elif (not isinstance(frame, dict) or frame.get("visit") != epoch
                 or not isinstance(actors := frame.get("actors"), list) or len(actors) > 128):
             return
         scope = visit, save
@@ -938,11 +942,12 @@ class CrateUnlockView:
             self.stream_generation = generation
             self.applied = {actor for actor in self.applied if not actor.startswith("stream:") and "|" not in actor}
             self.next_projection = 0.0
+        active = tuple(dict.fromkeys(actor for actor in actors if isinstance(actor, str)))
+        self.applied.intersection_update(active)
         now = time.monotonic()
         if now < self.next_projection:
             return
-        pending = list(dict.fromkeys(actor for actor in actors if isinstance(actor, str)
-                                     and actor not in self.applied and resident_unlock_actor(actor, area)))
+        pending = [actor for actor in active if actor not in self.applied and resident_unlock_actor(actor, area)]
         if not pending:
             return
         index = self.next_actor % len(pending)

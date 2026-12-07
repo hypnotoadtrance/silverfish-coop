@@ -228,6 +228,15 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         await view.project(client, frame, visit)
         self.assertEqual(bridge.command.await_count, 2)
 
+        await view.project(client, {**frame, "actors": [crate]}, visit)
+        self.assertEqual(view.applied, {crate})
+        bridge.command.return_value = {native_loot.CRATE_UNLOCKS: [door]}
+        await view.project(client, frame, visit)
+        bridge.command.assert_awaited_with(*args[:-2], door, timeout=2, update_status=False)
+        self.assertEqual(bridge.command.await_count, 3)
+        await view.project(client, None, visit)
+        self.assertFalse(view.applied)
+
     async def test_resident_crate_unlock_projects_once_to_the_current_guest(self):
         crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))
         visit = ("a" * 32, "e" * 32, OBSERVATORY, f"Player_FP_C {OBSERVATORY}.Player_FP_C_0")

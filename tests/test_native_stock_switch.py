@@ -666,6 +666,7 @@ class StockSwitchResponseTests(unittest.IsolatedAsyncioTestCase):
             last_game=game, stock_interaction_scope=lambda: ("session", "visit", frame["map"], "pawn"),
             next_resident_door_projection=0, next_resident_switch_projection=0, next_projection=0,
             project_resident_stock_doors=AsyncMock(),
+            crate_unlock_view=service.native_loot.CrateUnlockView(),
             gameplay_snapshots=gameplay_snapshot.ClientSnapshots(),
             gameplay={switches.KEY: frame}, stock_switch_view=SimpleNamespace(project_resident=projection),
             stock_explosion_playback=service.native_anomaly_effects.ResidentStockExplosionPlayback(),
