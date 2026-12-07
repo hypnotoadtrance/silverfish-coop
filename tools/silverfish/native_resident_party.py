@@ -6,6 +6,8 @@ import time
 import uuid
 
 from . import party
+from .content_paths import actor_package
+from .native_map_preflight import valid_campaign_package
 
 
 VISIT_ROW = "native-resident-party-visit"
@@ -45,9 +47,11 @@ def character(value):
         return False
 
 
-def body(value):
-    return (isinstance(value, str) and value.startswith("Player_FP_C /Game/")
-            and len(value) <= 420 and all(ord(letter) >= 32 for letter in value))
+def body(value, area=None):
+    if not isinstance(value, str) or not value.startswith("Player_FP_C "):
+        return False
+    package = actor_package(value.partition(" ")[2])
+    return package is not None and (area is None or package == area)
 
 
 def player_id(value):
@@ -63,11 +67,11 @@ def parse_player_id(value):
 
 
 def parse_casualty(fields, area):
-    if (len(fields) != 3 or not isinstance(area, str) or not body(fields[1])
-            or not fields[1].startswith(f"Player_FP_C {area}.")):
+    if len(fields) != 3 or not valid_campaign_package(area) or not body(fields[1], area):
         return None
     value = parse_player_id(fields[2])
     return (fields[1], value) if value is not None else None
+
 
 def _fields(raw, name, count):
     try:
@@ -81,8 +85,8 @@ def parse_press(raw):
     fields = _fields(raw, PRESS, 8)
     if fields:
         area, save, visit, sequence, pawn, target, injury = fields
-        if (area.startswith("/Game/") and token(save) and (serial(visit) or token(visit)) and serial(sequence)
-                and body(pawn) and (player := parse_player_id(target)) is not None and serial(injury)):
+        if (body(pawn, area) and token(save) and (serial(visit) or token(visit)) and serial(sequence)
+                and (player := parse_player_id(target)) is not None and serial(injury)):
             return area, save, visit, sequence, pawn, player, injury
     return None
 
@@ -91,7 +95,7 @@ def parse_fatal(raw):
     fields = _fields(raw, FATAL, 7)
     if fields:
         area, save, visit, sequence, owner, pawn = fields
-        if area.startswith("/Game/") and token(save) and serial(visit) and serial(sequence) and character(owner) and body(pawn):
+        if body(pawn, area) and token(save) and serial(visit) and serial(sequence) and character(owner):
             return area, save, visit, sequence, owner, pawn
     return None
 
@@ -130,7 +134,7 @@ class HostRecovery:
         game = host.last_game
         area, scope, visit = game.get("map"), game.get("save_scope"), game.get(VISIT_ROW)
         if (host.resident_native_host and not host.stopping and not host.transitioning
-                and game.get("state") == "hosting" and isinstance(area, str) and token(scope) and serial(visit)):
+                and game.get("state") == "hosting" and valid_campaign_package(area) and token(scope) and serial(visit)):
             return area, scope, visit
 
     @staticmethod
@@ -185,7 +189,7 @@ class HostRecovery:
         pawns = self.pawns(host)
         for owner in sorted(downed, key=lambda owner: self.carry_retry.get(owner, (None, 0.0))[1]):
             pawn = pawns.get(owner)
-            if not body(pawn):
+            if not body(pawn, visit[0]):
                 continue
             injury = self.casualties.get(owner)
             previous, retry_at = self.carry_retry.get(owner, (None, 0.0))
@@ -321,7 +325,7 @@ class GuestRecovery:
             if not isinstance(row, list) or len(row) != 5:
                 return None
             owner, pawn, sequence, downed, health = row
-            if (not character(owner) or not body(pawn) or type(sequence) is not int or not 0 < sequence < 2**53
+            if (not character(owner) or not body(pawn, visit[2]) or type(sequence) is not int or not 0 < sequence < 2**53
                     or type(downed) is not bool or type(health) not in (int, float) or not 0 <= health <= 1e6
                     or downed != (health == 0) or any(item[0] == owner for item in parsed)):
                 return None

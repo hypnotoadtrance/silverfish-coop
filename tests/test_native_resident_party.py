@@ -76,6 +76,29 @@ class HostRecoveryTests(unittest.IsolatedAsyncioTestCase):
         clock_patch.start()
         self.addCleanup(clock_patch.stop)
 
+    async def test_mounted_map_down_and_host_revive_follow_the_current_party_visit(self):
+        area = "/CommunityMaps/Shelter"
+        host_pawn = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_0"
+        guest_pawn = host_pawn[:-1] + "1"
+        self.host.last_game.update(map=area, pawns={"local": {"name": host_pawn}})
+        self.host.recipients[NEAR]["pawn"] = guest_pawn
+        for position in self.host.positions.values():
+            position["map"] = area
+        self.recovery.capture(self.host, self.bridge, [
+            fatal(NEAR, NEAR_PAWN, "10", area=area),
+            fatal(NEAR, guest_pawn, "11", area=area),
+        ])
+        await self.recovery.project(self.host, self.bridge)
+        self.bridge.command.assert_awaited_once_with(
+            recovery.HOST_PROJECT, area, SAVE, HOST_VISIT, NEAR, guest_pawn, "11", "downed", "0",
+            timeout=1, update_status=False,
+        )
+        casualty = recovery.parse_casualty([recovery.CASUALTY_ROW, guest_pawn, "7"], area)
+        self.assertEqual(casualty, (guest_pawn, 7))
+        self.host.last_game[recovery.CASUALTIES] = {guest_pawn: 7}
+        self.recovery.host_presses(self.host, self.bridge, [press(host_pawn, "21", area=area)])
+        self.assertFalse(self.host.party["players"][NEAR]["downed"])
+
     async def test_capture_admitted_host_and_guests_ignores_stale_mismatched_and_replayed_rows(self):
         rows = [fatal("host", HOST_PAWN, "7"), fatal(NEAR, NEAR_PAWN, "8"),
                 fatal(FAR, FAR_PAWN, "9", visit="40"), fatal(FAR, FAR_PAWN, "10", save="e" * 32),
@@ -246,6 +269,27 @@ class GuestRecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     def frame(self, rows, *, epoch=EPOCH):
         self.client.gameplay[recovery.FRAME] = {"session": SESSION, "epoch": epoch, "map": AREA, "rows": rows}
+
+    async def test_mounted_map_guest_projects_local_injury_and_can_revive_the_host(self):
+        area = "/CommunityMaps/Shelter"
+        host = f"Player_FP_C {area}.Shelter:PersistentLevel.Player_FP_C_0"
+        local = host[:-1] + "1"
+        self.client.stock_interaction_scope = lambda: (SESSION, EPOCH, area, local)
+        self.frame([[NEAR, local, 11, True, 0]])
+        state = self.client.gameplay[recovery.FRAME]
+        state["map"] = area
+        await self.recovery.project(self.client)
+        self.client.bridge.command.assert_awaited_once_with(
+            recovery.GUEST_PROJECT, SESSION, EPOCH, area, SAVE, local, "11", "downed", "0",
+            timeout=1, update_status=False,
+        )
+        state.update(rows=[["host", host, 12, True, 0]], observers={"host": 7})
+        await self.recovery.presses(self.client, [
+            press(LOCAL_GUEST_PAWN, "20", area=area, visit=EPOCH, injury="12"),
+            press(local, "21", area=area, visit=EPOCH, injury="12"),
+        ])
+        operation = uuid.uuid5(BRIDGE, f"{SESSION}:{EPOCH}:{SAVE}:revive:21").hex
+        self.client.gameplay_action.assert_awaited_once_with(recovery.REVIVE, operation, f"{EPOCH}@host@12")
 
     async def test_project_local_guest_state_once_and_ignore_stale_or_duplicate_player_frames(self):
         row = [NEAR, NEAR_PAWN, 11, True, 0]

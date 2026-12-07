@@ -67,8 +67,8 @@ class Child:
                           started_unix=started, updated_unix=time.time(), state=phase,
                           active=phase not in ("failed", "stopped"), **extra)
 
-    def ready(self, **extra):
-        self.publish(self.phase, game=dict(state=self.phase, mode=self.role, map=OBSERVATORY, sequence=19,
+    def ready(self, *, area=OBSERVATORY, **extra):
+        self.publish(self.phase, game=dict(state=self.phase, mode=self.role, map=area, sequence=19,
                                            server_connection=self.action == "join"),
                      link_connected=self.action == "join", **extra)
 
@@ -1099,7 +1099,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
             self.request("host", offer)
             await child.started.wait()
             self.bridge.frozen = True
-            child.ready()
+            child.ready(area="/CommunityMaps/Shelter")
             await self.wait(lambda: self.status().get("progress") == "hosting")
             live = child.state["game"]
             for update in ({"sequence": 18}, {"map": "/Game/DifferentMap"}, {"mode": "client"}):
@@ -1299,7 +1299,7 @@ class TitleSessionTests(unittest.IsolatedAsyncioTestCase):
         await self.wait(lambda: self.status().get("progress") == "connected")
         await asyncio.sleep(.02)
         self.assertTrue(self.bridge.alive)
-        child.ready(character_id=selected)
+        child.ready(character_id=selected, area="/CommunityMaps/Shelter")
         await self.wait(lambda: not self.bridge.alive)
         child.finish.set()
         await task

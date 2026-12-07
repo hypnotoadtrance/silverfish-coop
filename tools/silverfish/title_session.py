@@ -16,6 +16,7 @@ from .campaign import CampaignReadBusyError
 from .control import Control
 from .embedded_engine import _CREATOR_MAP, unowned_resident_title
 from .join_admission import JoinRefused
+from .native_map_preflight import valid_campaign_package
 from .steam_transport import SteamLobbyChanged
 from .title_handoff import ACTIONS, TOKEN, Claim, HostDefaults, TitleHandoff, _isolated_stock_title, _stock_title
 from .title_host_campaigns import CampaignEntry, TitleHostCampaigns
@@ -78,7 +79,7 @@ def _ready(status: dict, action: str) -> bool:
     area = game.get("map")
     return (
         (status.get("state"), game.get("state"), game.get("mode")) == (phase, phase, _ROLE[action])
-        and isinstance(area, str) and area.startswith("/Game/") and area != native_title_entry.MAP
+        and valid_campaign_package(area)
         and game.get("server_connection") is (action == "join")
         and (action == "host" or status.get("link_connected") is True)
     )

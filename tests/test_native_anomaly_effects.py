@@ -431,12 +431,12 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 acid_resident_reply(bad, fields)
 
-    async def test_resident_fixed_explosives_scope_and_replay(self):
+    async def test_resident_fixed_explosives_scope_and_replay_on_a_mounted_map(self):
         playback = FixedExplosivePlayback()
         session, epoch, save = "a" * 32, "b" * 32, "c" * 32
-        area = ANGLER_MAP
+        area = "/CommunityMaps/Shelter"
         visit = session, epoch, area, "Guest"
-        path = area + ".CrossRoads_P:PersistentLevel.Prop_Standing_FuelTank_C_3"
+        path = area + ".Shelter:PersistentLevel.Prop_Standing_FuelTank_C_3"
         view = {FIXED_EXPLOSIVE_VIEW: {"map": area, "epoch": epoch}}
         client = Mock(last_game={"save_scope": save}, gameplay_seen=49,
                       stock_interaction_scope=Mock(return_value=visit), bridge=Mock(command=AsyncMock(return_value=view)))
@@ -850,15 +850,15 @@ class AnomalyPlaybackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status("@" + actor)[FIXED_EXPLOSIVES][path]["destroyed"], True)
         self.assertEqual(status("@../" + actor)[FIXED_EXPLOSIVES], {})
 
-    def test_resident_stock_fixed_prop_accepts_qualified_child_name_from_host(self):
-        area = "/Game/Classes/Maps/Maps_Dungeons/DryDock_P"
+    def test_resident_stock_fixed_prop_accepts_qualified_child_name_from_mounted_map(self):
+        area = "/CommunityMaps/Shelter"
         actor = "Mod_Fixed_Explosive_C_19"
-        row = f"native-resident-fixed-explosive\t@{actor}\t1\t1\t/Game/Wreck.Wreck\t0\t-\n"
+        row = f"native-resident-fixed-explosive\t@{actor}\t1\t1\t/CommunityMaps/Meshes/Wreck.Wreck\t0\t-\n"
         header = f"schema\t1\nsession\thost\thosting\t{area}\t1\t0\n"
         bridge = Bridge(None, None)
         self.assertNotIn(FIXED_EXPLOSIVES, bridge._parse_status(header + row))
         observed = bridge._parse_status(header + "native-resident-host-status\t1\n" + row)
-        self.assertEqual(observed[FIXED_EXPLOSIVES][f"{area}.DryDock_P:PersistentLevel.{actor}"]["destroyed"], True)
+        self.assertEqual(observed[FIXED_EXPLOSIVES][f"{area}.Shelter:PersistentLevel.{actor}"]["destroyed"], True)
 
     async def test_fixed_tank_projects_flames_and_wreck_without_changing_other_props(self):
         epoch = "a" * 32

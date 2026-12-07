@@ -150,6 +150,7 @@ class HostWipeTests(unittest.IsolatedAsyncioTestCase):
                 host = SimpleNamespace(
                     stopping=False, last_game=game, native_checkpoint_unsafe=unsafe, transitioning=False,
                     wire_board_enabled=False, native_loot_input=False, observe=AsyncMock(), stock_doors=SimpleNamespace(settle=Mock()),
+                    pending_shop_trade=None, pending_board_contract=None, resident_barter=SimpleNamespace(pending=None),
                     mindcore_carry=Mock(spec_set=native_mindcore_carry.Authority),
                     sync_native_health_limits=Mock(), project_guest_sprints=AsyncMock(), remember_resident_guest_states=Mock(),
                     guest_inventory_snapshots=SimpleNamespace(transfers={}), resident_party=SimpleNamespace(visit=None),
