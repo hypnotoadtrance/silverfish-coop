@@ -1354,7 +1354,8 @@ namespace
         const auto verb = input.substr(0, divider);
         auto argument = divider == input.npos ? std::string_view{} : input.substr(divider + 1);
 #ifdef SILVERFISH_PRIVATE_STOCK_DOOR
-        if (map == stock_crossroads_crate_map && verb.starts_with("timed-") && (argument.empty() || verb == "timed-stage"))
+        if (map == stock_crossroads_crate_map && verb.starts_with("timed-") &&
+            (argument.empty() || verb == "timed-stage" || verb == "timed-restage"))
             return timed_stream_crate(seat, world, pawn, host, verb, argument);
 #endif
 #if defined(SILVERFISH_PRIVATE_STREAMED_DROP_PROOF) && defined(SILVERFISH_PRIVATE_STOCK_DOOR)
