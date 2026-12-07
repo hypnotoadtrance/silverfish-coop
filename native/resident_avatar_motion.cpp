@@ -229,7 +229,7 @@ namespace
 
     struct Swing
     {
-        U::FWeakObjectPtr clip, mesh;
+        U::FWeakObjectPtr clip, mesh, instance;
         Clock::time_point start;
         double duration{}, first{}, length{};
     };
@@ -326,14 +326,16 @@ namespace
             return live(node) && node->GetClassPrivate() == node_type.Get() && node->GetOuterPrivate() == body ? node : nullptr;
         }
 
-        bool apply(U::UObject* body, U::UObject* node, U::UObject* asset) const
+        void select(U::UObject* body, U::UObject* asset) const
         {
             body->ProcessEvent(static_cast<U::UFunction*>(setter.Get()), &asset);
-            if (single_node(body) != node || read(current, node) != asset) return false;
+        }
+
+        void start_loop(U::UObject* body) const
+        {
             std::uint8_t arguments{};
             loop->SetPropertyValueInContainer(&arguments, true);
             body->ProcessEvent(static_cast<U::UFunction*>(play.Get()), &arguments);
-            return true;
         }
 
         void axis(U::UObject* node, Clip clip, double value) const
@@ -343,7 +345,7 @@ namespace
         }
     } player;
 
-    U::UObject* animation(Clip clip, U::UObject* mesh, Clock::time_point now)
+    U::UObject* animation(Clip clip, Clock::time_point now)
     {
         const auto index = static_cast<std::size_t>(clip);
         if (playing.missing[index]) return nullptr;
@@ -366,8 +368,7 @@ namespace
             if (!live(asset) || !kind || !asset->IsA(kind)) return nullptr;
             playing.assets[index] = asset;
         }
-        auto* skeleton = reflect::object_field(mesh, STR("Skeleton"));
-        return skeleton && reflect::object_field(asset, STR("Skeleton")) == skeleton ? asset : nullptr;
+        return asset;
     }
 
     bool set_swing_position(U::UObject* body, float time)
@@ -474,6 +475,39 @@ namespace
         return live(pawn) && live(body) && body->GetOuterPrivate() == pawn &&
             reflect::flag(pawn, STR("bActorIsBeingDestroyed")) == false && reflect::flag(body, STR("bReplicates")) == false;
     }
+
+    struct PlaybackBinding
+    {
+        U::FWeakObjectPtr world, pawn, body, mesh, node;
+        std::int32_t player_id;
+
+        bool current() const
+        {
+            const auto rig = view::components(U::Cast<U::UWorld>(world.Get()), player_id);
+            auto* component = body.Get();
+            auto* skin = mesh.Get();
+            auto* instance = node.Get();
+            return rig && rig->owns_body && rig->pawn == pawn.Get() && rig->body == component &&
+                spatially_owned(rig->pawn, component) && reflect::flag(rig->pawn, STR("Dead")) == false &&
+                player.ready() && live(skin) && live(instance) && read(player.skin, component) == skin &&
+                player.single_node(component) == instance;
+        }
+
+        bool playing(U::UObject* asset) const
+        {
+            return current() && read(player.current, node.Get()) == asset;
+        }
+
+        bool select(U::UObject* asset) const
+        {
+            if (!current()) return false;
+            auto* skeleton = reflect::object_field(mesh.Get(), STR("Skeleton"));
+            if (!skeleton || reflect::object_field(asset, STR("Skeleton")) != skeleton ||
+                !view::keep_animation_updates_on_game_thread(body.Get(), U::Cast<U::AActor>(pawn.Get()))) return false;
+            player.select(body.Get(), asset);
+            return playing(asset);
+        }
+    };
 
     std::optional<LeanBase> lean_base(const view::Components& rig)
     {
@@ -664,33 +698,33 @@ namespace
             const auto& swing = *pose.swing;
             const auto age = std::chrono::duration<double>(now - swing.start).count();
             if (pose.held == avatar::Held::utility && age < swing.duration && swing.mesh.Get() == mesh &&
+                swing.instance.Get() == node &&
                 swing.clip.Get() && read(player.current, node) == swing.clip.Get() &&
                 set_swing_position(rig.body, static_cast<float>(swing.first + (swing.length - swing.first) * age / swing.duration)))
                 return;
             pose.swing.reset();
         }
-        const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
-        if (swapped_rig)
-        {
-            if (!view::keep_animation_updates_on_game_thread(rig.body, rig.pawn)) return;
-            pose.mesh = mesh;
-            pose.instance = node;
-            pose.clip.reset();
-        }
-
         const bool blend = *requested <= Clip::aimed;
         const double goal = (state->flags & motion::moving) ? (state->flags & motion::sprinting ? 2. : 1.) : 0.;
-        auto* chosen = !swapped_rig && pose.clip == requested ? playing.assets[static_cast<std::size_t>(*requested)].Get() :
-            animation(*requested, mesh, now);
-        if (!chosen) return;
-        const bool changed = pose.clip != requested || read(player.current, node) != chosen;
+        const bool swapped_rig = pose.mesh.Get() != mesh || pose.instance.Get() != node;
+        const bool resolve = swapped_rig || pose.clip != requested;
+        auto* chosen = playing.assets[static_cast<std::size_t>(*requested)].Get();
+        const bool changed = resolve || (chosen && read(player.current, node) != chosen);
         if (changed)
         {
-            if (!player.apply(rig.body, node, chosen)) return;
-            if (!pose.clip || *pose.clip > Clip::aimed || elapsed >= .25) pose.axis = goal;
+            const PlaybackBinding binding{rig.pawn->GetWorld(), rig.pawn, rig.body, mesh, node, peer.player_id};
+            if (resolve) chosen = animation(*requested, now);
+            // Loading a stock asset can run engine work. Only apply it to the
+            // mesh and animation instance that requested it.
+            if (!chosen || !binding.select(chosen)) return;
+            player.start_loop(rig.body);
+            if (!binding.playing(chosen)) return;
+            if (swapped_rig || !pose.clip || *pose.clip > Clip::aimed || elapsed >= .25) pose.axis = goal;
+            pose.mesh = mesh;
+            pose.instance = node;
             pose.clip = requested;
         }
-        if (!blend) return;
+        if (!chosen || !blend) return;
         const double travel = std::clamp(elapsed, 0., .2) * 10.;
         const double next = pose.axis + std::clamp(goal - pose.axis, -travel, travel);
         if (changed || next != pose.axis)
@@ -724,9 +758,11 @@ bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t p
         return false;
     auto* mesh = read(player.skin, rig->body);
     auto* node = player.single_node(rig->body);
-    if (!live(mesh) || !node || !view::keep_animation_updates_on_game_thread(rig->body, rig->pawn)) return false;
+    if (!live(mesh) || !node) return false;
+    const PlaybackBinding binding{world, rig->pawn, rig->body, mesh, node, player_id};
     const auto now = Clock::now();
-    auto* asset = animation(clip, mesh, now);
+    auto* asset = animation(clip, now);
+    if (!asset || !binding.current()) return false;
     reflect::Call length_call{asset, STR("/Script/Engine.AnimationAsset:GetPlayLength"), 1, sizeof(float)};
     auto* value = length_call.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
     if (!value) return false;
@@ -734,12 +770,11 @@ bool motion::play_melee(U::UWorld* world, std::string_view visit, std::int32_t p
     const double length = value->GetPropertyValueInContainer(length_call.data.data());
     if (!std::isfinite(length) || length <= 0. || length > 5.) return false;
     // Seek the observer's display rig without dispatching stock attack notifies.
-    rig->body->ProcessEvent(static_cast<U::UFunction*>(player.setter.Get()), &asset);
+    if (!binding.select(asset)) return false;
     const auto first = length * fraction;
-    if (player.single_node(rig->body) != node || read(player.current, node) != asset ||
-        !reflect::invoke_empty(rig->body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
-        !set_swing_position(rig->body, static_cast<float>(first))) return false;
-    pose->swing = Swing{asset, mesh, now, duration, first, length};
+    if (!reflect::invoke_empty(rig->body, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
+        !binding.playing(asset) || !set_swing_position(rig->body, static_cast<float>(first)) || !binding.playing(asset)) return false;
+    pose->swing = Swing{asset, mesh, node, now, duration, first, length};
     return true;
 }
 
