@@ -7,6 +7,7 @@ import math
 import re
 
 from . import wipe
+from .gameplay_snapshot import _copy_frame
 
 BASE_MAX_HEALTH = 100
 INTERACT_RANGE = 250
@@ -260,22 +261,22 @@ def transition(party: dict, actor: str, operation_id: str, action: str, target: 
 
 
 def public_state(party: dict, roles: dict[str, str], *, test_fixtures: bool) -> dict:
-    return {
+    return _copy_frame({
         "schema": 1,
         "test_fixtures": test_fixtures,
         "players": {
-            role: {"character_id": actor, **deepcopy(party["players"][actor])}
+            role: {"character_id": actor, **party["players"][actor]}
             for role, actor in roles.items() if actor in party["players"]
         },
-        "loot": deepcopy(party["loot"]) if test_fixtures else None,
-        "checkpoint": deepcopy(party["checkpoint"]),
+        "loot": party["loot"] if test_fixtures else None,
+        "checkpoint": party["checkpoint"],
         "wipe": ({
-            key: deepcopy(party["wipe"][key]) for key in ("id", "roster", "deadline", "keep_slots", "choices")
+            key: party["wipe"][key] for key in ("id", "roster", "deadline", "keep_slots", "choices")
         } if party["wipe"] else None),
-        "backpacks": deepcopy(party["backpacks"]),
-        "pending_spawns": deepcopy(party["pending_spawns"]),
+        "backpacks": party["backpacks"],
+        "pending_spawns": party["pending_spawns"],
         "economy": {
-            **deepcopy(party["economy"]),
+            **party["economy"],
             "offer": {"id": OFFER_ID, "price": OFFER_PRICE, "item": OFFER_ITEM},
         } if test_fixtures else None,
-    }
+    })

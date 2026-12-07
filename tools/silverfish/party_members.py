@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 import time
 from typing import TypedDict
 
 from .campaign import DEFAULT_RECONNECT_GRACE, CampaignError, CampaignStore
+from .gameplay_snapshot import _copy_frame, _same_value
 from .native_roster import Assignment, EnrollmentResult, RosterEnrollment, _census
 
 
@@ -103,6 +104,7 @@ class PartyMembers:
         self.enrollment = RosterEnrollment() if enrollment is None else enrollment
         self._members: dict[str, PartyMember] = {}
         self._last_census = None
+        self._matched_census = None
 
     @property
     def members(self) -> tuple[PartyMember, ...]:
@@ -252,8 +254,25 @@ class PartyMembers:
 
     def match_pawns(self, game: dict | None, *, include_expired: bool = False) -> dict[str, PawnObservation]:
         """Match public aliases to stable roles using this frame's complete native census."""
+        if not isinstance(game, dict):
+            return {}
+        sequence = game.get("sequence")
+        if type(sequence) is not int or sequence < 1:
+            return {}
+        # Connection identities often stay the same across bridge frames. Keep
+        # a separate copy so in-place census changes still go through validation.
+        census_fields = (game.get("mode"), game.get("state"), game.get("server_connection"),
+                         game.get("map"), game.get("remote_clients"), game.get("native_roster"))
+        cached = self._matched_census
         try:
-            census = _census(game)
+            if cached is not None and _same_value(census_fields, cached[0]):
+                census = cached[1]
+                if sequence != census.sequence:
+                    census = replace(census, sequence=sequence)
+                    self._matched_census = cached[0], census
+            else:
+                census = _census(game)
+                self._matched_census = _copy_frame(census_fields), census
         except ValueError:
             return {}
         previous = self._last_census

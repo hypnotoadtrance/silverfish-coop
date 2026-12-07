@@ -139,6 +139,30 @@ class PartyMembersTests(unittest.TestCase):
         invalid["pawns"]["guest"]["location"][0] = float("nan")
         self.assertEqual(self.party.match_pawns(invalid), {})
 
+    def test_matching_rechecks_live_changes_after_reusing_a_census(self):
+        self.enroll_first()
+        row = connection(1)
+        game = snapshot(2, row)
+        self.assertEqual(self.party.match_pawns(game)["guest"].pawn["health"], 99.)
+        game["sequence"] = 3
+        game["pawns"]["guest"]["health"] = 56.
+        self.assertEqual(self.party.match_pawns(game)["guest"].pawn["health"], 56.)
+
+        game["remote_clients"] = True
+        self.assertEqual(self.party.match_pawns(game), {})
+        game["remote_clients"] = 1
+        row["controller"] = ""
+        self.assertEqual(self.party.match_pawns(game), {})
+        row["controller"] = self.one["controller"]
+        self.assertEqual(set(self.party.match_pawns(game)), {"guest"})
+
+        self.party.disconnect(self.first["guest_id"])
+        self.now += 1000
+        self.assertEqual(self.party.match_pawns(game), {})
+        self.assertEqual(set(self.party.match_pawns(game, include_expired=True)), {"guest"})
+        game["sequence"] = 1
+        self.assertEqual(self.party.match_pawns(game, include_expired=True), {})
+
     def test_retained_reconnect_does_not_interrupt_another_enrollment(self):
         first = self.enroll_first()
         second = self.admit(self.second, snapshot(2, self.one))

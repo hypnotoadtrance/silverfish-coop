@@ -57,6 +57,18 @@ class PartyTests(unittest.TestCase):
         self.assertEqual(self.state["players"][self.guest]["inventory"],
                          {party.QUEST_ITEM: 1, party.OFFER_ITEM: 1})
 
+    def test_public_snapshot_changes_do_not_reach_the_campaign(self):
+        self.apply("host", "rest")
+        roles = {"host": "host", "guest": self.guest}
+        first = party.public_state(self.state, roles, test_fixtures=False)
+        first["players"]["guest"]["inventory"][party.ITEM_ID] = 5
+        first["checkpoint"]["location"][0] = 123
+
+        current = party.public_state(self.state, roles, test_fixtures=False)
+        self.assertEqual(current["players"]["guest"]["inventory"], {})
+        self.assertEqual(current["checkpoint"]["location"], [0, 0, 0])
+        self.assertIsNone(current["economy"])
+
     def test_wipe_locks_actions_and_records_owned_selections(self):
         self.state["death_rules"] = {"keep_slots": 1, "drop_backpacks": True}
         self.apply("host", "test-quest-reward")
