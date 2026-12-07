@@ -352,7 +352,10 @@ def read_motion_packet(packet, scope):
 
 
 async def relay_motion(host, bridge, transport):
+    from .native_world_loot import MOTION_VISIBILITY_RADIUS
+
     previous = {}
+    nearby = {}
     sequence = 0
     scope = None
     observed = None
@@ -365,8 +368,10 @@ async def relay_motion(host, bridge, transport):
         if current_scope != scope:
             scope, observed = current_scope, None
             previous.clear()
+            nearby.clear()
         if host.transitioning or now - host.last_seen > 1:
             previous.clear()
+            nearby.clear()
             observed = None
             continue
         if bridge.local_bridge is not None:
@@ -380,34 +385,56 @@ async def relay_motion(host, bridge, transport):
             frame["items"] = dict(list({**carried, **frame["items"]}.items())[:MOTION_LIMIT])
         if not frame:
             previous.clear()
+            nearby.clear()
             continue
-        seats = {character for character, seat in host.native_recipients().items() if seat["connected"]}
+        seats = {character: seat for character, seat in host.native_recipients().items() if seat["connected"]}
         if not seats:
             previous.clear()
+            nearby.clear()
             continue
 
-        def allowed(guest_id):
-            member = host.authenticated_guest(guest_id)
-            return bool(member and member[1] in seats)
-
         items = frame["items"]
+        positions = host.native_observer_positions(now, seats=seats)
         previous = {identity: state for identity, state in previous.items() if identity in items}
-        rows = []
+        rows, changed = {}, set()
         for identity, item in items.items():
             transform = item["transform"]
             pose = [*(round(value, 1) for field in ("position", "rotation") for value in transform[field]),
                     *transform["scale"]]
-            prior, last = previous.get(identity, (None, 0.0))
-            if pose == prior and now - last < .3:
-                continue
             row = [identity, item["class_path"], pose]
             if identity in carried:
                 row.append("carry")
-            rows.append(row)
-            previous[identity] = pose, now
-        if rows:
+            rows[identity] = row
+            prior, last = previous.get(identity, (None, 0.0))
+            if row != prior or now - last >= .3:
+                changed.add(identity)
+                previous[identity] = row, now
+
+        groups, current_nearby = {}, {}
+        for character, seat in seats.items():
+            position = positions.get(character)
+            visible = {identity for identity, item in items.items()
+                       if position is None or identity in carried or
+                       math.dist(position, item["transform"]["position"]) <= MOTION_VISIBILITY_RADIUS}
+            # A guest moving into range needs the current pose even if the item
+            # is stationary. Shared carries also keep their normal broadcasts.
+            prior_pawn, prior = nearby.get(character, (None, set()))
+            entered = visible - prior if prior_pawn == seat["pawn"] else visible
+            current_nearby[character] = seat["pawn"], visible
+            if updates := tuple(identity for identity in items if identity in visible and
+                                (identity in changed or identity in entered)):
+                groups.setdefault(updates, set()).add(character)
+        nearby = current_nearby
+
+        if groups:
             sequence += 1
-            transport.send_loot_motion(motion_packets(frame["map"], frame["epoch"], sequence, rows), allowed)
+        for identities, recipients in groups.items():
+            def allowed(guest_id, recipients=recipients):
+                member = host.authenticated_guest(guest_id)
+                return bool(member and member[1] in recipients)
+
+            packets = motion_packets(frame["map"], frame["epoch"], sequence, [rows[identity] for identity in identities])
+            transport.send_loot_motion(packets, allowed)
 
 
 class MotionPlayback:

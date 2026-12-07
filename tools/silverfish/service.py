@@ -6539,14 +6539,7 @@ class Host:
     def relay_stock_drop_motion(self, transport) -> None:
         if not (samples := self.resident_drops.take_motion(self.zone_epoch)):
             return
-        positions = {}
-        if time.monotonic() - self.last_seen <= .5:
-            pawns = self.last_game.get("pawns", {})
-            for character, member in self.native_recipients().items():
-                pawn = pawns.get(member["alias"], {})
-                if (member["connected"] and pawn.get("name") == member["pawn"]
-                        and native_guest_drop_record.valid_position(position := pawn.get("location"))):
-                    positions[character] = position
+        positions = self.native_observer_positions(time.monotonic())
 
         def frames_for(guest_id):
             identity = self.authenticated_guest(guest_id)
@@ -6556,6 +6549,20 @@ class Host:
             return resident_drops.drop_pose_view(samples, character, positions.get(character))
 
         transport.send_drop_poses(frames_for, lambda guest_id: self.authenticated_guest(guest_id) is not None)
+
+    def native_observer_positions(self, now, *, seats=None):
+        if now - self.last_seen > .5:
+            return {}
+        if seats is None:
+            seats = self.native_recipients()
+        pawns = self.last_game.get("pawns", {})
+        positions = {}
+        for character, member in seats.items():
+            pawn = pawns.get(member["alias"], {})
+            if (member["connected"] and pawn.get("name") == member["pawn"]
+                    and native_guest_drop_record.valid_position(position := pawn.get("location"))):
+                positions[character] = position
+        return positions
 
     def publish_gameplay_change(self, transport) -> None:
         game, epoch = self.last_game, self.zone_epoch

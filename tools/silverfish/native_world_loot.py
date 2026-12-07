@@ -41,6 +41,7 @@ ENEMY_CLAIM = "native-enemy-loot-claim"
 _TARGET = re.compile(r"world-loot:([0-9a-f]{32}):([0-9a-f]{32})(?::([1-9][0-9]{0,15})(?::heard)?)?\Z")
 _MAX_VISIBLE = 64
 _VISIBILITY_RADIUS = 1800
+MOTION_VISIBILITY_RADIUS = _VISIBILITY_RADIUS + 1200
 _WORLD_LOOT_REFRESH = .65
 _RESIDENT_FRAME_LIFETIME = 2.0  # The native projection lease lasts two seconds.
 _READBACK_FIELDS = (KEY, ERROR_KEY, PHYSICS)

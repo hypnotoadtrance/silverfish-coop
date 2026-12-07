@@ -42,7 +42,6 @@ HOLD_TIMEOUT = 2.0
 BODY_SETTLE_DELAY = .45
 BODY_RETRY_DELAY = 1.0
 BODY_BIND_ATTEMPTS = 3
-_DROP_POSE_RADIUS = native_world_loot._VISIBILITY_RADIUS + 1200
 MAX_REPORT_BYTES = 16 * 1024
 ACTIONS = (REPORT, CLAIM)
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
@@ -314,7 +313,7 @@ class DropPose:
 def drop_pose_view(samples, character, position):
     return tuple(sample.packet for sample in samples if sample.owner != character
                  and (position is None or sample.position is None
-                      or math.dist(position, sample.position) <= _DROP_POSE_RADIUS))
+                      or math.dist(position, sample.position) <= native_world_loot.MOTION_VISIBILITY_RADIUS))
 
 
 class HostDrops:

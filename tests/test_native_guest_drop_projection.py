@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 import uuid
 import zlib
 
+from tools.silverfish import service
 from tools.silverfish import native_guest_drop as drop, native_guest_drop_record as record, native_world_loot, party
 from tools.silverfish import native_guest_drop_projection as projection
 from tools.silverfish import native_inventory, native_loose_pickup, native_stock_enemy_drops
@@ -239,6 +240,63 @@ class DropProjectionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(motion["items"][identity]["transform"]["position"], [10, 20, 130])
         self.assertIsNone(drops.moving_frame(game, zone, {1}, observed=observed))
         self.assertIsNone(drops.read_resident_motion(raw.replace(PAWN.encode(), PAWN.replace("404", "405").encode()), game))
+
+    async def test_enemy_motion_follows_observer_range_without_waiting_for_the_next_refresh(self):
+        drops = native_stock_enemy_drops
+        host = service.Host.__new__(service.Host)
+        host.stopping = host.transitioning = False
+        host.zone_epoch = "1" * 32
+        host.processed_stock_enemy_drops = set()
+        game = host.last_game = dict(self.client().last_game, state="hosting")
+        npc = f"NPC_Survivor_Worker_Light_C {WORLD}NPC_Survivor_Worker_C_2"
+        fields = (drops.TAG, MAP, "1", "1", npc, "-", ACTOR, record.ITEM, "1", "moving", "200",
+                  "10", "20", "130", "0", "0", "0", "1", "1", "1")
+        observation = drops.parse(list(fields), "hosting", MAP)
+        game[drops.KEY] = {ACTOR: observation}
+        identity = drops.motion_identity(host.zone_epoch, ACTOR)
+        carry = "c" * 32
+        host.world_loot = SimpleNamespace(moving={carry: {"class_path": record.ITEM,
+                                                           "transform": observation["transform"]}})
+        positions = {"near": 1_000, "far": 4_000, "rebound": 6_000}
+        expected_pawns = {name: f"{name}-pawn" for name in positions}
+        game["pawns"].update({name: {"name": expected_pawns[name], "location": [x, 20, 130]}
+                               for name, x in positions.items()})
+        game["pawns"]["rebound"]["name"] = "previous-pawn"
+        host.native_recipients = lambda: {name: {"connected": True, "alias": name, "pawn": pawn}
+                                          for name, pawn in expected_pawns.items()}
+        host.authenticated_guest = lambda guest: (guest, guest) if guest in positions else None
+        bridge = SimpleNamespace(local_bridge=None)
+        received, now, tick = {}, 10., 0
+
+        async def advance(interval):
+            nonlocal tick, now
+            tick += 1
+            now += interval
+            host.last_seen = now - .7 if tick == 4 else now
+            if tick == 2:
+                game["pawns"]["far"]["location"][0] = 1_500
+            if tick == 3:
+                game["pawns"]["far"]["location"][0] = 4_000
+            if tick == 5:
+                host.processed_stock_enemy_drops.add(1)
+                host.stopping = True
+
+        def send(packets, allowed):
+            self.assertFalse(allowed("unadmitted"))
+            for guest in positions:
+                if allowed(guest):
+                    view = received.setdefault((tick, guest), set())
+                    for packet in packets:
+                        _, rows = drops.read_motion_packet(packet, (MAP, host.zone_epoch))
+                        view.update(row[0] for row in rows)
+
+        with (patch.object(drops, "asyncio", SimpleNamespace(sleep=advance)),
+              patch.object(drops, "time", SimpleNamespace(monotonic=lambda: now))):
+            await drops.relay_motion(host, bridge, SimpleNamespace(send_loot_motion=send))
+
+        self.assertEqual(received, {(1, "near"): {identity, carry}, (1, "rebound"): {identity, carry},
+                                    (1, "far"): {carry}, (2, "far"): {identity}, (4, "far"): {identity},
+                                    **{(5, guest): {carry} for guest in positions}})
 
     async def test_enemy_drop_keeps_its_identity_when_it_lands_and_becomes_claimable(self):
         client, view = self.client(), native_world_loot.Projection()
