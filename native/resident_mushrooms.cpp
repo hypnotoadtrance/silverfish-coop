@@ -4,6 +4,7 @@
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
 #include "world_path.hpp"
+#include "zone_exit.hpp"
 
 #include <Helpers/String.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -63,7 +64,8 @@ namespace
     {
         auto* role = reflect::member<U::FByteProperty>(actor, STR("Role"));
         return role && role->GetPropertyValueInContainer(actor) == 3 &&
-            reflect::flag(actor, STR("bActorIsBeingDestroyed")) == false && actor->GetWorld() == world;
+            reflect::flag(actor, STR("bActorIsBeingDestroyed")) == false &&
+            (actor->GetWorld() == world || silverfish::native_zone::loaded_actor_level(actor, world));
     }
 
     U::UObject* read(U::FObjectProperty* property, const void* owner)
@@ -137,7 +139,7 @@ namespace
             actor = patch;
             save = canonical;
             instance = reflect::object_field(world, STR("OwningGameInstance"));
-            level = reflect::object_field(world, STR("PersistentLevel"));
+            level = live(patch) ? patch->GetLevel() : nullptr;
             item = find<U::UClass>(item_type);
             if (!reflect::exact(patch, patch_type) || !reflect::exact(save, save_type) || !item ||
                 !actor->HasAnyFlags(U::RF_WasLoaded) || !current()) return false;
@@ -223,7 +225,8 @@ namespace
         bool child(U::AActor* fruit) const
         {
             return live(fruit) && fruit->IsA(item) && !fruit->HasAnyFlags(U::RF_WasLoaded) &&
-                fruit->GetOuterPrivate() == level && authority(fruit, world);
+                (fruit->GetOuterPrivate() == level || fruit->GetOuterPrivate() ==
+                    reflect::object_field(world, STR("PersistentLevel"))) && authority(fruit, world);
         }
 
         std::pair<int, int> counts(const Guid& id) const
@@ -330,6 +333,7 @@ namespace
         U::FWeakObjectPtr world, save;
         std::string map;
         std::vector<Site> sites;
+        std::vector<U::FWeakObjectPtr> pending;
         std::size_t cursor{};
         Clock::time_point next_scan{}, discover_after{};
         int census_attempts{};
@@ -337,7 +341,15 @@ namespace
 
     bool path(std::string_view name, std::string_view map, std::string_view type)
     {
-        return name.size() <= 256 && silverfish::world_path::named_persistent_actor(name, map, type);
+        const auto separator = name.find('|');
+        const auto actor = separator == name.npos ? name : name.substr(separator + 1);
+        return actor.size() <= 256 && silverfish::world_path::named_level_actor(name, map, type);
+    }
+
+    std::string actor_source(U::AActor* actor, U::UWorld* world, std::string_view map, std::string_view name)
+    {
+        if (actor->GetLevel() == reflect::object_field(world, STR("PersistentLevel"))) return std::string{name};
+        return std::format("{}|{}", map, name);
     }
 
     double nearest(const census::Snapshot& host, const Point& point)
@@ -348,24 +360,33 @@ namespace
         return best;
     }
 
+    void add_site(U::AActor* actor, const census::Snapshot& host)
+    {
+        if (!reflect::exact(actor, patch_type) || !actor->HasAnyFlags(U::RF_WasLoaded) ||
+            !authority(actor, host.world)) return;
+        auto name = actor_source(actor, host.world, host.map, RC::to_utf8_string(actor->GetPathName()));
+        if (!path(name, host.map, patch_name)) return;
+        auto* radius_field = field<U::FFloatProperty>(actor->GetClassPrivate(), STR("SphereRadius"));
+        const double radius = radius_field ? radius_field->GetPropertyValueInContainer(actor) : 0.;
+        if (!std::isfinite(radius) || radius < 0. || radius > 6000.) return;
+        const auto existing = std::ranges::find(visit.sites, name, &Site::path);
+        if (existing != visit.sites.end())
+        {
+            if (existing->actor.Get() != actor)
+                *existing = Site{actor, std::move(name), location(actor), radius};
+        }
+        else if (visit.sites.size() < patch_limit)
+            visit.sites.push_back({actor, std::move(name), location(actor), radius});
+    }
+
     void census_sites(const census::Snapshot& host)
     {
         auto* type = find<U::UClass>(patch_type);
         if (!type) return;
-        auto* level = reflect::object_field(host.world, STR("PersistentLevel"));
-        auto* radius_field = field<U::FFloatProperty>(type, STR("SphereRadius"));
         std::vector<U::AActor*> actors;
         U::UGameplayStatics::GetAllActorsOfClass(host.world, type, actors);
         if (actors.size() > patch_limit) return;
-        for (auto* actor : actors)
-        {
-            if (!live(actor) || actor->GetClassPrivate() != type || actor->GetOuterPrivate() != level ||
-                !actor->HasAnyFlags(U::RF_WasLoaded) || !authority(actor, host.world)) continue;
-            auto name = RC::to_utf8_string(actor->GetPathName());
-            const double radius = radius_field ? radius_field->GetPropertyValueInContainer(actor) : 0.;
-            if (path(name, host.map, patch_name) && std::isfinite(radius) && radius >= 0. && radius <= 6000.)
-                visit.sites.push_back({actor, std::move(name), location(actor), radius});
-        }
+        for (auto* actor : actors) add_site(actor, host);
         std::ranges::sort(visit.sites, {}, [&](const Site& site) { return nearest(host, site.point); });
     }
 
@@ -402,7 +423,8 @@ namespace
             const auto name = RC::to_utf8_string(fruit->GetPathName());
             auto* ammo = reflect::member<U::FIntProperty>(fruit, STR("Ammo"));
             if (!ammo || !silverfish::content_paths::item_class(std::string_view{kind}) ||
-                !path(name, host.map, std::string_view{kind}.substr(kind.find('.') + 1)) ||
+                !path(actor_source(fruit, host.world, host.map, name), host.map,
+                      std::string_view{kind}.substr(kind.find('.') + 1)) ||
                 patch.counts(id) != std::pair{1, 1}) continue;
             const auto rotation = fruit->K2_GetActorRotation();
             auto scale = fruit->GetActorScale3D();
@@ -442,6 +464,14 @@ void mushrooms::append_host(std::string& frame, const census::Snapshot& host)
     if (now >= visit.next_scan)
     {
         const auto deadline = now + std::chrono::milliseconds{2};
+        if (!visit.cursor)
+            std::erase_if(visit.sites, [](const Site& site) { return !site.actor.Get(); });
+        for (int i = 0; i < 8 && !visit.pending.empty() && Clock::now() < deadline; ++i)
+        {
+            const auto candidate = visit.pending.back();
+            visit.pending.pop_back();
+            if (auto* patch = U::Cast<U::AActor>(candidate.Get())) add_site(patch, host);
+        }
         for (int i = 0; i < 8 && visit.cursor < visit.sites.size(); ++i)
         {
             sample(visit.sites[visit.cursor++], host, save);
@@ -458,6 +488,10 @@ void mushrooms::append_host(std::string& frame, const census::Snapshot& host)
     std::size_t count{};
     for (const auto& site : visit.sites)
     {
+        if (site.fruits.empty()) continue;
+        auto* patch = U::Cast<U::AActor>(site.actor.Get());
+        if (!live(patch) || (site.path.contains('|') && !silverfish::native_zone::loaded_actor_level(patch, host.world)))
+            continue;
         for (const auto& fruit : site.fruits)
         {
             if (!live(fruit.actor.Get())) continue;
@@ -472,6 +506,14 @@ void mushrooms::append_host(std::string& frame, const census::Snapshot& host)
         }
     }
     for (const auto& [gap, fruit] : std::span{nearest_rows}.first(count)) frame.append(fruit->line);
+}
+
+void mushrooms::observe_patch(U::AActor* patch)
+{
+    if (!U::IsInGameThreadRaw() || !visit.world.Get() || !live(patch) || visit.pending.size() >= patch_limit) return;
+    if (std::ranges::any_of(visit.sites, [patch](const auto& site) { return site.actor.Get() == patch; })) return;
+    if (std::ranges::none_of(visit.pending, [patch](const auto& entry) { return entry.Get() == patch; }))
+        visit.pending.emplace_back(patch);
 }
 
 escrow::ClaimResult mushrooms::claim(U::UWorld* world, U::UObject* pawn, U::UObject* save, U::UObject* canonical,

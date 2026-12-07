@@ -101,6 +101,31 @@ class ProtocolTests(unittest.TestCase):
                     other = actor.replace(area, "/OtherMaps/Shelter", 1)
                     native_mushrooms.parse((*fields[:4], other, *fields[5:]), "hosting", area)
 
+    def test_streamed_mushroom_targets_keep_the_parent_and_allow_the_stock_spawn_level(self):
+        area = "/CommunityMaps/Forest-Edge"
+        room = "/OtherMount/Cell-2.CellTemplate:PersistentLevel"
+        patch = f"{area}|{room}.MushroomPatch_BP_C_4"
+        item = "/CommunityItems/Food/Item_SpottedCap.Item_SpottedCap_C"
+        persistent = f"{area}.Forest-Edge:PersistentLevel"
+        for level in (room, persistent):
+            with self.subTest(level=level):
+                actor = f"{level}.Item_SpottedCap_C_5"
+                fields = ("native-mushroom", area, patch, GUID, actor, item,
+                          "-1", "0", "0", "0", "0", "0", "0", "1", "1", "1")
+                row = native_mushrooms.parse(fields, "hosting", area)
+                frame = {"map": area, "epoch": EPOCH, "items": {row["id"]: row}}
+                resident, = native_world_loot._mushroom_items(frame, area, EPOCH, True)
+                self.assertEqual(pickup.parse_target(resident.claim_target),
+                                 (EPOCH, native_mushrooms.placed_source(patch, GUID), item))
+                unrelated = "/OtherMount/Cell-3.CellTemplate:PersistentLevel.Item_SpottedCap_C_5"
+                for wrong_patch, wrong_fruit in ((patch, unrelated), (patch.split("|")[1], actor),
+                                                (patch.replace(area, "/CommunityMaps/Other"), actor)):
+                    with self.assertRaisesRegex(ValueError, "Invalid stock mushroom source"):
+                        native_mushrooms.parse((*fields[:2], wrong_patch, GUID, wrong_fruit, *fields[5:]),
+                                               "hosting", area)
+        self.assertNotEqual(native_mushrooms.identity(patch, GUID),
+                            native_mushrooms.identity(f"{persistent}.MushroomPatch_BP_C_4", GUID))
+
     def test_streamed_target_qualifies_the_parent_package_and_distinguishes_the_persistent_twin(self):
         target = pickup.target(EPOCH, STREAM_SOURCE, CLASS)
         self.assertEqual(pickup.parse_target(target), (EPOCH, STREAM_SOURCE, CLASS))
@@ -275,7 +300,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         self.host.checkpoint_native.assert_not_awaited()
 
     async def test_mushroom_yields_a_typed_merge_and_keeps_stock_regrowth_at_normal_save_boundaries(self):
-        patch = f"{OBSERVATORY}.Observitory_P:PersistentLevel.MushroomPatch_BP_C_4"
+        patch = f"{OBSERVATORY}|/OtherMount/Cell-2.CellTemplate:PersistentLevel.MushroomPatch_BP_C_4"
         source = native_mushrooms.placed_source(patch, "B" * 32)
         item = "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C"
         request = pickup.target(EPOCH, source, item)
@@ -290,6 +315,7 @@ class HostClaimsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(party.RuleError, "source_unavailable"):
             await self.worker.claim(self.host, self.bridge, FRIEND, request, OTHER_OP)
         self.assertEqual(await self.worker.claim(self.host, self.bridge, OWNER, request, OPERATION), result)
+        self.assertEqual(self.bridge.command.await_args_list[0].args[-2:], (source, item))
         self.assertTrue(self.host.pending_host_save)
         self.assertNotIn(native_loose_pickup.STATE, self.host.party)
         self.host.queue_guest_save.assert_called_once_with(OWNER, pawn(1), game=self.host.last_game)

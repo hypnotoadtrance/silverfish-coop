@@ -1,5 +1,7 @@
 #pragma once
 
+#include "content_paths.hpp"
+
 #include <string_view>
 
 namespace silverfish::world_path
@@ -37,13 +39,26 @@ namespace silverfish::world_path
         return package(name) && name.substr(name.rfind('/') + 1) == path.substr(dot + 1);
     }
 
-    constexpr bool named_persistent_actor(std::string_view path, std::string_view map, std::string_view type)
+    constexpr bool named_level_actor(std::string_view source, std::string_view map, std::string_view type)
     {
         constexpr std::string_view separator = ":PersistentLevel.";
+        const auto parent_end = source.find('|');
+        const bool streamed = parent_end != source.npos;
+        const auto path = streamed ? source.substr(parent_end + 1) : source;
         const auto level_end = path.find(separator);
         if (level_end == path.npos) return false;
         const auto world = path.substr(0, level_end);
-        if (!object(world) || world.substr(0, world.find('.')) != map) return false;
+        const auto export_start = world.find('.');
+        const auto owner = world.substr(0, export_start);
+        if (streamed)
+        {
+            if (source.substr(0, parent_end) != map || !package(map) || owner == map ||
+                export_start == world.npos || !package(owner)) return false;
+            const auto exported = world.substr(export_start + 1);
+            if (exported.empty()) return false;
+            if (!std::ranges::all_of(exported, content_paths::asset_token<char>)) return false;
+        }
+        else if (owner != map || !object(world)) return false;
         const auto name = path.substr(level_end + separator.size());
         if (!name.starts_with(type) || name.size() <= type.size() + 1 || name[type.size()] != '_') return false;
         const auto suffix = name.substr(type.size() + 1);

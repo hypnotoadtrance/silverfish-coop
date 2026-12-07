@@ -2766,6 +2766,13 @@ namespace silverfish::native_zone
         return destination;
     }
 
+    Unreal::UWorld* gameplay_world_for_actor(Unreal::AActor* actor)
+    {
+        if (!Unreal::IsInGameThreadRaw() || !live_object(actor)) return nullptr;
+        auto* world = controller_gameplay_world(actor);
+        return active_exit_level(actor, world, false) ? world : nullptr;
+    }
+
     bool visible_actor_level(Unreal::AActor* actor, Unreal::UWorld* world)
     {
         return active_exit_level(actor, world);

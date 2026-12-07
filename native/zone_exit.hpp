@@ -64,6 +64,7 @@ namespace silverfish::native_zone
     bool cooked_campaign_world(std::string_view package);
     std::string_view cooked_campaign_world_status(std::string_view package);
     std::optional<std::string> creator_destination(std::string_view target);
+    RC::Unreal::UWorld* gameplay_world_for_actor(RC::Unreal::AActor* actor);
     bool visible_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     bool loaded_actor_level(RC::Unreal::AActor* actor, RC::Unreal::UWorld* world);
     bool streamed_level_loaded(RC::Unreal::UWorld* world, std::string_view package);

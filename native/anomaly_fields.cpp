@@ -7,6 +7,7 @@
 #include "guest_regen.hpp"
 #include "host_resume.hpp"
 #include "physics_body_velocity.hpp"
+#include "resident_mushrooms.hpp"
 #include "session_observation.hpp"
 #include "stock_actor_reference.hpp"
 #include "stock_enemy_drops.hpp"
@@ -2224,9 +2225,17 @@ namespace
         if (patch_event && class_name == patch_name && type == function->GetOuterPrivate() &&
             type->GetPathName() == mushroom_patch && function->GetNumParms() == 0 && actor->HasAnyFlags(U::RF_WasLoaded))
         {
-            auto* world = static_cast<U::AActor*>(actor)->GetWorld();
-            const bool resident_guest = silverfish::native_guest_join::ordinary_active() && guest_network_world(world);
-            if ((!guest_world(world) && !resident_guest) || object(world, STR("PersistentLevel")) != actor->GetOuterPrivate()) return;
+            auto* patch = static_cast<U::AActor*>(actor);
+            if (silverfish::native_host_resume::ordinary_active())
+                silverfish::resident_mushrooms::observe_patch(patch);
+            auto* world = patch->GetWorld();
+            const bool ordinary = silverfish::native_guest_join::ordinary_active();
+            if (ordinary && !guest_network_world(world))
+                world = silverfish::native_zone::gameplay_world_for_actor(patch);
+            const bool resident_guest = ordinary && guest_network_world(world) &&
+                silverfish::native_zone::loaded_actor_level(patch, world);
+            const bool legacy_guest = guest_world(world) && object(world, STR("PersistentLevel")) == actor->GetOuterPrivate();
+            if (!legacy_guest && !resident_guest) return;
             if (patch_world.Get() != world)
             {
                 patch_world = world;

@@ -6,7 +6,7 @@ import uuid
 
 from . import native_inventory, native_loot, native_pickup_audio, party
 from .authored_loot import valid_item_transform
-from .content_paths import actor_source_map, item_class_name
+from .content_paths import actor_package, actor_source_map, item_class_name
 from .native_gold import valid_guid
 
 ROW = "native-mushroom"
@@ -27,10 +27,12 @@ def identity(patch, guid):
 
 
 def _actor(area, path, class_name):
-    if not area or not isinstance(path, str) or len(path) > 256 or actor_source_map(path) != area:
+    if not area or actor_source_map(path) != area:
         return False
-    prefix = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel.{class_name}_"
-    return path.startswith(prefix) and re.fullmatch(r"[0-9]{1,10}", path[len(prefix):]) is not None
+    raw = path.rpartition("|")[2]
+    actor = raw.partition(":PersistentLevel.")[2]
+    prefix = class_name + "_"
+    return len(raw) <= 256 and actor.startswith(prefix) and re.fullmatch(r"[0-9]{1,10}", actor[len(prefix):]) is not None
 
 
 def placed_source(patch, guid):
@@ -50,11 +52,14 @@ def parse(fields, phase, area):
         raise ValueError("Unexpected stock mushroom report")
     _, _, patch, guid, actor, item, raw_units, *pose = fields
     class_name = item_class_name(item)
+    room = actor_package(patch.rpartition("|")[2])
+    fruit_package = actor_package(actor)
+    fruit_source = actor if fruit_package == area else f"{area}|{actor}"
     transform_values = [float(axis) for axis in pose]
     transform = dict(position=transform_values[:3], rotation=transform_values[3:6], scale=transform_values[6:])
     units = int(raw_units)
     if (not valid_guid(guid) or not _actor(area, patch, "MushroomPatch_BP_C") or not class_name
-            or not _actor(area, actor, class_name) or not -1 <= units < 2**31
+            or fruit_package not in (area, room) or not _actor(area, fruit_source, class_name) or not -1 <= units < 2**31
             or not valid_item_transform(transform)):
         raise ValueError("Invalid stock mushroom source")
     return dict(map=area, id=identity(patch, guid), patch=patch, patch_guid=guid, actor=actor,

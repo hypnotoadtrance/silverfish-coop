@@ -528,7 +528,7 @@ class HostClaims:
             dynamic = mushroom or claim.source.startswith("critter:")
             if dynamic and row["mode"] != 0:
                 raise PickupReplyError("Invalid native runtime pickup persistence mode")
-            if "|" in claim.source and row["mode"] not in (1, 2):
+            if not dynamic and "|" in claim.source and row["mode"] not in (1, 2):
                 raise PickupReplyError("Invalid native streamed pickup persistence mode")
             quest = row.get("quest")
             if claim.source in native_dead_drop.BY_OCCURRENCE and (row["mode"], row["status"]) != (2, "claimed"):
