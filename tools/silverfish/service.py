@@ -8598,9 +8598,10 @@ class Client:
             accepted = result.get("native_loot_roll")
             if not isinstance(accepted, dict) or (accepted.get("map"), accepted.get("crate")) != (area, crate):
                 raise RuntimeError("The host returned a different crate outcome")
-            visible = self.gameplay.get(native_loot.STATE_KEY, {}).get(crate, {})
-            if (self.stock_interaction_scope() == scope and visible.get("id") == local_roll["id"]
-                    and accepted.get("id") == local_roll["id"] and accepted.get("items") == local_roll["items"]):
+            # A dependent pickup can use the exact receipt before the next
+            # world snapshot arrives. The host still checks its roll identity.
+            if (self.stock_interaction_scope() == scope and accepted.get("id") == local_roll["id"]
+                    and accepted.get("items") == local_roll["items"]):
                 settled = local_roll["id"]
             return result
         finally:

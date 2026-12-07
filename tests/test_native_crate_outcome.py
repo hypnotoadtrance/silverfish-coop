@@ -246,6 +246,45 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
             await transfer.accept(self.host, self.bridge, "guest", contender, operation)
         self.bridge.command.assert_awaited_once()
 
+    async def test_lost_contender_reply_cannot_become_the_next_replenished_roll(self):
+        winning, losing, fresh = ("a" * 32, "b" * 32, "c" * 32)
+        def report(guid):
+            return transfer.report_body(self.epoch, self.crate, {
+                **self.outcome, "items": [{**self.item, "guid": guid}],
+            })
+
+        async def adopt(action, pawn, crate, slot, owner, *rows, **options):
+            self.assertEqual((action, crate), (transfer.ADOPT, self.crate))
+            return {"map": OBSERVATORY, "state": "hosting", "crate": crate, "scope": slot, "message": "adopted"}
+
+        self.bridge.command.side_effect = adopt
+        first = await transfer.accept(self.host, self.bridge, "guest", report("A" * 32), winning, resident=True)
+        # The friend saw a different local roll. Model the host reaching the
+        # settle point but losing the reply on its way back.
+        contender = report("B" * 32)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", contender, losing, resident=True),
+                         first)
+        self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", contender, losing, resident=True),
+                         first)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await transfer.accept(self.host, self.bridge, "friend", report("C" * 32), losing, resident=True)
+
+        candidate = native_loot.copy_pending_loot(self.host.party, native_loot.STATE_KEY, native_loot.RETIRED)
+        removed, _ = native_loot.remove_replenished_rolls(candidate, candidate[native_loot.STATE_KEY].copy())
+        self.assertEqual(removed, {self.crate: winning})
+        self.host.party = candidate
+        # The retry arrives before anyone has opened the new generation.
+        with self.assertRaisesRegex(party.RuleError, "roll_replenished"):
+            await transfer.accept(self.host, self.bridge, "friend", contender, losing, resident=True)
+        self.bridge.command.assert_awaited_once()
+        self.assertNotIn(self.crate, self.host.party[native_loot.STATE_KEY])
+
+        current = await transfer.accept(self.host, self.bridge, "friend", report("C" * 32), fresh, resident=True)
+        self.assertEqual(current["native_loot_roll"]["id"], fresh)
+        with self.assertRaisesRegex(party.RuleError, "roll_replenished"):
+            await transfer.accept(self.host, self.bridge, "friend", contender, losing, resident=True)
+        self.assertEqual(self.bridge.command.await_count, 2)
+
     async def test_resident_physics_junk_is_only_submitted_with_the_winning_typed_roll(self):
         proposal = {**self.outcome, "junk": [[1, "Prop_Bottle_Plastic_C"]]}
         body = transfer.report_body(self.epoch, self.crate, proposal)
@@ -832,6 +871,55 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.provisional_crate_rolls)
         client.bridge.command.assert_not_awaited()
         self.assertEqual(self.bridge.command.await_count, 2)
+
+    async def test_early_pickup_resumes_on_exact_roll_reply_before_the_world_snapshot(self):
+        client, scope = self.confirmed_pickup_client()
+        client.bridge.local_bridge = object()
+        client.provisional_crate_rolls = {}
+        client.trace_crate_timing = False
+        client.world_loot_wake = asyncio.Event()
+        client.world_loot = native_world_loot.Projection()
+        client.gameplay = {}
+        client.stock_pickup_slots = asyncio.Semaphore(1)
+        client.suspended = False
+        client._same_stock_input_visit = lambda *_: True
+        opening = "a" * 32
+        claim = "b" * 32
+        guid = self.item["guid"]
+        identity = native_world_loot.crate_identity(opening, guid)
+        owner = client.invite["character_id"]
+        roll = transfer.observed_roll(self.crate, OBSERVATORY, owner, opening, self.outcome)
+        reported = asyncio.Event()
+        requested = asyncio.Event()
+        finish = asyncio.Event()
+        claims = []
+
+        async def send(action, operation, target, **options):
+            if action == transfer.REPORT:
+                self.assertEqual(operation, opening)
+                reported.set()
+                await finish.wait()
+                return {"native_loot_roll": roll}
+            self.assertEqual((action, operation, target), (
+                native_loot.CLAIM, claim, f"{guid}@{self.crate}@{opening}@{scope[1]}"))
+            claims.append(operation)
+            if not requested.is_set():
+                requested.set()
+                raise ValueError(native_loot.CLAIM_ORIGIN_PENDING)
+            self.assertEqual(client.gameplay, {})
+            return {"picked": guid}
+
+        client.gameplay_action = AsyncMock(side_effect=send)
+        async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+            group.create_task(client.open_stock_crate(scope, opening, self.crate, 2, {"outcome": self.outcome}))
+            await reported.wait()
+            pickup = group.create_task(client.claim_world_loot(
+                scope, claim, (scope[1], identity), native_loot.CLAIM, f"{guid}@{self.crate}"))
+            await requested.wait()
+            finish.set()
+        self.assertEqual(pickup.result(), {"picked": guid})
+        self.assertEqual(claims, [claim, claim])
+        client.bridge.command.assert_not_awaited()
 
     def test_resident_crate_and_pickup_inputs_keep_separate_scoped_queues(self):
         bridge = runtime.Bridge(None, None)

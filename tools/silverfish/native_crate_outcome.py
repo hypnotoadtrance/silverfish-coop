@@ -119,6 +119,12 @@ def observed_roll(crate, area, character, operation, outcome):
     return roll
 
 
+def remember_outcome(candidate, character, operation, fingerprint, result):
+    receipts = candidate["receipts"][character]
+    receipts.append({"id": operation, "request": fingerprint, "result": result})
+    del receipts[:-party.RECENT_ACTIONS]
+
+
 async def accept(host, bridge, character, target, operation, *, resident=False):
     area = host.last_game.get("map")
     outcome = decode_report(target, area, resident=resident)
@@ -172,7 +178,11 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
     if (existing := rolls.get(crate)) and rollover is None:
         if crate in native_loot._replenished(host.last_game, rolls):
             raise party.RuleError(native_loot.REPLENISHMENT_PENDING)
-        return {"native_loot_roll": native_loot.public_roll(existing)}
+        result = {"native_loot_roll": native_loot.public_roll(existing)}
+        candidate = native_loot.copy_pending_loot(host.party, character=character)
+        remember_outcome(candidate, character, operation, fingerprint, result)
+        host.party = candidate
+        return result
     slot = native_host_save.new_slot()
     arguments = tuple(value for item, text in zip(outcome["items"], outcome["typed"], strict=True)
                       for value in (item["guid"], item["class_path"], text))
@@ -218,9 +228,7 @@ async def accept(host, bridge, character, target, operation, *, resident=False):
         retained["runtime_visit"] = host.zone_epoch
     candidate.setdefault(native_loot.STATE_KEY, {})[crate] = retained
     result = {"native_loot_roll": roll}
-    receipts = candidate["receipts"][character]
-    receipts.append({"id": operation, "request": fingerprint, "result": result})
-    del receipts[:-party.RECENT_ACTIONS]
+    remember_outcome(candidate, character, operation, fingerprint, result)
     host.party = candidate
     host.last_seen = time.monotonic()
     try:

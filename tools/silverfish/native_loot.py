@@ -582,11 +582,22 @@ def remove_replenished_rolls(candidate, expired):
         removed[crate] = roll_id
     if not removed:
         return removed, slots
-    candidate["receipts"] = {character: [
-        receipt for receipt in entries
-        if receipt["result"].get("native_loot_crate") not in removed
-        and receipt["result"].get("native_loot_roll", {}).get("crate") not in removed
-    ] for character, entries in candidate["receipts"].items()}
+    from .native_crate_outcome import REPORT
+
+    receipts = {}
+    for character, entries in candidate["receipts"].items():
+        kept = receipts[character] = []
+        for receipt in entries:
+            result = receipt["result"]
+            roll = result.get("native_loot_roll", {})
+            crate = roll.get("crate")
+            if crate in removed:
+                # A competing report settled against this generation too.
+                if roll.get("id") == removed[crate] and receipt["request"][:1] == [REPORT]:
+                    retired[receipt["id"]] = crate
+            elif result.get("native_loot_crate") not in removed:
+                kept.append(receipt)
+    candidate["receipts"] = receipts
     return removed, slots
 
 
