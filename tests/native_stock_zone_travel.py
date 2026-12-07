@@ -4013,9 +4013,12 @@ async def prove_forced_wall_trigger(shared, fixture, worker, identity, *, host, 
             scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
             assert receipt["operation_id"] in reports_by_operation, receipt
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], reports_by_operation[receipt["operation_id"]])
-            for operation in (receipt["operation_id"], uuid.uuid4().hex):
-                replay = await worker.gameplay_action(report.action, operation, report.target)
-                assert replay[report.result_key]["status"] == "already-applied", replay
+            operation = receipt["operation_id"]
+            replay = await worker.gameplay_action(report.action, operation, report.target)
+            assert report.verifies(replay[report.result_key], identity["character"], operation), replay
+            assert replay[report.result_key]["status"] == receipt["status"], replay
+            duplicate = await worker.gameplay_action(report.action, uuid.uuid4().hex, report.target)
+            assert duplicate[report.result_key]["status"] == "already-applied", duplicate
             if mounted:
                 incorrect = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"],
                     report_body.removesuffix(MOUNTED_JOURNAL_TABLE) + "/QuestMod/Tables/Wrong.Wrong")
@@ -4171,8 +4174,10 @@ async def prove_guest_wall_tape_trigger(shared, fixture, client, identity):
         assert receipt["status"] == "applied", receipt
         assert receipt["operation_id"] in reports_by_operation, receipt
         report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], reports_by_operation[receipt["operation_id"]])
-        replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
-        assert replay[report.result_key]["status"] == "already-applied", replay
+        operation = receipt["operation_id"]
+        replay = await client.gameplay_action(report.action, operation, report.target)
+        assert report.verifies(replay[report.result_key], identity["character"], operation), replay
+        assert replay[report.result_key]["status"] == receipt["status"], replay
         # A second peer can report the same occurrence with a different operation ID.
         duplicate = await client.gameplay_action(report.action, uuid.uuid4().hex, report.target)
         assert duplicate[report.result_key]["status"] == "already-applied", duplicate
@@ -4268,9 +4273,12 @@ async def prove_guest_scripted_aggression(shared, fixture, client, identity):
         assert receipt["status"] == "applied", receipt
         scope = (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"])
         report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
-        for operation in (receipt["operation_id"], uuid.uuid4().hex):
-            replay = await client.gameplay_action(report.action, operation, report.target)
-            assert replay[report.result_key]["status"] == "already-applied", replay
+        operation = receipt["operation_id"]
+        replay = await client.gameplay_action(report.action, operation, report.target)
+        assert report.verifies(replay[report.result_key], identity["character"], operation), replay
+        assert replay[report.result_key]["status"] == receipt["status"], replay
+        duplicate = await client.gameplay_action(report.action, uuid.uuid4().hex, report.target)
+        assert duplicate[report.result_key]["status"] == "already-applied", duplicate
         runtime.write_json(shared / "a-stock-scripted-aggression-proof.json",
                            {**identity, "actor": actor, "local": detected, "replayed": True, "verified": True})
         await message(shared / "b-stock-scripted-aggression-proof.json", match, timeout=15)
@@ -5314,7 +5322,7 @@ async def prove_guest_mission_documents(shared, fixture, client, identity):
         assert target.endswith(f"@{quest}|{table}|1"), target
         assert reply[native_stock_quest_journal.DIALOGUE_RESULT]["status"] == "applied", reply
         replay = await send(native_stock_quest_journal.DIALOGUE, operation, target)
-        assert replay[native_stock_quest_journal.DIALOGUE_RESULT]["status"] == "already-applied", replay
+        assert replay == reply, (replay, reply)
     assert not reports, reports
     runtime.write_json(shared / "a-stock-mission-documents.json", {**identity, "verified": True, "replayed": True})
     completed = await message(shared / "b-stock-shadow-mission-completed.json", match, timeout=12)
@@ -5399,8 +5407,10 @@ async def prove_guest_simmi(shared, fixture, client, identity):
             (identity["session"], identity["visit"], identity["scope"], OBSERVATORY, identity["pawn"]),
             events[0]["sequence"], f"{MOUNTED_JOURNAL_QUEST}|{MOUNTED_JOURNAL_TABLE}|1",
         )
-        replay = await client.gameplay_action(record.action, events[0]["operation_id"], record.target)
-        assert replay[record.result_key]["status"] == "already-applied", replay
+        operation = events[0]["operation_id"]
+        replay = await client.gameplay_action(record.action, operation, record.target)
+        assert record.verifies(replay[record.result_key], identity["character"], operation), replay
+        assert replay[record.result_key]["status"] == events[0]["status"], replay
         runtime.write_json(shared / "a-stock-simmi-dialogue-proof.json", {
             **identity, "verified": True, "rows": rows, "activation_count": len(events), "replayed": True,
         })
@@ -5522,8 +5532,10 @@ async def prove_guest_simmi(shared, fixture, client, identity):
         )
         for receipt, body in effects:
             report = native_stock_quest_journal.DialogueInput(scope, receipt["sequence"], body)
-            replay = await client.gameplay_action(report.action, receipt["operation_id"], report.target)
-            assert replay[report.result_key]["status"] == "already-applied", replay
+            operation = receipt["operation_id"]
+            replay = await client.gameplay_action(report.action, operation, report.target)
+            assert report.verifies(replay[report.result_key], identity["character"], operation), replay
+            assert replay[report.result_key]["status"] == receipt["status"], replay
         expected_flags = {f"!{DIALOGUE_FLAG}|7", f"!{SCRIPTED_DIALOGUE_FLAG}|1"}
         await wait_for(lambda: expected_flags <= set((client.stock_quest_journal.applied or "").split(",")),
                        "the stock response and clue receiver flags read back from the guest save", timeout=8)
