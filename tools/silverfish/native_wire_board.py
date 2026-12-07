@@ -222,7 +222,7 @@ class WireBoardView:
         async def send(verb, operation, target):
             return await native_menu_transaction.request(
                 client, scope, snapshot.get("save_scope"), lambda: client.gameplay_action(verb, operation, target),
-                screen=screen if event[2] == "stock-view" else None)
+                screen=screen if event[2] == "stock-view" else None, pending=native_board_contract.PENDING)
 
         if scope and current():
             action = send if event[2].startswith("stock-") else client.gameplay_action

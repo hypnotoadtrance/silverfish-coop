@@ -1,13 +1,16 @@
 """Apply ordinary contract actions on the host board identified by the player."""
 
 from collections import Counter
+from contextlib import suppress
+from dataclasses import dataclass
 import re
 import time
+from typing import Callable
 import uuid
 
 from .content_paths import TABLE_OBJECT_PATH_LIMIT, item_class_name, quest_id, table_object_path
 from . import native_computer_board, native_finite_shop, native_guest_inventory, native_inventory, native_inventory_layout, native_loot, native_rewards, native_shop_view, native_stock_quest_journal, party
-from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, command_with_receipt
+from .local_bridge import LocalCommandInvalidPayload, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, command_with_receipt
 from .native_gold import valid_guid
 from .native_map_preflight import valid_campaign_package
 from .native_stock_quest_journal import runtime_source
@@ -25,6 +28,8 @@ MENU_RESULT = "native-wire-board-stock-result"
 MENU_KEY = "native_wire_board_stock"
 MENU_REPLY = "native-board-menu-reply"
 REFUSAL = "stock_board_contract_"
+PENDING = "native_board_contract_pending"
+NO_RECEIPT = "native_board_contract_receipt_unavailable"
 VISIT_ID = re.compile(r"[0-9a-f]{32}")
 BOARD_PATH = re.compile(
     r"[A-Za-z0-9_-]+_C (?P<map>/[A-Za-z0-9_/-]+)\.(?P<level>[A-Za-z0-9_-]+)"
@@ -431,12 +436,13 @@ def broker_station_discovery(command, verb, mode, quest):
     return (command, verb, mode, quest) == (BROKER_COMMAND, "turnin", "inspect", "-")
 
 
-async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND):
+async def _command(host, bridge, verb, mode, area, pawn, board, quest, *arguments, command=COMMAND,
+                   command_id=None):
     request = command, verb, mode, pawn, board, quest, *arguments
     try:
         if mode == "apply":
             read = command, verb, "recover", pawn, board, quest
-            snapshot = await command_with_receipt(bridge, request, read, timeout=5)
+            snapshot = await command_with_receipt(bridge, request, read, timeout=5, command_id=command_id)
         else:
             snapshot = await bridge.command(*request, timeout=5)
     except LocalCommandNotSubmitted as error:
@@ -451,16 +457,75 @@ async def _command(host, bridge, verb, mode, area, pawn, board, quest, *argument
         if str(error).startswith(REFUSAL):
             host.native_checkpoint_unsafe = False
             raise party.RuleError(str(error)) from error
+        if mode == "apply" and str(error) == NO_RECEIPT:
+            raise LocalCommandReplyUnavailable(NO_RECEIPT) from error
         raise
+    proof = _proof(snapshot, command, verb, mode, area, pawn, board, quest)
+    if not snapshot.get(MENU_REPLY):
+        host.last_game, host.last_seen = snapshot, time.monotonic()
+    elif mode == "apply" and "native_wallet" in snapshot:
+        proof = {**proof, "current_wallet": snapshot["native_wallet"]}
+    return proof
+
+
+def _proof(snapshot, command, verb, mode, area, pawn, board, quest):
     proof = snapshot.get(KEY, {})
     if broker_station_discovery(command, verb, mode, quest) and quest_id(proof.get("quest")):
         quest = proof["quest"]
     if (snapshot.get("state"), snapshot.get("map"), *(proof.get(key) for key in
             ("verb", "mode", "map", "pawn", "board", "quest"))) != ("hosting", area, verb, mode, area, pawn, board, quest):
         raise RuntimeError("The stock board receipt did not identify the current actor and board")
-    if not snapshot.get(MENU_REPLY):
-        host.last_game, host.last_seen = snapshot, time.monotonic()
     return proof
+
+
+def _current_scope(host):
+    game = host.last_game
+    return host.control.generation, host.zone_epoch, game.get("map"), game.get("save_scope"), game.get("state")
+
+
+@dataclass
+class PendingContract:
+    scope: tuple
+    command_id: str
+    read: tuple[str, ...]
+    finish: Callable[[dict, int | None], dict]
+    refuse: Callable[[str], dict]
+    retry_at: float = 0.
+    last_error: str | None = None
+
+    def current(self, host):
+        return (host.pending_board_contract is self and not (host.stopping or host.transitioning or host.native_checkpoint_unsafe)
+                and _current_scope(host) == self.scope)
+
+
+async def reconcile(host, bridge):
+    pending = host.pending_board_contract
+    if pending is None or pending.retry_at > time.monotonic() or not pending.current(host):
+        return
+    pending.retry_at = time.monotonic() + 1.
+    command, verb, _, pawn, board, quest = pending.read
+    try:
+        snapshot = await bridge.command(*pending.read, timeout=.75, command_id=pending.command_id, update_status=False)
+    except (OSError, RuntimeError, ValueError) as error:
+        if not pending.current(host) or not str(error).startswith(REFUSAL):
+            return
+        pending.refuse(str(error))
+    else:
+        if not pending.current(host):
+            return
+        try:
+            proof = _proof(snapshot, command, verb, "apply", pending.scope[2], pawn, board, quest)
+            wallet = snapshot.get("native_wallet")
+            if type(wallet) is not int or not 0 <= wallet < 2**31:
+                raise RuntimeError("The recovered stock board receipt did not report the current wallet")
+            pending.finish(proof, wallet)
+        except (RuntimeError, ValueError, KeyError) as error:
+            if pending.last_error != str(error):
+                pending.last_error = str(error)
+                with suppress(OSError):
+                    host.control.event("native_board_contract_receipt_unverified", quest_id=quest, reason=str(error))
+            return
+    host.pending_board_contract = None
 
 
 def _receipt(actor, before, result):
@@ -606,7 +671,11 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
             if receipt["id"] == operation:
                 if receipt["request"] != fingerprint:
                     raise party.RuleError("operation_id_conflict")
+                if refusal := receipt["result"].get("board_refusal"):
+                    raise party.RuleError(refusal)
                 return receipt["result"]
+    if getattr(host, "pending_board_contract", None) is not None:
+        raise party.RuleError(PENDING)
 
     def remember(result):
         if operation is not None:
@@ -642,8 +711,7 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                 (before["cash_after"], before["xp_after"], before["step_after"])):
             raise RuntimeError("The stock board did not return a qualified inspection")
 
-        candidate = party.load_party(host.party)
-        recipients = sorted(set(host.roles().values()) & candidate["players"].keys()) if turning_in else []
+        recipients = sorted(set(host.roles().values()) & host.party["players"].keys()) if turning_in else []
         if turning_in and actor not in recipients:
             raise party.RuleError("native_board_interactor_unavailable")
         if turning_in and (before["guid"] != "-" or before["item_rewards"]) and actor != "host":
@@ -651,33 +719,54 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
                 raise party.RuleError("native_board_objective_retention_unavailable")
             require_current_interactor()
 
-        host.native_checkpoint_unsafe = True
-        result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before), command=command)
-        if result["state"] == "already":
-            present = _present(result)
-            host.native_checkpoint_unsafe = False
+        def finish(result, current_wallet=None):
             require_visit(host, visit)
-            return remember(present)
-        require_visit(host, visit)
-        record = _receipt(actor, before, result)
-        if turning_in:
-            record["recipients"] = recipients
-            for character in recipients:
-                player = candidate["players"][character]
-                player["quest_xp"] = player.get("quest_xp", 0) + record["xp"]
-                if character != "host":
-                    native_rewards.queue(player, record["xp"])
-            candidate["economy"].update(wallet=record["wallet"], native_wallet_active=True)
-        candidate.setdefault("native_quests", {})[quest] = record
-        host.party = candidate
-        host.pending_host_save = bool(host.pending_host_save or
-                                      (actor == "host" and ("objective_guid" in record or "item_rewards" in record)))
+            if result["state"] == "already":
+                return remember(_present(result))
+            record = _receipt(actor, before, result)
+            # A late receipt belongs to the captured recipients, but the party
+            # can change while recovery is waiting on the game thread.
+            candidate = party.load_party(host.party)
+            if turning_in:
+                record["recipients"] = recipients
+                for character in recipients:
+                    player = candidate["players"][character]
+                    player["quest_xp"] = player.get("quest_xp", 0) + record["xp"]
+                    if character != "host":
+                        native_rewards.queue(player, record["xp"])
+                wallet = record["wallet"] if current_wallet is None else current_wallet
+                candidate["economy"].update(wallet=wallet, native_wallet_active=True)
+            candidate.setdefault("native_quests", {})[quest] = record
+            if actor != "host" and (operations := result.get(INVENTORY_KEY)):
+                host.board_inventory.record(host.zone_epoch, actor, area, pawn, operations)
+            host.party = candidate
+            host.pending_host_save = bool(host.pending_host_save or
+                                          (actor == "host" and ("objective_guid" in record or "item_rewards" in record)))
+            with suppress(OSError):
+                host.control.event("native_board_contract_applied", board=board, **record,
+                                   bridge_reply_bytes=result.get("bridge_reply_bytes"))
+            return remember({"effect": "native_quest_changed", **record})
+
+        mutation_scope = _current_scope(host)
+        host.native_checkpoint_unsafe = True
+        command_id = uuid.uuid4().hex
+        try:
+            result = await _command(host, bridge, verb, "apply", area, pawn, board, quest, *apply_arguments(before),
+                                    command=command, command_id=command_id)
+        except LocalCommandReplyUnavailable as error:
+            if getattr(bridge, "local_bridge", None) is None:
+                raise
+            host.pending_board_contract = PendingContract(
+                mutation_scope, command_id, (command, verb, "recover", pawn, board, quest), finish,
+                lambda reason: remember({"board_refusal": reason}),
+            )
+            host.native_checkpoint_unsafe = False
+            with suppress(OSError):
+                host.control.event(PENDING, quest_id=quest, operation_id=operation, reason=str(error))
+            raise party.RuleError(PENDING) from error
+        receipt = finish(result, result.get("current_wallet"))
         host.native_checkpoint_unsafe = False
-        host.control.event("native_board_contract_applied", board=board, **record,
-                           bridge_reply_bytes=result.get("bridge_reply_bytes"))
-        if actor != "host" and (operations := result.get(INVENTORY_KEY)):
-            host.board_inventory.record(host.zone_epoch, actor, area, pawn, operations)
-        return remember({"effect": "native_quest_changed", **record})
+        return receipt
     except (OSError, RuntimeError, ValueError, KeyError):
         if host.native_checkpoint_unsafe:
             host.stopping = True

@@ -4879,6 +4879,12 @@ class Bridge:
         _, _, nonce, phase, area, result, message = rows[0]
         if result == "error" and len(rows) == 1:
             raise RuntimeError(message or "The stock board command was refused")
+        wallet = None
+        if len(fields) == 7 and fields[3] == "recover" and rows[-1][0] == "wallet":
+            balance = rows.pop()
+            if len(balance) != 2 or not re.fullmatch(r"0|[1-9][0-9]{0,9}", balance[1]) or int(balance[1]) >= 2**31:
+                raise LocalCommandReplyUnavailable("The stock board receipt returned an invalid wallet")
+            wallet = int(balance[1])
         if result != "accepted" or not 2 <= len(rows) <= 2 + native_board_contract.MAX_INVENTORY_ROWS:
             raise LocalCommandReplyUnavailable("The stock board receipt did not verify the requested menu")
         row = rows[1]
@@ -4905,6 +4911,8 @@ class Bridge:
             except ValueError as error:
                 raise LocalCommandReplyUnavailable("The stock board action receipt was malformed") from error
             reply[native_board_contract.KEY] = {**proof, "bridge_reply_bytes": len(raw.encode("utf-8"))}
+            if wallet is not None:
+                reply["native_wallet"] = wallet
             return reply
         if len(rows) != 2:
             raise RuntimeError("A non-settlement board receipt returned an unexpected award")

@@ -8960,7 +8960,15 @@ namespace
         if (fields[3] == "recover")
         {
             if (fields.size() == 7 && canonical && receipt && std::ranges::equal(receipt->identity, identity))
-                return receipt->result;
+            {
+                if (!receipt->result.accepted) return receipt->result;
+                if (const auto wallet = wallets::Wallet::read_balances(canonical))
+                {
+                    auto recovered = receipt->result;
+                    append_loot_columns(recovered.row, {"wallet", std::to_string(wallet->cash)});
+                    return recovered;
+                }
+            }
             return {false, "native_board_contract_receipt_unavailable", {}};
         }
         if (fields[3] == "apply" && receipt && receipt->identity.front() == fields[0])

@@ -798,24 +798,47 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
                 host.checkpoint_native.assert_not_awaited()
 
-    async def test_missing_board_recovery_keeps_ambiguous_mutation_unsafe(self):
+    async def test_missing_board_reply_recovers_in_background_without_repeating_the_reward(self):
         for missing in (LocalCommandNotSubmitted("readback was never claimed"),
                         RuntimeError("native_board_contract_receipt_unavailable")):
             with self.subTest(missing=type(missing).__name__):
                 host = self.host()
+                host.last_game["save_scope"] = "current-save"
+                operation = "52" * 16
                 attempts = 2 if isinstance(missing, LocalCommandNotSubmitted) else 1
+                inspected = result(EYE, "turnin", "inspect", 1, board.COMPLETE, cash=100, xp=1)
+                inspected[board.MENU_REPLY] = True
+                paid = result(EYE, "turnin", "apply", 1, board.COMPLETE, cash=100, xp=1, callback=(-112, 2))
                 bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
-                    result(EYE, "start", "inspect", None, 1),
-                    TimeoutError("mailbox expired after claim"),
-                    *([missing] * attempts),
+                    inspected, TimeoutError("mailbox expired after claim"), *([missing] * attempts),
+                    TimeoutError("one more unreadable receipt"), {**paid, "native_wallet": 25},
                 ]))
-                with self.assertRaisesRegex(RuntimeError, "receipt.*unavailable"):
-                    await board.perform(host, bridge, "guest", "start", EYE)
+                with self.assertRaisesRegex(party.RuleError, board.PENDING):
+                    await board.perform(host, bridge, "guest", "turnin", EYE, operation=operation, visit=VISIT)
                 self.assertEqual(host.party.get("native_quests", {}), {})
-                self.assertTrue(host.native_checkpoint_unsafe and host.stopping)
-                self.assertFalse(host.transitioning)
+                self.assertFalse(host.native_checkpoint_unsafe or host.stopping or host.transitioning)
+                with self.assertRaisesRegex(party.RuleError, board.PENDING):
+                    await board.perform(host, bridge, "guest", "start", UNREGISTERED_KILL)
+                host.last_game["save_scope"] = "other-save"
+                await board.reconcile(host, bridge)
+                self.assertEqual(bridge.command.await_count, attempts + 2)
+                host.last_game["save_scope"] = "current-save"
+                pending = host.pending_board_contract
+                await board.reconcile(host, bridge)
+                self.assertIs(host.pending_board_contract, pending)
+                pending.retry_at = 0.
+                host.party["players"]["guest"]["quest_xp"] = 5
+                await board.reconcile(host, bridge)
+                self.assertIsNone(host.pending_board_contract)
+                receipt = await board.perform(host, bridge, "guest", "turnin", EYE, operation=operation, visit=VISIT)
+                self.assertEqual((receipt["cash"], receipt["xp"], receipt["wallet"]), (-12, 3, 5))
+                self.assertEqual(host.party["economy"]["wallet"], 25)
+                self.assertEqual(host.party["players"]["guest"]["quest_xp"], 8)
+                self.assertEqual(host.party["players"]["guest"][native_rewards.PENDING], 3)
                 self.assertEqual([call.args[2] for call in bridge.command.await_args_list],
-                                 ["inspect", "apply"] + ["recover"] * attempts)
+                                 ["inspect", "apply"] + ["recover"] * (attempts + 2))
+                self.assertEqual({call.kwargs["command_id"] for call in bridge.command.await_args_list[1:]},
+                                 {pending.command_id})
                 host.checkpoint_native.assert_not_awaited()
 
     def test_recovered_board_receipt_requires_the_matching_apply_identity(self):
@@ -823,9 +846,11 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         row = (board.COMMAND, "start", "apply", SHOPKEEP, PAWN, BOARD, EYE,
                "applied", "-", "1", "1", "17", "17", "3", "3", "0", "0",
                "-", "-", "-", "-", "-", "-")
-        reply = "\t".join(header) + "\n" + "\t".join(row) + "\n"
+        reply = "\t".join(header) + "\n" + "\t".join(row) + "\nwallet\t25\n"
         fields = (VISIT, board.COMMAND, "start", "recover", PAWN, BOARD, EYE)
-        proof = runtime.Bridge._local_board_menu_reply(reply, fields)[board.KEY]
+        verified = runtime.Bridge._local_board_menu_reply(reply, fields)
+        proof = verified[board.KEY]
+        self.assertEqual(verified["native_wallet"], 25)
         self.assertEqual((proof["quest"], proof["state"], proof["step_after"]), (EYE, "applied", 1))
         for field, value in ((0, GUID), (4, "Player_FP_C AnotherGuest"), (6, UNREGISTERED_KILL)):
             wrong = (*fields[:field], value, *fields[field + 1:])
