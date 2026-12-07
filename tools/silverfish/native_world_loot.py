@@ -320,8 +320,13 @@ def _player_items(drops, area):
                    native_guest_drop_record.PICKUP_ACTION, drop_id, row["quantity"], ground_snap="transform" not in row)
 
 
-def stock_enemy_identity(guid, visual_id=None):
-    return visual_id or uuid.uuid5(uuid.NAMESPACE_OID, f"stock-enemy-loot:{guid}").hex
+@lru_cache(maxsize=4096)
+def _stock_enemy_fallback_identity(guid: str):
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"stock-enemy-loot:{guid}").hex
+
+
+def stock_enemy_identity(guid: str, visual_id=None):
+    return visual_id or _stock_enemy_fallback_identity(guid)
 
 
 def _stock_enemy_items(drops, area):
