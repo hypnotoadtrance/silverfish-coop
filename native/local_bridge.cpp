@@ -4198,6 +4198,7 @@ namespace
     {
         std::string operation, body, status, effect;
         std::int64_t sequence{};
+        std::size_t settled_contacts{};
     };
 
     struct ResidentShotReceipt
@@ -7759,6 +7760,29 @@ namespace
         return ResidentContactGeometry{(*fields)[0], bone, *impact, *velocity, guest_defeat};
     }
 
+    template <typename Apply>
+    ResidentShotOutcome settle_resident_contact_batch(ResidentContactReceipt& batch,
+        std::size_t count, bool pellets, Apply apply)
+    {
+        while (batch.settled_contacts < count)
+        {
+            const auto result = apply(batch.settled_contacts);
+            if (result == "native_weapon_contact_owner_unavailable")
+                return {"native_weapon_contact_owner_unavailable"};
+            const bool applied = result == "damaged" || result == "defeated" || result == "impacted";
+            ++batch.settled_contacts;
+            if (!pellets || result.starts_with("mutation_unverified_"))
+            {
+                batch.status = applied ? "applied" : result;
+                batch.effect = applied ? result : "-";
+                return {batch.status, batch.effect};
+            }
+            batch.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : result == "impacted" ? 'i' : 'x');
+        }
+        batch.status = "applied";
+        return {batch.status, batch.effect};
+    }
+
     ResidentShotOutcome settle_resident_contacts(const ResidentGuestSave& guest, ResidentShotReceipt& shot,
         std::int64_t sequence, std::string_view operation, std::string_view body, std::string_view impacts,
         bool recovering)
@@ -7767,10 +7791,13 @@ namespace
         const auto prior = std::ranges::find_if(shot.contacts, [&](const ResidentContactReceipt& entry) {
             return entry.operation == operation || entry.sequence == sequence;
         });
-        if (prior != shot.contacts.end())
-            return prior->body == body && prior->operation == operation && prior->sequence == sequence
-                ? ResidentShotOutcome{prior->status, prior->effect}
-                : ResidentShotOutcome{"native_weapon_contact_operation_conflict"};
+        auto* unfinished = prior == shot.contacts.end() ? nullptr : &*prior;
+        if (unfinished)
+        {
+            if (prior->body != body || prior->operation != operation || prior->sequence != sequence)
+                return {"native_weapon_contact_operation_conflict"};
+            if (!prior->status.empty()) return {prior->status, prior->effect};
+        }
         if (recovering) return {std::string{combat_receipt_unavailable}};
 
         if (shot.projectile_count < 1 || shot.projectile_count > items::resident_projectile_limit)
@@ -7855,31 +7882,26 @@ namespace
             }
             const auto bit = std::uint32_t{1} << ordinal;
             if ((ordinals & bit) || count >= contacts.size()) return {"native_weapon_contact_payload"};
-            if (shot.contact_ordinals & bit) return {"native_weapon_contact_operation_conflict"};
+            if (!unfinished && (shot.contact_ordinals & bit)) return {"native_weapon_contact_operation_conflict"};
             const auto contact = parse_resident_contact_geometry(row);
             if (!contact) return {"native_weapon_contact_payload"};
             ordinals |= bit;
             contacts[count++] = *contact;
         } while (!impacts.empty());
 
-        // Verify the entire batch before applying its stock impacts in capture order.
-        // The ordinals belong to one spent shell even across multiple reports or retries.
-        ResidentShotOutcome outcome{"applied", pellets ? "pellets:" : "-"};
-        for (const auto& contact : std::span{contacts}.first(count))
+        // Reserve the ordinals before calling the stock damage graph. If the
+        // exact owner disappears, only this report may resume its remaining hits.
+        if (!unfinished)
         {
-            const auto result = items::apply_detached_shot_contact(guest.pawn, guest.save, projectile,
-                contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat);
-            const bool applied = result == "damaged" || result == "defeated" || result == "impacted";
-            if (!pellets || result.starts_with("mutation_unverified_"))
-            {
-                outcome = {applied ? "applied" : std::string{result}, applied ? std::string{result} : "-"};
-                break;
-            }
-            outcome.effect.push_back(result == "damaged" ? 'd' : result == "defeated" ? 'k' : result == "impacted" ? 'i' : 'x');
+            shot.contact_ordinals |= ordinals;
+            unfinished = &shot.contacts.emplace_back(ResidentContactReceipt{
+                std::string{operation}, std::string{body}, {}, pellets ? "pellets:" : "-", sequence});
         }
-        shot.contact_ordinals |= ordinals;
-        shot.contacts.push_back({std::string{operation}, std::string{body}, outcome.status, outcome.effect, sequence});
-        return outcome;
+        return settle_resident_contact_batch(*unfinished, count, pellets, [&](std::size_t index) {
+            const auto& contact = contacts[index];
+            return items::apply_detached_shot_contact(guest.pawn, guest.save, projectile,
+                contact.actor, contact.impact, contact.velocity, contact.bone, contact.guest_defeat);
+        });
     }
 
     std::optional<std::size_t> read_reload_credits(std::string_view text,

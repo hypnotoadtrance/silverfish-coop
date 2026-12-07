@@ -309,6 +309,35 @@ int main()
     SilverfishBridgeCloseV1();
     assert(SilverfishBridgeStatusRevisionV1() == 0);
 
+    // The guest could lose its stock save after the first pellet was applied.
+    ResidentContactReceipt pellets{"operation", "payload", {}, "pellets:", 2};
+    std::vector<std::size_t> attempted;
+    bool owner_missing = true;
+    const auto apply_pellet = [&](std::size_t ordinal) -> std::string_view {
+        attempted.push_back(ordinal);
+        if (ordinal == 0) return "damaged";
+        if (owner_missing) return "native_weapon_contact_owner_unavailable";
+        return ordinal == 1 ? "impacted" : "defeated";
+    };
+    const auto deferred = settle_resident_contact_batch(pellets, 3, true, apply_pellet);
+    assert(deferred.status == "native_weapon_contact_owner_unavailable" && deferred.effect == "-");
+    assert(pellets.status.empty() && pellets.effect == "pellets:d" && pellets.settled_contacts == 1);
+    owner_missing = false;
+    const auto resumed = settle_resident_contact_batch(pellets, 3, true, apply_pellet);
+    assert(resumed.status == "applied" && resumed.effect == "pellets:dik");
+    assert((attempted == std::vector<std::size_t>{0, 1, 1, 2}));
+
+    ResidentContactReceipt single{"single", "payload", {}, "-", 3};
+    const auto paused = settle_resident_contact_batch(single, 1, false, [](std::size_t) {
+        return std::string_view{"native_weapon_contact_owner_unavailable"};
+    });
+    assert(paused.status == "native_weapon_contact_owner_unavailable" && single.settled_contacts == 0);
+    const auto recovered = settle_resident_contact_batch(single, 1, false, [](std::size_t ordinal) {
+        assert(ordinal == 0);
+        return std::string_view{"damaged"};
+    });
+    assert(recovered.status == "applied" && recovered.effect == "damaged" && single.settled_contacts == 1);
+
     // Isolate the native receipt lookup from the stock graph, which needs a live pawn.
     const ResidentGuestSave guest{};
     constexpr std::string_view visit = "test-visit";

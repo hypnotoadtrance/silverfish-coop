@@ -48,6 +48,7 @@ _RETRYABLE = {
     "native_personal_consumable_mail_scope",
     "native_passive_tick_host_unavailable", "native_passive_tick_owner", "native_passive_tick_reply_unavailable",
     "native_weapon_shot_owner_unavailable", "native_weapon_shot_reply_unavailable",
+    "native_weapon_contact_owner_unavailable",
     "native_melee_contact_owner_unavailable", "stock_guest_dig_owner_unqualified",
     "native_guest_flare_owner_unavailable", "native_guest_flare_receipt_unavailable",
     "stock_photo_owner_unavailable", "stock_photo_reply_unavailable", "stock_photo_scope_unavailable",
