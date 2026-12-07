@@ -245,20 +245,21 @@ namespace
     struct GuestCrateActivation
     {
         const Context& context;
-        Unreal::FWeakObjectPtr crate, world, instance, save, pawn;
+        Unreal::FWeakObjectPtr crate, world, instance, save, pawn, level;
         TemporaryActivations activations;
         std::wstring key;
 
         explicit GuestCrateActivation(const Context& open)
             : context(open), crate(open.crate), world(open.world), instance(open.instance),
-              save(open.stock), pawn(open.pawn),
+              save(open.stock), pawn(open.pawn), level(static_cast<Unreal::AActor*>(open.crate)->GetLevel()),
               activations(field<Unreal::FArrayProperty>(open.stock, STR("TempActivations"))) {}
 
         bool current() const
         {
             return crate.Get() == context.crate && world.Get() == context.world && instance.Get() == context.instance &&
                 save.Get() == context.stock && pawn.Get() == context.pawn && context.save == context.stock &&
-                static_cast<Unreal::AActor*>(context.crate)->GetWorld() == context.world &&
+                level.Get() && static_cast<Unreal::AActor*>(context.crate)->GetLevel() == level.Get() &&
+                crate_on_seat(context.crate, context.world, true, context.profile) &&
                 static_cast<Unreal::AActor*>(context.pawn)->GetWorld() == context.world &&
                 object_field(context.world, STR("OwningGameInstance")) == context.instance &&
                 object_field(context.crate, STR("As Game Instance FP")) == context.instance &&
@@ -1566,9 +1567,7 @@ namespace
         std::optional<GuestCrateActivation> guest_activation;
         if constexpr (guest)
         {
-            auto* crate_actor = static_cast<Unreal::AActor*>(context.crate);
             if (resident && !context.profile->runtime_id && context.crate->HasAnyFlags(Unreal::RF_WasLoaded) &&
-                crate_actor->GetLevel() == object_field(context.world, STR("PersistentLevel")) &&
                 crate_replenish_mode(context.crate) == 1)
             {
                 guest_activation.emplace(context);

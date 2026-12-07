@@ -113,7 +113,7 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             assert stock["exhausted"] and stock["active"], stock
             restored = await fixture.action(187, pawn)
             assert restored.startswith(b"stock-crate-stage-restored\t") and not restored.endswith(b"no-stage"), restored
-            runtime.write_json(shared / f"b-{stem}-roll.json", {**identity, "roll": roll})
+            runtime.write_json(shared / f"b-{stem}-roll.json", {**identity, "roll": roll, "stock": stock})
             if phase == "replenished":
                 assert roll["id"] != original["id"], roll
                 break
@@ -122,7 +122,9 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             guest = await wait_message(shared, "a-timed-crate-unloaded.json", identity, timeout=25)
             assert guest["roll"] == original, guest
             days = []
-            while stock["active"] and stock["activations"] >= 3:
+            for _ in range(12):
+                if not stock["active"]:
+                    break
                 result = (await fixture.action(197, "timed-day")).decode("ascii").split("\t")
                 assert len(result) == 3 and result[0] == "timed-crate-day", result
                 days.append(result[1:])

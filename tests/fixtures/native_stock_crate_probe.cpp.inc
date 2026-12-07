@@ -1264,7 +1264,7 @@ namespace
                 return std::format("timed-crate-stage\t{:.4f}\t{:.4f}\t{:.4f}", actual.X(), actual.Y(), actual.Z());
             }
         }
-        if (verb == "timed-day" && host && exhausted && marked() && rows.Num() >= 3 && rows.Num() <= 32)
+        if (verb == "timed-day" && host && exhausted && marked() && rows.Num() <= 32)
         {
             constexpr auto day_type = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
             auto* day = find<U::AActor>((world->GetPathName() + STR(":PersistentLevel.DayCycle_SunControler_BP_C_1")).c_str());
@@ -1275,12 +1275,26 @@ namespace
                 update->GetOuterPrivate() != day->GetClassPrivate() || update->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) ||
                 update->GetNumParms() || update->GetParmsSize() || update->GetReturnProperty())
                 return "timed-crate-stock-day-unavailable";
+            // Stock Daily_Update cannot expire anything with fewer than three activations.
+            // Pad the private fixture's live array for the duration of the stock call only.
+            constexpr std::array controls{STR("SFCoopFixture_TimedA"), STR("SFCoopFixture_TimedB"),
+                STR("SFCoopFixture_TimedC"), STR("SFCoopFixture_TimedD"), STR("SFCoopFixture_TimedE")};
+            if (std::ranges::any_of(controls, [&](const auto* value) { return active.find(rows, value) >= 0; }))
+                return "timed-crate-fixture-control-conflict";
+            for (std::size_t index = 0; rows.Num() < 6 && index < controls.size(); ++index)
+                active.item->SetPropertyValue(rows.GetRawPtr(rows.AddValue()), U::FString{controls[index]});
             const auto before = rows.Num();
             day->ProcessEvent(update, nullptr);
-            if (checked_save.Get() != save || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save ||
-                checked_crate.Get() != crate || !looted->GetPropertyValueInContainer(crate)) return "timed-crate-stock-day-scope-changed";
+            if (checked_save.Get() != save || object_field(seat.instance.Get(), STR("SaveSlot_Ref")) != save)
+                return "timed-crate-stock-day-save-changed";
             rows = active.rows(save);
-            if (rows.Num() != before - (before + 1) / 4) return "timed-crate-stock-day-unverified";
+            if (rows.Num() < 0 || rows.Num() > active.max_count) return "timed-crate-activation-bound";
+            const auto after = rows.Num();
+            for (const auto* control : controls)
+                if (const auto index = active.find(rows, control); index >= 0) rows.RemoveValues(index, 1);
+            if (checked_crate.Get() != crate || !looted->GetPropertyValueInContainer(crate))
+                return "timed-crate-stock-day-scope-changed";
+            if (after != before - (before + 1) / 4) return "timed-crate-stock-day-unverified";
             return std::format("timed-crate-day\t{}\t{}", marked(), rows.Num());
         }
         return "timed-crate-action-unavailable";
