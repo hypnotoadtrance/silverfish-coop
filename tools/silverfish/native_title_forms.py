@@ -425,7 +425,7 @@ class NativeTitleForms:
         if self._creator is not None:
             visit = self._creator
             if visit.page is not None:
-                self._present_creator(visit)
+                await self._present_creator(visit)
                 return
             try:
                 receipt = self._wire.creator_status(visit.attempt)
@@ -557,15 +557,22 @@ class NativeTitleForms:
             visit.page = await self._join.resume_creator(self._generation, visit.attempt, character,
                                                          failed=receipt is None or receipt.stage == "failed")
         except (OSError, TypeError, ValueError, RuntimeError) as error:
-            _LOG.warning("Could not resume multiplayer after character creation (%s)", type(error).__name__)
-            await self._back()
-            visit.page = Page(_NOTICE_PAGE, "Multiplayer", (*self._multiplayer_choices(), Choice("back", "Back")),
-                              note="Could not return to the character list. Reopen the lobby to check your character.")
-        self._present_creator(visit)
+            await self._creator_return_failed(visit, error)
+        await self._present_creator(visit)
 
-    def _present_creator(self, visit):
+    async def _creator_return_failed(self, visit, error):
+        _LOG.warning("Could not resume multiplayer after character creation (%s)", type(error).__name__)
+        await self._back()
+        visit.page = Page(_NOTICE_PAGE, "Multiplayer", (*self._multiplayer_choices(), Choice("back", "Back")),
+                          note="Could not return to the character list. Reopen the lobby to check your character.")
+
+    async def _present_creator(self, visit):
         # The title can still be mounting after the editor's return. Keep the
         # outcome across a rejected UI reply without reissuing character creation.
+        try:
+            self._join.rebind_returned_title()
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            await self._creator_return_failed(visit, error)
         if self._wire.reply(self._lease, 0, visit.page):
             self._page = visit.page
             self._creator = None

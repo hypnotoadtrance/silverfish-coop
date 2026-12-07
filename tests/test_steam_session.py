@@ -8,7 +8,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 import zlib
 
 from tools.silverfish import (
@@ -1216,10 +1216,13 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                                           (page.note, len(creations.get(name, ()))))
                             option, = (choice.key for choice in page.choices if choice.label == name)
                             if offset == 0:
+                                self.assertEqual((await forms.handle(option, {})).name, "join-confirm")
                                 lose_membership(account)
                                 build = self.platform.metadata.pop(_BUILD_KEY)
                                 try:
                                     with patch("tools.silverfish.steam_transport._LOBBY_TIMEOUT", .2):
+                                        back = await forms.handle("back", {})
+                                        self.assertEqual((back.name, back.focus), ("join-catalogue", option))
                                         pending = await forms.handle(option, {})
                                     self.assertEqual((pending.name, pending.focus), ("join-catalogue", option))
                                     self.assertTrue(seat.transport.guest_can_retry(LOBBY))
@@ -2271,13 +2274,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(controller.creator_attempt, attempt)
             settings.create_native.assert_awaited_once_with("b" * 32, import_id, attempt, capture)
 
+            # The game can replace its returned title during the network request.
+            # Keep the saved character selection bound to the generation that displays it.
+            wire.lease = 9
+            await controller.offer("e" * 32, ("join",), {})
             wire.reply.return_value = True
             await controller.service(handoff)
             self.assertIsNone(controller.creator_attempt)
             lease, serial, page = wire.reply.call_args.args
-            self.assertEqual((lease, serial, page.name), (8, 0, "join-catalogue"))
+            self.assertEqual((lease, serial, page.name), (9, 0, "join-catalogue"))
             self.assertIn("Scout", {choice.label for choice in page.choices})
             settings.create_native.assert_awaited_once()
+            self.assertEqual(settings.rebind_native.call_args_list, [
+                call("a" * 32, "b" * 32, import_id), call("b" * 32, "e" * 32, import_id),
+            ])
+            await controller._handle(Action(4, "join-catalogue", f"character-{character_id}", {}), handoff)
+            self.assertEqual(wire.reply.call_args.args[-1].name, "join-confirm")
 
     async def test_native_character_creator_reports_closed_host_and_accepts_a_fresh_invite(self):
         _, host, _ = await self.start(HOST, native_title=True)

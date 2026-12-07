@@ -195,8 +195,7 @@ class JoinForms:
         """Restore the same authenticated draft when the stock editor returns."""
         if not self._creator_active or self._catalogue is None or generation != self._generation():
             raise _DraftError("title_join_stale_creator")
-        self._settings.rebind_native(self._offer, generation, self._catalogue.import_id)
-        self._offer = generation
+        self.rebind_returned_title()
         self._creator_active = False
         if character is None:
             note = "Character creation could not be completed." if failed else ""
@@ -208,6 +207,17 @@ class JoinForms:
                     note = _STEAM_RECONNECT
             return self._catalogue_page(note, focus="new-character")
         return await self._create_character(attempt, character)
+
+    def rebind_returned_title(self) -> None:
+        """Keep the same authenticated editor draft when its return screen is replaced."""
+        generation = self._generation()
+        if self._offer is None or self._offer == generation:
+            return
+        if self._catalogue is None:
+            self._settings.begin_native(generation)
+        else:
+            self._settings.rebind_native(self._offer, generation, self._catalogue.import_id)
+        self._offer = generation
 
     async def _recover_steam_route(self):
         previous = self._route
@@ -385,11 +395,11 @@ class JoinForms:
         if not any(choice.key == key for choice in self._page.choices):
             return self._page
         screen = self._page.name
-        if key not in {"connect", "retry-create"} and self._steam_route_closed():
-            needs_catalogue = (screen == "join-catalogue" and (key.startswith("character-") or key == "new-character")
-                               or (screen, key) == ("join-confirm", "confirm"))
+        needs_route = (screen == "join-catalogue" and (key.startswith("character-") or key == "new-character")
+                       or (screen, key) == ("join-confirm", "confirm"))
+        if needs_route and self._steam_route_closed():
             try:
-                if not needs_catalogue or not await self._recover_steam_route():
+                if not await self._recover_steam_route():
                     return await self._recover_closed_lobby()
             except SteamLobbyUnavailable:
                 self._page = replace(self._page, note=_STEAM_RECONNECT, focus=key)

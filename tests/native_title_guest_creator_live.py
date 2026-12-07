@@ -27,6 +27,8 @@ BUILD = "guest-creator-fixture-build"
 
 
 class _Steam:
+    version = BUILD
+
     def __init__(self):
         self.route = SteamRoute(11, 99, "127.0.0.1", 31960, FINGERPRINT)
         self.opened = self.cancelled = 0
@@ -46,6 +48,9 @@ class _Steam:
         assert route is self.route and self.cancelled == 0
         self.cancelled += 1
 
+    def route_available(self, route):
+        return route is self.route and not self.cancelled
+
 
 class _Connection:
     def __init__(self):
@@ -64,6 +69,7 @@ class _AuthenticatedCatalogue:
         self.connects = self.reads = 0
         self.attempt = None
         self.model = None
+        self.before_create = None
 
     async def connect(self, profile, address, port, password, build, protocol, *,
                       verified_fingerprint, require_trust):
@@ -90,6 +96,8 @@ class _AuthenticatedCatalogue:
             assert valid_profile(profile) and re.fullmatch(r"kit[0-4]", profile.split("|", 1)[0]), profile
             self.attempt = operation
             self.model = {"appearance": appearance, "profile": profile}
+            if self.before_create is not None:
+                await self.before_create()
             character = {"character_id": CREATED, "name": name}
             return {"ok": True, "character": character,
                     "characters": [{"character_id": EXISTING, "name": "Prior Character"}, character]}
@@ -151,6 +159,21 @@ async def verify(engine, progress):
     plan = SessionPlan(never_start, lambda: {}, lambda _: False, resolve_claim=resolve)
     owner = TitleSession(bridge, {"join": plan}, on_title_ready=ready.set,
                          title_saved_directory=saved, resident=True, native_forms=forms)
+    return_generations = []
+
+    async def renew_title_while_waiting():
+        old = owner._handoff.generation
+        assert old and old == forms._generation
+        owner._handoff.close()
+        async with asyncio.timeout(10):
+            while True:
+                generation = owner._handoff.generation
+                if generation and generation != old and forms._generation == generation:
+                    return_generations.extend((old, generation))
+                    return
+                await asyncio.sleep(.04)
+
+    remote.before_create = renew_title_while_waiting
     lane = None
     task = None
     actions = []
@@ -278,6 +301,7 @@ async def verify(engine, progress):
             await wait_menu("join-catalogue", keys=("character-" + CREATED, "character-" + EXISTING),
                             after=seq, previous_lease=lease)
             assert remote.attempt == captured and remote.connects == steam.opened == remote.reads == 1
+            assert len(return_generations) == 2 and return_generations[1] == forms._generation
             assert not steam.cancelled and hashes() == baseline, "The successful trip left a transient save or dropped the lobby"
 
             progress["step"] = "join"
@@ -300,7 +324,7 @@ async def verify(engine, progress):
     return {"verified": True, "pid": engine.pid, "launches": 1, "actions": actions,
             "cancelled_without_save": True, "registered": claims, "captured_name": NEW_NAME,
             "capture": remote.model, "catalogue_reads": remote.reads, "steam_route_opens": steam.opened,
-            "copied_saves_unchanged": True}
+            "copied_saves_unchanged": True, "return_offer_renewed": len(return_generations) == 2}
 
 
 async def run_fixture(engine):
