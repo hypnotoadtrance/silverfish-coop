@@ -252,35 +252,31 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
         await _quest_position(fixture)
         await _read(shared, "a-quest-ready", identity, timeout=20)
         await _quest_action(fixture, "activate")
+        await _quest_action(fixture, "author")
+        await _quest_action(fixture, "stage")
+        position = await _quest_position(fixture, hidden=False)
 
         def census():
             return host.last_game.get(native_loose_pickup.QUEST_SOURCES)
 
-        def row():
-            return (census() or {}).get(QUEST_SOURCE)
+        def row(target=None):
+            current = (census() or {}).get(QUEST_SOURCE)
+            if current and (target is None or math.dist(current["transform"]["position"], target) < .05):
+                return current
+            return None
 
         try:
-            placed = await wait_for(row, "the streamed pickup for a quest with two objectives", timeout=14)
+            placed = await wait_for(lambda: row(position), "the staged pickup for a quest with two objectives", timeout=14)
         except AssertionError as error:
             error.add_note(f"Host quest census {census()!r}")
             raise
         assert (placed["quest"], placed["class_path"]) == ("Clct_HandOff_01", QUEST_CLASS), placed
-        _write(shared, "b-quest-projected", identity, position=placed["transform"]["position"])
-        await _read(shared, "a-quest-unloaded", identity, timeout=20)
-        await _quest_action(fixture, "hide")
-        await _quest_action(fixture, "hidden")
-        await wait_for(lambda: isinstance(rows := census(), dict) and QUEST_SOURCE not in rows,
-                       "the host census withdrawing the streamed pickup", timeout=12)
-        _write(shared, "b-quest-withdrawn", identity)
+        await _quest_action(fixture, "unload")
+        await _quest_action(fixture, "unloaded")
+        _write(shared, "b-quest-projected", identity, position=position)
         await _read(shared, "a-quest-cleared", identity, timeout=24)
-        await _quest_action(fixture, "show")
-        await _quest_position(fixture)
-        await _quest_action(fixture, "author")
+        assert row() == placed, census()
         for attempt in range(1, APPROACH_ATTEMPTS + 1):
-            await _quest_action(fixture, "stage")
-            position = await _quest_position(fixture, hidden=False)
-            await wait_for(lambda: row() and math.dist(row()["transform"]["position"], position) < .05,
-                           "the host staging the exact briefcase", timeout=12)
             _write(shared, f"b-quest-stage-{attempt}", identity, position=position)
             pressed = await _read(shared, f"a-quest-press-{attempt}", identity, timeout=18)
             if pressed["pressed"]:
@@ -299,6 +295,10 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
         assert (claim["owner"], claim["mode"], claim["status"], claim["quest"], claim["class_path"]) == (
             identity["character"], 2, "claimed", "Clct_HandOff_01", QUEST_CLASS,
         ), claim
+        await _quest_action(fixture, "unloaded")
+        await _quest_action(fixture, "reload")
+        await _quest_position(fixture, hidden=True)
+        await _quest_action(fixture, "author")
         await _quest_position(fixture, hidden=True)
         _write(shared, "b-quest-claimed", identity, guid=claim["guid"])
         guest = await _read(shared, "a-quest-verified", identity, timeout=18)
@@ -307,7 +307,8 @@ async def prove_host_streamed_quest(shared, fixture, engine, host, identity, che
         await _quest_action(fixture, "cleanup")
         await _quest_action(fixture, "unload")
     assert checkpoint(engine)["revision"] == revision and fingerprint(engine.profile, engine.session_directory) == files
-    _write(shared, "b-stock-streamed-quest-proof", identity, verified=True, guid=claim["guid"], attempts=attempt)
+    _write(shared, "b-stock-streamed-quest-proof", identity, verified=True, guid=claim["guid"], attempts=attempt,
+           settled_while_host_unloaded=True, retired_on_host_reload=True)
 
 
 async def prove_guest_streamed_quest(shared, fixture, client, identity):
@@ -338,10 +339,8 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
         assert view._quest_placements[QUEST_SOURCE][1] > first_projection
         await _quest_action(fixture, "unload")
         await _quest_action(fixture, "unloaded")
-        _write(shared, "a-quest-unloaded", identity)
-        await _read(shared, "b-quest-withdrawn", identity, timeout=18)
-        await wait_for(lambda: QUEST_SOURCE not in view._quest_placements,
-                       "the acknowledged clear after the guest level unloaded", timeout=12)
+        await wait_for(lambda: view._quest_placements.get(QUEST_SOURCE, (None, None, None))[2] is None,
+                       "the expired lease after the guest level unloaded", timeout=12)
         reply = await client.bridge.command(
             native_resident_placed_pickup.VIEW, identity["session"], identity["visit"], identity["scope"],
             OBSERVATORY, identity["pawn"], "-", "-", native_resident_placed_pickup.QUEST_RENEW, str(lease),
@@ -351,8 +350,7 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
         await _quest_action(fixture, "reload")
         await _quest_position(fixture)
         await _quest_action(fixture, "author")
-        reloaded = await _quest_position(fixture, hidden=True)
-        assert math.dist(reloaded, placed["position"]) > 100, (reloaded, placed)
+        await _quest_position(fixture, target=placed["position"], hidden=False)
         before = await _view(fixture, QUEST_SOURCE, QUEST_CLASS, argument="quest-view")
         _write(shared, "a-quest-cleared", identity)
 
@@ -388,7 +386,7 @@ async def prove_guest_streamed_quest(shared, fixture, client, identity):
     finally:
         await _quest_action(fixture, "unload")
     _write(shared, "a-stock-streamed-quest-proof", identity, verified=True, guid=guid,
-           cleared_unloaded=True, lease_renewed=True, cleared_lease_rejected=True)
+           cleared_unloaded=True, lease_renewed=True, cleared_lease_rejected=True, reprojected_after_reload=True)
 
 
 async def _retired(fixture, source, class_path, pawn="local", *, settlement=None):

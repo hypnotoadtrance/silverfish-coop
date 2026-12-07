@@ -503,6 +503,14 @@ namespace
         bool guest_retired{};
     };
     ResidentQuestPlacement resident_quest_placement;
+    struct RetainedQuestStock
+    {
+        silverfish::loot_escrow::PlacedStockRow item;
+        U::FWeakObjectPtr item_class;
+        U::FName quest;
+        std::string room;
+        DropPose pose;
+    };
     struct ResidentAuthoredQuestActor
     {
         U::FWeakObjectPtr actor, box;
@@ -511,6 +519,8 @@ namespace
         Clock::time_point expires{};
         bool original_hidden{}, original_collision{}, projected{}, retired{};
         std::uint32_t lease{};
+        std::optional<RetainedQuestStock> stock;
+        Clock::time_point next_capture{};
     };
 
     struct ResidentAuthoredQuests
@@ -1607,6 +1617,25 @@ namespace
             resident_authored_quests.save.Get(), *quest, actor->GetClassPrivate());
     }
 
+    std::string_view streamed_quest_room(std::string_view source)
+    {
+        const auto split = source.find('|');
+        if (split == source.npos) return {};
+        const auto actor = source.substr(split + 1);
+        return actor.substr(0, actor.find('.'));
+    }
+
+    bool retained_quest_objective(U::UWorld* world, const ResidentAuthoredQuestActor& entry)
+    {
+        if (entry.retired || !entry.stock) return false;
+        const auto& stock = *entry.stock;
+        if (!silverfish::native_stock_quest_journal::active_item_objective(resident_authored_quests.save.Get(),
+                stock.quest, U::Cast<U::UClass>(stock.item_class.Get()))) return false;
+        auto* actor = U::Cast<U::AActor>(entry.actor.Get());
+        return !actor || !silverfish::native_zone::loaded_actor_level(actor, world) ||
+            (resident_quest_identity(world, entry) && role(actor) == 3);
+    }
+
     ResidentAuthoredQuestActor* current_resident_authored_quest(U::UWorld* world, const ResidentSource& binding)
     {
         auto& state = resident_authored_quests;
@@ -1720,7 +1749,16 @@ namespace
             defer_resident_quest_actor(world, item);
             return;
         }
-        if (state.seat.host && !entry->retired) return;
+        if (state.seat.host && !entry->retired)
+        {
+            // A stock reinitialization can change the placed item's payload.
+            if (entry->stock && silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(item), world))
+            {
+                entry->stock.reset();
+                state.next_sample = {};
+            }
+            return;
+        }
         if (!entry->retired && entry->projected && Clock::now() < entry->expires &&
             preview_for(world, item) == resident_previews.end() &&
             show_resident_authored_quest(world, *entry, entry->applied)) return;
@@ -4526,13 +4564,46 @@ namespace silverfish::native_authored_pickup
         state.rows = "native-authored-quest-sources\t1\n";
         std::array<ResidentAuthoredQuestActor*, resident_authored_quest_rows> published{};
         std::size_t count = 0;
+        std::size_t captures = 0;
         const auto world_utf8 = RC::to_utf8_string(state.world_path);
         for (auto& [source, entry] : state.sources)
         {
+            if (entry.retired) continue;
             auto* actor = static_cast<U::AActor*>(entry.actor.Get());
-            if (!actor || !resident_visible(actor) || !active_resident_authored_quest(world, entry)) continue;
-            const auto pose = read_drop_pose(actor);
-            if (!valid_drop_pose(pose)) continue;
+            const auto room = streamed_quest_room(source);
+            const bool visible = room.empty() || silverfish::native_zone::streamed_level_visible(world, room);
+            DropPose pose{};
+            if (visible)
+            {
+                if (!actor || !resident_visible(actor) || !active_resident_authored_quest(world, entry) ||
+                    !valid_drop_pose(pose = read_drop_pose(actor)))
+                {
+                    entry.stock.reset();
+                    continue;
+                }
+                if (!room.empty() && !entry.stock && now >= entry.next_capture &&
+                    captures < 4 && boolean(actor, STR("Stacks"), false))
+                {
+                    ++captures;
+                    entry.next_capture = now + resident_authored_quest_lease;
+                    auto captured = loot_escrow::capture_placed_stock_item(pawn, save, actor);
+                    if (captured && !captured->stacks && captured->item.class_path == entry.class_path)
+                    {
+                        if (const auto objective = resident_quest_identity(world, entry, true))
+                        {
+                            entry.stock = RetainedQuestStock{std::move(*captured), actor->GetClassPrivate(), *objective,
+                                std::string{room}, pose};
+                            entry.next_capture = {};
+                        }
+                    }
+                }
+                if (entry.stock) entry.stock->pose = pose;
+            }
+            else
+            {
+                if (!retained_quest_objective(world, entry)) continue;
+                pose = entry.stock->pose;
+            }
             std::format_to(std::back_inserter(state.rows), "native-authored-quest-placement\t{}\t{}\t{}\t{}",
                 world_utf8, source, entry.quest, entry.class_path);
             for (const double axis : pose) std::format_to(std::back_inserter(state.rows), "\t{:.6f}", axis);
@@ -4542,9 +4613,10 @@ namespace silverfish::native_authored_pickup
                 state.rows.clear();
                 return state.rows;
             }
-            published[count++] = &entry;
+            published[count++] = visible ? &entry : nullptr;
         }
-        for (std::size_t i = 0; i < count; ++i) published[i]->expires = now + resident_authored_quest_lease;
+        for (std::size_t i = 0; i < count; ++i)
+            if (published[i]) published[i]->expires = now + resident_authored_quest_lease;
         return state.rows;
     }
 
@@ -4781,6 +4853,56 @@ namespace silverfish::native_authored_pickup
         return result;
     }
 
+    static std::optional<loot_escrow::ClaimResult> claim_retained_quest_pickup(U::UWorld* world, U::UObject* pawn,
+        U::UObject* save, U::UObject* canonical, std::string_view source, std::string_view class_path,
+        int& respawn_mode, std::string& quest)
+    {
+        auto& state = resident_authored_quests;
+        const auto current = [&]() -> ResidentAuthoredQuestActor* {
+            if (state.save.Get() != canonical || !resident_authored_quest_scope(world, state.seat.pawn.Get(), true))
+                return nullptr;
+            const auto found = state.sources.find(source);
+            if (found == state.sources.end() || found->second.class_path != class_path ||
+                !retained_quest_objective(world, found->second) ||
+                silverfish::native_zone::streamed_level_visible(world, found->second.stock->room)) return nullptr;
+            return &found->second;
+        };
+        const auto* entry = current();
+        if (!entry) return {};
+        if (!track_resident_streamed_claim(world, source, class_path, false))
+            return loot_escrow::ClaimResult{false, "native_placed_pickup_streamed_claim_scope_unavailable"};
+        if (resident_streamed_claims.retired.contains(source))
+            return loot_escrow::ClaimResult{false, "native_placed_pickup_already_claimed"};
+        const auto item = entry->stock->item;
+        auto quest_id = entry->quest;
+        const auto unchanged = [&]() -> ResidentAuthoredQuestActor* {
+            auto* row = current();
+            return row && row->quest == quest_id && row->stock->item.item.guid == item.item.guid &&
+                !resident_streamed_claims.retired.contains(source) ? row : nullptr;
+        };
+        // Inventory readback precedes the retirement of this exact world occurrence.
+        const loot_escrow::PlacedSourceChange change{
+            .apply = [&] { return unchanged() != nullptr; },
+            .settled = [&] {
+                auto* row = unchanged();
+                if (!row || !track_resident_streamed_claim(world, source, class_path, true)) return false;
+                row->retired = true;
+                row->stock.reset();
+                state.rows.clear();
+                state.next_sample = {};
+                return true;
+            },
+            .restore = [] { return true; },
+        };
+        auto result = loot_escrow::claim_retained_placed_stock_item(world, pawn, save, canonical, item, change, false);
+        if (result.accepted)
+        {
+            respawn_mode = 2;
+            quest = std::move(quest_id);
+        }
+        return result;
+    }
+
     loot_escrow::ClaimResult claim_resident(U::UWorld* world, U::UObject* pawn, U::UObject* save,
         U::UObject* canonical, std::string_view source, std::string_view class_path, int& respawn_mode, std::string& quest, bool auto_equip)
     {
@@ -4791,6 +4913,8 @@ namespace silverfish::native_authored_pickup
         const auto binding = lookup_resident(world, source, class_path);
         if (!binding && save != canonical && source.contains('|'))
         {
+            if (auto retained = claim_retained_quest_pickup(world, pawn, save, canonical, source, class_path,
+                    respawn_mode, quest)) return std::move(*retained);
             // A guest press can cross a room-visibility change. Keep the original
             // claim in flight within the publication lease while the room is hidden.
             auto& state = resident_authored_quests;
