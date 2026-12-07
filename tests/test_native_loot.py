@@ -1308,6 +1308,8 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
                  f"{CROSSROADS}|/Game/Mods/Visit.Cistern_P:PersistentLevel.Crate")
         self.assertTrue(native_loot.resident_placed_crate(crate))
         roll = self.roll(CROSSROADS, crate, OPERATION)
+        item = roll["items"][0]
+        item["transform"] = {"position": [3, 4, 5], "rotation": [0, 0, 0], "scale": [1, 1, 1]}
         host = self.host(CROSSROADS, {crate: roll})
         host.zone_epoch, host.resident_native_host = "3" * 32, True
         host.last_game["save_scope"] = "4" * 32
@@ -1344,6 +1346,13 @@ class NativeLootTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge.command.await_count, 3)
             self.assertIn(crate, native_loot.published_for_host(host, CROSSROADS))
             self.assertNotIn(native_loot.RETIRED, host.party)
+            claim = f"{item['guid']}@{crate}@-@{host.zone_epoch}"
+            pickup = SimpleNamespace(local_bridge=object(), command=AsyncMock(
+                side_effect=AssertionError("The old item reached native claim while stock replenishment was unresolved")))
+            with self.assertRaisesRegex(party.RuleError, native_loot.REPLENISHMENT_PENDING):
+                await native_loot.perform(host, pickup, "host", "claim", claim, "5" * 32,
+                                          defer_save=True, resident=True)
+            pickup.command.assert_not_awaited()
 
             clock.return_value += .25
             await observer.sync(host, bridge)

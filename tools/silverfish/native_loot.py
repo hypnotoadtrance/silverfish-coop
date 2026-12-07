@@ -444,7 +444,7 @@ class ResidentCrateReplenishment:
                 and (roll := ledger.get(name)) and roll.get("map") == self.scope[0]
                 and resident_placed_crate(name) and crate_area(name) == self.scope[0]}
 
-    def _requires_check(self, host, crate):
+    def requires_check(self, host, crate):
         if self._observe_scope(host) is None:
             return False
         roll_id = host.party.get(STATE_KEY, {}).get(crate, {}).get("id")
@@ -456,9 +456,9 @@ class ResidentCrateReplenishment:
         return crate in ready and self.checked_ready.get(crate) != ready[crate]
 
     async def require_resolved(self, host, bridge, crate):
-        if self._requires_check(host, crate):
+        if self.requires_check(host, crate):
             await self.sync(host, bridge, crate=crate)
-            if self._requires_check(host, crate):
+            if self.requires_check(host, crate):
                 raise party.RuleError(REPLENISHMENT_PENDING)
 
     async def sync(self, host, bridge, *, crate=None):
@@ -1262,7 +1262,7 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
     if crate_area(crate) != area:
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
     if resident and (observer := getattr(host, "resident_crate_replenishment", None)) is not None:
-        if crate in observer.pending(host):
+        if observer.requires_check(host, crate):
             raise party.RuleError(REPLENISHMENT_PENDING)
     if resident or resident_open:
         from .native_crate_outcome import supported
