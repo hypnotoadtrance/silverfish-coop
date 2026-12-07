@@ -76,22 +76,30 @@ class ProtocolTests(unittest.TestCase):
                 pickup.target(EPOCH, source, item)
 
     def test_mushroom_publication_preserves_the_exact_patch_and_fruit_occurrence(self):
-        area = CROSSROADS
-        level = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
-        patch = f"{level}.MushroomPatch_BP_C_4"
-        item = "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C"
-        row = native_mushrooms.parse(("native-mushroom", area, patch, GUID, f"{level}.Item_BrownMushroom_C_5", item,
-                                      "-1", "0", "0", "0", "0", "0", "0", "1", "1", "1"), "hosting", area)
-        frame = {"map": area, "epoch": EPOCH, "items": {row["id"]: row}}
-        legacy, = native_world_loot._mushroom_items(frame, area, EPOCH, False)
-        resident, = native_world_loot._mushroom_items(frame, area, EPOCH, True)
-        self.assertEqual((resident.identity, legacy.claim_target), (row["id"], row["id"]))
-        source = native_mushrooms.placed_source(patch, GUID)
-        self.assertEqual(pickup.parse_target(resident.claim_target), (EPOCH, source, item))
-        self.assertEqual(pickup.source_map(source, item), area)
-        self.assertIsNone(pickup.source_map(source.replace(GUID, "0" * 32), item))
-        self.assertIsNone(pickup.source_map(source.replace("MushroomPatch_BP_C", "OtherActor_C"), item))
-        self.assertEqual(list(native_world_loot._mushroom_items(frame, area, NEXT_EPOCH, True)), [])
+        for area, item in (
+            (CROSSROADS, "/Game/Classes/Items/Item_BrownMushroom.Item_BrownMushroom_C"),
+            ("/CommunityMaps/Forest-Edge", "/CommunityItems/Food/Item_SpottedCap.Item_SpottedCap_C"),
+        ):
+            with self.subTest(area=area):
+                level = f"{area}.{area.rsplit('/', 1)[-1]}:PersistentLevel"
+                patch = f"{level}.MushroomPatch_BP_C_4"
+                actor = f"{level}.{item.split('.')[1]}_5"
+                fields = ("native-mushroom", area, patch, GUID, actor, item,
+                          "-1", "0", "0", "0", "0", "0", "0", "1", "1", "1")
+                row = native_mushrooms.parse(fields, "hosting", area)
+                frame = {"map": area, "epoch": EPOCH, "items": {row["id"]: row}}
+                legacy, = native_world_loot._mushroom_items(frame, area, EPOCH, False)
+                resident, = native_world_loot._mushroom_items(frame, area, EPOCH, True)
+                self.assertEqual((resident.identity, legacy.claim_target), (row["id"], row["id"]))
+                source = native_mushrooms.placed_source(patch, GUID)
+                self.assertEqual(pickup.parse_target(resident.claim_target), (EPOCH, source, item))
+                self.assertEqual(pickup.source_map(source, item), area)
+                self.assertIsNone(pickup.source_map(source.replace(GUID, "0" * 32), item))
+                self.assertIsNone(pickup.source_map(source.replace("MushroomPatch_BP_C", "OtherActor_C"), item))
+                self.assertEqual(list(native_world_loot._mushroom_items(frame, area, NEXT_EPOCH, True)), [])
+                with self.assertRaisesRegex(ValueError, "Invalid stock mushroom source"):
+                    other = actor.replace(area, "/OtherMaps/Shelter", 1)
+                    native_mushrooms.parse((*fields[:4], other, *fields[5:]), "hosting", area)
 
     def test_streamed_target_qualifies_the_parent_package_and_distinguishes_the_persistent_twin(self):
         target = pickup.target(EPOCH, STREAM_SOURCE, CLASS)

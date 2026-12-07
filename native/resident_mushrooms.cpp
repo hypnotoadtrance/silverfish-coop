@@ -3,6 +3,7 @@
 #include "content_paths.hpp"
 #include "session_observation.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 
 #include <Helpers/String.hpp>
 #include <Unreal/FWeakObjectPtr.hpp>
@@ -39,6 +40,7 @@ namespace
     using reflect::live;
 
     constexpr auto patch_type = STR("/Game/Assets/PCG_Brushes/MushroomPatch_BP.MushroomPatch_BP_C");
+    constexpr std::string_view patch_name = "MushroomPatch_BP_C";
     constexpr auto save_type = STR("/Game/Classes/Global/SaveGame_BP.SaveGame_BP_C");
     constexpr auto item_type = STR("/Game/Classes/Items/Item_Master_BP.Item_Master_BP_C");
     constexpr auto guid_type = STR("/Script/CoreUObject.Guid");
@@ -333,9 +335,9 @@ namespace
         int census_attempts{};
     } visit;
 
-    bool path(std::string_view name)
+    bool path(std::string_view name, std::string_view map, std::string_view type)
     {
-        return name.starts_with("/Game/") && name.size() <= 256 && name.find_first_of("\t\r\n|@") == name.npos;
+        return name.size() <= 256 && silverfish::world_path::named_persistent_actor(name, map, type);
     }
 
     double nearest(const census::Snapshot& host, const Point& point)
@@ -361,7 +363,7 @@ namespace
                 !actor->HasAnyFlags(U::RF_WasLoaded) || !authority(actor, host.world)) continue;
             auto name = RC::to_utf8_string(actor->GetPathName());
             const double radius = radius_field ? radius_field->GetPropertyValueInContainer(actor) : 0.;
-            if (path(name) && std::isfinite(radius) && radius >= 0. && radius <= 6000.)
+            if (path(name, host.map, patch_name) && std::isfinite(radius) && radius >= 0. && radius <= 6000.)
                 visit.sites.push_back({actor, std::move(name), location(actor), radius});
         }
         std::ranges::sort(visit.sites, {}, [&](const Site& site) { return nearest(host, site.point); });
@@ -399,7 +401,8 @@ namespace
             const auto kind = RC::to_utf8_string(fruit->GetClassPrivate()->GetPathName());
             const auto name = RC::to_utf8_string(fruit->GetPathName());
             auto* ammo = reflect::member<U::FIntProperty>(fruit, STR("Ammo"));
-            if (!ammo || !silverfish::content_paths::item_class(std::string_view{kind}) || !path(name) ||
+            if (!ammo || !silverfish::content_paths::item_class(std::string_view{kind}) ||
+                !path(name, host.map, std::string_view{kind}.substr(kind.find('.') + 1)) ||
                 patch.counts(id) != std::pair{1, 1}) continue;
             const auto rotation = fruit->K2_GetActorRotation();
             auto scale = fruit->GetActorScale3D();
@@ -483,7 +486,7 @@ escrow::ClaimResult mushrooms::claim(U::UWorld* world, U::UObject* pawn, U::UObj
     const auto patch_path = source.substr(0, separator);
     const auto id = parse_guid(source.substr(separator + 1));
     auto* picker = U::Cast<U::AActor>(pawn);
-    if (id == Guid{} || !path(patch_path) || visit.world.Get() != world || visit.save.Get() != canonical ||
+    if (id == Guid{} || !path(patch_path, visit.map, patch_name) || visit.world.Get() != world || visit.save.Get() != canonical ||
         !authority(picker, world) || reflect::flag(pawn, STR("Dead")) != false)
         return {false, "native_mushroom_claim_scope_unavailable"};
     auto site = std::ranges::find(visit.sites, patch_path, &Site::path);
