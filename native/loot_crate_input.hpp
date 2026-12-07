@@ -34,6 +34,7 @@ namespace silverfish::native_loot_crate_input
         bool unlocked, int before, bool spent, bool hinged);
 
     void append_host_crate_unlocks(std::string& frame, RC::Unreal::UWorld* world, std::string_view area);
+    void append_guest_unlock_generation(std::string& frame, RC::Unreal::UWorld* world, std::string_view area);
     bool project_resident_crate_unlock(RC::Unreal::UWorld* world, RC::Unreal::UObject* pawn,
         std::string_view identity);
 

@@ -3765,6 +3765,7 @@ namespace
                     append_resident_shop_menu(frame, connection, visit->visit, std::move(shop_event));
                 append_resident_doors(frame, seat, visit->map, sequence, now);
                 append_resident_power(frame, seat, visit->map, sequence);
+                silverfish::native_loot_crate_input::append_guest_unlock_generation(frame, connection.world, visit->map);
                 if (const auto instance = silverfish::native_flood_jammer::observe_ordinary_guest_instance(connection.world))
                     frame.append("native-resident-jammer-instance\t").append(std::to_string(instance)).push_back('\n');
                 if (observation->phase == session::Phase::connected)

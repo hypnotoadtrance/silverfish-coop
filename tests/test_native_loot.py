@@ -194,7 +194,7 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parse("host", "hosting")[native_loot.CRATE_UNLOCKS], [crate])
         self.assertNotIn(native_loot.CRATE_UNLOCKS, parse("client", "connected"))
 
-    async def test_resident_streamed_door_unlock_projects_once_in_the_admitted_visit(self):
+    async def test_resident_streamed_door_unlock_reapplies_after_local_stream_reload(self):
         door = ("stream:BasicDoor_Master_C /Game/Classes/Maps/Maps_OverWorld/CrossRoads_Office."
                 "CrossRoads_Office:PersistentLevel.BasicDoor_Master_C_7")
         visit = ("a" * 32, "e" * 32, CROSSROADS, "Player_FP_C guest")
@@ -216,6 +216,17 @@ class GuestLockpickTests(unittest.IsolatedAsyncioTestCase):
         view.next_projection = 0
         await view.project(client, frame, visit)
         bridge.command.assert_awaited_once_with(*args, timeout=2, update_status=False)
+        status_header = f"schema\t1\nseq\t10\nsession\tclient\tconnected\t{CROSSROADS}\t0\t1\n"
+        record = f"native-resident-unlock-stream-generation\t{CROSSROADS}\t1\n"
+        parsed = runtime.Bridge(None, None)._parse_status(status_header + record)
+        self.assertEqual(parsed[native_loot.UNLOCK_STREAM_GENERATION], 1)
+        client.last_game.update(parsed)
+        bridge.command.return_value = {native_loot.CRATE_UNLOCKS: [door]}
+        await view.project(client, frame, visit)
+        bridge.command.assert_awaited_with(*args[:-2], door, timeout=2, update_status=False)
+        view.next_projection = 0
+        await view.project(client, frame, visit)
+        self.assertEqual(bridge.command.await_count, 2)
 
     async def test_resident_crate_unlock_projects_once_to_the_current_guest(self):
         crate = next(name for name in CRATES if lockable_container(name, OBSERVATORY))

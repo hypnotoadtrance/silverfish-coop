@@ -40,6 +40,7 @@ LOCKPICK = "native-loot-guest-lockpick"
 LOCKPICK_RESIDENT = "native-resident-lockpick"
 LOCKPICK_PROJECT = "native-resident-lockpick-project"
 CRATE_UNLOCKS = "native_resident_crate_unlocks"
+UNLOCK_STREAM_GENERATION = "native_resident_unlock_stream_generation"
 LOCKPICK_RESIDENT_INPUT = b"native-resident-lockpick-input\t"
 LOCKPICK_INPUTS = "native_loot_lockpick_inputs"
 LOCKPICK_RESULT = "native_loot_lockpick_result"
@@ -918,6 +919,7 @@ class CrateUnlockView:
         self.applied = set()
         self.next_projection = 0.0
         self.next_actor = 0
+        self.stream_generation = 0
 
     async def project(self, client, frame, visit):
         if visit is None or client.stock_interaction_scope() != visit or not isinstance(frame, dict):
@@ -930,6 +932,12 @@ class CrateUnlockView:
         scope = visit, save
         if self.scope != scope:
             self.scope, self.applied, self.next_projection, self.next_actor = scope, set(), 0.0, 0
+            self.stream_generation = 0
+        generation = client.last_game.get(UNLOCK_STREAM_GENERATION)
+        if type(generation) is int and generation > self.stream_generation:
+            self.stream_generation = generation
+            self.applied = {actor for actor in self.applied if not actor.startswith("stream:") and "|" not in actor}
+            self.next_projection = 0.0
         now = time.monotonic()
         if now < self.next_projection:
             return

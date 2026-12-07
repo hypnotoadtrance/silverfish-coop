@@ -3399,6 +3399,10 @@ class Bridge:
                     unlocked = data.setdefault(native_loot.CRATE_UNLOCKS, [])
                     if len(unlocked) < 128 and fields[2] not in unlocked:
                         unlocked.append(fields[2])
+                elif (fields[0] == "native-resident-unlock-stream-generation" and len(fields) == 3
+                      and data.get("state") == "connected" and fields[1] == data.get("map")
+                      and (generation := _held_input_sequence(fields[2]))):
+                    data[native_loot.UNLOCK_STREAM_GENERATION] = generation
                 elif fields[0] == "loot-lockpick" and len(fields) == 9 and data.get("state") == "connected":
                     data.setdefault(native_loot.LOCKPICK_INPUTS, []).append(native_loot.parse_lockpick(fields))
                 elif (fields[0] == "native-loot-vehicle-lock" and len(fields) == 4
