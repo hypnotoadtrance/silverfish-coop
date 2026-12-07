@@ -8,6 +8,10 @@ from time import perf_counter_ns, time_ns
 
 
 _BOUNDS_US = (10_000, 25_000, 50_000, 75_000, 100_000, 150_000, 250_000, 500_000, 1_000_000)
+INTERACTION_WINDOW_FIELDS = (
+    "guest_interaction_replies", "guest_interactions_over_100_ms", "guest_interaction_round_trip_max_us",
+    "host_interaction_queue_max_us", "host_interaction_settlement_max_us",
+)
 
 
 @dataclass
@@ -32,6 +36,7 @@ class _Durations:
             self.max_ended_unix_ms = time_ns() // 1_000_000
         self.accepted += accepted
         self.refused += not accepted
+        return elapsed_us
 
     def result(self):
         count = self.accepted + self.refused
@@ -64,6 +69,7 @@ class _Capture:
         self.pending = {}
         self.heartbeat_window = {}
         self.snapshot_window = {}
+        self.interaction_window = {}
 
     def gameplay_heartbeat(self, elapsed_us):
         window = self.heartbeat_window
@@ -84,11 +90,19 @@ class _Capture:
         window, self.snapshot_window = self.snapshot_window, {}
         return window
 
+    def take_interaction_window(self):
+        window, self.interaction_window = self.interaction_window, {}
+        return window
+
     @staticmethod
     def _record(table, category, started, ended, accepted):
         if category not in table:
             table[category] = _Durations()
-        table[category].add(started, ended, accepted)
+        return table[category].add(started, ended, accepted)
+
+    def _note_maximum(self, field, elapsed_us):
+        if elapsed_us is not None:
+            self.interaction_window[field] = max(self.interaction_window.get(field, 0), elapsed_us)
 
     async def guest_request(self, category, request):
         started = perf_counter_ns()
@@ -98,7 +112,12 @@ class _Capture:
             accepted = reply.get("ok") is True
             return reply
         finally:
-            self._record(self.guest, category, started, perf_counter_ns(), accepted)
+            elapsed = self._record(self.guest, category, started, perf_counter_ns(), accepted)
+            if elapsed is not None:
+                window = self.interaction_window
+                window["guest_interaction_replies"] = window.get("guest_interaction_replies", 0) + 1
+                window["guest_interactions_over_100_ms"] = window.get("guest_interactions_over_100_ms", 0) + (elapsed > 100_000)
+                self._note_maximum("guest_interaction_round_trip_max_us", elapsed)
 
     def guest_wire_request(self, snapshot, request_bytes, reply_bytes, threshold, started, ended, accepted):
         if snapshot:
@@ -125,7 +144,8 @@ class _Capture:
     def host_started(self, future):
         if entry := self.pending.get(future):
             entry.started_ns = perf_counter_ns()
-            self._record(self.queue, entry.category, entry.admitted_ns, entry.started_ns, True)
+            elapsed = self._record(self.queue, entry.category, entry.admitted_ns, entry.started_ns, True)
+            self._note_maximum("host_interaction_queue_max_us", elapsed)
 
     def host_returned(self, future, accepted):
         entry = self.pending.pop(future, None)
@@ -134,7 +154,8 @@ class _Capture:
         if entry.started_ns is None:
             self._record(self.queue, entry.category, 0, 0, None)
             return
-        self._record(self.settlement, entry.category, entry.started_ns, perf_counter_ns(), accepted)
+        elapsed = self._record(self.settlement, entry.category, entry.started_ns, perf_counter_ns(), accepted)
+        self._note_maximum("host_interaction_settlement_max_us", elapsed)
 
     def result(self):
         tables = {

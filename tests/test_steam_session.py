@@ -116,7 +116,9 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         peer.sample(12, frame, (2, 32, 12, 10_000, 4), {"sdk_receive_bytes": 14_000},
                     adapter_counters={48192: (32, 19_500)},
                     frame_timing={"frames": 71, "longest": {"interval_us": 17_000}},
-                    heartbeat_window={"replies": 20, "max_rtt_us": 86_000, "replies_over_100_ms": 0})
+                    heartbeat_window={"replies": 20, "max_rtt_us": 86_000, "replies_over_100_ms": 0},
+                    interaction_window={"guest_interaction_replies": 2, "guest_interactions_over_100_ms": 1,
+                                        "guest_interaction_round_trip_max_us": 127_000})
 
         report = peer.result("guest", VERSION)
         self.assertEqual(report["overall"]["peak_receive_interval"]["ended_unix_ms"], 1_011_000)
@@ -131,6 +133,11 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[1]["adapter_peak_received_bytes"], 3_500)
         self.assertEqual(rows[1]["longest_frame_us"], 17_000)
         self.assertEqual(rows[1]["gameplay_heartbeat_max_rtt_us"], 86_000)
+        self.assertEqual(rows[1]["guest_interaction_replies"], 2)
+        self.assertEqual(rows[1]["guest_interactions_over_100_ms"], 1)
+        self.assertEqual(rows[1]["guest_interaction_round_trip_max_us"], 127_000)
+        self.assertIsNone(rows[0]["guest_interaction_round_trip_max_us"])
+        self.assertIsNone(rows[1]["host_interaction_queue_max_us"])
         self.assertIsNone(rows[1]["quic_received_bytes"])
         self.assertIsNone(rows[0]["gameplay_heartbeat_max_rtt_us"])
 
@@ -622,8 +629,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
             await authority.native_request_ready.wait()
             await authority.service_guest_native_requests(Mock())
 
+        async def claim(*args, **kwargs):
+            await asyncio.sleep(.12)
+            return {"fixture": "private_item"}
+
         loose = service.native_loose_pickup
-        self.enterContext(patch.object(loose, "claim", AsyncMock(return_value={"fixture": "private_item"})))
+        self.enterContext(patch.object(loose, "claim", AsyncMock(side_effect=claim)))
         async with host.playing(role="host", network_run=host_control.run):
             server = await link.start_host("127.0.0.1", 0, "127.0.0.1", 32123, identity, admit,
                                            on_request=authority.guest_request)
@@ -652,8 +663,8 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(any(report.exists() for report in reports.values()))
                     await wire.close()
             await server.close()
-        host_timing, guest_timing = (runtime.read_json(reports[side])["interaction_timing"]
-                                     for side in ("host", "guest"))
+        host_report, guest_report = (runtime.read_json(reports[side]) for side in ("host", "guest"))
+        host_timing, guest_timing = (report["interaction_timing"] for report in (host_report, guest_report))
         self.assertEqual(host_timing["host_queue_wait"]["pickup"]["accepted"], 1)
         self.assertEqual(host_timing["host_settlement"]["pickup"]["accepted"], 1)
         self.assertEqual(guest_timing["guest_round_trip"]["pickup"]["accepted"], 1)
@@ -661,10 +672,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("guest_round_trip", host_timing)
         self.assertNotIn("guest_wire_round_trip", host_timing)
         self.assertNotIn("host_settlement", guest_timing)
-        guest_heartbeat = runtime.read_json(reports["guest"])["overall"]["gameplay_heartbeat"]
+        guest_heartbeat = guest_report["overall"]["gameplay_heartbeat"]
         self.assertGreaterEqual(guest_heartbeat["replies"], 1)
         self.assertGreater(guest_heartbeat["max_rtt_us"], 0)
-        self.assertNotIn("gameplay_heartbeat", runtime.read_json(reports["host"])["overall"])
+        self.assertNotIn("gameplay_heartbeat", host_report["overall"])
+        host_timeline, guest_timeline = (report["sample_timeline"] for report in (host_report, guest_report))
+        host_rows, guest_rows = ([dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"]]
+                                 for timeline in (host_timeline, guest_timeline))
+        self.assertEqual(sum(row["guest_interaction_replies"] or 0 for row in guest_rows), 1)
+        self.assertEqual(sum(row["guest_interactions_over_100_ms"] or 0 for row in guest_rows), 1)
+        self.assertEqual(max(row["guest_interaction_round_trip_max_us"] or 0 for row in guest_rows),
+                         guest_timing["guest_round_trip"]["pickup"]["max_us"])
+        self.assertEqual(max(row["host_interaction_queue_max_us"] or 0 for row in host_rows),
+                         host_timing["host_queue_wait"]["pickup"]["max_us"])
+        self.assertEqual(max(row["host_interaction_settlement_max_us"] or 0 for row in host_rows),
+                         host_timing["host_settlement"]["pickup"]["max_us"])
+        self.assertGreater(host_timing["host_settlement"]["pickup"]["max_us"], 100_000)
         for report in reports.values():
             self.assertNotIn("private_item", report.read_text())
             self.assertNotIn(request["guest_id"], report.read_text())
