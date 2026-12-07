@@ -2113,10 +2113,30 @@ namespace
         return 4;
     }
 
+    bool stock_patch_event(U::UObject* actor, U::UFunction* function, const U::FName& name)
+    {
+        if (std::ranges::find(patch_events, name) == patch_events.end()) return false;
+        auto* type = actor->GetClassPrivate();
+        return type && type->GetFName() == patch_name && type == function->GetOuterPrivate() &&
+            type->GetPathName() == mushroom_patch && function->GetNumParms() == 0 &&
+            !function->HasAnyFunctionFlags(U::FUNC_Native | U::FUNC_Net) && actor->HasAnyFlags(U::RF_WasLoaded);
+    }
+
     void intercept(Iteration& call, U::UObject* actor, U::UFunction* function)
     {
-        if (!actor || !function || (!guest_session &&
-            (!U::IsInGameThreadRaw() || !silverfish::native_guest_join::ordinary_active()))) return;
+        if (!actor || !function) return;
+        if (!guest_session)
+        {
+            if (!U::IsInGameThreadRaw()) return;
+            if (!silverfish::native_guest_join::ordinary_active())
+            {
+                // Late-loaded stock patches enroll on the listen host's Blueprint path.
+                if (silverfish::native_host_resume::ordinary_active() && !call.OriginalFunctionCallPrevented() &&
+                    stock_patch_event(actor, function, function->GetFName()))
+                    silverfish::resident_mushrooms::observe_patch(static_cast<U::AActor*>(actor));
+                return;
+            }
+        }
         const auto name = function->GetFName();
         if (name == receive_tick)
         {
@@ -2222,12 +2242,9 @@ namespace
         auto* type = actor->GetClassPrivate();
         if (!type) return;
         const auto class_name = type->GetFName();
-        if (patch_event && class_name == patch_name && type == function->GetOuterPrivate() &&
-            type->GetPathName() == mushroom_patch && function->GetNumParms() == 0 && actor->HasAnyFlags(U::RF_WasLoaded))
+        if (patch_event && stock_patch_event(actor, function, name))
         {
             auto* patch = static_cast<U::AActor*>(actor);
-            if (silverfish::native_host_resume::ordinary_active())
-                silverfish::resident_mushrooms::observe_patch(patch);
             auto* world = patch->GetWorld();
             const bool ordinary = silverfish::native_guest_join::ordinary_active();
             if (ordinary && !guest_network_world(world))
