@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -25,6 +27,20 @@ HOST = startup.HostSelection("127.0.0.1", PUBLIC_PORT, PRIVATE_PORT, "wanderer")
 
 def encode(request, **overrides):
     return json.dumps({"schema": 1, **asdict(request), **overrides}).encode("utf-8")
+
+
+class ColdImportTests(unittest.TestCase):
+    def test_ue4ss_startup_is_the_first_application_import_in_a_fresh_process(self):
+        app = Path(startup.__file__).resolve().parents[2]
+        # Use the same entry module as the embedded DLL and the same app tree
+        # as the current suite, including when running out of the release ZIP.
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(app), *[str(path) for path in sys.path if path and Path(path).is_dir()]])}
+        result = subprocess.run(
+            [sys.executable, "-B", "-P", "-c", "import tools.silverfish.embedded_startup"],
+            cwd=app, env=env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class StartupTests(unittest.IsolatedAsyncioTestCase):

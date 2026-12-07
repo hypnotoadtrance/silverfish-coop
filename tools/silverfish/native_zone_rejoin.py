@@ -5,7 +5,6 @@ import time
 from typing import TYPE_CHECKING
 import uuid
 
-from . import native_session_exit
 from .campaign import DEFAULT_RECONNECT_GRACE
 from .local_bridge import LocalCommandReplyUnavailable
 from .runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
@@ -77,6 +76,9 @@ def stop_after_title_returns(client: "Client", visit: tuple[str | None, str | No
                              snapshot: dict) -> bool:
     if client.empty_zone_retry.note_title_ejection(client, snapshot) is not True:
         return False
+    # Embedded engine startup imports this module before Pause exit is available.
+    from . import native_session_exit
+
     client.session_stop_reason = native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
     client.stopping = True
     with contextlib.suppress(OSError):
