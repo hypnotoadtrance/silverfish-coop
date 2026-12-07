@@ -124,6 +124,14 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             original = roll
             guest = await wait_message(shared, "a-timed-crate-unloaded.json", identity, timeout=25)
             assert guest["roll"] == original, guest
+            await unload_timed_room(fixture)
+            runtime.write_json(shared / "b-timed-crate-host-away-active.json", {**identity, "roll": original})
+            prior = await wait_message(shared, "a-timed-crate-active-reloaded.json", identity, timeout=25)
+            assert prior["projection_allowed"] and prior["stock"]["exhausted"], prior
+            await wait_message(shared, "a-timed-crate-active-unloaded.json", identity, timeout=20)
+            assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
+            stock = await observe_timed_crate(fixture)
+            assert stock["recreated"] and stock["exhausted"] and stock["active"], stock
             days = []
             for _ in range(12):
                 if not stock["active"]:
@@ -135,6 +143,9 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
             assert days and not stock["active"] and stock["exhausted"], (stock, days)
             await unload_timed_room(fixture)
             assert native_loot.published_for_host(worker, CROSSROADS).get(crate) == original
+            runtime.write_json(shared / "b-timed-crate-host-away-expired.json", {**identity, "roll": original})
+            early = await wait_message(shared, "a-timed-crate-expired-reloaded.json", identity, timeout=25)
+            assert not early["projection_allowed"] and not early["stock"]["exhausted"], early
             assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
             stock = await observe_timed_crate(fixture)
             assert stock["crate"] == crate and stock["recreated"] and not stock["exhausted"] and not stock["active"], stock
@@ -155,20 +166,57 @@ async def host_timed_streamed_crate(shared, fixture, engine, worker, identity, c
         await wait_message(shared, "a-timed-crate-finished.json", identity)
         assert_checkpoint_unchanged(engine, checkpoint, revision, initial)
         runtime.write_json(shared / "b-stock-timed-crate-proof.json",
-                           {**identity, "old_roll": original, "new_roll": roll, "days": days, "verified": True})
+                           {**identity, "old_roll": original, "new_roll": roll, "days": days,
+                            "before_expiry": prior, "after_expiry": early, "verified": True})
     finally:
         await fixture.action(187, pawn)
         await unload_timed_room(fixture)
 
 
 async def guest_timed_streamed_crate(shared, fixture, client, identity):
+    async def reload_before_host(label, allowed):
+        on_host_away = await wait_message(shared, f"b-timed-crate-host-away-{label}.json", identity, timeout=40)
+        assert on_host_away["roll"] == original
+        checked = asyncio.Event()
+        decisions = []
+        check = client.check_resident_crate_projection
+
+        async def observe(scope, target, roll):
+            answer = await check(scope, target, roll)
+            if (target, roll) == (crate, original["id"]):
+                decisions.append(answer)
+                if answer is allowed:
+                    checked.set()
+            return answer
+
+        with patch.object(client, "check_resident_crate_projection", observe):
+            assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
+            loaded = await observe_timed_crate(fixture)
+            assert not loaded["active"] and loaded["recreated"], loaded
+            async with asyncio.timeout(9):
+                await checked.wait()
+                while True:
+                    stock = await observe_timed_crate(fixture)
+                    if stock["exhausted"] == allowed:
+                        break
+                    await asyncio.sleep(.08)
+            assert client.gameplay.get(native_loot.STATE_KEY, {}).get(crate) == original
+            runtime.write_json(shared / f"a-timed-crate-{label}-reloaded.json",
+                               {**identity, "loaded": loaded, "stock": stock,
+                                "projection_allowed": decisions[-1], "roll": original})
+
     for phase in ("original", "replenished"):
         stem = f"timed-crate-{phase}"
-        if phase == "replenished":
-            await wait_message(shared, "b-timed-crate-replenished-ready.json", identity, timeout=52)
+        if phase == "original":
+            assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
+        else:
+            await reload_before_host("active", True)
+            await unload_timed_room(fixture)
+            runtime.write_json(shared / "a-timed-crate-active-unloaded.json", identity)
+            await reload_before_host("expired", False)
+            await wait_message(shared, "b-timed-crate-replenished-ready.json", identity, timeout=40)
             await wait_for(lambda: crate not in client.gameplay.get(native_loot.STATE_KEY, {}),
-                           "the retired roll withdrawing before the guest room returns")
-        assert await fixture.action(197, "timed-load") == b"timed-crate-loading"
+                           "the retired roll withdrawing while the fresh guest crate stays openable")
         stock = await observe_timed_crate(fixture)
         assert not stock["exhausted"] and not stock["active"], stock
         crate = stock["crate"]
