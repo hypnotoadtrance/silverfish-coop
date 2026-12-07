@@ -7851,6 +7851,8 @@ class Client:
         if pending_join and self._finish_pending_game_join(return_visit, state):
             return
         previous = self.game_visit
+        if previous != return_visit and native_zone_rejoin.stop_after_title_returns(self, return_visit, state):
+            return
         if (previous and self.needs_travel and self.host_session == previous[0] and self.zone_epoch != previous[1]
                 and self.expected_zone != previous[2] and self.expected_zone in self.allowed_maps):
             destination = self.expected_zone
@@ -7888,13 +7890,9 @@ class Client:
                 raise native_zone_rejoin.InitialEntryFailed("The game could not recover the initial multiplayer connection") from error
         if not native_zone_rejoin.may_join(self, return_visit):
             return
-        # Unreal can report disconnection in the old world before it reports
-        # title. Count the confirmed return after reconciling either path.
-        if self.empty_zone_retry.note_title_ejection(self, self.last_game) is True:
-            self.session_stop_reason = native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
-            self.stopping = True
-            with contextlib.suppress(OSError):
-                self.control.event(self.session_stop_reason, zone_epoch=return_visit[1], map=return_visit[2])
+        # For a connected visit, the stock leave can confirm a return that
+        # had first appeared as a disconnect within the map.
+        if previous == return_visit and native_zone_rejoin.stop_after_title_returns(self, return_visit, self.last_game):
             return
         if (self.last_game.get(NATIVE_RESIDENT_GUEST_STATUS) is True
                 and self.initial_entry_retry.observe_return(self, return_visit, self.last_game, pending_join=pending_join)):
@@ -7924,6 +7922,8 @@ class Client:
             if self.native_return_reservation != reservation or not self.native_return_retry_allowed:
                 # A visible stock connection may still be waiting for its exact pawn.
                 await self.wait_game_link(8)
+                return
+            if native_zone_rejoin.stop_after_title_returns(self, return_visit, current):
                 return
             await self.leave_for_rejoin(current)
             if (self.native_return_reservation != reservation or not self.native_return_retry_allowed

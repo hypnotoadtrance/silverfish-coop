@@ -1,9 +1,11 @@
 """Recover interrupted Unreal joins after travel or a guest title return."""
 
+import contextlib
 import time
 from typing import TYPE_CHECKING
 import uuid
 
+from . import native_session_exit
 from .campaign import DEFAULT_RECONNECT_GRACE
 from .local_bridge import LocalCommandReplyUnavailable
 from .runtime import MENU, NATIVE_RESIDENT_GUEST_STATUS
@@ -69,6 +71,17 @@ def reserved_return_frame(client: "Client", visit: tuple[str | None, str | None,
         return None
     snapshot = client.bridge.snapshot()
     return snapshot if preserves_private_scope(client, snapshot) else None
+
+
+def stop_after_title_returns(client: "Client", visit: tuple[str | None, str | None, str | None],
+                             snapshot: dict) -> bool:
+    if client.empty_zone_retry.note_title_ejection(client, snapshot) is not True:
+        return False
+    client.session_stop_reason = native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED
+    client.stopping = True
+    with contextlib.suppress(OSError):
+        client.control.event(client.session_stop_reason, zone_epoch=visit[1], map=visit[2])
+    return True
 
 
 class InitialEntryFailed(RuntimeError):
@@ -168,9 +181,15 @@ class EmptyZoneRetry:
                 or not client.host_session or not client.zone_epoch or client.expected_zone not in client.allowed_maps):
             return False
         target = client.host_session, client.zone_epoch, client.expected_zone
-        # A reservation can hold this guest's slot during a same-visit return.
-        # It must not exempt that return from the guest's normal retry limit.
-        if client.game_visit != target or snapshot.get("map") != MENU:
+        if snapshot.get("map") != MENU:
+            return False
+        previous = client.game_visit
+        # A destination can return to title before it becomes the connected
+        # visit. Only an accepted join for this destination qualifies.
+        if previous != target and (
+            previous is None or previous[0] != target[0] or not client.needs_travel
+            or self._target != target or self._join_sequence < 0
+        ):
             return False
         if ((snapshot.get("state"), snapshot.get("mode")) not in (("disconnected", "client"), ("ready", "idle"))
                 or snapshot.get("server_connection") is not False or snapshot.get("remote_clients") != 0):

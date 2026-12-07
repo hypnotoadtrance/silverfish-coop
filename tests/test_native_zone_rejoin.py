@@ -502,6 +502,75 @@ class ReservedReturnTests(IsolatedAsyncioTestCase):
         self.client.wait_game_link = AsyncMock()
         self.client.refresh_gameplay = AsyncMock()
 
+    def set_destination_title(self):
+        self.title = dict(self.title, **{NATIVE_RESIDENT_GUEST_STATUS: True},
+                          sequence=10, server_connection=False, remote_clients=0)
+        self.frame = self.title
+        self.client.guest_inventory_bootstrap.hydrated = self.session, self.character
+        self.visit = self.session, self.epoch, CITY
+
+    async def test_destination_returns_stop_after_three_accepted_attempts(self):
+        self.set_destination_title()
+        self.client.native_return_reservation = None
+        self.client.leave_for_rejoin = Client.leave_for_rejoin.__get__(self.client)
+        self.client.open_game_link = Client.open_game_link.__get__(self.client)
+        self.client.wait_game_link = Client.wait_game_link.__get__(self.client)
+        self.client.start_guest_zone_loading = AsyncMock()
+        self.bridge.resident_guest_lifecycle = self.bridge.resident_guest_native_status = True
+        self.transport.reset_game_endpoint = Mock()
+        self.transport.request.return_value = {"ok": False}
+        self.frame = dict(self.title, map=BOROUGH, mode="client", state="connected", server_connection=True)
+
+        async def command(action, scope, *arguments, **_):
+            self.assertEqual(scope, self.scope)
+            sequence = self.frame["sequence"] + 1
+            if action == "native-resident-guest-return":
+                self.frame = dict(self.title, sequence=sequence)
+            else:
+                self.assertEqual(action, "native-resident-guest-join")
+                self.assertEqual(arguments[:3], self.visit)
+                self.frame = dict(self.title, mode="client", state="joining", sequence=sequence)
+            return self.frame
+
+        async def wait_for(predicate, timeout):
+            self.assertFalse(predicate(self.frame))
+            self.frame = dict(self.title, sequence=self.frame["sequence"] + 1)
+            self.assertTrue(predicate(self.frame))
+            return self.frame
+
+        self.bridge.command = AsyncMock(side_effect=command)
+        self.bridge.wait_for = AsyncMock(side_effect=wait_for)
+        for _ in range(4):
+            await self.client.reconcile_game()
+
+        self.assertTrue(self.client.stopping)
+        self.assertEqual(self.client.session_stop_reason, native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED)
+        self.assertEqual(self.transport.reset_game_endpoint.call_count, 3)
+        self.assertEqual(self.client.game_visit, (self.session, "e" * 32, BOROUGH))
+        self.assertIsNone(self.transport.session_end)
+        self.assertEqual([call.args[0]["action"] for call in self.transport.request.await_args_list],
+                         ["snapshot"] * 3)
+
+    async def test_reservation_does_not_dial_again_after_final_destination_return(self):
+        self.set_destination_title()
+        for sequence in (5, 7):
+            self.client.empty_zone_retry.note_stock_join(self.visit, sequence)
+            self.assertFalse(self.client.empty_zone_retry.note_title_ejection(
+                self.client, dict(self.title, sequence=sequence + 1)))
+
+        async def accept_and_return(**_):
+            self.client.pending_game_join = self.visit, 11
+            self.client.empty_zone_retry.note_stock_join(self.visit, 11)
+            self.frame = dict(self.title, sequence=12)
+            raise TimeoutError
+
+        self.client.open_game_link.side_effect = accept_and_return
+        await self.client.reconcile_game()
+
+        self.assertEqual(self.client.session_stop_reason, native_session_exit.GUEST_TITLE_RETRY_EXHAUSTED)
+        self.client.open_game_link.assert_awaited_once()
+        self.transport.request.assert_not_awaited()
+
     async def test_reserved_timeout_does_not_leave_or_rearm_a_released_title_scope(self):
         def release_scope():
             self.frame = dict(self.title, save_scope=None)
