@@ -3712,7 +3712,10 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         host.guest_wallet_receipts = {}
         host.guest_pickup_revisions = {}
         host.resident_quest_rewards = SimpleNamespace(earned={})
-        host.resident_drops = SimpleNamespace(take_motion=Mock(return_value=[b"pose"]))
+        host.resident_drops = SimpleNamespace(take_motion=Mock(return_value=[
+            service.resident_drops.DropPose("host", (0, 0, 0), b"pose"),
+        ]))
+        host.last_seen = 0
         host.destructible_roster = Mock()
         host.destructible_roster.observe.return_value = None
         host.stock_quest_journal = Mock()
@@ -3740,13 +3743,52 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(transport.send_gameplay_change.call_args_list, [call(host.zone_epoch)] * 3)
         self.assertEqual(transport.send_drop_poses.call_count, 5)
-        allowed = transport.send_drop_poses.call_args.args[1]
+        frames_for, allowed = transport.send_drop_poses.call_args.args
         self.assertTrue(allowed("admitted"))
         self.assertFalse(allowed("unauthenticated"))
+        self.assertEqual(frames_for("admitted"), (b"pose",))
         host.control.event.assert_called_once()
         self.assertEqual(host.control.event.call_args.args, ("host_world_update_retry",))
         self.assertEqual(host.control.event.call_args.kwargs["lane"], "gameplay-change")
         self.assertFalse(host.native_checkpoint_unsafe)
+
+    def test_stock_drop_pose_targets_nearby_observers_and_keeps_the_final_pose(self):
+        host = service.Host.__new__(service.Host)
+        host.zone_epoch = "a" * 32
+        host.last_seen = service.time.monotonic()
+        seats = {"owner": [(0, 0, 0), "owned pawn"], "near": [(2900, 0, 0), "near pawn"],
+                 "far": [(3100, 0, 0), "far pawn"], "rebound": [(9000, 0, 0), "stale pawn"]}
+        host.authenticated_guest = lambda guest: (guest, guest) if guest in seats else None
+        host.native_recipients = lambda: {
+            seat: {"alias": seat, "pawn": seat + " pawn", "connected": True} for seat in seats
+        }
+        host.last_game = {"pawns": {seat: {"location": list(point), "name": name}
+                                    for seat, (point, name) in seats.items()}}
+        host.resident_drops = SimpleNamespace(take_motion=Mock(return_value=(
+            service.resident_drops.DropPose("owner", (0, 0, 0), b"moving"),
+            service.resident_drops.DropPose("owner", None, b"settled"),
+        )))
+        transport = Mock(spec=service.link.HostLink)
+        with patch.object(service.time, "monotonic", return_value=host.last_seen):
+            host.relay_stock_drop_motion(transport)
+        frames_for, allowed = transport.send_drop_poses.call_args.args
+        self.assertEqual(frames_for("near"), (b"moving", b"settled"))
+        self.assertEqual(frames_for("far"), (b"settled",))
+        self.assertEqual(frames_for("owner"), ())
+        self.assertEqual(frames_for("rebound"), (b"moving", b"settled"))
+        self.assertEqual(frames_for("unknown"), ())
+        self.assertFalse(allowed("unknown"))
+
+        host.last_game["pawns"]["far"]["location"][0] = 2900
+        host.relay_stock_drop_motion(transport)
+        frames_for, _ = transport.send_drop_poses.call_args.args
+        self.assertEqual(frames_for("far"), (b"moving", b"settled"))
+
+        host.last_game["pawns"]["far"]["location"][0] = 3100
+        host.last_seen -= 1
+        host.relay_stock_drop_motion(transport)
+        frames_for, _ = transport.send_drop_poses.call_args.args
+        self.assertEqual(frames_for("far"), (b"moving", b"settled"))
 
     async def test_resident_guest_world_projection_retries_from_the_new_visit(self):
         client = self.guest(AsyncMock())

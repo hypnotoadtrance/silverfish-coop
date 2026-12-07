@@ -7,6 +7,7 @@ from enum import IntEnum
 from hashlib import sha256
 import base64
 import json
+import math
 import re
 import struct
 import time
@@ -41,6 +42,7 @@ HOLD_TIMEOUT = 2.0
 BODY_SETTLE_DELAY = .45
 BODY_RETRY_DELAY = 1.0
 BODY_BIND_ATTEMPTS = 3
+_DROP_POSE_RADIUS = native_world_loot._VISIBILITY_RADIUS + 1200
 MAX_REPORT_BYTES = 16 * 1024
 ACTIONS = (REPORT, CLAIM)
 _INTEGER = re.compile(r"-?(?:0|[1-9][0-9]{0,9})")
@@ -301,6 +303,20 @@ class DropOrigin:
     ammo: int
 
 
+@dataclass(frozen=True)
+class DropPose:
+    owner: str
+    # An authoritative settled pose can finish a motion sequence at any distance.
+    position: tuple[float, float, float] | None
+    packet: bytes
+
+
+def drop_pose_view(samples, character, position):
+    return tuple(sample.packet for sample in samples if sample.owner != character
+                 and (position is None or sample.position is None
+                      or math.dist(position, sample.position) <= _DROP_POSE_RADIUS))
+
+
 class HostDrops:
     def __init__(self):
         self.pending: dict[str, Action] = {}
@@ -439,15 +455,17 @@ class HostDrops:
                 return False
             self.motion[drop_id] = (sequence, motion, transform, time.monotonic() + HOLD_TIMEOUT)
             if not bound:
-                self.outgoing[drop_id] = epoch, pack_pose(epoch, identity, sequence, motion, transform)
+                position = None if motion == Motion.SETTLED else tuple(transform["position"])
+                self.outgoing[drop_id] = epoch, DropPose(
+                    origin.owner, position, pack_pose(epoch, identity, sequence, motion, transform))
             row["transform"] = transform
             return True
         return False
 
     def take_motion(self, epoch):
-        packets = [packet for visit, packet in self.outgoing.values() if visit == epoch]
+        samples = tuple(sample for visit, sample in self.outgoing.values() if visit == epoch)
         self.outgoing.clear()
-        return packets
+        return samples
 
     def view(self, host, character):
         from .native_guest_drop import visible_drops

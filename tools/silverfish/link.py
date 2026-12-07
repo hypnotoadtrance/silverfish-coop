@@ -2194,9 +2194,12 @@ class HostLink:
             self._stats.avatar_pose_datagrams_received += 1
             handler(guest_id, data)
 
-    def send_drop_poses(self, frames: Sequence[bytes], allowed: Callable[[str], bool]) -> None:
-        self._send_presentation(_DROP_POSE_HEADER, frames,
-                                lambda guest_id: guest_id in self._guest_routes and allowed(guest_id))
+    def send_drop_poses(self, frames_for: Callable[[str], Sequence[bytes]], allowed: Callable[[str], bool]) -> None:
+        for guest_id, protocol in self._protocols.items():
+            if (self.connected(guest_id) and guest_id in self._guest_routes
+                    and self._native_route_permitted(guest_id) and allowed(guest_id)
+                    and (frames := frames_for(guest_id))):
+                protocol.defer_presentation(_DROP_POSE_HEADER, frames, allowed)
 
     def send_avatar_pose(self, data: bytes, allowed: Callable[[str], bool]) -> None:
         """Offer one replaceable pose frame to each eligible guest game link."""

@@ -6528,14 +6528,34 @@ class Host:
                 updates_failed = False
             if resident:
                 try:
-                    if packets := self.resident_drops.take_motion(self.zone_epoch):
-                        transport.send_drop_poses(packets, lambda guest_id: self.authenticated_guest(guest_id) is not None)
+                    self.relay_stock_drop_motion(transport)
                 except (OSError, RuntimeError, ValueError, *_REQUEST_HANDLER_ERRORS) as error:
                     if not poses_failed:
                         report_fault(self.control, "host_world_update_retry", error, lane="drop-motion")
                     poses_failed = True
                 else:
                     poses_failed = False
+
+    def relay_stock_drop_motion(self, transport) -> None:
+        if not (samples := self.resident_drops.take_motion(self.zone_epoch)):
+            return
+        positions = {}
+        if time.monotonic() - self.last_seen <= .5:
+            pawns = self.last_game.get("pawns", {})
+            for character, member in self.native_recipients().items():
+                pawn = pawns.get(member["alias"], {})
+                if (member["connected"] and pawn.get("name") == member["pawn"]
+                        and native_guest_drop_record.valid_position(position := pawn.get("location"))):
+                    positions[character] = position
+
+        def frames_for(guest_id):
+            identity = self.authenticated_guest(guest_id)
+            if identity is None:
+                return ()
+            character = identity[1]
+            return resident_drops.drop_pose_view(samples, character, positions.get(character))
+
+        transport.send_drop_poses(frames_for, lambda guest_id: self.authenticated_guest(guest_id) is not None)
 
     def publish_gameplay_change(self, transport) -> None:
         game, epoch = self.last_game, self.zone_epoch

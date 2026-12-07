@@ -716,7 +716,7 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
 
         woke = asyncio.Event()
         self.client.set_drop_pose_handler(woke.set)
-        self.host.send_drop_poses((first + b"relayed",), lambda owner: owner == guest)
+        self.host.send_drop_poses(lambda _: (first + b"relayed",), lambda owner: owner == guest)
         await asyncio.wait_for(woke.wait(), 1)
         self.assertEqual([packet for _, packet in self.client.take_drop_poses()], [first + b"relayed"])
 
