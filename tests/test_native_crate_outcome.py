@@ -495,8 +495,10 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         accepted = await transfer.accept(self.host, self.bridge, character, body, operation, resident=True)
         self.assertEqual(await transfer.accept(self.host, self.bridge, character, body, operation, resident=True), accepted)
         self.assertEqual(await transfer.accept(self.host, self.bridge, "friend", body, "c" * 32, resident=True), accepted)
-        target = f"{self.item['guid']}@{self.crate}@-@{self.epoch}"
-        for wrong in (target[:-32] + "f" * 32, target.rsplit("@", 2)[0]):
+        guid = self.item["guid"]
+        identity = native_world_loot.crate_identity(operation, guid)
+        target = f"{guid}@{self.crate}@item:{identity}@{self.epoch}"
+        for wrong in (target[:-32] + "f" * 32, target.rsplit("@", 2)[0], target.replace(identity, "bad")):
             with self.assertRaisesRegex(party.RuleError, "native_loot_claim_visit_unavailable"):
                 await native_loot.perform(self.host, self.bridge, character, "claim", wrong, "d" * 32,
                                           defer_save=True, resident=True)
@@ -1150,10 +1152,48 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         applied = await client.apply_stock_interaction(scope, operation, target)
         self.assertEqual(applied["native_loot_claim"]["guid"], guid)
         self.assertEqual(client.gameplay_action.await_count, 3)
-        self.assertEqual(client.gameplay_action.await_args_list, [client.gameplay_action.await_args] * 3)
+        attempt = call(native_loot.CLAIM, operation, f"{guid}@{self.crate}@item:{identity}@{self.epoch}",
+                       defer_pickup_cue=True)
+        self.assertEqual(client.gameplay_action.await_args_list, [attempt] * 3)
         self.assertIn(identity, projection.retired)
         self.assertNotIn(identity, client.last_game[native_world_loot.KEY])
         self.assertEqual(client.guest_ui.pickup_revisions[guid], 1)
+
+    async def test_projected_pickup_rejects_a_replenished_roll_even_with_the_same_guid(self):
+        client, scope = self.confirmed_pickup_client()
+        client.provisional_crate_rolls = {}
+        client.stock_pickup_slots = asyncio.Semaphore(1)
+        client.suspended = False
+        client._same_stock_input_visit = lambda *_: True
+        owner = client.invite["character_id"]
+        party.add_player(self.host.party, owner)
+        self.host.native_recipients = lambda: {owner: {"connected": True, "pawn": "guest pawn"}}
+        self.host.native_zones = True
+        self.host.fixtures = False
+        self.host.last_seen = time.monotonic()
+        self.host.last_game["native_guest_save_retention"] = True
+
+        old_roll, new_roll = "a" * 32, "b" * 32
+        guid = self.item["guid"]
+        self.host.party[native_loot.STATE_KEY] = {self.crate: {
+            **transfer.observed_roll(self.crate, OBSERVATORY, "friend", new_roll, self.outcome),
+            "escrow": {"map": OBSERVATORY, "pending": True, "slot": "SFCoop_" + "3" * 32},
+        }}
+        self.host.party[native_loot.RETIRED] = {old_roll: self.crate}
+        self.bridge.command = AsyncMock(side_effect=AssertionError("The stale pickup reached the game thread"))
+
+        async def send(action, operation, target, **_):
+            self.assertEqual(action, native_loot.CLAIM)
+            return await native_loot.perform(self.host, self.bridge, owner, "claim", target, operation,
+                                             defer_save=True, resident=True)
+
+        client.gameplay_action = AsyncMock(side_effect=send)
+        pickup = scope[1], native_world_loot.crate_identity(old_roll, guid), 12
+        with self.assertRaisesRegex(party.RuleError, "native_loot_origin_changed"):
+            await client.claim_world_loot(scope, "c" * 32, pickup, native_loot.CLAIM, f"{guid}@{self.crate}")
+        self.bridge.command.assert_not_awaited()
+        self.assertFalse(self.host.party[native_loot.STATE_KEY][self.crate]["items"][0].get("claimed_by"))
+        self.assertFalse(self.host.native_checkpoint_unsafe)
 
     def confirmed_pickup_client(self):
         owner = uuid.UUID(int=1)
@@ -1213,7 +1253,8 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
         client.world_loot.retire_claim.assert_not_awaited()
 
     async def test_resident_pickup_refusals_use_exact_preview_or_retire_consumed_item(self):
-        for reason in ("interaction_refused", "native_loot_already_claimed", service.resident_drops.PENDING,
+        for reason in ("interaction_refused", "native_loot_already_claimed", "native_loot_origin_changed",
+                       service.resident_drops.PENDING,
                        link.LinkError("lost claim reply"), "switched save"):
             with self.subTest(reason=reason):
                 client, scope = self.confirmed_pickup_client()
@@ -1237,7 +1278,7 @@ class CrateOutcomeTests(unittest.IsolatedAsyncioTestCase):
                         timeout=.75, update_status=False)
                 else:
                     client.bridge.command.assert_not_awaited()
-                if reason == "native_loot_already_claimed":
+                if reason in ("native_loot_already_claimed", "native_loot_origin_changed"):
                     client.world_loot.retire_claim.assert_awaited_once_with(
                         client.bridge, previous, (epoch, item, 23), resident=metadata)
                     self.assertIs(client.last_game, projected)

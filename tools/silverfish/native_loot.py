@@ -55,6 +55,7 @@ OPEN_REPLY_BYTES = "native_loot_open_reply_bytes"
 LID_TARGET_REPLY = "native-loot-lid-target"
 CLAIM = "native-loot-claim"
 CLAIM_RECOVER = "native-loot-claim-recover"
+_PROJECTED_ITEM = "item:"
 CLAIM_ORIGIN_PENDING = "native_loot_origin_pending"
 CLAIM_REPLY_HEADER = "native-pickup-claim-reply\t1\n"
 CLAIM_REPLY_BYTES = "native_pickup_claim_reply_bytes"
@@ -1258,6 +1259,10 @@ def verified_stack_merge(proof: dict, source_guid: str, source_count: int | None
     return dict(inventory_guid=inventory_guid, stack_merge=dict(amount=amount, before=before, after=after))
 
 
+def projected_claim_target(claim, identity, visit):
+    return f"{claim}@{_PROJECTED_ITEM}{identity}@{visit}"
+
+
 async def perform(host, bridge, character: str, action: str, target: str, operation_id: str, *,
                   fixture_nonempty: bool = False, pried: bool = False, tool_receipt=None,
                   power_sequence: int | None = None, defer_save: bool = False, resident: bool = False,
@@ -1289,23 +1294,26 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         raise party.RuleError("native_loot_opener_unavailable")
     rolls = rolls_in_area(host.party.get(STATE_KEY, {}), area)
     crate = target
-    origin = None
+    origin = projected_item = None
     if action == "claim":
         guid, separator, crate = target.partition("@")
         if not valid_guid(guid):
             raise party.RuleError("native_loot_requires_exact_crate_and_operation")
-        crate, dependent, origin = crate.partition("@")
+        crate, dependent, reference = crate.partition("@")
         if dependent:
-            origin, visit_separator, visit = origin.partition("@")
-            if (not visit_separator or not (resident and origin == "-" or party.REQUEST_ID.fullmatch(origin))
-                    or visit != epoch or not party.REQUEST_ID.fullmatch(visit)):
+            reference, visit_separator, visit = reference.partition("@")
+            if resident and reference.startswith(_PROJECTED_ITEM):
+                projected_item = reference.removeprefix(_PROJECTED_ITEM)
+                qualified = party.REQUEST_ID.fullmatch(projected_item)
+            elif resident and reference == "-":
+                qualified = True
+            else:
+                origin = reference
+                qualified = party.REQUEST_ID.fullmatch(origin)
+            if not (qualified and visit_separator and visit == epoch and party.REQUEST_ID.fullmatch(visit)):
                 raise party.RuleError("native_loot_claim_visit_unavailable")
-            if origin == "-":
-                origin = None
-        else:
-            if resident:
-                raise party.RuleError("native_loot_claim_visit_unavailable")
-            origin = None
+        elif resident:
+            raise party.RuleError("native_loot_claim_visit_unavailable")
         receipt = next((entry for entry in host.party["receipts"].get(character, []) if entry["id"] == operation_id), None)
         if receipt and not separator:
             request = receipt["request"]
@@ -1323,8 +1331,8 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
         raise party.RuleError("native_loot_requires_exact_crate_and_operation")
     if action == "claim":
         fingerprint = [CLAIM, guid, crate]
-        if origin is not None:
-            fingerprint.extend((origin, visit))
+        if origin is not None or projected_item is not None:
+            fingerprint.extend((reference, visit))
         if resident:
             replay_key = epoch, character, operation_id
             replays = getattr(host, "resident_loot_claim_replays", None)
@@ -1398,15 +1406,18 @@ async def perform(host, bridge, character: str, action: str, target: str, operat
                 raise party.RuleError("native_loot_origin_changed")
             if not saved:
                 raise party.RuleError(CLAIM_ORIGIN_PENDING)
+        from .native_world_loot import crate_identity, item_is_moving
+
+        identity = crate_identity(saved["id"], guid) if saved else None
+        if projected_item is not None and projected_item != identity:
+            raise party.RuleError("native_loot_origin_changed")
         item = next((row for row in saved.get("items", ()) if row.get("guid") == guid), None) if saved else None
         if (not item or not saved.get("escrow") or crate in _replenished(host.last_game, rolls)
                 or runtime_ended(host, crate, saved)):
             raise party.RuleError("native_loot_item_unavailable")
         if item.get("claimed_by"):
             raise party.RuleError("native_loot_already_claimed")
-        from .native_world_loot import crate_identity, item_is_moving
-
-        if item_is_moving(host, crate_identity(saved["id"], guid)):
+        if item_is_moving(host, identity):
             raise party.RuleError("native_world_loot_item_in_motion")
         escrow = saved["escrow"]
         if escrow.get("map") != area:

@@ -5958,13 +5958,10 @@ class Host:
                     await self.resident_drops.perform(self, bridge, "host", resident_drops.CLAIM,
                                                       f"{epoch}@{claim}", operation)
                 elif action == native_world_loot.CRATE_CLAIM:
-                    guid, _, crate = claim.partition("@")
-                    origin = self.party.get(native_loot.STATE_KEY, {}).get(crate, {}).get("id")
-                    if not origin or native_world_loot.crate_identity(origin, guid) != target[1]:
-                        raise party.RuleError("native_loot_origin_changed")
                     operation = uuid.uuid5(bridge.input_namespace, f"{epoch}:stock-crate-claim:{target}").hex
-                    result = await native_loot.perform(self, bridge, "host", "claim", f"{claim}@-@{epoch}",
-                                                       operation, defer_save=True, resident=True)
+                    result = await native_loot.perform(
+                        self, bridge, "host", "claim", native_loot.projected_claim_target(claim, target[1], epoch),
+                        operation, defer_save=True, resident=True)
                     self.control.event("local_interaction", operation_id=operation, **result)
                     # The authoritative stock save was already updated by the claim.
                     # Retiring this visual actor never reapplies the item to any inventory.
@@ -10487,7 +10484,8 @@ class Client:
         if reason in (native_loot.CLAIM_ORIGIN_PENDING, resident_drops.PENDING, native_resident_placed_pickup.PENDING):
             return
         try:
-            if reason in ("native_loot_already_claimed", "native_drop_already_claimed", "native_placed_pickup_already_claimed"):
+            if reason in ("native_loot_already_claimed", "native_loot_origin_changed",
+                          "native_drop_already_claimed", "native_placed_pickup_already_claimed"):
                 game = self.last_game
                 projected = await self.world_loot.retire_claim(self.bridge, game, loot, resident=metadata)
                 if self.last_game is game and self.stock_interaction_scope() == scope:
@@ -10510,7 +10508,7 @@ class Client:
         if action == native_loot.CLAIM:
             guid, _, crate = claim.partition("@")
             if resident:
-                target = f"{claim}@-@{scope[1]}"
+                target = native_loot.projected_claim_target(claim, loot[1], scope[1])
             pending = self.provisional_crate_rolls.get(crate)
             if pending and pending[0] == scope:
                 _, local_roll, acknowledgement = pending
