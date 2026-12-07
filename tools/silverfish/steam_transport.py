@@ -25,6 +25,7 @@ _LOOPBACK = "127.0.0.1"
 _METADATA_KEY = "silverfishcoop"
 _METADATA_VERSION = "1"
 _PUBLIC_KEY = "silverfishcoop-public"
+_PUBLIC_WITHDRAWN = "0"
 _HOST_NAME = "silverfishcoop-host"
 _BUILD_KEY = "silverfishcoop-build"
 _FINGERPRINT = re.compile(r"[0-9a-f]{64}")
@@ -469,9 +470,12 @@ class SteamTransport:
                 version, compatible = self._lobby_build(build)
                 if not compatible:
                     raise SteamBuildMismatch(version)
-            if owner and advertised is not None and build:
-                if public_listing is not None and self.api.lobby_data(lobby, _PUBLIC_KEY) != _METADATA_VERSION:
-                    raise SteamLobbyChanged("This Steam lobby changed while you were browsing.")
+            public = self.api.lobby_data(lobby, _PUBLIC_KEY)
+            if public == _PUBLIC_WITHDRAWN or public_listing is not None and public and public != _METADATA_VERSION:
+                raise SteamLobbyChanged("This Steam lobby is no longer available.")
+            # A previously listed lobby can still be loading this field after entry.
+            public_ready = public_listing is None or public == _METADATA_VERSION
+            if owner and advertised is not None and build and public_ready:
                 members = set(self.api.lobby_members(lobby))
                 if (len(members) <= _MAX_MEMBERS and all(map(_steam_id, members))
                         and {owner, self.api.local_id} <= members and self.api.lobby_owner(lobby) == owner):
@@ -628,7 +632,7 @@ class SteamTransport:
                 # Other Steam members can keep this lobby alive after the host leaves.
                 with suppress(OSError, RuntimeError, ValueError):
                     if self.api.lobby_owner(lobby) == self.api.local_id:
-                        self.api.set_lobby_data(lobby, _PUBLIC_KEY, "0")
+                        self.api.set_lobby_data(lobby, _PUBLIC_KEY, _PUBLIC_WITHDRAWN)
             self.api.leave_lobby(lobby)
 
     def close(self) -> None:

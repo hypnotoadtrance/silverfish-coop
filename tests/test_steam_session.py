@@ -904,9 +904,22 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 # The same listing can refresh and open without requiring another click.
                 forms._lobbies_expires = guest.title_join._public_expires = 0
 
-                catalogue = await forms.handle(lobby_key, {})
+                read_metadata = guest_api.lobby_data
+                public_reads_after_entry = 0
+
+                def delayed_public_flag(lobby, field):
+                    nonlocal public_reads_after_entry
+                    if field == _PUBLIC_KEY and GUEST in self.platform.members:
+                        public_reads_after_entry += 1
+                        if public_reads_after_entry == 1:
+                            return ""
+                    return read_metadata(lobby, field)
+
+                with patch.object(guest_api, "lobby_data", side_effect=delayed_public_flag):
+                    catalogue = await forms.handle(lobby_key, {})
                 self.assertEqual((catalogue.name, catalogue.fields, catalogue.note),
                                  ("join-catalogue", (), "Created by Fixture Guest"))
+                self.assertGreaterEqual(public_reads_after_entry, 2)
                 self.assertEqual([item.key for item in catalogue.choices], ["new-character", "back"])
                 guest_id, = CampaignStore.read_existing(campaign)["guests"]
                 self.assertTrue(enrollment.authorized(guest_id))
@@ -1326,11 +1339,16 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(guest.transport.lobby)
                 self.assertIsNone(guest._route)
 
-        del self.platform.metadata[_PUBLIC_KEY]
+        self.platform.metadata[_PUBLIC_KEY] = "0"
         unavailable = await forms.handle(key, {})
         self.assertEqual((unavailable.name, unavailable.focus), ("join-steam-public", "refresh"))
         settings.connect_native.assert_not_awaited()
         self.assertIsNone(guest.transport.lobby)
+        with self.assertRaises(SteamLobbyChanged):
+            await guest.transport.join(LOBBY)
+        settings.connect_native.assert_not_awaited()
+        self.assertIsNone(guest.transport.lobby)
+        self.assertNotIn(GUEST, self.platform.members)
 
         self.platform.metadata.update(saved)
         await forms.handle("refresh", {})
