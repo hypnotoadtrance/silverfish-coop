@@ -9,11 +9,11 @@ import base64
 import json
 import math
 import re
-import struct
 import time
 
 from . import native_guest_drop_record as record, native_inventory_grant, native_loot, native_pickup_audio, native_world_loot, party
 from .authored_loot import valid_item_transform
+from .link import DROP_POSE_FIELDS, DROP_POSE_SIZE, DROP_POSE_TAG
 from .local_bridge import LocalCommandNotSubmitted
 
 
@@ -36,8 +36,6 @@ HOST_INPUTS = tuple(_HOST_ACTIONS)
 _STOCK_BIRTHS = frozenset((ENEMY_REPORT, BURIED_REPORT))
 MOTION_INPUT = b"native-resident-drop-motion-guest\t"
 HOST_MOTION_INPUT = b"native-resident-drop-motion-host\t"
-POSE_TAG = b"SFD1"
-_POSE = struct.Struct("!16s16sQB9f")
 _POSE_MAX_AGE = .5
 HOLD_TIMEOUT = 2.0
 BODY_SETTLE_DELAY = .45
@@ -227,14 +225,14 @@ def decode_retirement(body):
 
 def pack_pose(epoch, identity, sequence, motion, transform):
     fields = ("position", "rotation", "scale")
-    return POSE_TAG + _POSE.pack(bytes.fromhex(epoch), bytes.fromhex(identity), sequence, motion,
-                                 *(axis for group in fields for axis in transform[group]))
+    return DROP_POSE_TAG + DROP_POSE_FIELDS.pack(bytes.fromhex(epoch), bytes.fromhex(identity), sequence, motion,
+                                                 *(axis for group in fields for axis in transform[group]))
 
 
 def unpack_pose(data):
-    if len(data) != len(POSE_TAG) + _POSE.size or not data.startswith(POSE_TAG):
+    if len(data) != DROP_POSE_SIZE or not data.startswith(DROP_POSE_TAG):
         raise ValueError("Invalid stock drop motion")
-    epoch, identity, sequence, motion, *axes = _POSE.unpack(data[len(POSE_TAG):])
+    epoch, identity, sequence, motion, *axes = DROP_POSE_FIELDS.unpack_from(data, len(DROP_POSE_TAG))
     transform = _transform(axes)
     if not sequence or motion > Motion.HELD or not valid_item_transform(transform):
         raise ValueError("Invalid stock drop motion")

@@ -696,29 +696,53 @@ class LinkTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.connect_guest())["accepted"])
         protocol = self.client._protocol
         now = protocol._loop.time()
-        first = b"SFD1" + b"a" * 32
-        second = b"SFD1" + b"b" * 32
+        pack = native_resident_inventory_drop.pack_pose
+        epoch, first, second = "a" * 32, "b" * 32, "c" * 32
+        transform = {"position": [14, 165, -321], "rotation": [15, 25, 35], "scale": [1, 1, 1]}
+        old = pack(epoch, first, 1, True, transform)
+        other = pack(epoch, second, 2, True, transform)
+        new = pack(epoch, first, 3, False, transform)
         with patch.object(protocol, "transmit"), patch.object(protocol._loop, "time", return_value=now):
             self.assertTrue(self.client.send_prop_pose(b"held prop"))
-            self.assertTrue(self.client.send_drop_pose(first + b"old"))
-            self.assertTrue(self.client.send_drop_pose(second + b"other drop"))
-            self.assertTrue(self.client.send_drop_pose(first + b"new"))
+            self.assertTrue(self.client.send_drop_pose(old))
+            self.assertTrue(self.client.send_drop_pose(other))
+            self.assertTrue(self.client.send_drop_pose(new))
             self.assertEqual(list(protocol._quic._datagrams_pending), [
                 link._PROP_POSE_HEADER + b"held prop",
-                link._DROP_POSE_HEADER + first + b"new",
-                link._DROP_POSE_HEADER + second + b"other drop",
+                link._DROP_POSE_HEADER + new,
+                link._DROP_POSE_HEADER + other,
             ])
         received = asyncio.Queue()
         self.host.set_drop_pose_handler(lambda owner, payload: received.put_nowait((owner, payload)))
         protocol.transmit()
-        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, first + b"new"))
-        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, second + b"other drop"))
+        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, new))
+        self.assertEqual(await asyncio.wait_for(received.get(), 1), (guest, other))
 
         woke = asyncio.Event()
         self.client.set_drop_pose_handler(woke.set)
-        self.host.send_drop_poses(lambda _: (first + b"relayed",), lambda owner: owner == guest)
+        self.host.send_drop_poses(lambda _: (new,), lambda owner: owner == guest)
         await asyncio.wait_for(woke.wait(), 1)
-        self.assertEqual([packet for _, packet in self.client.take_drop_poses()], [first + b"relayed"])
+        self.assertEqual([packet for _, packet in self.client.take_drop_poses()], [new])
+
+    async def test_guest_retains_distinct_drop_poses_and_discards_older_samples(self):
+        self.assertTrue((await self.connect_guest())["accepted"])
+        protocol = self.client._protocol
+        epoch = "a" * 32
+        pack = native_resident_inventory_drop.pack_pose
+        transform = {"position": [14, 165, -321], "rotation": [15, 25, 35], "scale": [1, 1, 1]}
+        poses = [pack(epoch, f"{index:032x}", 2, True, transform) for index in range(48)]
+        old = pack(epoch, f"{0:032x}", 1, False, transform)
+        refreshed = pack(epoch, f"{1:032x}", 3, False, transform)
+        other_visit = pack("b" * 32, f"{1:032x}", 1, False, transform)
+        invalid = pack(epoch, f"{2:032x}", 3, 4, transform)
+        # Drive the receive callback in wire arrival order while world projection is busy.
+        for payload in (*poses, old, refreshed, other_visit, invalid, poses[2][:-1]):
+            protocol.quic_event_received(DatagramFrameReceived(link._DROP_POSE_HEADER + payload))
+        expected = {poses[0], *poses[2:], refreshed, other_visit}
+        batch = self.client.take_drop_poses()
+        self.assertEqual(len(batch), len(expected))
+        self.assertEqual({packet for _, packet in batch}, expected)
+        self.assertEqual(self.client.take_drop_poses(), [])
 
     async def test_guest_drop_pose_batch_flushes_once_and_delivers_each_stock_pose(self):
         guest = self.request["guest_id"]

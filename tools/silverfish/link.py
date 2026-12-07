@@ -13,7 +13,7 @@ import ssl
 import struct
 import zlib
 from bisect import bisect_left
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
@@ -40,6 +40,7 @@ except ModuleNotFoundError:
 
 from . import interaction_timing
 from .native_guest_consumable import RESULT as GUEST_CONSUMABLE_ACTIONS
+from .native_guest_drop_record import MAX_DROPS as MAX_STOCK_DROPS
 from .gameplay_snapshot import BASE as GAMEPLAY_BASE
 from .gameplay_snapshot import DELTA as GAMEPLAY_DELTA
 from .udp_socket import ignore_peer_resets
@@ -195,7 +196,11 @@ _DATAGRAM_FRAME_KINDS = {
     _HEARTBEAT_HEADER: "heartbeat",
 }
 # The stock drop record begins with its version tag, visit and item identity.
-_DROP_POSE_KEY_SIZE = 36
+DROP_POSE_TAG = b"SFD1"
+DROP_POSE_FIELDS = struct.Struct("!16s16sQB9f")
+DROP_POSE_SIZE = len(DROP_POSE_TAG) + DROP_POSE_FIELDS.size
+_DROP_POSE_KEY_SIZE = len(DROP_POSE_TAG) + 32
+_DROP_POSE_SEQUENCE = struct.Struct("!Q")
 _GAMEPLAY_CHANGE_MAX_AGE = .25
 _GAMEPLAY_NOTICE_REPLY_MAX_AGE = 1.
 _FOOTSTEP_MAX_AGE = .20
@@ -2413,12 +2418,9 @@ class _ClientProtocol(_LinkProtocol):
                     self.client._footsteps.append((self._loop.time(), payload))
                 return
             if header == _DROP_POSE_HEADER:
-                payload = event.data[_FRAGMENT_HEADER.size:]
                 if (self.client._protocol is self and self.authorized and self.game_access and not self.terminated
-                        and self.session_end is None and _DROP_POSE_KEY_SIZE < len(payload) <= _FRAGMENT_SIZE):
-                    self.client._drop_poses.append((self._loop.time(), payload))
-                    if handler := self.client._drop_pose_handler:
-                        handler()
+                        and self.session_end is None):
+                    self.client._receive_drop_pose(event.data[_FRAGMENT_HEADER.size:], self._loop.time())
                 return
             if header == _GAMEPLAY_CHANGE_HEADER:
                 payload = event.data[_FRAGMENT_HEADER.size:]
@@ -2676,7 +2678,7 @@ class ClientLink:
         self._weapon_shots_received = asyncio.Event()
         self._footsteps: deque[tuple[float, bytes]] = deque(maxlen=16)
         self._loot_motion: deque[tuple[float, bytes]] = deque(maxlen=32)
-        self._drop_poses: deque[tuple[float, bytes]] = deque(maxlen=16)
+        self._drop_poses: OrderedDict[bytes, tuple[float, int, bytes]] = OrderedDict()
         self._drop_pose_handler: Callable[[], None] | None = None
         self._gameplay_change_handler: Callable[[], None] | None = None
         self._snapshot_notice_receipt: tuple[_ClientProtocol, Action] | None = None
@@ -2959,8 +2961,27 @@ class ClientLink:
     def set_drop_pose_handler(self, handler: Callable[[], None] | None) -> None:
         self._drop_pose_handler = handler
 
+    def _receive_drop_pose(self, data: bytes, now: float) -> None:
+        if len(data) != DROP_POSE_SIZE or not data.startswith(DROP_POSE_TAG):
+            return
+        key = data[:_DROP_POSE_KEY_SIZE]
+        sequence, = _DROP_POSE_SEQUENCE.unpack_from(data, _DROP_POSE_KEY_SIZE)
+        if not sequence or data[_DROP_POSE_KEY_SIZE + _DROP_POSE_SEQUENCE.size] > 2:
+            return
+        pending = self._drop_poses
+        previous = pending.get(key)
+        if previous is not None and sequence <= previous[1]:
+            return
+        pending[key] = now, sequence, data
+        pending.move_to_end(key)
+        # Keep one pose per possible ledger item, including the reserved package slot.
+        if len(pending) > MAX_STOCK_DROPS + 1:
+            pending.popitem(last=False)
+        if handler := self._drop_pose_handler:
+            handler()
+
     def take_drop_poses(self) -> list[tuple[float, bytes]]:
-        frames = list(self._drop_poses)
+        frames = [(received, frame) for received, _, frame in self._drop_poses.values()]
         self._drop_poses.clear()
         return frames
 
