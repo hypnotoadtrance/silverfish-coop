@@ -1050,7 +1050,13 @@ bool equipment::play_cycle(U::UWorld* world, U::AActor* listener, std::string_vi
         !current_weapon_body(world, player, view) ||
         !reflect::live_actor(pawn, world) || reflect::flag(pawn, STR("Dead")) != false ||
         !weapon_mounted(view, rig, pawn)) return false;
-    return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle);
+    const U::FWeakObjectPtr original_pawn{pawn}, original_body{view.body.Get()};
+    return start_weapon_cycle(listener, rig, resolve_class(view.held, false), animation, view.cycle, [&] {
+        return original_pawn.Get() == pawn && original_body.Get() && view.body.Get() == original_body.Get() &&
+            view.weapon_rig.Get() == rig && current_weapon_body(world, player, view) &&
+            reflect::live_actor(pawn, world) && reflect::flag(pawn, STR("Dead")) == false &&
+            weapon_mounted(view, rig, pawn);
+    });
 }
 
 bool equipment::play_recoil(U::UWorld* world, U::AActor* listener, std::string_view visit, std::int32_t player,

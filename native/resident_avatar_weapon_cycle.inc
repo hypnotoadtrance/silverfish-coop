@@ -12,7 +12,7 @@
 
     struct WeaponCycle
     {
-        U::FWeakObjectPtr listener, asset, attenuation;
+        U::FWeakObjectPtr listener, asset, attenuation, mesh, instance;
         Clock::time_point started{};
         float length{};
         std::vector<CycleSound> sounds;
@@ -44,11 +44,11 @@
         return true;
     }
 
-    U::UObject* cycle_current(U::UObject* rig)
+    U::UObject* cycle_instance(U::UObject* rig)
     {
         auto* node = object(rig, STR("AnimScriptInstance"));
         return reflect::exact(node, STR("/Script/Engine.AnimSingleNodeInstance")) &&
-            node->GetOuterPrivate() == rig ? object(node, STR("CurrentAsset")) : nullptr;
+            node->GetOuterPrivate() == rig ? node : nullptr;
     }
 
     void stop_weapon_cycle(U::UObject* rig, WeaponCycle& cycle)
@@ -137,9 +137,13 @@
         if (!cycle.length) return;
         auto* clip = cycle.asset.Get();
         auto* listener = cycle.listener.Get();
+        auto* mesh = cycle.mesh.Get();
+        auto* instance = cycle.instance.Get();
         const auto elapsed = std::clamp(std::chrono::duration<float>(now - cycle.started).count(), 0.f, cycle.length);
         if (!clip || !reflect::live_actor(listener, world) || reflect::flag(pawn, STR("Dead")) != false ||
-            reflect::owner(rig) != pawn || cycle_current(rig) != clip || !cycle_seek(rig, elapsed))
+            reflect::owner(rig) != pawn || !mesh || object(rig, STR("SkinnedAsset")) != mesh ||
+            !instance || cycle_instance(rig) != instance || object(instance, STR("CurrentAsset")) != clip ||
+            !cycle_seek(rig, elapsed))
         {
             stop_weapon_cycle(rig, cycle);
             return;
@@ -154,8 +158,9 @@
         if (now - cycle.started > std::chrono::duration<float>{cycle.length + .04f}) stop_weapon_cycle(rig, cycle);
     }
 
+    template <typename IsMounted>
     bool start_weapon_cycle(U::AActor* listener, U::UObject* rig, U::UClass* weapon,
-        std::string_view clip_path, WeaponCycle& cycle)
+        std::string_view clip_path, WeaponCycle& cycle, IsMounted&& is_mounted)
     {
         constexpr auto weapon_base = STR("/Game/Classes/Weapons/Weapon_Master_BP.Weapon_Master_BP_C");
         auto* base = reflect::find<U::UClass>(weapon_base);
@@ -177,32 +182,43 @@
         auto* skin = object(rig, STR("SkinnedAsset"));
         if (!skeleton || !is_a(skin, STR("/Script/Engine.SkeletalMesh")) ||
             object(skin, STR("Skeleton")) != skeleton) return false;
+        const U::FWeakObjectPtr live_rig{rig}, live_skin{skin}, live_clip{clip}, live_listener{listener};
+        const auto ready = [&] {
+            return live_rig.Get() == rig && live_skin.Get() == skin && live_clip.Get() == clip &&
+                live_listener.Get() == listener && object(rig, STR("SkinnedAsset")) == skin && is_mounted();
+        };
         reflect::Call length_query{clip, STR("/Script/Engine.AnimationAsset:GetPlayLength"), 1, sizeof(float)};
         auto* length_out = length_query.param<U::FFloatProperty>(STR("ReturnValue"), 0, sizeof(float), true);
-        auto* option = cycle_tick_option(rig);
-        Call mode{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimationMode"), 2};
-        Call set{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"), 1};
-        if (!length_out || !option || !mode.byte(STR("InAnimationMode"), 1) ||
-            !mode.boolean(STR("bForceInitAnimScriptInstance"), false) || !set.reference(STR("NewAnimToPlay"), clip))
-            return false;
+        if (!length_out) return false;
         length_query.invoke(clip);
         const auto length = length_out->GetPropertyValueInContainer(length_query.data.data());
         if (!std::isfinite(length) || length <= 0.f || length > 5.f) return false;
         auto sounds = reload ? reload_sounds(clip, length) : std::vector<CycleSound>{};
         auto* attenuation = sounds.empty() ? nullptr : reflect::find(cycle_attenuation_path);
         if (!sounds.empty() && !attenuation)
-        {
-            const U::FWeakObjectPtr live_rig{rig}, live_clip{clip}, live_listener{listener};
             attenuation = U::FSoftObjectPath{U::FString{cycle_attenuation_path}}.TryLoad();
-            if (live_rig.Get() != rig || live_clip.Get() != clip || live_listener.Get() != listener) return false;
-        }
+        // Asset loading can outlive the attachment while both objects stay live.
+        if (!ready()) return false;
+
+        Call mode{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimationMode"), 2};
+        if (!mode.byte(STR("InAnimationMode"), 1) || !mode.boolean(STR("bForceInitAnimScriptInstance"), false))
+            return false;
         stop_weapon_cycle(rig, cycle);
-        if (!mode.run() ||
+        if (!ready() || !mode.run() || !ready() ||
             !silverfish::resident_avatar_view::keep_animation_updates_on_game_thread(
-                rig, U::Cast<U::AActor>(reflect::owner(rig))) ||
-            !set.run() || !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) ||
-            cycle_current(rig) != clip || !cycle_seek(rig, 0.f)) return false;
-        cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr, Clock::now(),
+                rig, U::Cast<U::AActor>(reflect::owner(rig)))) return false;
+        auto* instance = cycle_instance(rig);
+        const U::FWeakObjectPtr live_instance{instance};
+        Call set{rig, STR("/Script/Engine.SkeletalMeshComponent:SetAnimation"), 1};
+        if (!instance || !set.reference(STR("NewAnimToPlay"), clip) || !set.run() || !ready() ||
+            live_instance.Get() != instance || cycle_instance(rig) != instance ||
+            object(instance, STR("CurrentAsset")) != clip ||
+            !reflect::invoke_empty(rig, STR("/Script/Engine.SkeletalMeshComponent:Stop")) || !ready() ||
+            live_instance.Get() != instance || cycle_instance(rig) != instance || !cycle_seek(rig, 0.f)) return false;
+        auto* option = cycle_tick_option(rig);
+        if (!option) return false;
+        cycle = {listener, clip, is_a(attenuation, cycle_attenuation_type) ? attenuation : nullptr,
+            skin, instance, Clock::now(),
             length, std::move(sounds), 0, *option->ContainerPtrToValuePtr<std::uint8_t>(rig)};
         *option->ContainerPtrToValuePtr<std::uint8_t>(rig) = 0;
         if (cycle_tick(rig, true)) return true;
