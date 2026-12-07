@@ -2539,13 +2539,15 @@ namespace
         std::optional<door::Outcome> pose;
         std::uint64_t version{};
         std::optional<bool> pending;
-        BridgeClock::time_point expires;
+        BridgeClock::time_point expires, stream_retry;
+        bool awaiting_stream{};
     };
 
     struct ResidentDoorScope
     {
         RC::Unreal::FWeakObjectPtr world, driver, pawn, save;
         std::vector<ResidentDoor> doors;
+        std::size_t stream_cursor{};
     };
     thread_local ResidentDoorScope resident_doors;
 
@@ -2657,9 +2659,15 @@ namespace
                 found->pose.reset();
                 found->pending.reset();
             }
+            found->awaiting_stream = false;
             return &*found;
         }
-        if (rows.size() >= door::max_observed_doors) return nullptr;
+        if (rows.size() >= door::max_observed_doors)
+        {
+            const auto absent = std::ranges::find_if(rows, &ResidentDoor::awaiting_stream);
+            if (absent == rows.end()) return nullptr;
+            rows.erase(absent);
+        }
         auto& row = rows.emplace_back(ResidentDoor{std::string{actor}});
         if (streamed) row.streamed_occurrence = occurrence;
         return &row;
@@ -2687,11 +2695,16 @@ namespace
     void append_resident_doors(std::string& frame, const door::Seat& seat, std::string_view area,
                                std::uint64_t sequence, BridgeClock::time_point now)
     {
-        std::erase_if(resident_doors.doors, [](const auto& row) {
-            return row.actor.starts_with("stream:") && !row.streamed_occurrence.Get();
+        auto& rows = resident_doors.doors;
+        const auto retain_pose = [&](const ResidentDoor& row) {
+            return !seat.server && row.pose && !row.pose->locked && !row.pose->broken;
+        };
+        std::erase_if(rows, [&](const auto& row) {
+            return row.actor.starts_with("stream:") && !row.streamed_occurrence.Get() && !retain_pose(row);
         });
         if (!seat.server)
-            door::observe_host(seat, door::max_observed_doors - resident_doors.doors.size(),
+            door::observe_host(seat, door::max_observed_doors - rows.size() +
+                std::ranges::count_if(rows, &ResidentDoor::awaiting_stream),
                 [&](std::string_view actor, RC::Unreal::UObject* occurrence, const door::Outcome& pose) {
                     auto* row = track_resident_door(actor, occurrence);
                     if (!row) return false;
@@ -2699,15 +2712,16 @@ namespace
                     row->version = sequence;
                     return true;
                 });
-        for (auto& row : resident_doors.doors)
+        for (auto& row : rows)
         {
             if (row.actor.starts_with("stream:"))
             {
                 auto* occurrence = row.streamed_occurrence.Get();
                 if (!door::streamed_actor_visible(seat, occurrence))
                 {
-                    row.pose.reset();
                     row.pending.reset();
+                    row.awaiting_stream = retain_pose(row);
+                    if (!row.awaiting_stream) row.pose.reset();
                     continue;
                 }
                 if (!seat.server && !row.pose && !row.pending)
@@ -2730,8 +2744,30 @@ namespace
                     row.pending.reset();
                 }
             }
-            if (row.pose) append_door_outcome(frame, area, row.actor, *row.pose, seat.server ? 0 : row.version);
         }
+        if (!seat.server && !rows.empty())
+        {
+            // Pace exact lookups for unloaded levels. Round-robin selection
+            // leaves later doors a chance to return even when earlier rooms stay unloaded.
+            auto& cursor = resident_doors.stream_cursor;
+            for (std::size_t scanned = 0, attempts = 0; scanned < rows.size() && attempts < 4; ++scanned)
+            {
+                auto& row = rows[cursor++ % rows.size()];
+                if (!row.awaiting_stream || !row.pose || now < row.stream_retry) continue;
+                ++attempts;
+                row.stream_retry = now + std::chrono::milliseconds{500};
+                RC::Unreal::UObject* occurrence{};
+                if (auto actual = door::restore_streamed_hinge(seat, row.actor, *row.pose, occurrence))
+                {
+                    row.streamed_occurrence = occurrence;
+                    row.pose = std::move(actual);
+                    row.awaiting_stream = false;
+                    row.version = sequence;
+                }
+            }
+        }
+        for (const auto& row : rows)
+            if (row.pose) append_door_outcome(frame, area, row.actor, *row.pose, seat.server ? 0 : row.version);
     }
 
     constexpr std::size_t resident_power_limit = 240;

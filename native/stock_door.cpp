@@ -823,6 +823,48 @@ namespace silverfish::native_stock_door
         return actual && pose_matches(*actual, *matching->goal) ? observe(*door) : std::nullopt;
     }
 
+    static std::string_view apply_hinge_pose(const Seat& seat, const Hinge& door,
+        const Outcome& before, const Outcome& expected, bool streamed)
+    {
+        if (pose_matches(before, expected)) return {};
+        const U::FWeakObjectPtr door_actor{door.actor}, arrow{door.arrow};
+        const auto binding_current = [&] {
+            return own_seat(seat) && live(door_actor.Get()) && live(arrow.Get()) &&
+                object(door.actor, STR("Arrow")) == door.arrow &&
+                (!streamed || streamed_actor_visible(seat, door.actor));
+        };
+        if (!binding_current() || !set_relative(door.arrow, expected)) return "stock_door_projection_transform_unavailable";
+        if (!binding_current()) return "stock_door_projection_owner_changed";
+        door.open->SetPropertyValueInContainer(door.actor, expected.open);
+        if (const auto actual = pose(door); actual && pose_matches(*actual, expected)) return {};
+        if (binding_current() && set_relative(door.arrow, before) && binding_current())
+            door.open->SetPropertyValueInContainer(door.actor, before.open);
+        return "stock_door_projection_readback";
+    }
+
+    std::optional<Outcome> restore_streamed_hinge(const Seat& seat, std::string_view actor,
+        const Outcome& expected, U::UObject*& occurrence)
+    {
+        occurrence = nullptr;
+        if (seat.server || !own_seat(seat) || !actor.starts_with(streamed_prefix) || expected.locked || expected.broken)
+            return {};
+        const auto door = locate(seat, actor);
+        const auto before = door ? pose(*door) : std::nullopt;
+        if (!before) return {};
+        const auto now = Clock::now();
+        if (std::ranges::any_of(local_host.motions, [&](const LocalMotion& motion) {
+                return motion.expires > now && motion.actor.Get() == door->actor && motion.hinge.Get() == door->arrow;
+            }) || std::ranges::any_of(motions, [&](const Motion& motion) {
+                return motion.expires > now && motion.belongs(seat, *door);
+            })) return {};
+        // A standalone hinge can restore its last confirmed position. Keep the
+        // stock flags on a newly loaded actor if its lock or geometry changed.
+        if (!before->locked && !before->broken &&
+            position_matches(expected.location, expected.open ? door->opened : door->closed) &&
+            !apply_hinge_pose(seat, *door, *before, expected, true).empty()) return {};
+        return read(seat, actor, nullptr, &occurrence);
+    }
+
     std::string_view apply(const Seat& seat, std::string_view actor, const Outcome& expected, bool animate)
     {
         if (!seat.server || expected.locked || !own_seat(seat) ||
@@ -871,22 +913,7 @@ namespace silverfish::native_stock_door
             move_guest_hinge(door->arrow, *pending->goal, 0.f, true);
             *pending = {};
         }
-        if (pose_matches(*before, expected)) return {};
-
-        const U::FWeakObjectPtr door_actor{door->actor}, arrow{door->arrow};
-        const auto binding_current = [&] {
-            return own_seat(seat) && live(door_actor.Get()) && live(arrow.Get()) &&
-                object(door->actor, STR("Arrow")) == door->arrow &&
-                (!actor.starts_with(streamed_prefix) || streamed_actor_visible(seat, door->actor));
-        };
-        if (!set_relative(door->arrow, expected)) return "stock_door_projection_transform_unavailable";
-        if (!binding_current())
-            return "stock_door_projection_owner_changed";
-        door->open->SetPropertyValueInContainer(door->actor, expected.open);
-        if (const auto actual = pose(*door); actual && pose_matches(*actual, expected)) return {};
-        if (binding_current() && set_relative(door->arrow, *before) && binding_current())
-            door->open->SetPropertyValueInContainer(door->actor, before->open);
-        return "stock_door_projection_readback";
+        return apply_hinge_pose(seat, *door, *before, expected, streamed);
     }
 
     void clear_scope()

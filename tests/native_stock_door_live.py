@@ -795,8 +795,9 @@ async def host_streamed(shared, controller, engine, worker, identity, character,
         await fixture.request_level("unload", b"streamed-door-unload-queued")
         await fixture.wait_level(b"streamed-door-unloaded")
         cleaned = True
-        await wait_for(lambda: actor not in worker.last_game.get(native_stock_door.KEY, {}),
-                       "retirement of the unloaded host hinge")
+        retained = await wait_for(lambda: status_door(worker, True, actor=actor),
+                                  "the confirmed pose retained for the unloaded host hinge")
+        assert retained == opened, (retained, opened)
         runtime.write_json(shared / "b-stock-door-stream-unloaded.json", identity)
         if crate:
             await wait_for(lambda: crate not in worker.last_game.get("native_loot_crates", {}),

@@ -64,6 +64,8 @@ namespace silverfish::native_stock_door
     bool streamed_actor_visible(const Seat& seat, RC::Unreal::UObject* actor);
     std::optional<Outcome> read(const Seat& seat, std::string_view actor, std::string_view* diagnostic = nullptr,
         RC::Unreal::UObject** occurrence = nullptr);
+    std::optional<Outcome> restore_streamed_hinge(const Seat& seat, std::string_view actor,
+        const Outcome& expected, RC::Unreal::UObject*& occurrence);
     Dispatch dispatch(const Seat& seat, RC::Unreal::UObject* guest_pawn,
         RC::Unreal::UObject* exact_detached_save, std::string_view actor, bool open);
     std::optional<Outcome> settled(const Seat& seat, std::string_view actor, bool open);
