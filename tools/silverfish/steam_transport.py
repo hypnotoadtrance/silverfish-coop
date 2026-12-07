@@ -57,6 +57,7 @@ _POLL_INTERVAL = .01
 _ACTIVE_RECEIVE_POLL_INTERVAL = .00125
 _MAX_DRAIN_BATCHES = 4
 _ROSTER_INTERVAL = .25
+_JOIN_PRESENCE_RETRY_INTERVAL = 1.
 _RELAY_ABSENCE_GRACE = .75
 _CALLBACK_INVITE = 333
 _CALLBACK_FRIEND_JOIN = 337
@@ -201,6 +202,9 @@ class SteamTransport:
         self._search: tuple[int, asyncio.Future] | None = None
         self._opening: _LobbyCall | None = None
         self._join_presence = False
+        self._join_presence_target: int | None = None
+        self._join_presence_retry_at: float | None = None
+        self._public_lobby = False
         self._closed = False
         self._running = False
         self._generation = 0
@@ -271,6 +275,17 @@ class SteamTransport:
     @property
     def friends_can_join(self) -> bool:
         return self.lobby is not None and self._join_presence
+
+    def _sync_join_presence(self, now: float) -> None:
+        if self._join_presence_retry_at is None or now < self._join_presence_retry_at:
+            return
+        self._join_presence_retry_at = now + _JOIN_PRESENCE_RETRY_INTERVAL
+        # Presence is optional to the relay. Steamworks clears only a
+        # connect value previously published by this mod.
+        with suppress(OSError, RuntimeError, ValueError):
+            if self.api.set_join_presence(self._join_presence_target):
+                self._join_presence = self._join_presence_target is not None
+                self._join_presence_retry_at = None
 
     async def _lobby_call(self, requested: int | None, *, access: str = "friends") -> int:
         if self._closed or self._opening or self.lobby is not None:
@@ -351,7 +366,11 @@ class SteamTransport:
                 if (not self.api.set_lobby_data(lobby, _HOST_NAME, host_name)
                         or not self.api.set_lobby_data(lobby, _PUBLIC_KEY, _METADATA_VERSION)):
                     raise SteamTransportError("Steam could not list the public co-op lobby.")
-            self._join_presence = access != "invite" and self.api.set_join_presence(lobby)
+                self._public_lobby = True
+            if access != "invite":
+                self._join_presence_target = lobby
+                self._join_presence_retry_at = now = time.monotonic()
+                self._sync_join_presence(now)
             return lobby
         except BaseException:
             if generation == self._generation:
@@ -593,14 +612,23 @@ class SteamTransport:
         self._members.clear()
         self._missing_relay_peers.clear()
         self._owner = None
-        if self._join_presence:
-            self.api.set_join_presence(None)
+        had_presence = self._join_presence_target is not None
         self._join_presence = False
+        self._join_presence_target = None
+        if had_presence:
+            self._join_presence_retry_at = now = time.monotonic()
+            self._sync_join_presence(now)
+        public, self._public_lobby = self._public_lobby, False
         self._host = None
         for peer in self._sessions:
             self.api.close_messages(peer)
         self._sessions.clear()
         if lobby is not None:
+            if public:
+                # Other Steam members can keep this lobby alive after the host leaves.
+                with suppress(OSError, RuntimeError, ValueError):
+                    if self.api.lobby_owner(lobby) == self.api.local_id:
+                        self.api.set_lobby_data(lobby, _PUBLIC_KEY, "0")
             self.api.leave_lobby(lobby)
 
     def close(self) -> None:
@@ -940,6 +968,7 @@ class SteamTransport:
                     self._roster_at = now + _ROSTER_INTERVAL
                     self._refresh_roster()
                     self._expire_flows(now)
+                    self._sync_join_presence(now)
                 if drained_batches or now >= callbacks_at:
                     if now >= callbacks_at:
                         callbacks_at = now + _POLL_INTERVAL

@@ -494,6 +494,8 @@ class SteamSession:
             token = pause_token()
             if self.transport.lobby is None:
                 offer_state = "retry"
+            elif offer_state in ("friends", "overlay"):
+                offer_state = "friends" if self.transport.friends_can_join else "overlay"
             publish_offer(token, offer_state)
             if take_invite(token):
                 try:

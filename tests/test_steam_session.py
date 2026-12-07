@@ -2405,6 +2405,30 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(offer.exists())
         self.assertIsNone(host_api.presence)
 
+    async def test_pause_invite_explains_when_friends_can_join_after_presence_recovers(self):
+        api, host, bridge = await self.start(HOST)
+        identity = link.make_server_identity()
+        token = "b" * 32
+        api.overlay = False
+        active = False
+        original = api.set_join_presence
+
+        def presence(lobby):
+            return original(lobby) if lobby is None or active else False
+
+        with patch.object(api, "set_join_presence", side_effect=presence):
+            async with host.playing(role="host"), host.host_panel(
+                bridge, "127.0.0.1", 9123, identity.certificate_pem, Mock(), access="friends",
+                pause_token=lambda: token,
+            ):
+                offer = bridge / steam_session.HOST_OFFER
+                await self.ready(offer.exists)
+                runtime.write_text(bridge / steam_session.HOST_INVITE, f"1\t{token}\tinvite\n", newline="\n")
+                await self.ready(lambda: offer.read_text().endswith("\toverlay\n"))
+                active = True
+                await self.ready(lambda: offer.read_text().endswith("\tfriends\n"), timeout=3)
+                self.assertEqual(api.presence, LOBBY)
+
     async def test_confirmed_host_lobby_loss_republishes_the_running_campaign(self):
         self.enterContext(patch.object(steam_session, "_HOST_LOBBY_RETRY_DELAY", .1))
         host_api, host, mailbox = await self.start(HOST, native_title=True)

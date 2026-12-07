@@ -759,6 +759,109 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
                 host.leave()
                 self.assertIsNone(api.presence)
 
+    async def test_transient_join_presence_errors_recover_through_an_invite_only_rehost(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        replacement = LOBBY + 1
+        publish_failed = withdraw_failed = False
+        attempts = []
+        record = api.set_join_presence
+
+        def presence(lobby):
+            nonlocal publish_failed, withdraw_failed
+            attempts.append(lobby)
+            if lobby == LOBBY and not publish_failed:
+                publish_failed = True
+                raise OSError("Steam temporarily unavailable")
+            if lobby is None and not withdraw_failed:
+                withdraw_failed = True
+                return False
+            return record(lobby)
+
+        def rehost(*, access):
+            self.assertEqual(access, "invite")
+            platform.members.add(HOST)
+            api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, replacement), 25))
+            return 25
+
+        with (patch.object(api, "set_join_presence", side_effect=presence),
+              patch.object(relay, "_JOIN_PRESENCE_RETRY_INTERVAL", .05),
+              patch.object(relay, "_ROSTER_INTERVAL", .01)):
+            self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="friends"), LOBBY)
+            self.assertFalse(host.friends_can_join)
+            self.assertTrue(host.show_invites())
+            async with asyncio.timeout(1):
+                while not host.friends_can_join:
+                    await asyncio.sleep(.01)
+            self.assertEqual(api.presence, LOBBY)
+
+            host.leave()
+            self.assertEqual(api.left, [LOBBY])
+            self.assertEqual(api.presence, LOBBY)
+            with patch.object(api, "create_lobby", side_effect=rehost):
+                self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="invite"), replacement)
+            async with asyncio.timeout(1):
+                while api.presence is not None:
+                    await asyncio.sleep(.01)
+            self.assertEqual(attempts, [LOBBY, LOBBY, None, None])
+            self.assertFalse(host.friends_can_join)
+            self.assertTrue(host.show_invites())
+            self.assertEqual(api.invited, replacement)
+
+    async def test_rehosting_replaces_a_pending_presence_withdrawal(self):
+        platform = Platform()
+        api = platform.client(HOST)
+        host = await self.start(api)
+        new_lobby = LOBBY + 1
+        original = api.set_join_presence
+
+        def create(*, access):
+            self.assertEqual(access, "public")
+            platform.members.add(HOST)
+            api.callbacks.append((_CALLBACK_CREATED, struct.pack("<i4xQ", 1, new_lobby), 25))
+            return 25
+
+        def presence(lobby):
+            return False if lobby is None else original(lobby)
+
+        with (patch.object(api, "set_join_presence", side_effect=presence) as changes,
+              patch.object(relay, "_JOIN_PRESENCE_RETRY_INTERVAL", .1),
+              patch.object(relay, "_ROSTER_INTERVAL", .01)):
+            await host.host(9123, fingerprint=FINGERPRINT, access="friends")
+            host.leave()
+            with patch.object(api, "create_lobby", side_effect=create):
+                self.assertEqual(await host.host(9123, fingerprint=FINGERPRINT, access="public"), new_lobby)
+            await asyncio.sleep(.15)
+
+            self.assertEqual(api.presence, new_lobby)
+            self.assertTrue(host.friends_can_join)
+            self.assertEqual([call.args for call in changes.call_args_list], [(LOBBY,), (None,), (new_lobby,)])
+
+    async def test_public_host_withdraws_discovery_before_leaving_a_lobby_with_guests(self):
+        platform = Platform()
+        host_api = platform.client(HOST)
+        host = await self.start(host_api)
+        guest = await self.start(platform.client(GUEST))
+        browser = await self.start(platform.client(OUTSIDER))
+        await host.host(9123, fingerprint=FINGERPRINT, access="public")
+        listing, = await browser.public_lobbies()
+        await guest.join(LOBBY, public_listing=listing)
+
+        leave = host_api.leave_lobby
+
+        def transfer_on_exit(lobby):
+            self.assertIn(GUEST, platform.members)
+            leave(lobby)
+            platform.owner = GUEST
+
+        with patch.object(host_api, "leave_lobby", side_effect=transfer_on_exit):
+            host.leave()
+        self.assertEqual(host_api.left, [LOBBY])
+        self.assertIsNone(host_api.presence)
+        self.assertEqual(await browser.public_lobbies(), ())
+        self.assertNotEqual(platform.metadata.get(relay._PUBLIC_KEY), relay._METADATA_VERSION)
+
     async def start(self, api):
         transport = SteamTransport(api, build=BUILD, version=VERSION)
         task = asyncio.create_task(transport.run())
