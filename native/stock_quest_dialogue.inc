@@ -296,7 +296,15 @@ std::string_view journal::settle_dialogue(const census::Snapshot& host, std::uin
     if (!quests.bind(save)) return "stock_dialogue_journal_unavailable";
     const auto key = known_name(id);
     const auto* source = loaded_template(quests.type, id, path);
-    if (!key || !source || *step > quests.final->GetPropertyValueInContainer(source))
+    if (!source)
+    {
+        // The card's exact table may be in a room only the guest has loaded.
+        // Leave the receipt uncommitted so a later report can resolve that table.
+        const auto object_path = RC::to_wstring(path);
+        return find<U::UObject>(object_path.c_str()) ? "stock_dialogue_template_unavailable" :
+            "stock_dialogue_template_pending";
+    }
+    if (!key || *step > quests.final->GetPropertyValueInContainer(source))
         return "stock_dialogue_template_unavailable";
     auto* active = quests.entries.data(save);
     std::string_view result = "already-applied";

@@ -32,6 +32,7 @@ _STASH_TEXT = re.compile(r"(?:[0-9A-F]{2}){1,7000}")
 _WORKBENCH_SCRAP = "/Game/Classes/Items/Item_ElectronicScrap.Item_ElectronicScrap_C"
 _RESIDENT_GUEST = "native_resident_guest_status"
 _PERSONAL_BACKLOG_LIMIT = 4 * INPUT_CAPACITY
+_DIALOGUE_TEMPLATE_ATTEMPTS = 3
 _SEQUENCE = re.compile(r"[1-9][0-9]{0,15}")
 _GUID = re.compile(r"(?:-|[0-9A-F]{32})")
 _REFUSAL = re.compile(r"(?:native_inventory_layout_|mutation_unverified_)[a-z0-9_]{1,72}")
@@ -337,6 +338,7 @@ class GuestPersonalActions:
         self.pending_projection = None
         self.last_sequences = {}
         self.next_retry = 0.0
+        self.dialogue_template_attempts = 0
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -359,6 +361,7 @@ class GuestPersonalActions:
         self.scope = None
         self.last_sequences.clear()
         self.next_retry = 0.0
+        self.dialogue_template_attempts = 0
         self.health_after = 0
         self.last_vitals_use = 0
 
@@ -377,6 +380,7 @@ class GuestPersonalActions:
             else:
                 self.pending.popleft()
                 self.next_retry = 0.0
+                self.dialogue_template_attempts = 0
         room = _PERSONAL_BACKLOG_LIMIT - len(self.pending)
         if room:
             # A delayed receipt must not leave personal inputs clogging the shared native queue.
@@ -426,14 +430,19 @@ class GuestPersonalActions:
         except OSError:
             return True
         except (RuntimeError, ValueError) as error:
-            if str(error) in _RETRYABLE:
+            reason = str(error)
+            if reason in _RETRYABLE:
                 return True
+            if record.quest_activation and reason == "stock_dialogue_template_pending":
+                self.dialogue_template_attempts += 1
+                if self.dialogue_template_attempts < _DIALOGUE_TEMPLATE_ATTEMPTS:
+                    return True
             if record.affects_quest_journal:
                 client.stock_quest_journal.applied = None
             if record.quest_activation and self.current_scope(client) == record.scope:
                 client.stock_quest_journal.settle_activation(client, record.sequence, 0)
             client.control.event(f"{record.event}_rejected", sequence=record.sequence,
-                                 operation_id=operation, reason=str(error)[:160])
+                                 operation_id=operation, reason=reason[:160])
             return False
         if self.current_scope(client) != record.scope:
             return True

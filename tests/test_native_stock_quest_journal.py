@@ -836,6 +836,56 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(host_bridge.command.await_args_list, [host_bridge.command.await_args] * 2)
                 self.assertTrue(client.stock_quest_journal.applied)
 
+    async def test_missing_mounted_dialogue_table_retries_the_same_activation_then_settles(self):
+        pending = "stock_dialogue_template_pending"
+        record = journal.DialogueInput(PHOTO_SCOPE, 7, "CustomContact|/CustomCampaign/Quests/Shared.Shared|1")
+        for outcomes, revision in (((pending, pending, "applied"), 1), ((pending, pending, pending), 0),
+                                   (("stock_dialogue_template_unavailable",), 0)):
+            with self.subTest(outcomes=outcomes):
+                relay = layout.GuestPersonalActions()
+                self.addAsyncCleanup(relay.close)
+                host = self.photo_host()
+                host.last_seen = journal.time.monotonic()
+                view = journal.HostView()
+                host_bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(
+                    side_effect=[{record.result_key: outcome} for outcome in outcomes]))
+
+                async def deliver(action, operation, target):
+                    self.assertEqual(action, record.action)
+                    return await view.record_dialogue(host, host_bridge, "photographer", CHARACTER, operation, target)
+
+                inputs = iter([[record]])
+                client = SimpleNamespace(
+                    last_game={"native_resident_guest_status": True, "save_scope": PHOTO_SCOPE[2]},
+                    stock_interaction_scope=lambda: (SESSION, VISIT, PHOTO_MAP, PHOTO_PAWN),
+                    invite={"character_id": CHARACTER}, control=Mock(),
+                    stock_quest_journal=SimpleNamespace(applied=True, settle_activation=Mock()),
+                    bridge=SimpleNamespace(local_bridge=object(), input_namespace=UUID(CHARACTER),
+                                           resident_personal_inputs=lambda **_: next(inputs, []),
+                                           wake_guest_update=Mock()),
+                    gameplay_action=AsyncMock(side_effect=deliver),
+                )
+                for index, outcome in enumerate(outcomes, start=1):
+                    relay.next_retry = 0.
+                    self.assertTrue(await relay.poll(client, True))
+                    retry = index < len(outcomes)
+                    self.assertIs(await relay.task, retry)
+                    if retry:
+                        self.assertTrue(client.stock_quest_journal.applied)
+                        client.stock_quest_journal.settle_activation.assert_not_called()
+                        self.assertEqual(view.activation_revision, 0)
+                        self.assertTrue(await relay.poll(client, True))
+
+                self.assertFalse(await relay.poll(client, True))
+                self.assertEqual(relay.dialogue_template_attempts, 0)
+                operation = record.operation(UUID(CHARACTER))
+                expected = call(journal.DIALOGUE, PHOTO_MAP, operation, record.body, *PHOTO_BINDING,
+                                timeout=2, update_status=False)
+                self.assertEqual(host_bridge.command.await_args_list, [expected] * len(outcomes))
+                self.assertEqual(view.activation_revision, revision)
+                client.stock_quest_journal.settle_activation.assert_called_once_with(
+                    client, record.sequence, revision)
+
     async def test_dialogue_turnin_keeps_the_selection_and_visit_through_stock_settlement(self):
         speaker = f"NPC_Guide_C {PHOTO_LEVEL}.NPC_Guide_C_1"
         selection = f"{speaker}|ModQuest"
