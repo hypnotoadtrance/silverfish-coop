@@ -794,6 +794,46 @@ class GuestViewTests(unittest.IsolatedAsyncioTestCase):
                           (STREAM_SOURCE, "apply-inventory")])
         self.assertEqual(view.hidden, {SOURCE: CLASS})
 
+    async def test_omitted_replenishment_does_not_turn_a_restore_retry_into_retirement(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS}}
+        available = {**frame, "items": {}, "replenished": {STREAM_SOURCE: CLASS}}
+        omitted = {**frame, "items": {}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            {"status": "retired"}, LocalCommandNotSubmitted("busy"),
+            {"status": "replenished"}, {"status": "retired"},
+        ]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        view = pickup.GuestView()
+        with patch.object(pickup, "time", SimpleNamespace(monotonic=lambda: now)):
+            now = 100.
+            await view.project(client, frame)
+            await view.project(client, available)
+            now += pickup._VIEW_RETRY_SECONDS + .1
+            await view.project(client, omitted)
+            self.assertFalse(await view.retire(client, scope, STREAM_SOURCE, CLASS))
+            self.assertNotIn(STREAM_SOURCE, view.hidden)
+            await view.project(client, dict(frame))
+        self.assertEqual(view.hidden, {STREAM_SOURCE: CLASS})
+        self.assertEqual([call.args[8] for call in bridge.command.await_args_list],
+                         ["retire", "replenish", "replenish", "retire"])
+
+    async def test_new_retirement_rechecks_visibility_when_restore_reply_was_lost(self):
+        scope = SESSION, EPOCH, OBSERVATORY, pawn(1)
+        frame = {"session": SESSION, "epoch": EPOCH, "map": OBSERVATORY, "items": {STREAM_SOURCE: CLASS}}
+        bridge = SimpleNamespace(command=AsyncMock(side_effect=[
+            {"status": "retired"}, LocalCommandReplyUnavailable(), {"status": "retired"},
+        ]))
+        client = SimpleNamespace(bridge=bridge, stock_interaction_scope=lambda: scope, last_game={"save_scope": SAVE})
+        view = pickup.GuestView()
+
+        await view.project(client, frame)
+        await view.project(client, {**frame, "items": {}, "replenished": {STREAM_SOURCE: CLASS}})
+        await view.project(client, dict(frame))
+
+        self.assertEqual(view.hidden, {STREAM_SOURCE: CLASS})
+        self.assertEqual([call.args[8] for call in bridge.command.await_args_list], ["retire", "replenish", "retire"])
+
     async def test_late_join_retires_streamed_cash_without_hiding_the_persistent_twin(self):
         scope = SESSION, NEXT_EPOCH, OBSERVATORY, pawn(1)
         bridge = SimpleNamespace(command=AsyncMock(return_value={"status": "retired"}))

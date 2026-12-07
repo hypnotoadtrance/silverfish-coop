@@ -715,15 +715,19 @@ class GuestView:
             self._frame = frame
             retired = {source: item for source, item in self._published_rows(scope, frame).items()
                        if source_map(source, item) == scope[2]}
-            previous = self._replenished
-            self._replenished = {
-                source: item for source, item in self._published_rows(scope, frame, "replenished").items()
-                if source not in retired and source_map(source, item) == scope[2] and "|" in source
-            }
-            for source, class_path in self._replenished.items():
-                if previous.get(source) != class_path or self.confirmed.get(source) == class_path:
+            for source, class_path in self._published_rows(scope, frame, "replenished").items():
+                if source in retired or source_map(source, class_path) != scope[2] or "|" not in source:
+                    continue
+                if self._replenished.get(source) != class_path or self.confirmed.get(source) == class_path:
                     self.pending[source] = class_path
+                # An omitted row supplies no new stock outcome. Keep the confirmed
+                # restore until a later retirement explicitly supersedes it.
+                self._replenished[source] = class_path
             for source, class_path in retired.items():
+                if self._replenished.pop(source, None) is not None:
+                    # A restore can succeed in the game before its reply is lost.
+                    self.hidden.pop(source, None)
+                    self.retry_at.pop(source, None)
                 self.confirmed[source] = class_path
                 if self.hidden.get(source) != class_path:
                     self.pending[source] = class_path
