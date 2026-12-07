@@ -658,10 +658,11 @@ namespace
         return !flag(device.latch_door, STR("Open")) && !flag(device.latch_door, STR("LockBroken"));
     }
 
-    bool settle_latch(const Device& device, U::UObject* pawn, bool desired)
+    bool settle_latch(U::UWorld* world, const Device& device, U::UObject* pawn, bool desired)
     {
         if (state(device).powered == desired) return true;
         if (!latch_can_toggle(device)) return false;
+        if (desired) silverfish::native_loot_crate_input::observe_hinged_unlock_before_latch(world, device.latch_door);
         const U::FWeakObjectPtr target{device.latch_door};
         return press_circuit(device, pawn) && target.Get() == device.latch_door &&
             object(device.actor, STR("Door")) == device.latch_door && state(device).powered == desired;
@@ -1658,7 +1659,7 @@ namespace silverfish::native_stock_power
         if (kind == Kind::interlock && desired && !state(*device).powered && interlock_has_power(*device) == false)
             return {{}, "stock_switch_requires_power"};
         const U::FWeakObjectPtr occurrence{device->actor};
-        const bool applied = kind == Kind::door_latch ? settle_latch(*device, guest_pawn, desired)
+        const bool applied = kind == Kind::door_latch ? settle_latch(seat.world, *device, guest_pawn, desired)
             : (device->profile->circuit() || kind == Kind::generator) ? settle_circuit(*device, guest_pawn, desired)
             : set_power(*device, desired, true, false);
         if (!applied || occurrence.Get() != device->actor) return {{}, "stock_switch_toggle_unverified"};

@@ -39,6 +39,7 @@ namespace silverfish::native_loot_crate_input
         std::string_view identity);
 
     void observe_hinged_pick(RC::Unreal::UObject* actor);
+    void observe_hinged_unlock_before_latch(RC::Unreal::UWorld* world, RC::Unreal::UObject* door);
     void observe_latch_relock(RC::Unreal::UWorld* world, RC::Unreal::UObject* door);
     enum class ToolCall { event, internal, script };
     bool begin_blowtorch_use(RC::Unreal::UObject* actor, RC::Unreal::UFunction* method, const void* args,

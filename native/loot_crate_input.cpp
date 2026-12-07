@@ -252,7 +252,7 @@ namespace
     std::vector<std::size_t> pending_receipts;
     std::uint64_t sequence{};
     std::atomic<bool> installed{};
-    std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
+    std::array callbacks{Hook::ERROR_ID, Hook::ERROR_ID, Hook::ERROR_ID};
 
     struct LockpickResult
     {
@@ -280,12 +280,6 @@ namespace
     };
     U::FWeakObjectPtr unlock_world, guest_unlock_world;
     std::deque<CrateUnlock> crate_unlocks;
-    struct PendingLatchRelock
-    {
-        U::FWeakObjectPtr latch, door;
-        const U::FFrame* frame{};
-    };
-    PendingLatchRelock pending_latch_relock;
     std::vector<U::FWeakObjectPtr> guest_streamed_unlocks;
     std::size_t unlock_cursor{};
     std::uint64_t guest_unlock_generation{};
@@ -393,12 +387,11 @@ namespace
         }
     }
 
-    void begin_latch_relock(Iteration& call, U::UObject* latch, U::UFunction* method, const void* args,
-                            const U::FFrame* frame = nullptr)
+    void observe_latch_press(Iteration& call, U::UObject* latch, U::UFunction* method, const void* args)
     {
         static const U::FName interaction{STR("SendInteractionToActor")};
         if (!method || method->GetFName() != interaction || !ready() || crate_unlocks.empty() ||
-            pending_latch_relock.latch.Get() || call.OriginalFunctionCallPrevented() || !args ||
+            call.OriginalFunctionCallPrevented() || !args ||
             !stock_function(find<U::UClass>(STR("/Game/Assets/StaticMeshes/Doors/DoorLatch_BP.DoorLatch_BP_C")),
                 method, 2, 2 * sizeof(void*)) || !silverfish::native_stock_power::uses_stock_interaction(latch, method))
             return;
@@ -407,20 +400,7 @@ namespace
         auto* hit = read(parameter<U::FObjectProperty>(method, STR("HitComponent"), sizeof(void*)), args);
         if (!world || !silverfish::native_interaction_input::is_resident_pawn(pawn, true) ||
             !hit || hit != object(latch, STR("Box_Knob")) || !actor_in_world(latch, world)) return;
-        auto* door = object(latch, STR("Door"));
-        if (live(door) && boolean(door, STR("Locked"), false))
-            pending_latch_relock = {latch, door, frame};
-    }
-
-    void finish_latch_relock(Iteration& call, U::UObject* latch, U::UFunction* method, const U::FFrame* frame = nullptr)
-    {
-        static const U::FName interaction{STR("SendInteractionToActor")};
-        if (!method || method->GetFName() != interaction || !ready() || !latch ||
-            latch != pending_latch_relock.latch.Get() || frame != pending_latch_relock.frame) return;
-        const auto observed = std::exchange(pending_latch_relock, {});
-        auto* door = observed.door.Get();
-        if (!call.OriginalFunctionCallPrevented() && door && object(latch, STR("Door")) == door)
-            silverfish::native_loot_crate_input::observe_latch_relock(static_cast<U::UWorld*>(unlock_world.Get()), door);
+        silverfish::native_loot_crate_input::observe_hinged_unlock_before_latch(world, object(latch, STR("Door")));
     }
 
     U::UObject* find_lockpick_actor(U::UWorld* world, std::string_view identity, bool hinged, bool authoritative = true)
@@ -1313,6 +1293,21 @@ namespace silverfish::native_loot_crate_input
         return true;
     }
 
+    void observe_hinged_unlock_before_latch(U::UWorld* world, U::UObject* door)
+    {
+        if (!ready() || !world || unlock_world.Get() != world || crate_unlocks.empty() ||
+            !live(door) || !boolean(door, STR("Locked"), false) || !has_role(door, 3)) return;
+        const auto identity = lockpick_actor(door, world, true);
+        if (identity.empty()) return;
+        const auto row = std::ranges::find(crate_unlocks, identity, &CrateUnlock::identity);
+        if (row == crate_unlocks.end() || !row->hinged) return;
+        // The fresh door is already unlocked. Observe what the stock latch does next
+        // on this occurrence, including a relock at the end of its animation.
+        row->crate = door;
+        row->level = static_cast<U::AActor*>(door)->GetLevel();
+        row->restore_on_load = false;
+    }
+
     void observe_latch_relock(U::UWorld* world, U::UObject* door)
     {
         if (!ready() || !world || unlock_world.Get() != world || crate_unlocks.empty() ||
@@ -1381,26 +1376,21 @@ namespace silverfish::native_loot_crate_input
                 observe_vehicle_pry(call, crate, method, nullptr);
                 intercept(call, crate, method, parameters, nullptr);
                 begin_lockpick(call, crate, method, parameters);
-                begin_latch_relock(call, crate, method, parameters);
+                observe_latch_press(call, crate, method, parameters);
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate input")});
         callbacks[1] = Hook::RegisterProcessLocalScriptFunctionPreCallback(
             [](Iteration& call, U::UObject* crate, U::FFrame& frame, void*) {
                 observe_vehicle_pry(call, crate, frame.Node(), &frame);
                 intercept(call, crate, frame.Node(), frame.Locals(), &frame);
-                if (frame.Object() == crate) begin_latch_relock(call, crate, frame.Node(), frame.Locals(), &frame);
+                if (frame.Object() == crate) observe_latch_press(call, crate, frame.Node(), frame.Locals());
             }, {false, false, STR("SilverfishCoopNative"), STR("Route qualified authored crate script")});
         callbacks[2] = Hook::RegisterProcessEventPostCallback(
             [](Iteration& call, U::UObject* actor, U::UFunction* method, void* parameters) {
                 if (ready() && actor && actor == crowbar_event.Get() && method == find<U::UFunction>(crowbar_pry))
                     crowbar_event.Reset();
                 finish_lockpick(call, actor, method, parameters);
-                finish_latch_relock(call, actor, method);
             },
-            {false, false, STR("SilverfishCoopNative"), STR("Read completed stock lock changes")});
-        callbacks[3] = Hook::RegisterProcessLocalScriptFunctionPostCallback(
-            [](Iteration& call, U::UObject* actor, U::FFrame& frame, void*) {
-                finish_latch_relock(call, actor, frame.Node(), &frame);
-            }, {false, false, STR("SilverfishCoopNative"), STR("Read completed stock latch changes")});
+            {false, false, STR("SilverfishCoopNative"), STR("Read completed stock lockpick attempts")});
         if (std::ranges::find(callbacks, Hook::ERROR_ID) != callbacks.end())
         {
             uninstall_hooks();
@@ -1442,7 +1432,6 @@ namespace silverfish::native_loot_crate_input
             discovered_scopes.clear();
             pending_receipts.clear();
             pending_lockpick = {};
-            pending_latch_relock = {};
             guest_vehicle_pries.clear();
             crowbar_event.Reset();
             guest_blowtorch = {};
