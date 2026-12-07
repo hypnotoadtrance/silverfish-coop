@@ -497,7 +497,7 @@ class SteamTransportTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             join.assert_called_once_with(listing.lobby)
             api.completed_lobbies[81] = _CALLBACK_ENTER, b"", 81
-            with self.assertRaisesRegex(SteamTransportError, "Steam refused the lobby request"):
+            with self.assertRaisesRegex(relay.SteamLobbyUnavailable, "Steam did not return a lobby entry result"):
                 await asyncio.wait_for(attempt, 2)
 
         self.assertFalse(guest.waiting_for_lobby_callback(listing.lobby))

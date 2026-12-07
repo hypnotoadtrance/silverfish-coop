@@ -1722,7 +1722,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
                 # Complete the existing Steam call only after both roster
                 # handlers have seen the loss and the host has closed its socket.
-                with (patch.object(guest_api, "join_lobby", side_effect=(26, 27)) as rejoin,
+                with (patch.object(guest_api, "join_lobby", side_effect=(26, 27, 28)) as rejoin,
                       patch("tools.silverfish.steam_transport._LOBBY_RETRY_INTERVAL", .02)):
                     membership_lost(change=4)
                     await self.ready(lambda: rejoin.called and not host.transport._host_flows)
@@ -1734,8 +1734,12 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                         reply = inflight.create_task(wire.request(action))
                         await asyncio.sleep(0)
                         handle_request.assert_not_called()
-                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", 0, 0, 0, 5), 26))
-                        await self.ready(lambda: rejoin.call_count == 2)
+                        guest_api.completed_lobbies[26] = _CALLBACK_ENTER, b"", 26
+                        await self.ready(lambda: rejoin.call_count == 2 or guest.guest_relay_closed(route))
+                        self.assertFalse(guest.guest_relay_closed(route))
+                        self.assertIs(guest.transport._guest, original_relay)
+                        guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", 0, 0, 0, 5), 27))
+                        await self.ready(lambda: rejoin.call_count == 3)
                         self.assertFalse(guest.guest_relay_closed(route))
                         self.assertIs(guest.transport._guest, original_relay)
                         metadata = guest_api.lobby_data
@@ -1748,7 +1752,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
 
                         # Steam can report entry while the SDK samples are still incomplete.
                         with patch.object(guest_api, "lobby_data", side_effect=recovering_metadata) as sample:
-                            guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 27))
+                            guest_api.callbacks.append((_CALLBACK_ENTER, struct.pack("<QIB3xI4x", LOBBY, 0, 0, 1), 28))
                             await self.ready(lambda: sample.call_count >= 2 or guest.guest_relay_closed(route))
                             self.assertFalse(guest.guest_relay_closed(route))
                             self.assertIs(guest.transport._guest, original_relay)
@@ -1761,7 +1765,7 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                             await self.ready(lambda: guest.transport._allowed(HOST))
                     self.assertEqual(reply.result(), {"member": request["guest_id"]})
                     handle_request.assert_called_once_with(request["guest_id"], action)
-                    self.assertEqual([call.args for call in rejoin.call_args_list], [(LOBBY,), (LOBBY,)])
+                    self.assertEqual([call.args for call in rejoin.call_args_list], [(LOBBY,)] * 3)
                 self.assertIs(guest.transport._guest, original_relay)
                 self.assertEqual(guest.transport._guest.get_extra_info("sockname"), (route.host, route.port))
                 guest_game.sendto(b"after", wire.address)

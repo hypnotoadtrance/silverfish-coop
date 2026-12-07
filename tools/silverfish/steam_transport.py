@@ -842,6 +842,10 @@ class SteamTransport:
                     self.api.leave_lobby(lobby)
             elif accepted:
                 call.result.set_result(lobby)
+            elif callback == _CALLBACK_ENTER and not data:
+                # A failed SDK call can have no result. Keep the running relay
+                # eligible to retry until Steam returns a membership decision.
+                call.result.set_exception(SteamLobbyUnavailable("Steam did not return a lobby entry result."))
             else:
                 refusal = (SteamLobbyUnavailable if callback == _CALLBACK_ENTER and lobby in (0, call.lobby)
                            and status in _LOBBY_ENTER_RETRYABLE else SteamTransportError)
