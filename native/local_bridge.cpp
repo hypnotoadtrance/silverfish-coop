@@ -10005,6 +10005,8 @@ namespace
         std::span<const std::string_view> fields, RC::Unreal::UEngine* engine)
     {
         if (!claim_native_command(ticket, action, fields.size() == 6)) return;
+        namespace frame_timing = silverfish::steam_frame_timing;
+        const frame_timing::WorkTimer timing{frame_timing::Work::placed_respawn_probe};
         auto* world = silverfish::native_title_startup::command_world(engine);
         const auto known = unsigned_field(fields[5]);
         std::optional<placed_pickup::StockRespawnFrame> frame;
@@ -10483,6 +10485,8 @@ namespace
             return;
         }
         const std::span<const std::string_view> fields{command_fields->values.data(), command_fields->count};
+        namespace frame_timing = silverfish::steam_frame_timing;
+        const frame_timing::WorkTimer timing{frame_timing::Work::bridge_command};
         if (action == NativeCommand::clock) dispatch_native_clock(ticket, fields, *snapshot, engine, native_owner == ResidentOwner::guest);
         else if (action == NativeCommand::clock_fixture) dispatch_clock_fixture(ticket, fields, *snapshot, engine);
         else if (action == NativeCommand::health) dispatch_native_health(ticket, fields, *snapshot, native_owner == ResidentOwner::guest);
@@ -11163,6 +11167,17 @@ extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV2(
 }
 
 extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV3(
+    silverfish::steam_frame_timing::SampleWithWorkV3* output, std::uint32_t size)
+{
+    if (!output || size != sizeof(*output)) return 0;
+    const auto sample = silverfish::steam_frame_timing::collector.take_with_work();
+    output->histogram = sample.histogram;
+    std::copy_n(sample.total_work.begin(), output->total_work.size(), output->total_work.begin());
+    std::copy_n(sample.longest_frame_work.begin(), output->longest_frame_work.size(), output->longest_frame_work.begin());
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int SilverfishSteamFrameSampleV4(
     silverfish::steam_frame_timing::SampleWithWork* output, std::uint32_t size)
 {
     if (!output || size != sizeof(*output)) return 0;

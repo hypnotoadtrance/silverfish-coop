@@ -218,6 +218,7 @@ class _FrameTimingSampleV2(ctypes.Structure):
 
 
 _FRAME_WORK = ("resident_session", "avatar_projection", "party_hud")
+_FRAME_WORK_V4 = (*_FRAME_WORK, "bridge_command", "placed_respawn_probe")
 
 
 class _FrameWorkTiming(ctypes.Structure):
@@ -232,6 +233,14 @@ class _FrameTimingSampleV3(ctypes.Structure):
     ]
 
 
+class _FrameTimingSampleV4(ctypes.Structure):
+    _fields_ = [
+        ("histogram", _FrameTimingSampleV2),
+        ("total_work", _FrameWorkTiming * len(_FRAME_WORK_V4)),
+        ("longest_frame_work", _FrameWorkTiming * len(_FRAME_WORK_V4)),
+    ]
+
+
 class SteamFrameTiming:
     """Drain opt-in game-thread timing without joining its command queue."""
 
@@ -242,13 +251,13 @@ class SteamFrameTiming:
             if library is None:
                 return None
             capture = library.SilverfishSteamFrameCaptureV1
-            sample = getattr(library, "SilverfishSteamFrameSampleV3", None)
-            buffer = _FrameTimingSampleV3()
-            if sample is None:
-                sample = getattr(library, "SilverfishSteamFrameSampleV2", None)
-                buffer = _FrameTimingSampleV2() if sample is not None else _FrameTimingSample()
-            if sample is None:
-                sample = library.SilverfishSteamFrameSampleV1
+            for version, layout in ((4, _FrameTimingSampleV4), (3, _FrameTimingSampleV3),
+                                    (2, _FrameTimingSampleV2), (1, _FrameTimingSample)):
+                if (sample := getattr(library, f"SilverfishSteamFrameSampleV{version}", None)) is not None:
+                    buffer = layout()
+                    break
+            else:
+                return None
         except (AttributeError, OSError):
             return None
         capture.argtypes, capture.restype = [ctypes.c_uint32], ctypes.c_int
@@ -277,11 +286,13 @@ class SteamFrameTiming:
             stats["longest"] = longest
         if isinstance(histogram, _FrameTimingSampleV2):
             stats["interval_counts"] = list(histogram.interval_counts)
-        if isinstance(sample, _FrameTimingSampleV3):
-            for name, total, peak in zip(_FRAME_WORK, sample.total_work, sample.longest_frame_work, strict=True):
+        if isinstance(sample, (_FrameTimingSampleV3, _FrameTimingSampleV4)):
+            extended = isinstance(sample, _FrameTimingSampleV4)
+            names = _FRAME_WORK_V4 if extended else _FRAME_WORK
+            for name, total, peak in zip(names, sample.total_work, sample.longest_frame_work, strict=True):
                 stats[f"{name}_calls"] = total.calls
                 stats[f"{name}_total_us"] = total.micros
-                if b.frames and peak.calls:
+                if b.frames and (extended or peak.calls):
                     longest[f"{name}_calls"] = peak.calls
                     longest[f"{name}_us"] = peak.micros
         return stats

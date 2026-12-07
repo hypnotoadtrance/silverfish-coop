@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
+import ctypes
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, call, patch
 import zlib
 
 from tools.silverfish import (
-    direct_ip, embedded_startup, interaction_timing, link, native_session_exit, native_title_entry, runtime,
+    direct_ip, embedded_startup, interaction_timing, link, local_bridge, native_session_exit, native_title_entry, runtime,
     service, steam_browser, steam_network_report, steam_session, steamworks,
 )
 from tools.silverfish.campaign import CampaignStore
@@ -312,6 +313,42 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(crossing, travel["slowest_gameplay_heartbeat_interval"])
         self.assertEqual((crossing["map"], crossing["received_bytes"]), (None, 120))
 
+    def test_frame_reader_prefers_dispatch_work_and_keeps_legacy_samples_readable(self):
+        for version, layout in ((4, local_bridge._FrameTimingSampleV4), (3, local_bridge._FrameTimingSampleV3)):
+            with self.subTest(version=version):
+                def read(output, size):
+                    self.assertEqual(size, ctypes.sizeof(layout))
+                    sample = ctypes.cast(output, ctypes.POINTER(layout)).contents
+                    sample.histogram.timing.frames = 1
+                    sample.histogram.timing.longest_us = 50_080
+                    sample.longest_frame_work[2].calls = 1
+                    sample.longest_frame_work[2].micros = 36
+                    if version == 4:
+                        sample.total_work[3].calls = 1
+                        sample.total_work[3].micros = 31_000
+                        sample.longest_frame_work[3] = sample.total_work[3]
+                    return 1
+
+                capture = Mock(return_value=1)
+                selected = Mock(side_effect=read)
+                library = SimpleNamespace(SilverfishSteamFrameCaptureV1=capture,
+                                          SilverfishSteamFrameSampleV3=Mock(side_effect=read))
+                setattr(library, f"SilverfishSteamFrameSampleV{version}", selected)
+                with patch.object(local_bridge, "_loaded_bridge_library", return_value=library):
+                    reader = local_bridge.SteamFrameTiming.start(Path("fixture.dll"))
+                sample = reader.take()
+                self.assertEqual(sample["longest"]["party_hud_us"], 36)
+                if version == 4:
+                    self.assertEqual(sample["bridge_command_total_us"], 31_000)
+                    self.assertEqual(sample["longest"]["bridge_command_us"], 31_000)
+                    self.assertEqual(sample["longest"]["placed_respawn_probe_us"], 0)
+                    library.SilverfishSteamFrameSampleV3.assert_not_called()
+                else:
+                    self.assertNotIn("bridge_command_us", sample["longest"])
+                reader.close()
+                selected.assert_called_once()
+                self.assertEqual(capture.call_args_list, [call(1), call(0)])
+
     def test_network_report_keeps_the_slowest_frame_interval_with_its_traffic(self):
         report = steam_network_report._Report()
         frame = {"state": "hosting", "link_connected": True, "game": {"map": OBSERVATORY},
@@ -321,21 +358,35 @@ class SteamSessionTests(unittest.IsolatedAsyncioTestCase):
                    "longest": {"interval_us": 19_530, "party_hud_calls": 1, "party_hud_us": 230}}
         hitch = {"frames": 21, "total_us": 252_000, "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1,
                  "party_hud_calls": 5, "party_hud_total_us": 420,
-                 "longest": {"interval_us": 50_080, "dispatch_us": 60, "engine_bracket_us": 47_320,
-                             "title_hook_us": 1_140, "party_hud_calls": 1, "party_hud_us": 36}}
+                 "bridge_command_calls": 2, "bridge_command_total_us": 31_250,
+                 "placed_respawn_probe_calls": 1, "placed_respawn_probe_total_us": 29_300,
+                 "longest": {"interval_us": 50_080, "dispatch_us": 31_060, "engine_bracket_us": 16_320,
+                             "title_hook_us": 1_140, "party_hud_calls": 1, "party_hud_us": 36,
+                             "bridge_command_us": 31_000, "placed_respawn_probe_us": 29_300}}
         report.sample(10, frame, (0, 0, 0, 0, 3), {})
         report.sample(11, frame, (10, 300, 10, 1_400, 3), {}, frame_timing=initial)
         report.sample(11.25, {**frame, "transport": {"snapshot_received_bytes": 135}}, (11, 350, 12, 1_600, 3), {},
                       frame_timing=hitch)
-        totals = report.result("host", VERSION)["overall"]
+        result = report.result("host", VERSION)
+        totals = result["overall"]
         self.assertEqual(totals["frame_timing"], {"frames": 129, "total_us": 1_262_000,
                                                   "over_33_ms": 1, "over_50_ms": 1, "missed_frames": 1,
-                                                  "party_hud_calls": 25, "party_hud_total_us": 2_120})
+                                                  "party_hud_calls": 25, "party_hud_total_us": 2_120,
+                                                  "bridge_command_calls": 2, "bridge_command_total_us": 31_250,
+                                                  "placed_respawn_probe_calls": 1, "placed_respawn_probe_total_us": 29_300})
         self.assertEqual(totals["peak_receive_interval"]["frame_timing"], initial)
         slow = totals["slowest_frame_interval"]
         self.assertEqual((slow["map"], slow["lobby_members"], slow["received_bytes"], slow["frame_timing"]),
                          (OBSERVATORY, 3, 200, hitch))
         self.assertEqual(slow["link_activity"]["snapshot_received_bytes"], 135)
+        timeline = result["sample_timeline"]
+        first, second = (dict(zip(timeline["columns"], row, strict=True)) for row in timeline["intervals"])
+        for field in ("dispatch_us", "title_hook_us", "bridge_command_us", "placed_respawn_probe_us"):
+            self.assertIsNone(first[field])
+            self.assertEqual(second[field], hitch["longest"][field])
+        for field in ("bridge_command_total_us", "placed_respawn_probe_total_us"):
+            self.assertIsNone(first[field])
+            self.assertEqual(second[field], hitch[field])
 
     def test_network_report_keeps_slowest_wire_replies_with_the_matching_traffic(self):
         with patch.object(steam_network_report, "MAX_TIMELINE_INTERVALS", 1):

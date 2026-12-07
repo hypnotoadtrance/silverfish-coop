@@ -22,6 +22,8 @@ MAX_GROUPS = 31
 MAX_TIMELINE_INTERVALS = 7_200
 _CAPTURE_ERRORS = (OSError, RuntimeError, ValueError)
 _SNAPSHOT_TRIGGERS = ("periodic", "local_update", "host_hint")
+_DISPATCH_TIMELINE_FIELDS = ("dispatch_us", "title_hook_us", "bridge_command_us", "placed_respawn_probe_us")
+_DISPATCH_TIMELINE_TOTALS = ("bridge_command_total_us", "placed_respawn_probe_total_us")
 TIMELINE_COLUMNS = (
     "started_unix_ms", "ended_unix_ms", "map", "lobby_members",
     "steam_sent_bytes", "steam_received_bytes", "sdk_received_bytes", "adapter_peak_received_bytes",
@@ -32,6 +34,8 @@ TIMELINE_COLUMNS = (
     *interaction_timing.INTERACTION_WINDOW_FIELDS,
     *(field for stage in UNREAL_SIZE_COUNTERS
       for field in (f"{stage}_unreal_packets", f"{stage}_unreal_packets_over_1024")),
+    *_DISPATCH_TIMELINE_FIELDS,
+    *_DISPATCH_TIMELINE_TOTALS,
 )
 MESSAGE_FIELDS = ("sent_messages", "sent_bytes", "received_messages", "received_bytes")
 EMPTY_MESSAGE_COUNTS = (0, 0, 0, 0)
@@ -397,6 +401,8 @@ class _Report:
               for trigger in _SNAPSHOT_TRIGGERS),
             *((interaction_window or {}).get(field) for field in interaction_timing.INTERACTION_WINDOW_FIELDS),
             *packet_sizes,
+            *(longest.get(field) for field in _DISPATCH_TIMELINE_FIELDS),
+            *((frame_timing or {}).get(field) for field in _DISPATCH_TIMELINE_TOTALS),
         ))
         wire_window = (interaction_window or {}).get("guest_wire_peaks", {})
         self.groups[group].add(elapsed, window_ms, delta, rtt, group, activity, steam_activity,

@@ -36,7 +36,7 @@ namespace silverfish::steam_frame_timing
     static_assert(sizeof(SampleWithHistogram) ==
                   sizeof(Sample) + (interval_upper_us.size() + 1) * sizeof(std::uint64_t));
 
-    enum class Work : std::size_t { resident_session, avatar_projection, party_hud, count };
+    enum class Work : std::size_t { resident_session, avatar_projection, party_hud, bridge_command, placed_respawn_probe, count };
 
     struct WorkTiming
     {
@@ -44,12 +44,19 @@ namespace silverfish::steam_frame_timing
     };
     using WorkTimings = std::array<WorkTiming, static_cast<std::size_t>(Work::count)>;
 
+    struct SampleWithWorkV3
+    {
+        SampleWithHistogram histogram;
+        std::array<WorkTiming, 3> total_work{}, longest_frame_work{};
+    };
+    static_assert(sizeof(SampleWithWorkV3) == sizeof(SampleWithHistogram) + 12 * sizeof(std::uint64_t));
+
     struct SampleWithWork
     {
         SampleWithHistogram histogram;
         WorkTimings total_work{}, longest_frame_work{};
     };
-    static_assert(sizeof(SampleWithWork) == sizeof(SampleWithHistogram) + 12 * sizeof(std::uint64_t));
+    static_assert(sizeof(SampleWithWork) == sizeof(SampleWithHistogram) + 20 * sizeof(std::uint64_t));
 
     class Collector
     {
