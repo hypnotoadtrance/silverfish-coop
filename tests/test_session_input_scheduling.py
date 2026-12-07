@@ -1317,7 +1317,9 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
             "owner": "alice", "guid": "B" * 32, "quantity": 1, "class_path": record.ITEM,
             "map": OBSERVATORY, "location": [0, 0, 0], "claim_id": None,
         }}
-        host.resident_drops.actors[drop] = service.resident_drops.DropOrigin(host.zone_epoch, "alice", "stock actor", 4)
+        identity = native_world_loot.player_drop_identity(drop)
+        host.resident_drops.origins[identity] = service.resident_drops.DropOrigin(
+            drop, host.zone_epoch, "alice", "stock actor", 4)
         host.resident_drops.bodies[drop] = host.zone_epoch, 27
         host.resident_drops.motion[drop] = 9, service.resident_drops.Motion.SETTLED, {
             "position": [0, 0, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1],
@@ -1394,10 +1396,10 @@ class SessionInputSchedulingTests(unittest.IsolatedAsyncioTestCase):
         legacy_request = {"action": "snapshot", snapshot.BASE: "", snapshot.ROW_UPDATES: True}
         legacy = service.Host.guest_request(host, "legacy", legacy_request)
         moved, claimed = tuple(drops)[:2]
-        stock_drops.actors[moved] = service.resident_drops.DropOrigin(epoch, "guest", "the-origin-actor", 4)
+        identity = native_world_loot.player_drop_identity(moved)
+        stock_drops.origins[identity] = service.resident_drops.DropOrigin(moved, epoch, "guest", "the-origin-actor", 4)
         pose = {"position": [514., 127., 215.], "rotation": [0., 30., 90.], "scale": [1., 1., 1.]}
-        self.assertTrue(stock_drops.move(host, "guest", epoch, native_world_loot.player_drop_identity(moved),
-                                        17, False, pose))
+        self.assertTrue(stock_drops.move(host, "guest", epoch, identity, 17, False, pose))
         drops[claimed].update(claim_id="b" * 32, claimed_by="host")
         del drops[claimed]["escrow"]
         await refresh()

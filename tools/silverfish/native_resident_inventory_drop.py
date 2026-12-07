@@ -321,6 +321,7 @@ class Action:
 
 @dataclass(frozen=True)
 class DropOrigin:
+    drop_id: str
     visit: str
     owner: str
     actor: str
@@ -346,7 +347,7 @@ class HostDrops:
         self.pending: dict[str, Action] = {}
         self.applying = False
         self.replays = OrderedDict()
-        self.actors = {}
+        self.origins = {}
         self.motion = {}
         self.outgoing = {}
         self.retired_slots = set()
@@ -368,7 +369,7 @@ class HostDrops:
             if (motion != Motion.SETTLED or now < deadline - HOLD_TIMEOUT + BODY_SETTLE_DELAY
                     or drop_id in self.bodies):
                 continue
-            origin, row = self.actors.get(drop_id), rows.get(drop_id)
+            origin, row = self.origins.get(native_world_loot.player_drop_identity(drop_id)), rows.get(drop_id)
             if (not origin or origin.visit != epoch or not row or row["map"] != area
                     or row["claim_id"] is not None or row.get("enemy") or not row["escrow"].get("pending")):
                 continue
@@ -382,7 +383,7 @@ class HostDrops:
     async def bind_stock_body(self, host, bridge, drop_id, epoch):
         game = host.last_game
         row = host.party.get(record.STATE, {}).get(drop_id)
-        origin = self.actors.get(drop_id)
+        origin = self.origins.get(native_world_loot.player_drop_identity(drop_id))
         if (host.zone_epoch != epoch or self.applying or self.pending or host.transitioning or host.stopping
                 or game.get("state") != "hosting"
                 or not row or row["map"] != game.get("map") or row["claim_id"] is not None or row.get("enemy")
@@ -432,59 +433,62 @@ class HostDrops:
             return True
         if self.applying or self.pending:
             return False
-        for drop_id, origin in self.actors.items():
-            bound = self.bodies.get(drop_id, (None,))[0] == epoch
-            if (origin.visit, "host" if bound else origin.owner) != owner or native_world_loot.player_drop_identity(drop_id) != identity:
-                continue
-            if self.body_binding and self.body_binding[0] == drop_id and not self.body_binding[1].done():
-                return False
-            ledger = host.party.get(record.STATE, {})
-            row = ledger.get(drop_id)
-            if (not row or row.get("enemy") or row["owner"] != origin.owner or row["claim_id"] is not None
-                    or row["map"] != host.last_game.get("map")):
-                return False
-            if bound or row["escrow"].get("pending") is True:
-                self.retired_slots.add(row["escrow"]["slot"])
-            del ledger[drop_id]
-            del self.actors[drop_id]
-            self.motion.pop(drop_id, None)
-            self.outgoing.pop(drop_id, None)
-            self.bodies.pop(drop_id, None)
-            self.body_attempts.pop(drop_id, None)
-            self.retired_origins[identity] = owner
-            if len(self.retired_origins) > record.MAX_DROPS:
-                self.retired_origins.popitem(last=False)
-            host.pending_host_save = True
-            host.control.event("native_resident_inventory_drop_retired", drop_id=drop_id, owner=origin.owner,
-                               guid=row["guid"], map=row["map"])
-            return True
-        return False
+        origin = self.origins.get(identity)
+        if origin is None or origin.visit != epoch:
+            return False
+        drop_id = origin.drop_id
+        bound = self.bodies.get(drop_id, (None,))[0] == epoch
+        if character != ("host" if bound else origin.owner):
+            return False
+        if self.body_binding and self.body_binding[0] == drop_id and not self.body_binding[1].done():
+            return False
+        ledger = host.party.get(record.STATE, {})
+        row = ledger.get(drop_id)
+        if (not row or row.get("enemy") or row["owner"] != origin.owner or row["claim_id"] is not None
+                or row["map"] != host.last_game.get("map")):
+            return False
+        if bound or row["escrow"].get("pending") is True:
+            self.retired_slots.add(row["escrow"]["slot"])
+        del ledger[drop_id]
+        del self.origins[identity]
+        self.motion.pop(drop_id, None)
+        self.outgoing.pop(drop_id, None)
+        self.bodies.pop(drop_id, None)
+        self.body_attempts.pop(drop_id, None)
+        self.retired_origins[identity] = owner
+        if len(self.retired_origins) > record.MAX_DROPS:
+            self.retired_origins.popitem(last=False)
+        host.pending_host_save = True
+        host.control.event("native_resident_inventory_drop_retired", drop_id=drop_id, owner=origin.owner,
+                           guid=row["guid"], map=row["map"])
+        return True
 
     def move(self, host, character, epoch, identity, sequence, motion, transform):
         if host.zone_epoch != epoch or host.transitioning or host.last_game.get("state") != "hosting":
             return False
+        origin = self.origins.get(identity)
+        if origin is None or origin.visit != epoch:
+            return False
+        drop_id = origin.drop_id
+        bound = self.bodies.get(drop_id, (None,))[0] == epoch
+        if character != ("host" if bound else origin.owner):
+            return False
         motion = Motion(motion).pose()
-        for drop_id, origin in self.actors.items():
-            bound = self.bodies.get(drop_id, (None,))[0] == epoch
-            if (origin.visit != epoch or character != ("host" if bound else origin.owner)
-                    or native_world_loot.player_drop_identity(drop_id) != identity):
-                continue
-            previous = self.motion.get(drop_id)
-            if previous and sequence <= previous[0]:
-                return previous[:3] == (sequence, motion, transform)
-            row = host.party.get(record.STATE, {}).get(drop_id)
-            if not row or row["claim_id"] is not None or row["map"] != host.last_game.get("map"):
-                return False
-            if motion == Motion.HELD and row.get("enemy"):
-                return False
-            self.motion[drop_id] = (sequence, motion, transform, time.monotonic() + HOLD_TIMEOUT)
-            if not bound:
-                position = None if motion == Motion.SETTLED else tuple(transform["position"])
-                self.outgoing[drop_id] = epoch, DropPose(
-                    origin.owner, position, pack_pose(epoch, identity, sequence, motion, transform))
-            row["transform"] = transform
-            return True
-        return False
+        previous = self.motion.get(drop_id)
+        if previous and sequence <= previous[0]:
+            return previous[:3] == (sequence, motion, transform)
+        row = host.party.get(record.STATE, {}).get(drop_id)
+        if not row or row["claim_id"] is not None or row["map"] != host.last_game.get("map"):
+            return False
+        if motion == Motion.HELD and row.get("enemy"):
+            return False
+        self.motion[drop_id] = (sequence, motion, transform, time.monotonic() + HOLD_TIMEOUT)
+        if not bound:
+            position = None if motion == Motion.SETTLED else tuple(transform["position"])
+            self.outgoing[drop_id] = epoch, DropPose(
+                origin.owner, position, pack_pose(epoch, identity, sequence, motion, transform))
+        row["transform"] = transform
+        return True
 
     def take_motion(self, epoch):
         samples = tuple(sample for visit, sample in self.outgoing.values() if visit == epoch)
@@ -497,7 +501,7 @@ class HostDrops:
         rows = visible_drops(host.party, host.last_game.get("map"))
         now = time.monotonic()
         for drop_id, row in rows.items():
-            origin = self.actors.get(drop_id)
+            origin = self.origins.get(native_world_loot.player_drop_identity(drop_id))
             if origin and origin.visit == host.zone_epoch:
                 if origin.owner == character:
                     row["local_actor"] = origin.actor
@@ -657,7 +661,8 @@ class HostDrops:
                 row["pickup_flag"] = pickup_flag
             candidate.setdefault(record.STATE, {})[drop_id] = row
             reference = record.stock_drop_reference(guid) if stock_birth else report["actor"]
-            self.actors[drop_id] = DropOrigin(epoch, character, reference, report["magazine"])
+            identity = native_world_loot.player_drop_identity(drop_id)
+            self.origins[identity] = DropOrigin(drop_id, epoch, character, reference, report["magazine"])
             result = native_guest_drop._result(row, drop_id, native_guest_drop.DROP)
             result[native_guest_drop.RESULT]["actor"] = report["actor"]
             result[native_guest_drop.RESULT]["magazine"] = report["magazine"]
@@ -684,7 +689,7 @@ class HostDrops:
             claimed = result[native_guest_drop.RESULT]
             claimed.update(inventory_guid=inventory_guid, merged="stack_merge" in row)
             reply = native_inventory_grant.with_pickup_row(host, proof, result, character, area, inventory_guid)
-            self.actors.pop(drop_id, None)
+            self.origins.pop(native_world_loot.player_drop_identity(drop_id), None)
             self.motion.pop(drop_id, None)
             self.outgoing.pop(drop_id, None)
             self.bodies.pop(drop_id, None)

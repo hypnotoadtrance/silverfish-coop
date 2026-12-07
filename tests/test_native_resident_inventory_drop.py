@@ -322,6 +322,9 @@ class StockDropSettlementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.scope.perform(self.host, self.bridge, "host", drops.CLAIM, target, CLAIM), result)
         self.assertEqual(self.bridge.command.await_count, 2)
         self.assertNotIn(OPERATION, self.host.party[records.STATE])
+        identity = native_world_loot.player_drop_identity(OPERATION)
+        self.assertNotIn(identity, self.scope.origins)
+        self.assertFalse(self.scope.move(self.host, "host", EPOCH, identity, 1, False, POSE))
         self.assertFalse(self.scope.pending)
         self.assertEqual([entry["id"] for entry in self.host.party["receipts"]["host"]], [OPERATION, CLAIM])
 
