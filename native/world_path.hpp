@@ -45,10 +45,12 @@ namespace silverfish::world_path
         std::string_view owner, package, leaf;
     };
 
+    inline constexpr std::size_t level_actor_path_limit = 384;
+
     constexpr std::optional<LevelActorPath> level_actor(std::string_view path)
     {
         constexpr std::string_view separator{":PersistentLevel."};
-        if (path.size() > 384) return {};
+        if (path.size() > level_actor_path_limit) return {};
         const auto level = path.find(separator);
         if (level == path.npos) return {};
         const auto owner = path.substr(0, level);

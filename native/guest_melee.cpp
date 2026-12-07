@@ -9,6 +9,7 @@
 #include "session_observation.hpp"
 #include "stock_prop_motion.hpp"
 #include "weather_reflection.hpp"
+#include "world_path.hpp"
 #include "zone_exit.hpp"
 
 #include <algorithm>
@@ -2589,7 +2590,8 @@ namespace
             return "reported_contact_direction";
         if (std::abs(std::hypot(report.direction[0], report.direction[1], report.direction[2]) - 1.0) > 0.002 ||
             !bounded_axis(report.knockback, 100000.0)) return "reported_contact_force";
-        if (report.identity.size() > 256 || report.component.empty() || report.component.size() > 127)
+        if (report.identity.size() > silverfish::world_path::level_actor_path_limit ||
+            report.component.empty() || report.component.size() > 127)
             return "reported_contact_identity";
         if (report.bone && !melee::valid_contact_bone(*report.bone)) return "reported_contact_skeleton_bone_invalid";
         if (std::ranges::any_of(report.damage, [](double value) { return !bounded_axis(value, 100000.0); }))

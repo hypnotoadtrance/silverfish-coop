@@ -7,6 +7,7 @@ import time
 import uuid
 
 from . import native_authored_pickup, native_inventory, party
+from .content_paths import actor_package
 from .enemy_loot_profiles import BY_ACTOR, BY_MAP
 from .local_bridge import REPLY_RECOVERED, LocalCommandNotSubmitted, LocalCommandReplyUnavailable, combat_command
 from .native_gold import valid_guid
@@ -99,8 +100,8 @@ def contact_identity(value, *, resident=False):
         return True
     if player_identity(value):
         return True
-    # A streamed actor can belong to a different level package in the same
-    # visit. Native resolution verifies the actor's live world and level.
+    if resident:
+        return actor_package(value) is not None
     return len(value) <= 256 and re.fullmatch(r"/[\w]+/[\w./]+:PersistentLevel\.[\w]+", value, re.ASCII) is not None
 
 

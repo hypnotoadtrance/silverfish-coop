@@ -272,6 +272,13 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(combat.parse_input(wire(combat.CONTACT, 2, SPAWNED_CONTACT + "|-|12,5")))
         melee = combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT))
         self.assertEqual(melee.target, f"{SESSION}@{EPOCH}@2@{MELEE_CONTACT}")
+        streamed = "/Coop-Pack/Maps/Coop-Dock-Wing_Instance3.Dock-Wing:PersistentLevel.Worker-"
+        streamed = streamed.ljust(384, "A")
+        body = MELEE_CONTACT.replace(TARGET, streamed)
+        self.assertEqual(combat.parse_input(wire(combat.MELEE, 2, body)).target, f"{SESSION}@{EPOCH}@2@{body}")
+        for invalid_actor in (streamed + "A", streamed.replace(".Dock-Wing:", ".Dock.Wing:"),
+                              streamed.replace("/Maps/", "/Maps//")):
+            self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(TARGET, invalid_actor))))
         self.assertIsNone(combat.parse_input(wire(combat.MELEE, 2, MELEE_CONTACT.replace(";750;0;", ";nan;0;"))))
         legacy = MELEE_CONTACT.rsplit(";", 1)[0]
         self.assertTrue(combat.native_guest_melee.contact_payload(legacy.partition("|")[2]))
