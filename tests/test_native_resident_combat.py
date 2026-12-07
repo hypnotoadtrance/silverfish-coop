@@ -86,7 +86,7 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
                 operation = record.operation(UUID(OWNER))
                 self.assertEqual([request.args for request in client.gameplay_action.await_args_list],
                                  [(record.action, operation, record.target)] * 7)
-                self.assertEqual(dispatch.await_args_list, [dispatch.await_args] * 2)
+                self.assertEqual([invocation.args for invocation in dispatch.await_args_list], [dispatch.await_args.args] * 2)
                 self.assertEqual(dispatch.await_args.args[1][-2:], (record.body, f"op:{operation}"))
                 self.assertEqual(retain.await_count, 5)
 
@@ -664,3 +664,49 @@ class ResidentCombatTests(unittest.IsolatedAsyncioTestCase):
             for invocation in dispatch.await_args_list:
                 self.assertEqual(invocation.args[2], recovery(invocation.args[1]))
         self.assertFalse(host.stopping)
+
+    async def test_delayed_contact_reads_the_exact_receipt_without_repeating_the_mutation(self):
+        host = SimpleNamespace(last_seen=time.monotonic(), resident_native_host=True, control=Mock(),
+                               party={"players": {OWNER: {"downed": False}}, "pending_spawns": {}, "wipe": None},
+                               guest_lease_ids=lambda: {OWNER: "lease"})
+        visit = native_guest_inventory.Visit(SESSION, EPOCH, AREA, OWNER, PAWN)
+        state = combat.HostCombat()
+        report = f"{SESSION}@{EPOCH}@2@{CONTACT}"
+        ammo = combat.native_guest_weapon.guest_weapon_profiles.NINE_MM_BALL.item_path
+        reload = f"{GUID}|{ammo}|7|8|9|8|{'1' * 32},9,8"
+        accepted = {"map": AREA, "pawn": PAWN, "character": OWNER, "status": "applied"}
+        calls = []
+
+        async def command(action, *arguments, **options):
+            calls.append((action, arguments, options))
+            if action == combat.CONTACT:
+                raise LocalCommandReplyUnavailable("the impact applied but its reply was lost")
+            if action == combat.CONTACT + combat.RECOVER_SUFFIX:
+                if len([entry for entry in calls if entry[0] == action]) <= 2:
+                    raise TimeoutError
+                return {**accepted, "effect": "damaged"}
+            return {**accepted, "effect": "hit"}
+
+        bridge = SimpleNamespace(local_bridge=object(), command=command)
+        with (patch.object(native_guest_inventory.HostSnapshots, "visit", return_value=visit),
+              patch.object(combat.native_inventory, "retain_guest_save", new=AsyncMock(return_value=True))):
+            with self.assertRaisesRegex(combat.party.RuleError, combat._REPLY_UNAVAILABLE):
+                await state.apply(host, bridge, "peer", OWNER, OP, report, combat.CONTACT)
+            self.assertEqual([options["timeout"] for _, _, options in calls], [.75, .125, .125])
+            with self.assertRaisesRegex(combat.party.RuleError, "sequence_conflict"):
+                await state.apply(host, bridge, "peer", OWNER, "5" * 32, report, combat.CONTACT)
+            await state.apply(host, bridge, "peer", OWNER, "4" * 32,
+                              f"{SESSION}@{EPOCH}@3@{MELEE_CONTACT}", combat.MELEE)
+            receipt = await state.apply(host, bridge, "peer", OWNER, OP, report, combat.CONTACT)
+            self.assertEqual(receipt[combat.ContactInput.result_key]["effect"], "damaged")
+            self.assertEqual(await state.apply(host, bridge, "peer", OWNER, OP, report, combat.CONTACT), receipt)
+            await state.apply(host, bridge, "peer", OWNER, "7" * 32,
+                              f"{SESSION}@{EPOCH}@3@{reload}", combat.RELOAD)
+            await state.apply(host, bridge, "peer", OWNER, "8" * 32,
+                              f"{SESSION}@{EPOCH}@4@{SHOT}", combat.SHOT)
+        read = combat.CONTACT + combat.RECOVER_SUFFIX
+        self.assertEqual([action for action, _, _ in calls],
+                         [combat.CONTACT, read, read, combat.MELEE, read, combat.RELOAD, combat.SHOT])
+        for action, arguments, options in calls:
+            if action == read:
+                self.assertEqual((arguments, options["command_id"]), (calls[0][1], calls[0][2]["command_id"]))

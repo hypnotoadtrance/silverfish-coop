@@ -58,7 +58,7 @@ class LocalCommandInvalidPayload(ValueError):
     """The worker rejected a command before submitting it to the game."""
 
 
-async def command_with_receipt(bridge, apply, read, *, timeout, command_id=None):
+async def command_with_receipt(bridge, apply, read, *, timeout, command_id=None, read_timeout=1.5):
     """Recover the exact native receipt without executing the mutation again."""
     if getattr(bridge, "local_bridge", None) is None:
         return await bridge.command(*apply, timeout=timeout)
@@ -70,7 +70,7 @@ async def command_with_receipt(bridge, apply, read, *, timeout, command_id=None)
         # transient readback failure one more chance on the same command ID.
         for attempt in range(2):
             try:
-                return await bridge.command(*read, timeout=1.5, command_id=command_id)
+                return await bridge.command(*read, timeout=read_timeout, command_id=command_id)
             except LocalCommandInvalidPayload as error:
                 raise LocalCommandReplyUnavailable("The stock settlement receipt is unavailable") from error
             except (LocalCommandNotSubmitted, LocalCommandReplyUnavailable, TimeoutError) as error:

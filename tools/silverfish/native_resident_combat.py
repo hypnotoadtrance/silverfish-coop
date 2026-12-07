@@ -3,6 +3,7 @@
 from collections import OrderedDict
 import re
 import time
+import uuid
 
 from . import (native_anomaly_effects, native_guest_inventory, native_guest_melee, native_guest_weapon, native_host_dig_live,
                native_inventory, native_inventory_layout, party)
@@ -28,6 +29,8 @@ MAX_RELOAD_BODY = 4096
 _BODY_LIMITS = {MELEE: MAX_MELEE_BODY, RELOAD: MAX_RELOAD_BODY}
 _RELOAD_COUNT = re.compile(r"0|[1-9][0-9]{0,9}")
 _MAX_RECEIPTS = 64
+_RECOVERY_WAIT = .125
+_REPLY_UNAVAILABLE = "native_weapon_shot_reply_unavailable"
 _ROUNDS = re.compile(r"0|[1-9][0-9]{0,4}")
 _POINT = re.compile(r"-?[0-9]{1,8}(?:\.[0-9]{1,8})?")
 _BONE = re.compile(r"[ -~]{1,127}")
@@ -365,6 +368,7 @@ class HostCombat:
         self.melee_completed = {}
         self.dig_completed = {}
         self.quarantined = {}
+        self.recoveries = {}
 
     @staticmethod
     def _remember(receipts, sequence, fingerprint, result):
@@ -414,22 +418,50 @@ class HostCombat:
             raise party.RuleError("native_weapon_shot_verification_required")
         if receipts and sequence < next(reversed(receipts)):
             raise party.RuleError("native_weapon_shot_sequence_expired")
+        owner = visit, host.guest_lease_ids().get(character)
+        recoveries = self.recoveries.get(character, {})
+        pending = recoveries.get(lane)
+        if pending and (pending[0] != owner or pending[1] < sequence):
+            del recoveries[lane]
+            pending = None
+        if pending and pending[1] != sequence:
+            raise party.RuleError("native_weapon_shot_sequence_expired")
+        if pending and pending[2] != fingerprint:
+            raise party.RuleError("native_weapon_shot_sequence_conflict")
 
         if (not await native_inventory.try_retain_guest_save(host, bridge, character, visit.pawn)
-                or lookup(host, guest_id, character, session, epoch) != visit):
+                or (lookup(host, guest_id, character, session, epoch), host.guest_lease_ids().get(character)) != owner):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
 
         arguments = (visit.pawn, character, epoch, str(sequence), body, f"op:{operation}")
+        read = (action + RECOVER_SUFFIX, *arguments)
+        nonce = pending[3] if pending else uuid.uuid4().hex
         try:
-            receipt = await command_with_receipt(
-                bridge, (action, *arguments), (action + RECOVER_SUFFIX, *arguments), timeout=.75)
-        except (TimeoutError, LocalCommandNotSubmitted, LocalCommandReplyUnavailable) as error:
-            raise party.RuleError("native_weapon_shot_reply_unavailable") from error
-        if (lookup(host, guest_id, character, session, epoch) != visit
+            if pending:
+                receipt = await bridge.command(*read, timeout=_RECOVERY_WAIT, command_id=nonce, update_status=False)
+            else:
+                receipt = await command_with_receipt(
+                    bridge, (action, *arguments), read, timeout=.75, command_id=nonce, read_timeout=_RECOVERY_WAIT)
+        except LocalCommandNotSubmitted as error:
+            raise party.RuleError(_REPLY_UNAVAILABLE) from error
+        except (TimeoutError, LocalCommandReplyUnavailable) as error:
+            # Later retries can read the same native outcome while the other
+            # guests continue using the shared host command lane.
+            self.recoveries.setdefault(character, {})[lane] = owner, sequence, fingerprint, nonce
+            raise party.RuleError(_REPLY_UNAVAILABLE) from error
+        if ((lookup(host, guest_id, character, session, epoch), host.guest_lease_ids().get(character)) != owner
                 or receipt.get("status") in native_inventory_layout.ACCEPTED
                 and (receipt["map"], receipt["pawn"], receipt["character"]) != (visit.area, visit.pawn, character)):
             raise party.RuleError("native_weapon_shot_owner_unavailable")
         status = receipt.get("status")
+        if status == _REPLY_UNAVAILABLE and not pending:
+            self.recoveries.setdefault(character, {})[lane] = owner, sequence, fingerprint, nonce
+            raise party.RuleError(status)
+        # A completed read can confirm that the native cache has no receipt.
+        # The existing stock operation ID still protects a subsequent apply.
+        recoveries.pop(lane, None)
+        if not recoveries:
+            self.recoveries.pop(character, None)
         if status not in native_inventory_layout.ACCEPTED:
             if isinstance(status, str) and status.startswith("mutation_unverified_"):
                 if action in (CONTACT, MELEE):
@@ -440,7 +472,7 @@ class HostCombat:
                     self.quarantined.setdefault(character, {})[lane] = visit
                 host.control.event("native_weapon_shot_unverified", character_id=character, action=action,
                                    operation_id=operation, reason=status[:160])
-            raise party.RuleError(status or "native_weapon_shot_reply_unavailable")
+            raise party.RuleError(status or _REPLY_UNAVAILABLE)
 
         record = _REPORT[action]
         result = {record.result_key: {
@@ -449,7 +481,7 @@ class HostCombat:
             "effect": receipt["effect"],
         }}
         self._remember(receipts, sequence, fingerprint, result)
-        histories = (self.completed, self.melee_completed, self.dig_completed, self.quarantined)
+        histories = (self.completed, self.melee_completed, self.dig_completed, self.quarantined, self.recoveries)
         active = host.guest_lease_ids()
         for candidates in histories:
             for departed in candidates.keys() - active.keys():
