@@ -2,6 +2,7 @@
 
 from collections import deque
 import math
+import re
 import time
 
 from .content_paths import actor_package
@@ -31,14 +32,14 @@ DAY_UNAVAILABLE = "native_world_day_cycle_unavailable"
 COMPONENTS_UNAVAILABLE = "native_world_weather_components_unavailable"
 RAIN_FIELDS = ("rain_intensity", "rain_x", "rain_y", "rain_z")
 MAX_SIRENS = 4
+_DAY_CLASS = re.compile(r"[A-Za-z0-9_-]{1,126}_C")
 
 
 def valid_day_actor(area, actor):
     if not valid_campaign_package(area) or not isinstance(actor, str):
         return False
     actor_class, _, path = actor.partition(" ")
-    return (actor_class == "DayCycle_SunControler_BP_C" and actor_package(path) is not None
-            and "-" not in path)
+    return _DAY_CLASS.fullmatch(actor_class) is not None and actor_package(path) is not None
 
 
 def valid_rain(values):

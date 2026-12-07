@@ -49,7 +49,6 @@ namespace
 #include "authored_world_view.inc"
 
     constexpr auto day_class = STR("/Game/Classes/Actors/DayCycle_SunControler_BP.DayCycle_SunControler_BP_C");
-    constexpr std::string_view day_prefix{"DayCycle_SunControler_BP_C "};
     constexpr auto sky_class = STR("/Game/Assets/StaticMeshes/Mesh_SkyBox/BP_Sky_Sphere_Custom.BP_Sky_Sphere_Custom_C");
     constexpr auto fog_class = STR("/Script/Engine.ExponentialHeightFog");
     constexpr auto cloud_class = STR("/Script/Engine.VolumetricCloud");
@@ -279,19 +278,51 @@ namespace
             boolean(day, STR("UpdateInRealTime")).has_value() && object_field(day, STR("Game Instance")) == instance;
     }
 
+    std::string_view day_actor_path(std::string_view name)
+    {
+        constexpr std::string_view level{":PersistentLevel."};
+        const auto space = name.find(' ');
+        if (space == name.npos || space > 128) return {};
+        const auto type = name.substr(0, space);
+        const auto path = name.substr(space + 1);
+        const auto dot = path.find('.');
+        const auto separator = path.find(level);
+        if (type.size() <= 2 || !type.ends_with("_C") || path.size() > 384 ||
+            dot == path.npos || separator == path.npos || separator <= dot + 1 ||
+            !silverfish::world_path::package(path.substr(0, dot))) return {};
+        const auto token = [](std::string_view value) {
+            return !value.empty() && std::ranges::all_of(value, [](char c) {
+                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                    c == '_' || c == '-';
+            });
+        };
+        if (!token(type) || !token(path.substr(dot + 1, separator - dot - 1)) ||
+            !token(path.substr(separator + level.size()))) return {};
+        return path;
+    }
+
+    bool ready_placed_day(U::UObject* day, U::UWorld* world, U::UObject* instance, U::UClass* type)
+    {
+        return type && live(day) && day->GetClassPrivate()->IsChildOf(type) && live_actor(day, world) &&
+            day->HasAnyFlags(U::RF_WasLoaded) && zone::visible_actor_level(static_cast<U::AActor*>(day), world) &&
+            boolean(day, STR("bReplicates")) == false && ready_day(day, instance);
+    }
+
     U::UObject* authored_day(U::UWorld* world, U::UObject* instance, std::string_view name, bool discovered = false)
     {
-        if (!name.starts_with(day_prefix)) return nullptr;
-        const auto path = name.substr(day_prefix.size());
-        U::AActor* candidate{};
-        if (discovered) candidate = zone::find_level_actor(world, path);
-        else
+        const auto path = day_actor_path(name);
+        if (path.empty()) return nullptr;
+        if (discovered)
         {
-            const auto separator = path.find(':');
-            if (separator == path.npos || !silverfish::world_path::object(path.substr(0, separator))) return nullptr;
-            candidate = find<U::AActor>(RC::to_wstring(path).c_str());
+            auto* candidate = zone::find_level_actor(world, path);
+            return ready_placed_day(candidate, world, instance, find<U::UClass>(day_class)) &&
+                candidate->GetFullName() == RC::to_wstring(name) ? candidate : nullptr;
         }
-        auto* day = attached_actor(candidate, world, day_class, name, discovered);
+
+        const auto separator = path.find(':');
+        if (!silverfish::world_path::object(path.substr(0, separator))) return nullptr;
+        auto* candidate = find<U::AActor>(RC::to_wstring(path).c_str());
+        auto* day = attached_actor(candidate, world, day_class, name);
         return ready_day(day, instance) ? day : nullptr;
     }
 
@@ -938,20 +969,8 @@ const weather::Profile* weather::profile(std::string_view area)
 
 std::optional<weather::Profile> weather::profile_for_actor(std::string_view area, std::string_view day)
 {
-    if (!world_path::package(area) || !day.starts_with(day_prefix) || day.size() > day_prefix.size() + 384) return {};
+    if (!world_path::package(area) || day_actor_path(day).empty()) return {};
     if (const auto* known = profile(area); known && known->day == day) return *known;
-    const auto path = day.substr(day_prefix.size());
-    const auto dot = path.find('.');
-    constexpr std::string_view level{":PersistentLevel."};
-    const auto separator = path.find(level);
-    if (dot == path.npos || separator == path.npos || separator <= dot + 1 ||
-        !world_path::package(path.substr(0, dot))) return {};
-    const auto token = [](std::string_view value) {
-        return !value.empty() && std::ranges::all_of(value, [](char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-        });
-    };
-    if (!token(path.substr(dot + 1, separator - dot - 1)) || !token(path.substr(separator + level.size()))) return {};
     return Profile{area, {}, day, {}, {}, {}};
 }
 
@@ -965,16 +984,18 @@ namespace
         std::vector<U::FWeakObjectPtr> candidates;
         U::FUObjectHashTables::Get().ForEachObjectOfClassIncludingDerived(type, [&](U::UObjectBase* base) {
             auto* object = static_cast<U::UObject*>(base);
-            if (live(object) && object->GetClassPrivate() == type && object->HasAnyFlags(U::RF_WasLoaded))
+            if (live(object) && object->HasAnyFlags(U::RF_WasLoaded))
                 candidates.emplace_back(object);
         });
         std::string result;
         for (const auto& candidate : candidates)
         {
-            auto* day = attached_actor(candidate.Get(), world, day_class, {}, true);
-            if (!ready_day(day, instance) || !sun_targets(day)) continue;
+            auto* day = candidate.Get();
+            if (!ready_placed_day(day, world, instance, type) || !sun_targets(day)) continue;
+            auto name = RC::to_utf8_string(day->GetFullName());
+            if (day_actor_path(name).empty()) continue;
             if (!result.empty()) return {};
-            result = RC::to_utf8_string(day->GetFullName());
+            result = std::move(name);
         }
         return result;
     }

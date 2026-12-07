@@ -1436,13 +1436,18 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
                                      (native_world_loot.PRESENT_CLAIM, epoch, identity), (local_view, epoch, "1")])
 
     async def test_mounted_weather_waits_for_the_visible_local_day_controller(self):
-        for area in ("/WeatherMod/Maps/Ridge", "/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P"):
-            with self.subTest(area=area):
-                await self.check_discovered_weather(area)
+        stock = "DayCycle_SunControler_BP_C /WeatherMod/Maps/RidgeWeather.Weather:PersistentLevel.DayCycle_0"
+        derived = "Alpine-Weather_C /Weather-Mod/Maps/Ridge-Weather.Weather-Layer:PersistentLevel.Day-Cycle_0"
+        for area, actor in (
+            ("/WeatherMod/Maps/Ridge", stock),
+            ("/Weather-Mod/Maps/Alpine-Ridge", derived),
+            ("/Game/Classes/Maps/Maps_OverWorld/CrossRoads_P", derived),
+        ):
+            with self.subTest(area=area, actor=actor):
+                await self.check_discovered_weather(area, actor)
 
-    async def check_discovered_weather(self, area):
+    async def check_discovered_weather(self, area, actor):
         epoch = uuid.uuid4().hex
-        actor = "DayCycle_SunControler_BP_C /WeatherMod/Maps/RidgeWeather.Weather:PersistentLevel.DayCycle_0"
         source = dict(map=area, actor=actor, mode="sample", sequence=14, game_seconds=1000, pitch=20, yaw=40, roll=0,
                       sun_x=0, sun_y=0, sun_z=1, sun_intensity=5, sun_visible=True)
         weather = service.native_weather_view
@@ -1452,8 +1457,11 @@ class WorldWeatherTests(unittest.IsolatedAsyncioTestCase):
         command.assert_not_awaited()
 
         client.last_game[weather.LOCAL_CAPABILITY] = True
-        source["actor"] = actor.replace("DayCycle_0", "DayCycle_0.Extra")
-        await client.project_world_view()
+        kind, path = actor.split(" ", 1)
+        for malformed in (actor + ".Extra", f"{kind.removesuffix('_C')} {path}",
+                          f"{kind} {path.replace('/Maps/', '/../Maps/')}"):
+            source["actor"] = malformed
+            await client.project_world_view()
         command.assert_not_awaited()
 
         source["actor"] = actor
