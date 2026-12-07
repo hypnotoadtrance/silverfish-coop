@@ -268,9 +268,10 @@ namespace silverfish::native_datasilo_door
         installed.store(true, std::memory_order_release);
     }
 
-    bool guest_hinged_lock(U::UObject* actor)
+    bool stock_hinged_lock(U::UObject* actor, bool host)
     {
-        return available() && live(actor) && ordinary_door(actor) && seat(actor, true) == Seat::guest;
+        return available() && live(actor) && ordinary_door(actor) &&
+            seat(actor, true) == (host ? Seat::host : Seat::guest);
     }
 
     void uninstall_hooks()

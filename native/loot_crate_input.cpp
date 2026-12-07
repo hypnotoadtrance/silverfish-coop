@@ -508,7 +508,7 @@ namespace
             !boolean(crate, STR("Locked"), true)) return;
         auto* world = static_cast<U::AActor*>(pawn)->GetWorld();
         const auto* profile = silverfish::shared_loot::authored_profile(crate);
-        const bool hinged = !profile && silverfish::native_datasilo_door::guest_hinged_lock(crate) &&
+        const bool hinged = !profile && silverfish::native_datasilo_door::stock_hinged_lock(crate, host) &&
             silverfish::native_zone::visible_actor_level(static_cast<U::AActor*>(crate), world);
         if (hinged ? !boolean(crate, STR("LockBroken"), false) :
             !lockpick_crate_target(crate, world) || !boolean(crate, STR("Looted"), false)) return;

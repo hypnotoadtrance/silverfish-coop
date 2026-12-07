@@ -611,19 +611,19 @@ namespace
         return live_object(args.result) ? args.result : nullptr;
     }
 
-    Unreal::UObject* level_from_streaming_descriptor(Unreal::UObject* descriptor)
+    std::optional<Unreal::UObject*> level_from_streaming_descriptor(Unreal::UObject* descriptor)
     {
         auto* loaded = find<Unreal::UFunction>(STR("/Script/Engine.LevelStreaming:GetLoadedLevel"));
         Unreal::UObject* result{};
         if (!descriptor || !loaded || loaded->GetNumParms() != 1 || loaded->GetParmsSize() != sizeof(result) ||
-            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return nullptr;
+            !loaded->GetReturnProperty() || loaded->GetReturnProperty()->GetOffset_Internal() != 0) return {};
         descriptor->ProcessEvent(loaded, &result);
         return live_object(result) ? result : nullptr;
     }
 
     Unreal::UObject* loaded_streaming_level(Unreal::UWorld* world, const Unreal::FName& package)
     {
-        return level_from_streaming_descriptor(streaming_level_descriptor(world, package));
+        return level_from_streaming_descriptor(streaming_level_descriptor(world, package)).value_or(nullptr);
     }
 
     bool level_visible(Unreal::UObject* level)
@@ -2826,8 +2826,8 @@ namespace silverfish::native_zone
         if (name.IsNone()) return false;
         auto* descriptor = streaming_level_descriptor(world, name);
         if (!descriptor) return false;
-        auto* loaded = level_from_streaming_descriptor(descriptor);
-        return !loaded || !level_visible(loaded);
+        const auto loaded = level_from_streaming_descriptor(descriptor);
+        return loaded && (!*loaded || !level_visible(*loaded));
     }
 
     static Unreal::AActor* lookup_level_actor(Unreal::UWorld* world, std::string_view path, bool visible, bool streamed_only)
