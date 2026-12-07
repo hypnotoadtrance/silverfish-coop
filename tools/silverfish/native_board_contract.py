@@ -633,31 +633,21 @@ async def dialogue_turnin(host, bridge, guest_id, character, operation, target):
     if (visit is None or not host.resident_native_host or bridge.local_bridge is None
             or not board_matches_map(speaker, visit.area)):
         raise party.RuleError("native_board_contract_unavailable")
-    view = host.stock_quest_journal
-    operation_key = session, epoch, character, operation
-    if cached := view.dialogue_turnins.get(operation_key):
-        cached_target, cached_result = cached
-        if target != cached_target:
-            raise party.RuleError("native_board_contract_selection_invalid")
-        return cached_result
-
-    result = await perform(host, bridge, character, "turnin", quest, board=speaker, visit=epoch, command=DIALOGUE_COMMAND)
+    # Use the same receipt path for immediate and background settlement.
+    result = await perform(host, bridge, character, "turnin", quest, board=speaker, visit=epoch,
+                           command=DIALOGUE_COMMAND, operation=operation, fingerprint=[DIALOGUE_COMMAND, target])
     if native_guest_inventory.HostSnapshots.visit(host, guest_id, character, session, epoch) != visit:
         raise party.RuleError("native_board_contract_stale_visit")
-    view.next_capture = 0.
-    receipt = {**result, journal.DIALOGUE_TURNIN_RESULT: {
+    host.stock_quest_journal.next_capture = 0.
+    return {**result, journal.DIALOGUE_TURNIN_RESULT: {
         "session": session, "visit": epoch, "map": visit.area, "character": character,
         "sequence": sequence, "operation_id": operation, "selection": selection,
         "status": "applied" if result["effect"] == "native_quest_changed" else "already-applied",
     }}
-    view.dialogue_turnins[operation_key] = target, receipt
-    if len(view.dialogue_turnins) > 128:
-        view.dialogue_turnins.pop(next(iter(view.dialogue_turnins)))
-    return receipt
 
 
 async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, command=COMMAND, inspected=None,
-                  operation=None):
+                  operation=None, fingerprint=None):
     if verb not in {"start", "turnin"} or not quest_id(quest):
         raise party.RuleError("native_board_contract_arguments")
     require_visit(host, visit)
@@ -666,7 +656,8 @@ async def perform(host, bridge, actor, verb, quest, *, board=None, visit=None, c
     if operation is not None:
         if not isinstance(operation, str) or not party.REQUEST_ID.fullmatch(operation):
             raise party.RuleError("invalid_operation_id")
-        fingerprint = [f"native-quest-{verb}", menu_target(visit, board, quest)]
+        if fingerprint is None:
+            fingerprint = [f"native-quest-{verb}", menu_target(visit, board, quest)]
         for receipt in host.party["receipts"].get(actor, []):
             if receipt["id"] == operation:
                 if receipt["request"] != fingerprint:

@@ -475,7 +475,6 @@ def valid_body(body):
 
 class HostView:
     def __init__(self):
-        self.dialogue_turnins = {}
         self.snapshot = None
         self.scope = None
         self.next_capture = 0.

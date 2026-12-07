@@ -52,6 +52,7 @@ _RETRYABLE = {
     "native_guest_flare_owner_unavailable", "native_guest_flare_receipt_unavailable",
     "stock_photo_owner_unavailable", "stock_photo_reply_unavailable", "stock_photo_scope_unavailable",
     "stock_dialogue_reply_unavailable", "stock_dialogue_scope_unavailable",
+    "native_board_bridge_busy", "native_board_contract_pending",
     "native_sealed_package_owner_unavailable", "native_sealed_package_reply_unavailable",
 }
 

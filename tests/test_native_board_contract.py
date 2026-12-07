@@ -451,6 +451,70 @@ class DynamicBoardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.party["players"]["host"]["quest_xp"], 1)
         host.checkpoint_native.assert_not_awaited()
 
+    async def test_lost_dialogue_turnin_reply_retries_with_the_original_shared_reward(self):
+        from uuid import UUID
+        from tools.silverfish import native_inventory_layout, native_stock_quest_journal as journal
+
+        host = self.host()
+        session, save = "7a" * 16, "7b" * 16
+        host.control.generation = session
+        host.last_game["save_scope"] = save
+        host.resident_native_host = True
+        host.authenticated_guest = lambda sender: ("guest", "guest") if sender == "sender" else None
+        host.stock_quest_journal = journal.HostView()
+        room = "/CommunityMaps/Workshop-Room.Workshop:PersistentLevel"
+        speaker = f"stream:NPC_Guide_C {room}.NPC_Guide_C_1"
+        quest = "Workshop.Supply-Run"
+        inspected = result(quest, "turnin", "inspect", 2, board.COMPLETE, cash=100, xp=1, board_name=speaker)
+        inspected[board.MENU_REPLY] = True
+        native_paid = result(quest, "turnin", "apply", 2, board.COMPLETE, cash=100, xp=1, board_name=speaker)
+        unavailable = LocalCommandReplyUnavailable("native reply not available")
+        bridge = SimpleNamespace(local_bridge=object(), command=AsyncMock(side_effect=[
+            inspected, TimeoutError(), unavailable, unavailable, {**native_paid, "native_wallet": 117},
+            inspected, native_paid,
+        ]))
+
+        record = journal.DialogueTurnIn((session, VISIT, save, SHOPKEEP, PAWN), 11, f"{speaker}|{quest}")
+        relay = native_inventory_layout.GuestPersonalActions()
+
+        async def send(action, operation, target):
+            self.assertEqual(action, record.action)
+            return await board.dialogue_turnin(host, bridge, "sender", "guest", operation, target)
+
+        namespace = UUID(int=7)
+        guest = SimpleNamespace(
+            last_game={"native_resident_guest_status": True, "save_scope": save},
+            stock_interaction_scope=lambda: (session, VISIT, SHOPKEEP, PAWN),
+            invite={"character_id": "guest"}, control=Mock(),
+            stock_quest_journal=SimpleNamespace(applied=True),
+            bridge=SimpleNamespace(input_namespace=namespace), gameplay_action=AsyncMock(side_effect=send),
+        )
+        self.assertTrue(await relay._send(guest, record))
+        pending = host.pending_board_contract
+        self.assertIsNotNone(pending)
+        await board.reconcile(host, bridge)
+        self.assertIsNone(host.pending_board_contract)
+        self.assertFalse(await relay._send(guest, record))
+        operation = record.operation(namespace)
+        self.assertEqual(guest.gameplay_action.await_args_list[0], guest.gameplay_action.await_args_list[1])
+        replay = await send(record.action, operation, record.target)
+        self.assertTrue(record.verifies(replay[record.result_key], "guest", operation))
+        self.assertEqual((replay["cash"], replay["xp"], replay["wallet"]), (100, 1, 117))
+        self.assertEqual(host.party["players"]["guest"]["quest_xp"], 1)
+
+        reactivated = journal.DialogueTurnIn(record.scope, record.sequence + 1, record.body)
+        with self.assertRaisesRegex(party.RuleError, "operation_id_conflict"):
+            await send(record.action, operation, reactivated.target)
+        self.assertEqual(bridge.command.await_count, 5)
+        self.assertFalse(await relay._send(guest, reactivated))
+        self.assertEqual(host.party["players"]["guest"]["quest_xp"], 2)
+        calls = bridge.command.await_args_list
+        self.assertEqual([call.args[2] for call in calls],
+                         ["inspect", "apply", "recover", "recover", "recover", "inspect", "apply"])
+        self.assertEqual({call.kwargs["command_id"] for call in calls[1:5]}, {pending.command_id})
+        self.assertFalse(host.native_checkpoint_unsafe or host.stopping)
+        host.checkpoint_native.assert_not_awaited()
+
     def test_board_receipt_counts_repeated_reward_classes_by_distinct_item(self):
         reward = "/Game/Classes/Items/Item_Bandage.Item_Bandage_C"
         proof = result("RepeatedReward", "turnin", "apply", 2, board.COMPLETE,

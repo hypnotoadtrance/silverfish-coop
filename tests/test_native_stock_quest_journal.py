@@ -905,13 +905,9 @@ class StockQuestJournalTests(unittest.IsolatedAsyncioTestCase):
                 await board.dialogue_turnin(host, bridge, "unauthorized", CHARACTER, operation, record.target)
             settle.assert_not_awaited()
             result = await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation, record.target)
-            replay = await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation, record.target)
-            with self.assertRaisesRegex(party.RuleError, "native_board_contract_selection_invalid"):
-                await board.dialogue_turnin(host, bridge, "photographer", CHARACTER, operation,
-                                           record.target.replace("ModQuest", "OtherQuest"))
-            self.assertEqual(replay, result)
             settle.assert_awaited_once_with(host, bridge, CHARACTER, "turnin", "ModQuest", board=speaker,
-                                           visit=VISIT, command=board.DIALOGUE_COMMAND)
+                                           visit=VISIT, command=board.DIALOGUE_COMMAND, operation=operation,
+                                           fingerprint=[board.DIALOGUE_COMMAND, record.target])
         self.assertTrue(record.verifies(result[journal.DIALOGUE_TURNIN_RESULT], CHARACTER, operation))
         self.assertEqual(host.stock_quest_journal.next_capture, 0.)
 
